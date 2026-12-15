@@ -209,21 +209,13 @@ def test_on_import_guard_propagates_real_import_errors_without_swallowing(tmp_pa
 
 
 def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_path, monkeypatch):
-    assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_allocator_queue", ())) == 1
+    assert "oc_allocator_queue" not in conftest._ACTIVE_IMPORT_GUARDS
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_inbox_agent", ())) == 2
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_view", ())) == 1
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_common", ())) == 1
 
     def fail_if_called(*args, **kwargs):
         raise AssertionError("sentinel must be replaced by conftest guard")
-
-    queue_cb = conftest._ACTIVE_IMPORT_GUARDS["oc_allocator_queue"][0]
-    standin_queue = types.SimpleNamespace(card_done=fail_if_called)
-    queue_cb(standin_queue)
-    assert standin_queue.card_done is not fail_if_called
-    assert standin_queue.card_done("[ap:TEST00]") is None
-    with pytest.raises(AttributeError):
-        queue_cb(types.SimpleNamespace())
 
     orig_seats = {"live": object()}
     standin_inbox = types.SimpleNamespace(STATE_DIR=tmp_path / "live-sentinel", _SEATS=orig_seats)
@@ -279,7 +271,6 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
                 with pytest.raises(sqlite3.ProgrammingError):
                     state["s2"].db.execute("SELECT 1")
                 assert state["opened_ref"] == {}
-                assert state["standin_queue"].card_done is state["orig_card_done"]
                 assert state["standin_inbox"].STATE_DIR is state["orig_state_dir"]
                 assert state["standin_inbox"]._SEATS is state["orig_seats"]
                 assert state["standin_view"]._mcp_url is state["orig_view_url"]
@@ -290,18 +281,15 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
             def test_real_fixture_teardown_closes_stores_and_restores_standins(teardown_observer):
                 assert Path(conftest.__file__).resolve() == Path(os.environ["PYTHONPATH"]).resolve() / "conftest.py"
 
-                orig_card_done = object()
                 orig_state_dir = object()
                 orig_seats = {"sentinel": object()}
                 orig_view_url = object()
                 orig_common_url = object()
 
-                standin_queue = types.SimpleNamespace(card_done=orig_card_done)
                 standin_inbox = types.SimpleNamespace(STATE_DIR=orig_state_dir, _SEATS=orig_seats)
                 standin_view = types.SimpleNamespace(_mcp_url=orig_view_url)
                 standin_common = types.SimpleNamespace(_mcp_url=orig_common_url)
 
-                conftest._ACTIVE_IMPORT_GUARDS["oc_allocator_queue"][0](standin_queue)
                 for cb in list(conftest._ACTIVE_IMPORT_GUARDS["oc_inbox_agent"]):
                     cb(standin_inbox)
                 conftest._ACTIVE_IMPORT_GUARDS["oc_view"][0](standin_view)
@@ -318,11 +306,9 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
                     s1=s1,
                     s2=s2,
                     opened_ref=standin_inbox._SEATS,
-                    standin_queue=standin_queue,
                     standin_inbox=standin_inbox,
                     standin_view=standin_view,
                     standin_common=standin_common,
-                    orig_card_done=orig_card_done,
                     orig_state_dir=orig_state_dir,
                     orig_seats=orig_seats,
                     orig_view_url=orig_view_url,
@@ -356,7 +342,7 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
 
 def test_guarded_modules_stay_unimported_when_unused_in_fresh_pytest_process(tmp_path):
     assert isinstance(sys.meta_path[0], conftest._ModuleImportGuard)
-    assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_allocator_queue", ())) == 1
+    assert "oc_allocator_queue" not in conftest._ACTIVE_IMPORT_GUARDS
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_inbox_agent", ())) == 2
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_view", ())) == 1
     assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_common", ())) == 1
@@ -375,7 +361,7 @@ def test_guarded_modules_stay_unimported_when_unused_in_fresh_pytest_process(tmp
             def test_unused_guarded_modules_stay_absent_from_sys_modules():
                 assert Path(conftest.__file__).resolve() == Path(os.environ["PYTHONPATH"]).resolve() / "conftest.py"
                 assert isinstance(sys.meta_path[0], conftest._ModuleImportGuard)
-                assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_allocator_queue", ())) == 1
+                assert "oc_allocator_queue" not in conftest._ACTIVE_IMPORT_GUARDS
                 assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_inbox_agent", ())) == 2
                 assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_view", ())) == 1
                 assert len(conftest._ACTIVE_IMPORT_GUARDS.get("oc_common", ())) == 1
