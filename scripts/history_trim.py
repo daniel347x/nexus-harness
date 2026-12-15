@@ -2260,11 +2260,12 @@ def _verify_all_9_facts_in_tx(
 def _commit_withdrawn(store, target, expected_states, why, now_iso):
     placeholders = ','.join('?' for _ in expected_states)
     with store.write('purge') as tx:
-        tx.execute(
+        cur = tx.execute(
             f"UPDATE purges SET state='withdrawn', plan_notice_key=NULL, ended_at=?, why=? "
             f"WHERE target=? AND state IN ({placeholders})",
             (now_iso, str(why), target, *expected_states),
         )
+        return cur.rowcount == 1
 
 
 def _commit_purged(store, target, *, why=None, now_iso=None):
@@ -3296,9 +3297,22 @@ def sweep_purges(
                     )
                     result['purged'].append(purged)
                 except PurgeHold as hold:
-                    _commit_withdrawn(engine_store, target, ('planned', 'deleting'), hold.reason, now_iso)
-                    w_this_run.add(target)
-                    result['withdrawn'].append({'target': target, 'why': hold.reason})
+                    withdrew = _commit_withdrawn(engine_store, target, ('planned',), hold.reason, now_iso)
+                    if withdrew:
+                        w_this_run.add(target)
+                        result['withdrawn'].append({'target': target, 'why': hold.reason})
+                    else:
+                        post_ans = reading.purge(target)
+                        post_state = (
+                            post_ans['data']['state']
+                            if (isinstance(post_ans, dict) and post_ans.get('ok') is True)
+                            else None
+                        )
+                        if post_state == 'withdrawn':
+                            w_this_run.add(target)
+                            result['withdrawn'].append({'target': target, 'why': hold.reason})
+                        else:
+                            result['held'].append((target, hold.reason))
                 except Exception as error:
                     result['failures'].append({'target': target, 'step': 'planned', 'reason': str(error)})
 

@@ -2374,3 +2374,60 @@ def test_wo6_opencode_deleting_recovery_verifies_live_and_unrowed_child_repurge_
         assert srv.get_session_record(k_id)['messages'] == k_msgs_v2
     finally:
         srv.stop()
+
+
+def test_wo7_post_effect_hold_preserves_deleting_tombstone_and_x12_fence(env, monkeypatch):
+    """WO-7 (F8): a Claude hold after unlinking one member leaves purges.state='deleting' (not withdrawn)
+    with archive bindings and X12 fence intact, and a subsequent sweep recovers it to 'purged'."""
+    from engine.purge import fillers as purge_fillers
+    from engine.state import StateRefused
+
+    c_uuid = _uuid(960)
+    c_sid = 'cc-' + c_uuid
+    c_tpath = _write_jsonl(env.claude_projects / 'wo7' / f'{c_uuid}.jsonl', _claude_records('wo7 main'))
+    c_sub = _write_jsonl(env.claude_projects / 'wo7' / c_uuid / 'subagents' / 'agent-s1.jsonl', _claude_records('wo7 sub'))
+    orig_sub_bytes = c_sub.read_bytes()
+    env.insert_session(c_sid, engine='claude', transcript_path=str(c_tpath), run_dir=None)
+    env.close_via_x6(c_sid)
+
+    # Sweep 1 plans c_sid; mark notice passed.
+    sw1 = trim.sweep_purges(**env.sweep_kwargs())
+    assert [p['target'] for p in sw1['planned']] == [c_sid]
+    env.mark_notice(sw1['notice_key'], 'passed')
+
+    # Inject a post-first-unlink change on c_sub right after c_tpath is unlinked!
+    real_unlink = os.unlink
+    mutated = {'done': False}
+
+    def mutate_after_first_unlink(path):
+        real_unlink(path)
+        if not mutated['done'] and str(path) == str(c_tpath):
+            mutated['done'] = True
+            c_sub.write_bytes(orig_sub_bytes + b'{"type":"user","uuid":"late"}\n')
+
+    monkeypatch.setattr(trim.os, 'unlink', mutate_after_first_unlink)
+    sw2 = trim.sweep_purges(**env.sweep_kwargs())
+    monkeypatch.setattr(trim.os, 'unlink', real_unlink)
+
+    assert sw2['purged'] == []
+    assert sw2['withdrawn'] == []
+    assert any(t == c_sid for t, _ in sw2['held'])
+    assert not c_tpath.exists() and c_sub.exists()
+
+    # Row MUST remain in 'deleting' with archive_path, archive_sha256, and members_json intact.
+    prow = env.room.purge(c_sid)['data']
+    assert prow['state'] == 'deleting'
+    assert prow['archive_path'] and Path(prow['archive_path']).is_file()
+    assert prow['archive_sha256'] and prow['members_json']
+
+    # X12 fence MUST still refuse concurrent operations on c_sid!
+    with env.store.write('purge') as tx:
+        with pytest.raises(StateRefused, match='purge_in_progress'):
+            purge_fillers.on_purge_fence(tx, phase='session_fence', session=c_sid)
+
+    # Once the hold clears (c_sub matches archived bytes again), Step-1 recovery completes cleanly to 'purged'!
+    c_sub.write_bytes(orig_sub_bytes)
+    sw3 = trim.sweep_purges(**env.sweep_kwargs())
+    assert [r['target'] for r in sw3['recovered']] == [c_sid]
+    assert env.room.purge(c_sid)['data']['state'] == 'purged'
+    assert not c_sub.exists()
