@@ -336,20 +336,23 @@ def registered(conversation: str | None, state: dict | None = None) -> dict | No
 
 
 def _process_alive(entry: dict | None) -> bool | None:
-    """Whether a recorded process still runs, through the shared witness (pid, start tick and boot id);
-    None when it cannot be told. A record without a stored witness answers whether a live process exists."""
-    if not entry or not entry.get("pid"):
+    """Whether a recorded process still runs via I-9 engine.state.process.read_process (zero swallow, zero bare-PID fallback)."""
+    if not isinstance(entry, dict):
         return False
-    try:
-        from proc_witness import proc_witness, witness_matches
-        stored = entry.get("witness")
-        if stored is None:
-            return proc_witness(int(entry["pid"])) is not None
-        if isinstance(stored, dict):
-            return witness_matches(stored)
+    stored = entry.get("witness")
+    if not isinstance(stored, dict):
+        return None if entry.get("pid") else False
+    from engine.state.process import read_process
+
+    pid = stored.get("pid") if "pid" in stored else entry.get("pid")
+    pid_start = stored.get("pid_start") if "pid_start" in stored else stored.get("start_ticks")
+    boot_id = stored.get("boot_id")
+    state = read_process(pid, pid_start, boot_id)
+    if state == "alive":
+        return True
+    if state == "gone":
         return False
-    except Exception:  # noqa: BLE001
-        return None
+    return None
 
 
 def _claim_alive(claim: dict | None) -> bool | None:
@@ -1111,12 +1114,11 @@ def _ever_out(state: dict, n: int) -> bool:
     return any(n in (b.get("items") or []) for b in (state.get("batches") or {}).values() if b.get("state") != "unsent")
 
 
-def _witness(pid: int):
-    try:
-        from claude_headless.host import witness
-        return witness(pid)
-    except Exception:  # noqa: BLE001
-        return None
+def _witness(pid: int) -> dict | None:
+    """Capture whole-or-none I-9 process witness via engine.state.process.capture_witness (zero swallow)."""
+    from engine.state.process import capture_witness
+
+    return capture_witness(pid)
 
 
 def _watches():

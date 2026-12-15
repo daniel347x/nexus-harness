@@ -148,36 +148,3 @@ class Mail:
             return _commit(tx)
         with self.store.write("state") as cur_tx:
             return _commit(cur_tx)
-
-
-# -----------------------------------------------------------------------------
-# Q1 Option A import-only shims so untouched forbidden engine/msg/__init__.py and
-# engine/msg/worker.py still import cleanly in checkpoint 4a. Unreachable on all
-# 4a paths; deleted in checkpoints 4b/4e with worker.py and __init__.py.
-
-_RETIRED_STUB_MSG = "retired; deleted in 4b/4e"
-
-
-class WorkerWitness:
-    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-        raise NotImplementedError(_RETIRED_STUB_MSG)
-
-
-def ensure_seats_read_schemas(*_args: Any, **_kwargs: Any) -> Any:
-    raise NotImplementedError(_RETIRED_STUB_MSG)
-
-
-def _should_return_unlive(*_args: Any, **_kwargs: Any) -> Any:
-    raise NotImplementedError(_RETIRED_STUB_MSG)
-
-
-def _checker_takes_tx(*_args: Any, **_kwargs: Any) -> Any:
-    raise NotImplementedError(_RETIRED_STUB_MSG)
-
-
-def _call_validity_checker(*_args: Any, **_kwargs: Any) -> Any:
-    raise NotImplementedError(_RETIRED_STUB_MSG)
-
-
-def _validity_checkers(*_args: Any, **_kwargs: Any) -> Any:
-    raise NotImplementedError(_RETIRED_STUB_MSG)

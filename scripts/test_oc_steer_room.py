@@ -943,31 +943,6 @@ def test_pending_flags_refuse_loudly_without_silent_drop(
         store.close()
 
 
-def test_retired_worker_witness_stub_raises_not_implemented() -> None:
-    import engine.msg as engine_msg
-    import engine.msg.store as msg_store
-    import engine.msg.worker as msg_worker
-
-    assert engine_msg.WorkerWitness is msg_store.WorkerWitness
-    assert msg_worker.WorkerWitness is msg_store.WorkerWitness
-
-    with pytest.raises(NotImplementedError, match=r"^retired; deleted in 4b/4e$"):
-        msg_store.WorkerWitness()
-
-    with pytest.raises(NotImplementedError, match=r"^retired; deleted in 4b/4e$"):
-        msg_store.WorkerWitness(boot_id="boot-1", pid=123, start_ticks=456, unit="u")
-
-    for fn in (
-        msg_store.ensure_seats_read_schemas,
-        msg_store._should_return_unlive,
-        msg_store._checker_takes_tx,
-        msg_store._call_validity_checker,
-        msg_store._validity_checkers,
-    ):
-        with pytest.raises(NotImplementedError, match=r"^retired; deleted in 4b/4e$"):
-            fn()
-
-
 def test_manager_empty_or_whitespace_refused_loudly(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
