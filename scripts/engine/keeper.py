@@ -18,12 +18,15 @@ import socket
 import sys
 import threading
 import time
+import traceback
 from typing import Any
 
 from .msg.store import Mail
 from .msg.worker import DEFAULT_HALT_LOCK
+from .room import Room
 from .state import CoreExtensions, process as state_process
 from .store import StaleBuildError, Store
+from .supervision import UnitNotices
 
 PASS_SECONDS = 5.0
 
@@ -65,7 +68,7 @@ def line(report: Mapping[str, Any]) -> str:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-mail,
 #   kind=ast,
-#   comment=Destination 2 single-job loop over Mail.step only (U4-P2): zero Meta/Close/Seats/Switchboard/Docket/Boom/housekeeping steps, zero heartbeat writes, zero failure memory or skip list, and no SIGTERM handler.,
+#   comment=Destination 2 single-job loop over Mail.step only (U4-P2 + 4c-f5): zero Meta/Close/Seats/Switchboard/Docket/Boom/housekeeping steps, zero heartbeat writes, zero failure memory or skip list, no SIGTERM handler, and clears any open oc-engine.service unit_notices fault strictly via UnitNotices.completed_pass after a zero-error pass.,
 # ]
 class Keeper:
     """Single-job Destination 2 engine loop driving `Mail.step` under systemd `Type=notify` supervision."""
@@ -122,6 +125,37 @@ class Keeper:
             self.step_now = None
         errors = list(summary.get("errors") or [])
         ended_at = ts + (time.monotonic() - start)
+        if not errors:
+            notice_ans = Room(self.store).unit_notice("system", "oc-engine.service")
+            if not notice_ans.get("ok"):
+                if notice_ans.get("code") != "not_found":
+                    err_msg = (
+                        f"supervision unit_notice read failed: "
+                        f"{notice_ans.get('code')}: {notice_ans.get('message')}"
+                    )
+                    print(err_msg, file=sys.stderr, flush=True)
+                    errors.append(err_msg)
+            elif (notice_ans.get("data") or {}).get("meaning") == "fault":
+                try:
+                    with self.store.write(("state", "supervision")) as tx:
+                        UnitNotices.completed_pass(
+                            tx,
+                            {
+                                "manager": "system",
+                                "unit": "oc-engine.service",
+                                "meaning": "all_clear",
+                                "reason": "completed_pass",
+                                "source": "completed_pass",
+                                "sender": "engine",
+                                "invocation_id": os.environ.get("INVOCATION_ID") or None,
+                                "observed_at": ended_at,
+                            },
+                        )
+                except StaleBuildError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — fail loud and suppress WATCHDOG=1
+                    traceback.print_exc(file=sys.stderr)
+                    errors.append(f"completed_pass: {type(exc).__name__}: {exc}")
         return {
             "pass": self.number,
             "started_at": ts,
