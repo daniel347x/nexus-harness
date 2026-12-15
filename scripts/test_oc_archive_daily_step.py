@@ -11,11 +11,16 @@ from typing import Any
 
 import pytest
 
+from engine import identity
 from engine.mark import schema as mark_schema
+from engine.operations import schema as operations_schema
+from engine.operations.store import set_archive_target
 from engine.room import Room
-from engine.state import schema as state_schema
+from engine.state import StateRefused, schema as state_schema
 from engine.store import Store
+import oc_archive_cut as C
 import oc_archive_daily as D
+import oc_freeze
 
 
 def run(coro):
@@ -26,7 +31,19 @@ def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
     mark_schema.ensure(store)
+    operations_schema.ensure(store)
     return store
+
+
+def _attest_unit_in_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unit_name: str) -> None:
+    """Point kernel cgroup/ns paths at tmp_path fixtures while keeping real config/field_ownership.toml."""
+    ns_link = tmp_path / f"ns_{unit_name}"
+    if not ns_link.exists() and not ns_link.is_symlink():
+        ns_link.symlink_to(identity.INIT_CGROUP_NS)
+    cg_file = tmp_path / f"cg_{unit_name}"
+    cg_file.write_text(f"0::/system.slice/{unit_name}\n", encoding="utf-8")
+    monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", cg_file)
+    monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns_link)
 
 
 def _write_archive_config(tmp_path: Path, body: str, name: str = "archive.toml") -> Path:
@@ -118,7 +135,10 @@ class FakeMail:
         return {"id": len(self.sent), "key": kwargs["key"]}, True
 
 
-def test_dry_run_default_and_apply_runs_cut_then_due_sealed_then_clean(tmp_path: Path) -> None:
+def test_dry_run_default_and_apply_runs_cut_then_due_sealed_then_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _attest_unit_in_tmp(tmp_path, monkeypatch, "oc-archive-daily.service")
     store = _open_store(tmp_path)
     try:
         now = 1_800_000_000.0
@@ -234,6 +254,7 @@ def test_dry_run_default_and_apply_runs_cut_then_due_sealed_then_clean(tmp_path:
         assert mail.sent[0]["act"] == "notice"
         assert mail.sent[0]["attested_actor"] is True
         assert mail.sent[0]["key"].startswith("archive-daily:")
+        assert room.archive_target("[ap:OPEN01]")["data"]["dock"] == "u-cut-dock"
     finally:
         store.close()
 
@@ -393,6 +414,7 @@ def test_no_freeze_sweep_no_ripeness_no_ledger_pending_scan() -> None:
         "dev_roots_pending_design_rev",
         "ledger-repair",
         "DEFAULT_SEALED_RETENTION_SECONDS",
+        "archive_cut_dock",
     ):
         assert forbidden not in source, f"forbidden token {forbidden!r} found in oc_archive_daily.py"
 
@@ -656,5 +678,284 @@ def test_daily_step2_holds_sealed_program_with_open_session_or_room_error(tmp_pa
         assert res_err["sealed"][0]["outcome"] == "held"
         assert res_err["sealed"][0]["reason"] == "unknown_coverage"
         assert "unknown_coverage" in mail_err.sent[0]["body"]
+    finally:
+        store.close()
+
+
+def test_daily_cut_uses_room_archive_target_records_created_dock_and_reuses_after_export_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WO-16 (F5) + Conductor [ap:8UYF5Z]:
+    - attested job:oc-archive-daily with act='archive_target' is admitted; unit without the act is refused;
+    - oc_archive_daily reads Room.archive_target(P) and holds fail-closed on unreadable Room;
+    - uncertain dock.create moves nothing and records no target;
+    - acknowledged dock.create records its handle in operations.archive_targets outside NEXUS I/O
+      and reuses that exact handle on a subsequent run after an export refusal (zero duplicate Dock creation)."""
+    store = _open_store(tmp_path)
+    try:
+        now = 1_800_000_000.0
+        _seed_program(store, "[ap:OPEN16]", title="PresetTarget", lifecycle="open")
+        _seed_program(store, "[ap:OPEN17]", title="CreatedTarget", lifecycle="open")
+        room = Room.over(store)
+
+        # 1) Attested branch proof against REAL config/field_ownership.toml:
+        #    unit without 'archive_target' act is refused; job:oc-archive-daily is admitted.
+        _attest_unit_in_tmp(tmp_path, monkeypatch, "oc-phone-links.service")
+        with pytest.raises(StateRefused) as exc_unlisted:
+            set_archive_target(
+                store,
+                program="[ap:OPEN16]",
+                dock="[ap:DK0016]",
+                attested_actor=True,
+                act="archive_target",
+                env={},
+                now=now,
+            )
+        assert exc_unlisted.value.code == "act_not_listed"
+
+        _attest_unit_in_tmp(tmp_path, monkeypatch, "oc-archive-daily.service")
+        rec16 = set_archive_target(
+            store,
+            program="[ap:OPEN16]",
+            dock="[ap:DK0016]",
+            attested_actor=True,
+            act="archive_target",
+            env={},
+            now=now,
+        )
+        assert rec16["dock"] == "[ap:DK0016]"
+        assert rec16["set_by"] == "job:oc-archive-daily"
+        assert room.archive_target("[ap:OPEN16]")["data"]["dock"] == "[ap:DK0016]"
+
+        # 2) Daily job reads recorded Room.archive_target(P) for OPEN16 (zero create_target).
+        cut_kwargs_seen: list[dict[str, Any]] = []
+
+        async def recording_cut(wf_, prog, pages, **kwargs):
+            cut_kwargs_seen.append({"program": prog, **kwargs})
+            return {"dock": kwargs.get("target") or "u-unexpected", "moved": list(pages)}
+
+        async def ok_export(wf_, dock, **kwargs):
+            return {"outcome": "archived", "dock": dock}
+
+        wf_16 = FakeWF({
+            ("node", "freeze.status"): lambda p: {
+                "success": True,
+                "register": {"readable": True},
+                "enclosing_frozen_roots": [],
+                "pins": [],
+                "registered_without_mark": [],
+                "frozen_roots": [{"root": "u-frz-16"}] if p["handle"] == "[ap:OPEN16]" else [],
+            },
+            ("node", "ancestors"): lambda p: {
+                "success": True,
+                "rows": [{"id": "u-prog-16"}, {"id": p["node_handle"]}],
+            },
+            ("node", "freeze.verify"): {"success": True, "results": [{"root": "u-frz-16", "answer": "equal"}]},
+        })
+        res_preset = run(D.run_daily(
+            wf_16,
+            apply=True,
+            room=room,
+            store=store,
+            mail=FakeMail(),
+            ledger=tmp_path / "cuts-16.jsonl",
+            daily_dir=tmp_path / "daily-16",
+            now_fn=lambda: now,
+            cut_fn=recording_cut,
+            export_cut_fn=ok_export,
+            attested_actor="job:oc-archive-daily",
+        ))
+        assert len(cut_kwargs_seen) == 1
+        assert cut_kwargs_seen[0]["program"] == "[ap:OPEN16]"
+        assert cut_kwargs_seen[0]["target"] == "[ap:DK0016]"
+        assert not cut_kwargs_seen[0].get("create_target")
+        assert next(r for r in res_preset["cuts"] if r["program"] == "[ap:OPEN16]")["outcome"] == "archived"
+
+        # 3) Unreadable Room.archive_target holds fail-closed with zero cut/create calls.
+        class FailingTargetRoom:
+            def programs(self, **kwargs):
+                return room.programs(**kwargs)
+
+            def marks(self, **kwargs):
+                return room.marks(**kwargs)
+
+            def open_sessions(self, **kwargs):
+                return room.open_sessions(**kwargs)
+
+            def archive_target(self, program, **kwargs):
+                return {"ok": False, "code": "unknown_coverage", "message": "operations coverage unknown"}
+
+        cut_kwargs_seen.clear()
+        mail_unreadable = FakeMail()
+        res_unreadable = run(D.run_daily(
+            wf_16,
+            apply=True,
+            room=FailingTargetRoom(),
+            store=store,
+            mail=mail_unreadable,
+            ledger=tmp_path / "cuts-16.jsonl",
+            daily_dir=tmp_path / "daily-unreadable",
+            now_fn=lambda: now,
+            cut_fn=recording_cut,
+            export_cut_fn=ok_export,
+            attested_actor="job:oc-archive-daily",
+        ))
+        assert cut_kwargs_seen == []
+        row_16_err = next(r for r in res_unreadable["cuts"] if r["program"] == "[ap:OPEN16]")
+        assert row_16_err["outcome"] == "held"
+        assert row_16_err["held_roots"][0]["reason"] == "unknown_coverage"
+        assert "unknown_coverage" in mail_unreadable.sent[0]["body"]
+
+        # 4) Real oc_archive_cut.apply_cut on OPEN17 (absent target):
+        #    4a) Uncertain dock.create moves nothing, records no target, and holds by name.
+        nodes_17: dict[str, tuple[str, str | None]] = {
+            "[ap:OPEN17]": ("u-prog-17", "u-ms"),
+            "u-ms": ("u-ms", "u-root"),
+            "u-frz-17a": ("u-frz-17a", "u-prog-17"),
+            "u-frz-17b": ("u-frz-17b", "u-prog-17"),
+        }
+        chains_17: dict[str, list[str]] = {
+            "[ap:OPEN17]": ["u-root", "u-ms", "u-prog-17"],
+            "u-ms": ["u-root", "u-ms"],
+            "u-frz-17a": ["u-root", "u-ms", "u-prog-17", "u-frz-17a"],
+            "u-frz-17b": ["u-root", "u-ms", "u-prog-17", "u-frz-17b"],
+        }
+
+        def _scry_17(params: dict[str, Any]) -> dict[str, Any]:
+            h = params["root_handle"]
+            if h not in nodes_17:
+                return {"success": False, "error": {"code": "not_found", "message": f"missing {h}"}}
+            uid, parent = nodes_17[h]
+            return {"success": True, "root": {"id": uid, "name": h, "note": "", "parent_id": parent}}
+
+        def _anc_17(params: dict[str, Any]) -> dict[str, Any]:
+            h = params.get("node_handle") or params.get("root_handle")
+            chain = chains_17.get(str(h))
+            if not chain:
+                return {"success": False, "error": {"code": "not_found", "message": f"missing {h}"}}
+            return {"success": True, "rows": [{"id": x, "name": x} for x in chain]}
+
+        def _make_wf_17(*, frozen_for_17: list[str], create_handler) -> FakeWF:
+            def _fstatus(p: dict[str, Any]) -> dict[str, Any]:
+                h = p["handle"]
+                if h == "[ap:OPEN17]":
+                    roots = [{"root": r} for r in frozen_for_17]
+                elif h in frozen_for_17:
+                    roots = [{"root": h}]
+                else:
+                    roots = []
+                return {
+                    "success": True,
+                    "register": {"readable": True},
+                    "enclosing_frozen_roots": [],
+                    "pins": [],
+                    "registered_without_mark": [],
+                    "frozen_roots": roots,
+                }
+
+            return FakeWF({
+                ("system", "cache.refresh"): {"success": True, "deduplicated": False},
+                ("node", "scry"): _scry_17,
+                ("node", "ancestors"): _anc_17,
+                ("node", "freeze.status"): _fstatus,
+                ("node", "freeze.verify"): lambda p: {
+                    "success": True,
+                    "results": [{"root": h, "answer": "equal"} for h in p["handles"]],
+                },
+                ("anchor", "dock.create"): create_handler,
+                ("node", "move"): {"success": True},
+            })
+
+        wf_uncertain = _make_wf_17(
+            frozen_for_17=["u-frz-17a"],
+            create_handler={"success": False, "error": {"code": "lost_reply", "message": "create lost"}},
+        )
+        res_uncertain = run(D.run_daily(
+            wf_uncertain,
+            apply=True,
+            room=room,
+            store=store,
+            mail=FakeMail(),
+            ledger=tmp_path / "cuts-17.jsonl",
+            daily_dir=tmp_path / "daily-17-unc",
+            now_fn=lambda: now + 1.0,
+            cut_fn=C.apply_cut,
+            export_cut_fn=ok_export,
+            attested_actor="job:oc-archive-daily",
+        ))
+        row_unc = next(r for r in res_uncertain["cuts"] if r["program"] == "[ap:OPEN17]")
+        assert row_unc["outcome"] == "held"
+        assert row_unc["held_roots"][0]["reason"] == "container_create_uncertain"
+        assert not any(verb == "move" for _, verb, _ in wf_uncertain.calls)
+        assert room.archive_target("[ap:OPEN17]")["code"] == "not_found"
+
+        # 4b) Run 1: dock.create succeeds, page moves, then export_cut_fn refuses delete.
+        #     The acknowledged Dock handle MUST already be recorded in operations.archive_targets!
+        create_calls_total = 0
+
+        def _create_ack(_params: dict[str, Any]) -> dict[str, Any]:
+            nonlocal create_calls_total
+            create_calls_total += 1
+            nodes_17["[ap:DK0017]"] = ("u-dock-17", "u-ms")
+            chains_17["[ap:DK0017]"] = ["u-root", "u-ms", "u-dock-17"]
+            return {"success": True, "detail": {"uuid": "u-dock-17", "ap_id": "[ap:DK0017]"}}
+
+        async def failing_export(wf_, dock, **kwargs):
+            raise oc_freeze.ArchiveRefused("export/delete refused on run 1")
+
+        wf_run1 = _make_wf_17(frozen_for_17=["u-frz-17a"], create_handler=_create_ack)
+        res_run1 = run(D.run_daily(
+            wf_run1,
+            apply=True,
+            room=room,
+            store=store,
+            mail=FakeMail(),
+            ledger=tmp_path / "cuts-17.jsonl",
+            daily_dir=tmp_path / "daily-17-r1",
+            now_fn=lambda: now + 2.0,
+            cut_fn=C.apply_cut,
+            export_cut_fn=failing_export,
+            attested_actor="job:oc-archive-daily",
+        ))
+        row_r1 = next(r for r in res_run1["cuts"] if r["program"] == "[ap:OPEN17]")
+        assert row_r1["outcome"] == "held"
+        assert row_r1["moved_roots"] == ["u-frz-17a"]
+        assert row_r1["target_dock"] == "[ap:DK0017]"
+        assert create_calls_total == 1
+        recorded_17 = room.archive_target("[ap:OPEN17]")
+        assert recorded_17["ok"] is True
+        assert recorded_17["data"]["dock"] == "[ap:DK0017]"
+        assert recorded_17["data"]["set_by"] == "job:oc-archive-daily"
+
+        # 4c) Run 2: subsequent daily run reuses [ap:DK0017] with ZERO duplicate dock.create!
+        exported_docks: list[str] = []
+
+        async def succeeding_export(wf_, dock, **kwargs):
+            exported_docks.append(dock)
+            return {"outcome": "archived", "dock": dock}
+
+        wf_run2 = _make_wf_17(frozen_for_17=["u-frz-17b"], create_handler=_create_ack)
+        res_run2 = run(D.run_daily(
+            wf_run2,
+            apply=True,
+            room=room,
+            store=store,
+            mail=FakeMail(),
+            ledger=tmp_path / "cuts-17.jsonl",
+            daily_dir=tmp_path / "daily-17-r2",
+            now_fn=lambda: now + 3.0,
+            cut_fn=C.apply_cut,
+            export_cut_fn=succeeding_export,
+            attested_actor="job:oc-archive-daily",
+        ))
+        row_r2 = next(r for r in res_run2["cuts"] if r["program"] == "[ap:OPEN17]")
+        assert row_r2["outcome"] == "archived"
+        assert row_r2["target_dock"] == "[ap:DK0017]"
+        assert row_r2["moved_roots"] == ["u-frz-17b"]
+        assert create_calls_total == 1
+        assert not any(verb == "dock.create" for _, verb, _ in wf_run2.calls)
+        moves_r2 = [p for _, verb, p in wf_run2.calls if verb == "move"]
+        assert moves_r2 == [{"node_handle": "u-frz-17b", "parent_handle": "u-dock-17", "position": "bottom"}]
+        assert exported_docks == ["u-dock-17"]
     finally:
         store.close()

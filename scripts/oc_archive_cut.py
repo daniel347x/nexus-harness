@@ -3,6 +3,7 @@
 
 First-class NEXUS freeze register and Room (engine.sqlite3) authority only:
   - oc.sh archive_cut [ap:P] --pages H... (--target D | --create-target --parent P [--name T]) [--apply]
+  - oc.sh archive_cut target [ap:P] DOCK
   - oc.sh archive_cut --move-root-to DEST [ap:P] [--apply]
   - oc.sh archive_cut export DOCK [--apply]
   - oc.sh archive_cut [ap:P] --attest-snapshot FILE --attest-dock DOCK [--attest-apply]
@@ -31,7 +32,7 @@ import shutil
 import signal
 import sys
 import tempfile
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 import anchor_ids
 import nexus_adapter
@@ -756,6 +757,7 @@ async def apply_cut(
     env: Mapping[str, Any] | None = None,
     ledger: str | Path | None = None,
     actor: str | None = None,
+    on_target_created: Callable[[str, str | None], None] | None = None,
 ) -> dict[str, Any]:
     """Validate and optionally execute an explicit caller-named frozen-page cut."""
     prog_handle, _ = _canonical_program(program)
@@ -937,6 +939,8 @@ async def apply_cut(
         target_id = str(new_uuid)
         target_ap = created_ap_id(ack)
         print(f"Created target Dock: {target_ap or target_id} ({target_id})", flush=True)
+        if on_target_created is not None:
+            on_target_created(target_id, target_ap)
 
     # Sequential confirmed moves.
     moved: list[dict[str, Any]] = []
@@ -1007,6 +1011,93 @@ async def apply_cut(
         "already_in_target": [i["uuid"] for i in already_in_target],
         "receipt": receipt,
         "by": who,
+    }
+
+
+# @beacon[
+#   id=oc-archive-cut@set_cut_target,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=Explicitly records a program's earlier-record Dock handle in F8 operations.archive_targets (oc.sh archive_cut target [ap:P] <Dock>): preflights program:<P> or role:primary caller and Room.program, verifies the live NEXUS handle and ancestry outside SQLite (refusing missing/archived/in-program targets), then writes operations.archive_targets via engine.operations.store.set_archive_target in one short Store transaction.,
+# ]
+async def set_cut_target(
+    wf: Any,
+    program: str,
+    dock: str,
+    *,
+    room: Any = None,
+    store: Any = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Validate a live target Dock via NEXUS and record it in F8 operations.archive_targets."""
+    from engine.operations.store import set_archive_target
+    from engine.room import Room
+    from engine.state import StateRefused
+    from engine.store import Store
+
+    prog_handle, _ = _canonical_program(program)
+    if not isinstance(dock, str) or not dock.strip():
+        raise CutRefused("invalid_argument", f"malformed dock handle: {dock!r}")
+    dock_raw = dock.strip()
+    ap_match = _AP_RE.fullmatch(dock_raw)
+    if ap_match is not None:
+        dock_core = next(part for part in ap_match.groups() if part).upper()
+        dock_lookup = f"[ap:{dock_core}]"
+    else:
+        dock_lookup = dock_raw
+
+    attest_caller(required_seats=(f"program:{prog_handle}", "role:primary"), store=store, env=env)
+    preflight_room = room if room is not None else (Room.over(store) if store is not None else None)
+    _require_program_in_room(prog_handle, room=preflight_room)
+
+    # Direct live NEXUS handle and ancestry read strictly outside any Store write transaction.
+    await cache_refresh(wf)
+    prog_id, _ = await _resolve_live_ancestry(wf, prog_handle, label_name="program")
+    dock_id, dock_rows = await _resolve_live_ancestry(wf, dock_lookup, label_name="target")
+    if prog_id in set(_ancestry_ids(dock_rows)):
+        raise CutRefused(
+            "invalid_target_topology",
+            f"target {dock_lookup} ({dock_id}) equals or lies inside program root {prog_handle} ({prog_id})",
+        )
+
+    dock_to_store = dock_lookup if ap_match is not None else dock_id
+
+    opened_store = None
+    active_store = store
+    if active_store is None and room is not None:
+        room_store = getattr(room, "store", None)
+        if room_store is not None:
+            if getattr(room_store, "_mode", None) == "read_only":
+                if getattr(room_store, "path", None) is not None:
+                    opened_store = Store.open(room_store.path)
+                    active_store = opened_store
+            else:
+                active_store = room_store
+    if active_store is None:
+        opened_store = Store.open()
+        active_store = opened_store
+    try:
+        try:
+            row = set_archive_target(
+                active_store,
+                program=prog_handle,
+                dock=dock_to_store,
+                env=env,
+                now=now,
+            )
+        except StateRefused as error:
+            raise CutRefused(error.code, error.message) from None
+    finally:
+        if opened_store is not None:
+            opened_store.close()
+
+    return {
+        "program": row["program"],
+        "dock": row["dock"],
+        "dock_uuid": dock_id,
+        "set_by": row["set_by"],
+        "set_at": row["set_at"],
     }
 
 
@@ -1518,6 +1609,13 @@ def _build_export_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _build_target_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="oc.sh archive_cut target")
+    parser.add_argument("program", help="program handle [ap:CORE]")
+    parser.add_argument("dock", help="earlier-record Dock handle")
+    return parser
+
+
 def _workflowy_client():
     from oc_view import Workflowy
 
@@ -1528,7 +1626,7 @@ def _workflowy_client():
 #   id=oc-archive-cut@main,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=CLI dispatcher for explicit archive_cut (cut --pages/--handles, --move-root-to, export, offline --attest-snapshot) with dry run default, zero private flock files, zero ambient env overrides, and clean SIGTERM/SIGHUP handler restoration.,
+#   comment=CLI dispatcher for explicit archive_cut (cut --pages/--handles, target [ap:P] <Dock>, --move-root-to, export, offline --attest-snapshot) with dry run default, zero private flock files, zero ambient env overrides, and clean SIGTERM/SIGHUP handler restoration.,
 # ]
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -1538,6 +1636,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     previous = {signum: signal.signal(signum, interrupted) for signum in (signal.SIGTERM, signal.SIGHUP)}
     try:
+        if raw_argv and raw_argv[0] == "target":
+            args = _build_target_parser().parse_args(raw_argv[1:])
+
+            async def _run_target():
+                async with _workflowy_client() as wf:
+                    return await set_cut_target(wf, args.program, args.dock)
+
+            result = asyncio.run(_run_target())
+            print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+            return 0
+
         if raw_argv and raw_argv[0] == "export":
             args = _build_export_parser().parse_args(raw_argv[1:])
 

@@ -199,6 +199,81 @@ def _room_open_sessions(room: Any, program_handle: str) -> list[dict[str, Any]]:
     return list(page.get("items") or ())
 
 
+def _room_archive_target(room: Any, program_handle: str) -> tuple[str | None, str | None, str | None]:
+    """Read F8 Room.archive_target(P) fail-closed.
+
+    Returns (dock_handle, error_code, error_detail):
+    - recorded target: (dock, None, None)
+    - absent target (code == 'not_found'): (None, None, None)
+    - any other Room error or malformed payload: (None, code, detail)
+    """
+    ans = room.archive_target(program_handle)
+    if not isinstance(ans, dict):
+        return None, "archive_target_unreadable", f"Room.archive_target({program_handle}) returned non-dict"
+    if ans.get("ok") is True and not ans.get("error"):
+        data = ans.get("data")
+        dock = data.get("dock") if isinstance(data, dict) else None
+        if isinstance(dock, str) and dock.strip():
+            return dock.strip(), None, None
+        return (
+            None,
+            "archive_target_unreadable",
+            f"Room.archive_target({program_handle}) returned malformed data: {data!r}",
+        )
+    err = ans.get("error") if isinstance(ans.get("error"), dict) else {}
+    code = str(ans.get("code") or err.get("code") or "archive_target_unreadable")
+    msg = str(ans.get("message") or err.get("message") or ans)
+    if code == "not_found":
+        return None, None, None
+    return None, code, f"Room.archive_target({program_handle}): {msg}"
+
+
+def _record_created_archive_target(
+    program_handle: str,
+    dock_handle: str,
+    *,
+    store: Any = None,
+    room: Any = None,
+    environ: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Record an acknowledged created target Dock in operations.archive_targets outside NEXUS I/O."""
+    from engine.operations.store import set_archive_target
+    from engine.state import StateRefused
+    from engine.store import Store
+
+    opened_store = None
+    active_store = store
+    if active_store is None and room is not None:
+        room_store = getattr(room, "store", None)
+        if room_store is not None:
+            if getattr(room_store, "_mode", None) == "read_only":
+                if getattr(room_store, "path", None) is not None:
+                    opened_store = Store.open(room_store.path)
+                    active_store = opened_store
+            else:
+                active_store = room_store
+    if active_store is None:
+        opened_store = Store.open()
+        active_store = opened_store
+    try:
+        try:
+            return set_archive_target(
+                active_store,
+                program=program_handle,
+                dock=dock_handle,
+                attested_actor=True,
+                act="archive_target",
+                env=environ,
+                now=now,
+            )
+        except StateRefused as error:
+            raise cut.CutRefused(error.code, error.message) from None
+    finally:
+        if opened_store is not None:
+            opened_store.close()
+
+
 def _default_dev_clean(program_handle: str, *, apply: bool = False) -> dict[str, Any]:
     import oc_dev_artifacts
 
@@ -384,8 +459,11 @@ async def _plan_and_cut_open_program(
     prog_row: Mapping[str, Any],
     *,
     room: Any,
+    store: Any,
     apply: bool,
     actor: str | None,
+    environ: Mapping[str, Any] | None,
+    now_fn: Callable[[], float],
     ledger: str | Path | None,
     library_dir: str | Path | None,
     ledger_hold: dict[str, Any] | None,
@@ -559,19 +637,33 @@ async def _plan_and_cut_open_program(
         row["outcome"] = "held" if row["held_roots"] else "no_frozen_roots"
         return row
 
+    cut_dock, target_err_code, target_err_detail = _room_archive_target(room, prog_handle)
+    if target_err_code is not None:
+        row["outcome"] = "held"
+        for rid in eligible:
+            row["held_roots"].append({
+                "root": rid,
+                "reason": target_err_code,
+                "detail": target_err_detail or "",
+            })
+        return row
+    if cut_dock is not None:
+        row["target_dock"] = cut_dock
+
     if not apply:
         row["outcome"] = "would_cut"
         return row
 
-    # Cut eligible roots into recorded archive_cut_dock if present, else create one local Dock beside program root.
-    cut_dock = prog_row.get("archive_cut_dock")
+    # Cut eligible roots into Room.archive_target(P) when recorded; otherwise create one local Dock
+    # via acknowledged dock.create and record its acknowledged handle in operations.archive_targets
+    # in a short Store transaction outside NEXUS I/O.
     try:
         if cut_dock:
             cut_res = await cut_fn(
                 wf,
                 prog_handle,
                 eligible,
-                target=str(cut_dock),
+                target=cut_dock,
                 apply=True,
                 room=room,
                 ledger=ledger,
@@ -582,6 +674,28 @@ async def _plan_and_cut_open_program(
             parent_id = prog_node.get("parent_id")
             if not parent_id:
                 raise cut.CutRefused("parent_missing", f"program {prog_handle} has no parent_id for cut Dock")
+
+            recorded_target = False
+
+            def _on_target_created(new_id: str, new_ap: str | None) -> None:
+                nonlocal recorded_target
+                handle = (new_ap or new_id or "").strip()
+                if not handle:
+                    raise cut.CutRefused(
+                        "container_create_uncertain",
+                        f"cut for {prog_handle} did not acknowledge a created target Dock handle",
+                    )
+                _record_created_archive_target(
+                    prog_handle,
+                    handle,
+                    store=store,
+                    room=room,
+                    environ=environ,
+                    now=float(now_fn()),
+                )
+                row["target_dock"] = handle
+                recorded_target = True
+
             cut_res = await cut_fn(
                 wf,
                 prog_handle,
@@ -593,9 +707,19 @@ async def _plan_and_cut_open_program(
                 room=room,
                 ledger=ledger,
                 actor=actor,
+                on_target_created=_on_target_created,
             )
+            if not recorded_target:
+                ack_dock = cut_res.get("dock")
+                ack_ap = cut_res.get("dock_ap")
+                if not isinstance(ack_ap, str) or not ack_ap.strip():
+                    ack_ap = None
+                if not isinstance(ack_dock, str) or not ack_dock.strip():
+                    ack_dock = ""
+                _on_target_created(ack_dock, ack_ap)
+
         row["moved_roots"] = list(cut_res.get("moved") or ())
-        dock_id = cut_res.get("dock")
+        dock_id = cut_res.get("dock") or cut_dock
         if dock_id and row["moved_roots"]:
             exp_res = await export_cut_fn(
                 wf,
@@ -611,8 +735,9 @@ async def _plan_and_cut_open_program(
             row["outcome"] = "cut"
     except (cut.CutRefused, oc_freeze.ArchiveRefused) as error:
         row["outcome"] = "held"
+        reason = getattr(error, "code", None) or "refused_delete"
         for rid in eligible:
-            row["held_roots"].append({"root": rid, "reason": "refused_delete", "detail": str(error)[:200]})
+            row["held_roots"].append({"root": rid, "reason": str(reason), "detail": str(error)[:200]})
     return row
 
 
@@ -620,7 +745,7 @@ async def _plan_and_cut_open_program(
 #   id=oc-archive-daily@run_daily,
 #   slice_labels=opc-archive,opc-trim,
 #   kind=ast,
-#   comment=Execute one daily archive step (open-program cuts -> due sealed archives reading archive_sealed_after_days[kind] from config/archive.toml at the act with zero code defaults and holding unrecorded/malformed kinds -> direct oc_dev_artifacts.clean propagation -> one Mail.send receipt to role:inbox -> filename-order report retention).,
+#   comment=Execute one daily archive step (open-program cuts using F8 Room.archive_target(P) and recording newly created acknowledged Docks via attested set_archive_target outside NEXUS I/O -> due sealed archives reading archive_sealed_after_days[kind] from config/archive.toml at the act with zero code defaults and holding unrecorded/malformed kinds -> direct oc_dev_artifacts.clean propagation -> one Mail.send receipt to role:inbox -> filename-order report retention).,
 # ]
 async def run_daily(
     wf: Any,
@@ -705,8 +830,11 @@ async def run_daily(
                 wf,
                 prow,
                 room=active_room,
+                store=store,
                 apply=apply,
                 actor=actor,
+                environ=environ,
+                now_fn=now_fn,
                 ledger=ledger,
                 library_dir=library_dir,
                 ledger_hold=ledger_hold,

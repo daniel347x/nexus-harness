@@ -832,7 +832,7 @@ def renew_backup_deadline(
 #   id=engine.operations.store@set_archive_target,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=Records a program's earlier-record Dock handle in operations.archive_targets for a caller holding program:<P> or role:primary after verifying program existence through Room.,
+#   comment=Records a program's earlier-record Dock handle in operations.archive_targets for a caller holding program:<P> or role:primary (or a kernel-attested non-session unit with the declared act) after verifying program existence through Room.,
 # ]
 def set_archive_target(
     store: Store,
@@ -840,23 +840,31 @@ def set_archive_target(
     program: str,
     dock: str,
     caller: str | None = None,
+    attested_actor: bool = False,
+    act: str | None = None,
     env: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Record or update `archive_targets` for `program` (`program:<P>` holder or `role:primary`)."""
+    """Record or update `archive_targets` for `program` (`program:<P>` holder, `role:primary`, or attested unit)."""
     pid = _require_ap_id(program)
     dock_val = _require_non_empty_str(dock, "dock")
+    if not isinstance(attested_actor, bool):
+        raise StateRefused("invalid_argument", f"attested_actor must be bool, got {attested_actor!r}")
     ts = _require_finite_ts(now)
     with store.write("operations") as tx:
-        caller_id = str(sessions.check_caller(tx, caller, env)["id"])
-        if not (
-            sessions.holds(tx, caller_id, f"program:{pid}")
-            or sessions.holds(tx, caller_id, "role:primary")
-        ):
-            raise StateRefused(
-                "no_authority",
-                f"caller {caller_id!r} holds neither program:{pid} nor role:primary",
-            )
+        if attested_actor:
+            eff_act = _require_non_empty_str(act, "act")
+            caller_id = _attest_unit_with_act(env, act=eff_act)
+        else:
+            caller_id = str(sessions.check_caller(tx, caller, env)["id"])
+            if not (
+                sessions.holds(tx, caller_id, f"program:{pid}")
+                or sessions.holds(tx, caller_id, "role:primary")
+            ):
+                raise StateRefused(
+                    "no_authority",
+                    f"caller {caller_id!r} holds neither program:{pid} nor role:primary",
+                )
         _require_program_exists(store, tx, pid)
         row = tx.execute(
             """INSERT INTO archive_targets (program, dock, set_by, set_at)
