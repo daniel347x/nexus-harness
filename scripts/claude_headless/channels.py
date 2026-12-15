@@ -1,10 +1,15 @@
-"""Kernel-held native stdio, protocol 1. No subprocess transport, output writer or poll per session.
+"""Kernel-held native stdio channels (FIFO-only, zero-buffered stdin, I-9 OS process reads).
 
-spawn/attach are synchronous, including when reconstruction has no running loop. NativeSession.start
-activates pidfd observation; its writer awaits connect() before using stdin. The host owns the single
-tail_tick task. Local descriptor closure never ends a native session.
+Protocol 1 (``channels: 1``) owns ``stdin.fifo``, ``stdout.bin`` and ``stderr.bin`` per generation.
+``spawn`` and ``attach`` are synchronous; ``Input.connect`` sets ``set_write_buffer_limits(high=0, low=0)``
+so ``drain()`` returns only once every byte of a frame has left Python's buffer into the kernel pipe.
+Process liveness uses strictly ``engine.state.process.{read_process, capture_witness}`` and
+``close_task.open_verified_pidfd`` — never collapsing ``"not known"`` into ``"gone"``.
 """
+from __future__ import annotations
+
 import asyncio
+from collections.abc import Callable
 import errno
 import fcntl
 import os
@@ -12,33 +17,64 @@ from pathlib import Path
 import signal
 import stat
 import subprocess
-import time
+import sys
+from typing import Any
 
+_SCRIPTS = str(Path(__file__).resolve().parents[1])
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+
+from engine.state.process import BOOT_ID_PATH, PROC, capture_witness, read_process
+from .errors import coded
 from .store import sync_directory
 
-TAIL_SECONDS = .05
+TAIL_SECONDS = 0.05
 FIFO_BYTES = 1024 * 1024
 
 
 class SetupError(OSError):
-    """Channel preparation failed BEFORE Popen: the caller may take the pipe lane."""
+    """FIFO/channel preparation failed before spawn; refuses by name with no pipe-lane fallback."""
 
 
 class ShortFile(OSError):
-    """A channel is shorter than its committed checkpoint. Never parse a replacement prefix."""
+    """A channel file is shorter than its committed read_offset. Never parse a replacement prefix."""
 
 
-class SpaceExhausted(OSError):
-    """The root tick observed zero available bytes; distinguish its automatic release after a host gap."""
+class ProcessNotKnownError(RuntimeError):
+    """OS process liveness returned 'not known'; never collapsed into 'gone'."""
+
+    def __init__(self, message: str = "process state is not known") -> None:
+        super().__init__(message)
+        coded(self, "process_not_known")
+
+
+def _witness_fields(proof: Any) -> tuple[Any, Any, Any]:
+    if not isinstance(proof, dict):
+        return (None, None, None)
+    pid = proof.get("pid")
+    pid_start = proof.get("pid_start")
+    boot_id = proof.get("boot_id")
+    return (pid, pid_start, boot_id)
+
+
+def _check_proof(
+    proof: Any,
+    *,
+    proc: Path = PROC,
+    boot_id_path: Path = BOOT_ID_PATH,
+) -> str:
+    pid, pid_start, boot_id = _witness_fields(proof)
+    return read_process(pid, pid_start, boot_id, proc=proc, boot_id_path=boot_id_path)
 
 
 class WriteProtocol(asyncio.streams.FlowControlMixin):
-    """StreamWriter's normal flow control plus the close waiter FlowControlMixin lacks."""
-    def __init__(self):
-        super().__init__()
-        self.closed = asyncio.get_running_loop().create_future()
+    """StreamWriter flow control plus the close waiter FlowControlMixin lacks."""
 
-    def connection_lost(self, exc):
+    def __init__(self) -> None:
+        super().__init__()
+        self.closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    def connection_lost(self, exc: BaseException | None) -> None:
         super().connection_lost(exc)
         if not self.closed.done():
             if exc is None:
@@ -46,103 +82,95 @@ class WriteProtocol(asyncio.streams.FlowControlMixin):
             else:
                 self.closed.set_exception(exc)
 
-    def _get_close_waiter(self, stream):
+    def _get_close_waiter(self, stream: Any) -> asyncio.Future[None]:
         return self.closed
 
 
 class Input:
-    """Deferred connection; a recorded native channel is rechecked before installing its writer."""
-    def __init__(self, path):
-        self.path, self.writer, self.closed = path, None, False
+    """Deferred zero-buffered FIFO writer: drain() returns only once every byte is in the kernel pipe."""
 
-    async def connect(self):
+    def __init__(self, path: str | os.PathLike[str]) -> None:
+        self.path = Path(path)
+        self.writer: asyncio.StreamWriter | None = None
+        self.closed = False
+        self.identity: dict[str, int] | None = None
+
+    async def connect(self) -> None:
         if self.writer is not None or self.closed:
             return
         loop = asyncio.get_running_loop()
         fd = os.open(self.path, os.O_WRONLY | os.O_NONBLOCK)
-        if getattr(self, 'identity', None) is not None and not _same_file(os.fstat(fd), self.identity):
+        if self.identity is not None and not _same_file(os.fstat(fd), self.identity):
             os.close(fd)
-            raise ValueError('native input channel changed before writer connection')
-        pipe = os.fdopen(fd, 'wb', buffering=0)
+            raise ValueError("native input channel changed before writer connection")
+        pipe = os.fdopen(fd, "wb", buffering=0)
         try:
             transport, protocol = await loop.connect_write_pipe(WriteProtocol, pipe)
         except BaseException:
             pipe.close()
             raise
+        # U3-P3: zero write-buffer limits ensure drain() returns only once every byte leaves Python into the pipe.
+        transport.set_write_buffer_limits(high=0, low=0)
         self.writer = asyncio.StreamWriter(transport, protocol, None, loop)
         if self.closed:
             self.writer.close()
 
-    def write(self, data):
+    def write(self, data: bytes) -> None:
         if self.closed or self.writer is None:
-            raise BrokenPipeError('native input is closed')
+            raise BrokenPipeError("native input is closed")
         self.writer.write(data)
 
-    async def drain(self):
+    async def drain(self) -> None:
         if self.writer is None:
             if self.closed:
-                raise BrokenPipeError('native input is closed')
+                raise BrokenPipeError("native input is closed")
             return
         await self.writer.drain()
 
-    def close(self):
+    def close(self) -> None:
         self.closed = True
         if self.writer is not None:
             self.writer.close()
 
-    async def wait_closed(self):
+    async def wait_closed(self) -> None:
         if self.writer is not None:
             await self.writer.wait_closed()
 
 
 class Reader:
-    """pread cursor woken by the host's shared tick, never file EOF while the CLI lives."""
-    def __init__(self, process, path, offset):
-        self.process, self.path = process, Path(path)
-        self.fd = os.open(path, os.O_RDONLY)
-        self.offset = self.checkpoint = offset
-        self.last_offset = offset
-        self.revision = 0
-        # Bytes already written when this reader starts (adoption) or rewinds are read late: their read
-        # time is not their own, so call timings skip them. Only that diagnostic reads this.
-        try:
-            self.backlog_end = self.size()
-        except OSError:
-            self.backlog_end = float('inf')
-        self.wake = asyncio.Event()
-        self.error = None
-        self.yield_read = False
-        # Line R2 (contract [ap:GVRRGJ] R2.4, relaxed by clarification 105): under group sync a channel file is read as
-        # inline reads it, but retained() makes no sync: the Syncer syncs a session's channel files at the barrier
-        # before anything decided from them is acknowledged. syncer.attach installs Reader.sync_gate, and the gate this
-        # reader's at_end(reader, size): the read has caught up with the file, so the Syncer wakes it at its next
-        # growth (the tail). None (inline, or a file no group-mode host watches, such as the stdio probe's): retained()
-        # syncs and tail_tick wakes, as today.
-        self.at_end = None
-        gate = getattr(Reader, 'sync_gate', None)
-        if gate is not None:
-            gate(self)
+    """pread cursor woken by the host's shared tail_tick, never file EOF while the child lives."""
 
-    def size(self):
+    def __init__(self, process: "Process", path: str | os.PathLike[str], offset: int) -> None:
+        self.process = process
+        self.path = Path(path)
+        self.fd: int | None = os.open(self.path, os.O_RDONLY)
+        self.offset = self.checkpoint = int(offset)
+        self.last_offset = int(offset)
+        self.revision = 0
+        self.wake = asyncio.Event()
+        self.error: OSError | None = None
+        self.yield_read = False
+
+    def size(self) -> int:
         return os.fstat(self.fd).st_size if self.fd is not None else self.path.stat().st_size
 
-    def tick(self):
+    def tick(self) -> None:
         if self.fd is None or self.process.paused:
             return
         try:
             size = self.size()
             if size < self.checkpoint:
-                raise ShortFile('channel shorter than committed stream end')
+                raise ShortFile("channel shorter than committed read_offset")
             if size > self.offset or self.process.returncode is not None:
                 self.wake.set()
         except OSError as error:
             self.error = error
             self.wake.set()
 
-    async def read(self, n):
+    async def read(self, n: int) -> bytes:
         if self.yield_read:
             self.yield_read = False
-            await asyncio.sleep(0)  # fairness between committed reads, never an idle poll
+            await asyncio.sleep(0)
         while True:
             self.wake.clear()
             if not self.process.paused:
@@ -150,10 +178,10 @@ class Reader:
                     error, self.error = self.error, None
                     raise error
                 if self.fd is None:
-                    return b''
+                    return b""
                 size = self.size()
                 if size < self.checkpoint:
-                    raise ShortFile('channel shorter than committed stream end')
+                    raise ShortFile("channel shorter than committed read_offset")
                 data = os.pread(self.fd, n, self.offset)
                 if data:
                     self.last_offset = self.offset
@@ -161,181 +189,233 @@ class Reader:
                     self.yield_read = True
                     return data
                 if self.process.returncode is not None:
-                    return b''  # after a proved exit the file's length is final
-                if self.at_end is not None:
-                    self.at_end(self, size)  # group sync: caught up; the Syncer wakes this reader at the next growth
+                    return b""
             await self.wake.wait()
-            if self.at_end is not None:
-                # Group sync (line R2, clarification 132(2)(a)): when this read resumed. A control frame's wake puts
-                # this task first in the loop's queue; its next catch-up tells the Syncer how long the crossing took.
-                self.resumed_at = asyncio.get_running_loop().time()
 
-    def retained(self):
-        # Native writes own growth; sync those bytes, never append them a second time. Under group sync the Syncer
-        # syncs them at the barrier before anything decided from them is acknowledged: nothing to sync here.
-        if self.at_end is None:
+    def retained(self) -> int:
+        if self.fd is not None:
             os.fsync(self.fd)
         return self.last_offset
 
-    def reset(self, offset):
+    def reset(self, offset: int) -> None:
         size = self.size()
         if size < offset:
-            raise ShortFile('channel shorter than committed stream end')
-        self.backlog_end = size
-        self.offset = self.checkpoint = offset
+            raise ShortFile("channel shorter than committed read_offset")
+        self.offset = self.checkpoint = int(offset)
         self.revision += 1
         self.error = None
         self.wake.set()
 
-    def at_size(self):
+    def at_size(self) -> bool:
         return self.offset == self.size()
 
 
 # @beacon[
-#   id=opc@channels.Process,
+#   id=opc-channels@Process,
 #   slice_labels=opc-basic,opc-claude-restart,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=NativeSession-compatible FIFO/file seam: pidfd wakes exit once without idle polls and waitpid reaps only our child; attach preserves unknown codes, readers end after proved exit, and end_input journals one end_session through the owning session.,
+#   comment=FIFO/file process seam using verified pidfd exit notification and I-9 read_process without collapsing not known into gone; stdin uses zero-buffered Input and terminate uses pidfd_send_signal.,
 # ]
 class Process:
-    def __init__(self, pid, run_dir, proof, *, popen=None, stdout_offset=0, stderr_offset=0):
-        self.pid, self.proof, self.popen = pid, proof, popen
-        self.returncode = None
+    """FIFO-backed child handle with verified pidfd exit observation and I-9 liveness checks."""
+
+    def __init__(
+        self,
+        pid: int | None,
+        run_dir: str | os.PathLike[str],
+        proof: dict[str, Any] | None,
+        *,
+        popen: subprocess.Popen | None = None,
+        stdout_offset: int = 0,
+        stderr_offset: int = 0,
+        proc: Path = PROC,
+        boot_id_path: Path = BOOT_ID_PATH,
+    ) -> None:
+        self.pid = pid
+        self.proof = proof
+        self.popen = popen
+        self.proc = Path(proc)
+        self.boot_id_path = Path(boot_id_path)
+        self.returncode: int | None = None
         self.exit_code_unknown = False
         self.gone = asyncio.Event()
-        self.pidfd, self.loop = None, None
+        self.pidfd: int | None = None
+        self.loop: asyncio.AbstractEventLoop | None = None
         self.paused = False
-        self.stdin = Input(Path(run_dir) / 'stdin.fifo')
-        self.stdout = Reader(self, Path(run_dir) / 'stdout.bin', stdout_offset)
+        self.channel_identity: dict[str, dict[str, int]] | None = None
+        self.run_scope: str | None = None
+        self.stdin = Input(Path(run_dir) / "stdin.fifo")
+        self.stdout = Reader(self, Path(run_dir) / "stdout.bin", stdout_offset)
         try:
-            self.stderr = Reader(self, Path(run_dir) / 'stderr.bin', stderr_offset)
+            self.stderr = Reader(self, Path(run_dir) / "stderr.bin", stderr_offset)
         except BaseException:
-            os.close(self.stdout.fd)
+            if self.stdout.fd is not None:
+                os.close(self.stdout.fd)
+                self.stdout.fd = None
             raise
-        self.on_end_input = None
-        self.end_request = None
 
-    def start(self):
+    def start(self) -> None:
         if self.loop is not None:
             return
         self.loop = asyncio.get_running_loop()
         if self.returncode is not None:
+            return
+        if self.popen is None and self.proof is not None:
+            from . import close_task
+
+            pid, pid_start, boot_id = _witness_fields(self.proof)
+            state, fd = close_task.open_verified_pidfd(
+                pid,
+                pid_start,
+                boot_id,
+                proc=self.proc,
+                boot_id_path=self.boot_id_path,
+            )
+            if state == "not_known":
+                raise ProcessNotKnownError(f"cannot verify pidfd for pid={pid!r}: process state not known")
+            if state == "gone" or fd is None:
+                self.returncode = 0
+                self.exit_code_unknown = True
+                self.gone.set()
+                self.stdin.close()
+                self.stdout.wake.set()
+                self.stderr.wake.set()
+                return
+            self.pidfd = fd
+            self.loop.add_reader(self.pidfd, self._exited)
+            return
+        if self.pid is None:
+            self._exited()
             return
         try:
             self.pidfd = os.pidfd_open(self.pid)
         except ProcessLookupError:
             self._exited()
         else:
-            from .host import witness
-            if self.popen is None and self.proof is not None and witness(self.pid) != self.proof:
-                os.close(self.pidfd)
-                self.pidfd = None
-                self.returncode, self.exit_code_unknown = 0, True
-                self.gone.set()
-                self.stdin.close()
-                self.stdout.wake.set()
-                self.stderr.wake.set()
-            else:
-                self.loop.add_reader(self.pidfd, self._exited)
+            self.loop.add_reader(self.pidfd, self._exited)
 
-    def _exited(self):
-        if self.pidfd is not None:
+    def _exited(self) -> None:
+        if self.pidfd is not None and self.loop is not None:
             self.loop.remove_reader(self.pidfd)
             os.close(self.pidfd)
             self.pidfd = None
-        try:
-            pid, status = os.waitpid(self.pid, os.WNOHANG)
-        except ChildProcessError:
-            self.returncode, self.exit_code_unknown = 0, True
+        if self.pid is None:
+            self.returncode = 0
+            self.exit_code_unknown = True
         else:
-            if not pid:
-                return  # only used after pidfd readiness or ESRCH
-            self.returncode = os.waitstatus_to_exitcode(status)
-            if self.popen is not None:
-                self.popen.returncode = self.returncode  # no Popen poll/wait reaper beside pidfd
+            try:
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+            except ChildProcessError:
+                self.returncode = 0
+                self.exit_code_unknown = True
+            else:
+                if not pid:
+                    return
+                self.returncode = os.waitstatus_to_exitcode(status)
+                if self.popen is not None:
+                    self.popen.returncode = self.returncode
         self.stdout.wake.set()
         self.stderr.wake.set()
         self.gone.set()
 
-    async def wait(self):
+    async def wait(self) -> int:
         if self.returncode is None:
-            await self.gone.wait()  # pidfd notification, no per-session exit poll
-        return self.returncode
+            await self.gone.wait()
+        return 0 if self.returncode is None else self.returncode
 
-    async def connect(self):
+    async def connect(self) -> None:
         if self.returncode is None:
             try:
                 await self.stdin.connect()
             except OSError as error:
                 if error.errno not in (errno.ENXIO, errno.ENOENT):
                     raise
-                from .host import witness
-                if witness(self.pid) == self.proof:
+                state = _check_proof(self.proof, proc=self.proc, boot_id_path=self.boot_id_path)
+                if state != "gone":
                     raise
                 self.stdin.close()
         else:
             self.stdin.close()
 
-    def terminate(self):
-        from .host import witness
-        if self.returncode is None and self.proof is not None and witness(self.pid) == self.proof:
-            os.kill(self.pid, signal.SIGTERM)
+    def terminate(self) -> None:
+        if self.returncode is not None or self.proof is None:
+            return
+        from . import close_task
 
-    def end_input(self):
-        if self.end_request is None:
-            self.end_request = self.on_end_input()
-        return self.end_request
+        pid, pid_start, boot_id = _witness_fields(self.proof)
+        state, fd = close_task.open_verified_pidfd(
+            pid,
+            pid_start,
+            boot_id,
+            proc=self.proc,
+            boot_id_path=self.boot_id_path,
+        )
+        if state == "alive" and fd is not None:
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            finally:
+                os.close(fd)
 
-    def pause(self):
+    def pause(self) -> None:
         self.paused = True
 
-    def close_readers(self):
+    def close_readers(self) -> None:
         for reader in (self.stdout, self.stderr):
             if reader.fd is not None:
                 os.close(reader.fd)
                 reader.fd = None
 
-    def resume(self, stdout_offset, stderr_offset):
-        # Validate both before releasing either reader.
+    def resume(self, stdout_offset: int, stderr_offset: int) -> None:
         if self.stdout.size() < stdout_offset or self.stderr.size() < stderr_offset:
-            raise ShortFile('channel shorter than committed stream end')
+            raise ShortFile("channel shorter than committed read_offset")
         self.stdout.reset(stdout_offset)
         self.stderr.reset(stderr_offset)
         self.paused = False
 
 
-def stream_end(store, sid, generation, stream):
-    """Direct committed checkpoint; an absent stream has not advanced."""
-    row = store.db.execute('SELECT end FROM stream_ends WHERE sid=? AND generation=? AND stream=?',
-                          (sid, generation, stream)).fetchone()
-    return row[0] if row is not None else 0
+def _identity(value: os.stat_result, flags: int) -> dict[str, int]:
+    return {
+        "device": value.st_dev,
+        "inode": value.st_ino,
+        "mode": value.st_mode,
+        "flags": flags & ~os.O_CLOEXEC,
+    }
+
+
+def _same_file(value: os.stat_result, identity: dict[str, int]) -> bool:
+    return (value.st_dev, value.st_ino, value.st_mode) == (
+        identity["device"],
+        identity["inode"],
+        identity["mode"],
+    )
 
 
 # @beacon[
-#   id=opc@channels.spawn,
+#   id=opc-channels@spawn,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Prepare private FIFO and append files and capture their exact descriptor identities before plain Popen with O_RDWR stdin and inherited UUID lock; only pre-spawn setup errors permit pipe fallback. Group sync retains the launch part timings.,
+#   comment=FIFO-only channel preparation and child spawn capturing whole I-9 process witness via capture_witness; raises SetupError on channel setup failure with zero pipe-lane fallback and supports an optional scoped spawner callable.,
 # ]
-def spawn(argv, *, run_dir, cwd, env, lock_fd, timing=None):
-    """Capture channel device, inode, mode and status flags from the actual spawn descriptors.
-
-    ``timing`` (line R2, clarification 134(2)(iii); ``Host.launch`` passes one under group sync only): a dict that
-    gets each part's wall time in milliseconds, ``setup`` (the FIFO and the two append files), ``sync_dir`` (their
-    directory's sync), ``readers``, ``popen`` and ``witness``, so the launch's spawn step can be split by part."""
-    run_dir = Path(run_dir)
-    fds = []
-    mark = [time.monotonic()] if timing is not None else None
-
-    def lap(part):
-        if mark is not None:
-            now = time.monotonic()
-            timing[part] = (now - mark[0]) * 1000
-            mark[0] = now
+def spawn(
+    argv: list[str],
+    *,
+    run_dir: str | os.PathLike[str],
+    cwd: str | os.PathLike[str],
+    env: dict[str, str],
+    lock_fd: int | None = None,
+    spawner: Callable[..., Any] | None = None,
+    proc: Path = PROC,
+    boot_id_path: Path = BOOT_ID_PATH,
+) -> Process:
+    """Prepare private FIFO/append channels, spawn child with close_fds=True, and capture whole I-9 witness."""
+    run_path = Path(run_dir)
+    fds: list[int] = []
     try:
         try:
-            os.mkfifo(run_dir / 'stdin.fifo', 0o600)
-            fds.append(os.open(run_dir / 'stdin.fifo', os.O_RDWR))
+            os.mkfifo(run_path / "stdin.fifo", 0o600)
+            fds.append(os.open(run_path / "stdin.fifo", os.O_RDWR))
             size = FIFO_BYTES
             while size > fcntl.fcntl(fds[0], fcntl.F_GETPIPE_SZ):
                 try:
@@ -344,192 +424,227 @@ def spawn(argv, *, run_dir, cwd, env, lock_fd, timing=None):
                 except OSError as error:
                     if error.errno not in (errno.EPERM, errno.EINVAL, errno.ENOMEM):
                         raise
-                    size //= 2  # best capacity the kernel permits; no minimum or frame cap
-            for name in ('stdout.bin', 'stderr.bin'):
-                fds.append(os.open(run_dir / name, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600))
-            lap('setup')
-            sync_directory(run_dir)
-            lap('sync_dir')
-            # Open readers before Popen too: a failure here is still eligible for pipe fallback.
-            process = Process(0, run_dir, None)
+                    size //= 2
+            for name in ("stdout.bin", "stderr.bin"):
+                fds.append(os.open(run_path / name, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600))
+            sync_directory(run_path)
+            process = Process(0, run_path, None, proc=proc, boot_id_path=boot_id_path)
             process.channel_identity = {
                 name: _identity(os.fstat(fd), fcntl.fcntl(fd, fcntl.F_GETFL))
-                for name, fd in zip(('stdin', 'stdout', 'stderr'), fds)}
-            lap('readers')
+                for name, fd in zip(("stdin", "stdout", "stderr"), fds)
+            }
         except OSError as error:
             raise SetupError(*error.args) from error
+
+        pass_fds = (lock_fd,) if lock_fd is not None else ()
+        run_scope: str | None = None
         try:
-            child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=fds[0], stdout=fds[1], stderr=fds[2],
-                                     start_new_session=True, pass_fds=(lock_fd,))
+            if spawner is not None:
+                spawned = spawner(
+                    argv,
+                    cwd=cwd,
+                    env=env,
+                    stdin=fds[0],
+                    stdout=fds[1],
+                    stderr=fds[2],
+                    pass_fds=pass_fds,
+                )
+                if isinstance(spawned, tuple) and len(spawned) == 2:
+                    child, run_scope = spawned
+                else:
+                    child = spawned
+            else:
+                child = subprocess.Popen(
+                    argv,
+                    cwd=cwd,
+                    env=env,
+                    stdin=fds[0],
+                    stdout=fds[1],
+                    stderr=fds[2],
+                    start_new_session=True,
+                    close_fds=True,
+                    pass_fds=pass_fds,
+                )
         except BaseException:
-            os.close(process.stdout.fd)
-            os.close(process.stderr.fd)
+            process.close_readers()
             raise
-        lap('popen')
-        process.pid, process.popen = child.pid, child
-        from .host import witness
-        process.proof = witness(child.pid)
-        lap('witness')
+
+        process.pid = child.pid
+        process.popen = child
+        process.run_scope = run_scope
+        process.proof = capture_witness(child.pid, proc=proc, boot_id_path=boot_id_path)
         return process
     finally:
         for fd in fds:
             os.close(fd)
 
 
-async def spawn_pipes(argv, *, run_dir, cwd, env, lock_fd):
-    """The existing host's ordinary-pipe fallback, with the same cwd and owner lock.
-
-    Antigravity's bounded fresh-worker route uses this after its recorded FIFO
-    check: session/close acknowledged but did not end its O_RDWR FIFO frontend.
-    This lane deliberately promises no warm native adoption.
-    """
-    return await asyncio.create_subprocess_exec(
-        *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        start_new_session=True, pass_fds=(lock_fd,))
-
-
-def _identity(value, flags):
-    # FD_CLOEXEC may change on dup without changing the underlying channel or its
-    # open status flags. /proc/fdinfo includes it; F_GETFL does not.
-    return {'device': value.st_dev, 'inode': value.st_ino, 'mode': value.st_mode,
-            'flags': flags & ~os.O_CLOEXEC}
-
-
-def _same_file(value, identity):
-    return (value.st_dev, value.st_ino, value.st_mode) == (
-        identity['device'], identity['inode'], identity['mode'])
-
-
 # @beacon[
-#   id=opc@channels._retained_fds,
+#   id=opc-channels@_retained_fds,
 #   slice_labels=opc-claude-restart,
 #   kind=ast,
-#   comment=Match each recorded ACP channel to exactly one current descriptor in its witnessed frontend by device inode mode and open status flags; redirected log descriptors are not ACP channels. Reads only proc metadata and refuses missing or ambiguous matches.,
+#   comment=Match each recorded channel to exactly one current descriptor in its witnessed process by device, inode, mode and open status flags; reads only proc metadata and refuses missing or ambiguous matches.,
 # ]
-def _retained_fds(pid, run_dir, identity):
-    """Find unique live descriptors for the recorded channels, never paths or fd numbers alone."""
-    names = ('stdin', 'stdout', 'stderr')
+def _retained_fds(
+    pid: int,
+    run_dir: Path,
+    identity: dict[str, Any],
+    *,
+    proc: Path = PROC,
+) -> dict[str, int]:
+    """Find unique live descriptors for recorded channels by device/inode/mode/flags."""
+    names = ("stdin", "stdout", "stderr")
     if not isinstance(identity, dict) or set(identity) != set(names):
-        raise ValueError('recorded native channel identities are unavailable')
-    for name, filename in zip(names, ('stdin.fifo', 'stdout.bin', 'stderr.bin')):
+        raise ValueError("recorded native channel identities are unavailable")
+    for name, filename in zip(names, ("stdin.fifo", "stdout.bin", "stderr.bin")):
         expected = identity[name]
-        if (not isinstance(expected, dict) or set(expected) != {'device', 'inode', 'mode', 'flags'} or
-                any(type(value) is not int or value < 0 for value in expected.values())):
-            raise ValueError('invalid recorded native channel identity: ' + name)
+        if (
+            not isinstance(expected, dict)
+            or set(expected) != {"device", "inode", "mode", "flags"}
+            or any(type(value) is not int or value < 0 for value in expected.values())
+        ):
+            raise ValueError("invalid recorded native channel identity: " + name)
         if not _same_file((run_dir / filename).stat(), expected):
-            raise ValueError('recorded native channel identity differs: ' + name)
-        if name == 'stdin':
-            valid = stat.S_ISFIFO(expected['mode']) and expected['flags'] & os.O_ACCMODE == os.O_RDWR
+            raise ValueError("recorded native channel identity differs: " + name)
+        if name == "stdin":
+            valid = stat.S_ISFIFO(expected["mode"]) and expected["flags"] & os.O_ACCMODE == os.O_RDWR
         else:
-            valid = (stat.S_ISREG(expected['mode']) and
-                     expected['flags'] & os.O_ACCMODE in (os.O_WRONLY, os.O_RDWR) and
-                     expected['flags'] & os.O_APPEND)
+            valid = (
+                stat.S_ISREG(expected["mode"])
+                and expected["flags"] & os.O_ACCMODE in (os.O_WRONLY, os.O_RDWR)
+                and bool(expected["flags"] & os.O_APPEND)
+            )
         if not valid:
-            raise ValueError('recorded native channel type or flags differ: ' + name)
-    matches = {name: [] for name in names}
-    for path in (Path('/proc') / str(pid) / 'fd').iterdir():
+            raise ValueError("recorded native channel type or flags differ: " + name)
+    matches: dict[str, list[int]] = {name: [] for name in names}
+    proc_dir = Path(proc) / str(pid)
+    for path in (proc_dir / "fd").iterdir():
         try:
             value = path.stat()
-            # Skip unrelated sockets/files without reading their metadata.
             candidates = [name for name in names if _same_file(value, identity[name])]
             if not candidates:
                 continue
-            info = (Path('/proc') / str(pid) / 'fdinfo' / path.name).read_text()
-            flags = int(next(line.split()[1] for line in info.splitlines() if line.startswith('flags:')), 8)
+            info = (proc_dir / "fdinfo" / path.name).read_text(encoding="utf-8", errors="replace")
+            flags = int(next(line.split()[1] for line in info.splitlines() if line.startswith("flags:")), 8)
             current = _identity(path.stat(), flags)
             for name in candidates:
                 if current == identity[name]:
                     matches[name].append(int(path.name))
         except FileNotFoundError:
-            continue  # An unrelated transient native descriptor can close during this walk.
+            continue
     for name, fds in matches.items():
         if len(fds) != 1:
-            raise ValueError('native channel descriptor match is missing or ambiguous: ' + name)
+            raise ValueError("native channel descriptor match is missing or ambiguous: " + name)
     return {name: fds[0] for name, fds in matches.items()}
 
 
 # @beacon[
-#   id=opc@channels.attach,
+#   id=opc-channels@attach,
 #   slice_labels=opc-basic,opc-claude-restart,opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Attach the exact live process and channels at committed offsets. Claude protocol 1 retains fd 0/1/2 checks; an ACP recorded identity requires one current descriptor per exact device/inode/mode/status-flags tuple even after stdio log redirection. No missing or ambiguous match installs a writer.,
+#   comment=Attach a generation's FIFO/append channels at committed read_offset using I-9 read_process; raises ProcessNotKnownError when OS liveness returns not known and never collapses not known into gone.,
 # ]
-def attach(pid, *, run_dir, proof, stdout_offset=0, stderr_offset=0, identity=None):
-    """Verify current kernel facts, not stored equality; recorded ACP aliases may relocate stdio."""
-    from .host import witness
-    run_dir = Path(run_dir)
-    alive = witness(pid)
-    if alive is not None:
-        if alive != proof:
-            raise ValueError('native process witness differs')
+def attach(
+    pid: int | None,
+    *,
+    run_dir: str | os.PathLike[str],
+    proof: dict[str, Any] | None,
+    stdout_offset: int = 0,
+    stderr_offset: int = 0,
+    identity: dict[str, Any] | None = None,
+    proc: Path = PROC,
+    boot_id_path: Path = BOOT_ID_PATH,
+) -> Process:
+    """Verify live process identity via I-9 read_process and attach FIFO/append channels at committed offsets."""
+    run_path = Path(run_dir)
+    proc_root = Path(proc)
+    boot_path = Path(boot_id_path)
+
+    if pid is None:
+        state = "gone"
+    else:
+        _, pid_start, boot_id = _witness_fields(proof)
+        state = read_process(pid, pid_start, boot_id, proc=proc_root, boot_id_path=boot_path)
+        if state == "not known":
+            raise ProcessNotKnownError(f"process {pid} liveness is not known; never collapsed into gone")
+
+    if state == "alive":
+        assert pid is not None
         if identity is not None:
-            _retained_fds(pid, run_dir, identity)
+            _retained_fds(pid, run_path, identity, proc=proc_root)
         else:
-            # Existing Claude protocol 1 and older ACP records keep their exact
-            # original read rule. No missing identity enables alias discovery.
-            for fd, name in enumerate(('stdin.fifo', 'stdout.bin', 'stderr.bin')):
-                actual, expected = os.stat(f'/proc/{pid}/fd/{fd}'), (run_dir / name).stat()
+            for fd, name in enumerate(("stdin.fifo", "stdout.bin", "stderr.bin")):
+                actual = os.stat(proc_root / str(pid) / "fd" / str(fd))
+                expected = (run_path / name).stat()
                 if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
-                    raise ValueError('native channel identity differs')
+                    raise ValueError("native channel identity differs")
                 if not (stat.S_ISFIFO(expected.st_mode) if fd == 0 else stat.S_ISREG(expected.st_mode)):
-                    raise ValueError('native channel type differs')
-        if witness(pid) != proof:
-            raise ValueError('native process changed during channel check')
-    if (run_dir / 'stdout.bin').stat().st_size < stdout_offset or (
-            run_dir / 'stderr.bin').stat().st_size < stderr_offset:
-        raise ShortFile('channel shorter than committed stream end')
-    process = Process(pid, run_dir, proof, stdout_offset=stdout_offset, stderr_offset=stderr_offset)
+                    raise ValueError("native channel type differs")
+        _, pid_start, boot_id = _witness_fields(proof)
+        confirm = read_process(pid, pid_start, boot_id, proc=proc_root, boot_id_path=boot_path)
+        if confirm == "not known":
+            raise ProcessNotKnownError(f"process {pid} liveness became not known during channel check")
+        if confirm != "alive":
+            raise ValueError("native process changed during channel check")
+
+    if (run_path / "stdout.bin").stat().st_size < stdout_offset or (
+        run_path / "stderr.bin"
+    ).stat().st_size < stderr_offset:
+        raise ShortFile("channel shorter than committed read_offset")
+
+    process = Process(
+        pid if state == "alive" else None,
+        run_path,
+        proof,
+        stdout_offset=stdout_offset,
+        stderr_offset=stderr_offset,
+        proc=proc_root,
+        boot_id_path=boot_path,
+    )
     if identity is not None:
         try:
-            for name in ('stdout', 'stderr'):
-                if not _same_file(os.fstat(getattr(process, name).fd), identity[name]):
-                    raise ValueError('native output channel changed during attachment')
-            process.stdin.identity = identity['stdin']
+            for name in ("stdout", "stderr"):
+                reader = getattr(process, name)
+                if reader.fd is None or not _same_file(os.fstat(reader.fd), identity[name]):
+                    raise ValueError("native output channel changed during attachment")
+            process.stdin.identity = identity["stdin"]
         except BaseException:
             process.close_readers()
             raise
-    if alive is None:
-        process.returncode, process.exit_code_unknown = 0, True
+    if state == "gone":
+        process.returncode = 0
+        process.exit_code_unknown = True
         process.gone.set()
         process.stdin.close()
     return process
 
 
-def stdout_drained(process, *, stdout_eof=False):
-    """Freeze/retirement seam: all available bytes reached the parser (not necessarily process exit)."""
-    if isinstance(process, Process):
-        return process.stdout.at_size() and not process.paused
-    import array
-    import termios
-    pipe = process._transport.get_pipe_transport(1)
-    if pipe is None:
-        return stdout_eof  # preserve the pipe lane's journaled EOF proof, not merely reader EOF
-    remaining = array.array('i', [0])
-    fcntl.ioctl(pipe.get_extra_info('pipe').fileno(), termios.FIONREAD, remaining, True)
-    return remaining[0] == 0 and not process.stdout._buffer
+def stdout_drained(process: Process) -> bool:
+    """True when all written stdout bytes reached the parser and the process is not paused."""
+    return process.stdout.at_size() and not process.paused
 
 
-def pending_write_bytes(process):
-    """drain() means below the low watermark, not empty; host departure needs the latter."""
-    if process.returncode is not None:
+def pending_write_bytes(process: Process | None) -> int:
+    """Bytes still buffered in Python's userspace transport for stdin (0 when gone or empty)."""
+    if process is None or process.returncode is not None:
         return 0
-    writer = process.stdin.writer if isinstance(process, Process) else process.stdin
-    transport = getattr(writer, 'transport', None)
-    return transport.get_write_buffer_size() if transport is not None else 0
+    writer = process.stdin.writer
+    transport = getattr(writer, "transport", None)
+    return int(transport.get_write_buffer_size()) if transport is not None else 0
 
 
 # @beacon[
-#   id=opc@channels.tail_tick,
+#   id=opc-channels@tail_tick,
 #   slice_labels=opc-basic,opc-claude-restart,opc-host-core,
 #   kind=ast,
-#   comment=The sole 50 ms channel poll for Claude and Antigravity: stat each resident channel reader once and wake only for new bytes, errors or proved exit; idle sessions have no poll task or wake, and pipes are untouched.,
+#   comment=Sole 50 ms channel growth tick for Claude and Antigravity: stat each resident FIFO/file reader once and wake only for new bytes, errors or proved exit.,
 # ]
-async def tail_tick(host):
+async def tail_tick(host: Any) -> None:
     while True:
-        native = getattr(getattr(host, 'antigravity', None), 'sessions', {})
+        native = getattr(getattr(host, "antigravity", None), "sessions", {})
         for session in (*host.sessions.values(), *native.values()):
-            if isinstance(session.process, Process):
-                session.process.stdout.tick()
-                session.process.stderr.tick()
+            proc = getattr(session, "process", None)
+            if isinstance(proc, Process):
+                proc.stdout.tick()
+                proc.stderr.tick()
         await asyncio.sleep(TAIL_SECONDS)
