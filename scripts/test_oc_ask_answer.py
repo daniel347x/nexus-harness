@@ -627,3 +627,101 @@ def test_answer_refused_when_non_session_sender(
         assert ans["key"] == f"answer:{sess_ask['id']}"
     finally:
         store.close()
+
+
+def test_observe_answer_prints_recorded_returned_why_or_not_recorded(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_ret_asker")
+        _seed_session(store, "ses_ret_target")
+        mail = Mail(store)
+
+        ask_with_why, _ = mail.send(
+            kind="ask",
+            body="Question with reason",
+            key="ask:ses_ret_asker:with-why",
+            to="ses_ret_target",
+            env=asker_env,
+        )
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state = 'returned', returned_why = 'dropped' WHERE id = ?",
+                (ask_with_why["id"],),
+            )
+        lines_with: list[str] = []
+        rc_with, got_with = oc_ask.observe_answer(
+            Room.over(store), ask_with_why["id"], 5.0, out=lines_with.append
+        )
+        assert rc_with == 4
+        assert got_with is None
+        joined_with = "\n".join(lines_with)
+        assert "dropped" in joined_with
+        assert "undelivered" not in joined_with
+        assert "not recorded" not in joined_with
+
+        ask_no_why, _ = mail.send(
+            kind="ask",
+            body="Question without reason",
+            key="ask:ses_ret_asker:no-why",
+            to="ses_ret_target",
+            env=asker_env,
+        )
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state = 'returned', returned_why = NULL WHERE id = ?",
+                (ask_no_why["id"],),
+            )
+        lines_none: list[str] = []
+        rc_none, got_none = oc_ask.observe_answer(
+            Room.over(store), ask_no_why["id"], 5.0, out=lines_none.append
+        )
+        assert rc_none == 4
+        assert got_none is None
+        joined_none = "\n".join(lines_none)
+        assert "returned_why: not recorded" in joined_none
+        assert "undelivered" not in joined_none
+    finally:
+        store.close()
+
+
+def test_standalone_check_model_refused_loudly(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_cm_asker", socket="[ap:ASKCM1]")
+        _seed_session(store, "cc-cm-target", engine="claude")
+        qf = _write_q(tmp_path, "qcm.md", "Standalone check-model test.")
+        captures: list[tuple[str, str]] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            raise AssertionError("must not capture on pending_4h refusal")
+
+        ap = oc_ask.build_parser()
+        for argv in (
+            ["cc-cm-target", "--check-model", "claude-haiku-5-5:high", "--file", str(qf)],
+            ["cc-cm-target", "--check-model", "", "--file", str(qf), "--no-record"],
+            ["--wait-on", "M-1", "--check-model", "claude-haiku-5-5:high"],
+        ):
+            with pytest.raises(oc_ask.Refused) as exc_info:
+                oc_ask.ask(ap.parse_args(argv), store=store, env=asker_env, capture=forbid_capture)
+            msg = str(exc_info.value)
+            assert "pending_4h" in msg
+            assert "--check-model" in msg
+            assert "D4-15" in msg
+            assert "11-s11-BVE3OL.md:27, :104, :154" in msg
+
+        # Verify CLI main() exits non-zero (4) before opening any store and prints refusal to stderr
+        capsys.readouterr()
+        rc = oc_ask.main(["cc-cm-target", "--check-model", "claude-haiku-5-5:high", "--file", str(qf), "--no-record"])
+        err = capsys.readouterr().err
+        assert rc == 4
+        assert "pending_4h" in err
+        assert "--check-model" in err
+
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+    finally:
+        store.close()

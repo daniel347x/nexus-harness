@@ -256,7 +256,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--check-model",
         metavar="MODEL[:EFFORT]",
         default=None,
-        help="model selection for --check-answer (PENDING D4-15)",
+        help="PENDING 4h (D4-15): model selection for --check-answer (refused in 4a until Unit 9 reader lands)",
     )
     return ap
 
@@ -356,8 +356,11 @@ def observe_answer(
             return EXIT_ATTENTION, None
         root_row = root_ans["data"]
         if root_row["state"] == "returned":
-            why = root_row.get("returned_why") or "undelivered"
-            out(f"⚠️ NEEDS ATTENTION: M-{root_id} returned ({why})")
+            raw_why = root_row.get("returned_why")
+            if raw_why:
+                out(f"⚠️ NEEDS ATTENTION: M-{root_id} returned ({raw_why})")
+            else:
+                out(f"⚠️ NEEDS ATTENTION: M-{root_id} returned (returned_why: not recorded)")
             return EXIT_ATTENTION, None
         active = _active_answer(room, root_id)
         if active is not None:
@@ -460,6 +463,11 @@ def ask(
     """Send one ask through Mail.send (always delivery='queue') or observe an existing ask with --wait-on."""
     if getattr(a, "check_answer", False):
         raise Refused("pending_d4_15: --check-answer requires Unit 9 conversation reader (PENDING D4-15)")
+    if getattr(a, "check_model", None) is not None:
+        raise Refused(
+            "pending_4h: --check-model (paired with --check-answer, PENDING D4-15) lands in checkpoint 4h "
+            "(U4-P17, packet-u4k 11-s11-BVE3OL.md:27, :104, :154)"
+        )
 
     owned_store: Store | None = None
     if store is None:

@@ -215,7 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--force-context", action="store_true", help="override G7 land-by context refusal")
     ap.add_argument("--under", metavar="AP", default=None, help="with --rules: delegation handle [ap:X]")
     ap.add_argument("--adds-file", metavar="F", default=None, help="with --rules: sender's own reading ('-' = stdin)")
-    ap.add_argument("--follow-up", metavar="AP", default=None, help="follow-up Anchor Point [ap:X]")
+    ap.add_argument("--follow-up", metavar="AP", default=None, help="PENDING 4h: follow-up Anchor Point [ap:X]")
     ap.add_argument("--no-reminder", action="store_true", help="omit worker steers_received reminder")
     ap.add_argument("--desk", metavar="NNN", default=None, help="speak as Desk-NNN")
     ap.add_argument("--allocator", action="store_true", help="speak as Seat allocator")
@@ -323,7 +323,11 @@ def _check_pending_flags(args: argparse.Namespace) -> str | None:
     if getattr(args, "resend", None) is not None:
         return "pending_2q: --resend routes through oc.sh room mail resolve (PENDING 2q)"
     if getattr(args, "note", False):
-        return "pending_4h: --note is PENDING 4h"
+        return "pending_4h: --note lands in checkpoint 4h (U4-P17, packet-u4k 11-s11-BVE3OL.md:103, :154)"
+    if getattr(args, "note_id", None) is not None:
+        return "pending_4h: --note-id lands in checkpoint 4h (U4-P17, packet-u4k 11-s11-BVE3OL.md:103, :154)"
+    if getattr(args, "follow_up", None) is not None:
+        return "pending_4h: --follow-up lands in checkpoint 4h (U4-P17, packet-u4k 11-s11-BVE3OL.md:103, :154)"
     return None
 
 
@@ -340,9 +344,16 @@ def _resolve_target(
         return None, None, "invalid_target: give a program root [ap:P], --sid S, or --manager TARGET"
 
     if args.manager is not None:
-        raw = str(args.manager or "current").strip()
+        raw = str(args.manager).strip()
         low = raw.lower()
-        if low in ("", "current", "inbox"):
+        if not low:
+            return (
+                None,
+                None,
+                "invalid_argument: --manager must not be empty or whitespace; "
+                "omit its value for role:inbox or pass inbox|desk|primary|<session_id>",
+            )
+        if low in ("current", "inbox"):
             return "role:inbox", None, None
         if low == "desk":
             return "role:desk", None, None
@@ -502,6 +513,13 @@ def _run_impl(
         except vocab.InvalidEnvelope as exc:
             _err(f"REFUSED: invalid_argument: {exc}")
             return EXIT_CLI_REFUSED
+
+    if args.manager is not None and not str(args.manager).strip():
+        _err(
+            "REFUSED: invalid_argument: --manager must not be empty or whitespace; "
+            "omit its value for role:inbox or pass inbox|desk|primary|<session_id>"
+        )
+        return EXIT_CLI_REFUSED
 
     if getattr(args, "desk", None) is not None:
         if not str(args.desk).strip().isdigit():

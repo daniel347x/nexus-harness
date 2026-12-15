@@ -918,3 +918,131 @@ def test_pending_flags_refuse_loudly_without_silent_drop(
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
     finally:
         store.close()
+
+
+def test_retired_worker_witness_stub_raises_not_implemented() -> None:
+    import engine.msg as engine_msg
+    import engine.msg.store as msg_store
+    import engine.msg.worker as msg_worker
+
+    assert engine_msg.WorkerWitness is msg_store.WorkerWitness
+    assert msg_worker.WorkerWitness is msg_store.WorkerWitness
+
+    with pytest.raises(NotImplementedError, match=r"^retired; deleted in 4b/4e$"):
+        msg_store.WorkerWitness()
+
+    with pytest.raises(NotImplementedError, match=r"^retired; deleted in 4b/4e$"):
+        msg_store.WorkerWitness(boot_id="boot-1", pid=123, start_ticks=456, unit="u")
+
+    for fn in (
+        msg_store.ensure_seats_read_schemas,
+        msg_store._should_return_unlive,
+        msg_store._checker_takes_tx,
+        msg_store._call_validity_checker,
+        msg_store._validity_checkers,
+    ):
+        with pytest.raises(NotImplementedError, match=r"^retired; deleted in 4b/4e$"):
+            fn()
+
+
+def test_manager_empty_or_whitespace_refused_loudly(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import asyncio
+
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_emp_mgr", socket="[ap:SOCKEM]")
+        _seed_program(store, "[ap:PRGEMP]")
+        f = _write_text(tmp_path, "emp.md", "Empty manager check.")
+        captures: list[tuple[str, str]] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            raise AssertionError("must not capture on invalid --manager")
+
+        for bad_val in ("", "   ", "\t\n"):
+            capsys.readouterr()
+            args = oc_steer.build_parser().parse_args(
+                ["--manager", bad_val, "--writes", "--record", "--file", str(f)]
+            )
+            rc = oc_steer.run(args, store=store, env=caller_env, capture=forbid_capture)
+            err = capsys.readouterr().err
+            assert rc == 2
+            assert "invalid_argument" in err
+            assert "--manager" in err
+
+            # Direct _resolve_target check
+            to, sess, terr = oc_steer._resolve_target(args, Room.over(store))
+            assert to is None and sess is None
+            assert terr is not None and "invalid_argument" in terr and "--manager" in terr
+
+            # Async run_manager compatibility wrapper check
+            capsys.readouterr()
+            base_args = oc_steer.build_parser().parse_args(["--manager", "--writes", "--file", "-"])
+            rc_mgr = asyncio.run(
+                oc_steer.run_manager(base_args, "hi", handle=bad_val, store=store, env=caller_env)
+            )
+            err_mgr = capsys.readouterr().err
+            assert rc_mgr == 2
+            assert "invalid_argument" in err_mgr
+            assert "--manager" in err_mgr
+
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+
+        # Bare --manager (omitted value) still defaults to role:inbox; omitted --manager still routes program
+        rc_bare = oc_steer.run(
+            oc_steer.build_parser().parse_args(["--manager", "--writes", "--key", "bare-ok", "--file", str(f)]),
+            store=store,
+            env=caller_env,
+        )
+        assert rc_bare == 0
+        assert Room.over(store).message_by_key("steer:ses_emp_mgr:bare-ok")["data"]["to"] == "role:inbox"
+
+        rc_prog = oc_steer.run(
+            oc_steer.build_parser().parse_args(["[ap:PRGEMP]", "--writes", "--key", "prog-ok", "--file", str(f)]),
+            store=store,
+            env=caller_env,
+        )
+        assert rc_prog == 0
+        assert Room.over(store).message_by_key("steer:ses_emp_mgr:prog-ok")["data"]["to"] == "program:[ap:PRGEMP]"
+    finally:
+        store.close()
+
+
+def test_pending_4h_follow_up_and_standalone_note_id_refused_loudly(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_pend4h", socket="[ap:SOCK4H]")
+        f = _write_text(tmp_path, "p4h.md", "Pending 4h flags.")
+        captures: list[tuple[str, str]] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            raise AssertionError("must not capture on pending_4h refusal")
+
+        cases = [
+            (["--manager", "--rules", "--follow-up", "[ap:FLW001]", "--record", "--file", str(f)], "--follow-up"),
+            (["--manager", "--writes", "--follow-up", "", "--file", str(f)], "--follow-up"),
+            (["--manager", "--writes", "--note-id", "n-standalone", "--record", "--file", str(f)], "--note-id"),
+            (["--manager", "--writes", "--note-id", "", "--file", str(f)], "--note-id"),
+        ]
+        for cli, flag_name in cases:
+            capsys.readouterr()
+            args = oc_steer.build_parser().parse_args(cli)
+            rc = oc_steer.run(args, store=store, env=caller_env, capture=forbid_capture)
+            err = capsys.readouterr().err
+            assert rc == 2
+            assert "pending_4h" in err
+            assert flag_name in err
+            assert "11-s11-BVE3OL.md:103" in err
+
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+    finally:
+        store.close()

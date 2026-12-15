@@ -7,7 +7,6 @@ session-sender reply addresses for answers, and delegates once to engine.state.m
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import time
 from typing import Any, Mapping
 
@@ -159,9 +158,9 @@ class Mail:
 _RETIRED_STUB_MSG = "retired; deleted in 4b/4e"
 
 
-@dataclass(frozen=True)
 class WorkerWitness:
-    pass
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        raise NotImplementedError(_RETIRED_STUB_MSG)
 
 
 def ensure_seats_read_schemas(*_args: Any, **_kwargs: Any) -> Any:
