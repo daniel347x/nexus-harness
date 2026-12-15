@@ -84,6 +84,7 @@ IMPLEMENTED_VERBS: tuple[str, ...] = (
     "apply_flag_settings",
     "close_session",
     "drain",
+    "fork",
     "get_context_usage",
     "get_settings",
     "health",
@@ -241,10 +242,17 @@ def validate_protected_readback(
     if body.get("apiKey") or body.get("apiKeySource"):
         return (False, None, "readback_ineligible", "get_settings readback reports API key billing")
 
-    check = session_writers._check_catalog_model(applied_model, expanded_exclusions, catalog)
+    import oc_backend
+
+    try:
+        canonical_applied = oc_backend.canonical_model_id("claude", applied_model.strip())
+    except oc_backend.SeatError as err:
+        return (False, None, "not_proved", f"unrecognized Claude readback model {applied_model!r}: {err}")
+
+    check = session_writers._check_catalog_model(canonical_applied, expanded_exclusions, catalog)
     if not check["proved"]:
-        return (False, applied_model, check["code"] or "not_proved", check["reason"])
-    return (True, applied_model, None, None)
+        return (False, canonical_applied, check["code"] or "not_proved", check["reason"])
+    return (True, canonical_applied, None, None)
 
 
 from .restart_record import mark_drained
@@ -675,7 +683,7 @@ class NativeSession:
                 return ("session_closing", "session closed or exited before write")
             if not self.ready:
                 return (NATIVE_NOT_READY, "session not ready at write guard")
-            return self._check_store_send_row(
+            err = self._check_store_send_row(
                 message_id=message_id,
                 native_id_val=native_id,
                 witness=witness,
@@ -684,6 +692,31 @@ class NativeSession:
                 expanded_exclusions=expanded_exclusions,
                 catalog=eff_catalog,
             )
+            if err is not None:
+                return err
+            if self.host.engine_store is not None:
+                from engine import identity as engine_identity
+                from engine.room import _SnapshotTx
+
+                exts = engine_identity.load_extension_fillers()
+                x4_hooks = exts.hooks_for("X4")
+                if x4_hooks:
+                    try:
+                        with self.host.engine_store.read_snapshot() as snap:
+                            ro_tx = _SnapshotTx(snap)
+                            for _piece, hook in x4_hooks:
+                                hook(
+                                    ro_tx,
+                                    phase="send",
+                                    session=self.execution_id,
+                                    generation=self.generation,
+                                    reply=getattr(self, "initialize_reply", None),
+                                )
+                    except StateRefused as exc:
+                        return (exc.code, exc.message)
+                    except Exception as exc:  # noqa: BLE001 — fail closed without wedging writer task
+                        return ("x4_error", str(exc))
+            return None
 
         fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self.writes.put_nowait(
@@ -736,17 +769,45 @@ class NativeSession:
             self._pending_control_subtypes.pop(rid, None)
 
     def _apply_initial_settings_reply(self, reply: Mapping[str, Any]) -> None:
+        import oc_backend
+
+        self.confirmed_canonical_model = None
+        self.route_supported = False
         parsed = controls.parse_readback(reply)
         applied_model = parsed.get("model") if isinstance(parsed, Mapping) else None
         if isinstance(applied_model, str) and applied_model.strip():
-            self.applied_model = applied_model
+            bare = applied_model.strip()
+            self.applied_model = bare
+            try:
+                canonical = oc_backend.canonical_model_id("claude", bare)
+            except oc_backend.SeatError:
+                return
+            self.confirmed_canonical_model = canonical
+            route_ok = False
+            if isinstance(reply, Mapping) and reply.get("status") == "success":
+                outer = reply.get("response")
+                body = outer.get("response") if isinstance(outer, Mapping) and isinstance(outer.get("response"), Mapping) else outer
+                if isinstance(body, Mapping):
+                    inelig = body.get("ineligible")
+                    errs = body.get("errors")
+                    withheld = body.get("withheld")
+                    api_provider = body.get("apiProvider")
+                    route_ok = (
+                        inelig in (False, None)
+                        and ("errors" not in body or (isinstance(errs, list) and len(errs) == 0))
+                        and ("withheld" not in body or withheld is False)
+                        and ("apiProvider" not in body or api_provider == "firstParty")
+                        and not body.get("apiKey")
+                        and not body.get("apiKeySource")
+                    )
+            self.route_supported = route_ok
             if self.host.engine_store is not None:
                 with self.host.engine_store.write("state") as tx:
                     session_writers.confirm_model(
                         tx,
                         session=self.execution_id,
                         generation=self.generation,
-                        model=applied_model,
+                        model=canonical,
                     )
 
     async def verify_initial_settings(self) -> None:
@@ -1071,10 +1132,12 @@ class NativeSession:
     #   id=opc@NativeSession.exited,
     #   slice_labels=opc-claude-host-sessions,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Await verified pidfd process exit, close stdin, await stdout and stderr EOF so final record_output commits under R32-1, then commit sessions.record_drained monotonically and release writer and resident map entries without clobbering replacement generations.,
+    #   comment=Await verified pidfd process exit, close stdin, await stdout and stderr EOF so final record_output commits under R32-1, then commit sessions.record_drained monotonically under drain_write_modules() (releasing bound X12 purge_uses) and release writer and resident map entries without clobbering replacement generations.,
     # ]
     async def exited(self) -> None:
         """Finish end-of-process drain and commit drained_generation once reaped and readers hit EOF."""
+        from engine import state as engine_state
+
         await self.process.wait()
         self.process.stdin.close()
         try:
@@ -1088,7 +1151,7 @@ class NativeSession:
                 fut.set_exception(RuntimeError("native process exited before control response"))
         self.controls_pending.clear()
         if self.host.engine_store is not None:
-            with self.host.engine_store.write("state") as tx:
+            with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
                 session_writers.record_drained(tx, session=self.execution_id, generation=self.generation)
         self.writes.put_nowait(None)
         self.drained_event.set()
@@ -1260,26 +1323,27 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Launch a fresh Claude generation strictly on engine.sqlite3 sessions.start + FIFO-only channels.spawn + whole-or-none capture_witness + sessions.record_process (ending the child immediately if close_requested); delegates resume=True to Host.resume with explicit expect_generation.,
+    #   comment=D-3/B2/U1 Claude generation-1 launch: mints or validates native_uuid, requires canonical anthropic/<native> model (translated once via oc_backend.native_model_arg for launch.build_launch), required canonical effort and absolute cwd, writes immutable birth snapshot directly under session_dir (sessions.run_dir), commits sessions.start under start_write_modules(), spawns g000001 FIFO with pre-exec vs post-spawn close_failed_start distinction, and runs host-owned _initialize_session (awaited when await_confirmation=True).,
     # ]
     async def launch(
         self,
         *,
-        native_uuid: str,
         cwd: str,
         model: str,
-        effort: str = "high",
-        system_prompt: str = "",
+        effort: str,
+        system_prompt: str,
+        native_uuid: str | None = None,
+        await_confirmation: bool = False,
         resume: bool = False,
-        expect_generation: int | None = None,
-        live_replacement: bool = False,
         role: str = "worker",
+        agent: str | None = None,
         program: str | None = None,
         program_kind: str | None = None,
         socket_handle: str | None = None,
         parent: str | None = None,
         seat: str | None = None,
         close_on_done: int = 0,
+        label: str | None = None,
         excluded_families: Any = None,
         requested_ladder: str | None = None,
         requested_rung: str | None = None,
@@ -1292,33 +1356,27 @@ class Host:
         account: dict[str, Any] | None = None,
         auto_initialize: bool = True,
     ) -> dict[str, Any]:
-        """Start generation 1 (or delegate resume=True to Host.resume) strictly on engine.sqlite3."""
+        """Start Claude generation 1 strictly on engine.sqlite3 with root birth snapshot and B2/D-3/U1 rules."""
+        import model_catalog
+        import oc_backend
+        from engine import state as engine_state
+
         if self.stopping:
             raise SendBusy("host_exiting", "host is exiting; launch refused")
         if resume:
-            return await self.resume(
-                execution_id=_execution_id_for(native_uuid),
-                expect_generation=expect_generation,
-                live_replacement=live_replacement,
-                cwd=cwd,
-                model=model,
-                effort=effort,
-                system_prompt=system_prompt,
-                requested_ladder=requested_ladder,
-                requested_rung=requested_rung,
-                prompt_source=prompt_source,
-                workflowy_url=workflowy_url,
-                preflight=preflight,
-                start_args=start_args,
-                catalog=catalog,
-                account=account,
-                auto_initialize=auto_initialize,
-            )
+            raise SendBusy("invalid_argument", "use method 'resume' instead of launch(resume=True)")
 
-        sid = _session_key(native_uuid)
+        sid = str(uuid.uuid4()) if native_uuid is None else native_id(native_uuid)
         execution_id = _execution_id_for(sid)
-        if not Path(cwd).is_absolute() or not Path(cwd).is_dir():
+        if not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir():
             raise ValueError(f"cwd must be an existing absolute directory: {cwd}")
+        if not isinstance(system_prompt, str):
+            raise ValueError("system_prompt must be a string")
+        bare_model = oc_backend.native_model_arg("claude", model)
+        canonical_model = oc_backend.canonical_model_id("claude", model)
+        efforts = model_catalog.canonical_efforts()
+        if not isinstance(effort, str) or effort not in efforts:
+            raise ValueError(f"effort must be one of {', '.join(efforts)}: {effort!r}")
 
         async with self.launch_lock:
             current_boot = _read_boot_id(self.boot_id_path)
@@ -1340,7 +1398,7 @@ class Host:
                 "parent": parent,
                 "role": role,
                 "model": None,
-                "requested_model": model,
+                "requested_model": canonical_model,
                 "requested_ladder": requested_ladder,
                 "requested_rung": requested_rung,
                 "generation": 1,
@@ -1355,13 +1413,17 @@ class Host:
                 "covered_seq": 0,
                 "program_kind": eff_program_kind,
                 "run_dir": str(session_dir),
+                "cwd": cwd,
+                "effort": effort,
                 "close_on_done": close_on_done,
                 "excluded_families": excluded_families if program is None else None,
                 "prompt_source": prompt_source,
             }
+            if label is not None:
+                core_row["label"] = label
 
             eff_catalog = catalog if catalog is not None else self.model_catalog
-            with self.engine_store.write("state") as tx:
+            with self.engine_store.write(engine_state.start_write_modules()) as tx:
                 session_writers.start(
                     tx,
                     core_row=core_row,
@@ -1371,24 +1433,44 @@ class Host:
                     catalog=eff_catalog,
                 )
 
+            spawn_attempted = False
+            process: channels.Process | None = None
             try:
                 if self.launch_builder is not None:
                     spec = self.launch_builder(
-                        gen_dir,
+                        session_dir,
                         native_uuid=sid,
                         cwd=cwd,
-                        model=model,
+                        model=bare_model,
                         effort=effort,
                         system_prompt=system_prompt,
                         resume=False,
                         generation=1,
                     )
+                    if not (session_dir / "prompt.md").is_file():
+                        launch_mod._write_private(session_dir / "prompt.md", system_prompt.encode("utf-8"))
+                    if not (session_dir / "settings.json").is_file():
+                        launch_mod._write_private(session_dir / "settings.json", b"{}\n")
+                    if not (session_dir / "mcp.json").is_file():
+                        launch_mod._write_private(session_dir / "mcp.json", b'{"mcpServers":{}}\n')
+                    if not (session_dir / "launch.json").is_file():
+                        safe_doc = spec.get("safe") if isinstance(spec.get("safe"), Mapping) else {
+                            "session_id": sid,
+                            "cwd": cwd,
+                            "model": bare_model,
+                            "effort": effort,
+                            "run_dir": str(session_dir),
+                        }
+                        launch_mod._write_private(
+                            session_dir / "launch.json",
+                            (json.dumps(safe_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                        )
                 else:
                     spec = launch_mod.build_launch(
-                        gen_dir,
+                        session_dir,
                         native_uuid=sid,
                         cwd=cwd,
-                        model=model,
+                        model=bare_model,
                         effort=effort,
                         system_prompt=system_prompt,
                         resume=False,
@@ -1397,6 +1479,10 @@ class Host:
                         account=account,
                         generation=1,
                     )
+                    launch_mod._write_private(
+                        session_dir / "launch.json",
+                        (json.dumps(spec["safe"], indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                    )
                 child_env = dict(spec["env"])
                 child_env.update(
                     CC_CONTEXT_EXECUTION_ID=execution_id,
@@ -1404,6 +1490,7 @@ class Host:
                     CC_CONTEXT_BINDING=binding,
                     CC_CONTEXT_HOST_SOCKET=str(self.socket_path),
                 )
+                spawn_attempted = True
                 # FIFO-only spawn: channels.SetupError refuses by name with zero pipe-lane fallback.
                 process = channels.spawn(
                     spec["argv"],
@@ -1413,111 +1500,543 @@ class Host:
                     proc=self.proc,
                     boot_id_path=self.boot_id_path,
                 )
-            except BaseException:
-                with self.engine_store.write("state") as tx:
-                    session_writers.close_failed_start(tx, session=execution_id)
+            except BaseException as exc:
+                pre_exec = (not spawn_attempted) or bool(getattr(exc, "before_process_ran", False))
+                mods = engine_state.failed_start_write_modules() if pre_exec else engine_state.close_write_modules()
+                with self.engine_store.write(mods) as tx:
+                    session_writers.close_failed_start(tx, session=execution_id, before_process_ran=pre_exec)
                 raise
 
             witness_dict = process.proof
             close_requested = False
-            if witness_dict is not None:
-                with self.engine_store.write("state") as tx:
-                    rp = session_writers.record_process(
-                        tx,
-                        session=execution_id,
-                        generation=1,
-                        pid=int(witness_dict["pid"]),
-                        pid_start=int(witness_dict["pid_start"]),
-                        spool=spool_path,
-                    )
-                    close_requested = bool(rp["close_requested"])
+            try:
+                if witness_dict is not None:
+                    with self.engine_store.write("state") as tx:
+                        rp = session_writers.record_process(
+                            tx,
+                            session=execution_id,
+                            generation=1,
+                            pid=int(witness_dict["pid"]),
+                            pid_start=int(witness_dict["pid_start"]),
+                            spool=spool_path,
+                        )
+                        close_requested = bool(rp["close_requested"])
 
-            if close_requested:
-                # U3-P1: a host that records a pid for a close-requested session ends that process immediately.
-                await close_task.stop_generation(
+                if close_requested:
+                    # U3-P1: a host that records a pid for a close-requested session ends that process immediately.
+                    await close_task.stop_generation(
+                        self,
+                        execution_id,
+                        1,
+                        witness=witness_dict,
+                        run_scope=None,
+                        recorded_boot_id=current_boot,
+                        reason="close",
+                        proc=self.proc,
+                        boot_id_path=self.boot_id_path,
+                    )
+                    process.close_readers()
+                    return {
+                        "execution_id": execution_id,
+                        "native_uuid": sid,
+                        "generation": 1,
+                        "model": None,
+                        "route_supported": False,
+                        "pid": witness_dict["pid"] if witness_dict else None,
+                        "close_requested": True,
+                        "run_dir": str(session_dir),
+                    }
+
+                session = NativeSession(
                     self,
-                    execution_id,
-                    1,
-                    witness=witness_dict,
-                    run_scope=None,
-                    recorded_boot_id=current_boot,
-                    reason="close",
+                    sid=sid,
+                    execution_id=execution_id,
+                    generation=1,
+                    process=process,
+                    spool_path=spool_path,
+                    run_dir=str(gen_dir),
+                    binding=binding,
+                    input_stream_known=True,
+                    boot_id=current_boot,
                     proc=self.proc,
                     boot_id_path=self.boot_id_path,
                 )
-                process.close_readers()
-                return {
-                    "execution_id": execution_id,
-                    "generation": 1,
-                    "pid": witness_dict["pid"] if witness_dict else None,
-                    "close_requested": True,
-                }
+                session.confirmed_canonical_model = None
+                session.route_supported = False
+                session.initialize_reply = None
+                self.sessions[sid] = session
+                session.start()
+            except BaseException:
+                if witness_dict is not None:
+                    await close_task.stop_generation(
+                        self,
+                        execution_id,
+                        1,
+                        witness=witness_dict,
+                        run_scope=None,
+                        recorded_boot_id=current_boot,
+                        reason="close",
+                        proc=self.proc,
+                        boot_id_path=self.boot_id_path,
+                    )
+                with self.engine_store.write(engine_state.close_write_modules()) as tx:
+                    session_writers.close_failed_start(tx, session=execution_id, before_process_ran=False)
+                raise
 
-            session = NativeSession(
-                self,
-                sid=sid,
-                execution_id=execution_id,
-                generation=1,
-                process=process,
-                spool_path=spool_path,
-                run_dir=str(gen_dir),
-                binding=binding,
-                input_stream_known=True,
-                boot_id=current_boot,
-                proc=self.proc,
-                boot_id_path=self.boot_id_path,
-            )
-            self.sessions[sid] = session
-            session.start()
             if auto_initialize and witness_dict is not None:
-                task = asyncio.create_task(self._initialize_session(session))
-                session.control_tasks.add(task)
-                task.add_done_callback(session.control_tasks.discard)
+                if await_confirmation:
+                    await self._initialize_session(session, is_new_start=True, raise_on_error=True)
+                else:
+                    task = asyncio.create_task(self._initialize_session(session, is_new_start=True, raise_on_error=False))
+                    session.control_tasks.add(task)
+                    task.add_done_callback(session.control_tasks.discard)
             return {
                 "execution_id": execution_id,
+                "native_uuid": sid,
                 "generation": 1,
+                "model": getattr(session, "confirmed_canonical_model", None),
+                "route_supported": bool(getattr(session, "route_supported", False)),
                 "pid": witness_dict["pid"] if witness_dict else None,
                 "process_witness": witness_dict,
                 "spool": spool_path if witness_dict else None,
-                "run_dir": str(gen_dir),
+                "run_dir": str(session_dir),
             }
 
-    async def _initialize_session(self, session: NativeSession) -> None:
-        try:
-            reply = await session.run_control("initialize", {"hooks": INITIALIZE_HOOKS})
-        except Exception:
-            return
-        if isinstance(reply, Mapping) and reply.get("status") == "success":
-            session.ready = True
-            await session.verify_initial_settings()
-
-    async def resume(
+    # @beacon[
+    #   id=claude-headless@Host.fork,
+    #   slice_labels=opc-claude-host-sessions,opc-host-core,
+    #   kind=ast,
+    #   comment=D-3/B2/U1 Claude native fork: reads base via Room.session(live=False), verifies root birth snapshot (snapshot_missing), inherits canonical model/effort/cwd/prompt when omitted, commits sessions.start with X12 native_source under start_write_modules(), materializes birth snapshot under child session_dir, executes launch.build_launch(--resume base --fork-session --session-id child) with U1 pre-exec vs post-spawn close_failed_start, and runs host-owned _initialize_session.,
+    # ]
+    async def fork(
         self,
         *,
-        execution_id: str,
-        expect_generation: int | None,
-        cwd: str,
+        source_execution_id: str,
         model: str | None = None,
-        effort: str = "high",
-        system_prompt: str = "",
-        live_replacement: bool = False,
+        effort: str | None = None,
+        cwd: str | None = None,
+        system_prompt: str | None = None,
+        native_uuid: str | None = None,
+        await_confirmation: bool = False,
+        role: str = "worker",
+        agent: str | None = None,
+        program: str | None = None,
+        program_kind: str | None = None,
+        socket_handle: str | None = None,
+        parent: str | None = None,
+        seat: str | None = None,
+        close_on_done: int = 0,
+        label: str | None = None,
+        excluded_families: Any = None,
         requested_ladder: str | None = None,
         requested_rung: str | None = None,
         prompt_source: str | None = None,
         workflowy_url: str | None = None,
+        caller_check: Mapping[str, Any] | None = None,
         preflight: Mapping[str, Any] | None = None,
         start_args: Mapping[str, Any] | None = None,
         catalog: Mapping[str, Any] | None = None,
         account: dict[str, Any] | None = None,
         auto_initialize: bool = True,
+    ) -> dict[str, Any]:
+        """Fork an existing Claude session into a new child execution row on engine.sqlite3."""
+        import model_catalog
+        import oc_backend
+        from engine import state as engine_state
+
+        if self.stopping:
+            raise SendBusy("host_exiting", "host is exiting; fork refused")
+        if role == "Manager":
+            raise ValueError("a fork never runs as a Manager (a Manager is forked only into a worker)")
+
+        base_ans = Room(self.engine_store).session(source_execution_id, live=False)
+        if not base_ans.get("ok"):
+            raise coded(ValueError(f"source session {source_execution_id!r} not found"), EXECUTION_NOT_FOUND)
+        base = base_ans["data"]
+        if base.get("engine") != "claude":
+            raise ValueError(f"Host.fork handles Claude sessions only, got engine={base.get('engine')!r}")
+
+        base_run_dir = base.get("run_dir")
+        base_dir = Path(base_run_dir) if isinstance(base_run_dir, str) and base_run_dir.strip() else None
+        if base_dir is None or not base_dir.is_dir() or any(
+            not (base_dir / fname).is_file() for fname in ("prompt.md", "settings.json", "mcp.json", "launch.json")
+        ):
+            raise SendBusy(
+                "snapshot_missing",
+                f"fork base {source_execution_id!r} missing birth snapshot under {base_run_dir!r}",
+            )
+
+        if model is None:
+            base_model = base.get("model")
+            if not isinstance(base_model, str) or not base_model.strip():
+                raise SendBusy(
+                    "model_not_known",
+                    f"fork base {source_execution_id!r} has null confirmed model; pass explicit model",
+                )
+            eff_model_raw = base_model
+        else:
+            eff_model_raw = model
+        bare_model = oc_backend.native_model_arg("claude", eff_model_raw)
+        canonical_model = oc_backend.canonical_model_id("claude", eff_model_raw)
+
+        eff_effort = base.get("effort") if effort is None else effort
+        if eff_effort is None:
+            raise SendBusy("effort_not_recorded", f"fork base {source_execution_id!r} has null effort")
+        efforts = model_catalog.canonical_efforts()
+        if not isinstance(eff_effort, str) or eff_effort not in efforts:
+            raise ValueError(f"effort must be one of {', '.join(efforts)}: {eff_effort!r}")
+
+        eff_cwd = base.get("cwd") if cwd is None else cwd
+        if not isinstance(eff_cwd, str) or not eff_cwd.strip() or not Path(eff_cwd).is_absolute() or not Path(eff_cwd).is_dir():
+            if cwd is None:
+                raise SendBusy("cwd_not_recorded", f"fork base {source_execution_id!r} has no valid recorded cwd")
+            raise ValueError(f"cwd must be an existing absolute directory: {cwd}")
+
+        eff_prompt = (base_dir / "prompt.md").read_text(encoding="utf-8") if system_prompt is None else system_prompt
+        if not isinstance(eff_prompt, str):
+            raise ValueError("system_prompt must be a string")
+
+        base_sid = _session_key(base["id"])
+        sid = str(uuid.uuid4()) if native_uuid is None else native_id(native_uuid)
+        execution_id = _execution_id_for(sid)
+        native_source = base.get("engine_session_id") or base["id"]
+
+        async with self.launch_lock:
+            current_boot = _read_boot_id(self.boot_id_path)
+            if current_boot is None:
+                raise SendBusy("boot_id_unreadable", "kernel boot_id is unreadable; cannot fork generation")
+
+            child_session_dir = private_dir(self.root / sid)
+            gen_dir = private_dir(child_session_dir / "g000001")
+            spool_path = str(gen_dir / "stdout.bin")
+            binding = secrets.token_urlsafe(32)
+            binding_sha256 = hashlib.sha256(binding.encode("utf-8")).hexdigest()
+
+            eff_program_kind = program_kind or ("program" if program is not None else "freestanding")
+            core_row: dict[str, Any] = {
+                "id": execution_id,
+                "engine": "claude",
+                "program": program,
+                "socket": socket_handle,
+                "parent": parent,
+                "role": role,
+                "model": None,
+                "requested_model": canonical_model,
+                "requested_ladder": requested_ladder,
+                "requested_rung": requested_rung,
+                "generation": 1,
+                "pid": None,
+                "pid_start": None,
+                "boot_id": current_boot,
+                "binding_sha256": binding_sha256,
+                "spool": None,
+                "read_offset": None,
+                "seat": seat,
+                "holds_seat": 0,
+                "covered_seq": 0,
+                "program_kind": eff_program_kind,
+                "run_dir": str(child_session_dir),
+                "cwd": eff_cwd,
+                "effort": eff_effort,
+                "close_on_done": close_on_done,
+                "excluded_families": excluded_families if program is None else None,
+                "prompt_source": prompt_source,
+            }
+            if label is not None:
+                core_row["label"] = label
+
+            eff_catalog = catalog if catalog is not None else self.model_catalog
+            with self.engine_store.write(engine_state.start_write_modules()) as tx:
+                session_writers.start(
+                    tx,
+                    core_row=core_row,
+                    caller_check=caller_check,
+                    preflight=preflight,
+                    start_args=start_args,
+                    native_source=native_source,
+                    catalog=eff_catalog,
+                )
+
+            spawn_attempted = False
+            process: channels.Process | None = None
+            try:
+                if self.launch_builder is not None:
+                    spec = self.launch_builder(
+                        child_session_dir,
+                        native_uuid=sid,
+                        cwd=eff_cwd,
+                        model=bare_model,
+                        effort=eff_effort,
+                        system_prompt=eff_prompt,
+                        resume=False,
+                        fork_from=base_sid,
+                        snapshot_source=str(base_dir),
+                        role=role,
+                        generation=1,
+                    )
+                    if not (child_session_dir / "prompt.md").is_file():
+                        launch_mod._write_private(child_session_dir / "prompt.md", eff_prompt.encode("utf-8"))
+                    for fname in ("settings.json", "mcp.json", "launch.json", "agents.json"):
+                        src_file = base_dir / fname
+                        dst_file = child_session_dir / fname
+                        if src_file.is_file() and not dst_file.is_file():
+                            launch_mod._write_private(dst_file, src_file.read_bytes())
+                else:
+                    spec = launch_mod.build_launch(
+                        child_session_dir,
+                        native_uuid=sid,
+                        cwd=eff_cwd,
+                        model=bare_model,
+                        effort=eff_effort,
+                        system_prompt=eff_prompt,
+                        resume=False,
+                        fork_from=base_sid,
+                        snapshot_source=str(base_dir),
+                        workflowy_url=workflowy_url,
+                        role=role,
+                        account=account,
+                        generation=1,
+                    )
+                    launch_mod._write_private(
+                        child_session_dir / "launch.json",
+                        (json.dumps(spec["safe"], indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                    )
+                child_env = dict(spec["env"])
+                child_env.update(
+                    CC_CONTEXT_EXECUTION_ID=execution_id,
+                    CC_CONTEXT_GENERATION="1",
+                    CC_CONTEXT_BINDING=binding,
+                    CC_CONTEXT_HOST_SOCKET=str(self.socket_path),
+                )
+                spawn_attempted = True
+                process = channels.spawn(
+                    spec["argv"],
+                    run_dir=gen_dir,
+                    cwd=eff_cwd,
+                    env=child_env,
+                    proc=self.proc,
+                    boot_id_path=self.boot_id_path,
+                )
+            except BaseException as exc:
+                pre_exec = (not spawn_attempted) or bool(getattr(exc, "before_process_ran", False))
+                mods = engine_state.failed_start_write_modules() if pre_exec else engine_state.close_write_modules()
+                with self.engine_store.write(mods) as tx:
+                    session_writers.close_failed_start(tx, session=execution_id, before_process_ran=pre_exec)
+                raise
+
+            witness_dict = process.proof
+            close_requested = False
+            try:
+                if witness_dict is not None:
+                    with self.engine_store.write("state") as tx:
+                        rp = session_writers.record_process(
+                            tx,
+                            session=execution_id,
+                            generation=1,
+                            pid=int(witness_dict["pid"]),
+                            pid_start=int(witness_dict["pid_start"]),
+                            spool=spool_path,
+                        )
+                        close_requested = bool(rp["close_requested"])
+
+                if close_requested:
+                    await close_task.stop_generation(
+                        self,
+                        execution_id,
+                        1,
+                        witness=witness_dict,
+                        run_scope=None,
+                        recorded_boot_id=current_boot,
+                        reason="close",
+                        proc=self.proc,
+                        boot_id_path=self.boot_id_path,
+                    )
+                    process.close_readers()
+                    return {
+                        "execution_id": execution_id,
+                        "native_uuid": sid,
+                        "generation": 1,
+                        "model": None,
+                        "route_supported": False,
+                        "pid": witness_dict["pid"] if witness_dict else None,
+                        "close_requested": True,
+                        "run_dir": str(child_session_dir),
+                    }
+
+                session = NativeSession(
+                    self,
+                    sid=sid,
+                    execution_id=execution_id,
+                    generation=1,
+                    process=process,
+                    spool_path=spool_path,
+                    run_dir=str(gen_dir),
+                    binding=binding,
+                    input_stream_known=True,
+                    boot_id=current_boot,
+                    proc=self.proc,
+                    boot_id_path=self.boot_id_path,
+                )
+                session.confirmed_canonical_model = None
+                session.route_supported = False
+                session.initialize_reply = None
+                self.sessions[sid] = session
+                session.start()
+            except BaseException:
+                if witness_dict is not None:
+                    await close_task.stop_generation(
+                        self,
+                        execution_id,
+                        1,
+                        witness=witness_dict,
+                        run_scope=None,
+                        recorded_boot_id=current_boot,
+                        reason="close",
+                        proc=self.proc,
+                        boot_id_path=self.boot_id_path,
+                    )
+                with self.engine_store.write(engine_state.close_write_modules()) as tx:
+                    session_writers.close_failed_start(tx, session=execution_id, before_process_ran=False)
+                raise
+
+            if auto_initialize and witness_dict is not None:
+                if await_confirmation:
+                    await self._initialize_session(session, is_new_start=True, raise_on_error=True)
+                else:
+                    task = asyncio.create_task(self._initialize_session(session, is_new_start=True, raise_on_error=False))
+                    session.control_tasks.add(task)
+                    task.add_done_callback(session.control_tasks.discard)
+            return {
+                "execution_id": execution_id,
+                "native_uuid": sid,
+                "generation": 1,
+                "model": getattr(session, "confirmed_canonical_model", None),
+                "route_supported": bool(getattr(session, "route_supported", False)),
+                "pid": witness_dict["pid"] if witness_dict else None,
+                "process_witness": witness_dict,
+                "spool": spool_path if witness_dict else None,
+                "run_dir": str(child_session_dir),
+            }
+
+    async def _initialize_session(
+        self,
+        session: NativeSession,
+        *,
+        is_new_start: bool = False,
+        raise_on_error: bool = False,
+    ) -> None:
+        from engine import identity as engine_identity, state as engine_state
+        from engine.room import _SnapshotTx
+
+        try:
+            reply = await session.run_control("initialize", {"hooks": INITIALIZE_HOOKS})
+        except Exception:
+            if raise_on_error:
+                raise
+            return
+        if not isinstance(reply, Mapping) or reply.get("status") != "success":
+            if raise_on_error:
+                raise SendBusy("initialize_failed", f"Claude initialize control failed: {reply!r}")
+            return
+        session.initialize_reply = dict(reply)
+
+        if self.engine_store is not None:
+            exts = engine_identity.load_extension_fillers()
+            x4_hooks = exts.hooks_for("X4")
+            if x4_hooks:
+                try:
+                    with self.engine_store.read_snapshot() as snap:
+                        ro_tx = _SnapshotTx(snap)
+                        for _piece, hook in x4_hooks:
+                            hook(
+                                ro_tx,
+                                phase="initialize",
+                                session=session.execution_id,
+                                generation=session.generation,
+                                reply=reply,
+                            )
+                except Exception:
+                    session.ready = False
+                    session.closing = True
+                    await close_task.stop_generation(
+                        self,
+                        session.execution_id,
+                        session.generation,
+                        witness=session.process.proof,
+                        run_scope=None,
+                        recorded_boot_id=session.boot_id,
+                        reason="close",
+                        proc=self.proc,
+                        boot_id_path=self.boot_id_path,
+                    )
+                    if is_new_start:
+                        with self.engine_store.write(engine_state.close_write_modules()) as tx:
+                            session_writers.close_failed_start(
+                                tx,
+                                session=session.execution_id,
+                                before_process_ran=False,
+                            )
+                    if raise_on_error:
+                        raise
+                    return
+
+        if raise_on_error:
+            settings_reply = await session.run_control("get_settings", {})
+            if session.applied_model is None and not getattr(session, "_initial_settings_applied", False):
+                session._initial_settings_applied = True
+                session._apply_initial_settings_reply(settings_reply)
+        else:
+            await session.verify_initial_settings()
+        session.ready = True
+
+    # @beacon[
+    #   id=opc@Host.resume,
+    #   slice_labels=opc-basic,opc-claude-host-sessions,
+    #   kind=ast,
+    #   comment=Narrow D-3/B2/CH-R Claude resume: requires execution_id and expect_generation only (zero caller cwd/system_prompt/effort defaults), verifies root run_dir birth snapshot before advancing generation, enforces CH-R attested_peer on recovery=True (forbidding model/effort overrides and forcing live_replacement=False), commits next_generation under resume_write_modules(), drains prior generation under drain_write_modules(), translates canonical requested_model once via oc_backend.native_model_arg, and runs host-owned _initialize_session.,
+    # ]
+    async def resume(
+        self,
+        *,
+        execution_id: str,
+        expect_generation: int | None,
+        model: str | None = None,
+        effort: str | None = None,
+        live_replacement: bool = False,
+        recovery: bool = False,
+        attested_peer: str | None = None,
+        follow_up: bool = False,
+        expect_login: str | None = None,
+        await_confirmation: bool = False,
+        auto_initialize: bool = True,
         stop_grace_s: float = close_task.STOP_GRACE_S,
         kill_grace_s: float = close_task.KILL_GRACE_S,
     ) -> dict[str, Any]:
-        """Resume a Claude session into generation g+1, supporting admitted live-generation replacement (U3-P11)."""
+        """Resume a Claude session into generation g+1 under narrow D-3, B2, and CH-R rules."""
+        import model_catalog
+        import oc_backend
+        from engine import state as engine_state
+
         if self.stopping:
             raise SendBusy("host_exiting", "host is exiting; resume refused")
+        if recovery:
+            if attested_peer != "job:oc-session-recover":
+                raise SendBusy("not_attested", "recovery=True requires kernel-attested job:oc-session-recover")
+            if model is not None or effort is not None:
+                raise SendBusy("invalid_argument", "recovery resume forbids model and effort overrides")
+            live_replacement = False
         if isinstance(expect_generation, bool) or not isinstance(expect_generation, int) or expect_generation < 1:
             raise SendBusy("invalid_generation", "expect_generation must be a positive integer")
+
+        canonical_model: str | None = None
+        if model is not None:
+            oc_backend.native_model_arg("claude", model)
+            canonical_model = oc_backend.canonical_model_id("claude", model)
+        if effort is not None:
+            efforts = model_catalog.canonical_efforts()
+            if not isinstance(effort, str) or effort not in efforts:
+                raise SendBusy("invalid_argument", f"effort must be one of {', '.join(efforts)}: {effort!r}")
+
         sid = _session_key(execution_id)
         exec_id = _execution_id_for(sid)
 
@@ -1542,6 +2061,17 @@ class Host:
                 raise SendBusy(
                     "stale_generation",
                     f"expected generation {expect_generation}, stored generation is {row['generation']!r}",
+                )
+
+            # D-3: verify birth snapshot directly under sessions.run_dir BEFORE advancing generation.
+            raw_run_dir = row.get("run_dir")
+            snap_dir = Path(raw_run_dir) if isinstance(raw_run_dir, str) and raw_run_dir.strip() else None
+            if snap_dir is None or not snap_dir.is_dir() or any(
+                not (snap_dir / fname).is_file() for fname in ("prompt.md", "settings.json", "mcp.json", "launch.json")
+            ):
+                raise SendBusy(
+                    "snapshot_missing",
+                    f"birth snapshot missing under {raw_run_dir!r} for session {exec_id!r}",
                 )
 
             g = expect_generation
@@ -1600,25 +2130,27 @@ class Host:
             new_gen = g + 1
             binding = secrets.token_urlsafe(32)
             binding_sha256 = hashlib.sha256(binding.encode("utf-8")).hexdigest()
-            eff_catalog = catalog if catalog is not None else self.model_catalog
+            resume_start_args: dict[str, Any] | None = None
+            if follow_up or expect_login is not None:
+                resume_start_args = {"follow_up": bool(follow_up)}
+                if expect_login is not None:
+                    resume_start_args["expect_login"] = expect_login
 
-            # Step 3 (U3-P11 / R32-1): commit g+1 with pid=NULL leaving g's spool and read_offset intact.
-            with self.engine_store.write("state") as tx:
+            # Step 3 (U3-P11 / R32-1 / D-3 / CH-R): commit g+1 with pid=NULL leaving g's spool and read_offset intact.
+            with self.engine_store.write(engine_state.resume_write_modules()) as tx:
                 next_res = session_writers.next_generation(
                     tx,
                     session=exec_id,
                     expected_generation=g,
                     boot_id=current_boot,
                     binding_sha256=binding_sha256,
-                    requested_model=model,
-                    requested_ladder=requested_ladder,
-                    requested_rung=requested_rung,
-                    prompt_source=prompt_source,
+                    requested_model=canonical_model,
+                    effort=effort,
                     live_replacement=(g_state == "alive"),
                     current_boot_id=current_boot,
-                    preflight=preflight,
-                    start_args=start_args,
-                    catalog=eff_catalog,
+                    start_args=resume_start_args,
+                    catalog=self.model_catalog,
+                    attested_peer=attested_peer if recovery else None,
                 )
 
             # Step 4: if g was alive, stop via stop_generation(reason='replace') (NO close_requested_at) and drain g.
@@ -1655,40 +2187,42 @@ class Host:
                 else:
                     if isinstance(g_spool, str) and g_spool:
                         _drain_spool_file_to_eof(self.engine_store, exec_id, g, g_spool, g_offset)
-                    with self.engine_store.write("state") as tx:
+                    with self.engine_store.write(engine_state.drain_write_modules()) as tx:
                         session_writers.record_drained(tx, session=exec_id, generation=g)
 
-            # Step 5: spawn g+1 on a fresh FIFO and atomically write pid, pid_start, new spool, read_offset=0.
-            session_dir = Path(row["run_dir"]) if row.get("run_dir") else private_dir(self.root / sid)
+            # Step 5: read {requested_model, cwd, effort, run_dir} strictly from next_res & root birth snapshot.
+            session_dir = Path(next_res["run_dir"])
             gen_dir = private_dir(session_dir / f"g{new_gen:06d}")
             new_spool = str(gen_dir / "stdout.bin")
-            eff_model = model if model is not None else (row["model"] or row["requested_model"] or "")
+            eff_canonical_model = next_res["requested_model"]
+            bare_model = oc_backend.native_model_arg("claude", eff_canonical_model)
+            eff_cwd = next_res["cwd"]
+            eff_effort = next_res["effort"]
+            saved_prompt = (session_dir / "prompt.md").read_text(encoding="utf-8")
 
             if self.launch_builder is not None:
                 spec = self.launch_builder(
                     gen_dir,
                     native_uuid=sid,
-                    cwd=cwd,
-                    model=eff_model,
-                    effort=effort,
-                    system_prompt=system_prompt,
+                    cwd=eff_cwd,
+                    model=bare_model,
+                    effort=eff_effort,
+                    system_prompt=saved_prompt,
                     resume=True,
+                    snapshot_source=str(session_dir),
                     generation=new_gen,
                 )
             else:
-                prior_dir = Path(g_spool).parent if isinstance(g_spool, str) and g_spool else None
                 spec = launch_mod.build_launch(
                     gen_dir,
                     native_uuid=sid,
-                    cwd=cwd,
-                    model=eff_model,
-                    effort=effort,
-                    system_prompt=system_prompt,
+                    cwd=eff_cwd,
+                    model=bare_model,
+                    effort=eff_effort,
+                    system_prompt=saved_prompt,
                     resume=True,
-                    workflowy_url=workflowy_url,
-                    snapshot_source=str(prior_dir) if prior_dir and prior_dir.is_dir() else None,
+                    snapshot_source=str(session_dir),
                     role=row["role"],
-                    account=account,
                     generation=new_gen,
                 )
             child_env = dict(spec["env"])
@@ -1701,7 +2235,7 @@ class Host:
             process = channels.spawn(
                 spec["argv"],
                 run_dir=gen_dir,
-                cwd=cwd,
+                cwd=eff_cwd,
                 env=child_env,
                 proc=self.proc,
                 boot_id_path=self.boot_id_path,
@@ -1736,9 +2270,13 @@ class Host:
                 process.close_readers()
                 return {
                     "execution_id": exec_id,
+                    "native_uuid": sid,
                     "generation": new_gen,
+                    "model": None,
+                    "route_supported": False,
                     "pid": witness_dict["pid"] if witness_dict else None,
                     "close_requested": True,
+                    "run_dir": str(session_dir),
                 }
 
             session = NativeSession(
@@ -1755,19 +2293,28 @@ class Host:
                 proc=self.proc,
                 boot_id_path=self.boot_id_path,
             )
+            session.confirmed_canonical_model = None
+            session.route_supported = False
+            session.initialize_reply = None
             self.sessions[sid] = session
             session.start()
             if auto_initialize and witness_dict is not None:
-                task = asyncio.create_task(self._initialize_session(session))
-                session.control_tasks.add(task)
-                task.add_done_callback(session.control_tasks.discard)
+                if await_confirmation:
+                    await self._initialize_session(session, is_new_start=False, raise_on_error=True)
+                else:
+                    task = asyncio.create_task(self._initialize_session(session, is_new_start=False, raise_on_error=False))
+                    session.control_tasks.add(task)
+                    task.add_done_callback(session.control_tasks.discard)
             return {
                 "execution_id": exec_id,
+                "native_uuid": sid,
                 "generation": new_gen,
+                "model": getattr(session, "confirmed_canonical_model", None),
+                "route_supported": bool(getattr(session, "route_supported", False)),
                 "pid": witness_dict["pid"] if witness_dict else None,
                 "process_witness": witness_dict,
                 "spool": new_spool if witness_dict else None,
-                "run_dir": str(gen_dir),
+                "run_dir": str(session_dir),
                 "carries": next_res["carries"],
             }
 
@@ -2061,9 +2608,15 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch strictly surviving host verbs (health, launch, resume, send, close_session, in-the-act controls excluding set_model, interrupt_all, antigravity, drain, use_account, account_status); serves health and I-8 close_session/antigravity close during host exit while refusing all other verbs host_exiting, and answers every cut verb unknown_method.,
+    #   comment=Dispatch strictly surviving host verbs (health, launch, fork, resume, send, close_session, in-the-act controls excluding set_model, interrupt_all, antigravity, drain, use_account, account_status): enforces D-3/B2/CH-R IPC boundaries (forbidding IPC auto_initialize/auto_setup/attested_peer and resume caller cwd/system_prompt, forwarding socket-attested attested_peer to antigravity/resume and peer_sock to use_account/interrupt_all), serves health and I-8 close_session/antigravity close during host exit while refusing all other verbs host_exiting, and answers every cut verb unknown_method.,
     # ]
-    async def dispatch(self, packet: Mapping[str, Any], *, peer_sock: Any = None) -> Any:
+    async def dispatch(
+        self,
+        packet: Mapping[str, Any],
+        *,
+        peer_sock: Any = None,
+        attested_peer: str | None = None,
+    ) -> Any:
         """Route framed IPC calls strictly to kept verbs; cut verbs answer unknown_method."""
         method = packet.get("method")
         params = packet.get("params", {})
@@ -2090,13 +2643,27 @@ class Host:
         if method == "interrupt_all":
             return await self.interrupt_all(peer_sock=peer_sock, **params)
         if method == "antigravity":
-            return await self.antigravity.dispatch(**params)
+            if "attested_peer" in params:
+                raise SendBusy("invalid_argument", "attested_peer cannot be supplied by IPC caller")
+            return await self.antigravity.dispatch(**params, attested_peer=attested_peer)
         if method == "drain":
             return await self.antigravity.drain(**params)
         if method == "launch":
+            if "auto_initialize" in params or "attested_peer" in params:
+                raise SendBusy("invalid_argument", "auto_initialize and attested_peer cannot be supplied over IPC")
             return await self.launch(**params)
+        if method == "fork":
+            if "auto_initialize" in params or "attested_peer" in params:
+                raise SendBusy("invalid_argument", "auto_initialize and attested_peer cannot be supplied over IPC")
+            return await self.fork(**params)
         if method == "resume":
-            return await self.resume(**params)
+            forbidden = {"auto_initialize", "attested_peer", "cwd", "system_prompt"} & set(params.keys())
+            if forbidden:
+                raise SendBusy(
+                    "invalid_argument",
+                    f"IPC resume forbids parameters: {', '.join(sorted(forbidden))}",
+                )
+            return await self.resume(**params, attested_peer=attested_peer)
         if method == "send":
             values = dict(params)
             exec_id = values.pop("execution_id")
@@ -2117,9 +2684,12 @@ class Host:
     #   id=opc@Host.connection,
     #   slice_labels=opc-host-core,
     #   kind=ast,
-    #   comment=Authenticate same-UID Unix socket connections via SO_PEERCRED uid only, frame IPC packets via wire.read_packet/write_packet, record metrics timings, and return structured failure envelopes.,
+    #   comment=Authenticate same-UID Unix socket connections via SO_PEERCRED uid only, attest CH-R recovery=True resumes exclusively via engine.identity.attested_peer_unit (SO_PEERPIDFD option 77, requiring job:oc-session-recover before any store or spawn touch), preserve semantic codes on StateRefused/IdentityRefused/SeatError, frame IPC packets via wire.read_packet/write_packet, record metrics timings, and return structured failure envelopes.,
     # ]
     async def connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        from engine import identity as engine_identity
+        import oc_backend
+
         oversize = {
             "ok": False,
             "error": "oversize_response",
@@ -2146,9 +2716,36 @@ class Host:
                     return
                 timing = self.metrics.begin(packet, peer_pid) if self.metrics is not None else None
                 try:
-                    result = await self.dispatch(packet, peer_sock=peer)
+                    method = packet.get("method")
+                    params = packet.get("params", {})
+                    attested_peer: str | None = None
+                    is_recovery = (
+                        isinstance(params, dict)
+                        and bool(params.get("recovery"))
+                        and (
+                            method == "resume"
+                            or (method == "antigravity" and params.get("operation") == "resume")
+                        )
+                    )
+                    if is_recovery:
+                        kind, unit = engine_identity.attested_peer_unit(peer, required_act="session_recover")
+                        if (kind, unit) != ("job", "oc-session-recover"):
+                            raise SendBusy(
+                                "not_attested",
+                                f"recovery resume requires job:oc-session-recover, got {kind}:{unit}",
+                            )
+                        attested_peer = f"{kind}:{unit}"
+                    result = await self.dispatch(packet, peer_sock=peer, attested_peer=attested_peer)
                     response: dict[str, Any] = {"ok": True, "result": result}
                 except Exception as error:
+                    if isinstance(error, (StateRefused, engine_identity.IdentityRefused)):
+                        error = SendBusy(
+                            error.code,
+                            error.message,
+                            extra=getattr(error, "details", None),
+                        )
+                    elif isinstance(error, oc_backend.SeatError) and error.code:
+                        error = SendBusy(error.code, str(error), extra=error.extra)
                     response = failure_envelope(error)
                 reply_bytes = None
                 ok = bool(response.get("ok"))

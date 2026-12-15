@@ -50,13 +50,15 @@ def test_claude_live_generation_replacement_stops_drains_without_close_request(t
     eng = _open_engine(tmp_path)
 
     # Child script that emits one final assistant usage frame on SIGTERM and exits 0.
+    ready_flag = tmp_path / "claude_graceful.ready"
     script = tmp_path / "claude_graceful.py"
     script.write_text(
-        "import json, signal, sys, time\n"
+        "import json, pathlib, signal, sys, time\n"
         "def on_term(signum, frame):\n"
         "    print(json.dumps({'type':'assistant','message':{'model':'claude-opus-4-6','usage':{'input_tokens':512}}}), flush=True)\n"
         "    sys.exit(0)\n"
         "signal.signal(signal.SIGTERM, on_term)\n"
+        f"pathlib.Path({str(ready_flag)!r}).write_text('ready', encoding='utf-8')\n"
         "while True:\n"
         "    time.sleep(0.05)\n",
         encoding="utf-8",
@@ -75,7 +77,9 @@ def test_claude_live_generation_replacement_stops_drains_without_close_request(t
             res1 = await h.launch(
                 native_uuid=uid,
                 cwd=str(tmp_path),
-                model="claude-opus-4-6",
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="",
                 auto_initialize=False,
             )
             exec_id = res1["execution_id"]
@@ -83,7 +87,13 @@ def test_claude_live_generation_replacement_stops_drains_without_close_request(t
             g1_witness = res1["process_witness"]
             g1_spool = res1["spool"]
             with eng.write("state") as tx:
-                session_writers.confirm_model(tx, session=exec_id, generation=1, model="claude-opus-4-6")
+                session_writers.confirm_model(tx, session=exec_id, generation=1, model="anthropic/claude-opus-4-6")
+
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not ready_flag.exists():
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise AssertionError("child never registered SIGTERM handler")
+                await asyncio.sleep(0.02)
 
             # Non-replacement resume on live g=1 MUST refuse frontend_alive.
             with pytest.raises(host_mod.SendBusy) as alive_exc:
@@ -91,8 +101,7 @@ def test_claude_live_generation_replacement_stops_drains_without_close_request(t
                     execution_id=exec_id,
                     expect_generation=1,
                     live_replacement=False,
-                    cwd=str(tmp_path),
-                    model="claude-opus-4-6",
+                    model="anthropic/claude-opus-4-6",
                     auto_initialize=False,
                 )
             assert alive_exc.value.code == "frontend_alive"
@@ -103,8 +112,7 @@ def test_claude_live_generation_replacement_stops_drains_without_close_request(t
                 execution_id=exec_id,
                 expect_generation=1,
                 live_replacement=True,
-                cwd=str(tmp_path),
-                model="claude-opus-4-6",
+                model="anthropic/claude-opus-4-6",
                 auto_initialize=False,
                 stop_grace_s=2.0,
                 kill_grace_s=1.0,

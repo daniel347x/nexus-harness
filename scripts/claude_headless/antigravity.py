@@ -486,7 +486,7 @@ def wait_job_removed(
 #   id=opc-neon-host@spawn_in_transient_scope,
 #   slice_labels=opc-neon-host,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Spawn one Neon child gated before exec in a transient scope under static engine-room.slice via busctl StartTransientUnit, wait on JobRemoved with no local deadline, attest /proc/<pid>/cgroup, and kill and reap a failed child without a timer or unscoped fallback.,
+#   comment=Spawn one Neon child gated before exec in a transient scope under static engine-room.slice via busctl StartTransientUnit, wait on JobRemoved with no local deadline, attest /proc/<pid>/cgroup, kill and reap a failed child without a timer or unscoped fallback, and mark positive pre-exec before_process_ran=True strictly when use_exec_gate=True fails and reaps its un-exec'd wrapper before releasing the gate.,
 # ]
 def spawn_in_transient_scope(
     argv: list[str],
@@ -509,6 +509,7 @@ def spawn_in_transient_scope(
     gate_r: int | None = None
     gate_w: int | None = None
     child: subprocess.Popen[Any] | None = None
+    gate_released = False
     try:
         popen = popen_factory or subprocess.Popen
         if use_exec_gate:
@@ -561,11 +562,12 @@ def spawn_in_transient_scope(
             proc=proc,
         )
         if gate_w is not None:
+            gate_released = True
             os.write(gate_w, b"\x01")
             os.close(gate_w)
             gate_w = None
         return (child, attested_scope)
-    except BaseException:
+    except BaseException as exc:
         if gate_r is not None:
             try:
                 os.close(gate_r)
@@ -576,12 +578,19 @@ def spawn_in_transient_scope(
                 os.close(gate_w)
             except OSError:
                 pass
-        if child is not None and child.poll() is None:
-            try:
-                child.kill()
-            except OSError:
-                pass
-            child.wait()
+        reaped_before_exec = False
+        if child is not None:
+            if child.poll() is None:
+                try:
+                    child.kill()
+                except OSError:
+                    pass
+                child.wait()
+            reaped_before_exec = use_exec_gate and not gate_released
+        else:
+            reaped_before_exec = (popen_factory is None) or (use_exec_gate and not gate_released)
+        if reaped_before_exec:
+            setattr(exc, "before_process_ran", True)
         raise
 
 
@@ -1091,6 +1100,9 @@ class Native:
 
         applied_model = advertised.get("model", {}).get("currentValue")
         if isinstance(applied_model, str) and applied_model.strip():
+            import oc_backend
+
+            canonical_applied = oc_backend.canonical_model_id("antigravity", applied_model.strip())
             engine_store = self.host.engine_store
             if engine_store is not None:
                 with engine_store.write("state") as tx:
@@ -1098,9 +1110,10 @@ class Native:
                         tx,
                         session=self.execution_id,
                         generation=self.generation,
-                        model=applied_model.strip(),
+                        model=canonical_applied,
                     )
-            return applied_model.strip()
+            self.confirmed_canonical_model = canonical_applied
+            return canonical_applied
         return None
 
     async def setup_acp(
@@ -1631,10 +1644,12 @@ class Native:
     #   id=opc-neon-host@Native.exited,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Await verified pidfd exit, close stdin, await stdout/stderr EOF for final record_output under R32-1, verify pgrp ESRCH and census.scope_emptied (never cgroup.procs), then commit sessions.record_drained monotonically.,
+    #   comment=Await verified pidfd exit, close stdin, await stdout/stderr EOF for final record_output under R32-1, verify pgrp ESRCH and census.scope_emptied (never cgroup.procs), then commit sessions.record_drained monotonically under drain_write_modules() (releasing bound X12 purge_uses).,
     # ]
     async def exited(self) -> None:
         """Finish end-of-process drain and commit drained_generation once reaped, EOF, pgrp ESRCH, and scope emptied."""
+        from engine import state as engine_state
+
         await self.process.wait()
         self.process.stdin.close()
         try:
@@ -1661,7 +1676,7 @@ class Native:
             can_mark_drained = scope_state == "emptied"
 
         if can_mark_drained and self.host.engine_store is not None:
-            with self.host.engine_store.write("state") as tx:
+            with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
                 session_writers.record_drained(tx, session=self.execution_id, generation=self.generation)
 
         self.writes.put_nowait(None)
@@ -1762,17 +1777,17 @@ class Runtime:
     #   id=opc-neon-host@Runtime.launch,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Launch a fresh Neon generation on engine.sqlite3 sessions.start + transient-scope FIFO channels.spawn + whole-or-none capture_witness + sessions.record_process (ending child immediately if close_requested) + optional ACP setup.,
+    #   comment=D-3/B2/U1 Neon generation-1 launch: requires canonical antigravity/<native> model (translated once via oc_backend.native_model_arg) and canonical effort (zero xhigh default), creates session_dir/workspace when cwd omitted, writes immutable system-prompt.txt directly under session_dir (sessions.run_dir), commits sessions.start under start_write_modules(), spawns in transient scope with pre-exec vs post-spawn close_failed_start distinction, and runs synchronous setup_acp by default (auto_setup=True; setup failure stops child and closes failed start with before_process_ran=False under close_write_modules()).,
     # ]
     async def launch(
         self,
         *,
+        model: str,
+        effort: str,
+        system_prompt: str = "",
+        cwd: str | None = None,
         execution_id: str | None = None,
         native_uuid: str | None = None,
-        cwd: str,
-        model: str,
-        effort: str = "xhigh",
-        system_prompt: str = "",
         role: str = "worker",
         program: str | None = None,
         program_kind: str | None = None,
@@ -1780,6 +1795,7 @@ class Runtime:
         parent: str | None = None,
         seat: str | None = None,
         close_on_done: int = 0,
+        label: str | None = None,
         excluded_families: Any = None,
         requested_ladder: str | None = None,
         requested_rung: str | None = None,
@@ -1788,9 +1804,15 @@ class Runtime:
         preflight: Mapping[str, Any] | None = None,
         start_args: Mapping[str, Any] | None = None,
         catalog: Mapping[str, Any] | None = None,
-        auto_setup: bool = False,
+        auto_setup: bool = True,
+        _origin_op: str = "launch",
+        _source_engine_session_id: str | None = None,
+        _native_source: str | None = None,
     ) -> dict[str, Any]:
         """Start Neon generation 1 strictly on engine.sqlite3 and transient scope under engine-room.slice."""
+        import model_catalog
+        import oc_backend
+        from engine import state as engine_state
         from .host import SendBusy
 
         if self.host.stopping:
@@ -1798,7 +1820,14 @@ class Runtime:
         raw_id = execution_id or native_uuid or str(uuid.uuid4())
         sid = _session_key(raw_id)
         exec_id = _execution_id_for(sid)
-        if not Path(cwd).is_absolute() or not Path(cwd).is_dir():
+        if not isinstance(system_prompt, str):
+            raise ValueError("system_prompt must be a string")
+        bare_model = oc_backend.native_model_arg("antigravity", model)
+        canonical_model = oc_backend.canonical_model_id("antigravity", model)
+        efforts = model_catalog.canonical_efforts()
+        if not isinstance(effort, str) or effort not in efforts:
+            raise ValueError(f"effort must be one of {', '.join(efforts)}: {effort!r}")
+        if cwd is not None and (not isinstance(cwd, str) or not Path(cwd).is_absolute() or not Path(cwd).is_dir()):
             raise ValueError(f"cwd must be an existing absolute directory: {cwd}")
 
         async with self.spawn_lock:
@@ -1807,8 +1836,14 @@ class Runtime:
                 raise SendBusy("boot_id_unreadable", "kernel boot_id is unreadable; cannot start Neon generation")
 
             session_dir = private_dir(self.host.root / "antigravity" / sid)
+            eff_cwd = str(private_dir(session_dir / "workspace")) if cwd is None else str(cwd)
             gen_dir = private_dir(session_dir / "g000001")
             spool_path = str(gen_dir / "stdout.bin")
+            # D-3: immutable birth system-prompt.txt directly under session_dir (sessions.run_dir), never g000001/.
+            prompt_path = session_dir / "system-prompt.txt"
+            prompt_path.write_text(system_prompt, encoding="utf-8")
+            os.chmod(prompt_path, 0o600)
+
             binding = secrets.token_urlsafe(32)
             binding_sha256 = _sha(binding.encode("utf-8"))
             eff_program_kind = program_kind or ("program" if program is not None else "freestanding")
@@ -1821,7 +1856,7 @@ class Runtime:
                 "parent": parent,
                 "role": role,
                 "model": None,
-                "requested_model": model,
+                "requested_model": canonical_model,
                 "requested_ladder": requested_ladder,
                 "requested_rung": requested_rung,
                 "generation": 1,
@@ -1836,22 +1871,28 @@ class Runtime:
                 "covered_seq": 0,
                 "program_kind": eff_program_kind,
                 "run_dir": str(session_dir),
+                "cwd": eff_cwd,
+                "effort": effort,
                 "close_on_done": close_on_done,
                 "excluded_families": excluded_families if program is None else None,
                 "prompt_source": prompt_source,
             }
+            if label is not None:
+                core_row["label"] = label
             eff_catalog = catalog if catalog is not None else self.host.model_catalog
-            with self.host.engine_store.write("state") as tx:
+            with self.host.engine_store.write(engine_state.start_write_modules()) as tx:
                 session_writers.start(
                     tx,
                     core_row=core_row,
                     caller_check=caller_check,
                     preflight=preflight,
                     start_args=start_args,
+                    native_source=_native_source,
                     catalog=eff_catalog,
                 )
 
             scope_unit = neon_scope_unit_name(sid, 1)
+            spawn_attempted = False
             try:
                 if self.builder is not None:
                     spec = self.builder(
@@ -1876,85 +1917,129 @@ class Runtime:
                     AGY_CONTEXT_BINDING=binding,
                     AGY_CONTEXT_HOST_SOCKET=str(self.host.socket_path),
                 )
+                spawn_attempted = True
                 process = channels.spawn(
                     spec["argv"],
                     run_dir=gen_dir,
-                    cwd=cwd,
+                    cwd=eff_cwd,
                     env=child_env,
                     spawner=self._make_spawner(scope_unit),
                     proc=self.proc,
                     boot_id_path=self.boot_id_path,
                 )
-            except BaseException:
-                with self.host.engine_store.write("state") as tx:
-                    session_writers.close_failed_start(tx, session=exec_id)
+            except BaseException as exc:
+                pre_exec = (not spawn_attempted) or bool(getattr(exc, "before_process_ran", False))
+                mods = engine_state.failed_start_write_modules() if pre_exec else engine_state.close_write_modules()
+                with self.host.engine_store.write(mods) as tx:
+                    session_writers.close_failed_start(tx, session=exec_id, before_process_ran=pre_exec)
                 raise
 
             witness_dict = process.proof
             attested_scope = process.run_scope
             close_requested = False
-            if witness_dict is not None:
-                with self.host.engine_store.write("state") as tx:
-                    rp = session_writers.record_process(
-                        tx,
-                        session=exec_id,
-                        generation=1,
-                        pid=int(witness_dict["pid"]),
-                        pid_start=int(witness_dict["pid_start"]),
-                        spool=spool_path,
-                        run_scope=attested_scope,
-                    )
-                    close_requested = bool(rp["close_requested"])
+            try:
+                if witness_dict is not None:
+                    with self.host.engine_store.write("state") as tx:
+                        rp = session_writers.record_process(
+                            tx,
+                            session=exec_id,
+                            generation=1,
+                            pid=int(witness_dict["pid"]),
+                            pid_start=int(witness_dict["pid_start"]),
+                            spool=spool_path,
+                            run_scope=attested_scope,
+                        )
+                        close_requested = bool(rp["close_requested"])
 
-            if close_requested:
-                await close_task.stop_generation(
+                if close_requested:
+                    await close_task.stop_generation(
+                        self,
+                        exec_id,
+                        1,
+                        witness=witness_dict,
+                        run_scope=attested_scope,
+                        recorded_boot_id=current_boot,
+                        reason="close",
+                        proc=self.proc,
+                        boot_id_path=self.boot_id_path,
+                        cgroup_root=self.cgroup_root,
+                    )
+                    process.close_readers()
+                    return {
+                        "execution_id": exec_id,
+                        "generation": 1,
+                        "pid": witness_dict["pid"] if witness_dict else None,
+                        "run_scope": attested_scope,
+                        "run_dir": str(session_dir),
+                        "close_requested": True,
+                    }
+
+                session = Native(
                     self,
-                    exec_id,
-                    1,
-                    witness=witness_dict,
+                    sid=sid,
+                    execution_id=exec_id,
+                    generation=1,
+                    process=process,
+                    spool_path=spool_path,
+                    run_dir=str(gen_dir),
                     run_scope=attested_scope,
-                    recorded_boot_id=current_boot,
-                    reason="close",
+                    boot_id=current_boot,
+                    requested_model=bare_model,
+                    requested_effort=effort,
+                    system_prompt=system_prompt,
+                    binding=binding,
+                    input_stream_known=True,
                     proc=self.proc,
                     boot_id_path=self.boot_id_path,
                     cgroup_root=self.cgroup_root,
                 )
-                process.close_readers()
-                return {
-                    "execution_id": exec_id,
-                    "generation": 1,
-                    "pid": witness_dict["pid"] if witness_dict else None,
-                    "run_scope": attested_scope,
-                    "close_requested": True,
-                }
+                session.confirmed_canonical_model = None
+                self.sessions[sid] = session
+                await session.start_io()
+            except BaseException:
+                if witness_dict is not None:
+                    await close_task.stop_generation(
+                        self,
+                        exec_id,
+                        1,
+                        witness=witness_dict,
+                        run_scope=attested_scope,
+                        recorded_boot_id=current_boot,
+                        reason="close",
+                        proc=self.proc,
+                        boot_id_path=self.boot_id_path,
+                        cgroup_root=self.cgroup_root,
+                    )
+                with self.host.engine_store.write(engine_state.close_write_modules()) as tx:
+                    session_writers.close_failed_start(tx, session=exec_id, before_process_ran=False)
+                raise
 
-            session = Native(
-                self,
-                sid=sid,
-                execution_id=exec_id,
-                generation=1,
-                process=process,
-                spool_path=spool_path,
-                run_dir=str(gen_dir),
-                run_scope=attested_scope,
-                boot_id=current_boot,
-                requested_model=model,
-                requested_effort=effort,
-                system_prompt=system_prompt,
-                binding=binding,
-                input_stream_known=True,
-                proc=self.proc,
-                boot_id_path=self.boot_id_path,
-                cgroup_root=self.cgroup_root,
-            )
-            self.sessions[sid] = session
-            await session.start_io()
             if auto_setup and witness_dict is not None:
-                await session.setup_acp(
-                    origin_op="launch",
-                    cwd=cwd,
-                    mcp_servers=spec.get("mcp_servers", ()),
-                )
+                try:
+                    await session.setup_acp(
+                        origin_op=_origin_op,
+                        cwd=eff_cwd,
+                        mcp_servers=spec.get("mcp_servers", ()),
+                        source_engine_session_id=_source_engine_session_id,
+                    )
+                except BaseException:
+                    session.closing = True
+                    session.setup_complete = False
+                    await close_task.stop_generation(
+                        self,
+                        exec_id,
+                        1,
+                        witness=witness_dict,
+                        run_scope=attested_scope,
+                        recorded_boot_id=current_boot,
+                        reason="close",
+                        proc=self.proc,
+                        boot_id_path=self.boot_id_path,
+                        cgroup_root=self.cgroup_root,
+                    )
+                    with self.host.engine_store.write(engine_state.close_write_modules()) as tx:
+                        session_writers.close_failed_start(tx, session=exec_id, before_process_ran=False)
+                    raise
             return {
                 "execution_id": exec_id,
                 "generation": 1,
@@ -1962,67 +2047,84 @@ class Runtime:
                 "process_witness": witness_dict,
                 "spool": spool_path if witness_dict else None,
                 "run_scope": attested_scope,
-                "run_dir": str(gen_dir),
+                "run_dir": str(session_dir),
                 "engine_session_id": session.engine_session_id,
+                "model": getattr(session, "confirmed_canonical_model", None),
             }
 
     # @beacon[
     #   id=opc-neon-host@Runtime.fork,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Launch a forked Neon child session on engine.sqlite3 reading source engine_session_id from engine.sqlite3 with zero legacy forgotten or account-stamp checks.,
+    #   comment=D-3/B2/U1 Neon fork: reads base via Room.session(live=False), verifies root system-prompt.txt (snapshot_missing), inherits canonical model/effort/cwd/system-prompt when omitted (zero xhigh default), passes native_source=base['engine_session_id'] to sessions.start under start_write_modules(), copies system-prompt.txt under child session_dir, and runs synchronous setup_acp(origin_op='fork') requiring a distinct child sessionId.,
     # ]
     async def fork(
         self,
         *,
         source_execution_id: str,
-        cwd: str,
-        model: str,
-        effort: str = "xhigh",
-        system_prompt: str = "",
+        model: str | None = None,
+        effort: str | None = None,
+        cwd: str | None = None,
+        system_prompt: str | None = None,
         execution_id: str | None = None,
-        auto_setup: bool = False,
+        native_uuid: str | None = None,
+        auto_setup: bool = True,
         **launch_kwargs: Any,
     ) -> dict[str, Any]:
         """Fork a Neon session into a new child execution row backed by engine.sqlite3."""
-        with self.host.engine_store.read_snapshot() as snap:
-            rows = snap.read(
-                "SELECT engine, engine_session_id FROM sessions WHERE id = ?",
-                (source_execution_id,),
-            )
-            if not rows:
-                raise coded(ValueError(f"source session {source_execution_id!r} not found"), EXECUTION_NOT_FOUND)
-            if rows[0]["engine"] != "antigravity":
-                raise ValueError(f"source session {source_execution_id!r} is not antigravity")
-            source_native_sid = rows[0]["engine_session_id"]
+        from engine.room import Room
+        from .host import SendBusy
 
-        result = await self.launch(
+        base_ans = Room(self.host.engine_store).session(source_execution_id, live=False)
+        if not base_ans.get("ok"):
+            raise coded(ValueError(f"source session {source_execution_id!r} not found"), EXECUTION_NOT_FOUND)
+        base = base_ans["data"]
+        if base.get("engine") != "antigravity":
+            raise ValueError(f"source session {source_execution_id!r} is not antigravity")
+
+        base_run_dir = base.get("run_dir")
+        prompt_file = Path(base_run_dir) / "system-prompt.txt" if isinstance(base_run_dir, str) and base_run_dir.strip() else None
+        if prompt_file is None or not prompt_file.is_file():
+            raise SendBusy(
+                "snapshot_missing",
+                f"fork base {source_execution_id!r} missing system-prompt.txt under {base_run_dir!r}",
+            )
+
+        eff_model = base.get("model") if model is None else model
+        if not isinstance(eff_model, str) or not eff_model.strip():
+            raise SendBusy(
+                "model_not_known",
+                f"fork base {source_execution_id!r} has null confirmed model; pass explicit model",
+            )
+        eff_effort = base.get("effort") if effort is None else effort
+        if not isinstance(eff_effort, str) or not eff_effort.strip():
+            raise SendBusy("effort_not_recorded", f"fork base {source_execution_id!r} has null effort")
+        eff_cwd = base.get("cwd") if cwd is None else cwd
+        if not isinstance(eff_cwd, str) or not eff_cwd.strip():
+            raise SendBusy("cwd_not_recorded", f"fork base {source_execution_id!r} has null cwd")
+        eff_prompt = prompt_file.read_text(encoding="utf-8") if system_prompt is None else system_prompt
+        source_native_sid = base.get("engine_session_id")
+
+        return await self.launch(
             execution_id=execution_id,
-            cwd=cwd,
-            model=model,
-            effort=effort,
-            system_prompt=system_prompt,
+            native_uuid=native_uuid,
+            cwd=eff_cwd,
+            model=eff_model,
+            effort=eff_effort,
+            system_prompt=eff_prompt,
             parent=launch_kwargs.pop("parent", source_execution_id),
-            auto_setup=False,
+            auto_setup=auto_setup,
+            _origin_op="fork",
+            _source_engine_session_id=source_native_sid,
+            _native_source=source_native_sid,
             **launch_kwargs,
         )
-        if auto_setup and not result.get("close_requested"):
-            sid = _session_key(result["execution_id"])
-            sess = self.sessions.get(sid)
-            if sess is not None:
-                await sess.setup_acp(
-                    origin_op="fork",
-                    cwd=cwd,
-                    source_engine_session_id=source_native_sid,
-                )
-                result["engine_session_id"] = sess.engine_session_id
-        return result
 
     # @beacon[
     #   id=opc-neon-host@Runtime._attach,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Expected-generation Neon resume/load on I-9 agy_attach_blockers and R32-1: commits next_generation before stop_generation(reason='replace'), drains g under pre-spawn-drain fence, clears run_scope via clear_run_scope_after_drain (AND close_requested_at IS NULL), and spawns g+1 in a fresh engine-room.slice scope.,
+    #   comment=Narrow D-3/B2/CH-R expected-generation Neon resume/load on I-9 agy_attach_blockers and R32-1: verifies root system-prompt.txt before advancing generation, enforces CH-R attested_peer on recovery=True (forbidding model/effort overrides and forcing live_replacement=False), commits next_generation under resume_write_modules(), drains prior generation under drain_write_modules(), clears run_scope via clear_run_scope_after_drain (AND close_requested_at IS NULL), reads {requested_model, cwd, effort, run_dir} from next_res, spawns g+1 in engine-room.slice, and runs synchronous setup_acp by default.,
     # ]
     async def _attach(
         self,
@@ -2030,28 +2132,42 @@ class Runtime:
         mode: str,
         execution_id: str,
         expect_generation: int,
-        cwd: str,
         model: str | None = None,
-        effort: str = "xhigh",
-        system_prompt: str = "",
+        effort: str | None = None,
         live_replacement: bool = False,
-        requested_ladder: str | None = None,
-        requested_rung: str | None = None,
-        prompt_source: str | None = None,
-        preflight: Mapping[str, Any] | None = None,
-        start_args: Mapping[str, Any] | None = None,
-        catalog: Mapping[str, Any] | None = None,
-        auto_setup: bool = False,
+        recovery: bool = False,
+        attested_peer: str | None = None,
+        auto_setup: bool = True,
         stop_grace_s: float = close_task.STOP_GRACE_S,
         kill_grace_s: float = close_task.KILL_GRACE_S,
     ) -> dict[str, Any]:
-        """Resume or load a Neon session into generation g+1 with optional admitted live replacement."""
+        """Resume or load a Neon session into generation g+1 under narrow D-3, B2, and CH-R rules."""
+        import model_catalog
+        import oc_backend
+        from engine import state as engine_state
         from .host import SendBusy
 
         if mode not in ("resume", "load"):
             raise ValueError(f"unsupported Neon attach mode: {mode!r}")
         if self.host.stopping:
             raise SendBusy("host_exiting", f"host is exiting; Neon {mode} refused")
+        if recovery:
+            if mode != "resume":
+                raise SendBusy("invalid_argument", "recovery=True is admitted only on mode='resume'")
+            if attested_peer != "job:oc-session-recover":
+                raise SendBusy("not_attested", "recovery=True requires kernel-attested job:oc-session-recover")
+            if model is not None or effort is not None:
+                raise SendBusy("invalid_argument", "recovery resume forbids model and effort overrides")
+            live_replacement = False
+
+        canonical_model: str | None = None
+        if model is not None:
+            oc_backend.native_model_arg("antigravity", model)
+            canonical_model = oc_backend.canonical_model_id("antigravity", model)
+        if effort is not None:
+            efforts = model_catalog.canonical_efforts()
+            if not isinstance(effort, str) or effort not in efforts:
+                raise SendBusy("invalid_argument", f"effort must be one of {', '.join(efforts)}: {effort!r}")
 
         sid = _session_key(execution_id)
         exec_id = _execution_id_for(sid)
@@ -2105,6 +2221,15 @@ class Runtime:
                 if not check["ok"]:
                     raise SendBusy(check["code"] or "attach_blocked", check["detail"] or "Neon attach refused")
 
+            # D-3: verify root birth snapshot directly under sessions.run_dir BEFORE advancing generation.
+            raw_run_dir = row.get("run_dir")
+            prompt_file = Path(raw_run_dir) / "system-prompt.txt" if isinstance(raw_run_dir, str) and raw_run_dir.strip() else None
+            if prompt_file is None or not prompt_file.is_file():
+                raise SendBusy(
+                    "snapshot_missing",
+                    f"birth system-prompt.txt missing under {raw_run_dir!r} for session {exec_id!r}",
+                )
+
             g = expect_generation
             g_state = check["g_state"]
             g_witness = check["witness"]
@@ -2116,25 +2241,21 @@ class Runtime:
             new_gen = g + 1
             binding = secrets.token_urlsafe(32)
             binding_sha256 = _sha(binding.encode("utf-8"))
-            eff_catalog = catalog if catalog is not None else self.host.model_catalog
 
-            # Step 3 (U3-P11 / R32-1): commit g+1 with pid=NULL leaving g's spool, read_offset, and live run_scope intact.
-            with self.host.engine_store.write("state") as tx:
+            # Step 3 (U3-P11 / R32-1 / D-3 / CH-R): commit g+1 with pid=NULL leaving g's spool, read_offset, and live run_scope intact.
+            with self.host.engine_store.write(engine_state.resume_write_modules()) as tx:
                 next_res = session_writers.next_generation(
                     tx,
                     session=exec_id,
                     expected_generation=g,
                     boot_id=current_boot,
                     binding_sha256=binding_sha256,
-                    requested_model=model,
-                    requested_ladder=requested_ladder,
-                    requested_rung=requested_rung,
-                    prompt_source=prompt_source,
+                    requested_model=canonical_model,
+                    effort=effort,
                     live_replacement=(g_state == "alive"),
                     current_boot_id=current_boot,
-                    preflight=preflight,
-                    start_args=start_args,
-                    catalog=eff_catalog,
+                    catalog=self.host.model_catalog,
+                    attested_peer=attested_peer if recovery else None,
                 )
 
             # Step 4: if g was alive, stop via stop_generation(reason='replace') (NO close_requested_at) and drain g.
@@ -2184,7 +2305,7 @@ class Runtime:
                                 "scope_not_emptied",
                                 f"Neon generation {g} scope {g_scope!r} state is {scope_state!r}",
                             )
-                    with self.host.engine_store.write("state") as tx:
+                    with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
                         session_writers.record_drained(tx, session=exec_id, generation=g)
 
                 # Step 5 (Desk D-576 Note 2): clear g's run_scope post-drain ONLY when close_requested_at IS NULL.
@@ -2196,12 +2317,16 @@ class Runtime:
                         f"Neon session {exec_id!r} closed or changed before post-drain run_scope clear; g's scope preserved",
                     )
 
-            # Step 6: spawn g+1 in a fresh transient scope on a fresh FIFO; commit atomic spool + read_offset=0.
-            session_dir = Path(row["run_dir"]) if row.get("run_dir") else private_dir(self.host.root / "antigravity" / sid)
+            # Step 6: read {requested_model, cwd, effort, run_dir} strictly from next_res & root birth snapshot.
+            session_dir = Path(next_res["run_dir"])
             gen_dir = private_dir(session_dir / f"g{new_gen:06d}")
             new_spool = str(gen_dir / "stdout.bin")
             scope_unit = neon_scope_unit_name(sid, new_gen)
-            eff_model = model if model is not None else (row["model"] or row["requested_model"] or "")
+            eff_canonical_model = next_res["requested_model"]
+            bare_model = oc_backend.native_model_arg("antigravity", eff_canonical_model)
+            eff_cwd = next_res["cwd"]
+            eff_effort = next_res["effort"]
+            saved_prompt = (session_dir / "system-prompt.txt").read_text(encoding="utf-8")
 
             if self.builder is not None:
                 spec = self.builder(
@@ -2229,7 +2354,7 @@ class Runtime:
             process = channels.spawn(
                 spec["argv"],
                 run_dir=gen_dir,
-                cwd=cwd,
+                cwd=eff_cwd,
                 env=child_env,
                 spawner=self._make_spawner(scope_unit),
                 proc=self.proc,
@@ -2271,6 +2396,7 @@ class Runtime:
                     "generation": new_gen,
                     "pid": witness_dict["pid"] if witness_dict else None,
                     "run_scope": attested_scope,
+                    "run_dir": str(session_dir),
                     "close_requested": True,
                 }
 
@@ -2285,23 +2411,41 @@ class Runtime:
                 run_scope=attested_scope,
                 engine_session_id=row.get("engine_session_id"),
                 boot_id=current_boot,
-                requested_model=eff_model,
-                requested_effort=effort,
-                system_prompt=system_prompt,
+                requested_model=bare_model,
+                requested_effort=eff_effort,
+                system_prompt=saved_prompt,
                 binding=binding,
                 input_stream_known=True,
                 proc=self.proc,
                 boot_id_path=self.boot_id_path,
                 cgroup_root=self.cgroup_root,
             )
+            session.confirmed_canonical_model = None
             self.sessions[sid] = session
             await session.start_io()
             if auto_setup and witness_dict is not None:
-                await session.setup_acp(
-                    origin_op=mode,
-                    cwd=cwd,
-                    mcp_servers=spec.get("mcp_servers", ()),
-                )
+                try:
+                    await session.setup_acp(
+                        origin_op=mode,
+                        cwd=eff_cwd,
+                        mcp_servers=spec.get("mcp_servers", ()),
+                    )
+                except BaseException:
+                    session.closing = True
+                    session.setup_complete = False
+                    await close_task.stop_generation(
+                        self,
+                        exec_id,
+                        new_gen,
+                        witness=witness_dict,
+                        run_scope=attested_scope,
+                        recorded_boot_id=current_boot,
+                        reason="close",
+                        proc=self.proc,
+                        boot_id_path=self.boot_id_path,
+                        cgroup_root=self.cgroup_root,
+                    )
+                    raise
             return {
                 "execution_id": exec_id,
                 "generation": new_gen,
@@ -2309,7 +2453,9 @@ class Runtime:
                 "process_witness": witness_dict,
                 "spool": new_spool if witness_dict else None,
                 "run_scope": attested_scope,
-                "run_dir": str(gen_dir),
+                "run_dir": str(session_dir),
+                "engine_session_id": session.engine_session_id,
+                "model": getattr(session, "confirmed_canonical_model", None),
                 "carries": next_res["carries"],
             }
 
@@ -2472,17 +2618,35 @@ class Runtime:
     #   id=opc-neon-host@Runtime.dispatch,
     #   slice_labels=opc-neon-host,opc-host-core,
     #   kind=ast,
-    #   comment=Dispatch strictly surviving Neon operations (launch, fork, resume, load, send, close, drain, quota_read); every cut operation answers unknown_method.,
+    #   comment=Dispatch strictly surviving Neon operations (launch, fork, resume, load, send, close, drain, quota_read): forbids IPC auto_setup/attested_peer/private keys and resume/load caller cwd/system_prompt, forwards CH-R attested_peer strictly on operation='resume', and answers every cut operation unknown_method.,
     # ]
-    async def dispatch(self, *, operation: str, **params: Any) -> Any:
+    async def dispatch(self, *, operation: str, attested_peer: str | None = None, **params: Any) -> Any:
         """Route Neon IPC operations strictly to surviving handlers; cut operations answer unknown_method."""
+        from .host import SendBusy
+
+        if operation in ("launch", "fork", "resume", "load"):
+            bad = [k for k in params if k in ("auto_setup", "attested_peer") or k.startswith("_")]
+            if bad:
+                raise SendBusy(
+                    "invalid_argument",
+                    f"IPC antigravity({operation}) forbids parameters: {', '.join(sorted(bad))}",
+                )
+        if operation in ("resume", "load"):
+            bad_attach = sorted({"cwd", "system_prompt"} & set(params.keys()))
+            if bad_attach:
+                raise SendBusy(
+                    "invalid_argument",
+                    f"IPC antigravity({operation}) forbids parameters: {', '.join(bad_attach)}",
+                )
         if operation == "launch":
             return await self.launch(**params)
         if operation == "fork":
             return await self.fork(**params)
         if operation == "resume":
-            return await self.resume(**params)
+            return await self.resume(**params, attested_peer=attested_peer)
         if operation == "load":
+            if params.get("recovery"):
+                raise SendBusy("invalid_argument", "recovery=True is admitted only on operation='resume'")
             return await self.load(**params)
         if operation == "send":
             values = dict(params)

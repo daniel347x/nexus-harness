@@ -110,10 +110,13 @@ def build_launch_params(
     workflowy_url: str | None = None,
 ) -> dict:
     """The exact one host ``launch`` request for cold bootstrap of ``role:primary``; zero labels."""
+    import oc_backend
+
+    canonical_model = oc_backend.canonical_model_id("claude", model)
     return {
         "native_uuid": native_uuid,
         "cwd": str(cwd),
-        "model": model,
+        "model": canonical_model,
         "effort": effort,
         "system_prompt": prompt_text,
         "resume": False,
@@ -137,10 +140,13 @@ def host_client(args: argparse.Namespace):
 #   id=opc@claude_manager_headless.run_launch,
 #   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
-#   comment=Case-4 cold bootstrap of role:primary only: checks Room.seat('role:primary') refusing primary_already_seated before any host call, launches with zero labels, and binds role:primary via I-6 sessions.seat(caller=None, env={}) with --number and seat_input.,
+#   comment=Case-4 cold bootstrap of role:primary only: normalizes --model via oc_backend.canonical_model_id, checks Room.seat('role:primary') refusing primary_already_seated before any host call, launches with zero labels, and binds role:primary via I-6 sessions.seat(caller=None, env={}) with --number and seat_input.,
 # ]
 def run_launch(client, args: argparse.Namespace, *, store=None) -> dict:
     """Bootstrap ``role:primary`` via case 4 only when no live holder exists."""
+    import oc_backend
+
+    canonical_model = oc_backend.canonical_model_id("claude", args.model)
     first_input_text = _resolve_first_input(args)
     native_uuid = exact_uuid(args.uuid) if args.uuid else str(uuid_module.uuid4())
     expected_sid = "cc-" + native_uuid
@@ -178,7 +184,7 @@ def run_launch(client, args: argparse.Namespace, *, store=None) -> dict:
                 prompt["text"],
                 native_uuid=native_uuid,
                 cwd=args.cwd or MANAGER_CWD,
-                model=args.model,
+                model=canonical_model,
                 effort=args.effort,
                 agent=args.agent,
                 program=args.program,

@@ -72,13 +72,15 @@ def test_generation_writes_null_before_spawn(tmp_path, monkeypatch):
         res = await h.launch(
             native_uuid=uid,
             cwd=str(tmp_path),
-            model="claude-opus-4-6",
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
             auto_initialize=False,
         )
-        assert seen_model_at_spawn == [(None, "claude-opus-4-6", None)]
+        assert seen_model_at_spawn == [(None, "anthropic/claude-opus-4-6", None)]
         row = eng.read("SELECT model, requested_model FROM sessions WHERE id = ?", (res["execution_id"],))[0]
         assert row["model"] is None
-        assert row["requested_model"] == "claude-opus-4-6"
+        assert row["requested_model"] == "anthropic/claude-opus-4-6"
         sess = h.sessions[uid]
         await h.stop_session(res["execution_id"], 1, stop_grace_s=1.0, kill_grace_s=1.0)
         await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)
@@ -119,14 +121,24 @@ def test_claude_readback_applied_model_by_cas(tmp_path, monkeypatch):
         tail_task = asyncio.create_task(channels.tail_tick(h))
         try:
             uid = str(uuid.uuid4())
-            res = await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-sonnet-4-6", auto_initialize=True)
+            res = await h.launch(
+                native_uuid=uid,
+                cwd=str(tmp_path),
+                model="anthropic/claude-sonnet-4-6",
+                effort="high",
+                system_prompt="",
+                auto_initialize=True,
+            )
             exec_id = res["execution_id"]
-            await _wait_until(lambda: eng.read("SELECT model FROM sessions WHERE id = ?", (exec_id,))[0]["model"] == "claude-sonnet-4-6")
+            await _wait_until(
+                lambda: eng.read("SELECT model FROM sessions WHERE id = ?", (exec_id,))[0]["model"]
+                == "anthropic/claude-sonnet-4-6"
+            )
 
             # Second confirm_model CAS on same generation is a no-op because model IS NOT NULL.
             with eng.write("state") as tx:
-                assert session_writers.confirm_model(tx, session=exec_id, generation=1, model="claude-other") is False
-            assert eng.read("SELECT model FROM sessions WHERE id = ?", (exec_id,))[0]["model"] == "claude-sonnet-4-6"
+                assert session_writers.confirm_model(tx, session=exec_id, generation=1, model="anthropic/claude-other") is False
+            assert eng.read("SELECT model FROM sessions WHERE id = ?", (exec_id,))[0]["model"] == "anthropic/claude-sonnet-4-6"
 
             sess = h.sessions[uid]
             await h.stop_session(exec_id, 1, stop_grace_s=1.0, kill_grace_s=1.0)
@@ -171,13 +183,20 @@ def test_readback_without_model_leaves_null(tmp_path, monkeypatch):
         tail_task = asyncio.create_task(channels.tail_tick(h))
         try:
             uid = str(uuid.uuid4())
-            res = await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=True)
+            res = await h.launch(
+                native_uuid=uid,
+                cwd=str(tmp_path),
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="",
+                auto_initialize=True,
+            )
             exec_id = res["execution_id"]
             sess = h.sessions[uid]
             await _wait_until(lambda: sess.ready and not sess.control_tasks)
             row = eng.read("SELECT model, requested_model FROM sessions WHERE id = ?", (exec_id,))[0]
             assert row["model"] is None
-            assert row["requested_model"] == "claude-opus-4-6"
+            assert row["requested_model"] == "anthropic/claude-opus-4-6"
             await h.stop_session(exec_id, 1, stop_grace_s=1.0, kill_grace_s=1.0)
             await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)
         finally:
@@ -222,7 +241,14 @@ def test_witness_mismatch_sets_null_by_cas(tmp_path, monkeypatch):
         tail_task = asyncio.create_task(channels.tail_tick(h))
         try:
             uid = str(uuid.uuid4())
-            res = await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=True)
+            res = await h.launch(
+                native_uuid=uid,
+                cwd=str(tmp_path),
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="",
+                auto_initialize=True,
+            )
             exec_id = res["execution_id"]
             sess = h.sessions[uid]
             # Wait until get_settings confirmed and the subsequent mismatched assistant frame cleared sessions.model to NULL.
@@ -311,7 +337,7 @@ def test_neon_config_option_update_preserves_immutable_setup_model(tmp_path):
             res = await h.antigravity.launch(
                 native_uuid=uid,
                 cwd=str(tmp_path),
-                model="gemini-4-neon",
+                model="antigravity/gemini-4-neon",
                 effort="xhigh",
                 auto_setup=True,
             )
@@ -320,7 +346,7 @@ def test_neon_config_option_update_preserves_immutable_setup_model(tmp_path):
             await _wait_until(lambda: eng.read("SELECT context_tokens FROM sessions WHERE id = ?", (exec_id,))[0]["context_tokens"] == 4200)
             row = eng.read("SELECT model, engine_session_id, context_tokens, context_window FROM sessions WHERE id = ?", (exec_id,))[0]
             # Immutable setup receipt preserved despite later config_option_update!
-            assert row["model"] == "gemini-4-neon"
+            assert row["model"] == "antigravity/gemini-4-neon"
             assert row["engine_session_id"] == "conv-1"
             assert row["context_window"] == 1048576
 

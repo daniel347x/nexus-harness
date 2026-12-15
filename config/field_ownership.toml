@@ -151,6 +151,12 @@ kind = "job"
 unit = "oc-login-watch.service"
 acts = ["own_failure", "notice", "login_resume", "use_account"]
 
+[[non_session_actors]]
+id = "job:oc-session-recover"
+kind = "job"
+unit = "oc-session-recover.service"
+acts = ["own_failure", "notice", "session_recover"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
@@ -194,6 +200,14 @@ unit = "oc-payload-proxy.service"
 owner_unit = "unit3"
 manager = "system"
 class = "continuous_service"
+
+[[units]]
+unit = "oc-session-recover.service"
+owner_unit = "unit3"
+manager = "system"
+class = "timer_job"
+timer = "oc-session-recover.timer"
+halt_class = "pause"
 
 [[fields]]
 block = "engine.optimizer.optimizer_passes"
