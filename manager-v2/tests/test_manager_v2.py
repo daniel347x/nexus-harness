@@ -881,6 +881,7 @@ def test_v2_static_ui_includes_legend_context_and_new_session_buttons():
     programs_js = (V2_DIR / "static" / "v2-programs-pane.js").read_text(encoding="utf-8")
     conv_js = (V2_DIR / "static" / "v2-conversation-core.js").read_text(encoding="utf-8")
     rounds_js = (V2_DIR / "static" / "v2-rounds-pane.js").read_text(encoding="utf-8")
+    filter_js = (V2_DIR.parent / "transcription-pane" / "static" / "tag-filter.js").read_text(encoding="utf-8")
 
     # Standalone index.html mounts the exact shared direct-mount modules; Stage B's Programs pane owns
     # the programs list, filters, detail view and the yellow turn-live legend inside v2-programs-pane.js.
@@ -925,7 +926,10 @@ def test_v2_static_ui_includes_legend_context_and_new_session_buttons():
     assert "patchTurnNode" in conv_js and "opc-glare" in conv_js
     assert "used · " in conv_js and "left (" in conv_js and "ctx.measured_at" in conv_js
     assert "v2-mark-btn" in conv_js and "v2-read-btn" in conv_js and "v2-reply-btn" in conv_js
-    assert "dataset.excluded" in rounds_js and "contextmenu" in rounds_js and "pointerdown" in rounds_js
+    assert "dataset.excluded" in rounds_js and "dataset.required" in rounds_js
+    assert "tag-filter.js" in rounds_js and "tagFilter.matches" in rounds_js and "tagFilter.wire" in rounds_js
+    assert "matchesTagFilter" not in rounds_js and "wireTagChip" not in rounds_js
+    assert "contextmenu" in filter_js and "pointerdown" in filter_js
     assert "fetchDecision" in rounds_js and "fetchNote" in rounds_js
     assert "v2-undo-inline" in rounds_js
 
@@ -1915,6 +1919,7 @@ class FakeNode {
 
 let activeSelection = { isCollapsed: true, anchorNode: null, focusNode: null };
 const fakeDoc = {
+  baseURI: 'http://fixture.invalid/',
   createElement(tag) { return new FakeNode(tag, fakeDoc); },
   createDocumentFragment() { return new FakeNode('#fragment', fakeDoc); },
   getSelection() { return activeSelection; },
@@ -1922,6 +1927,7 @@ const fakeDoc = {
 
 const sandbox = {
   console,
+  URL,
   globalThis: null,
   document: fakeDoc,
   window: { addEventListener() {}, removeEventListener() {} },
@@ -1930,7 +1936,9 @@ const sandbox = {
 sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
 for (const file of ['markdown.js', 'v2-marks-client.js', 'v2-conversation-core.js', 'v2-rounds-pane.js']) {
-  vm.runInContext(fs.readFileSync(process.argv[1] + '/' + file, 'utf8'), sandbox, { filename: file });
+  vm.runInContext(fs.readFileSync(process.argv[1] + '/' + file, 'utf8'), sandbox, { filename: file,
+    importModuleDynamically: () => import('data:text/javascript;base64,' +
+      fs.readFileSync(require('path').join(process.argv[1], '../../transcription-pane/static/tag-filter.js')).toString('base64')) });
 }
 
 // 1. Test patchTurnNode in-place preservation of DOM node identity, open thinking <details>, open tool drawer, and selection!
@@ -1995,7 +2003,7 @@ if (incidental.length !== 0) {
 console.log('JS_OK');
 """
     res = subprocess.run(
-        ["node", "-e", script, str(V2_DIR / "static")],
+        ["node", "--experimental-vm-modules", "-e", script, str(V2_DIR / "static")],
         capture_output=True,
         text=True,
         check=False,
@@ -2208,9 +2216,11 @@ const win = {
 };
 doc.defaultView = win;
 doc.body = new FakeNode('body', doc);
+doc.baseURI = 'http://fixture.invalid/';
 
 const sandbox = {
   console,
+  URL,
   globalThis: null,
   document: doc,
   window: win,
@@ -2226,7 +2236,9 @@ const sandbox = {
 sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
 for (const f of ['markdown.js', 'v2-marks-client.js', 'v2-conversation-core.js', 'v2-rounds-pane.js']) {
-  vm.runInContext(fs.readFileSync(path.join(STATIC_DIR, f), 'utf8'), sandbox, { filename: f });
+  vm.runInContext(fs.readFileSync(path.join(STATIC_DIR, f), 'utf8'), sandbox, { filename: f,
+    importModuleDynamically: () => import('data:text/javascript;base64,' +
+      fs.readFileSync(path.join(REPO_ROOT, 'transcription-pane/static/tag-filter.js')).toString('base64')) });
 }
 
 const M = sandbox.opcV2Marks;
@@ -2311,7 +2323,7 @@ def _run_node_js(body: str, *, timeout: int = 25) -> str:
         + "})().catch(err => { console.error((err && err.stack) || String(err)); process.exit(1); });\n"
     )
     res = subprocess.run(
-        ["node", "-e", script, str(V2_DIR / "static"), str(V2_DIR.parent)],
+        ["node", "--experimental-vm-modules", "-e", script, str(V2_DIR / "static"), str(V2_DIR.parent)],
         capture_output=True,
         text=True,
         check=False,
