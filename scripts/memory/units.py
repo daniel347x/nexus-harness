@@ -46,9 +46,9 @@ def _unit_states():
     try:
         done = subprocess.run(
             ["systemctl", "show", "--property=Id,LoadState,UnitFileState,ActiveState,NeedDaemonReload", *UNITS],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError:
         return {}
     rows = {}
     for block in done.stdout.strip().split("\n\n"):
@@ -59,10 +59,7 @@ def _unit_states():
 
 
 def _sudo(*command):
-    try:
-        done = subprocess.run(["sudo", "-n", *command], capture_output=True, text=True, timeout=120)
-    except subprocess.TimeoutExpired as error:
-        raise RuntimeError(f"sudo {' '.join(command)} timed out") from error
+    done = subprocess.run(["sudo", "-n", *command], capture_output=True, text=True)
     if done.returncode:
         raise RuntimeError(f"sudo {' '.join(command)}: {(done.stderr or done.stdout).strip()}")
 
@@ -163,8 +160,7 @@ The other levels are indexed where they live, not copied here.
 
 - `horizon.md`: orientation compiled from active claims; not evidence.
 - `claims/‹topic›.md`: dated claims with checked quotations and their sources.
-- `rulings/YYYY/MM/DD/`: one file per Desk ruling, including its grill notes.
-- `desk-modes.yaml`: the default level bar and Grill Me mode, and program overrides.
+- `rulings/YYYY/MM/DD/`: historical Desk ruling exports; live rulings and Desk modes live in the Engine Room database.
 
 ## The six levels
 
@@ -179,8 +175,7 @@ The other levels are indexed where they live, not copied here.
 
 Only the claim writer writes claims (`oc.sh mem claim …`) and compiles
 `horizon.md` (`oc.sh mem claims horizon`). Only the Desk writes rulings
-(`oc.sh desk rule`). Change `desk-modes.yaml` through `oc.sh desk mode`.
-The build seeds its default only when the file is absent.
+(`oc.sh desk rule`) and updates Desk modes (`oc.sh desk mode`) in the Engine Room database.
 
 Every memory commit is authored `nexus-data memory`; find them with
 `git log --author="nexus-data memory"`. The writer shares the export's lock,
@@ -194,13 +189,31 @@ Next: the spec [ap:UPUFQU], the Desk's permission [ap:9CZAZP], and
 """
 
 
+def _written_by(env=None) -> str:
+    """Resolve commit author attribution strictly through I-3 identity."""
+    from engine import identity
+
+    try:
+        return identity.session_identity(env)
+    except identity.IdentityRefused as err:
+        if err.code != "no_identity":
+            raise
+    try:
+        kind, unit = identity.attested_unit(environ=env)
+        return f"{kind}:{unit}"
+    except identity.IdentityRefused as err:
+        if err.code == "not_attested":
+            return "terminal"
+        raise
+
+
 # @beacon[
 #   id=memory-units@write_nexus_files,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Writes memory/README.md and the root README's one agreed line via one durable seed request through MemoryWriter; makes no commit for unchanged bytes and submits no retired Desk seed.,
+#   comment=Writes memory/README.md and the root README's one agreed line via one durable seed request through MemoryWriter attributed by I-3 identity; makes no commit for unchanged bytes and submits no retired Desk seed.,
 # ]
-def write_nexus_files(cfg, *, writer=None):
+def write_nexus_files(cfg, *, writer=None, env=None):
     """Write the piece E readme seed through an S10.2 durable seed request, idempotently."""
     from oc_export_git import Repo
     from oc_export_layout import REPO_README_WRITERS_LINE
@@ -208,7 +221,7 @@ def write_nexus_files(cfg, *, writer=None):
 
     repo = Repo(Path(cfg["nexus_data"]))
     mw = writer if writer is not None else MemoryWriter(repo.path, Path(cfg["state_dir"]))
-    written_by = "piece E · quick-sol61-fast-xhigh ses_dc97418e0ffeYzQCb8s7gqr7Uj"
+    written_by = _written_by(env)
 
     def message(subject, reason):
         return f"{subject}\n\nReason: {reason}\nLevel: -\nWritten-By: {written_by}\n"

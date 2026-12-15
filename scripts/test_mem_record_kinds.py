@@ -1,143 +1,88 @@
-"""The Desk reads a stored record kind without depending on Program Core's store."""
-import sys
-import sqlite3
-from types import ModuleType, SimpleNamespace
-from unittest.mock import Mock
+"""Labels and L3 records carry structural kinds only: no stored kind, no title or tag inference."""
+import json
 
 import pytest
 
-from engine.store import Store
-from memory import labels
+from memory import l3_nexus as l3, labels, store
 
 
-@pytest.fixture(autouse=True)
-def optional_store(monkeypatch):
-    opened = Mock(return_value=Mock())
-    callbacks = []
-    monkeypatch.setattr(labels, "_KIND_STORE", None)
-    monkeypatch.setattr(labels, "_KIND_STORE_TRIED", False)
-    monkeypatch.setattr(Store, "reader", opened)
-    monkeypatch.setattr(labels.atexit, "register", callbacks.append)
-    return SimpleNamespace(opened=opened, callbacks=callbacks)
+def test_labels_no_longer_exposes_a_stored_record_kind_reader():
+    for name in ("kind_of_title", "_stored_kind", "_KIND_STORE", "_KIND_STORE_TRIED"):
+        assert not hasattr(labels, name), f"labels still exposes the retired {name}"
 
 
-def stub_record(monkeypatch, read):
-    api = ModuleType("engine.meta.records")
-    api.record = read
-    monkeypatch.setitem(sys.modules, api.__name__, api)
-
-
-@pytest.mark.parametrize(("stored", "expected"), [
-    ("program", "root"), ("skyview", "skyview"), ("spec", "spec"), ("brief", "spec"),
-    ("card", "card"), ("conductor_state", "state"), ("ledger", "state"), ("scope", "other"),
-    ("socket", "result"), ("decision", "decision"), ("consolidation", "result"),
-    ("audit", "other"), ("verdict", "result"), ("report", "result"), ("human", "for-human"),
-    ("steer", "steer"), ("qa", "boom-answer"), ("log", "other"), ("note", "detail"),
+@pytest.mark.parametrize(("title", "tags", "path"), [
+    ("⚖️ DECISION · work", [], ""),
+    ("⚖️ [ap:ABC] RESULT · work", ["#prog-result"], "CARD.md"),
+    ("⚖️ CONSOLIDATION · FINAL", ["prog-verdict--expand"], "PROGRAM.md"),
+    ("📇 Card", [], ""),
+    ("PROGRAM · example", ["#prog-root"], "README.md"),
 ])
-def test_stored_kind_overrides_title_tags_and_path(monkeypatch, stored, expected):
-    seen = []
-    stub_record(monkeypatch, lambda store, ap: seen.append(ap) or {"kind": stored})
-    assert labels.kind_of_title("[ap:OWN123] ⚖️ DECISION · stale title",
-                                ["prog-result"], "CARD.md") == expected
-    assert seen == ["[ap:OWN123]"]
+def test_label_and_hit_json_use_only_the_carried_kind(title, tags, path):
+    hit = {"level": 3, "title": title, "tags": tags, "path": path, "ref": "wf:fixture¶0"}
+    # A title, a tag and a filename never infer a kind: only the hit's own kind does.
+    assert labels.label(hit) == "L3·not known"
+    assert labels.hit_json(hit)["kind"] == "not known"
+    assert "record_kind" not in labels.hit_json(hit)
+    assert "L3·not known" in labels.hit_header(hit, now_ms=1796200000000)
+    typed = {**hit, "kind": "spec"}
+    assert labels.label(typed) == "L3·spec"
+    assert labels.hit_json(typed)["kind"] == "spec"
+
+
+def test_kind_less_hits_fall_back_to_not_known_at_every_level():
+    assert labels.label({"level": 3}) == "L3·not known"
+    assert labels.hit_json({"level": 3})["kind"] == "not known"
+    assert labels.label({"level": 3, "kind": ""}) == "L3·not known"
+
+
+@pytest.mark.parametrize(("path", "suffix", "expected"), [
+    ("programs/2026/12/01--ROOTAP--fixture/CARD.md", "", "card"),
+    ("programs/2026/12/01--ROOTAP--fixture/README.md", "", "root"),
+    ("programs/2026/12/01--ROOTAP--fixture/PROGRAM.md", "ROOT", "root"),
+    ("reports/2026/12/RPT/index.html", "", "html-report"),
+    ("reports/2026/12/RPT/notes.htm", "", "html-report"),
+    ("programs/2026/12/01--ROOTAP--fixture/artifacts/RPT/index.html", "", "html-report"),
+    ("programs/2026/12/01--ROOTAP--fixture/20261201-0100--CHAP01--note.md", "CHAP01", "page"),
+    ("programs/2026/12/01--ROOTAP--fixture/PROGRAM.md", "SPEC11", "page"),
+    ("programs/2026/12/01--ROOTAP--fixture/PROGRAM.md", "CARD", "page"),
+])
+def test_structural_filename_kinds_only(path, suffix, expected):
+    assert l3._structural_kind(path, suffix) == expected
     assert expected in labels.KINDS[3]
 
 
-@pytest.mark.parametrize(("title", "expected_ap"), [
-    ("[ap:abc] ⚖️ RESULT · about [ap:CITED1]", "[ap:ABC]"),
-    ("  [AP:AbC123xyz] ⚖️ RESULT · about [ap:CITED1]", "[ap:ABC123XYZ]"),
-    ("⚖️ [AP:aBc] RESULT · about [ap:CITED1]", "[ap:ABC]"),
-    ("ℹ️ [ap:abc] ⚖️ RESULT · about [ap:CITED1]", "[ap:ABC]"),
-    ("⚖️ RESULT · about [ap:CITED1]", None),
-    ("[ap:ab] ⚖️ RESULT · about [ap:CITED1]", None),
+def item(title, text="Structural record prose.", suffix=None, tags=(), **frontmatter):
+    return {"suffix": suffix, "title": title, "raw_title": title, "ap": "ABCD12",
+            "tags": list(tags), "text": text, "depth": 1, "parent": None,
+            "frontmatter": frontmatter}
+
+
+@pytest.mark.parametrize(("path", "suffix", "expected"), [
+    ("programs/example/CARD.md", "", "card"),
+    ("programs/example/README.md", "", "root"),
+    ("programs/example/20261201-0100--SPEC11--spec.md", "SPEC11", "page"),
+    ("reports/2026/12/RPT/index.html", "", "html-report"),
 ])
-def test_only_the_own_leading_id_reaches_the_store(monkeypatch, optional_store, title, expected_ap):
-    seen = []
-    stub_record(monkeypatch, lambda store, ap: seen.append(ap) or {"kind": "verdict"})
-    assert labels.kind_of_title(title, ["prog-result"]) == "result"
-    assert seen == ([expected_ap] if expected_ap else [])
-    assert optional_store.opened.call_count == bool(expected_ap)
+def test_l3_documents_carry_structural_kinds_and_no_record_kind(tmp_path, path, suffix, expected):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    doc, chunks, edges = l3.document(db, path, item("A record", suffix=suffix), 1796200000000)
+    assert doc["kind"] == expected
+    assert doc["level"] == 3 and doc["path"] == path
+    meta = doc["meta_json"]
+    assert "record_kind" not in meta
+    assert "record_kind" not in json.dumps(doc, ensure_ascii=False)
+    assert chunks and edges is not None
+    db.close()
 
 
-@pytest.mark.parametrize("row", [
-    None, {}, {"kind": "unknown"}, {"kind": "page"}, {"kind": "not-a-record-kind"},
-    {"kind": None}, {"kind": []}, [],
-])
-def test_absent_unknown_outside_or_malformed_rows_use_workflowy(monkeypatch, row):
-    stub_record(monkeypatch, lambda store, ap: row)
-    assert labels.kind_of_title("[ap:ABC] ⚖️ FINAL · a scope") == "result"
-    assert labels.kind_of_title("[ap:ABC] 📎 Detail") == "detail"
-
-
-@pytest.mark.parametrize("failure", [ImportError, OSError, LookupError, RuntimeError])
-@pytest.mark.parametrize("stage", ["open", "read"])
-def test_store_read_or_lookup_errors_use_workflowy(monkeypatch, optional_store, capsys, failure, stage):
-    def fail(store, ap):
-        raise failure("The optional store cannot be read.")
-    stub_record(monkeypatch, fail)
-    if stage == "open":
-        optional_store.opened.side_effect = failure("The optional store cannot be opened.")
-    assert labels._stored_kind("[ap:OWN123]") is None
-    assert labels.kind_of_title("[ap:OWN123] ⚖️ GO · review") == "result"
-    assert optional_store.opened.call_count == 1
-    assert len(optional_store.callbacks) == (stage == "read")
-    assert capsys.readouterr().out == ""
-
-
-def test_missing_program_core_import_uses_workflowy(monkeypatch):
-    monkeypatch.setitem(sys.modules, "engine.meta.records", None)
-    assert labels._stored_kind("[ap:OWN123]") is None
-    assert labels.kind_of_title("[ap:OWN123] ⚖️ CONSOLIDATION · FINAL") == "result"
-
-
-@pytest.mark.parametrize(("title", "tags"), [
-    ("⚖️ RESULT · work", []), ("⚖ RESULT · work", []), ("RESULT · work", []),
-    ("⚖️ GO · review", []), ("⚖️ NO-GO · review", []), ("⚖️ AMEND · review", []),
-    ("⚖️ CONSOLIDATION · FINAL", []), ("⚖️ FINAL · a scope", []),
-    ("⚖️ PREFIX · a scope", []),
-    ("⚖️ A renamed result", ["#prog-result"]),
-    ("⚖️ A renamed result", ["prog-result--expand"]),
-    ("⚖️ A renamed verdict", ["#prog-verdict"]),
-    ("[ap:ABC] ⚖️ RESULT · work", []),
-    ("[ap:ABCDEFGHIJK] ⚖️ FINAL · a scope", []),
-    ("⚖️ [ap:abc] RESULT · about [ap:CITED1]", []),
-    ("ℹ️ [ap:abc] ⚖️ FINAL · about [ap:CITED1]", []),
-])
-def test_results_verdicts_and_finals_are_not_decisions_without_a_store(monkeypatch, title, tags):
-    monkeypatch.setitem(sys.modules, "engine.meta.records", None)
-    assert labels.kind_of_title(title, tags) == "result"
-
-
-def test_stored_kind_reaches_both_text_and_json_hits(monkeypatch):
-    stub_record(monkeypatch, lambda store, ap: {"kind": "consolidation"})
-    hit = {"level": 3, "title": "[ap:OWN123] ⚖️ DECISION · stale title",
-           "ref": "wf:fixture¶0"}
-    assert labels.label(hit) == "L3·result"
-    assert labels.hit_json(hit)["kind"] == "result"
-
-
-def test_real_meta_records_row_is_read_with_one_handle_and_closed_at_exit(optional_store):
-    from engine.meta import records
-    store = Store.memory()
-    try:
-        records.ensure(store)
-        with store.write("meta") as tx:
-            records.put(tx, [{"ap": "[ap:OWN123]", "kind": "verdict", "list_version": 1,
-                              "source": "backfill", "typed_at": 1}])
-        optional_store.opened.return_value = store
-        changes = store.db.total_changes
-        title = "⚖️ [AP:own123] DECISION · stale title · cites [ap:OTHER1]"
-        assert labels.kind_of_title(title) == "result"
-        assert labels.kind_of_title(title) == "result"
-        assert store.db.total_changes == changes
-        records.retype(store, "[ap:OWN123]", "spec", "test fixture", "A deliberate new kind.")
-        changes = store.db.total_changes
-        assert labels.kind_of_title(title) == "spec"  # The connection is reused, not the row's answer.
-        assert store.db.total_changes == changes
-        optional_store.opened.assert_called_once_with()
-        assert len(optional_store.callbacks) == 1
-        optional_store.callbacks[0]()
-        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
-            store.read("SELECT * FROM meta_records")
-    finally:
-        store.close()
+def test_l3_document_kind_never_follows_the_title_tags_or_export_state(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    doc, _, _ = l3.document(
+        db, "programs/example/20261201-0100--CHAP01--note.md",
+        item("⚖️ DECISION · [ap:ABCD12] FINAL", tags=["#prog-result", "prog-verdict--expand"],
+             suffix="CHAP01", state="frozen"),
+        1796200000000, program_title="Example")
+    assert doc["kind"] == "page"
+    assert doc["meta_json"]["tags"] == ["#prog-result", "prog-verdict--expand"]
+    db.close()

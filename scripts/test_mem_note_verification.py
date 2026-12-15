@@ -1,10 +1,11 @@
 import hashlib
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
 
-from memory import app_notes, l1_migration, note_parts, note_verification as check, store
+from memory import app_notes, l1_migration, note_parts, note_verification as check, refs, store
 
 
 def partition(text, spans=None, method="model"):
@@ -131,7 +132,9 @@ def test_invalid_verification_has_one_call_and_never_admits_a_prefix(rows):
     result, receipt = check.verify([request()], call=call)
     assert len(calls) == 1 and receipt["failures"]
     assert all(s["kind"] != "dan" for s in result["fixture"]["spans"])
-    assert result["fixture"]["verification"]["failure"] == "PartitionError"
+    failure = result["fixture"]["verification"]["failure"]
+    assert failure.startswith("verification_error: PartitionError: ")
+    assert receipt["failures"][0]["why"] == failure
 
 
 def test_verification_is_separate_from_typing_and_cached_by_exact_revision(tmp_path):
@@ -143,12 +146,55 @@ def test_verification_is_separate_from_typing_and_cached_by_exact_revision(tmp_p
     cfg = {"state_dir": str(tmp_path)}
     first, receipt = check.verify([request()], cfg=cfg, call=call)
     second, reused = check.verify([request()], cfg=cfg, call=call)
-    assert first == second and reused["cached"] == 1 and reused["calls"] == 0
+    # The cached receipt reproduces the partition and its decisions exactly; the fresh-only
+    # "status" stamp is the one field the stored receipt does not carry.
+    keys = ("spans", "typing_spans", "method", "flagged")
+    assert {k: first["fixture"][k] for k in keys} == {k: second["fixture"][k] for k in keys}
+    for field in ("version", "sha", "candidates", "source_ref", "excerpt_sha"):
+        assert first["fixture"]["verification"][field] == second["fixture"]["verification"][field]
+    assert first["fixture"]["verification"]["status"] == "verified"
+    assert reused["cached"] == 1 and reused["calls"] == 0
     check.verify([request("I changed my saved words today.")], cfg=cfg, call=call)
     check.verify([request(source_excerpt="A changed annotated message excerpt.")], cfg=cfg, call=call)
     assert len(calls) == 3
     assert len((tmp_path / "app-note-verification" / "calls.jsonl").read_text().splitlines()) == 3
     assert receipt["routes"][0]["route"]["apiKeySource"] == "none"
+
+
+def test_persisted_verification_and_call_log_record_created_at_and_model(tmp_path):
+    cfg = {"state_dir": str(tmp_path)}
+    before = int(time.time() * 1000)
+    _, receipt = run(request(), cfg=cfg)
+    assert receipt["calls"] == 1
+    folder = tmp_path / "app-note-verification"
+    saved = json.loads(next(folder.glob("*.json")).read_text(encoding="utf-8"))
+    assert saved["status"] == "verified" and saved["model"] == note_parts.MODEL
+    assert type(saved["created_at"]) is int and saved["created_at"] >= before
+    row = json.loads((folder / "calls.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert row["model"] == note_parts.MODEL and row["effort"] == note_parts.EFFORT
+    assert type(row["created_at"]) is int and row["created_at"] >= before
+    assert row["notes"] == ["fixture"]
+
+
+def test_persisted_classification_and_call_log_record_created_at_and_model(tmp_path):
+    cfg = {"state_dir": str(tmp_path)}
+    before = int(time.time() * 1000)
+
+    def call(system, user, **kwargs):
+        return {"text": json.dumps({"notes": [
+            {"id": "a", "spans": [{"kind": "dan", "all": True}]}]}),
+            "model": note_parts.MODEL, "account": "fixture", "seconds": 1,
+            "usage": {"input_tokens": 1}, "route": {"apiKeySource": "none"}}
+
+    note_parts.classify([{"id": "a", "text": "My own words."}], cfg=cfg, call=call)
+    folder = tmp_path / "app-note-parts"
+    saved = json.loads(next(folder.glob("*.json")).read_text(encoding="utf-8"))
+    assert saved["model"] == note_parts.MODEL
+    assert type(saved["created_at"]) is int and saved["created_at"] >= before
+    row = json.loads((folder / "calls.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert row["model"] == note_parts.MODEL and row["effort"] == note_parts.EFFORT
+    assert type(row["created_at"]) is int and row["created_at"] >= before
+    assert row["notes"] == 1
 
 
 def test_failed_check_is_retried_instead_of_replaying_a_cached_failure(tmp_path):
@@ -157,7 +203,9 @@ def test_failed_check_is_retried_instead_of_replaying_a_cached_failure(tmp_path)
     def failed(*args, **kwargs):
         raise RuntimeError("A temporary route failure.")
     first, receipt = check.verify([req], cfg=cfg, call=failed)
-    assert receipt["failures"] and first["fixture"]["verification"]["failure"] == "RuntimeError"
+    assert receipt["failures"]
+    assert first["fixture"]["verification"]["failure"] == (
+        "verification_error: RuntimeError: A temporary route failure.")
     recovered, receipt = run(req, cfg=cfg)
     assert receipt["calls"] == 1 and receipt["cached"] == 0
     assert not receipt["failures"] and "failure" not in recovered["fixture"]["verification"]
@@ -202,15 +250,20 @@ def test_unchanged_writer_labelled_words_skip_both_model_passes_but_edit_does_no
     assert check.candidates(edited, changed["partition"])
 
 
-def test_route_failure_is_secret_free_and_preserves_the_whole_note_at_l3():
+def test_route_failure_reports_verification_error_and_preserves_the_whole_note_at_l3():
     def unavailable(*args, **kwargs):
-        raise RuntimeError("Private native diagnostic.")
+        raise RuntimeError("A temporary route failure.")
     req = request()
     result, receipt = check.verify([req], call=unavailable)
     assert receipt["calls"] == 1
-    assert "Private native diagnostic." not in json.dumps([result, receipt])
+    verification = result["fixture"]["verification"]
+    assert verification["status"] == "verification_error"
+    assert verification["failure"] == "verification_error: RuntimeError: A temporary route failure."
     assert "".join(s["text"] for s in result["fixture"]["spans"]) == req["text"]
     assert all(s["kind"] == "summary" for s in result["fixture"]["spans"])
+    assert all(s["authorship"]["decision"] == "verification_error"
+               for s in result["fixture"]["spans"])
+    assert all(s["typed_kind"] == "dan" for s in result["fixture"]["spans"])
 
 
 @pytest.fixture
@@ -234,15 +287,20 @@ def test_ingest_checks_new_and_changed_notes_automatically_and_reuses_unchanged(
         return check.verify(batch, call=call)
     args = SimpleNamespace(store=db)
     first = app_notes.ingest(args, {}, notes=[n], classifier=classify, verifier=verify)
-    assert first["verified"] == 1 and first["after"]["l1_docs"] == 1
+    assert first["verified"] == 1
+    # A model-classified note is L3 only: its verified Dan span is never promoted to L1.
+    assert first["after"]["l1_docs"] == 0 and first["after"]["l3_docs"] == 1
+    assert db.chunk_by_ref(n.key) is None
     assert checking_calls[0]["source_excerpt"] == "Source excerpt."
     unchanged = app_notes.ingest(args, {}, notes=[n], classifier=classify, verifier=verify)
     assert unchanged["unchanged"] == 1 and len(checking_calls) == len(typing_calls) == 1
     n.text = "I changed all my original words."
     changed = app_notes.ingest(args, {}, notes=[n], classifier=classify, verifier=verify)
     assert changed["verified"] == 1 and len(checking_calls) == len(typing_calls) == 2
-    hit = db.chunk_by_ref(n.key)
+    hit = db.chunk_by_ref(refs.note_ref(n.source, "summary"))
+    assert hit["author"] == "program-agent"
     assert all(s["authorship"]["reason"] for s in hit["meta"]["spans"])
+    assert hit["meta"]["classification"] == "model"
 
 
 def test_failed_ingest_verification_retries_on_next_ingest_and_full_rebuild(db):
@@ -267,7 +325,10 @@ def test_failed_ingest_verification_retries_on_next_ingest_and_full_rebuild(db):
     assert second["verification_attempted"] == 1 and second["verified"] == 0
     args.full = False
     recovered = app_notes.ingest(args, {}, notes=[n], classifier=classify, verifier=verify)
-    assert recovered["verified"] == 1 and db.chunk_by_ref(n.key)["author"] == "dan"
+    assert recovered["verified"] == 1 and recovered["after"]["l1_docs"] == 0
+    summary = db.chunk_by_ref(refs.note_ref(n.source, "summary"))
+    assert summary["author"] == "program-agent"
+    assert summary["meta"]["verification"]["status"] == "verified"
     assert len(calls) == 3
 
 
@@ -287,7 +348,7 @@ def test_existing_legacy_own_words_get_checked_without_retyping(db):
     result = app_notes.ingest(SimpleNamespace(store=db), {}, notes=[n], verifier=verify,
         classifier=lambda *a, **k: pytest.fail("the exact existing typing partition should be reused"))
     assert result["before"]["l1_docs"] == 1 and result["after"]["l1_docs"] == 0
-    assert result["spans_to_l3"] == 1 and result["classified"] == 0 and result["verified"] == 1
+    assert result["after"]["l3_docs"] == 1 and result["classified"] == 0 and result["verified"] == 1
 
 
 def test_corrupt_legacy_partition_reclassifies_only_that_note(db):

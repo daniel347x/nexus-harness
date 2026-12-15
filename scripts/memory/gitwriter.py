@@ -42,6 +42,15 @@ TERMINAL_STATES = frozenset(("done", "failed"))
 IN_FLIGHT_STATES = frozenset(("pending", "committed", "delivering", "delivered"))
 
 
+class RequestUnreadableError(RuntimeError):
+    """A durable request JSON file could not be read or parsed as a JSON object."""
+
+    def __init__(self, path: Path | str, detail: str):
+        self.path = str(path)
+        self.detail = detail
+        super().__init__(f"request_unreadable: {self.path}: {detail}")
+
+
 class Queued(RuntimeError):
     """A caller's own wait expired while its durable request remains active in requests/active/."""
 
@@ -74,7 +83,7 @@ def _paths(repo: Repo, paths) -> list[str]:
     root = repo.path.resolve()
     for rel in result:
         path = PurePosixPath(rel)
-        if rel == "memory/desk-modes.yaml" or rel == "memory/rulings" or rel.startswith("memory/rulings/"):
+        if rel.startswith("memory/desk-") or rel == "memory/rulings" or rel.startswith("memory/rulings/"):
             raise ValueError(f"retired Desk path rejected: {rel}")
         if (path.is_absolute() or ".." in path.parts
                 or not (rel == "README.md" or (path.parts and path.parts[0] == "memory" and len(path.parts) > 1))
@@ -156,12 +165,14 @@ def _parse_seq(name: str) -> int:
     return 0
 
 
-def _read_json_quiet(path: Path) -> dict | None:
+def _read_json_strict(path: Path) -> dict:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError) as error:
+        raise RequestUnreadableError(path, str(error)) from error
+    if not isinstance(data, dict):
+        raise RequestUnreadableError(path, f"expected JSON object, got {type(data).__name__}")
+    return data
 
 
 def _list_dir_unlocked(folder: Path) -> list[tuple[Path, dict]]:
@@ -171,9 +182,7 @@ def _list_dir_unlocked(folder: Path) -> list[tuple[Path, dict]]:
     for entry in folder.iterdir():
         if entry.name.startswith(".") or entry.suffix != ".json":
             continue
-        data = _read_json_quiet(entry)
-        if data is not None:
-            rows.append((entry, data))
+        rows.append((entry, _read_json_strict(entry)))
     rows.sort(key=lambda pair: (int(pair[1].get("seq") or 0), str(pair[1].get("id") or pair[0].name)))
     return rows
 
@@ -197,8 +206,8 @@ def _find_by_id_unlocked(folder: Path, req_id: str) -> tuple[Path, dict] | None:
     for entry in folder.iterdir():
         if entry.name.startswith(".") or not entry.name.endswith(suffix):
             continue
-        data = _read_json_quiet(entry)
-        if data is not None and data.get("id") == req_id:
+        data = _read_json_strict(entry)
+        if data.get("id") == req_id:
             return entry, data
     return None
 
@@ -253,8 +262,8 @@ def has_pending_requests(state_dir: Path) -> bool:
     for entry in folder.iterdir():
         if entry.name.startswith(".") or entry.suffix != ".json":
             continue
-        data = _read_json_quiet(entry)
-        if data is not None and data.get("state") == "pending":
+        data = _read_json_strict(entry)
+        if data.get("state") == "pending":
             return True
     return False
 
@@ -297,31 +306,40 @@ def list_requests(state_dir: Path, *, now: float | None = None) -> dict:
 
 
 def prune_done_requests(state_dir: Path, *, now: float | None = None) -> dict:
-    """Prune terminal requests in requests/done/ (24h done, 7d failed)."""
+    """Prune terminal requests in requests/done/ strictly by recorded finished_at/created_at."""
     now_s = time.time() if now is None else float(now)
     removed_done = 0
     removed_failed = 0
+    missing_timestamp: list[str] = []
+    unlink_errors: list[dict[str, str]] = []
     with requests_lock(state_dir):
         _sweep_terminal_active_unlocked(state_dir)
         for path, rec in _list_dir_unlocked(done_dir(state_dir)):
             state = rec.get("state")
-            stamp_ms = rec.get("finished_at") or rec.get("created_at")
-            if isinstance(stamp_ms, (int, float)):
-                age_s = now_s - (stamp_ms / 1000.0)
-            else:
-                try:
-                    age_s = now_s - path.stat().st_mtime
-                except OSError:
-                    continue
+            stamp_ms = rec.get("finished_at")
+            if not isinstance(stamp_ms, (int, float)) or isinstance(stamp_ms, bool):
+                stamp_ms = rec.get("created_at")
+            if not isinstance(stamp_ms, (int, float)) or isinstance(stamp_ms, bool):
+                missing_timestamp.append(str(path))
+                continue
+            age_s = now_s - (stamp_ms / 1000.0)
             limit = FAILED_RETENTION_S if state == "failed" else DONE_RETENTION_S
             if age_s > limit:
-                with contextlib.suppress(OSError):
+                try:
                     path.unlink()
+                except OSError as error:
+                    unlink_errors.append({"path": str(path), "error": str(error)})
+                else:
                     if state == "failed":
                         removed_failed += 1
                     else:
                         removed_done += 1
-    return {"pruned_done": removed_done, "pruned_failed": removed_failed}
+    return {
+        "pruned_done": removed_done,
+        "pruned_failed": removed_failed,
+        "missing_timestamp": missing_timestamp,
+        "unlink_errors": unlink_errors,
+    }
 
 
 # ------------------------------------------------------------------ the pure appliers
@@ -444,12 +462,11 @@ def _apply_artifact(repo: Repo, payload: dict, *, request_id: str) -> tuple[str 
         title=payload["title"],
         reason=payload["reason"],
         request_id=request_id,
-        carry_journal_through=False,
     )
     return sha, {"folder": rel_folder, "ident": payload.get("ident")}
 
 
-_MEMORY_APPLIERS = {
+_APPLIERS = {
     "claim": _apply_claim,
     "horizon": _apply_horizon,
     "render_topics": _apply_claim,
@@ -557,7 +574,7 @@ def drain(repo: Repo, state_dir: Path, *, max_requests: int = 20, yield_to_waite
                 if kind == "artifact":
                     sha, apply_result = _apply_artifact(repo, payload, request_id=req_id)
                 else:
-                    applier = _MEMORY_APPLIERS[kind]
+                    applier = _APPLIERS[kind]
                     files, message, apply_result = applier(repo, payload)
                     paths = _paths(repo, files)
                     for rel in paths:
@@ -567,8 +584,7 @@ def drain(repo: Repo, state_dir: Path, *, max_requests: int = 20, yield_to_waite
                     sha = _commit(repo, message, request_id=req_id)
                 commit_val = sha if sha else "noop"
             except (ValueError, KeyError, yaml.YAMLError) as error:
-                with contextlib.suppress(Exception):
-                    repo.reset_index()
+                repo.reset_index()
                 with requests_lock(state_dir):
                     cur = _find_by_id_unlocked(active_dir(state_dir), req_id)
                     if cur is not None:
@@ -582,8 +598,7 @@ def drain(repo: Repo, state_dir: Path, *, max_requests: int = 20, yield_to_waite
                     break
                 continue
             except (GitError, OSError, Busy) as err:
-                with contextlib.suppress(Exception):
-                    repo.reset_index()
+                repo.reset_index()
                 blocked_keys.add(req_key)
                 outcomes.append({
                     "id": req_id, "kind": kind, "state": "pending",
@@ -591,8 +606,7 @@ def drain(repo: Repo, state_dir: Path, *, max_requests: int = 20, yield_to_waite
                 })
                 break
             except BaseException:
-                with contextlib.suppress(Exception):
-                    repo.reset_index()
+                repo.reset_index()
                 raise
 
         _record_s10_commit(payload, kind, req_id, commit_val)
@@ -673,19 +687,17 @@ class MemoryWriter:
             _write_json_atomic(target, rec, fsync=True)
             return deepcopy(rec)
 
-    def complete(self, request_id: str, wait_s: float = 900.0, *, engine_store=None) -> dict:
-        """Drain through Repo.foreground() until request_id leaves pending."""
+    def complete(self, request_id: str, *, wait: bool = True, engine_store=None) -> dict:
+        """Drain through Repo.foreground(wait=wait) until request_id leaves pending."""
         store_handle = engine_store if engine_store is not None else self.engine_store
-        deadline = time.monotonic() + float(wait_s)
         rec = read_request(self.state_dir, request_id)
         if rec is None:
             raise ValueError(f"request not found: {request_id}")
 
         while rec.get("state") == "pending":
-            remaining = max(0.0, deadline - time.monotonic())
             repo = Repo(self.nexus_path)
             try:
-                with repo.foreground(wait_s=remaining):
+                with repo.foreground(wait=wait):
                     repo.ensure_ref_lock_timeouts()
                     batch = drain(
                         repo, self.state_dir,
@@ -710,8 +722,6 @@ class MemoryWriter:
                         raise row["exc"]
                 # Transient contention/error left request pending.
                 raise Queued(request_id, _request_identity(rec), "pending")
-            if time.monotonic() >= deadline:
-                raise Queued(request_id, _request_identity(rec), "pending")
 
         if rec.get("state") == "failed":
             err = str(rec.get("error") or "failed")
@@ -719,16 +729,14 @@ class MemoryWriter:
 
         return rec
 
-    def drain_now(self, wait_s: float = 900.0, *, engine_store=None) -> list[dict]:
-        """Drain any pending requests through Repo.foreground() (takes writer.lock ONLY when pending exist)."""
+    def drain_now(self, *, wait: bool = True, engine_store=None) -> list[dict]:
+        """Drain any pending requests through Repo.foreground(wait=wait) (takes writer.lock ONLY when pending exist)."""
         store_handle = engine_store if engine_store is not None else self.engine_store
-        deadline = time.monotonic() + float(wait_s)
         total: list[dict] = []
         while has_pending_requests(self.state_dir):
-            remaining = max(0.0, deadline - time.monotonic())
             repo = Repo(self.nexus_path)
             try:
-                with repo.foreground(wait_s=remaining):
+                with repo.foreground(wait=wait):
                     repo.ensure_ref_lock_timeouts()
                     batch = drain(
                         repo, self.state_dir,
@@ -740,7 +748,5 @@ class MemoryWriter:
                 raise Queued("drain", "pending requests", "pending") from None
             total.extend(batch)
             if not any(row.get("progressed") for row in batch):
-                break
-            if time.monotonic() >= deadline:
                 break
         return total

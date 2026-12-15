@@ -15,7 +15,6 @@ import math
 import os
 from pathlib import Path
 import re
-import selectors
 import subprocess
 import sys
 import threading
@@ -33,7 +32,6 @@ MODEL = HOSTED.model
 LOCAL_MODEL = LOCAL.model
 SPACE = HOSTED.name
 DIMENSIONS = HOSTED.dimensions
-RETRY_SECONDS = (5, 20, 60)
 # An estimate, not a budget: §12's 6.5 M tokens for approximately $0.80.
 ESTIMATED_DOLLARS_PER_MILLION_TOKENS = 0.12
 
@@ -124,13 +122,13 @@ def parse_vectors(response: dict, lengths: list[int], *, space=HOSTED):
 class HostedClient:
     """Saved OpenCode credential stays in this object's memory, never its repr."""
 
-    def __init__(self, cfg: dict, *, key_getter=None, opener=None, sleep=None):
+    def __init__(self, cfg: dict, *, key_getter=None, opener=None):
         from oc_usage_api import active_api_key
         self.space = configured_space(cfg)
         if self.space.provider != "openrouter":
             raise EmbeddingError("hosted embedder does not serve the named space")
         self.model = self.space.model
-        self.opener, self.sleep = opener or request.urlopen, sleep or time.sleep
+        self.opener = opener or request.urlopen
         try:
             self._key, account = (key_getter or active_api_key)("openrouter")
         except Exception as exc:
@@ -175,7 +173,7 @@ class HostedClient:
         try:
             req = request.Request(URL, data=json.dumps(payload).encode("utf-8"), method="POST",
                 headers={"Authorization": "Bearer " + self._key, "Content-Type": "application/json"})
-            with self.opener(req, timeout=60) as response:
+            with self.opener(req) as response:
                 result = json.loads(response.read())
             if not isinstance(result, dict):
                 raise EmbeddingError("invalid embedding response")
@@ -204,19 +202,11 @@ class HostedClient:
         nested = input_type == "document" and mode == "contextual"
         payload = {"model": self.model, "input_type": input_type, "dimensions": self.space.dimensions,
                    "input": pages if nested else flat}
-        # Search asks once, then keeps keyword and edge retrieval without a local fallback.
-        retries = RETRY_SECONDS if input_type == "document" else ()
-        for attempt in range(len(retries) + 1):
-            try:
-                response = self._once(payload)
-                matrix = parse_vectors(response, [len(p) for p in pages] if nested else [len(flat)],
-                                       space=self.space)
-                return matrix, usage_counts(response, flat)
-            except EmbeddingError as exc:
-                if attempt == len(retries) or not (
-                        exc.status == 429 or isinstance(exc.status, int) and 500 <= exc.status < 600):
-                    raise
-                self.sleep(retries[attempt])
+        # Fail visibly on error; scheduled oc-mem-ingest ticks retry without sleep loops.
+        response = self._once(payload)
+        matrix = parse_vectors(response, [len(p) for p in pages] if nested else [len(flat)],
+                               space=self.space)
+        return matrix, usage_counts(response, flat)
 
     def close(self):
         pass
@@ -679,10 +669,6 @@ class LocalClient:
                            "input": flat if input_type == "query" else wire_pages}
                 process.stdin.write(json.dumps(payload) + "\n")
                 process.stdin.flush()
-                with selectors.DefaultSelector() as ready:
-                    ready.register(process.stdout, selectors.EVENT_READ)
-                    if not ready.select(timeout=600):
-                        raise EmbeddingError("local embedding timed out")
                 response = json.loads(process.stdout.readline())
                 if not isinstance(response, dict) or response.get("error"):
                     raise EmbeddingError("local model could not embed")
@@ -704,14 +690,10 @@ class LocalClient:
             return
         try:
             process.stdin.close()
-            process.wait(timeout=10)
-        except (OSError, subprocess.TimeoutExpired):
+            process.wait()
+        except OSError:
             process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+            process.wait()
         finally:
             process.stdout.close()
             self._process = None

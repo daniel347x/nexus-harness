@@ -111,7 +111,9 @@ def test_event_since_applies_to_named_expansion_and_live_admission(db, monkeypat
                    "how": "explicit"} for hit in (old, current)])
     session = {"key": "claude:cc-live", "chosen_name": "Manager-Session-351"}
     transient = [l1_history.make_doc(session, {
-        "seq": n, "id": ident, "role": "user", "text": "My quasar live words.", "ts": stamp})
+        "seq": n, "id": ident, "role": "user", "text": "My quasar live words.", "ts": stamp},
+        metadata={"author_kind": "dan", "segments": [
+            {"kind": "said", "start": 0, "end": len("My quasar live words.")}]})
         for n, ident, stamp in ((1, "old", NOW - 10 * DAY), (2, "current", NOW))]
     def live(index, hours):
         index.live_info = {"on": True, "turns": 2, "sessions": [session["chosen_name"]]}

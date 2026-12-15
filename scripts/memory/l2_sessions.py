@@ -25,12 +25,71 @@ from oc_export import Source
 DAEMON_SCRATCH = Path(
     "/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/memory-daemon")
 ARCHIVE_FOLDER = Path("/mnt/e/__daniel347x/__Files/ManagerLibrary/workflowy")
-SESSION = re.compile(r"\bManager-Session-(\d{3,4})(-[a-z])?\b")
 AP = re.compile(r"\[ap:([A-Z0-9]{4,8})\]")
 TRAILING_TAGS = re.compile(r"(?:\s+#[\w:/-]+)+\s*$")
 RELAY = re.compile(r"^\s*(?:\*\*)?Dan (?:rules|writes):(?:\*\*)?\s*", re.I)
 DOUBLE_QUOTE = re.compile(r'“([^”]+)”|"([^"]+)"')
 BLOCK_QUOTE = re.compile(r"(?m)^(?:[ \t]*>.*(?:\n|$))+")
+
+
+def _ap_core(value: str | None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    match = AP.search(text)
+    if match:
+        return match.group(1)
+    if re.fullmatch(r"[A-Z0-9]{4,8}", text):
+        return text
+    return None
+
+
+def _check_room(answer, label: str) -> dict:
+    if not isinstance(answer, dict) or answer.get("ok") is False or answer.get("error"):
+        err = answer.get("error") if isinstance(answer, dict) else answer
+        raise RuntimeError(f"room_{label}_failed: {err}")
+    return answer
+
+
+def room_program_roots(room) -> tuple[frozenset[str], frozenset[str]]:
+    """Collect all Room program root AP cores and optional UUIDs via Room.programs(include_sealed=True)."""
+    cores: set[str] = set()
+    uuids: set[str] = set()
+    cursor = None
+    while True:
+        page = _check_room(
+            room.programs(include_sealed=True, limit=100, cursor=cursor, live=False),
+            "programs",
+        )
+        for item in page.get("items") or ():
+            if not isinstance(item, dict):
+                continue
+            for field in ("id", "root_ap", "handle", "ap"):
+                core = _ap_core(item.get(field))
+                if core:
+                    cores.add(core)
+            for field in ("root_uuid", "uuid", "node_uuid"):
+                val = item.get(field)
+                if isinstance(val, str) and val.strip():
+                    uuids.add(val.strip())
+        if not page.get("has_more"):
+            break
+        nxt = page.get("next_cursor")
+        if not nxt or nxt == cursor:
+            raise RuntimeError("room_programs_cursor_stalled")
+        cursor = nxt
+    return frozenset(cores), frozenset(uuids)
+
+
+def is_room_program(row: dict, program_cores: frozenset[str], program_uuids: frozenset[str]) -> bool:
+    """True iff row matches a Room program root by exact UUID or canonical AP core (zero tag inspection)."""
+    if not program_cores and not program_uuids:
+        return False
+    rid = row.get("id")
+    if isinstance(rid, str) and rid in program_uuids:
+        return True
+    _, core, _ = identity(row.get("name"))
+    return bool(core and core in program_cores)
 
 
 def plain(text) -> str:
@@ -68,14 +127,10 @@ def record_time(row, name="modified") -> int:
     return 0
 
 
-def is_program_subtree(name) -> bool:
-    """True for #prog-root subtrees and old program-cut Docks (#sift-sessions--suppress / earlier record, cut at -NNN)."""
-    text = plain(name)
-    return "#prog-root" in text.split() or retention.is_misfiled_l2_cut(text)
-
-
-def outline(records, root_id, *, include_programs=False):
-    """Walk raw records in outline order, excluding complete program and program-cut subtrees."""
+def outline(records, root_id, *, include_programs=False,
+            program_cores: frozenset[str] = frozenset(),
+            program_uuids: frozenset[str] = frozenset()):
+    """Walk raw records in outline order, excluding Room program subtrees by AP core / UUID."""
     by_id = {row["id"]: row for row in records}
     children = defaultdict(list)
     for row in records:
@@ -87,7 +142,7 @@ def outline(records, root_id, *, include_programs=False):
     while stack:
         node_id, depth = stack.pop()
         row = by_id[node_id]
-        if not include_programs and is_program_subtree(row.get("name")):
+        if not include_programs and is_room_program(row, program_cores, program_uuids):
             continue
         yield row, depth
         stack.extend((child, depth + 1) for child in reversed(children[node_id]))
@@ -97,11 +152,13 @@ def outline(records, root_id, *, include_programs=False):
 #   id=opc-memory@l2_render_page,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Renders a raw cached page in outline order with completed descendants retained and program or program-cut subtrees excluded; keeps its AP handle tags and full source-subtree dates so a new program tag cannot leave stale Manager text.,
+#   comment=Renders a raw cached page in outline order with completed descendants retained and Room program subtrees excluded by canonical AP core or UUID; keeps its AP handle tags and full source-subtree dates.,
 # ]
-def render_page(records, root_id) -> tuple[str, str, dict]:
+def render_page(records, root_id, *,
+                program_cores: frozenset[str] = frozenset(),
+                program_uuids: frozenset[str] = frozenset()) -> tuple[str, str, dict]:
     """Return the title, Markdown and source metadata for one cached page."""
-    rows = list(outline(records, root_id))
+    rows = list(outline(records, root_id, program_cores=program_cores, program_uuids=program_uuids))
     if not rows:
         return "", "", {}
     root = rows[0][0]
@@ -228,8 +285,11 @@ def write_doc(db, built) -> bool:
 #   comment=Builds current L2 or L6 page text dated by root creation with subtree modification stored separately; verifies quotes without treating creation as a text-version date.,
 # ]
 def page_document(db, records, root_id, *, level=2, session=None, kind=None,
-                  dock_name=None, extra_meta=None, parent_key=None):
-    title, text, meta = render_page(records, root_id)
+                  dock_name=None, extra_meta=None, parent_key=None,
+                  program_cores: frozenset[str] = frozenset(),
+                  program_uuids: frozenset[str] = frozenset()):
+    title, text, meta = render_page(records, root_id, program_cores=program_cores,
+                                    program_uuids=program_uuids)
     if not meta:
         return None
     meta.update(extra_meta or {})
@@ -346,7 +406,42 @@ def unchanged(db, row, *, full=False):
     return bool(previous and modified and modified <= (previous["modified_ts"] or 0))
 
 
-async def _ingest(args, cfg, wf, archive_paths=None):
+def _seat_dock_entries(room, *, full: bool = False, since: int | None = None) -> list[dict]:
+    """Select Manager Session Docks strictly via Room.seat('role:primary') and Room.seat_by_number."""
+    seat_ans = _check_room(room.seat("role:primary"), "seat_primary")
+    data = seat_ans.get("data") or {}
+    newest = int(data.get("seat_number") or 0)
+    if newest <= 0:
+        return []
+    start_num = 1 if (full or since is not None) else max(1, newest - 2)
+    docks: list[dict] = []
+    for number in range(start_num, newest + 1):
+        ans = room.seat_by_number("role:primary", number)
+        if not isinstance(ans, dict):
+            raise RuntimeError(f"room_seat_by_number_failed: non-dict answer for {number}")
+        if ans.get("ok") is False or ans.get("error"):
+            err = ans.get("error")
+            code = err.get("code") if isinstance(err, dict) else err
+            if code == "not_found":
+                continue
+            raise RuntimeError(f"room_seat_by_number_failed: {err}")
+        row = ans.get("data") or {}
+        if not isinstance(row, dict):
+            continue
+        handle = row.get("dock_handle") or row.get("dock_id") or row.get("root_id") or row.get("socket")
+        if not handle:
+            continue
+        docks.append({
+            "handle": str(handle),
+            "core": _ap_core(str(handle)),
+            "session": str(row.get("label") or f"Manager-Session-{number:03d}"),
+            "seat_number": number,
+            "created_at": row.get("created_at") or row.get("started_at"),
+        })
+    return docks
+
+
+async def _ingest(args, cfg, wf, archive_paths=None, *, room=None):
     source = MemorySource(wf)
     db, level = args.store, 6 if 6 in args.levels else 2
     counts = {"documents": 0, "pages": 0, "unchanged": 0, "docks": 0, "deleted": 0,
@@ -354,120 +449,117 @@ async def _ingest(args, cfg, wf, archive_paths=None):
               "archive_files": 0, "archive_bytes": 0, "archive_files_unchanged": 0}
     full = bool(getattr(args, "full", False))
     now = int(getattr(args, "now_ms", None) or time.time() * 1000)
-    # Archive dedup covers discovery IDs and selected snapshots, not unselected bodies.
-    live_ids = set()
-    if level == 6:
-        docks = [{"id": handle} for handle in
-                 (getattr(args, "l6_dock", None) or cfg.get("l6_docks", []))]
-    else:
-        inventory = await source.children(cfg["manager_sessions_root"])
-        if inventory is None:
-            counts["missing_roots"] += 1
-            return counts
-        live_ids.add(inventory["root"]["id"])
-        live_ids.update(row["id"] for row in inventory["children"])
-        docks = [row for row in inventory["children"]
-                 if SESSION.search(plain(row.get("name")))]
-        newest = max((int(SESSION.search(plain(row.get("name")))[1]) for row in docks), default=0)
-        since = date_bound(getattr(args, "since", None), now)
-        docks = [row for row in docks if full or (
-            record_time(row, "created") >= since if since is not None else
-            int(SESSION.search(plain(row.get("name")))[1]) >= newest - 2)]
+    owned_room = None
+    if room is None:
+        from engine.room import Room
+        room = owned_room = Room.open(cfg.get("engine_store_path") if isinstance(cfg, dict) else None)
+    try:
+        program_cores, program_uuids = room_program_roots(room)
+        live_ids: set[str] = set()
+        seat_entries: list[dict] = []
+        if level == 6:
+            docks = [{"id": handle, "session": None} for handle in
+                     (getattr(args, "l6_dock", None) or cfg.get("l6_docks", []))]
+        else:
+            since = date_bound(getattr(args, "since", None), now)
+            seat_entries = _seat_dock_entries(room, full=full, since=since)
+            docks = []
+            for entry in seat_entries:
+                if since is not None and not full:
+                    created = timestamp(entry.get("created_at"))
+                    if created and created < since:
+                        continue
+                docks.append({"id": entry["handle"], "session": entry["session"]})
 
-    async def scan(dock, terrain, session=None, sub_session=False, archive=None):
-        counts["docks"] += 1
-        dock_title = plain(dock.get("name", ""))
-        for row in terrain.children[dock["id"]]:
-            if archive is not None and row["id"] in live_ids:
-                continue
-            if "#prog-root" in plain(row.get("name")).split():
-                counts["programs_skipped"] += 1
-                key = "wf:" + row["id"]
-                old = db.execute("SELECT level FROM docs WHERE key=?", (key,)).fetchone()
-                if old and old["level"] == level:
-                    store.delete_doc(db, key)
-                    counts["deleted"] += 1
-                continue
-            if level == 2 and retention.is_misfiled_l2_cut(plain(row.get("name"))):
-                # Skip admitting old program-cut Docks; existing rows leave only via explicit prune-misfiled-l2.
-                counts["programs_skipped"] += 1
-                continue
-            match = SESSION.search(plain(row.get("name")))
-            if level == 2 and match and match[2]:
-                await scan(row, terrain, match.group(), True, archive)
-                continue
-            counts["pages"] += 1
-            modified = terrain.modified(row["id"])
-            if retention.is_expired(level, record_time(row, "created"), modified, now, cfg, admission=True):
-                counts["expired_skipped"] = counts.get("expired_skipped", 0) + 1
-                continue
-            if unchanged(db, {**row, "modifiedAt": modified}, full=full):
-                counts["unchanged"] += 1
-                continue
-            records = list(terrain.subtree(row["id"]))
-            built = page_document(db, records, row["id"], level=level, session=session,
-                                  kind="sub-session" if sub_session else None, dock_name=dock_title,
-                                  extra_meta={"archive": str(archive)} if archive is not None else None)
-            if built and write_doc(db, built):
-                counts["documents"] += 1
-            else:
-                counts["unchanged"] += 1
+        async def scan(dock, terrain, session=None, sub_session=False, archive=None):
+            counts["docks"] += 1
+            dock_title = plain(dock.get("name", ""))
+            for row in terrain.children[dock["id"]]:
+                if archive is not None and row["id"] in live_ids:
+                    continue
+                if is_room_program(row, program_cores, program_uuids):
+                    counts["programs_skipped"] += 1
+                    key = "wf:" + row["id"]
+                    old = db.execute("SELECT level FROM docs WHERE key=?", (key,)).fetchone()
+                    if old and old["level"] == level:
+                        store.delete_doc(db, key)
+                        counts["deleted"] += 1
+                    continue
+                counts["pages"] += 1
+                modified = terrain.modified(row["id"])
+                if retention.is_expired(level, record_time(row, "created"), modified, now, cfg, admission=True):
+                    counts["expired_skipped"] = counts.get("expired_skipped", 0) + 1
+                    continue
+                if unchanged(db, {**row, "modifiedAt": modified}, full=full):
+                    counts["unchanged"] += 1
+                    continue
+                records = list(terrain.subtree(row["id"]))
+                built = page_document(
+                    db, records, row["id"], level=level, session=session,
+                    kind="sub-session" if sub_session else None, dock_name=dock_title,
+                    extra_meta={"archive": str(archive)} if archive is not None else None,
+                    program_cores=program_cores, program_uuids=program_uuids,
+                )
+                if built and write_doc(db, built):
+                    counts["documents"] += 1
+                else:
+                    counts["unchanged"] += 1
 
-    for dock in docks:
-        current = await snapshot(source, dock["id"])
-        if current is None:
-            counts["missing_roots"] += 1
-            continue
+        for dock in docks:
+            current = await snapshot(source, dock["id"])
+            if current is None:
+                counts["missing_roots"] += 1
+                continue
+            if level == 2:
+                live_ids.update(current.by_id)
+            root_row = current.root
+            await scan(root_row, current, dock.get("session") if level == 2 else None, False)
+            del current
+        if level == 2 and getattr(args, "archives", False):
+            all_seats = _seat_dock_entries(room, full=True)
+            by_handle = {e["handle"]: e["session"] for e in all_seats}
+            by_core = {e["core"]: e["session"] for e in all_seats if e.get("core")}
+            paths = archive_paths if archive_paths is not None else sorted(
+                ARCHIVE_FOLDER.glob("manager-sessions-*.json"))
+            for path in map(Path, paths):
+                raw = path.read_bytes()
+                signature = hashlib.sha256(raw).hexdigest()
+                marked = store.get_source_watermark(db, "l2_archive", str(path))
+                if not full and marked is not None and marked.get("signature") == signature:
+                    counts["archive_files_unchanged"] += 1
+                    continue
+                archived = Snapshot(json.loads(raw)["nodes"])
+                counts["archive_files"] += 1
+                counts["archive_bytes"] += len(raw)
+                for row in archived.records:
+                    _, core, _ = identity(row.get("name"))
+                    sess_name = by_handle.get(row.get("id")) or (by_core.get(core) if core else None)
+                    if sess_name:
+                        await scan(row, archived, sess_name, archive=path)
+                store.set_source_watermark(db, "l2_archive", str(path), signature=signature)
         if level == 2:
-            live_ids.update(current.by_id)
-        dock = current.root
-        match = SESSION.search(plain(dock.get("name")))
-        await scan(dock, current, match.group() if level == 2 and match else None,
-                   bool(match and match[2]))
-        del current  # Release this dock's bodies before fetching the next one.
-    if level == 2 and getattr(args, "archives", False):
-        paths = archive_paths if archive_paths is not None else sorted(
-            ARCHIVE_FOLDER.glob("manager-sessions-*.json"))
-        for path in map(Path, paths):
-            stat = path.stat()
-            signature = f"{stat.st_mtime_ns}:{stat.st_size}"
-            marked = store.get_source_watermark(db, "l2_archive", str(path))
-            if not full and marked is not None and marked.get("signature") == signature:
-                counts["archive_files_unchanged"] += 1
-                continue
-            raw = path.read_bytes()
-            archived = Snapshot(json.loads(raw)["nodes"])
-            counts["archive_files"] += 1
-            counts["archive_bytes"] += len(raw)
-            for row in archived.records:
-                match = SESSION.fullmatch(identity(row.get("name"))[0])
-                if match and not match[2]:
-                    await scan(row, archived, match.group(), archive=path)
-            store.set_source_watermark(db, "l2_archive", str(path), signature=signature)
-    if level == 2:
-        store.set_watermark(db, "l2_sessions", scan_ts=now)
-    counts.update(source_bytes=source.bytes_read, daemon_calls=source.calls,
-                  daemon_seconds=round(source.seconds, 3))
-    db.commit()
-    return counts
+            store.set_watermark(db, "l2_sessions", scan_ts=now)
+        counts.update(source_bytes=source.bytes_read, daemon_calls=source.calls,
+                      daemon_seconds=round(source.seconds, 3))
+        db.commit()
+        return counts
+    finally:
+        if owned_room is not None:
+            owned_room.store.close()
 
 
 # @beacon[
 #   id=opc-memory@l2_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Discovers Manager sessions through complete cache-only direct-child metadata and exports only selected docks one at a time; retains completed and since selection parity plus L6 and requested Library archives while skipping program and cut subtrees plus expired and unchanged pages before quote verification.,
+#   comment=Selects Manager session docks strictly through Room.seat('role:primary') and Room.seat_by_number, excludes Room program roots by canonical AP core or UUID (zero tag or title regexes), and watermarks immutable archive files by SHA-256 content digest.,
 # ]
-def ingest(args, cfg, *, wf=None, archive_paths=None):
-    """Ingest selected cache docks without a full-root export or browser tab.
-
-    Archive overlap checks use discovery IDs and selected snapshots only.
-    ``wf`` and ``archive_paths`` are fake-only test seams.
-    """
+def ingest(args, cfg, *, wf=None, archive_paths=None, room=None):
+    """Ingest selected cache docks via Room seat/program facts without title regexes or mtime."""
     async def run():
         if wf is not None:
-            return await _ingest(args, cfg, wf, archive_paths)
+            return await _ingest(args, cfg, wf, archive_paths, room=room)
         from oc_common import WorkflowyHTTP
         async with WorkflowyHTTP() as connection:
-            return await _ingest(args, cfg, connection, archive_paths)
+            return await _ingest(args, cfg, connection, archive_paths, room=room)
     return asyncio.run(run())

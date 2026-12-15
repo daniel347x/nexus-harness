@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from memory import config, store
 
 
@@ -70,3 +72,24 @@ def test_config_recursive_overlay_and_paths(tmp_path, monkeypatch):
     cfg = config.load(base, user_path=user)
     assert cfg.embed == {"dimensions": 1024, "provider": "local"}
     assert cfg.state_dir.endswith("/memory") and not cfg.state_dir.startswith("~")
+
+
+def test_declared_schema_version_is_checked_and_a_mismatch_is_named(tmp_path):
+    path = tmp_path / "index.sqlite3"
+    db = store.open_index(path)
+    assert db.execute("PRAGMA user_version").fetchone()[0] == store.SCHEMA_VERSION == 3
+    db.close()
+    import sqlite3
+    with sqlite3.connect(path) as raw:
+        raw.execute("PRAGMA user_version=2")
+    with pytest.raises(store.MemorySchemaMismatch, match="memory_schema_mismatch"):
+        store.open_index(path)
+    with pytest.raises(store.MemorySchemaMismatch, match="memory_schema_mismatch"):
+        store.open_reader(path=path)
+    # A non-empty file without the declared stamp is refused, never probed table by table.
+    unstamped = tmp_path / "unstamped.sqlite3"
+    with sqlite3.connect(unstamped) as raw:
+        raw.execute("CREATE TABLE legacy(x)")
+        raw.commit()
+    with pytest.raises(store.MemorySchemaMismatch, match="memory_schema_mismatch"):
+        store.open_index(unstamped)
