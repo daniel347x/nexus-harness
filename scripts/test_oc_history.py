@@ -108,6 +108,17 @@ def test_valid_turns_accepts_legacy_and_classifier_free_bodies():
         {'kind': 'said', 'start': 0, 'end': 1000, 'item_key': None}]}])
 
 
+def test_absent_native_usage_is_not_synthesized_as_zero_tokens():
+    unknown = {'id': 'msg_native', 'type': 'assistant',
+               'content': [{'type': 'text', 'text': 'Native answer'}]}
+    known = {'id': 'msg_known', 'type': 'assistant', 'cost': 2.0,
+             'tokens': {'input': 1, 'output': 2, 'reasoning': 0, 'cache': {'read': 0, 'write': 0}},
+             'content': [{'type': 'text', 'text': 'Another native answer'}]}
+    reduced = h.reduce_opencode({'id': 'ses_native', 'time': {}}, [unknown, known])
+    assert reduced.tokens is None and reduced.cost is None
+    assert reduced.created_at is None and reduced.last_at is None
+
+
 def test_export_carries_never_seen_conversations_instead_of_losing_them(tmp_path):
     from dataclasses import replace
     settings = oc_history_settings.load()

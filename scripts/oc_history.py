@@ -512,7 +512,7 @@ def notice_label(text):
 #   id=opc-history@reduce_opencode,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Reduce OpenCode HTTP messages with native ids, input previews, costs and tokens; only positive recorded info clocks label the conversation, and absent clocks stay None.,
+#   comment=Reduce OpenCode HTTP messages with native ids and input previews; incomplete native usage stays None rather than becoming a partial total, and only positive recorded info clocks label the conversation.,
 # ]
 def reduce_opencode(info, messages):
     times = info.get('time') or {}
@@ -554,12 +554,22 @@ def reduce_opencode(info, messages):
                 add_turn(reduced, item)
             if type(message.get('cost')) in (int, float):
                 costs.append(message['cost'])
-            token_rows.append(oc_client.msg_tokens(message))
+            if isinstance(message.get('tokens'), dict):
+                token_rows.append(oc_client.msg_tokens(message))
         elif kind == 'idle' and reduced.turns:
             outcome = message.get('outcome')
             reduced.turns[-1]['end'] = outcome if isinstance(outcome, str) and outcome else 'unknown'
-    reduced.cost = sum(costs) if costs else None
-    if token_rows:
+    assistants = [message for message in messages
+                  if isinstance(message, dict) and oc_client.msg_type(message) == 'assistant']
+    reduced.cost = sum(costs) if assistants and all(
+        type(message.get('cost')) in (int, float) for message in assistants) else None
+    tokens_known = bool(assistants) and all(
+        isinstance(message.get('tokens'), dict)
+        and all(type(message['tokens'].get(key)) in (int, float) for key in ('input', 'output', 'reasoning'))
+        and isinstance(message['tokens'].get('cache'), dict)
+        and all(type(message['tokens']['cache'].get(key)) in (int, float) for key in ('read', 'write'))
+        for message in assistants)
+    if tokens_known:
         reduced.tokens = {key: sum(row[key] for row in token_rows) for key in ('input', 'output', 'reasoning')}
         reduced.tokens['cache'] = {key: sum(row['cache'][key] for row in token_rows) for key in ('read', 'write')}
     reduced.witness = opencode_witness(info, messages)
