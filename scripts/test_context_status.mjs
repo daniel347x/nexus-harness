@@ -1,59 +1,233 @@
-// No live server or dependencies: exercise the registered tool, not a replica of its policy.
+// Isolated Effect-native tests for plugins/context-status.ts (zero live store, server, or $HOME touches).
 import assert from "node:assert/strict"
-import test from "node:test"
-import ContextStatusPlugin from "../plugins/context-status.ts"
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs"
+import { registerHooks } from "node:module"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import test, { after, before } from "node:test"
+import { fileURLToPath } from "node:url"
 
-async function run({ used = 0, model = "gpt-6.1-sol-fast", agent = "mock-agent", parentID, metadata = {}, args = {}, window = 872000, unavailable = false } = {}) {
-  const session = { model: { providerID: "mock", id: model }, parentID, metadata, cost: 1.25, tokens: { input: 123 } }
-  const before = structuredClone(session)
-  let tool
-  await ContextStatusPlugin.setup({
-    tool: { transform: async (fn) => fn({ add: (definition) => { tool = definition } }) },
-    session: {
-      get: async () => {
-        if (unavailable) throw new Error("fixture session unavailable")
-        return { data: session }
-      },
-      context: async () => ({ data: [
-        { type: "assistant", tokens: { input: used }, model: session.model },
-        { type: "assistant", tokens: { input: 0 } }, // in-flight message is ignored
-      ] }),
-    },
-    model: { list: async () => ({ data: [{ ...session.model, limit: { context: window, output: 128000 } }] }) },
-  })
-  const result = await tool.execute(args, { sessionID: "ses_mock", agent })
-  assert.deepEqual(session, before, "advice must not mutate session metadata or targets")
-  assert.equal(result.content.split("\n")[0], `CONTEXT STATUS — session ses_mock (agent: ${agent})`)
-  return { ...result, tool, verdict: result.content.split("\n").find((line) => line.startsWith("verdict: ")) }
-}
+const REPO_ROOT = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), ".."))
 
-test("GPT hands off at 65% and lands by 70% of its real window, with no price line", async () => {
-  const result = await run({ used: 200000 })
-  assert.match(result.verdict, /^verdict: OK:/)
-  assert.equal(result.metadata.thresholdTokens, Math.round(872000 * 0.65))
-  assert.equal(result.metadata.threshold, 0.65)
-  assert.equal(result.metadata.overThreshold, false)
-  assert.equal(result.metadata.remainingTokens, 672000)
-  assert.deepEqual(Object.keys(result.metadata).sort(), [
-    "sessionID", "clock", "agent", "providerID", "modelID", "window", "contextLimit", "outputLimit", "effectiveWindow",
-    "windowSource", "usedTokens", "percentUsed", "role", "profile", "threshold", "thresholdSource", "thresholdTokens",
-    "overThreshold", "remainingTokens", "headroomToThresholdTokens", "sessionCumulativeTokens", "sessionCost", "warnings",
-  ].sort())
-  assert.equal("price_line" in result.metadata.profile, false)
-  for (const text of [result.content, result.tool.description, JSON.stringify(result.tool.input)]) {
-    assert.doesNotMatch(text, /272|price line|cost-target|REVIEW\/JUDGMENT|threshold:0\.50|FIRST\/new dispatch/)
+const EFFECT_SOURCE = `
+class FiberInterrupted extends Error { constructor() { super("interrupted"); this.name = "FiberInterrupted" } }
+function make(run) {
+  return {
+    _eff: true,
+    run,
+    pipe(...fns) { return fns.reduce((acc, fn) => fn(acc), this) },
+    *[Symbol.iterator]() { return yield this },
   }
-  for (const parentID of [undefined, "ses_parent"]) {
-    const target = parentID ? 0.70 : 0.65
-    const below = await run({ parentID, used: 300000 })
-    assert.match(below.verdict, /^verdict: OK:/)
-    const at = await run({ parentID, used: Math.round(872000 * target) })
-    assert.equal(at.metadata.threshold, target)
-    assert.match(at.verdict, parentID ? /^verdict: LAND:/ : /^verdict: HANDOFF:/)
+}
+export const Effect = {
+  void: make(() => Promise.resolve(undefined)),
+  sync: (fn) => make(() => Promise.resolve().then(fn)),
+  succeed: (v) => make(() => Promise.resolve(v)),
+  fail: (e) => make(() => Promise.reject(e)),
+  promise: (fn) => make(() => Promise.resolve().then(fn)),
+  tryPromise: ({ try: fn, catch: onErr }) => make((rt) => Promise.resolve().then(() => fn(rt.signal)).catch((e) => Promise.reject(onErr ? onErr(e) : e))),
+  map: (fn) => (eff) => make(async (rt) => fn(await eff.run(rt))),
+  catch: (fn) => (eff) => make(async (rt) => {
+    try { return await eff.run(rt) } catch (err) {
+      if (err instanceof FiberInterrupted) throw err
+      return await fn(err).run(rt)
+    }
+  }),
+  uninterruptible: (eff) => make((rt) => eff.run({ ...rt, signal: new AbortController().signal, uninterruptible: true })),
+  gen: (fn) => make(async (rt) => {
+    const gen = fn()
+    let step = gen.next()
+    while (!step.done) {
+      if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
+      const yielded = step.value
+      if (!yielded || !yielded._eff) throw new TypeError("Effect.gen yielded a non-Effect value")
+      const val = await yielded.run(rt)
+      if (rt.signal?.aborted && !rt.uninterruptible) throw new FiberInterrupted()
+      step = gen.next(val)
+    }
+    return step.value
+  }),
+  runPromise: (eff, opts = {}) => eff.run({ signal: opts.signal ?? new AbortController().signal, finalizers: [] }),
+}
+`
+
+const PLUGIN_EFFECT_SOURCE = `
+export const Tool = {
+  Error: class ToolError extends Error {
+    constructor({ message, error, metadata }) {
+      super(message)
+      this._tag = "Tool.Error"
+      this.name = "Tool.Error"
+      this.error = error
+      this.metadata = metadata
+    }
+  }
+}
+`
+
+let tmpView = null
+let Effect = null
+let ContextStatusPlugin = null
+let setupContextStatus = null
+let resolveProfile = null
+
+before(async () => {
+  tmpView = mkdtempSync(join(tmpdir(), "u9-9f-ctx-"))
+  const pluginsDst = join(tmpView, "plugins")
+  const configDst = join(tmpView, "config")
+  mkdirSync(pluginsDst, { recursive: true })
+  mkdirSync(configDst, { recursive: true })
+  for (const name of readdirSync(join(REPO_ROOT, "plugins"))) {
+    const src = join(REPO_ROOT, "plugins", name)
+    if (name.endsWith(".ts") || name.endsWith(".json")) copyFileSync(src, join(pluginsDst, name))
+  }
+  for (const name of readdirSync(join(REPO_ROOT, "config"))) {
+    const src = join(REPO_ROOT, "config", name)
+    if (name.endsWith(".json") || name.endsWith(".toml")) copyFileSync(src, join(configDst, name))
+  }
+  const resolvedView = realpathSync(tmpView)
+  writeFileSync(
+    join(resolvedView, ".published-source.json"),
+    JSON.stringify(
+      {
+        schema: 1,
+        repository: "opencode-companion",
+        remote: "origin",
+        branch: "main",
+        commit: "a".repeat(40),
+        tree: "b".repeat(40),
+        root: resolvedView,
+        checkout: REPO_ROOT,
+        mode: "checkout_local",
+      },
+      null,
+      2,
+    ) + "\n",
+    "utf8",
+  )
+
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "effect") return { shortCircuit: true, url: "virtual:effect" }
+      if (specifier === "@opencode/plugin/effect") return { shortCircuit: true, url: "virtual:plugin-effect" }
+      return nextResolve(specifier, context)
+    },
+    load(url, context, nextLoad) {
+      if (url === "virtual:effect") return { shortCircuit: true, format: "module", source: EFFECT_SOURCE }
+      if (url === "virtual:plugin-effect") return { shortCircuit: true, format: "module", source: PLUGIN_EFFECT_SOURCE }
+      return nextLoad(url, context)
+    },
+  })
+
+  ;({ Effect } = await import("effect"))
+  const mod = await import(join(resolvedView, "plugins", "context-status.ts"))
+  ContextStatusPlugin = mod.default
+  setupContextStatus = mod.setupContextStatus
+  resolveProfile = mod.resolveProfile
+})
+
+after(() => {
+  if (tmpView) {
+    rmSync(tmpView, { recursive: true, force: true })
+    tmpView = null
   }
 })
 
-test("each call reports the current New York clock, including midnight and both DST transitions", async (t) => {
+async function runDoor({
+  sessionID = "ses_mock",
+  agent = "mock-agent",
+  args = {},
+  doorAnswer,
+  doorError,
+  data = {},
+} = {}) {
+  const calls = []
+  const row = {
+    id: sessionID,
+    engine: "claude",
+    role: "primary",
+    model: "openai/gpt-6.1-sol-fast",
+    context_tokens: 200000,
+    context_window: 872000,
+    context_at: 1797368715,
+    context_target: null,
+    ...data,
+  }
+  const reply = doorAnswer ?? { ok: true, as_of: 1797368715, data: row }
+  const snapshot = structuredClone(reply)
+  let tool
+  await Effect.runPromise(
+    setupContextStatus(
+      {
+        tool: {
+          transform: (fn) =>
+            Effect.sync(() => {
+              fn({ add: (def) => { tool = def } })
+              return { dispose: Effect.void }
+            }),
+        },
+      },
+      {
+        ocSh: "/fake/scripts/oc.sh",
+        run: (command, argv) => {
+          calls.push([command, [...argv]])
+          if (doorError) return Effect.fail(doorError)
+          return Effect.succeed(reply)
+        },
+      },
+    ),
+  )
+  const result = await Effect.runPromise(tool.execute(args, { sessionID, agent }))
+  assert.deepEqual(reply, snapshot, "context_status must not mutate door response")
+  return {
+    ...result,
+    tool,
+    calls,
+    verdict: result.content.split("\n").find((line) => line.startsWith("verdict: ")),
+  }
+}
+
+test("Effect-native plugin reads Room door fields with no output reserve and no price line", async () => {
+  assert.equal(ContextStatusPlugin.id, "opencode-companion.context-status")
+  assert.equal(typeof ContextStatusPlugin.effect, "function")
+  assert.equal(ContextStatusPlugin.setup, undefined)
+
+  const res = await runDoor({ data: { context_tokens: 200000, role: "primary", model: "openai/gpt-6.1-sol-fast" } })
+  assert.deepEqual(res.calls, [["bash", ["/fake/scripts/oc.sh", "room", "session", "ses_mock", "--json"]]])
+  assert.equal(res.content.split("\n")[0], "CONTEXT STATUS — session ses_mock")
+  assert.match(res.verdict, /^verdict: OK:/)
+  assert.equal(res.metadata.threshold, 0.65)
+  assert.equal(res.metadata.thresholdTokens, Math.round(872000 * 0.65))
+  assert.equal(res.metadata.window, 872000)
+  assert.equal(res.metadata.windowSource, "room.session(context_window)")
+  assert.equal(res.metadata.overThreshold, false)
+  assert.equal(res.metadata.remainingTokens, 672000)
+  assert.deepEqual(res.metadata.missing, [])
+  assert.deepEqual(
+    Object.keys(res.metadata).sort(),
+    [
+      "ok", "sessionID", "clock", "engine", "role", "model", "contextTokens", "contextWindow", "contextAt",
+      "window", "windowSource", "profile", "threshold", "thresholdSource", "thresholdTokens", "percentUsed",
+      "overThreshold", "remainingTokens", "headroomToThresholdTokens", "missing",
+    ].sort(),
+  )
+  assert.equal("price_line" in res.metadata.profile, false)
+  for (const text of [res.content, res.tool.description, JSON.stringify(res.tool.input)]) {
+    assert.doesNotMatch(text, /272|price line|cost-target|REVIEW\/JUDGMENT|threshold:0\.50|FIRST\/new dispatch/)
+  }
+
+  for (const [role, target, expectedVerdict] of [
+    ["primary", 0.65, /^verdict: HANDOFF:/],
+    ["worker", 0.70, /^verdict: LAND:/],
+    ["conductor", 0.70, /^verdict: HANDOFF:/],
+  ]) {
+    const at = await runDoor({ data: { role, context_tokens: Math.round(872000 * target) } })
+    assert.equal(at.metadata.threshold, target)
+    assert.match(at.verdict, expectedVerdict)
+  }
+})
+
+test("each call reports current UTC and New York clocks across midnight and DST, including on door refusal", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-17T07:52:00Z") })
   for (const [utc, local] of [
     ["2026-11-17T07:52:00Z", "2026-11-17 02:52:00 EST"],
@@ -64,86 +238,159 @@ test("each call reports the current New York clock, including midnight and both 
     ["2026-11-01T06:30:00Z", "2026-11-01 01:30:00 EST"],
   ]) {
     t.mock.timers.setTime(Date.parse(utc))
-    const result = await run()
+    const result = await runDoor()
     assert.deepEqual(result.metadata.clock, { utc: utc.replace("Z", ".000Z"), local, timezone: "America/New_York" })
-    assert.equal(result.content.split("\n")[1], `current time: ${local} (America/New_York) · UTC: ${utc.replace("Z", ".000Z")}`)
+    assert.equal(
+      result.content.split("\n")[1],
+      `current time: ${local} (America/New_York) · UTC: ${utc.replace("Z", ".000Z")}`,
+    )
   }
-  const failed = await run({ unavailable: true })
-  assert.equal(failed.metadata.clock.local, "2026-11-01 01:30:00 EST")
-  assert.match(failed.content, /session.get failed/)
+
+  await assert.rejects(
+    () => runDoor({ doorError: new Error("oc.sh exited 2") }),
+    (err) => {
+      assert.equal(err._tag, "Tool.Error")
+      assert.equal(err.metadata.ok, false)
+      assert.equal(err.metadata.errorCode, "room_door_failed")
+      assert.equal(err.metadata.clock.local, "2026-11-01 01:30:00 EST")
+      assert.match(err.message, /oc\.sh exited 2/)
+      return true
+    },
+  )
 })
 
-test("explicit/stamped targets beat the profile, the argument first", async () => {
-  for (const parentID of [undefined, "ses_parent"]) {
-    for (const override of [{ args: { threshold: 0.35 } }, { metadata: { context_target: 0.35 } }, { metadata: { context_target: "0.35" } }]) {
-      const result = await run({ ...override, parentID, used: 320000 })
-      assert.match(result.verdict, parentID ? /^verdict: LAND:/ : /^verdict: HANDOFF:/)
-      assert.equal(result.metadata.threshold, 0.35)
-    }
-    const argWins = await run({ used: 400000, parentID, args: { threshold: 0.50 }, metadata: { context_target: 0.35 } })
-    assert.match(argWins.verdict, /^verdict: OK:/)
-    assert.equal(argWins.metadata.threshold, 0.50)
-    assert.equal(argWins.metadata.thresholdSource, "threshold(arg)")
-    assert.equal(argWins.metadata.thresholdTokens, 436000)
-    const invalidArgument = await run({ used: 320000, parentID, args: { threshold: 0 }, metadata: { context_target: 0.35 } })
-    assert.equal(invalidArgument.metadata.threshold, 0.35)
-    assert.match(invalidArgument.metadata.thresholdSource, /metadata.context_target/)
+test("explicit overrides beat Room context_target and context_window, and invalid args refuse by name", async () => {
+  const stored = await runDoor({ data: { role: "worker", context_tokens: 320000, context_target: 0.35 } })
+  assert.equal(stored.metadata.threshold, 0.35)
+  assert.equal(stored.metadata.thresholdSource, "room.session(context_target)")
+  assert.match(stored.verdict, /^verdict: LAND:/)
+
+  const argWins = await runDoor({
+    data: { role: "worker", context_tokens: 400000, context_target: 0.35 },
+    args: { threshold: 0.50 },
+  })
+  assert.equal(argWins.metadata.threshold, 0.50)
+  assert.equal(argWins.metadata.thresholdSource, "threshold(arg)")
+  assert.equal(argWins.metadata.thresholdTokens, 436000)
+  assert.match(argWins.verdict, /^verdict: OK:/)
+
+  const winOverride = await runDoor({
+    data: { role: "primary", context_tokens: 520000, context_window: 1000000 },
+    args: { window_override: 800000 },
+  })
+  assert.equal(winOverride.metadata.window, 800000)
+  assert.equal(winOverride.metadata.windowSource, "window_override(arg)")
+  assert.equal(winOverride.metadata.thresholdTokens, 520000)
+  assert.match(winOverride.verdict, /^verdict: HANDOFF:/)
+
+  for (const badArgs of [
+    { threshold: 0 },
+    { threshold: 2 },
+    { threshold: Number.NaN },
+    { window_override: 0 },
+    { window_override: -1 },
+  ]) {
+    await assert.rejects(
+      () => runDoor({ args: badArgs }),
+      (err) => err._tag === "Tool.Error" && err.metadata.errorCode === "invalid_argument",
+    )
   }
-  const invalidOverrides = await run({ used: 320000, args: { threshold: 2 }, metadata: { context_target: "invalid" } })
-  assert.equal(invalidOverrides.metadata.threshold, 0.65)
-  assert.match(invalidOverrides.verdict, /^verdict: OK:/)
+
+  await assert.rejects(
+    () => runDoor({ sessionID: "   " }),
+    (err) => err._tag === "Tool.Error" && err.metadata.errorCode === "invalid_session_id",
+  )
 })
 
-test("the target follows the true window", async () => {
-  const at = await run({ used: 520000, args: { window_override: 800000 } })
-  assert.match(at.verdict, /^verdict: HANDOFF:/)
-  assert.equal(at.metadata.thresholdTokens, 520000)
-  assert.equal(at.metadata.windowSource, "window_override(arg)")
+test("all three role classes map cleanly and unknown/null roles stay not known with zero inference", async () => {
+  for (const role of ["worker", "helper", "seat", "base", "relay-leg", "manager_fork", "conductor_fork"]) {
+    const at = await runDoor({
+      agent: "conductor",
+      data: { role, model: "claude-opus-5-5", context_window: 1000000, context_tokens: 650000 },
+    })
+    assert.equal(at.metadata.role, role)
+    assert.equal(at.metadata.threshold, 0.65)
+    assert.match(at.verdict, /^verdict: LAND:/)
+  }
+  for (const role of ["manager", "primary", "inbox", "desk", "allocator"]) {
+    const at = await runDoor({
+      data: { role, parent: "ses_parent", model: "claude-opus-5-5", context_window: 1000000, context_tokens: 600000 },
+    })
+    assert.equal(at.metadata.role, role)
+    assert.equal(at.metadata.threshold, 0.60)
+    assert.match(at.verdict, /^verdict: HANDOFF:/)
+  }
+  const cond = await runDoor({
+    data: { role: "conductor", model: "claude-opus-5-5", context_window: 1000000, context_tokens: 700000 },
+  })
+  assert.equal(cond.metadata.threshold, 0.70)
+  assert.match(cond.verdict, /^verdict: HANDOFF:/)
+
+  for (const unknownRole of [null, "unrecognized_role"]) {
+    const res = await runDoor({
+      agent: "conductor",
+      data: { role: unknownRole, parent: "ses_parent", model: "claude-opus-5-5", context_window: 1000000, context_tokens: 200000 },
+    })
+    assert.equal(res.metadata.threshold, null)
+    assert.match(res.verdict, /^verdict: NOT KNOWN:/)
+  }
+
+  // Explicit threshold override when role is null gives TARGET REACHED (never guesses LAND vs HANDOFF).
+  const targetOnly = await runDoor({
+    data: { role: null, model: null, context_window: 1000000, context_tokens: 550000 },
+    args: { threshold: 0.50 },
+  })
+  assert.equal(targetOnly.metadata.overThreshold, true)
+  assert.match(targetOnly.verdict, /^verdict: TARGET REACHED:/)
 })
 
-test("other model defaults retain their targets and ordinary advice", async () => {
-  for (const model of ["claude-opus-5-5", "claude-opus-5", "claude-fable-5.1", "claude-fable-5-2", "deepseek-v4.1", "gemini-3.8", "glm-5.3", "kimi-k3", "k3.1-pro", "qwen3.8", "unknown-model", "grok-4.7"]) {
-    for (const parentID of [undefined, "ses_parent"]) {
-      const grok = model.startsWith("grok")
-      const window = grok ? 500000 : 1000000
-      const target = grok ? 0.9 : parentID ? 0.65 : 0.6
-      const below = await run({ model, parentID, window, used: 300000 })
-      assert.match(below.verdict, /^verdict: OK:/)
-      const at = await run({ model, parentID, window, used: window * target })
-      assert.equal(at.metadata.threshold, target)
-      assert.match(at.verdict, parentID ? /^verdict: LAND:/ : /^verdict: HANDOFF:/)
-      assert.doesNotMatch(at.content, /GPT|272|price line/)
-    }
+test("exact-ids non-fallback profile policy forbids regex, fallback row, and profile.window", async () => {
+  // Exact ids match with optional #variant and provider prefix.
+  assert.equal(resolveProfile("openai/gpt-6.2-sol#high")?.name, "GPT-6.2 Sol and Astra")
+  assert.equal(resolveProfile("custom-provider/claude-opus-5-5")?.name, "Claude Opus 5.5")
+  // Regex-matching or uncatalogued names return null (never regex match, never fallback:true row).
+  assert.equal(resolveProfile("grok-4-custom"), null)
+  assert.equal(resolveProfile("gpt-6-custom"), null)
+  assert.equal(resolveProfile("unknown-model"), null)
+  assert.equal(resolveProfile(null), null)
+
+  // OpenCode null fill on models carrying window in context_profiles.json: NEVER 1M, NEVER profile.window, NEVER 0/OK.
+  for (const model of ["grok-4.7", "glm-5.4", "gpt-6.2-sol", null]) {
+    const res = await runDoor({
+      data: {
+        engine: "opencode",
+        role: "worker",
+        model,
+        context_tokens: null,
+        context_window: null,
+        context_at: null,
+      },
+    })
+    assert.equal(res.metadata.window, null)
+    assert.equal(res.metadata.windowSource, "not known")
+    assert.equal(res.metadata.contextTokens, null)
+    assert.equal(res.metadata.overThreshold, null)
+    assert.match(res.verdict, /^verdict: NOT KNOWN:/)
+    assert.doesNotMatch(res.content, /1,000,000|872,000|500,000|verdict: OK/)
   }
 })
 
-test("Conductor targets are separate from primary and worker targets for every family", async () => {
-  for (const model of ["gpt-6.1-sol", "claude-opus-5-5", "claude-opus-5", "claude-fable-5.1", "claude-fable-5-2", "claude-haiku-5-5", "deepseek-v4.1", "gemini-3.8", "glm-5.3", "kimi-k3", "k3.1-pro", "qwen3.8", "unknown-model", "grok-4.7"]) {
-    const grok = model.startsWith("grok")
-    const window = grok ? 500000 : 1000000
-    const target = grok ? 0.90 : 0.70
-    for (const identity of [{ metadata: { kind: "conductor" } }, { agent: "conductor" }]) {
-      const below = await run({ model, window, ...identity, used: window * 0.69 })
-      assert.equal(below.metadata.role, "conductor")
-      assert.equal(below.metadata.threshold, target)
-      assert.match(below.metadata.thresholdSource, /model profile .* — conductor/)
-      assert.match(below.verdict, /^verdict: OK:/)
-      const at = await run({ model, window, ...identity, used: window * target })
-      assert.match(at.verdict, /^verdict: HANDOFF:/)
-      assert.equal(at.metadata.profile.conductor, target)
-      const stamped = await run({ model, window, ...identity, metadata: { kind: "conductor", context_target: 0.60 } })
-      assert.equal(stamped.metadata.threshold, 0.60)
-      assert.match(stamped.metadata.thresholdSource, /metadata.context_target/)
-      const argument = await run({ model, window, metadata: { kind: "conductor", context_target: 0.60 }, args: { threshold: 0.75 } })
-      assert.equal(argument.metadata.threshold, 0.75)
-    }
-  }
-  const primary = await run({ model: "claude-opus-5-5" })
-  assert.equal(primary.metadata.role, "primary")
-  assert.equal(primary.metadata.threshold, 0.60)
-  for (const identity of [{ parentID: "ses_parent" }, { metadata: { kind: "seat" } }, { metadata: { kind: "helper" } }]) {
-    const worker = await run({ model: "claude-opus-5-5", agent: "conductor", ...identity })
-    assert.equal(worker.metadata.role, "worker")
-    assert.equal(worker.metadata.threshold, 0.65)
+test("Room door {ok: false} errors and malformed replies refuse loudly by name", async () => {
+  for (const [doorAnswer, expectedCode, expectedPattern] of [
+    [{ ok: false, error: { code: "not_found", message: "session not found: ses_missing" } }, "not_found", /ses_missing/],
+    [{ ok: false, error: { code: "unknown_coverage", message: "sessions table absent" } }, "unknown_coverage", /sessions table absent/],
+    ["not-an-object", "room_door_malformed", /boolean ok/],
+    [{ ok: true, data: "not-an-object" }, "room_door_malformed", /missing data object/],
+  ]) {
+    await assert.rejects(
+      () => runDoor({ doorAnswer }),
+      (err) => {
+        assert.equal(err._tag, "Tool.Error")
+        assert.equal(err.metadata.ok, false)
+        assert.equal(err.metadata.errorCode, expectedCode)
+        assert.match(err.message, expectedPattern)
+        return true
+      },
+    )
   }
 })
