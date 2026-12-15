@@ -467,7 +467,7 @@ def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _project_message(row: sqlite3.Row) -> dict[str, Any]:
-    """Project all 31 core columns of `messages`."""
+    """Project all 35 columns of `messages` (31 core + 4 F4 door/provenance columns)."""
     return {
         "id": row["id"],
         "key": row["key"],
@@ -500,6 +500,10 @@ def _project_message(row: sqlite3.Row) -> dict[str, Any]:
         "refused_why": row["refused_why"],
         "returned_why": row["returned_why"],
         "body_dropped_at": row["body_dropped_at"],
+        "door": row["door"],
+        "original_text": row["original_text"],
+        "reply_segments_json": row["reply_segments_json"],
+        "author_kind": row["author_kind"],
     }
 
 
@@ -1459,6 +1463,29 @@ class Room:
         return self._answer(items=items)
 
     # @beacon[
+    #   id=engine-room@Room.seat_by_number,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Indexed lookup of a seat by exact (seat, seat_number) over partial covering index idx_sessions_seat_seat_number (O24), returning 49 non-secret core session columns or not_found.,
+    # ]
+    @_query
+    def seat_by_number(self, seat: str, number: int, *, tx: Any = None) -> dict[str, Any]:
+        """Exact indexed lookup of a historical or live seat holder by (seat, seat_number) via idx_sessions_seat_seat_number."""
+        target = _non_empty_str(seat, "seat")
+        if type(number) is not int or number < 1:
+            raise ValueError("number must be a positive integer")
+        rows = self._sql_read(
+            "SELECT * FROM sessions INDEXED BY idx_sessions_seat_seat_number "
+            "WHERE seat = ? AND seat_number = ? AND seat IS NOT NULL "
+            "ORDER BY started_at DESC, id DESC LIMIT 1",
+            (target, number),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", f"no session found for seat {target!r} number {number}"))
+        return self._answer(data=_project_session_core(rows[0]))
+
+    # @beacon[
     #   id=engine-room@Room.warm_bases,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
@@ -1986,6 +2013,94 @@ class Room:
         return self._answer(items=items, more=more, cursor=next_cursor)
 
     # @beacon[
+    #   id=engine-room@Room.sessions_overlapping,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Bounded time-window overlap reader (O27 #3, §3.14.6) executing a disjoint UNION ALL over idx_sessions_open_started_at and idx_sessions_close_requested_at with optional engine/role/program filters, deterministic (started_at ASC, id ASC) ordering, limit<=500, and composite keyset paging (zero table scan on sessions).,
+    # ]
+    @_query
+    def sessions_overlapping(
+        self,
+        since: float | None,
+        until: float | None,
+        *,
+        engine: str | None = None,
+        role: str | None = None,
+        program: str | None = None,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Sessions overlapping [since, until] via disjoint indexed UNION ALL ordered (started_at ASC, id ASC)."""
+        start_ts = _finite_number(since, "since")
+        end_ts = _finite_number(until, "until")
+        if start_ts > end_ts:
+            raise ValueError("since must be <= until")
+        if engine is not None and engine not in _ENGINES:
+            raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
+        if role is not None:
+            role = _non_empty_str(role, "role")
+        if program is not None:
+            program = _ap_handle(program)
+        limit = _limit(limit)
+        if limit > 500:
+            raise ValueError("limit must be at most 500")
+        after = _uncursor("sessions_overlapping", cursor)
+        cursor_ts: float | None = None
+        cursor_id: str | None = None
+        if after is not None:
+            if not (
+                isinstance(after, list)
+                and len(after) == 2
+                and isinstance(after[0], (int, float))
+                and not isinstance(after[0], bool)
+                and math.isfinite(float(after[0]))
+                and isinstance(after[1], str)
+            ):
+                raise ValueError("invalid cursor for this question")
+            cursor_ts, cursor_id = float(after[0]), after[1]
+
+        def _arm_filters(base_clauses: list[str], base_args: list[Any]) -> tuple[str, list[Any]]:
+            clauses = list(base_clauses)
+            args = list(base_args)
+            if engine is not None:
+                clauses.append("engine = ?")
+                args.append(engine)
+            if role is not None:
+                clauses.append("role = ?")
+                args.append(role)
+            if program is not None:
+                clauses.append("program = ?")
+                args.append(program)
+            if cursor_ts is not None and cursor_id is not None:
+                clauses.append("started_at >= ?")
+                clauses.append("(started_at > ? OR id > ?)")
+                args.extend([cursor_ts, cursor_ts, cursor_id])
+            return " AND ".join(clauses), args
+
+        open_where, open_args = _arm_filters(
+            ["close_requested_at IS NULL", "started_at <= ?"],
+            [end_ts],
+        )
+        closed_where, closed_args = _arm_filters(
+            ["close_requested_at IS NOT NULL", "close_requested_at >= ?", "started_at <= ?"],
+            [start_ts, end_ts],
+        )
+        sql = (
+            f"SELECT * FROM sessions INDEXED BY idx_sessions_open_started_at WHERE {open_where} "
+            f"UNION ALL "
+            f"SELECT * FROM sessions INDEXED BY idx_sessions_close_requested_at WHERE {closed_where} "
+            f"ORDER BY started_at ASC, id ASC LIMIT ?"
+        )
+        rows = self._sql_read(sql, (*open_args, *closed_args, limit + 1), tx=tx)
+        more = len(rows) > limit
+        items = [_project_session_core(row) for row in rows[:limit]]
+        next_cursor = (
+            _cursor("sessions_overlapping", [items[-1]["started_at"], items[-1]["id"]]) if (more and items) else None
+        )
+        return self._answer(items=items, more=more, cursor=next_cursor)
+
+    # @beacon[
     #   id=engine-room@Room.sessions_by_engine_session_id,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
@@ -2242,11 +2357,11 @@ class Room:
     #   id=engine-room@Room.message,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Read one message by PK messages(id) (accepting int or M-<n>), returning all 31 core columns including delivery and body_dropped_at, or not_found when absent.,
+    #   comment=Read one message by PK messages(id) (accepting int or M-<n>), returning all 35 columns (31 core + 4 F4 door/provenance), or not_found when absent.,
     # ]
     @_query
     def message(self, message_id: int | str, *, tx: Any = None) -> dict[str, Any]:
-        """One message row (all 31 core columns) by PK messages(id)."""
+        """One message row (all 35 columns) by PK messages(id)."""
         mid = _parse_message_id(message_id)
         rows = self._sql_read("SELECT * FROM messages WHERE id = ?", (mid,), tx=tx)
         if not rows:
@@ -2257,11 +2372,11 @@ class Room:
     #   id=engine-room@Room.message_by_key,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Exact lookup via UNIQUE idx_messages_key returning all 31 core message columns or not_found when absent.,
+    #   comment=Exact lookup via UNIQUE idx_messages_key returning all 35 message columns (31 core + 4 F4 door/provenance) or not_found when absent.,
     # ]
     @_query
     def message_by_key(self, key: str, *, tx: Any = None) -> dict[str, Any]:
-        """One message row (all 31 core columns) by unique key via idx_messages_key."""
+        """One message row (all 35 columns) by unique key via idx_messages_key."""
         target = _non_empty_str(key, "key")
         rows = self._sql_read("SELECT * FROM messages WHERE key = ?", (target,), tx=tx)
         if not rows:

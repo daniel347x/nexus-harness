@@ -33,6 +33,12 @@ factory = "engine.login.fillers:build_fillers"
 interfaces = ["X1", "X3", "X4", "X13", "X15"]
 store_modules = []
 
+[[extension_fillers]]
+piece = "F4"
+factory = "engine.app.fillers:build_f4_fillers"
+interfaces = ["X14"]
+store_modules = []
+
 [[message_key_families]]
 piece = "F5"
 prefixes = ["deadline:", "base-gone:"]
@@ -1131,6 +1137,42 @@ table = "messages"
 column = "body_dropped_at"
 owner_script = "Mail.drop_body (called by job:oc-engine-retention)"
 moment = "in Mail.drop_body BEGIN IMMEDIATE CAS when setting body null on eligible passed/returned row"
+
+[[fields]]
+block = "engine.state.messages"
+field = "door"
+plane = "managed"
+table = "messages"
+column = "door"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: verified App door ('cloudflare_access:*', 'paired:*', or 'loopback') for non-carry app: sends; NULL for non-app senders and carry rows"
+
+[[fields]]
+block = "engine.state.messages"
+field = "original_text"
+plane = "managed"
+table = "messages"
+column = "original_text"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: Dan's original dictation/text exclusively for verified Dan-door non-notice app: sends; NULL otherwise"
+
+[[fields]]
+block = "engine.state.messages"
+field = "reply_segments_json"
+plane = "managed"
+table = "messages"
+column = "reply_segments_json"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: validated JSON array of quote/dan segments exclusively for verified Dan-door non-notice app: sends; NULL otherwise"
+
+[[fields]]
+block = "engine.state.messages"
+field = "author_kind"
+plane = "managed"
+table = "messages"
+column = "author_kind"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: derived strictly from attested (sender, kind, door) ('dan_app', 'app_notice', 'agent', 'job', 'author_not_recorded'); NULL on carry rows"
 
 # --- cutover (2 rows; structural key cutover.id excluded) ---
 

@@ -30,6 +30,11 @@ VALID_DELIVERIES: frozenset[str] = frozenset({"steer", "queue"})
 _SYSTEM_SENDERS: frozenset[str] = frozenset({"engine", "claude-host"})
 
 
+def _app_kept() -> bool:
+    entry = engine_store.SCHEMA_CODE_VERSIONS.get("app")
+    return entry is not None and entry[1] == "kept"
+
+
 def _load_extensions_requiring(piece: str, interface: str) -> CoreExtensions:
     try:
         exts = identity.load_extension_fillers()
@@ -93,6 +98,9 @@ def _insert_message_impl(
     carry_of: int | None = None,
     wake: str | None = None,
     door: str | None = None,
+    original_text: str | None = None,
+    reply_segments_json: str | None = None,
+    author_kind: str | None = None,
     now: float | None = None,
     exts: CoreExtensions | None = None,
     _allow_null_sender: bool = False,
@@ -121,7 +129,14 @@ def _insert_message_impl(
 
     lifecycle = _resolve_target_program_lifecycle(tx, to)
     ts = time.time() if now is None else float(now)
-    loaded_exts = identity.load_extension_fillers() if exts is None else exts
+    if kind != "carry" and _app_kept():
+        if exts is None:
+            loaded_exts = _load_extensions_requiring("F4", "X14")
+        else:
+            require_executable_filler("F4", "X14", registry=exts)
+            loaded_exts = exts
+    else:
+        loaded_exts = identity.load_extension_fillers() if exts is None else exts
 
     if kind == "ring":
         if not isinstance(wake, str):
@@ -255,6 +270,9 @@ def _insert_message_impl(
             door=door,
             message_id=new_id,
             now=ts,
+            original_text=original_text,
+            reply_segments_json=reply_segments_json,
+            author_kind=author_kind,
         )
 
     row = tx.execute("SELECT * FROM messages WHERE id = ?", (new_id,)).fetchone()
@@ -265,7 +283,7 @@ def _insert_message_impl(
 #   id=engine.state.messages@insert_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Sole SQL INSERT into messages: enforces key idempotency, explicit delivery (steer|queue), no_program refusal on missing program: target, ring X12 session_fence, X14 wake/record hooks, and immediate returned/sealed state on sealed programs.,
+#   comment=Sole SQL INSERT into messages: enforces key idempotency, explicit delivery (steer|queue), no_program refusal on missing program: target, ring X12 session_fence, X14 wake/record hooks (CH-F4-1 optional provenance pass-through + Rule 7 F4 on non-carry when app kept), and immediate returned/sealed state on sealed programs.,
 # ]
 def insert_message(
     tx: Any,
@@ -282,9 +300,12 @@ def insert_message(
     carry_of: int | None = None,
     wake: str | None = None,
     door: str | None = None,
+    original_text: str | None = None,
+    reply_segments_json: str | None = None,
+    author_kind: str | None = None,
     now: float | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Sole SQL INSERT into `messages`, writing all 31 core columns with zero silent delivery default."""
+    """Sole SQL INSERT into `messages`, writing core columns and passing CH-F4-1 provenance to X14 record."""
     return _insert_message_impl(
         tx,
         key=key,
@@ -299,6 +320,9 @@ def insert_message(
         carry_of=carry_of,
         wake=wake,
         door=door,
+        original_text=original_text,
+        reply_segments_json=reply_segments_json,
+        author_kind=author_kind,
         now=now,
     )
 
@@ -307,7 +331,7 @@ def insert_message(
 #   id=engine.state.messages@send_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core message-send entry point (delegated to by engine.msg.store.Mail.send): attests session caller or kernel-attested unit + listed act (or system sender), maps verb-boundary delivery default, enforces X18 answer-obligation gate (Rule 7 F6 when desk kept, Rule 5 core holder check when absent), and delegates to insert_message.,
+#   comment=Core message-send entry point (delegated to by engine.msg.store.Mail.send): attests session caller or kernel-attested unit + listed act (or system sender), maps verb-boundary delivery default, enforces X18 answer-obligation gate (Rule 7 F6 when desk kept, Rule 5 core holder check when absent), and forwards CH-F4-1 provenance into insert_message.,
 # ]
 def send_message(
     tx: Any,
@@ -323,6 +347,9 @@ def send_message(
     supersedes: int | None = None,
     wake: str | None = None,
     door: str | None = None,
+    original_text: str | None = None,
+    reply_segments_json: str | None = None,
+    author_kind: str | None = None,
     act: str | None = None,
     env: Mapping[str, Any] | None = None,
     attested_actor: bool = False,
@@ -439,6 +466,9 @@ def send_message(
         supersedes=eff_supersedes,
         wake=wake,
         door=effective_door,
+        original_text=original_text,
+        reply_segments_json=reply_segments_json,
+        author_kind=author_kind,
         now=now,
         exts=loaded_exts,
     )
