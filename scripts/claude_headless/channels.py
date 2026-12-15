@@ -396,7 +396,7 @@ def _same_file(value: os.stat_result, identity: dict[str, int]) -> bool:
 #   id=opc-channels@spawn,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=FIFO-only channel preparation and child spawn capturing whole I-9 process witness via capture_witness; raises SetupError on channel setup failure with zero pipe-lane fallback and supports an optional scoped spawner callable.,
+#   comment=FIFO-only channel preparation and child spawn capturing whole I-9 process witness via capture_witness; raises SetupError on channel setup failure with zero pipe-lane fallback, marks positive pre-exec before_process_ran=True strictly on SetupError or subprocess.Popen failure when spawner is None (distinct from post-spawn capture_witness errors), and supports an optional scoped spawner callable.,
 # ]
 def spawn(
     argv: list[str],
@@ -434,7 +434,9 @@ def spawn(
                 for name, fd in zip(("stdin", "stdout", "stderr"), fds)
             }
         except OSError as error:
-            raise SetupError(*error.args) from error
+            setup_err = SetupError(*error.args)
+            setattr(setup_err, "before_process_ran", True)
+            raise setup_err from error
 
         pass_fds = (lock_fd,) if lock_fd is not None else ()
         run_scope: str | None = None
@@ -454,17 +456,21 @@ def spawn(
                 else:
                     child = spawned
             else:
-                child = subprocess.Popen(
-                    argv,
-                    cwd=cwd,
-                    env=env,
-                    stdin=fds[0],
-                    stdout=fds[1],
-                    stderr=fds[2],
-                    start_new_session=True,
-                    close_fds=True,
-                    pass_fds=pass_fds,
-                )
+                try:
+                    child = subprocess.Popen(
+                        argv,
+                        cwd=cwd,
+                        env=env,
+                        stdin=fds[0],
+                        stdout=fds[1],
+                        stderr=fds[2],
+                        start_new_session=True,
+                        close_fds=True,
+                        pass_fds=pass_fds,
+                    )
+                except BaseException as error:
+                    setattr(error, "before_process_ran", True)
+                    raise
         except BaseException:
             process.close_readers()
             raise

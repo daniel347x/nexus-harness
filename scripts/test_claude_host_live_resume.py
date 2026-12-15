@@ -75,7 +75,9 @@ def test_claude_live_generation_replacement_stops_drains_without_close_request(t
             res1 = await h.launch(
                 native_uuid=uid,
                 cwd=str(tmp_path),
-                model="claude-opus-4-6",
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="",
                 auto_initialize=False,
             )
             exec_id = res1["execution_id"]
@@ -83,7 +85,7 @@ def test_claude_live_generation_replacement_stops_drains_without_close_request(t
             g1_witness = res1["process_witness"]
             g1_spool = res1["spool"]
             with eng.write("state") as tx:
-                session_writers.confirm_model(tx, session=exec_id, generation=1, model="claude-opus-4-6")
+                session_writers.confirm_model(tx, session=exec_id, generation=1, model="anthropic/claude-opus-4-6")
 
             # Non-replacement resume on live g=1 MUST refuse frontend_alive.
             with pytest.raises(host_mod.SendBusy) as alive_exc:
@@ -91,8 +93,7 @@ def test_claude_live_generation_replacement_stops_drains_without_close_request(t
                     execution_id=exec_id,
                     expect_generation=1,
                     live_replacement=False,
-                    cwd=str(tmp_path),
-                    model="claude-opus-4-6",
+                    model="anthropic/claude-opus-4-6",
                     auto_initialize=False,
                 )
             assert alive_exc.value.code == "frontend_alive"
@@ -103,8 +104,7 @@ def test_claude_live_generation_replacement_stops_drains_without_close_request(t
                 execution_id=exec_id,
                 expect_generation=1,
                 live_replacement=True,
-                cwd=str(tmp_path),
-                model="claude-opus-4-6",
+                model="anthropic/claude-opus-4-6",
                 auto_initialize=False,
                 stop_grace_s=2.0,
                 kill_grace_s=1.0,

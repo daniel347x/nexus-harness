@@ -103,7 +103,7 @@ def test_attach_and_adoption_by_i9_witness_no_owner_lock_probe(tmp_path):
                     "parent": None,
                     "role": "worker",
                     "model": None,
-                    "requested_model": "gemini-4-neon",
+                    "requested_model": "antigravity/gemini-4-neon",
                     "generation": 1,
                     "pid": None,
                     "pid_start": None,
@@ -116,6 +116,8 @@ def test_attach_and_adoption_by_i9_witness_no_owner_lock_probe(tmp_path):
                     "covered_seq": 0,
                     "program_kind": "freestanding",
                     "run_dir": str(run_dir),
+                    "cwd": str(tmp_path),
+                    "effort": "xhigh",
                     "close_on_done": 0,
                 },
             )
@@ -190,7 +192,8 @@ def test_expected_generation_live_replacement_stops_drains_without_close_request
             res1 = await h.antigravity.launch(
                 native_uuid=uid,
                 cwd=str(tmp_path),
-                model="gemini-4-neon",
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
                 auto_setup=False,
             )
             exec_id = res1["execution_id"]
@@ -198,15 +201,14 @@ def test_expected_generation_live_replacement_stops_drains_without_close_request
             g1_scope = res1["run_scope"]
             g1_spool = res1["spool"]
             with eng.write("state") as tx:
-                session_writers.confirm_model(tx, session=exec_id, generation=1, model="gemini-4-neon")
+                session_writers.confirm_model(tx, session=exec_id, generation=1, model="antigravity/gemini-4-neon")
 
             # Live replacement of expect_generation=1 stops & drains g=1 WITHOUT writing close_requested_at!
             res2 = await h.antigravity.resume(
                 execution_id=exec_id,
                 expect_generation=1,
                 live_replacement=True,
-                cwd=str(tmp_path),
-                model="gemini-4-neon",
+                model="antigravity/gemini-4-neon",
                 auto_setup=False,
                 stop_grace_s=2.0,
                 kill_grace_s=1.0,
@@ -282,7 +284,13 @@ def test_non_replacement_or_stale_generation_still_refuses_alive_or_stale(tmp_pa
 
     async def scenario():
         uid = str(uuid.uuid4())
-        res = await h.antigravity.launch(native_uuid=uid, cwd=str(tmp_path), model="gemini-4-neon", auto_setup=False)
+        res = await h.antigravity.launch(
+            native_uuid=uid,
+            cwd=str(tmp_path),
+            model="antigravity/gemini-4-neon",
+            effort="xhigh",
+            auto_setup=False,
+        )
         exec_id = res["execution_id"]
 
         # Non-replacement resume on live g=1 MUST refuse frontend_alive.
@@ -291,8 +299,8 @@ def test_non_replacement_or_stale_generation_still_refuses_alive_or_stale(tmp_pa
                 execution_id=exec_id,
                 expect_generation=1,
                 live_replacement=False,
-                cwd=str(tmp_path),
-                model="gemini-4-neon",
+                model="antigravity/gemini-4-neon",
+                auto_setup=False,
             )
         assert alive_exc.value.code == "frontend_alive"
 
@@ -302,8 +310,8 @@ def test_non_replacement_or_stale_generation_still_refuses_alive_or_stale(tmp_pa
                 execution_id=exec_id,
                 expect_generation=99,
                 live_replacement=True,
-                cwd=str(tmp_path),
-                model="gemini-4-neon",
+                model="antigravity/gemini-4-neon",
+                auto_setup=False,
             )
         assert stale_exc.value.code == "stale_generation"
 
@@ -335,6 +343,7 @@ def test_unobserved_end_resumes_on_new_boot_id_refuses_same_boot(tmp_path):
     exec_id = f"agy-{uid}"
     session_dir = tmp_path / "host" / "antigravity" / uid
     session_dir.mkdir(parents=True)
+    (session_dir / "system-prompt.txt").write_text("", encoding="utf-8")
     with eng.write("state") as tx:
         session_writers.start(
             tx,
@@ -346,7 +355,7 @@ def test_unobserved_end_resumes_on_new_boot_id_refuses_same_boot(tmp_path):
                 "parent": None,
                 "role": "worker",
                 "model": None,
-                "requested_model": "gemini-4-neon",
+                "requested_model": "antigravity/gemini-4-neon",
                 "generation": 1,
                 "pid": None,
                 "pid_start": None,
@@ -359,6 +368,8 @@ def test_unobserved_end_resumes_on_new_boot_id_refuses_same_boot(tmp_path):
                 "covered_seq": 0,
                 "program_kind": "freestanding",
                 "run_dir": str(session_dir),
+                "cwd": str(tmp_path),
+                "effort": "xhigh",
                 "close_on_done": 0,
             },
         )
@@ -372,7 +383,7 @@ def test_unobserved_end_resumes_on_new_boot_id_refuses_same_boot(tmp_path):
             spool=str(session_dir / "g000001" / "stdout.bin"),
             run_scope="/engine-room.slice/oc-neon-old-g1.scope",
         )
-        session_writers.confirm_model(tx, session=exec_id, generation=1, model="gemini-4-neon")
+        session_writers.confirm_model(tx, session=exec_id, generation=1, model="antigravity/gemini-4-neon")
 
     h = host_mod.Host(
         root=tmp_path / "host",
@@ -392,8 +403,7 @@ def test_unobserved_end_resumes_on_new_boot_id_refuses_same_boot(tmp_path):
                 execution_id=exec_id,
                 expect_generation=1,
                 live_replacement=False,
-                cwd=str(tmp_path),
-                model="gemini-4-neon",
+                model="antigravity/gemini-4-neon",
                 auto_setup=False,
             )
         assert same_exc.value.code == "generation_end_not_known"
@@ -407,8 +417,7 @@ def test_unobserved_end_resumes_on_new_boot_id_refuses_same_boot(tmp_path):
             execution_id=exec_id,
             expect_generation=1,
             live_replacement=False,
-            cwd=str(tmp_path),
-            model="gemini-4-neon",
+            model="antigravity/gemini-4-neon",
             auto_setup=False,
         )
         assert res2["generation"] == 2

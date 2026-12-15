@@ -61,7 +61,14 @@ def test_fifo_only_setup_error_refuses_by_name_no_pipe_lane(tmp_path, monkeypatc
     async def scenario():
         uid = str(uuid.uuid4())
         with pytest.raises(channels.SetupError):
-            await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+            await h.launch(
+                native_uuid=uid,
+                cwd=str(tmp_path),
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="",
+                auto_initialize=False,
+            )
         # No fallback process started; failed start closed its sessions row cleanly.
         assert uid not in h.sessions
         row = eng.read("SELECT pid, close_requested_at FROM sessions WHERE id = ?", (f"cc-{uid}",))[0]
