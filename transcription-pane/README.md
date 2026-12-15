@@ -5321,16 +5321,22 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
 - **🏷 Tags in ★ Saved:** the same `item-tags.js` bar, chips, editor and partial bulk commands used by
   ★ Starred and Rounds, not another metadata channel. Each saved card's new **⋯ → 🏷 Tags**, or its coloured chips,
   tags that view immediately on desktop and phone; tagging never opens it or changes its frozen trail, note, versions
-  or ★. The bar's positive chips OR together; right-click a chip on desktop, or press and hold one on the phone,
-  then **− NOT** excludes any view carrying it, even while its editor is open. **Untagged** is another positive
-  alternative; **All** clears positive and NOT choices. Counts follow this saved list's text filter, before tag filtering.
+  or ★. View and the unified Rounds / Starred pane dynamically load one shared core, `static/tag-filter.js`, on desktop
+  and `/m`. Click chips for **OR**; right-click on desktop or press and hold on `/m` for **+ AND** beside **− NOT**.
+  An item must carry any OR tag (when selected), every AND tag, and no NOT tag. With no OR selection, AND and NOT
+  filter the whole list. AND has a solid green edge and **+ AND** prefix; NOT keeps its dashed red edge. Choose the
+  active menu option again to clear it, or click the chip normally to make it OR. **Untagged** is another OR alternative;
+  **All** clears every mode. NOT still excludes a view while its tag editor is open; AND requirements also stay in force.
+  Counts follow this saved list's text filter, before tag filtering.
   Views and turns share definitions: create, rename, recolour and delete here affect the same vocabulary elsewhere,
   and zero-count definitions remain visible in name order. The delete confirmation counts both kinds separately.
   **☑ Select** picks saved cards for the existing shown/picked bulk path and inverse Undo; unrelated tags survive
   concurrent device edits. Picks hidden by filters remain counted, and closing Saved forgets picks. The desktop card's
   top-right **🏷** opens the editor on click; hovering opens nothing. Close or Escape closes the editor alone.
-  On the phone use ⋯ or chips; card holds gain no new behavior. View's positive / NOT choices are remembered in
+  On the phone use ⋯ or chips; card holds gain no new behavior. View's OR / AND / NOT choices are remembered in
   `pane_view_tags_v1:<device>`, independent of the ★ list's `pane_stars_tags_v1`; reopening or reloading restores them.
+  Rounds keeps its `v2_rounds_tags` array. Existing plain ids, `!<id>` exclusions and each pane's Untagged token load
+  unchanged; new `+<id>` requirements remain browser preferences only, never saved-view descriptors or tag assignments.
   Recent roots are not tag-filtered. Assignments use `view:<root key>` in `app-marks/item-tags.json`, independently of
   `view-saved.json`, and survive Unstar, Undo, Save again and note/version edits. An unfiltered tag arrival patches
   only matching chips; an unchanged saved-card projection keeps its existing nodes and notes. No per-row request,
@@ -6843,6 +6849,10 @@ suite uses real frames too, keeping its desktop half after the phone sequence ra
 commands, shared definitions and zero-count chips, OR / NOT and phone holds, catalogue-local preferences across reloads,
 chips and menus that never open a view, picked bulk tagging and concurrent partial Undo, Unstar / Undo, unchanged
   card and note nodes, desktop click-only tagging, phone geometry, external definition deletion, last-good and 404 behavior.
+`--suite tag-filter-and` checks the shared predicate's full three-tag truth table and the actual desktop and `/m`
+Rounds (both scopes) and View Saved controls: OR, AND and NOT alone and combined, AND-only selections, menu clearing,
+legacy stored selections, remembered AND choices, distinct chip states, viewport containment and no server writes.
+It uses the same headless browser runner and inert transports, not a physical iPhone or WebKit.
 `--suite view-tags-scale-3000` is opt-in real-frame evidence with 3,000 saved views and 10,000 unrelated tagged turns:
 with and without the module, first / unchanged paint, one changed assignment and filtering. Counts and exact node
 preservation are assertions; times are observations on this desktop, not native iPhone / WebKit latency thresholds.
