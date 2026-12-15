@@ -232,7 +232,9 @@ def test_stop_quick_lead_auto_seal_x7_before_x5_and_non_sealing_done_stop(
         name="stop_f8.toml",
         fillers_toml=(
             f'[[extension_fillers]]\npiece = "F8"\nfactory = "{mod_name}:make_f8"\n'
-            'interfaces = ["X7", "X5", "X6"]\nstore_modules = ["operations"]\n'
+            'interfaces = ["X7", "X5", "X6"]\nstore_modules = ["operations"]\n\n'
+            '[[extension_fillers]]\npiece = "F4"\nfactory = "engine.app.fillers:build_f4_fillers"\n'
+            'interfaces = ["X14"]\nstore_modules = []\n'
         ),
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)

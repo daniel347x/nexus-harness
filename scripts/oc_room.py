@@ -3584,6 +3584,22 @@ def main(argv=None):
                 room.store.close()
         print(json.dumps(answer, ensure_ascii=False) if as_json else present(answer, verb))
         return exit_code(answer, verb)
+    if verb == "session":
+        try:
+            db_path = getattr(args, "db", None)
+            room = Room.open(db_path) if db_path else Room.open()
+            answer = dispatch(room, args)
+        except ValueError as error:
+            answer = _failure("invalid_argument", str(error))
+        except StaleBuildError as error:
+            answer = _failure("stale_build", str(error), coverage={"store": "stale_build"})
+        except (OSError, RuntimeError, sqlite3.Error, StoreError) as error:
+            answer = _failure("unknown_coverage", str(error))
+        finally:
+            if room is not None:
+                room.store.close()
+        print(json.dumps(answer, ensure_ascii=False) if as_json else present(answer, verb))
+        return exit_code(answer, verb)
     if verb == "cutover":
         from engine.state.cohort import CutoverRefused
         from engine.state.cutover import apply as cutover_apply, default_host_db_path
