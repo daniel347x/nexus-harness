@@ -40,7 +40,7 @@ def _setup_store() -> Store:
                 """
                 INSERT INTO sessions
                     (id, engine, program, role, seat, holds_seat, generation, covered_seq, close_on_done)
-                VALUES (?, 'claude', ?, ?, ?, 1, 1, 0, 0)
+                VALUES (?, 'opencode', ?, ?, ?, 1, 1, 0, 0)
                 """,
                 (sid, prog, role, seat),
             )
@@ -83,7 +83,7 @@ def test_queue_effect_commits_with_its_act_or_not_at_all():
                 assert res == {"program": "[ap:QACT01]", "released_holds": ["h-res-atom"], "changed": True}
                 raise RuntimeError("boom")
         assert store.read("SELECT generation FROM sessions WHERE id='ses_cond_1'")[0]["generation"] == 1
-        assert store.read("SELECT state, released_at FROM alloc_holds WHERE hold_id='h-res-atom'")[0] == {
+        assert dict(store.read("SELECT state, released_at FROM alloc_holds WHERE hold_id='h-res-atom'")[0]) == {
             "state": "active",
             "released_at": None,
         }
@@ -94,9 +94,9 @@ def test_queue_effect_commits_with_its_act_or_not_at_all():
             committed = Allocator.release_on_resume(tx, "[ap:QACT01]", "ses_primary", now=2000.0)
         assert committed == {"program": "[ap:QACT01]", "released_holds": ["h-res-atom"], "changed": True}
         assert store.read("SELECT generation FROM sessions WHERE id='ses_cond_1'")[0]["generation"] == 2
-        hold_row = store.read(
+        hold_row = dict(store.read(
             "SELECT state, released_at, released_by, version, updated_at, updated_by FROM alloc_holds WHERE hold_id='h-res-atom'"
-        )[0]
+        )[0])
         assert hold_row == {
             "state": "released",
             "released_at": 2000.0,
@@ -158,9 +158,9 @@ def test_demand_share_lines_fixed_unset_read_not_recorded():
             row={"queue_key": "[ap:QACT01]", "program": "[ap:QACT01]", "class": "important", "care": "flexible"},
             env=env,
         )
-        raw = store.read(
+        raw = dict(store.read(
             "SELECT demand_lines, share, lines_fixed FROM alloc_queue WHERE queue_key='[ap:QACT01]'"
-        )[0]
+        )[0])
         assert raw == {"demand_lines": None, "share": None, "lines_fixed": None}
 
         room = Room.over(store)
@@ -186,7 +186,7 @@ def test_second_program_ladder_for_same_role_refused():
                 "scope_kind": "program",
                 "scope_key": "[ap:QACT01]",
                 "ladder_name": "helpers",
-                "roles": ["helper", "worker"],
+                "roles_json": ["helper", "worker"],
                 "enabled": 1,
                 "pinned": 0,
             },
@@ -202,7 +202,7 @@ def test_second_program_ladder_for_same_role_refused():
                     "scope_kind": "program",
                     "scope_key": "[ap:QACT01]",
                     "ladder_name": "helpers_alt",
-                    "roles": ["Helper"],
+                    "roles_json": ["Helper"],
                     "enabled": 1,
                     "pinned": 0,
                 },
@@ -219,7 +219,7 @@ def test_second_program_ladder_for_same_role_refused():
                 "scope_kind": "program",
                 "scope_key": "[ap:QACT01]",
                 "ladder_name": "prose",
-                "roles": ["prose_writer"],
+                "roles_json": ["prose_writer"],
                 "enabled": 1,
                 "pinned": 0,
             },
@@ -231,7 +231,7 @@ def test_second_program_ladder_for_same_role_refused():
                 "scope_kind": "program",
                 "scope_key": "[ap:QACT02]",
                 "ladder_name": "helpers",
-                "roles": ["helper"],
+                "roles_json": ["helper"],
                 "enabled": 1,
                 "pinned": 0,
             },

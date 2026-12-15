@@ -1280,20 +1280,18 @@ def test_explicit_ladder_argument_prefers_program_over_global_and_refuses_unknow
     store, room, alloc, actor = _make_store(tmp_path)
     try:
         _seed_program(store, "[ap:PR5020]", excluded_families=[])
-        _seed_ladder(
+        glob_lid = _seed_ladder(
             alloc,
             actor,
-            ladder_id="global-custom",
             scope_kind="global",
             scope_key="*",
             ladder_name="custom_team",
             roles=["reviewer"],
             rungs=[{"tier": "preferred", "ordinal": 0, "agent": "quick-sol61-high"}],
         )
-        _seed_ladder(
+        prog_lid = _seed_ladder(
             alloc,
             actor,
-            ladder_id="prog-pr5020-custom",
             scope_kind="program",
             scope_key="[ap:PR5020]",
             ladder_name="custom_team",
@@ -1303,12 +1301,12 @@ def test_explicit_ladder_argument_prefers_program_over_global_and_refuses_unknow
 
         # Named ladder prefers R14 program scope when program is passed, else global scope.
         prog_choice = posture.choose_seat("worker", "[ap:PR5020]", None, None, None, True, ladder="custom_team", room=room)
-        assert prog_choice.ladder == "prog-pr5020-custom"
+        assert prog_choice.ladder == prog_lid
         assert prog_choice.rung == "preferred:0"
         assert prog_choice.agent == "quick-haiku55-high"
 
-        glob_choice = posture.choose_seat("worker", None, None, None, None, True, ladder="global-custom", room=room)
-        assert glob_choice.ladder == "global-custom"
+        glob_choice = posture.choose_seat("worker", None, None, None, None, True, ladder=glob_lid, room=room)
+        assert glob_choice.ladder == glob_lid
         assert glob_choice.agent == "quick-sol61-high"
 
         with pytest.raises(posture.SeatChoiceError) as err:
@@ -1323,10 +1321,9 @@ def test_freestanding_exclusions_apply_without_program_and_refuse_with_program(t
     store, room, alloc, actor = _make_store(tmp_path)
     try:
         _seed_program(store, "[ap:PR5021]", excluded_families=[])
-        _seed_ladder(
+        helpers_lid = _seed_ladder(
             alloc,
             actor,
-            ladder_id="global-helpers",
             scope_kind="global",
             scope_key="*",
             ladder_name="helpers",
@@ -1364,7 +1361,7 @@ def test_freestanding_exclusions_apply_without_program_and_refuse_with_program(t
         )
         assert choice.agent == "quick-haiku55-high"
         assert choice.model == "anthropic/claude-haiku-5-5"
-        assert choice.ladder == "global-helpers"
+        assert choice.ladder == helpers_lid
         assert choice.rung == "acceptable:0"
         assert any(p["agent"] == "quick-ds41go-flash" and p["reason"] == "excluded_family" for p in choice.passed_over)
 

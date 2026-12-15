@@ -200,10 +200,10 @@ def test_standing_adopt_uses_room_session_engine_not_agent_backend():
         with store.write("state") as tx:
             tx.execute(
                 """
-                INSERT INTO sessions (id, engine, role, program_kind, covered_seq, close_on_done)
+                INSERT INTO sessions (id, engine, role, program_kind, holds_seat, covered_seq, close_on_done)
                 VALUES
-                    ('ses_prefix_but_neon', 'antigravity', 'worker', 'freestanding', 0, 0),
-                    ('agy-prefix-but-claude', 'claude', 'worker', 'freestanding', 0, 0)
+                    ('ses_prefix_but_neon', 'antigravity', 'worker', 'freestanding', 0, 0, 0),
+                    ('agy-prefix-but-claude', 'claude', 'worker', 'freestanding', 0, 0, 0)
                 """
             )
         room = Room.over(store)

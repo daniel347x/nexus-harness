@@ -537,9 +537,9 @@ def test_resume_releases_resume_holds_unless_keep_hold():
         with store.write(("alloc", "state")) as tx:
             res = Allocator.release_on_resume(tx, "[ap:PROG01]", "ses_cond_p1", now=1500.0)
         assert res == {"program": "[ap:PROG01]", "released_holds": ["h-resume-p1"], "changed": True}
-        row = store.read(
+        row = dict(store.read(
             "SELECT state, released_at, released_by, version, updated_at, updated_by FROM alloc_holds WHERE hold_id='h-resume-p1'"
-        )[0]
+        )[0])
         assert row == {
             "state": "released",
             "released_at": 1500.0,
@@ -576,10 +576,16 @@ def test_create_hold_stamps_program_from_queue_row_and_refuses_mismatch():
             row={"queue_key": "q-prog1", "program": "[ap:PROG01]", "class": "important", "care": "strict"},
             env=env,
         )
-        alloc.create_queue_entry(
-            row={"queue_key": "[ap:BLK001]", "program": None, "class": "important", "care": "strict"},
-            env=env,
-        )
+        # Insert a queue row whose own program column is NULL even though queue_key looks like an AP handle.
+        with store.write("alloc") as tx:
+            tx.execute(
+                """
+                INSERT INTO alloc_queue (
+                    queue_key, program, words, note, class, care, state, unlined,
+                    audit_final, start_cmd_json, sort_order, version, updated_at, updated_by
+                ) VALUES ('[ap:BLK001]', NULL, '', '', 'important', 'strict', 'active', 0, 0, '[]', 1, 1, 100.0, 'ses_primary')
+                """
+            )
 
         # Case 1: absent program is stamped from alloc_queue.program (not queue_key parsing) and released on resume.
         h1 = alloc.create_hold(

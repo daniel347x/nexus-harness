@@ -334,7 +334,7 @@ def test_run_quick_fresh_route_uses_one_chooser_and_pins_ladder_rung(tmp_path, m
                 "scope_kind": "global",
                 "scope_key": "*",
                 "ladder_name": "workers",
-                "roles": ["worker"],
+                "roles_json": ["worker"],
                 "enabled": 1,
                 "pinned": 0,
             },
@@ -403,7 +403,7 @@ def test_run_quick_fresh_route_uses_one_chooser_and_pins_ladder_rung(tmp_path, m
             env={"OPENCODE_SESSION_ID": "ses_mgr"},
         )
         assert rc == 0
-        assert payload["worker"] == "cc-fresh-w1"
+        assert payload["worker"]["session"] == "cc-fresh-w1"
         assert len(choose_calls) == 1
         # neon_allowed=True for foreground row IMPL.primary + launcher oc_quick.worker
         assert choose_calls[0]["args"][0] == "worker"

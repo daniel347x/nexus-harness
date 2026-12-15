@@ -464,7 +464,7 @@ def test_c5_second_chooser_deleted_and_dispatch_pins_ladder_rung(tmp_path, capsy
                 "scope_kind": "global",
                 "scope_key": "*",
                 "ladder_name": "workers",
-                "roles": ["worker"],
+                "roles_json": ["worker"],
                 "enabled": 1,
                 "pinned": 0,
             },
