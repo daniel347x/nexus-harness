@@ -76,7 +76,7 @@ GUARDRAILS = (
     "**Read before you edit.**",
     "**Write only where you are allowed to.**",
     "**Complete, don't delete.**",
-    "**Tags, AP-IDs and `record_kind` go through parameters**",
+    "**Tags and AP-IDs go through parameters**",
     "**One heavy refresh at most.**",
     "**Never a mutation and its confirming read in the same parallel batch.**",
     "**Large outputs and long commands:**",

@@ -35,7 +35,7 @@ WHY = ("A doctrine edit broke an @slot marker, so a Claude launch now composes t
        "(never refused). Repair the marker in the doctrine file, where the PROMPT SLOT DRIFT line names it:\n")
 GUARDRAILS = (   # each guardrail's opening: the oracle test_claude_seat_prompt.py holds too
     "**Read before you edit.**", "**Write only where you are allowed to.**", "**Complete, don't delete.**",
-    "**Tags, AP-IDs and `record_kind` go through parameters**", "**One heavy refresh at most.**",
+    "**Tags and AP-IDs go through parameters**", "**One heavy refresh at most.**",
     "**Never a mutation and its confirming read in the same parallel batch.**", "**Large outputs and long commands:**",
     "**Never loop `map.refresh`.**", "**A frozen page refuses writes.**", "**Known edges:**",
     "**Words never go inside a command's quotes:**",
@@ -117,7 +117,7 @@ def test_a_conductor_prompt_keeps_every_guardrail_and_loses_every_worker_only_se
     text = compose(strict=False)["text"]
     for opening in GUARDRAILS:
         assert opening in text, f"missing from the {kind} prompt: {opening}"
-    assert "`record_kind` go through parameters" in text and "config/record_kinds.toml" in text
+    assert "Tags and AP-IDs go through parameters" in text
     for heading, phrase in WORKER_ONLY:
         assert heading not in text and phrase not in text, f"reaches the {kind} prompt: {heading}"
 
