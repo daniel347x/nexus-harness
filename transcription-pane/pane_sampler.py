@@ -32,14 +32,13 @@ APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + os.sep 
 _ROOTS = sorted({APP_ROOT, *(os.path.join(sysconfig.get_paths()[key], '')
                              for key in ('stdlib', 'platstdlib', 'purelib', 'platlib'))}, key=len, reverse=True)
 _COMMIT = re.compile(r'[0-9a-f]{40}')
-_OPENCODE_IDS = (('ses_', '{sessionID}'), ('msg_', '{messageID}'), ('prt_', '{partID}'))
 
 
 # @beacon[
 #   id=opc-pane@route_name,
 #   slice_labels=opc-pane,opc-host-callers,
 #   kind=ast,
-#   comment=The route a request is timed under: its path with ids replaced by parameter names. API ids ride the query so most routes are their path; three shapes carry ids: /src/companion|nexus/{commit}/asset; /files/{path}; and OpenCode ses_/msg_/prt_ under /oc/ as {sessionID}/{messageID}/{partID}.,
+#   comment=The route a request is timed under: its path with ids replaced by parameter names. API ids ride the query so most routes are their path; two shapes carry ids: /src/companion|nexus/{commit}/asset and /files/{path}.,
 # ]
 def route_name(path: str) -> str:
     """The path with the ids in it replaced by their parameter names (the query is never part of a route)."""
@@ -49,9 +48,6 @@ def route_name(path: str) -> str:
             return prefix + '{commit}/' + rest if sep and _COMMIT.fullmatch(commit) else path
     if path.startswith('/files/'):
         return '/files/{path}'
-    if path.startswith('/oc/'):
-        return '/'.join(next((name for prefix, name in _OPENCODE_IDS if part.startswith(prefix)), part)
-                        for part in path.split('/'))
     return path
 
 

@@ -18,15 +18,12 @@ line from its first round trip; work without a line session by session), never a
 Lines, kinds and components are the ledger's stored labels (usage_db_lines, rules l1). A ledger without them, or with
 other rules, still answers by program and by kind (kind_of, computed) and says the lines are unavailable.
 
-One worker thread does every read, one at a time, off the request thread. An answer is kept by (the newest completed
-build's `until`, the per-session fold marks' derived revision, the normalized request); identical requests in flight
-share one read, and while no other connection has committed since that read (the worker connection's own
-`PRAGMA data_version`, read without blocking) a kept answer is served on the request thread, so steady polls cost the
-worker nothing. A POST waits at most `DEADLINE_SECONDS` before it says the read is still running; the read itself goes
-on and its answer is kept for the next check (P0 #3, 2026-12-10). No poller here, no store, no
-write: a page that follows the ledger (static/tokens.js, while it shows) asks its smallest question again, which is a
-kept answer until the next build, and every answer carries the frontier (`asOf`, `builtAt`) and the builds' measured
-pace (`buildSeconds`), so the page knows when the next one is due.
+One answer is computed per request, at the request: the ledger is opened read-only (`mode=ro`, one `BEGIN`), the fold
+runs, and the connection closes with the answer. There is no worker thread, no kept answer, no `data_version` memo, no
+deadline: a slow ledger is the request's own wait, and every answer carries the frontier (`asOf`, `builtAt`) and the
+builds' measured pace (`buildSeconds`), so the page knows when the next one is due. Program titles come from Room's
+own program rows at the request. No poller here, no store, no write: a page that follows the ledger (static/tokens.js,
+while it shows) asks its smallest question again, which is a fresh read.
 
 Asked with `burn`, a view's answer also carries the subscription burn of its grid (`_burn`): the meter readings the
 5-minute sampler stored in `quota_readings` say how much each subscription's window moved, the ledger's calls say when.
@@ -37,7 +34,7 @@ subscription's meter at the ledger's edge whatever the view's window (`_burn_now
 Asked with `gauges` (a window and a bucket, nothing else), the answer is another, smaller one (`_gauges`): the same fold
 by program and seat role, given whole for every program and lane, and session by session for the work outside a program
 (the lanes, a forklift's own sessions), so the desktop's Running list can draw one tiny bar chart per entry from one
-kept answer, whatever is running.
+fresh read, whatever is running.
 """
 from __future__ import annotations
 
@@ -52,10 +49,15 @@ from pathlib import Path
 import sqlite3
 import statistics
 import sys
-import threading
 import time
-import weakref
-from usage_db_store import totals_source
+
+_SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+
+from engine.room import Room  # noqa: E402  (program titles per request)
+from engine.store import Store, default_path  # noqa: E402
+from usage_db_store import totals_source  # noqa: E402
 
 SCHEMA = 1
 BODY_LIMIT = 16 * 1024
@@ -67,9 +69,8 @@ MAX_TOP = 40
 ROW_LIMIT = 400              # rows a breakdown lists; the rest fold into "other (N more)"
 LONG_TRIP = 900              # a round trip over 15 minutes is flagged, never smeared
 MIN_SPAN, MAX_SPAN = 60.0, 3 * 366 * 86400.0
-KEPT_ANSWERS = 64
-DEADLINE_SECONDS = 12.0      # a POST never waits past this behind a fold: it says the read is still running
-NAMES_SECONDS = 3600.0       # a program title read from the boom's index is kept this long
+READING_STALE_AFTER = 45 * 60  # the ledger's own staleness rule (oc_usage_ledger.STALE_AFTER): a meter reading older than three missed 15-minute loads is shown stale
+SPEND_WINDOW = 6 * 3600      # the allocator's own six-hour spend window, the calibration line's range
 PACE_BUILDS = 9              # the newest completed builds whose gaps give the ledger's measured pace
 PIVOT_COLUMNS = 24           # columns a pivot keeps; the rest fold into "other (N more)"
 SPLIT_LIMIT = 60_000         # the pivot's per-bucket split: entries, a named column weighing eight (about 2 MB); beyond it the split is left out, and said so
@@ -233,20 +234,30 @@ class _Lib:
     """The CLI's own modules (scripts/ is on the server's path): reused, never re-derived."""
 
     def __init__(self):
-        import oc_posture
         import oc_stamp
         import oc_view_usage
         import usage_db_lines
         import usage_db_quota
         import usage_db_sources
-        self.posture, self.usage, self.lines, self.quota = oc_posture, oc_view_usage, usage_db_lines, usage_db_quota
+        self.usage, self.lines, self.quota = oc_view_usage, usage_db_lines, usage_db_quota
         self.sources = usage_db_sources
         self.rows = dict(oc_stamp.ROWS)
 
 
+def _spend_family(provider: str, *, split_other=False) -> str:
+    """A call provider's spending family from the one provider catalog's call-family table."""
+    families = _scripts_modules()[0].call_families()
+    return families.get(provider) or (f'provider:{provider}' if split_other and provider else 'other')
+
+
+def _period_hours(window: str):
+    """A window id's period in hours from the one provider catalog, or None when it names none."""
+    return _scripts_modules()[0].window_period_hours(window)
+
+
 def _scripts_modules():
-    """(allocator_providers, usage_db_store) from scripts/: the provider catalog and the ledger's own reader, reached
-    directly so a caller's lib need carry nothing but the posture (the burn layer's minimal contract)."""
+    """(allocator_providers, usage_db_store) from scripts/: the provider catalog and the ledger's own reader,
+    reached directly so the burn layer needs no other library."""
     scripts = str(Path(__file__).resolve().parent.parent / 'scripts')
     if scripts not in sys.path:
         sys.path.insert(0, scripts)
@@ -263,11 +274,20 @@ def _family_names():
 
 
 def open_ledger(path):
-    """One read-only connection (mode=ro), in one transaction: a consistent snapshot that can write nothing."""
+    """One read-only connection (mode=ro), in one transaction: a consistent snapshot that can write nothing.
+
+    The ledger's own schema version is checked at open (the one schema: v6 tables only), so every read below may use
+    them directly and a file written by another version refuses by name instead of answering part of a schema."""
     import pane_room
+    import usage_db_store
     conn = sqlite3.connect(Path(path).expanduser().resolve().as_uri() + '?mode=ro', uri=True, timeout=20,
                            factory=pane_room.SerializedConnection)
     conn.row_factory = sqlite3.Row
+    version = usage_db_store.schema_version(conn)
+    if version != usage_db_store.SCHEMA_VERSION:
+        conn.close()
+        raise TokensError(503, f'the usage ledger is at schema v{version}; this pane reads v'
+                               f'{usage_db_store.SCHEMA_VERSION} (run the usage-db build)')
     conn.execute('BEGIN')
     return conn
 
@@ -296,35 +316,27 @@ class Directory:
     def __init__(self, conn, lib, asof):
         usage, lines = lib.usage, lib.lines
         self.asof = asof
-        have = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
-        self.tables = have
         self.rules, self.lines_ok, self.lines_note = None, False, None
-        if 'session_lines' not in have:
-            self.lines_note = 'this ledger has no line labels (no session_lines table)'
+        found = sorted(str(row[0]) for row in conn.execute('SELECT DISTINCT rules FROM session_lines'))
+        if found == [lines.LINES_VERSION]:
+            self.rules, self.lines_ok = found[0], True
+        elif not found:
+            self.lines_note = 'this ledger has no line labels yet (session_lines is empty)'
         else:
-            found = sorted(str(row[0]) for row in conn.execute('SELECT DISTINCT rules FROM session_lines'))
-            if found == [lines.LINES_VERSION]:
-                self.rules, self.lines_ok = found[0], True
-            elif not found:
-                self.lines_note = 'this ledger has no line labels yet (session_lines is empty)'
-            else:
-                self.lines_note = (f"the ledger's line labels carry rules {', '.join(found)}; "
-                                   f'this pane reads rules {lines.LINES_VERSION}')
-        use_read_table = 'session_rows_read' in have
-        row = ('coalesce(s.stamp_row, r.code)' if use_read_table
-               else 'r.row_code' if 'session_rows' in have else 's.stamp_row')
+            self.lines_note = (f"the ledger's line labels carry rules {', '.join(found)}; "
+                               f'this pane reads rules {lines.LINES_VERSION}')
+        row = 'coalesce(s.stamp_row, r.code)'
         labels = ('l.program_shape, l.launched_quick, l.line, l.line_basis, l.serves, l.kind, l.component'
                   if self.lines_ok else 'NULL, NULL, NULL, NULL, NULL, NULL, NULL')
         sql = (f'SELECT s.id, s.backend, s.program_root, s.stamp_program, p.kind, p.name, s.seat_role, s.title, '
                f's.parent_session, s.stamp_launcher, s.first_call, s.last_call, s.model, {row}, {labels}, '
                "json_extract(s.metadata, '$.accounting_owner') "
                'FROM sessions s LEFT JOIN programs p ON p.id = s.program_root '
-               + ('LEFT JOIN session_rows_read r ON r.session_id = s.id ' if use_read_table
-                  else 'LEFT JOIN session_rows r ON r.session_id = s.id ' if 'session_rows' in have else '')
+               'LEFT JOIN session_rows_read r ON r.session_id = s.id '
                + ('LEFT JOIN session_lines l ON l.session_id = s.id' if self.lines_ok else ''))
         raw = conn.execute(sql).fetchall()
         forks = {usage._fork_id(r[2]) for r in raw} - {None}
-        self.links = usage.forklift_programs(conn, forks) if 'programs' in have else {}
+        self.links = usage.forklift_programs(conn, forks)
         self.sessions, self.shapes, self.root_names, self.attached = {}, {}, {}, 0
         self._by_program = collections.defaultdict(list)
         for (sid, backend, root, stamp_program, pkind, pname, role, title, parent, launcher, first, last, model, code,
@@ -424,7 +436,6 @@ class Directory:
         """Exact lifetime totals from the daily-plus-detail seam; targeted per requested program when small."""
         if self._life_all:
             return self._life
-        has_view = 'usage_totals' in self.tables
         if programs is not None:
             missing = set(programs) - self._life_done
             if not missing:
@@ -439,30 +450,19 @@ class Directory:
                     sids.extend(self._ghosts)
                 found = {}
                 if sids:
-                    if has_view:
-                        sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
-                               'FROM calls c LEFT JOIN sessions s ON s.id=c.session_id '
-                               'WHERE c.session_id IN (SELECT value FROM json_each(?)) '
-                               'AND (s.folded_through IS NULL OR c.timestamp>=s.folded_through) '
-                               'GROUP BY c.session_id')
-                    else:
-                        sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
-                               'FROM calls c WHERE c.session_id IN (SELECT value FROM json_each(?)) '
-                               'GROUP BY c.session_id')
+                    sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
+                           'FROM usage_totals c '
+                           'WHERE c.session_id IN (SELECT value FROM json_each(?)) AND c.folded=0 '
+                           'GROUP BY c.session_id')
                     self._merge_life_rows(found, conn.execute(sql, (json.dumps(sids),)))
                 self._merge_daily_life(found, missing)
                 self._life.update(found)
                 self._life_done.update(missing)
                 return self._life
         whole = {}
-        if has_view:
-            sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
-                   'FROM calls c LEFT JOIN sessions s ON s.id=c.session_id '
-                   'WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through '
-                   'GROUP BY c.session_id')
-        else:
-            sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
-                   'FROM calls c GROUP BY c.session_id')
+        sql = (f'SELECT c.session_id, count(*), sum({TOKENS}), min(c.timestamp), max(c.timestamp) '
+               'FROM usage_totals c WHERE c.folded=0 '
+               'GROUP BY c.session_id')
         self._merge_life_rows(whole, conn.execute(sql))
         self._merge_daily_life(whole)
         self._life = whole
@@ -573,7 +573,7 @@ class Fold:
         self.call_filters = [d for d in self.filters if d not in self.session_filters]
         dims = list(dict.fromkeys(plan_['group'] + list(self.filters)))
         self.extras = [d for d in EXTRA_SQL if d in dims]
-        self.family = lib.posture.spend_family
+        self.family = _spend_family
 
     # ---- which sessions the request selects (the program choice and the filters that a session decides)
     def selects(self, e):
@@ -833,57 +833,25 @@ class Labels:
 
 # ------------------------------------------------------------------------------------------------ one answer
 
-class Cache:
-    """What stays true while the ledger's newest build stands: the directory, each window's base and each rate."""
+class RequestWork:
+    """Intermediate aggregates for one request only; no public entry accepts a retained work object."""
 
     def __init__(self):
-        self.asof = object()
         self.directory = None
         self.bases, self.rates = collections.OrderedDict(), {}
         self.burns = collections.OrderedDict()           # (origin, end, window end, cell, step) → the grid's subscription burn
-        self.names, self.names_at = {}, 0.0
-        self.cards = None                                # reused ProgramCards instance for title fallbacks
-
-    def turn(self, asof):
-        if asof != self.asof:
-            self.asof, self.directory = asof, None
-            self.bases.clear()
-            self.rates.clear()
-            self.burns.clear()
-
-
-def _retention_key(conn):
-    """Derive cache identity from the sole fold marks, not a second progress record."""
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='daily' AND type='table'").fetchone():
-        return ()
-    return tuple(conn.execute(
-        "SELECT count(*),coalesce(sum(folded_call_count),0),coalesce(sum(folded_through),0) "
-        "FROM sessions WHERE folded_through IS NOT NULL").fetchone())
-
 
 def _newest_call(conn):
-    """Newest round-trip timestamp across the daily-plus-detail seam via O(log N) index lookup."""
-    has_view = conn.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name='usage_totals'").fetchone()
-    if has_view:
-        live = conn.execute(
-            'SELECT c.timestamp FROM calls c LEFT JOIN sessions s ON s.id=c.session_id '
-            'WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through '
-            'ORDER BY c.timestamp DESC LIMIT 1'
-        ).fetchone()
-        daily = (conn.execute('SELECT max(last_call) FROM daily WHERE calls>0').fetchone()
-                 if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='daily'").fetchone() else None)
-        candidates = [row[0] for row in (live, daily) if row and row[0] is not None]
-        return max(candidates) if candidates else None
-    row = conn.execute('SELECT max(timestamp) FROM calls').fetchone()
-    return row[0] if row else None
+    """The ledger owner's newest round trip, through its one daily-plus-detail totals view."""
+    row = conn.execute('SELECT max(last_call) FROM usage_totals').fetchone()
+    return row[0]
 
 
 def _frontier(conn):
     """(asOf, how it is known, the build's completion, the newest round trip): the ledger's edge."""
     newest = _newest_call(conn)
-    have = conn.execute("SELECT 1 FROM sqlite_master WHERE name='builds' AND type='table'").fetchone()
     row = conn.execute('SELECT until, completed_at FROM builds WHERE completed_at IS NOT NULL AND until IS NOT NULL '
-                       'ORDER BY until DESC LIMIT 1').fetchone() if have else None
+                       'ORDER BY until DESC LIMIT 1').fetchone()
     if row:
         return row[0], 'build', row[1], newest
     return newest, 'newest round trip (no completed build recorded)', None, newest
@@ -893,8 +861,6 @@ def _pace(conn):
     """Seconds from one build's end to the next, measured: the median gap between the newest PACE_BUILDS completions.
     None with fewer than three (nothing to measure). What the ledger did, not what its timer is set to: a page that
     follows the ledger expects the next build this long after the last one."""
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='builds' AND type='table'").fetchone():
-        return None
     ends = sorted(row[0] for row in conn.execute(
         'SELECT completed_at FROM builds WHERE completed_at IS NOT NULL AND until IS NOT NULL ORDER BY until DESC LIMIT ?',
         (PACE_BUILDS,)))
@@ -911,7 +877,7 @@ def _base(conn, lib, directory, f, t):
             f'sum(c.unpriced_calls), sum({TOKENS}) FROM {totals_source(conn)} c '
             'WHERE c.timestamp >= ? AND c.timestamp < ? GROUP BY c.session_id, c.provider', (f, t)):
         row = {'calls': trips, 'unpriced_calls': unpriced or 0, 'api_proxy_usd': usd, 'glm_credits': credits}
-        spend[lib.posture.spend_family(provider, split_other=True)].add(row)
+        spend[_spend_family(provider, split_other=True)].add(row)
         slot = programs.setdefault(directory.entry(sid)['program'], [0, 0, set()])
         slot[0] += trips
         slot[1] += tok or 0
@@ -920,75 +886,41 @@ def _base(conn, lib, directory, f, t):
     return {'spend': spend, 'programs': programs, 'tokens': tokens}
 
 
-def _fast_program_names(conn, handles, cache):
-    """Same title precedence as oc_view_usage.program_names (roots -> card -> history -> ledger programs),
-    without invoking program_index() -> program_cards.pauses() -> meta.overview() or uncached NTFS card scans."""
-    import oc_view_find
+def _fast_program_names(handles):
+    """Program titles from Room's own program rows at the request: one PK read each, no card, index or history ladder.
+
+    The title is Room's recorded `programs.title`, passed through as it is recorded (the engine's own name, never a
+    cleaned-up or derived one). A machine with no engine store yet has no recorded program titles: the handles read
+    not known rather than the numbers failing over a display-only fact. A store that exists but cannot be read is a
+    loud error."""
     from oc_running import program_handle
-    from program_cards import core_of, program_title
-    from app_room_hub import get_hub
 
     def words(title, handle):
-        name = program_title(str(title or ''))
-        if (name.casefold() in {'(untitled)', 'untitled', 'name unavailable', 'title unavailable'}
+        name = ' '.join(str(title or '').split())
+        if (not name or name.casefold() in {'(untitled)', 'untitled', 'name unavailable', 'title unavailable'}
                 or program_handle(name) == handle or name.startswith(('job:', 'session:', 'manager:'))):
             return ''
-        return ' '.join(name.split())
+        return name
 
-    names = {key: words(name, key) for raw, name in conn.execute('SELECT id, name FROM programs')
-             if (key := program_handle(raw) or raw) in handles}
-    cores = {}
-    for handle in handles:
-        try:
-            cores[core_of(handle)] = handle
-        except ValueError:
-            continue
-    if cores:
-        roots = oc_view_find.cached_roots()
-        need_card = []
-        for core, handle in cores.items():
-            title = (roots.get(core) or {}).get('title')
-            if title:
-                if name := words(title, handle):
-                    names[handle] = name
+    names = {}
+    if not default_path().exists():
+        return names
+    with Store.reader() as store:
+        room = Room.over(store)
+        for handle in handles:
+            answer = room.program(handle, live=False)
+            if not answer.get('ok'):
                 continue
-            need_card.append(core)
-        need_history = []
-        if need_card:
-            program_names = get_hub().snapshot().program_names
-            for core in need_card:
-                title = program_names.get(core)
-                if title:
-                    if name := words(title, cores[core]):
-                        names[cores[core]] = name
-                    continue
-                need_history.append(core)
-        if need_history:
-            history, _ = oc_view_find.read_history()
-            for core in need_history:
-                title = (history.get(core) or {}).get('title')
-                if title:
-                    if name := words(title, cores[core]):
-                        names[cores[core]] = name
+            title = (answer.get('data') or {}).get('title')
+            if title and (name := words(title, handle)):
+                names[handle] = name
+    return names
+
+
+def _names(handles):
+    """Program titles from Room per request; a handle Room does not name reads 'Title unavailable'."""
+    names = _fast_program_names(handles)
     return {handle: names.get(handle) or 'Title unavailable' for handle in handles}
-
-
-def _names(conn, lib, cache, handles, clock, refresh):
-    """Program titles from the boom's saved index (program_names), kept NAMES_SECONDS; a failed read keeps handles."""
-    if refresh or clock() - cache.names_at > NAMES_SECONDS:
-        cache.names, cache.names_at = {}, clock()
-    missing = {h for h in handles if h not in cache.names}
-    if missing:
-        try:
-            fn = getattr(lib.usage, 'program_names', None)
-            if getattr(fn, '__module__', None) == 'oc_view_usage' and getattr(fn, '__qualname__', None) == 'program_names':
-                cache.names.update(_fast_program_names(conn, missing, cache))
-            else:
-                cache.names.update(fn(conn, missing))
-        except Exception:  # noqa: BLE001 — a title index that cannot be read never fails the numbers
-            for handle in missing:
-                cache.names.setdefault(handle, None)
-    return cache.names
 
 
 def _split(cells, keep_series, kept, with_points, label):
@@ -1081,13 +1013,10 @@ ENROLLED = 'enrolled'                     # an account origin: the label is a lo
 def _burn_meters(conn, lib, lo, hi):
     """Every window and balance with a reading in [lo, hi]: what it is and its readings that were read, oldest first.
     What a reading is — its meter kind, window kind, parent window, rollup and budget period — comes from the v6 typed
-    columns; a row written before them (or by an older fixture) is classified once by usage_db_store. No window name is
-    ever sliced. The description is the newest normalized reading's, else the newest reading's."""
-    _allocator_providers, usage_db_store = _scripts_modules()
+    columns. No window name is ever sliced. The description is the newest normalized reading's, else the newest
+    reading's."""
     typed = ('meter_kind', 'window_kind', 'parent_window', 'rollup_kind', 'window_scope_model', 'budget_period_kind')
-    columns = {row[1] for row in conn.execute('PRAGMA table_info(quota_readings)')}
-    has_typed = all(name in columns for name in typed)
-    extra = (', ' + ', '.join(typed)) if has_typed else ''
+    extra = ', ' + ', '.join(typed)
     meters = []
     marks = ', '.join('?' * len(READINGS_OK))
     for provider, account, window, newest in conn.execute(
@@ -1107,13 +1036,7 @@ def _burn_meters(conn, lib, lo, hi):
         except ValueError:
             raw = {}
         raw = raw if isinstance(raw, dict) else {}
-        if has_typed and row[3] is not None:
-            meter_kind, window_kind, parent_window, rollup_kind, window_scope_model, budget_period_kind = row[3:9]
-        else:   # a pre-v6 database, or a row a build wrote before the typed columns: the store classifies it once
-            stored = usage_db_store.classify_quota_window(provider, window, raw)
-            meter_kind, window_kind, parent_window = stored['meter_kind'], stored['window_kind'], stored['parent_window']
-            rollup_kind, window_scope_model = stored['rollup_kind'], stored['window_scope_model']
-            budget_period_kind = stored['budget_period_kind']
+        meter_kind, window_kind, parent_window, rollup_kind, window_scope_model, budget_period_kind = row[3:9]
         balance = meter_kind == 'balance'
         what = raw.get('balance' if balance else 'window')
         what, who = what if isinstance(what, dict) else {}, raw.get('account') if isinstance(raw.get('account'), dict) else {}
@@ -1133,7 +1056,7 @@ def _burn_meters(conn, lib, lo, hi):
             'rank': (normalized, newest), 'label': what.get('label') or str(window), 'kind': what.get('kind'),
             'model': model, 'scope': what.get('scope'), 'window_kind': window_kind, 'parent_window': parent_window,
             'rollup_kind': rollup_kind, 'budget_period_kind': budget_period_kind,
-            'seconds': seconds or (lib.posture.period_hours(str(window)) or 0) * 3600 or None,
+            'seconds': seconds or (_period_hours(str(window)) or 0) * 3600 or None,
             'unit': row[1] or what.get('unit'), 'limit': row[2], 'resolution': what.get('percent_resolution'),
             'estimated': bool(raw.get('estimated')), 'origin': who.get('origin'), 'plan': who.get('plan'),
             'sources': [p for p in (data.get('opencode_providers') or []) if isinstance(p, str)]})
@@ -1357,7 +1280,7 @@ def _now_of(pill, edge, stale_after, found=None):
     return out
 
 
-def _burn_now(conn, lib, cache, tables, pills, sources, hi, asof):
+def _burn_now(conn, lib, cache, pills, sources, hi, asof):
     """Gives every pill its `now`: its subscription's meter at the ledger's edge (asof), the same whatever window the view
     shows, for the line under the pill: its windows (or cash balance) as read in the day before the edge, else `since`,
     when a meter of it was last read. A view that ends at the edge has it in its own newest readings. An earlier view
@@ -1366,13 +1289,13 @@ def _burn_now(conn, lib, cache, tables, pills, sources, hi, asof):
     its own windows' newest readings that were read, looked up to the edge (`sources`: (pill key, window id) → (provider,
     labels, window)). A family with no meter in the view that is read at the edge under pills this view does not have
     (each login its own) gets `split`, their names. Never a reading after the edge, never a write."""
-    stale_after, metered = lib.posture.STALE_AFTER, 'quota_readings' in tables
+    stale_after = READING_STALE_AFTER
     if asof is None or hi >= asof:
         for pill in pills:
             pill['now'] = _now_of(pill, hi, stale_after)
         return
     cell = BURN_CELLS[0][1]
-    edge = _burn(conn, lib, cache, tables, (asof - cell, cell, 1), asof, asof)['pills']
+    edge = _burn(conn, lib, cache, (asof - cell, cell, 1), asof, asof)['pills']
     by_key, read = {p['key']: p for p in edge}, lambda p: 'windows' in p['now'] or 'balance' in p['now']  # noqa: E731
     for pill in pills:
         who = (pill['family'], pill['account'], (pill['model'] or '').lower())
@@ -1382,23 +1305,23 @@ def _burn_now(conn, lib, cache, tables, pills, sources, hi, asof):
         elif pill['windows'] or pill.get('balance'):             # not read in the edge's day: when it last was
             found = {name: _burn_newest(conn, provider, labels, window, asof, is_balance=is_balance)
                      for (key, name), (provider, labels, window, is_balance) in sources.items()
-                     if key == pill['key']} if metered else {}
+                     if key == pill['key']}
             pill['now'] = _now_of(pill, asof, stale_after, found)
         elif twin is not None:                                   # calls and no meter, then and now
             pill['now'] = twin['now']
         else:
             others = [p['name'] for p in edge if p['family'] == pill['family'] and read(p)]
             pill['now'] = {'split': others} if others else {
-                'since': _burn_since(conn, lib, {pill['family']}, asof).get(pill['family']) if metered else None}
+                'since': _burn_since(conn, lib, {pill['family']}, asof).get(pill['family'])}
 
 
 # @beacon[
 #   id=opc-pane@_burn,
 #   slice_labels=opc-pane,opc-usage-store,opc-provider-billing,
 #   kind=ast,
-#   comment=The subscription-burn layer of one Tokens view (the answer's burn, asked with burn true): one pill per thing that can be burned through, each account its own and a model-scoped window (Fable's weekly) a pill of its own, with the meter's own movement placed in time by the ledger's calls. Reads the meter readings stored in quota_readings from a day before the view's grid up to min(the window's end, asOf), each one's meter kind, window kind, parent window, rollup and budget period taken from the v6 typed columns (an untyped pre-v6 row classified once by usage_db_store.classify_quota_window, never a sliced window name), and one pass over the calls (value per start step by provider, billing account and model), then spreads each window's movement between two differing readings over that subscription's calls by value (_burn_spread; periods by usage_db_quota._segments; a gap with no call of ours is outside the ledger; calls since the newest movement are provisional, capped at one meter step, or pending without a rate). Cells are 15 min up to 8 days, 1 h up to 45, 6 h beyond, on New York's grid, listed per reset period with what was used at its start and its recorded reset time, so the page judges any granularity without asking again (tokens-core.js burnJudge). A cash balance is cells of dollars, a family with calls and no reading a pill with noMeter and list-price dollars only; a provider with one subscription gives it all its calls, a login (an enrolled account) only those carrying its label, and calls no login's label holds are listed unmatched, never given to a pill. Each pill's name, family and account order come from the one provider catalog (allocator_providers.subscription_family_display / account_display_order), never a hardcoded table. Every pill also carries now, its subscription's meter at the ledger's edge (burn.edge) whatever window the view shows, for the line under the pill (_burn_now: its windows or cash balance as read in the day before the edge, else since, when a meter of it was last read; a view that ends at the edge has it in its own newest readings, an earlier view takes it from the pills of a view ending at the edge, or looks its own windows' newest readings up to the edge). Never a reading after asOf or the edge, never a write. Kept in Cache.burns while the build stands.,
+#   comment=The subscription-burn layer of one Tokens view (the answer's burn, asked with burn true): one pill per thing that can be burned through, each account its own and a model-scoped window (Fable's weekly) a pill of its own, with the meter's own movement placed in time by the ledger's calls. Reads the meter readings stored in quota_readings from a day before the view's grid up to min(the window's end, asOf), each one's meter kind, window kind, parent window, rollup and budget period taken from the v6 typed columns (never a sliced window name), and one pass over the calls (value per start step by provider, billing account and model), then spreads each window's movement between two differing readings over that subscription's calls by value (_burn_spread; periods by usage_db_quota._segments; a gap with no call of ours is outside the ledger; calls since the newest movement are provisional, capped at one meter step, or pending without a rate). Cells are 15 min up to 8 days, 1 h up to 45, 6 h beyond, on New York's grid, listed per reset period with what was used at its start and its recorded reset time, so the page judges any granularity without asking again (tokens-core.js burnJudge). A cash balance is cells of dollars, a family with calls and no reading a pill with noMeter and list-price dollars only; a provider with one subscription gives it all its calls, a login (an enrolled account) only those carrying its label, and calls no login's label holds are listed unmatched, never given to a pill. Each pill's name, family and account order come from the one provider catalog (allocator_providers.subscription_family_display / account_display_order), never a hardcoded table. Every pill also carries now, its subscription's meter at the ledger's edge (burn.edge) whatever window the view shows, for the line under the pill (_burn_now: its windows or cash balance as read in the day before the edge, else since, when a meter of it was last read; a view that ends at the edge has it in its own newest readings, an earlier view takes it from the pills of a view ending at the edge, or looks its own windows' newest readings up to the edge). Never a reading after asOf or the edge, never a write. Kept in Cache.burns while the build stands.,
 # ]
-def _burn(conn, lib, cache, tables, grid, t, asof):
+def _burn(conn, lib, cache, grid, t, asof):
     """The view's subscription burn for its grid (t0, bucket seconds, count) ending at t; see the beacon above."""
     t0, _size, _count = grid
     off = _offset(t)
@@ -1411,13 +1334,13 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
     if kept is not None:
         cache.burns.move_to_end(key)
         return kept
-    posture, families = lib.posture, _family_names()
+    families = _family_names()
     allocator_providers, _store = _scripts_modules()
     fam_display = allocator_providers.subscription_family_display()
     family_order = tuple(fam_display)
     account_order = allocator_providers.account_display_order()
     count = max(lead + 1, math.ceil((t - origin) / cell))
-    meters = _burn_meters(conn, lib, origin, hi) if 'quota_readings' in tables else []
+    meters = _burn_meters(conn, lib, origin, hi)
     accounts, merged, skipped = _burn_accounts(lib, meters)
     feeders = collections.defaultdict(list)                          # call provider → the accounts its calls may burn
     for acct in accounts:
@@ -1439,7 +1362,7 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
         seen, index = at >= view_step, (at * step - origin) // cell
         fed = feeders.get(provider)
         if not fed:
-            family = posture.spend_family(provider, split_other=True)
+            family = _spend_family(provider, split_other=True)
             slot = loose.setdefault(family, {'trips': 0, 'unpriced': 0, 'usd': {}})
         elif len(fed) == 1 and fed[0]['origin'] != ENROLLED:         # one subscription on this provider: its calls, whatever their label
             slot = fed[0]
@@ -1467,7 +1390,7 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
                     mine[1] += credits
                     mine[2] += cost
                     mine[3] += trips
-    stale_after = posture.STALE_AFTER
+    stale_after = READING_STALE_AFTER
     shape = (step, cell, origin, lo_step, hi_step, hi)
     several = collections.Counter(acct['family'] for acct in accounts)
 
@@ -1523,7 +1446,7 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
             if pill['windows'] or pill.get('balance'):
                 pills.append(pill)
     if loose:
-        since = _burn_since(conn, lib, set(loose), origin) if 'quota_readings' in tables else {}
+        since = _burn_since(conn, lib, set(loose), origin)
         for family, slot in loose.items():
             pills.append({'key': family, 'family': family, 'account': None, 'labels': [], 'model': None, 'plan': None,
                           'name': (fam_display.get(family) or {}).get('short_name') or families.get(family)
@@ -1537,7 +1460,7 @@ def _burn(conn, lib, cache, tables, grid, t, asof):
                 account_order.index(account) if account in account_order else len(account_order), account,
                 pill['model'] or '')
     pills.sort(key=place)
-    _burn_now(conn, lib, cache, tables, pills, sources, hi, asof)    # each pill's meter at the ledger's edge, whatever the view
+    _burn_now(conn, lib, cache, pills, sources, hi, asof)    # each pill's meter at the ledger's edge, whatever the view
     burn = {'asOf': hi, 'edge': hi if asof is None else asof, 'cell': cell, 'step': step, 't0': origin, 'count': count, 'lead': lead, 'offset': off,
             'over': BURN_OVER, 'cold': lib.quota.STATE_COLD_BELOW, 'staleAfter': stale_after, 'pills': pills,
             'unmatched': [{'provider': provider, 'account': label, 'trips': trips, 'usd': round(usd, 4)}
@@ -1727,15 +1650,13 @@ def _rates_for(conn, lib, cache, t, families):
 #   id=opc-pane@tokens_compute,
 #   slice_labels=opc-pane,opc-usage-store,
 #   kind=ast,
-#   comment=One read-only Tokens answer through the shared daily-plus-detail totals seam. Reuses supplied frontier/retention, fuses unfiltered window base+fold into one pass, caches point_rates per window end across family subsets, targets Directory.life to window programs, and resolves titles without meta.overview. Lifetime totals stay exact without adding any store or writer.,
+#   comment=One request-scoped Tokens answer through the ledger owner's totals view, with fresh frontier and Room titles; intermediate window aggregates never survive the request and no fold mark or timestamp predicate is read here.,
 # ]
-def compute(conn, plan_, cache=None, lib=None, clock=time.time, *, frontier=None, retention=None):
+def compute(conn, plan_, lib=None, clock=time.time, *, frontier=None):
     """One read-only answer, with exact lifetime totals and visibly coarse retired detail."""
     lib = lib or _Lib()
-    cache = cache if cache is not None else Cache()
+    cache = RequestWork()
     asof, source, built, newest = frontier if frontier is not None else _frontier(conn)
-    ret = retention if retention is not None else _retention_key(conn)
-    cache.turn((asof, ret))
     if cache.directory is None:
         cache.directory = Directory(conn, lib, asof)
     directory = cache.directory
@@ -1811,7 +1732,7 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time, *, frontier=None
                if not key.startswith('lane:')}
     handles |= {info['root'] for dim in ('line', 'component') for info in fold.infos[dim].values()
                 if isinstance(info, dict) and str(info.get('root') or '').startswith('[ap:')}
-    names = _names(conn, lib, cache, handles, clock, plan_['refresh'])
+    names = _names(handles)
     labels = Labels(lib, directory, names, fold)
     with_points = plan_['measure'] == 'points'
     costs = {key: project(acc.spend) for key, acc in fold.rows.items()}
@@ -1833,9 +1754,9 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time, *, frontier=None
             series.append({**labels.of(group[0], key, tags[key]), 'values': _dense(acc, count, with_points)})
         else:
             _merge(rest_series, acc)
-    folded_rows, folded_series = len(order) - len(keep_rows), len(order) - len(keep_series)
-    if folded_rows:
-        rows.append({'key': '~other', 'tag': OTHER, 'label': f'other ({folded_rows:,} more)', 'detail': None,
+    other_row_count, folded_series = len(order) - len(keep_rows), len(order) - len(keep_series)
+    if other_row_count:
+        rows.append({'key': '~other', 'tag': OTHER, 'label': f'other ({other_row_count:,} more)', 'detail': None,
                      **_totals(rest_rows, project(rest_rows.spend)), 'before': None})
     if folded_series:
         series.append({'key': '~other', 'tag': OTHER, 'label': f'other ({folded_series:,} more)', 'detail': None,
@@ -1891,12 +1812,12 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time, *, frontier=None
         'bucket': {'seconds': size, 'count': count, 't0': t0, 'auto': not plan_['bucket'], 'adjusted': adjusted,
                    'asked': plan_['bucket'] or None},
         'request': {k: plan_[k] for k in ('programs', 'group', 'filters', 'measure', 'family', 'top', 'mode', 'hist', 'lines')},
-        'groupBy': group, 'rows': rows, 'rowsFolded': folded_rows, 'series': series, 'seriesFolded': folded_series,
+        'groupBy': group, 'rows': rows, 'rowsFolded': other_row_count, 'series': series, 'seriesFolded': folded_series,
         'pivot': pivot, 'totals': total,
         'before': {'trips': fold.total.pre[0], 'tokens': fold.total.pre[1]} if pieces is not None else None,
         'windowTotals': {'trips': window_cost['total']['calls'], 'tokens': base['tokens'], 'cost': window_cost,
                          'outsideSelection': window_cost['total']['calls'] - (pieces['windowTrips'] if pieces else total['trips'])},
-        'rates': rates, 'calibration': {'from': t - lib.posture.SPEND_WINDOW, 'to': t},
+        'rates': rates, 'calibration': {'from': t - SPEND_WINDOW, 'to': t},
         'pointsUnchecked': bool(rates) and (directory.marks.get('firstMeterReading') or 0) > f,
         'inFlight': in_flight[:count], 'flags': [list(kv) for kv in sorted(fold.flags.items())], 'peaks': peaks,
         'peakSessions': peak_sessions,
@@ -1909,8 +1830,8 @@ def compute(conn, plan_, cache=None, lib=None, clock=time.time, *, frontier=None
     if plan_['hist']:
         answer['hist'] = _hist(conn, directory, fold, plan_, (f, t), pieces is not None and members, narrow)
     if plan_['burn']:                                    # only when asked: an answer without it is as it always was
-        answer['burn'] = _burn(conn, lib, cache, directory.tables, (t0, size, count), t, asof)
-    if 'daily' in directory.tables and conn.execute(
+        answer['burn'] = _burn(conn, lib, cache, (t0, size, count), t, asof)
+    if conn.execute(
             'SELECT 1 FROM daily WHERE calls>0 AND day<? AND (day>=? OR ?) LIMIT 1',
             (t, f, plan_['mode'] == 'pieces')).fetchone():
         # The existing browser renders unavailable/linesNote as a nonblocking
@@ -1952,7 +1873,7 @@ def _lines(conn, lib, directory, labels, program, window, grid, rates):
         slot['trips'] += trips
         slot['tokens'] += tokens or 0
         slot['buckets'][bucket] = slot['buckets'].get(bucket, 0) + (tokens or 0)
-        slot['spend'][lib.posture.spend_family(provider, split_other=True)].add(
+        slot['spend'][_spend_family(provider, split_other=True)].add(
             {'calls': trips, 'unpriced_calls': unpriced or 0, 'api_proxy_usd': usd, 'glm_credits': credits})
     members = collections.defaultdict(list)
     for sid, e in directory.sessions.items():
@@ -2053,44 +1974,25 @@ def _hist(conn, directory, fold, plan_, window, members, narrow):
                                  for name, counts in sorted(sessions.items(), key=lambda kv: -sum(kv[1].values()))]}
 
 
-def read(body, path=None, cache=None, lib=None, clock=time.time):
+def read(body, path=None, lib=None, clock=time.time):
     """One answer straight from a ledger file (tests, the live check): the request body as the browser sends it."""
     lib = lib or _Lib()
     with closing(open_ledger(path or lib.quota.default_db())) as conn:
-        return compute(conn, plan(body), cache, lib, clock)
+        return compute(conn, plan(body), lib, clock)
 
 
 # ------------------------------------------------------------------------------------------------ the owner
-
-class _Job:
-    def __init__(self, plan_):
-        self.plan, self.done, self.reply = plan_, threading.Event(), None
-
 
 # @beacon[
 #   id=opc-pane@PaneTokens,
 #   slice_labels=opc-pane,opc-usage-store,
 #   kind=ast,
-#   comment=One worker owns read-only Tokens answers, coalesces identical in-flight requests, and checks SQLite PRAGMA data_version on an unlocked mode=ro connection so cache hits skip full ledger scans. A kept answer is served on the request thread while that connection's data_version says no other writer committed since it was read (the check never blocks behind the worker); a POST never waits past its deadline behind a queued fold. Cache identity includes the completed build and per-session fold marks; frontier and retention are computed once per miss and passed into compute. Burn and gauges stay in the request key; no poller, store, writer or provider read is added.,
+#   comment=POST /api/tokens' owner: one read-only answer from one mode=ro ledger snapshot with its schema checked at open, fresh frontier, burn and gauges, and Room titles per request. No retained work object, fold-position copy, worker, memo, poll or deadline survives the answer.,
 # ]
 class PaneTokens:
-    def __init__(self, *, path=None, clock=time.time, start=None, lib=None):
+    def __init__(self, *, path=None, clock=time.time, lib=None):
         self.path, self.clock, self._lib = path, clock, lib
-        self.start = start or (lambda work: threading.Thread(target=work, name='pane-tokens', daemon=True).start())
-        self.lock = threading.Lock()
-        self.ready = threading.Condition(self.lock)
-        self.queue = collections.deque()
-        self.jobs = {}                                   # request key → the _Job pending or running for it
-        self.kept = collections.OrderedDict()            # (build and fold revision, request key) → answer
-        self.cache = Cache()                             # worker thread only
-        self.worker = False
         self.reads = 0                                   # ledger reads done (tests)
-        self.deadline = DEADLINE_SECONDS
-        self._conn_lock = threading.RLock()              # the worker's connection: its read and the request-thread check
-        self._conn = None                                # mode=ro, isolation_level=None
-        self._conn_id = None
-        self._data_version = None
-        self._last_revision = None
 
     @property
     def lib(self):
@@ -2098,153 +2000,28 @@ class PaneTokens:
             self._lib = _Lib()
         return self._lib
 
-    def _kept(self, revision, key):
-        """The kept answer for ``key`` at ``revision``, moved to the end under the one lock; None when absent."""
-        with self.lock:
-            answer = self.kept.get((revision, key))
-            if answer is not None:
-                self.kept.move_to_end((revision, key))
-            return answer
-
-    def _unchanged(self):
-        """Whether no other connection has committed since the worker's last read.
-
-        Reads the worker connection's own ``PRAGMA data_version`` (per connection, so the one valid comparison) under
-        a non-blocking acquire: while a fold holds the connection this answers False at once instead of waiting."""
-        if not self._conn_lock.acquire(blocking=False):
-            return False
-        try:
-            return (self._conn is not None and self._data_version is not None
-                    and self._conn.execute('PRAGMA data_version').fetchone()[0] == self._data_version)
-        except sqlite3.Error:
-            return False
-        finally:
-            self._conn_lock.release()
-
-    def answer(self, body, gone=None, wait=0.5):
-        """One request → (HTTP code, payload), or None when the page went away while it waited (the read goes on)."""
+    def answer(self, body):
+        """One request → (HTTP code, payload), computed in this request."""
         plan_ = plan(body)
-        key = plan_['key'] + ('|refresh' if plan_['refresh'] else '')
-        if not plan_['refresh'] and self._unchanged():
-            # The ledger has not changed since the worker's last read: the kept answer is exact, and it is served
-            # on the request thread, never behind the worker or a fold (P0 #3, 2026-12-10).
-            with self.lock:
-                revision = self._last_revision
-            if revision is not None:
-                kept = self._kept(revision, plan_['key'])
-                if kept is not None:
-                    return 200, {**kept, 'servedAt': int(self.clock() * 1000), 'cacheHit': True}
-        with self.lock:
-            job = self.jobs.get(key)
-            if job is None:
-                job = self.jobs[key] = _Job(plan_)
-                self.queue.append((key, job))
-                self.ready.notify()
-            if not self.worker:
-                self.worker = True
-                self.start(self._run)
-        deadline = time.monotonic() + self.deadline
-        while not job.done.wait(wait):
-            if gone is not None and gone():
-                return None
-            if time.monotonic() >= deadline:
-                # The read goes on and its answer is kept for the next check; this request does not hold a POST
-                # behind a fold (the 78 s and 216 s waits of 2026-12-10).
-                return 503, {'schemaVersion': SCHEMA, 'status': 'working', 'cacheHit': False,
-                             'error': 'the Tokens read is still running; the next check will answer it'}
-        code, payload, hit = job.reply
-        return code, {**payload, 'servedAt': int(self.clock() * 1000), 'cacheHit': hit}
-
-    def _run(self):
-        while True:
-            with self.lock:
-                while not self.queue:
-                    self.ready.wait(timeout=3600)
-                key, job = self.queue.popleft()
-            try:
-                with self._conn_lock:      # the one connection: a fold holds it; a request-thread check never waits
-                    reply = self._read(job.plan)
-            except TokensError as error:
-                reply = (error.code, self._failure(str(error)), False)
-            except sqlite3.Error as error:
-                self._close_conn()
-                reply = (502, self._failure(f'cannot read the usage ledger: {error}'), False)
-            except Exception as error:  # noqa: BLE001 — a failed read is answered, never kept
-                reply = (502, self._failure(f'the ledger read failed: {type(error).__name__}: {error}'[:400]), False)
-            with self.lock:
-                if self.jobs.get(key) is job:
-                    del self.jobs[key]
-            job.reply = reply
-            job.done.set()
-
-    def _close_conn(self):
-        with self._conn_lock:
-            if self._conn is not None:
-                try:
-                    self._conn.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                self._conn = None
-                self._conn_id = None
-                self._data_version = None
-
-    def _connection(self, path):
-        resolved = path.resolve()
-        st = os.stat(resolved)
-        cid = (str(resolved), st.st_dev, st.st_ino)
-        if self._conn is None or self._conn_id != cid:
-            self._close_conn()
-            import pane_room
-            conn = sqlite3.connect(resolved.as_uri() + '?mode=ro', uri=True, timeout=20,
-                                   isolation_level=None, check_same_thread=False,
-                                   factory=pane_room.SerializedConnection)
-            conn.row_factory = sqlite3.Row
-            weakref.finalize(self, conn.close)
-            self._conn, self._conn_id = conn, cid
-        return self._conn
+        try:
+            answer = self._read(plan_)
+        except TokensError as error:
+            return error.code, self._failure(str(error))
+        except (sqlite3.Error, OSError) as error:
+            return 502, self._failure(f'cannot read the usage ledger: {type(error).__name__}: {error}')
+        return 200, {**answer, 'servedAt': int(self.clock() * 1000), 'cacheHit': False}
 
     def _read(self, plan_):
         path = Path(self.path or self.lib.quota.default_db()).expanduser()
         if not path.is_file():
-            self._close_conn()
-            return 502, self._failure(f'no usage ledger at {path}'), False
-        conn = self._connection(path)
-        dv = conn.execute('PRAGMA data_version').fetchone()[0]
-        if not plan_['refresh'] and dv == self._data_version and self._last_revision is not None:
-            kept = self._kept(self._last_revision, plan_['key'])
-            if kept is not None:
-                return 200, kept, True
-        conn.execute('BEGIN')
-        try:
-            dv_in_tx = conn.execute('PRAGMA data_version').fetchone()[0]
+            raise TokensError(502, f'no usage ledger at {path}')
+        with closing(open_ledger(path)) as conn:
             frontier = _frontier(conn)
-            retention = _retention_key(conn)
-            revision = (frontier[0], retention)
-            with self.lock:
-                self._data_version = dv_in_tx
-                self._last_revision = revision
-            kept_key = (revision, plan_['key'])
-            if not plan_['refresh']:
-                kept = self._kept(revision, plan_['key'])
-                if kept is not None:
-                    return 200, kept, True
             started = time.monotonic()
-            answer = compute(conn, plan_, self.cache, self.lib, self.clock, frontier=frontier, retention=retention)
+            answer = compute(conn, plan_, self.lib, self.clock, frontier=frontier)
             answer['readSeconds'] = round(time.monotonic() - started, 3)
-            self.reads += 1
-        finally:
-            try:
-                if conn.in_transaction:
-                    conn.execute('ROLLBACK')
-            except sqlite3.Error:
-                self._close_conn()
-        with self.lock:
-            for old in [k for k in self.kept if k[0] != revision]:
-                del self.kept[old]
-            self.kept[kept_key] = answer
-            while len(self.kept) > KEPT_ANSWERS:
-                self.kept.popitem(last=False)
-        return 200, answer, False
+        self.reads += 1
+        return answer
 
     @staticmethod
     def _failure(message):

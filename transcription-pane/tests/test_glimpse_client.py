@@ -69,8 +69,6 @@ class Stub(BaseHTTPRequestHandler):
                 self.send_response(404)
                 self.end_headers()
                 return
-            if mode == "timeout":
-                time.sleep(.1)
             if mode == "rpc-error":
                 return self.reply({"id": body["id"], "error": {"message": "bad secret-stub"}})
             result = {"content": [{"type": "text", "text": self.server.markdown}]}
@@ -100,7 +98,7 @@ class Stub(BaseHTTPRequestHandler):
                 data = 'data: {"jsonrpc":"2.0","method":"notice"}\n\n'
             self.wfile.write(data.encode())
             self.wfile.flush()
-            # Socket remains open beyond the client's timeout. Matching event must return first.
+            # The stream stays open after its matching event: that event returns at once.
             if mode == "sse-open":
                 time.sleep(.15)
             return
@@ -255,64 +253,50 @@ class RenderContractTests(unittest.TestCase):
 
 
 class ClientTests(unittest.TestCase):
-    def test_refresh_activity_direct_get_without_any_mcp_initialization(self):
-        with patch.dict("os.environ", {"WORKFLOWY_BROKER_PORT": str(self.stub.server_port),
-                                      "WORKFLOWY_BROKER_DIAL_HOST": "127.0.0.1"}), \
+    def broker(self):
+        """The one declared broker endpoint for this stub: the full URL, read whole."""
+        return f"http://127.0.0.1:{self.stub.server_port}/_nexus/refresh-activity"
+
+    def test_refresh_activity_forwards_the_brokers_own_sample_without_an_mcp_call(self):
+        with patch.object(glimpse_client, "broker_url", self.broker), \
                 patch.object(self.client, "_initialize", side_effect=AssertionError("MCP initialization is forbidden")):
-            data, point = self.client.read_refresh_activity()
+            data = self.client.read_refresh_activity()
         self.assertEqual(data["source"], REFRESH_SAMPLE["source"])
         self.assertEqual(data["receivedAt"], REFRESH_SAMPLE["receivedAt"])
-        self.assertGreaterEqual(data["ageMsUpperBound"], 100)
-        self.assertEqual(len(point), 2)
+        self.assertEqual(data["ageMsUpperBound"], REFRESH_SAMPLE["ageMsUpperBound"])   # no local advance
+        self.assertEqual(data["freshForMs"], REFRESH_SAMPLE["freshForMs"])             # the broker's own window
+        self.assertEqual(data["availability"], REFRESH_SAMPLE["availability"])
         self.assertEqual([row[0] for row in self.stub.seen],
                          [{"method": "GET", "path": "/_nexus/refresh-activity"}])
         self.assertEqual(self.stub.seen[0][1]["Authorization"], "Bearer secret-stub")
         self.assertFalse(self.client._ready)
 
-    def test_refresh_activity_full_hop_delay_and_route_handling_advance_original_age(self):
-        with patch.dict("os.environ", {"WORKFLOWY_BROKER_PORT": str(self.stub.server_port),
-                                      "WORKFLOWY_BROKER_DIAL_HOST": "127.0.0.1"}), \
-                patch.object(glimpse_client, "_refresh_clock_point", side_effect=[(100, 100), (120, 120), (125, 125)]):
-            data, point = self.client.read_refresh_activity()
-            self.assertEqual(data["ageMsUpperBound"], 20100)
-            data, point = glimpse_client.advance_refresh_activity(data, point)
-            self.assertEqual(data["ageMsUpperBound"], 25100)
-        self.assertEqual(data["availability"], "old")
-        self.assertEqual(data["source"], REFRESH_SAMPLE["source"])
-
-    def test_refresh_activity_invalid_clock_is_unavailable(self):
-        with patch.dict("os.environ", {"WORKFLOWY_BROKER_PORT": str(self.stub.server_port),
-                                      "WORKFLOWY_BROKER_DIAL_HOST": "127.0.0.1"}), \
-                patch.object(glimpse_client, "_refresh_clock_point", side_effect=[(100, 100), (99, 101)]):
-            data, _ = self.client.read_refresh_activity()
-        self.assertEqual(data["availability"], "unavailable")
-        self.assertEqual(data["reason"], "clock_unknown")
-        self.assertIsNone(data["facts"])
-
     def test_refresh_activity_failures_are_unavailable_and_never_expose_errors(self):
-        with patch.dict("os.environ", {"WORKFLOWY_BROKER_PORT": str(self.stub.server_port),
-                                      "WORKFLOWY_BROKER_DIAL_HOST": "127.0.0.1"}):
+        with patch.object(glimpse_client, "broker_url", self.broker):
             for status in (404, 401, 500):
                 self.stub.refresh_status = status
-                data, _ = self.client.read_refresh_activity()
+                data = self.client.read_refresh_activity()
                 self.assertEqual(data["availability"], "unavailable")
+                self.assertIsNone(data["freshForMs"])          # not known while the broker is unavailable
                 self.assertNotIn("secret-stub", json.dumps(data))
             self.stub.refresh_status = 200
             for raw in (b"broken", b"null", json.dumps({**REFRESH_SAMPLE, "ageMsUpperBound": -1}).encode(),
                         json.dumps({**REFRESH_SAMPLE, "source": None}).encode()):
                 self.stub.refresh_raw = raw
-                data, _ = self.client.read_refresh_activity()
+                data = self.client.read_refresh_activity()
                 self.assertEqual(data["reason"], "bad_payload")
                 self.assertIsNone(data["facts"])
             with patch.object(glimpse_client.urllib.request, "urlopen", side_effect=OSError("secret-stub")):
-                self.assertEqual(self.client.read_refresh_activity()[0]["reason"], "read_failed")
+                self.assertEqual(self.client.read_refresh_activity()["reason"], "read_failed")
 
-    def test_refresh_activity_endpoint_uses_existing_dial_inputs_and_ipv6(self):
-        with patch.dict("os.environ", {"WORKFLOWY_BROKER_DIAL_HOST": "::1", "WORKFLOWY_BROKER_PORT": "8765"}):
-            self.assertEqual(glimpse_client._refresh_activity_url(self.client.url), "http://[::1]:8765/_nexus/refresh-activity")
-        with patch.dict("os.environ", {"WORKFLOWY_BROKER_DIAL_HOST": "", "WORKFLOWY_BROKER_PORT": ""}):
-            self.assertEqual(glimpse_client._refresh_activity_url("http://fixture.invalid:8766/mcp"),
-                             "http://fixture.invalid:8765/_nexus/refresh-activity")
+    def test_the_broker_url_is_one_declared_value_never_composed_from_another_entry(self):
+        with patch.object(glimpse_client, "broker_url", return_value="http://[::1]:8765/_nexus/refresh-activity"):
+            self.assertEqual(glimpse_client._refresh_activity_url(), "http://[::1]:8765/_nexus/refresh-activity")
+        with patch.object(glimpse_client, "broker_url", side_effect=RuntimeError("workflowy_broker_not_declared")):
+            with self.assertRaises(RuntimeError):
+                glimpse_client._refresh_activity_url()
+        for gone in ("advance_refresh_activity", "REFRESH_ACTIVITY_FRESH_FOR_MS", "REFRESH_ACTIVITY_PATH"):
+            self.assertFalse(hasattr(glimpse_client, gone), gone)
 
     def setUp(self):
         self.stub = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
@@ -320,7 +304,7 @@ class ClientTests(unittest.TestCase):
         self.stub.markdown = ' \n# é\n<html> raw </html>\n"quoted"\n(empty)\n '
         self.thread = threading.Thread(target=self.stub.serve_forever, daemon=True)
         self.thread.start()
-        self.client = GlimpseClient(url=f"http://127.0.0.1:{self.stub.server_port}/mcp", token="secret-stub", timeout=.05)
+        self.client = GlimpseClient(url=f"http://127.0.0.1:{self.stub.server_port}/mcp", token="secret-stub")
 
     def tearDown(self):
         self.stub.shutdown()
@@ -341,8 +325,8 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(headers["mcp-session-id"], "stub-session")
         self.assertEqual(headers["mcp-protocol-version"], "2025-06-18")
         self.assertEqual(headers["authorization"], "Bearer secret-stub")
-        self.assertEqual(self.client.timeout, .05)
-        self.assertEqual(GlimpseClient(url="http://unused", token="x").timeout, 30)
+        with self.assertRaises(TypeError):
+            GlimpseClient(url="http://unused", token="x", timeout=30)   # no per-call deadline exists
 
     def test_real_transport_timing_covers_handshake_notification_and_body_without_content(self):
         events = []
@@ -353,7 +337,7 @@ class ClientTests(unittest.TestCase):
         self.stub.mode = "sse-open"
         with patch.object(glimpse_client, "_view_timing_event", side_effect=record):
             with glimpse_client.view_timing("/api/glimpse/render") as trace:
-                client = GlimpseClient(url=self.client.url, token="secret-stub", timeout=.05)
+                client = GlimpseClient(url=self.client.url, token="secret-stub")
                 self.assertEqual(client.call("glimpse", "run", {
                     "render_spec": {"node": "[ap:AB1234]"}, "as_markdown": True,
                 }), self.stub.markdown)
@@ -387,7 +371,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(self.client.call("slice_group", "list", {"detail": "full"}), {"groups": [{"id": "grp-1", "name": "One"}]})
 
     def test_errors_and_secret_redaction(self):
-        for mode in ("init-error", "rpc-error", "tool-error", "structured-error", "malformed-content", "malformed", "short", "sse-short", "timeout"):
+        for mode in ("init-error", "rpc-error", "tool-error", "structured-error", "malformed-content", "malformed", "short", "sse-short"):
             with self.subTest(mode=mode):
                 self.stub.mode = mode
                 self.client._ready = False
@@ -406,7 +390,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(sum(b["method"] == "tools/call" for b, h in self.stub.seen[before:]), 2)
 
     def test_cache_refresh_never_replayed(self):
-        for mode in ("always-lost", "short", "timeout"):
+        for mode in ("always-lost", "short"):
             with self.subTest(mode=mode):
                 self.stub.mode = mode
                 before = len(self.stub.seen)
@@ -507,10 +491,10 @@ class ClientTests(unittest.TestCase):
         self.assertIsNone(caught.exception.error)
 
     def test_missing_credentials_and_lookup_reuse(self):
-        with patch("glimpse_client._token", return_value=None), patch("glimpse_client._mcp_url", return_value="http://unused"):
-            with self.assertRaisesRegex(GlimpseError, "token missing"):
+        with patch("glimpse_client.token", return_value=None), patch("glimpse_client.mcp_url", return_value="http://unused"):
+            with self.assertRaisesRegex(GlimpseError, "no bearer token"):
                 GlimpseClient()
-        with patch("glimpse_client._token", return_value="stub"), patch("glimpse_client._mcp_url", return_value="http://unused"):
+        with patch("glimpse_client.token", return_value="stub"), patch("glimpse_client.mcp_url", return_value="http://unused"):
             client = GlimpseClient()
             self.assertEqual(client.url, "http://unused")
 

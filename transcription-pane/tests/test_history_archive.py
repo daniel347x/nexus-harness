@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import history_archive  # noqa: E402
 import server  # noqa: E402
-from claude_reader import parse_record, preview_data  # noqa: E402
+from claude_headless.lexical import parse_record, preview_data  # noqa: E402
 from history_archive import HistoryArchive, archived_preview_data, refs  # noqa: E402
 from history_fixture import Archive, assistant, host_record, opencode_info, tool, user  # noqa: E402
 from opencode_programs import opencode_row  # noqa: E402

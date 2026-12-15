@@ -29,15 +29,10 @@ for entry in (TESTS.parent, TESTS, TESTS.parent.parent / "scripts"):
         sys.path.insert(0, str(entry))
 
 import model_catalog  # noqa: E402
-import opencode_managers as om  # noqa: E402
 import read_aloud as ra  # noqa: E402
-import server  # noqa: E402
-from claude_live import ClaudeFacade  # noqa: E402
-from claude_reader import ClaudeReader, ReaderError  # noqa: E402
+import server  # noqa: E402  (the real in-process App)
+from claude_reader import ReaderError  # noqa: E402
 from opencode_conversation import row_ref  # noqa: E402
-from test_claude_live import InertHost  # noqa: E402
-from test_claude_reader import SESSION, record, uid  # noqa: E402
-from test_opencode_managers import SID, Proto, assistant_message, manager_session, text_part, user_message  # noqa: E402
 
 # Read Aloud's defaults and TTS fallback list live in config/models.json (AP-P4); these are its fixtures.
 _RA_DESCRIPTOR = model_catalog.read_aloud_descriptor()
@@ -414,7 +409,7 @@ def http_error(code, detail=None):
 
 
 class VoiceTests(unittest.TestCase):
-    """ElevenLabsVoice.synthesize against a fake opener: request shape, retries, plain-words failures."""
+    """ElevenLabsVoice.synthesize against a fake opener: request shape, one attempt, plain-words failures."""
 
     def setUp(self):
         self.config = {"api_key": "offline-fixture-not-a-key"}
@@ -423,7 +418,7 @@ class VoiceTests(unittest.TestCase):
     def opener(self, *replies):
         calls, queue = [], list(replies)
 
-        def open_(request, timeout=None):
+        def open_(request):
             calls.append(request)
             reply = queue.pop(0)
             if isinstance(reply, BaseException):
@@ -433,7 +428,7 @@ class VoiceTests(unittest.TestCase):
 
     def test_a_success_answers_the_audio_and_the_character_cost(self):
         opener, calls = self.opener(Reply(b"mp3-bytes", {"character-cost": "37"}))
-        voice = ra.ElevenLabsVoice(opener, lambda delay: self.fail("a success never sleeps"))
+        voice = ra.ElevenLabsVoice(opener)
         audio, cost = voice.synthesize(self.config, self.voice, "hello there", "before", "after")
         self.assertEqual((audio, cost), (b"mp3-bytes", 37))
         self.assertEqual(len(calls), 1)
@@ -452,7 +447,7 @@ class VoiceTests(unittest.TestCase):
 
     def test_empty_neighbours_are_not_sent_and_a_missing_cost_stays_none(self):
         opener, calls = self.opener(Reply(b"mp3-bytes"))
-        self.assertEqual(ra.ElevenLabsVoice(opener, lambda _: None).synthesize(self.config, self.voice, "solo"),
+        self.assertEqual(ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "solo"),
                          (b"mp3-bytes", None))
         body = json.loads(calls[0].data)
         self.assertNotIn("previous_text", body)
@@ -460,29 +455,26 @@ class VoiceTests(unittest.TestCase):
 
     def test_a_401_fails_fast_with_tts_key_and_no_retry(self):
         opener, calls = self.opener(http_error(401))
-        sleeps = []
         with self.assertRaises(ra.ReadAloudError) as error:
-            ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x")
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-key"))
         self.assertIn("api_key", str(error.exception))
-        self.assertEqual((len(calls), sleeps), (1, []))
+        self.assertEqual(len(calls), 1)
 
     def test_a_404_and_a_422_are_tts_voice(self):
         for code in (404, 422):
             with self.subTest(code=code):
                 opener, calls = self.opener(http_error(code, {"message": "voice not found"}))
-                sleeps = []
                 with self.assertRaises(ra.ReadAloudError) as error:
-                    ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x")
+                    ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
                 self.assertEqual((error.exception.code, error.exception.status), (502, "tts-voice"))
                 self.assertIn("voice not found", str(error.exception))
-                self.assertEqual((len(calls), sleeps), (1, []))
+                self.assertEqual(len(calls), 1)
 
     def test_another_4xx_is_tts_refused_with_its_detail(self):
         opener, calls = self.opener(http_error(400, "bad payload"))
         with self.assertRaises(ra.ReadAloudError) as error:
-            ra.ElevenLabsVoice(opener, lambda _: self.fail("a 4xx never retries")).synthesize(
-                self.config, self.voice, "x")
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-refused"))
         self.assertIn("400", str(error.exception))
         self.assertIn("bad payload", str(error.exception))
@@ -491,52 +483,41 @@ class VoiceTests(unittest.TestCase):
     def test_a_quota_429_is_not_retried(self):
         opener, calls = self.opener(http_error(429, {"status": "quota_exceeded", "message": "Your quota is exhausted"}))
         with self.assertRaises(ra.ReadAloudError) as error:
-            ra.ElevenLabsVoice(opener, lambda _: self.fail("a quota 429 never retries")).synthesize(
-                self.config, self.voice, "x")
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-quota"))
         self.assertIn("exceeded", str(error.exception))
         self.assertEqual(len(calls), 1)
 
-    def test_a_429_with_quota_words_but_non_quota_status_still_retries(self):
-        opener, calls = self.opener(
-            http_error(429, {"status": "too_many_concurrent_requests", "message": "concurrent quota busy"}),
-            Reply(b"ok", {"character-cost": "4"}),
-        )
-        sleeps = []
-        self.assertEqual(ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x"),
-                         (b"ok", 4))
-        self.assertEqual((sleeps, len(calls)), ([0.5], 2))
-
-    def test_a_429_then_a_200_is_retried_after_the_widgets_first_delay(self):
-        opener, calls = self.opener(http_error(429, {"message": "slow down"}), Reply(b"ok", {"character-cost": "3"}))
-        sleeps = []
-        self.assertEqual(ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x"),
-                         (b"ok", 3))
-        self.assertEqual(sleeps, [0.5])
-        self.assertEqual(len(calls), 2)
-
-    def test_a_network_failure_is_retried(self):
-        opener, calls = self.opener(urllib.error.URLError("connection reset"), Reply(b"ok"))
-        sleeps = []
-        self.assertEqual(ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x"),
-                         (b"ok", None))
-        self.assertEqual((sleeps, len(calls)), ([0.5], 2))
-
-    def test_six_server_errors_end_in_tts_unavailable_after_the_full_backoff(self):
-        opener, calls = self.opener(*[http_error(500) for _ in range(6)])
-        sleeps = []
+    def test_a_transient_429_answers_tts_unavailable_at_once(self):
+        opener, calls = self.opener(http_error(429, {"status": "too_many_concurrent_requests", "message": "concurrent quota busy"}),
+                                     Reply(b"ok", {"character-cost": "4"}))
         with self.assertRaises(ra.ReadAloudError) as error:
-            ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x")
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
+        self.assertEqual((error.exception.code, error.exception.status), (502, "tts-unavailable"))
+        self.assertIn("429", str(error.exception))
+        self.assertIn("concurrent quota busy", str(error.exception))
+        self.assertEqual(len(calls), 1)
+
+    def test_a_network_failure_answers_tts_unavailable_at_once(self):
+        opener, calls = self.opener(urllib.error.URLError("connection reset"), Reply(b"ok"))
+        with self.assertRaises(ra.ReadAloudError) as error:
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
+        self.assertEqual((error.exception.code, error.exception.status), (502, "tts-unavailable"))
+        self.assertIn("connection reset", str(error.exception))
+        self.assertEqual(len(calls), 1)
+
+    def test_one_server_error_answers_tts_unavailable_at_once(self):
+        opener, calls = self.opener(http_error(500))
+        with self.assertRaises(ra.ReadAloudError) as error:
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-unavailable"))
         self.assertIn("HTTP 500", str(error.exception))
-        self.assertEqual(sleeps, list(ra.RETRY_DELAYS))
-        self.assertEqual(len(calls), 6)
+        self.assertEqual(len(calls), 1)
 
     def test_empty_audio_is_tts_empty(self):
         opener, calls = self.opener(Reply(b""))
         with self.assertRaises(ra.ReadAloudError) as error:
-            ra.ElevenLabsVoice(opener, lambda _: self.fail("empty audio never retries")).synthesize(
-                self.config, self.voice, "x")
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-empty"))
         self.assertEqual(len(calls), 1)
 
@@ -1476,263 +1457,10 @@ class ExplicitVoiceTests(unittest.TestCase):
         self.assertEqual(store.audio_bytes, 0)
 
 
-class NativeContextCutTests(unittest.TestCase):
-    """ClaudeReader.context(..., before=uuid): only the records before the clicked one."""
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = pathlib.Path(self.temp.name)
-        self.path = self.root / "project" / (SESSION + ".jsonl")
-        self.path.parent.mkdir()
-        self.reader = ClaudeReader([{"id": "test", "root": str(self.root), "native": False}])
-
-    def write_rows(self, rows):
-        self.path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
-
-    def write(self, count=6):
-        rows = []
-        for number in range(1, count + 1):
-            kind = "user" if number % 2 else "assistant"
-            body = "turn-" + str(number) + " prose"
-            rows.append(record(number, number - 1 if number > 1 else None, kind,
-                               body if kind == "user" else [{"type": "text", "text": body}]))
-        self.write_rows(rows)
-
-    def page(self):
-        for _ in range(30):
-            sessions = self.reader.sessions()["sessions"]
-            if sessions and sessions[0]["status"] in ("complete", "incomplete-tail"):
-                main = next(scope for scope in sessions[0]["scopes"] if scope["label"] == "main")
-                page = self.reader.events(sessionRef=sessions[0]["sessionRef"], scopeRef=main["scopeRef"])
-                self.assertIsNotNone(page["targetRef"])
-                return page
-        self.fail("native index did not finish")
-
-    def test_before_excludes_the_clicked_record_and_everything_newer(self):
-        self.write()
-        page = self.page()
-        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before=uid(4))
-        self.assertEqual(cut["text"], SEPARATOR.join(["[USER]\nturn-1 prose", "[ASSISTANT]\nturn-2 prose",
-                                                      "[USER]\nturn-3 prose"]))
-        self.assertEqual([boundary["id"] for boundary in cut["historyBoundaries"]], [uid(1), uid(2), uid(3)])
-        self.assertEqual((cut["turns"], cut["users"]), (3, 2))
-        for newer in ("turn-4", "turn-5", "turn-6"):
-            self.assertNotIn(newer, cut["text"])
-
-    def test_the_oldest_record_before_is_an_empty_history(self):
-        self.write()
-        page = self.page()
-        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before=uid(1))
-        self.assertEqual((cut["text"], cut["turns"], cut["historyBoundaries"]), ("", 0, []))
-
-    def test_a_clicked_record_that_is_not_prose_still_cuts_the_history(self):
-        self.write_rows([record(1, content="turn-1 prose"),
-                         record(2, 1, kind="assistant", content=[{"type": "text", "text": "turn-2 prose"}]),
-                         record(3, 2, content=[{"type": "tool_result", "tool_use_id": "t", "content": "TOOL"}]),
-                         record(4, 3, kind="assistant", content=[{"type": "text", "text": "turn-4 prose"}])])
-        page = self.page()
-        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before=uid(3))
-        self.assertEqual(cut["text"], SEPARATOR.join(["[USER]\nturn-1 prose", "[ASSISTANT]\nturn-2 prose"]))
-        self.assertEqual([boundary["id"] for boundary in cut["historyBoundaries"]], [uid(1), uid(2)])
-        self.assertNotIn("TOOL", cut["text"])
-        self.assertNotIn("turn-4", cut["text"])
-
-    def test_an_unknown_before_is_a_missing_409(self):
-        self.write()
-        page = self.page()
-        for before in (uid(99), "not-a-uuid", ""):
-            with self.subTest(before=before):
-                with self.assertRaises(ReaderError) as error:
-                    self.reader.context(page["targetRef"], 1, historyMode="whole", before=before)
-                self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
-
-    def test_the_cut_composes_with_the_budgeted_mode(self):
-        self.write()
-        page = self.page()
-        cut = self.reader.context(page["targetRef"], 1, 5 * 1024, "budgeted", before=uid(6))
-        self.assertEqual(cut["historyMode"], "budgeted")
-        self.assertLessEqual(cut["bytes"], 5 * 1024)
-        self.assertNotIn("turn-6", cut["text"])
-        self.assertEqual(cut["historyBoundaries"][-1]["id"], uid(5))
-
-    def test_u31_p4_native_before_cut_preserved(self):
-        """P4-F: the existing before-cut matrix over the real native reader, unchanged."""
-        def prose(number):
-            return "turn-" + str(number) + " prose"
-
-        def fresh(rows):
-            self.write_rows(rows)
-            self.reader = ClaudeReader([{"id": "test", "root": str(self.root), "native": False}])
-            return self.page()
-
-        page = fresh([record(number, number - 1 if number > 1 else None, "user" if number % 2 else "assistant",
-                             prose(number) if number % 2 else [{"type": "text", "text": prose(number)}])
-                      for number in range(1, 7)])
-        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before=uid(4))
-        self.assertEqual(cut["text"], SEPARATOR.join(["[USER]\n" + prose(1), "[ASSISTANT]\n" + prose(2),
-                                                      "[USER]\n" + prose(3)]))
-        self.assertEqual([boundary["id"] for boundary in cut["historyBoundaries"]],
-                         [uid(1), uid(2), uid(3)])
-        self.assertEqual((cut["turns"], cut["users"]), (3, 2))
-        for newer in (4, 5, 6):
-            self.assertNotIn(prose(newer), cut["text"])
-        # The oldest record before is an empty history.
-        self.assertEqual(self.reader.context(page["targetRef"], 1, historyMode="whole", before=uid(1))["text"], "")
-        # An unknown before keeps its existing missing response.
-        for before in (uid(99), "not-a-uuid", ""):
-            with self.subTest(before=before):
-                with self.assertRaises(ReaderError) as error:
-                    self.reader.context(page["targetRef"], 1, historyMode="whole", before=before)
-                self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
-        # A clicked record that is not prose still cuts the history.
-        page = fresh([record(1, content=prose(1)),
-                      record(2, 1, kind="assistant", content=[{"type": "text", "text": prose(2)}]),
-                      record(3, 2, content=[{"type": "tool_result", "tool_use_id": "t", "content": "TOOL"}]),
-                      record(4, 3, kind="assistant", content=[{"type": "text", "text": prose(4)}])])
-        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before=uid(3))
-        self.assertEqual(cut["text"], SEPARATOR.join(["[USER]\n" + prose(1), "[ASSISTANT]\n" + prose(2)]))
-        self.assertEqual([boundary["id"] for boundary in cut["historyBoundaries"]], [uid(1), uid(2)])
-        self.assertNotIn("TOOL", cut["text"])
-        self.assertNotIn(prose(4), cut["text"])
-        # The cut composes with the budgeted mode.
-        page = fresh([record(number, number - 1 if number > 1 else None, "user" if number % 2 else "assistant",
-                             prose(number) if number % 2 else [{"type": "text", "text": prose(number)}])
-                      for number in range(1, 7)])
-        cut = self.reader.context(page["targetRef"], 1, 5 * 1024, "budgeted", before=uid(6))
-        self.assertEqual(cut["historyMode"], "budgeted")
-        self.assertLessEqual(cut["bytes"], 5 * 1024)
-        self.assertNotIn(prose(6), cut["text"])
-        self.assertEqual(cut["historyBoundaries"][-1]["id"], uid(5))
 
 
-class HostContextCutTests(unittest.TestCase):
-    """ClaudeFacade.context(..., before=uuid): the same cut on a host-run Manager."""
-
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.host = InertHost()
-        self.reader = ClaudeFacade(ClaudeReader([{"id": "fixture", "root": self.temp.name}]), self.host)
-        self.number = 0
-
-    def add_message(self, text):
-        self.number += 1
-        if self.number % 2:
-            self.host.user(text, uuid="u" + str(self.number))
-        else:
-            self.host.frame("assistant", [{"type": "text", "text": text}], "a" + str(self.number),
-                            message_id="p" + str(self.number))
-
-    def page(self):
-        row = self.reader.sessions()["sessions"][0]
-        main = next(scope for scope in row["scopes"] if scope["label"] == "main")
-        return self.reader.events(sessionRef=row["sessionRef"], scopeRef=main["scopeRef"])
-
-    def test_before_excludes_the_clicked_row_and_everything_newer(self):
-        for number in range(1, 7):
-            self.add_message("host-" + str(number))
-        page = self.page()
-        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before="u3")
-        self.assertEqual(cut["text"], SEPARATOR.join(["[USER]\nhost-1", "[ASSISTANT]\nhost-2"]))
-        self.assertEqual([boundary["id"] for boundary in cut["historyBoundaries"]], ["u1", "a2"])
-        for newer in ("host-3", "host-4", "host-5", "host-6"):
-            self.assertNotIn(newer, cut["text"])
-
-    def test_an_unknown_before_is_a_missing_409(self):
-        self.add_message("host only")
-        page = self.page()
-        with self.assertRaises(ReaderError) as error:
-            self.reader.context(page["targetRef"], 1, historyMode="whole", before="u404")
-        self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
-
-    def test_u31_p4_host_before_cut_preserved(self):
-        """P4-F: the existing host before cut over the real facade, unchanged."""
-        for number in range(1, 7):
-            self.add_message("host-" + str(number))
-        page = self.page()
-        cut = self.reader.context(page["targetRef"], 1, historyMode="whole", before="u3")
-        self.assertEqual(cut["text"], SEPARATOR.join(["[USER]\nhost-1", "[ASSISTANT]\nhost-2"]))
-        self.assertEqual([boundary["id"] for boundary in cut["historyBoundaries"]], ["u1", "a2"])
-        for newer in ("host-3", "host-4", "host-5", "host-6"):
-            self.assertNotIn(newer, cut["text"])
-        self.assertEqual(self.reader.context(page["targetRef"], 1, historyMode="whole",
-                                             before="u1")["text"], "")
-        with self.assertRaises(ReaderError) as error:
-            self.reader.context(page["targetRef"], 1, historyMode="whole", before="u404")
-        self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
 
 
-class OpenCodeContextCutTests(unittest.TestCase):
-    """OpenCodeManagers.history(..., before=row_id): only the messages before the clicked row."""
-
-    def setUp(self):
-        self.temp = tempfile.mkdtemp(prefix="ra-om-")
-        self.addCleanup(shutil.rmtree, self.temp, ignore_errors=True)
-        self.proto = Proto()
-        self.proto.sessions[SID] = manager_session()
-        self.manager = om.OpenCodeManagers(path=pathlib.Path(self.temp) / "journal.sqlite3", client=self.proto,
-                                           clock=Clock(), workspace=om.WORKSPACE)
-        self.proto.history[SID] = [user_message("msg_1", "first question"),
-                                   assistant_message("msg_2", text_part("first answer")),
-                                   user_message("msg_3", "second question"),
-                                   assistant_message("msg_4", text_part("second answer"))]
-
-    def test_before_excludes_the_clicked_messages_and_everything_newer(self):
-        text, boundaries, users = self.manager.history(SID, "whole", 51200, before=row_ref("msg_3", "m"))
-        self.assertEqual(text, SEPARATOR.join(["[USER]\nfirst question", "[ASSISTANT]\nfirst answer"]))
-        self.assertEqual([boundary["id"] for boundary in boundaries], ["msg_1", "msg_2"])
-        self.assertEqual(users, 1)
-        self.assertNotIn("second question", text)
-        self.assertNotIn("second answer", text)
-
-    def test_every_row_of_a_message_matches_not_only_its_main_slot(self):
-        self.proto.history[SID][1] = assistant_message("msg_2", text_part("first answer"), text_part("more detail"))
-        for message, slots, expected in (("msg_3", ("m", "state", "r", "p0"), ["msg_1", "msg_2"]),
-                                         ("msg_2", ("m", "state", "r", "p0", "p1"), ["msg_1"])):
-            for slot in slots:
-                with self.subTest(message=message, slot=slot):
-                    text, boundaries, _ = self.manager.history(SID, "whole", 51200,
-                                                              before=row_ref(message, slot))
-                    self.assertEqual([boundary["id"] for boundary in boundaries], expected)
-
-    def test_the_oldest_message_before_is_an_empty_history(self):
-        text, boundaries, users = self.manager.history(SID, "whole", 51200, before=row_ref("msg_1", "m"))
-        self.assertEqual((text, boundaries, users), ("", [], 0))
-
-    def test_an_unknown_before_is_a_missing_409(self):
-        with self.assertRaises(ReaderError) as error:
-            self.manager.history(SID, "whole", 51200, before=row_ref("msg_9", "m"))
-        self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
-
-    def test_u31_p4_opencode_before_cut_preserved(self):
-        """P4-F: the existing OpenCode before cut over real settled assistants, any slot of a message cutting it."""
-        self.assertTrue(all(message.get("finish") for message in self.proto.history[SID]
-                            if message["type"] == "assistant"),
-                        "the before-cut fixtures describe settled assistant messages")
-        text, boundaries, users = self.manager.history(SID, "whole", 51200, before=row_ref("msg_3", "m"))
-        self.assertEqual(text, SEPARATOR.join(["[USER]\nfirst question", "[ASSISTANT]\nfirst answer"]))
-        self.assertEqual([boundary["id"] for boundary in boundaries], ["msg_1", "msg_2"])
-        self.assertEqual(users, 1)
-        self.assertNotIn("second question", text)
-        self.assertNotIn("second answer", text)
-        self.assertEqual(self.manager.history(SID, "whole", 51200, before=row_ref("msg_1", "m")),
-                         ("", [], 0))
-        with self.assertRaises(ReaderError) as error:
-            self.manager.history(SID, "whole", 51200, before=row_ref("msg_9", "m"))
-        self.assertEqual((error.exception.code, error.exception.status), (409, "missing"))
-        # Any slot of a multipart message cuts that whole message, not only its main slot.
-        self.proto.history[SID][1] = assistant_message("msg_2", text_part("first answer"),
-                                                       text_part("more detail"))
-        for slot in ("m", "state", "r", "p0", "p1"):
-            with self.subTest(slot=slot):
-                _text, boundaries, _users = self.manager.history(SID, "whole", 51200,
-                                                                 before=row_ref("msg_2", slot))
-                self.assertEqual([boundary["id"] for boundary in boundaries], ["msg_1"])
-        # The cut composes with the budgeted mode.
-        text, boundaries, _users = self.manager.history(SID, "budgeted", 5120, before=row_ref("msg_4", "m"))
-        self.assertEqual([boundary["id"] for boundary in boundaries], ["msg_1", "msg_2", "msg_3"])
-        self.assertNotIn("second answer", text)
 
 
 class FakeReader:

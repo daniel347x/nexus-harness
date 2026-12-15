@@ -5,6 +5,11 @@ first /api/history/* request and never before. Its path comes from the one setti
 an archive that appears, moves or is rebuilt is seen by the next request; an absent file is an ordinary empty
 answer, never an error. One read-only connection serves every pane thread behind one lock.
 
+Every answer from here is an archived copy and says so in its closed field `copy = 'historical'`.
+`select_copy` is the one stateless live-vs-Historical decision the App and V2 share: it reads only recorded facts
+(a purged row, a closed session with no recorded `transcript_path`, or no Room row at all) and never decides from
+an exception.
+
 Member rows come out in the two shapes the sidebar already draws: Claude rows through host_row_fields (the live
 inventory's own field builder) plus stored columns, OpenCode rows through opencode_row (the live attribution).
 programs and sessions read stored columns only and never decode a conversation body; their stored telemetry is
@@ -39,11 +44,11 @@ import claude_launch  # noqa: E402  (apply_names: the one chosen-name rule)
 import conversation_rows  # noqa: E402  (the one row-contract owner)
 import item_keys  # noqa: E402  (the one ☆ item-key grammar)
 from claude_live import HistoryRequestGone, _OperationState, host_row_fields, shared_history_read  # noqa: E402
-from claude_reader import ReaderError, folder_role, parse_record, preview_data  # noqa: E402
+from claude_headless.lexical import parse_record, preview_data  # noqa: E402 -- the one lexical descriptor builder
+from claude_reader import ReaderError, folder_role  # noqa: E402
 from opencode_conversation import encoded, text_bytes  # noqa: E402
 from opencode_programs import GLANCE_MESSAGES, SESSION_ID, glance_messages, opencode_row  # noqa: E402
 
-TABLES = ('meta', 'sessions', 'bodies', 'units')   # §3.3; later schema versions only add (§3.7)
 PAGE_UNITS, MAX_UNITS = 24, 100
 MAX_KEYS = 80
 PARAM_LIMIT = 4096
@@ -76,7 +81,43 @@ def _bad(message):
 
 
 def _answer(status, **fields):
-    return {'schemaVersion': 1, 'backend': 'history', 'status': status, **fields}
+    """One History answer: every archived copy is labelled `copy = 'historical'`, the closed copy field."""
+    return {'schemaVersion': 1, 'backend': 'history', 'status': status, 'copy': 'historical', **fields}
+
+
+# @beacon[
+#   id=opc-history@select_copy,
+#   slice_labels=opc-history,opc-pane,
+#   kind=ast,
+#   comment=The one stateless live-vs-historical source decision from recorded facts only (never from an exception): a purged row, or a session whose close was requested and which records no transcript_path, reads History's labelled historical copy; a session with a recorded path reads exactly that file live, and a session whose process is gone but whose close was never requested stays live (never a silent History fallback); an id with no Room row needs a verified History record or answers 404 no_session_row.,
+# ]
+def select_copy(session_key, session, *, exists=None):
+    """`{'copy': 'live'|'historical', 'reason': str}` for one session's recorded facts.
+
+    ``session_key`` is the canonical History key of that id; ``session`` the recorded facts (Room.session's data,
+    or `trim_facts`'s bundle: `transcript_path`, `close_requested_at`, and `purge`); None when Room has no row for
+    the id. The closed fact is the recorded close request: a session whose process is gone without a close request
+    is still a live session (its copy is unavailable, not historical). ``exists(key)`` answers whether the archive
+    holds that exact key, and is required only for the unrowed case, so the caller keeps its one archive read at
+    the point of use. A live answer never hides a missing transcript: the live reader answers `copy_unavailable`.
+    """
+    if session is None:
+        if exists is None or not exists(session_key):
+            raise ReaderError(404, 'no_session_row', 'no session and no archived copy for this id')
+        return {'copy': 'historical', 'reason': 'no Room row; verified History record'}
+    if not isinstance(session, dict):
+        raise ReaderError(400, 'schema', 'session facts must be the Room row data')
+    purge = session.get('purge') if isinstance(session.get('purge'), dict) else {}
+    if purge.get('state') == 'purged':
+        return {'copy': 'historical', 'reason': 'purged'}
+    path = session.get('transcript_path')
+    recorded = isinstance(path, str) and bool(path.strip())
+    closed = session.get('close_requested_at') is not None
+    if recorded:
+        return {'copy': 'live', 'reason': 'recorded transcript_path'}
+    if closed:
+        return {'copy': 'historical', 'reason': 'close requested with no recorded transcript_path'}
+    return {'copy': 'live', 'reason': 'no transcript recorded yet'}
 
 
 def b64u(data) -> str:
@@ -458,7 +499,8 @@ class _Rows:
             row.update(successor=None, lastContext=None)
         else:
             # An unmanaged transcript (native row) or a subagent transcript (native-subagent row).
-            uuid = m['native_uuid'] or (agent.group(1) if agent else m['id'][3:] if m['id'].startswith('cc-') else m['id'])
+            # The archive records `native_uuid` NOT NULL; the stored id is never re-read as a prefixed form of it.
+            uuid = m['native_uuid'] or (agent.group(1) if agent else m['id'])
             cwd = source.get('cwd') if isinstance(source.get('cwd'), str) else m['cwd']
             row = {'storeRef': fixed['storeRef'], 'sessionRef': fixed['sessionRef'], 'targetRef': None, 'uuid': uuid,
                    'title': m['title'] or (m['id'] if agent else uuid), 'cwd': cwd or 'unknown', 'status': 'complete',
@@ -608,12 +650,18 @@ class HistoryArchive:
         if self.connection is not None:
             try:
                 self.connection.close()
-            except sqlite3.Error:
-                pass
+            except sqlite3.Error as error:
+                self.connection, self.opened = None, None
+                raise ReaderError(503, 'unavailable',
+                                  'the History archive connection could not be closed: ' + str(error)[:160]) from None
         self.connection, self.opened = None, None
 
     def _open(self):
-        """The read-only connection to the configured archive, (re)opened when the file changed; None when absent."""
+        """The read-only connection to the configured archive, (re)opened when the file changed; None when absent.
+
+        No schema probe: a missing table or column fails by name from the first statement, through the one
+        `_read` error path. The archive's own writer owns its schema.
+        """
         path = self._settings().archive_path
         try:
             st = os.stat(path)
@@ -632,17 +680,8 @@ class HistoryArchive:
             connection = sqlite3.connect('file:' + quote(path) + '?mode=ro', uri=True, timeout=READ_TIMEOUT,
                                          check_same_thread=False, isolation_level=None,
                                          factory=pane_room.SerializedConnection)
-            try:
-                names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-            except sqlite3.Error:
-                connection.close()
-                raise
         except sqlite3.Error as error:
             raise ReaderError(503, 'unavailable', 'the History archive cannot be read: ' + str(error)[:160]) from None
-        missing = [name for name in TABLES if name not in names]
-        if missing:
-            connection.close()
-            raise ReaderError(503, 'unavailable', 'the History archive lacks its tables: ' + ', '.join(missing))
         connection.row_factory = sqlite3.Row
         self.connection, self.opened = connection, identity
         self.stats['opens'] += 1
@@ -693,6 +732,60 @@ class HistoryArchive:
         if body is None:
             raise ReaderError(503, 'unavailable', 'this archived conversation has no stored body')
         return member, body['codec'], body['body']
+
+    # @beacon[
+    #   id=opc-history@HistoryArchive.has,
+    #   slice_labels=opc-history,
+    #   kind=ast,
+    #   comment=Whether the archive holds one exact session key, for select_copy's unrowed case: the archive's own sessions row is the recorded fact that a labelled historical copy exists, and an absent archive holds none.,
+    # ]
+    def has(self, key) -> bool:
+        """Whether the archive holds this exact session key (a labelled historical copy exists)."""
+        with self._read() as db:
+            if db is None:
+                return False
+            return db.execute('SELECT 1 FROM sessions WHERE key = ?', (key,)).fetchone() is not None
+
+    # @beacon[
+    #   id=opc-history@HistoryArchive.key_for_id,
+    #   slice_labels=opc-history,opc-v2-reader,
+    #   kind=ast,
+    #   comment=Resolves an unrowed exact session id through History's sessions_id index, returning its stored key without guessing an engine or trying prefix candidates.,
+    # ]
+    def key_for_id(self, session_id):
+        """The exact stored History key for this id, or None when no archived row records it."""
+        with self._read() as db:
+            if db is None:
+                return None
+            rows = db.execute('SELECT key FROM sessions WHERE id = ?', (session_id,)).fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise ReaderError(409, 'ambiguous_historical_id', 'more than one archived row records this id; name its exact History key')
+        return rows[0]['key']
+
+    # @beacon[
+    #   id=opc-history@HistoryArchive.record_for_id,
+    #   slice_labels=opc-history,opc-v2-reader,
+    #   kind=ast,
+    #   comment=Reads exact archived session metadata through its stored key or sessions_id index; engine, native identity and copy metadata come from the archive row, not from an id prefix or a display title.,
+    # ]
+    def record_for_id(self, session_id):
+        """One verified History metadata row, without reading or classifying a live engine."""
+        if not isinstance(session_id, str) or not session_id:
+            raise ReaderError(400, 'schema', 'exact archived session id required')
+        with self._read() as db:
+            if db is None:
+                return None
+            if SESSION_KEY.fullmatch(session_id):
+                rows = db.execute(f'SELECT {SESSION_COLUMNS} FROM sessions WHERE key = ?', (session_id,)).fetchall()
+            else:
+                rows = db.execute(f'SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?', (session_id,)).fetchall()
+        if not rows:
+            return None
+        if len(rows) != 1:
+            raise ReaderError(409, 'ambiguous_historical_id', 'more than one archived row records this id; name its exact History key')
+        return dict(rows[0])
 
     # ---- the routes
 
@@ -908,9 +1001,10 @@ class HistoryArchive:
 
     @staticmethod
     def _envelope(handles, info, events, more, next_cursor, status='complete'):
-        return {'schemaVersion': 1, 'backend': 'history', 'source': 'history', 'sessionRef': handles['sessionRef'],
+        return {'schemaVersion': 1, 'backend': 'history', 'source': 'history', 'copy': 'historical',
+                'sessionRef': handles['sessionRef'],
                 'scopeRef': handles['scopeRef'], 'fileEpoch': handles['fileEpoch'] if info is not None else None,
                 'events': events, 'hasMore': more, 'nextCursor': next_cursor, 'deltaCursor': None, 'rowsAhead': 0,
                 'leafRef': None, 'targetRef': None, 'indexLimit': None, 'branches': [], 'traces': [],
                 'summaryUpdates': [], 'subagentActivity': [], 'diagnostics': [], 'eventUpdates': [], 'status': status,
-                'change': 'snapshot', 'busy': False, 'runningCalls': [], 'observedAt': None, 'sessionInfo': info}
+                'change': 'snapshot', 'sessionInfo': info}

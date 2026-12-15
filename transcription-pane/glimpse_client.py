@@ -2,6 +2,8 @@
 
 Lookup stays in oc_view; this module never constructs its SDK Workflowy client.
 The pane server establishes the scripts import path before importing this module.
+Its MCP URL and bearer token, and the broker's refresh endpoint, come from the one Workflowy
+endpoint reader (scripts/workflowy_endpoint.py); nothing here reads an environment variable.
 It also owns the discriminated render_request contract and the typed view_resolution
 normalization that the App's render route shares.
 """
@@ -21,10 +23,26 @@ import time
 from typing import Any
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
 import uuid
 
-from oc_view import _mcp_url, _token
+try:  # the one Workflowy endpoint reader (Unit 9 9c's scripts/workflowy_endpoint.py, Desk D-479)
+    from workflowy_endpoint import WorkflowyEndpointError, broker_url, mcp_url, token
+    _ENDPOINT_IMPORT_ERROR = None
+except ImportError as error:  # not built yet: every endpoint use refuses by name, never a fallback
+    WorkflowyEndpointError = None
+    _ENDPOINT_IMPORT_ERROR = error
+
+    def _endpoint_refusal(name):
+        def refuse():
+            raise GlimpseError(f"the one Workflowy endpoint reader is not installed (scripts/workflowy_endpoint.py "
+                               f"gives {name}); the App cannot reach Workflowy until it lands")
+        return refuse
+
+    mcp_url, token, broker_url = (_endpoint_refusal(name) for name in ("mcp_url", "token", "broker_url"))
+
+# The endpoint reader's own refusal and the settings files' read errors are the same plain GlimpseError to a route.
+_ENDPOINT_ERRORS = (OSError, ValueError) + ((WorkflowyEndpointError,) if WorkflowyEndpointError is not None else ())
+_BROKER_ERRORS = (WorkflowyEndpointError,) if WorkflowyEndpointError is not None else ()
 
 WIRE_LIMIT = 16 * 1024 * 1024
 PROTOCOL_VERSION = "2025-11-25"
@@ -33,50 +51,28 @@ _VIEW_TIMINGS = queue.SimpleQueue()
 _VIEW_TIMING_LOCK = threading.Lock()
 _VIEW_TIMING_THREAD = None
 
-REFRESH_ACTIVITY_PATH = "/_nexus/refresh-activity"
-REFRESH_ACTIVITY_FRESH_FOR_MS = 5000
-
 
 def unavailable_refresh_activity(reason="read_failed", broker_instance=None):
-    """Unavailable is not idle; no connection input or private error is returned."""
+    """Unavailable is not idle; no connection input or private error is returned.
+
+    The broker's own freshness window is unknown while it is unavailable, so it reads None (not known) rather than
+    a second copy of the broker's policy."""
     return {"schemaVersion": 1, "brokerInstance": broker_instance, "availability": "unavailable",
             "source": None, "receivedAt": None, "ageMsUpperBound": None,
-            "freshForMs": REFRESH_ACTIVITY_FRESH_FOR_MS, "facts": None, "reason": reason}
+            "freshForMs": None, "facts": None, "reason": reason}
 
 
-def _refresh_activity_url(mcp_url):
-    """Use existing trusted dial inputs only; never discover or widen a binding."""
-    host = os.environ.get("WORKFLOWY_BROKER_DIAL_HOST") or urlsplit(mcp_url).hostname
-    port = int(os.environ.get("WORKFLOWY_BROKER_PORT") or "8765")
-    if (not host or any(c.isspace() or c in "/?#@" for c in host) or not 0 < port <= 65535):
-        raise ValueError("Invalid broker connection input")
-    host = host.strip("[]")
-    return f"http://{'[' + host + ']' if ':' in host else host}:{port}{REFRESH_ACTIVITY_PATH}"
-
-
-def _refresh_clock_point():
-    return time.time(), time.monotonic()
-
-
-def advance_refresh_activity(payload, point):
-    """Advance this one response through local handling; retain no cross-request state."""
-    now = _refresh_clock_point()
-    if payload["availability"] == "unavailable":
-        return payload, now
-    intervals = (now[0] - point[0], now[1] - point[1])
-    if not all(math.isfinite(v) and v >= 0 for v in (*point, *now, *intervals)):
-        return unavailable_refresh_activity("clock_unknown", payload["brokerInstance"]), now
-    age = payload["ageMsUpperBound"] + max(intervals) * 1000
-    if not math.isfinite(age):
-        return unavailable_refresh_activity("clock_unknown", payload["brokerInstance"]), now
-    return {**payload, "ageMsUpperBound": age,
-            "availability": "recent" if age <= REFRESH_ACTIVITY_FRESH_FOR_MS else "old"}, now
+def _refresh_activity_url():
+    """The broker's own declared endpoint, read whole: scheme, host, port and path, never composed from another
+    entry's parts (Unit 9 9c's scripts/workflowy_endpoint.py)."""
+    return broker_url()
 
 
 def _refresh_activity_payload(value):
-    """Validate the external v1 envelope, without repeating producer or registry policy."""
+    """Validate the external v1 envelope, without repeating producer or registry policy: the broker's own sample,
+    its `observedAt` and its `freshForMs` travel back exactly as it sent them."""
     if (not isinstance(value, dict) or type(value.get("schemaVersion")) is not int
-            or value["schemaVersion"] != 1 or value.get("freshForMs") != REFRESH_ACTIVITY_FRESH_FOR_MS
+            or value["schemaVersion"] != 1 or type(value.get("freshForMs")) is not int or value["freshForMs"] <= 0
             or value.get("availability") not in ("recent", "old", "unavailable")
             or not (value.get("brokerInstance") is None or isinstance(value["brokerInstance"], str))):
         raise ValueError("Invalid observation envelope")
@@ -104,7 +100,7 @@ def _refresh_activity_payload(value):
     return {"schemaVersion": 1, "brokerInstance": broker, "availability": value["availability"],
             "source": {k: source[k] for k in ("producerInstance", "sequence", "observedAt")},
             "receivedAt": value["receivedAt"], "ageMsUpperBound": age,
-            "freshForMs": REFRESH_ACTIVITY_FRESH_FOR_MS,
+            "freshForMs": value["freshForMs"],
             "facts": {k: facts[k] for k in ("mapJobs", "cache", "finalCachePending")}}
 
 
@@ -112,8 +108,7 @@ def _write_view_timings(source):
     """The existing bounded diagnostic sink runs only on this log thread."""
     from diagnostic_log import DiagnosticLog
 
-    path = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    path = path / "opencode-companion/view-latency.jsonl"
+    path = Path.home() / ".local" / "state" / "opencode-companion" / "view-latency.jsonl"
     sink = None
     while (row := source.get()) is not None:
         try:
@@ -373,7 +368,7 @@ class _SessionLost(Exception):
 #   id=opc-pane@GlimpseClient,
 #   slice_labels=opc-pane,opc-view,opc-app-surface,
 #   kind=ast,
-#   comment=Request-local stdlib MCP client retains serial handshake exact replies replay and socket timeouts; read_refresh_activity independently reads the broker with server-only credentials and conservative response age. It carries the discriminated render_request validator beside the calls it serves. No pool background sampler or cross-request status cache.,
+#   comment=Request-local stdlib MCP client retains serial handshake exact replies replay; its endpoint and token come from the one Workflowy endpoint reader (scripts/workflowy_endpoint.py), never an environment read or default. read_refresh_activity GETs the broker's own declared URL and forwards its latest sample whole, age and observedAt included. It carries the discriminated render_request validator beside the calls it serves. No pool, background sampler, per-call deadline or cross-request status cache.,
 # ]
 class GlimpseClient:
     """Own one explicit transport request/batch and expose the pure render-request validator without MCP."""
@@ -381,16 +376,17 @@ class GlimpseClient:
     # The discriminated render_request contract, usable without owning a transport.
     validate_render_request = staticmethod(validate_render_request)
 
-    def __init__(self, *, url=None, token=None, timeout=30):
+    def __init__(self, *, url=None, token=None):
         _view_timing_event("client construction start")
         try:
-            self.url = _mcp_url() if url is None else url
-            self._secret = _token() if token is None else token
-        except (OSError, ValueError):
-            raise GlimpseError("Cannot read Workflowy connection settings/token file") from None
+            self.url = mcp_url() if url is None else url
+            self._secret = token() if token is None else token
+        except GlimpseError:
+            raise
+        except _ENDPOINT_ERRORS as error:
+            raise GlimpseError(str(error) or "Cannot read the Workflowy connection settings/token") from None
         if not self._secret:
-            raise GlimpseError("Workflowy bearer token missing; check WORKFLOWY_BROKER_TOKEN or oc_view's broker_token file setting")
-        self.timeout = timeout
+            raise GlimpseError("the Workflowy endpoint reader returned no bearer token")
         self.session = None
         self.protocol = PROTOCOL_VERSION
         self._ready = False
@@ -401,29 +397,32 @@ class GlimpseClient:
     #   id=opc-view@read-refresh-activity,
     #   slice_labels=opc-pane,opc-view,
     #   kind=ast,
-    #   comment=Reads the broker observation directly with existing server-only token and dial inputs and socket timeout; validates the wire and advances age through the full GET. No MCP initialize replay fallback cache authority or cross-request state; failures mean unavailable.,
+    #   comment=Reads the broker's latest refresh sample directly from the one declared broker URL with the one bearer token, validating the wire and forwarding source, observedAt, receivedAt, freshForMs and ageMsUpperBound exactly as the broker sent them. No local age advance, TTL reclassification, fallback, cache authority or cross-request state; failures mean unavailable.,
     # ]
     def read_refresh_activity(self):
-        """Return the v1 projection and a private last-age clock point for this route."""
-        start = _refresh_clock_point()
+        """The broker's own v1 projection for this route, whole."""
         try:
-            request = urllib.request.Request(_refresh_activity_url(self.url), headers={
+            request = urllib.request.Request(_refresh_activity_url(), headers={
                 "Authorization": "Bearer " + self._secret, "Accept": "application/json",
             }, method="GET")
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            with urllib.request.urlopen(request) as response:
                 raw = response.read(WIRE_LIMIT + 1)
                 if len(raw) > WIRE_LIMIT:
                     raise ValueError("Invalid observation envelope")
                 payload = _refresh_activity_payload(json.loads(raw))
-            return advance_refresh_activity(payload, start)
+            return payload
         except urllib.error.HTTPError as error:
             status = error.code
             error.close()
-            return unavailable_refresh_activity("unsupported" if status == 404 else "read_failed"), _refresh_clock_point()
+            return unavailable_refresh_activity("unsupported" if status == 404 else "read_failed")
+        except GlimpseError:
+            raise
+        except _BROKER_ERRORS as error:
+            raise GlimpseError(f"the Workflowy broker endpoint is not declared: {error}") from None
         except (urllib.error.URLError, OSError, http.client.HTTPException):
-            return unavailable_refresh_activity(), _refresh_clock_point()
+            return unavailable_refresh_activity()
         except (ValueError, TypeError, UnicodeError, OverflowError):
-            return unavailable_refresh_activity("bad_payload"), _refresh_clock_point()
+            return unavailable_refresh_activity("bad_payload")
 
     def safe_error(self, message):
         # Daemon errors can quote transport data. Never surface our bearer value.
@@ -473,7 +472,7 @@ class GlimpseClient:
     #   id=opc-pane@GlimpseClient._rpc,
     #   slice_labels=opc-pane,opc-view,
     #   kind=ast,
-    #   comment=One synchronous MCP HTTP request with server-only bearer and request-local session headers: await headers and the matching JSON or SSE reply under the existing socket timeout. Notifications still await their HTTP response; scalar timing and typed session-loss errors do not publish job status.,
+    #   comment=One synchronous MCP HTTP request with server-only bearer and request-local session headers: await headers and the matching JSON or SSE reply, the call ending by its own answer or transport error, never by a deadline. Notifications still await their HTTP response; scalar timing and typed session-loss errors do not publish job status.,
     # ]
     def _rpc(self, method, params, *, notification=False):
         self._id += 1
@@ -499,7 +498,7 @@ class GlimpseClient:
             headers["Mcp-Session-Id"] = self.session
         req = urllib.request.Request(self.url, json.dumps(body).encode(), headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as response:
+            with urllib.request.urlopen(req) as response:
                 _view_timing_event("response headers", rpc=request_id, status=getattr(response, "status", None))
                 if response.headers.get("Mcp-Session-Id"):
                     self.session = response.headers["Mcp-Session-Id"]

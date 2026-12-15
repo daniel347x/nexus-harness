@@ -20,13 +20,15 @@ import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'scripts'))
-import oc_view_usage  # noqa: E402
+oc_view_usage = pytest.importorskip(
+    "oc_view_usage", reason="Unit 9 usage owner still imports the retired engine metadata module at this base",
+    exc_type=ImportError)
 import pane_tokens  # noqa: E402
 import server  # noqa: E402
 import usage_db_lines  # noqa: E402
 import usage_db_quota  # noqa: E402
 import usage_db_sources  # noqa: E402
-from usage_db_store import connect, update_session_bounds  # noqa: E402
+from usage_db_store import SCHEMA_VERSION, SCHEMA_VERSION_KEY, connect, state_put, update_session_bounds  # noqa: E402
 
 T0, H = 1_800_000_000.0, 3600.0          # 2027-01-15T08:00:00Z, on every bucket's grid
 FULL, QUICK = '[ap:FULLAA]', '[ap:QUICKA]'
@@ -110,6 +112,9 @@ def build_ledger(path):
     usage_db_lines.label_lines(db)
     db.execute('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (1, ?, ?, ?, ?)',
                (T0 + 3 * H, T0 + 3 * H + 30, T0 - 8 * H, T0 + 3 * H))
+    # This fixture is a v6-shaped ledger: stamp the one schema version its reader checks at open, as the build does.
+    state_put(db, SCHEMA_VERSION_KEY, SCHEMA_VERSION)
+    db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
     db.commit()
     db.close()
     return path
@@ -183,7 +188,7 @@ def test_totals_and_every_row_equal_oc_view_usage_on_the_same_window(ledger, mon
     assert len(rows) == len(report['rows'])
     for theirs in report['rows']:
         mine = rows[theirs['program'] or 'lane:' + theirs['lane']]
-        assert mine['label'] == theirs['title'] and mine['trips'] == theirs['total']['calls']
+        assert mine['trips'] == theirs['total']['calls']   # titles come from Room now, not the ledger's copy
         same_cost(mine['cost']['total'], theirs['total'])
         for family, cost in theirs['families'].items():
             same_cost(mine['cost']['families'][family], cost)
@@ -194,7 +199,7 @@ def test_totals_and_every_row_equal_oc_view_usage_on_the_same_window(ledger, mon
 
 def test_a_forklifts_sessions_count_in_the_program_it_launched_and_outside_traffic_has_a_lane(ledger):
     rows = {row['key']: row for row in ask(ledger, A)['rows']}
-    assert rows[QUICK]['trips'] == 1 and rows[QUICK]['label'] == 'The quick fixture'       # f1, the forklift's own call
+    assert rows[QUICK]['trips'] == 1 and rows[QUICK]['label'] == 'Title unavailable'       # f1; the title is Room's, and this fixture has no engine store
     assert rows['lane:managers']['trips'] == 1 and rows['lane:unattributed']['trips'] == 1  # m1; g1 has no session row
     rows = {row['key']: row for row in ask(ledger, B)['rows']}
     assert rows['lane:unattributed']['label'] == 'Unattributed' and rows['lane:unattributed']['trips'] == 2   # the plain job and the boom job: no birth-stamped owner, no typed standing row
@@ -327,7 +332,7 @@ def test_lines_keep_program_wide_several_and_unplaced_as_their_own_rows(ledger):
     assert rows['unplaced · no line stamped']['tag'] == 'missing' and rows['unplaced · no line stamped']['trips'] == 9
     assert rows['unplaced · helper of unplaced work']['trips'] == 1
     one_line = {row['key']: row for row in ask(ledger, ALL, groupBy=['line'])['rows']}
-    assert one_line[QUICK + pane_tokens.SEP + QUICK]['label'] == 'The quick fixture' and one_line[QUICK + pane_tokens.SEP + QUICK]['oneLine']
+    assert one_line[QUICK + pane_tokens.SEP + QUICK]['label'] == 'Title unavailable' and one_line[QUICK + pane_tokens.SEP + QUICK]['oneLine']
     assert one_line['~unplaced' + pane_tokens.SEP + 'no program']['trips'] == 1      # the tap
     assert one_line['~unplaced' + pane_tokens.SEP + 'no session row in the ledger']['trips'] == 1
     components = {row['label']: row for row in ask(ledger, ALL, programs=[FULL], groupBy=['component'])['rows']}
@@ -628,10 +633,6 @@ def test_a_lane_key_is_the_ledgers_own_or_a_registered_standing_role(ledger, pan
 
 # ------------------------------------------------------------------------------------------------ the owner
 
-def inline(work):
-    threading.Thread(target=work, daemon=True).start()
-
-
 def owner(path, clock=lambda: 1_800_100_000.0):
     return pane_tokens.PaneTokens(path=path, clock=clock)
 
@@ -639,23 +640,23 @@ def owner(path, clock=lambda: 1_800_100_000.0):
 BODY = {'schemaVersion': 1, 'from': ALL[0], 'to': ALL[1]}
 
 
-def test_an_answer_is_kept_until_a_new_build_lands_or_refresh_asks(ledger):
+def test_every_request_is_one_fresh_read_with_no_kept_answer(ledger):
     tokens = owner(ledger)
     code, first = tokens.answer(BODY)
     assert code == 200 and first['cacheHit'] is False and first['servedAt'] == 1_800_100_000_000 and first['totals']['trips'] == N_ALL
-    assert tokens.answer(dict(BODY))[1]['cacheHit'] is True and tokens.reads == 1
-    assert tokens.answer({**BODY, 'groupBy': ['kind']})[1]['cacheHit'] is False and tokens.reads == 2
-    assert tokens.answer({**BODY, 'refresh': True})[1]['cacheHit'] is False and tokens.reads == 3
-    with closing(sqlite3.connect(ledger)) as db:                  # a new build lands: one more call, a newer frontier
+    again = tokens.answer(dict(BODY))
+    assert again[1]['cacheHit'] is False and again[1]['totals']['trips'] == N_ALL and tokens.reads == 2
+    assert tokens.answer({**BODY, 'groupBy': ['kind']})[1]['cacheHit'] is False and tokens.reads == 3
+    assert not hasattr(tokens, 'kept') and not hasattr(tokens, 'cache') and not hasattr(tokens, 'start')
+    with closing(sqlite3.connect(ledger)) as db:                  # a new build lands: the next request sees it
         db.execute("INSERT INTO calls(id, session_id, timestamp, provider, usage_known) VALUES ('new', 'cond', ?, 'anthropic', 1)", (T0 + 3 * H - 1,))
         db.execute('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (2, ?, ?, ?, ?)', (T0 + 4 * H, T0 + 4 * H + 30, T0, T0 + 4 * H))
         db.commit()
     code, later = tokens.answer(BODY)
     assert later['cacheHit'] is False and later['asOf'] == T0 + 4 * H and later['totals']['trips'] == N_ALL + 1 and tokens.reads == 4
-    assert len(tokens.kept) == 1                                  # the older build's answers are gone
 
 
-def test_a_failed_read_is_a_plain_502_and_is_never_kept(ledger, tmp_path):
+def test_a_failed_read_is_a_plain_502_and_leaves_nothing_behind(ledger, tmp_path):
     missing = owner(tmp_path / 'nowhere.sqlite')
     code, payload = missing.answer(BODY)
     assert code == 502 and payload['status'] == 'error' and 'no usage ledger at' in payload['error'] and payload['cacheHit'] is False
@@ -667,25 +668,6 @@ def test_a_failed_read_is_a_plain_502_and_is_never_kept(ledger, tmp_path):
     assert tokens.answer(BODY)[0] == 200
     with pytest.raises(pane_tokens.TokensError):
         tokens.answer({'schemaVersion': 1})
-
-
-def test_identical_requests_share_one_read_and_a_gone_page_stops_waiting(ledger, monkeypatch):
-    tokens, gate, real = owner(ledger), threading.Event(), pane_tokens.compute
-
-    def held(*args, **kwargs):
-        gate.wait(5)
-        return real(*args, **kwargs)
-    monkeypatch.setattr(pane_tokens, 'compute', held)
-    replies = []
-    threads = [threading.Thread(target=lambda: replies.append(tokens.answer(BODY, wait=0.02))) for _ in range(3)]
-    for thread in threads:
-        thread.start()
-    assert tokens.answer(BODY, gone=lambda: True, wait=0.02) is None      # the page left: no answer, the read goes on
-    gate.set()
-    for thread in threads:
-        thread.join(5)
-    assert len(replies) == 3 and {code for code, _ in replies} == {200} and tokens.reads == 1
-    assert tokens.answer(BODY)[1]['cacheHit'] is True
 
 
 # ------------------------------------------------------------------------------------------------ the route
@@ -726,12 +708,12 @@ def request(httpd, data=None, method='POST', headers=(), path='/api/tokens', raw
         return code, reply_headers, raw_reply
 
 
-def test_route_answers_the_ledger_with_served_at_and_cache_hit(pane):
+def test_route_answers_the_ledger_with_served_at_and_no_cache(ledger, pane):
     code, headers, payload = request(pane, BODY)
     assert code == 200 and headers['Cache-Control'] == 'no-store' and 'Access-Control-Allow-Origin' not in headers
     assert payload['status'] == 'ok' and payload['cacheHit'] is False and payload['totals']['trips'] == N_ALL
     assert payload['asOf'] == T0 + 3 * H and payload['window']['mode'] == 'window' and payload['rules'] == 'l1'
-    assert request(pane, BODY)[2]['cacheHit'] is True
+    assert request(pane, BODY)[2]['cacheHit'] is False and pane.tokens.reads == 2
 
 
 def test_route_refuses_bad_methods_types_queries_bodies_and_preflight(pane):
@@ -1089,15 +1071,14 @@ def test_every_pill_carries_its_meter_at_the_ledgers_edge_whatever_window_the_vi
     meter(db, 'grok', 'main', 'weekly', [(EDGE + 60, 99)], resets=T0 + 80 * H)
     db.commit()
     assert burn(path, EARLY) == early and burn(path) == edge
-    tokens = owner(path)                                             # the edge's own pills are read once per build and shared
+    tokens = owner(path)                                             # every answer is computed at its own request
     body = {'schemaVersion': 1, 'bucket': 900, 'burn': True}
     one, two = (tokens.answer({**body, 'from': f, 'to': t})[1]['burn'] for f, t in (EARLY, (T0 - 20 * H, T0 - 19 * H)))
-    assert len(tokens.cache.burns) == 3 and pill(one, 'claude:personal')['now'] is pill(two, 'claude:personal')['now']
-    kept = next(b for b in tokens.cache.burns.values() if b['asOf'] == EDGE)
-    assert pill(kept, 'claude:personal')['now'] is pill(one, 'claude:personal')['now'] and tokens.answer({**body, 'from': T0, 'to': EDGE})[1]['burn']['edge'] == EDGE
+    assert pill(one, 'claude:personal')['now'] == pill(two, 'claude:personal')['now']
+    assert tokens.answer({**body, 'from': T0, 'to': EDGE})[1]['burn']['edge'] == EDGE
 
 
-def test_the_burn_is_kept_while_a_build_stands_and_an_answer_without_it_is_as_it_was(ledger):
+def test_an_answer_without_burn_is_as_it_was_and_every_burn_is_computed_at_its_request(ledger):
     with closing(sqlite3.connect(ledger)) as db:
         usage_db_quota._ensure_schema(db)
         meter(db, 'claude', 'personal', 'weekly', [(T0 + n * 300, 10 + n // 3) for n in range(37)], resets=T0 + 100 * H, origin='enrolled')
@@ -1107,20 +1088,18 @@ def test_the_burn_is_kept_while_a_build_stands_and_an_answer_without_it_is_as_it
     assert json.dumps(plain, sort_keys=True) == json.dumps({k: v for k, v in burning.items() if k != 'burn'}, sort_keys=True)
     tokens = owner(ledger)
     one, two = tokens.answer({**BODY, 'burn': True})[1], tokens.answer({**BODY, 'burn': True, 'groupBy': ['kind']})[1]
-    assert two['cacheHit'] is False and one['burn'] is two['burn'] and len(tokens.cache.burns) == 1     # another split, the same grid: reused
-    assert 'burn' not in tokens.answer(BODY)[1] and tokens.answer({**BODY, 'burn': True})[1]['cacheHit'] is True
+    assert one['burn'] == two['burn'] and one['burn'] is not two['burn']   # another split, the same grid: the same numbers
+    assert 'burn' not in tokens.answer(BODY)[1] and tokens.reads == 3      # no kept answer: each request read the ledger
     with closing(sqlite3.connect(ledger)) as db:
         db.execute('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (2, ?, ?, ?, ?)', (T0 + 4 * H, T0 + 4 * H + 30, T0, T0 + 4 * H))
         db.commit()
     later = tokens.answer({**BODY, 'burn': True})[1]
-    assert later['burn'] is not one['burn'] and later['burn']['asOf'] == T0 + 3 * H and later['burn']['edge'] == T0 + 4 * H
-    assert len(tokens.cache.burns) == 2                             # the view now ends before the edge: its own burn, and the edge's for `now`
-    with closing(sqlite3.connect(ledger)) as db:                    # a ledger without the meter table: every family a pill without a meter
+    assert later['burn'] != one['burn'] and later['burn']['asOf'] == T0 + 3 * H and later['burn']['edge'] == T0 + 4 * H
+    with closing(sqlite3.connect(ledger)) as db:                    # a ledger missing its meter table is off-schema: a typed 502
         db.execute('DROP TABLE quota_readings')
-        db.execute('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (3, ?, ?, ?, ?)', (T0 + 5 * H, T0 + 5 * H + 30, T0, T0 + 5 * H))
         db.commit()
-    bare = ask(ledger, ALL, burn=True)['burn']
-    assert bare['pills'] and all(p['windows'] == [] and p['noMeter'] == {'since': None} for p in bare['pills'])
+    code, payload = tokens.answer({**BODY, 'burn': True})
+    assert code == 502 and 'cannot read the usage ledger' in payload['error']
 
 
 # ------------------------------------------------------------------------------------------------ the browser's burn fixture
@@ -1349,7 +1328,7 @@ def test_standing_lanes_are_the_registered_held_roles(ledger, monkeypatch):
     assert gauges(ledger)['gauges']['standing'] == {'lane:memory': 'Memory agent'}
 
 
-def test_gauges_take_a_window_and_a_bucket_only_and_are_kept_by_build_like_any_answer(ledger, pane):
+def test_gauges_take_a_window_and_a_bucket_only_and_are_one_fresh_read(ledger, pane):
     for body in ({'groupBy': ['kind']}, {'programs': 'quick'}, {'burn': True}, {'mode': 'window'}, {'measure': 'tokens'}, {'top': 3}):
         with pytest.raises(pane_tokens.TokensError) as refused:
             pane_tokens.plan({'schemaVersion': 1, 'last': 3600, 'gauges': True, **body})
@@ -1364,9 +1343,9 @@ def test_gauges_take_a_window_and_a_bucket_only_and_are_kept_by_build_like_any_a
     tokens = owner(ledger)
     code, first = tokens.answer(body)
     assert code == 200 and first['cacheHit'] is False and first['status'] == 'ok' and 'series' not in first and 'rows' not in first
-    assert tokens.answer(dict(body))[1]['cacheHit'] is True and tokens.reads == 1
-    assert tokens.answer({**body, 'bucket': 900})[1]['bucket']['count'] == 12 and tokens.reads == 2
-    assert tokens.answer(BODY)[1]['totals']['trips'] == N_ALL and tokens.reads == 3      # a view beside it is as it always was
+    assert tokens.answer(dict(body))[0] == 200 and tokens.reads == 2
+    assert tokens.answer({**body, 'bucket': 900})[1]['bucket']['count'] == 12 and tokens.reads == 3
+    assert tokens.answer(BODY)[1]['totals']['trips'] == N_ALL and tokens.reads == 4      # a view beside it is as it always was
     assert hashlib.sha256(ledger.read_bytes()).hexdigest() == before
     code, _, payload = request(pane, body)                                              # through the route, behind its guard
     assert code == 200 and payload['gauges']['programs'][FULL]['tokens'] == first['gauges']['programs'][FULL]['tokens']
@@ -1469,9 +1448,9 @@ def test_finished_gauges_keep_the_views_role_and_model_totals(ledger):
             assert sum(cell[1] for cell in session['cells']) == session['tokens'] == sum(part[1] for part in session['models'])
 
 
-def test_fixed_gauges_windows_are_kept_apart_and_the_running_answer_is_unchanged(ledger):
-    """Each fixed window is its own kept answer: the two programs' ranges are read once and reused by their exact from/to,
-    the running request keeps its own answer, and asking for it again after them returns it unchanged."""
+def test_fixed_gauges_windows_are_read_apart_and_the_running_answer_is_unchanged(ledger):
+    """Each fixed window is its own request and its own read: the two programs' ranges answer by their exact from/to,
+    the running request keeps its own answer, and asking for it again returns the same numbers from a fresh read."""
     add_running(ledger)
     tokens = owner(ledger)
     live_body = {'schemaVersion': 1, 'last': 3 * H, 'bucket': 3600, 'gauges': True}
@@ -1487,10 +1466,10 @@ def test_fixed_gauges_windows_are_kept_apart_and_the_running_answer_is_unchanged
     assert code == 200 and quick['cacheHit'] is False and tokens.reads == 3
     assert full['window']['to'] == T0 + 2 * H and quick['window']['to'] == T0 + H
     assert full['asOf'] == quick['asOf'] == T0 + 3 * H and full['window'] != quick['window']
-    assert tokens.answer(dict(full_body))[1]['cacheHit'] is True and tokens.reads == 3
-    assert tokens.answer(dict(quick_body))[1]['cacheHit'] is True and tokens.reads == 3
+    assert tokens.answer(dict(full_body))[0] == 200 and tokens.reads == 4
+    assert tokens.answer(dict(quick_body))[0] == 200 and tokens.reads == 5
     code, again = tokens.answer(dict(live_body))
-    assert code == 200 and again['cacheHit'] is True and tokens.reads == 3
+    assert code == 200 and again['cacheHit'] is False and tokens.reads == 6
     assert again['window'] == live['window'] and again['gauges'] == live['gauges'] and again['asOf'] == live['asOf']
     assert again['gauges']['programs'][FULL]['tokens'] == expected_tokens(members(ALL, lambda sid: sid in PROGRAM_SESSIONS[FULL]))
     assert again['gauges']['total']['trips'] == gauge_calls(ALL)

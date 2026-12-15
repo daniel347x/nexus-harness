@@ -2,10 +2,12 @@
 
 The noted item comes from the star's own saved copy (``ItemStars.body``); its neighbours from the item's OWN
 conversation, never the current Manager's, read through the same events readers star capture and Show in conversation
-use (``Handler._item_read_page``): the live copy first, else its 📦 History copy, the key's span owned by
-``item_reader`` (``find`` is a thin delegate). So it works alike for live OpenCode, live Claude
-(Managers, Conductors, workers, native subagents) and History. A session's note (``session``) reads that session's
-whole conversation through the same readers, as the main Refine sends its own: no item, nothing after it.
+use (``Handler._item_read_page``): the ONE copy its recorded facts name, live or 📦 History, chosen once by the caller
+(``note_context.source_copy`` names the copy a reader source is); the key's span is owned by ``item_reader``
+(``find`` is a thin delegate). A read error on that copy propagates by name; it never falls back to the other copy.
+So it works alike for live OpenCode, live Claude (Managers, Conductors, workers, native subagents) and History. A
+session's note (``session``) reads that session's whole conversation through the same reader, as the main Refine
+sends its own: no item, nothing after it.
 
 Sizes are cut here, server-side, so a phone never downloads a huge tool output to throw most of it away:
 
@@ -25,7 +27,7 @@ Manager can also request the whole surroundings: the source conversation's befor
 """
 from __future__ import annotations
 
-from claude_reader import HISTORY_SEPARATOR, HistoryBlocks, ReaderError, utf8_tail
+from claude_reader import HISTORY_SEPARATOR, HistoryBlocks, utf8_tail
 import conversation_rows
 import item_reader
 
@@ -122,14 +124,13 @@ def item_text(entry, body, whole=False):
 
 
 def _rows(read_page, backend, address, start, stop=None, limit=None):
-    """Rows with start <= seq (< stop), in order, following the reader's cursors; at most ``limit`` rows.
+    """Rows with start <= seq (< stop), in order, following the reader's own forward cursors; at most ``limit`` rows.
 
-    A native transcript still indexing (cold, or re-verifying a grown prefix: the reader indexes in bounded steps, one
-    per request) answers no rows yet; that page is asked again (or its indexingContinuation), as locate_item does,
-    within the same page guard."""
+    Every reader of this program is a whole read now, so a page is never mid-index: a page that ends without
+    another cursor has ended."""
     def ask(cursor, epoch):
         return read_page(backend, address, None, cursor=cursor, file_epoch=epoch) if cursor else read_page(backend, address, start)
-    rows, seen, cursors, asked = [], set(), set(), None
+    rows, seen, cursors = [], set(), set()
     page = ask(None, None)
     for _ in range(MAX_PAGES):
         events = [row for row in page.get('events') or [] if isinstance(row, dict) and type(row.get('seq')) is int]
@@ -137,16 +138,11 @@ def _rows(read_page, backend, address, start, stop=None, limit=None):
             if row['seq'] >= start and (stop is None or row['seq'] < stop) and row['seq'] not in seen:
                 seen.add(row['seq'])
                 rows.append(row)
-        if not events and not page.get('hasMore') and page.get('status') in ('indexing', 'validating'):
-            asked = page.get('indexingContinuation') or asked
-            page = ask(asked, page.get('fileEpoch') if asked else None)
-            continue
         cursor = page.get('nextCursor') if page.get('hasMore') else None
         if (not events or cursor is None or cursor in cursors or (stop is not None and max(r['seq'] for r in events) >= stop - 1)
                 or (limit is not None and len(rows) >= limit)):
             break
         cursors.add(cursor)
-        asked = cursor
         page = ask(cursor, page.get('fileEpoch'))
     rows.sort(key=lambda row: row['seq'])
     return rows[:limit] if limit is not None else rows
@@ -215,57 +211,51 @@ def after(read_page, backend, address, last, budget):
 #   id=opc-pane@note_context,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Builds an item's note or Reply context from its body and its own conversation (live then History, with item_reader locating the span). Prose enters only through the one rule conversation_rows.context_prose (genuine user/assistant, settled and stored), so a still-streaming or metadata row is skipped and never ends the walk. The usual history follows Refine's choice and the later prose has its 20% share up to 10 KiB. A whole-conversation Reply reads every prose turn before and after the exact subject with the same reader. Unavailable and item completeness stay explicit.,
+#   comment=Builds an item's note or Reply context from its body and its own conversation: the source ('live' or 'historical') is chosen ONCE by the caller from the recorded facts and passed in as one (backend, address) reader, so there is no live-then-History candidate loop; a read error on that source propagates by name rather than falling back. Prose enters only through the one rule conversation_rows.context_prose (genuine user/assistant, settled and stored), so a still-streaming or metadata row is skipped and never ends the walk. The usual history follows Refine's choice and the later prose has its 20% share up to 10 KiB. A whole-conversation Reply reads every prose turn before and after the exact subject with the same reader. Unavailable and item completeness stay explicit.,
 # ]
-def build(key, entry, body, candidates, read_page, mode, budget, whole=False, *, whole_conversation=False):
-    """The note-context reply's fields for one starred item; ``candidates`` are (backend, address) readers to try."""
+def build(key, entry, body, source, read_page, mode, budget, whole=False, *, whole_conversation=False):
+    """The note-context reply's fields for one starred item; ``source`` is its one (backend, address) reader."""
     item, cut = item_text(entry, body, whole)
+    backend, address = source
     reply = {'kind': 'call' if (body or {}).get('kind') == 'call' else 'message', 'item': item,
              'itemBytes': len(item.encode('utf-8')), 'itemCut': cut, 'availability': entry.get('availability') or 'full',
              'completeness': entry.get('completeness') or body.get('completeness'),
              'history': '', 'historyBoundaries': [], 'historyTurns': 0, 'historyBytes': 0, 'users': 0, 'historyMode': mode,
-             'after': '', 'afterTurns': 0, 'afterBytes': 0, 'conversation': None, 'unavailable': None}
-    reasons = []
-    for backend, address in candidates:
-        try:
-            span = find(key, backend, address, read_page, entry.get('seq') if entry.get('backend') == backend else None)
-            if span is None:
-                reasons.append(backend + ': the item is not in it')
-                continue
-            text, boundaries, users = before(read_page, backend, address, span[0], mode, int(budget * BEFORE_SHARE))
-            following, turns = after(read_page, backend, address, span[1],
-                                     None if whole_conversation else min(int(budget * AFTER_SHARE), AFTER_LIMIT))
-        except ReaderError as error:
-            reasons.append(backend + ': ' + str(error))
-            continue
-        reply.update(history=text, historyBoundaries=boundaries, historyTurns=len(boundaries),
-                     historyBytes=len(text.encode('utf-8')), users=users, after=following, afterTurns=turns,
-                     afterBytes=len(following.encode('utf-8')), conversation={'backend': backend, 'seq': span[0]})
+             'after': '', 'afterTurns': 0, 'afterBytes': 0, 'conversation': None, 'unavailable': None,
+             'copy': source_copy(source)}
+    span = find(key, backend, address, read_page, entry.get('seq') if entry.get('backend') == backend else None)
+    if span is None:
+        reply['unavailable'] = backend + ': the item is not in it'
         return reply
-    reply['unavailable'] = '; '.join(reasons) or 'no copy of its conversation'
+    text, boundaries, users = before(read_page, backend, address, span[0], mode, int(budget * BEFORE_SHARE))
+    following, turns = after(read_page, backend, address, span[1],
+                             None if whole_conversation else min(int(budget * AFTER_SHARE), AFTER_LIMIT))
+    reply.update(history=text, historyBoundaries=boundaries, historyTurns=len(boundaries),
+                 historyBytes=len(text.encode('utf-8')), users=users, after=following, afterTurns=turns,
+                 afterBytes=len(following.encode('utf-8')), conversation={'backend': backend, 'seq': span[0]})
     return reply
+
+
+def source_copy(source):
+    """The closed copy fact a reader source names: History reads are `historical`, every other reader is `live`."""
+    backend = source[0] if isinstance(source, (tuple, list)) and source else None
+    return 'historical' if backend == 'history' else 'live'
 
 
 # @beacon[
 #   id=opc-pane@note_session_context,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=A session note's context: the session's WHOLE conversation, as the main Refine sends its own (prose enters only through the one rule conversation_rows.context_prose: genuine user and assistant words, settled and stored, never tools, thinking or notices; Refine's [USER]/[ASSISTANT] serialization with UTF-16 boundaries; whole, or budgeted newest first with the whole one budget), from the first reader candidate that reads (live, then 📦 History). No item and nothing after it; a reader that fails leaves the note alone, with unavailable saying why.,
+#   comment=A session note's context: the session's WHOLE conversation, as the main Refine sends its own (prose enters only through the one rule conversation_rows.context_prose: genuine user and assistant words, settled and stored, never tools, thinking or notices; Refine's [USER]/[ASSISTANT] serialization with UTF-16 boundaries; whole, or budgeted newest first with the whole one budget), from the ONE source chosen up front by the recorded facts (never a live-then-History candidate loop): a read error propagates by name. No item and nothing after it.,
 # ]
-def session(candidates, read_page, mode, budget):
-    """The note-context reply's fields for a session's note; ``candidates`` are (backend, address) readers to try."""
+def session(source, read_page, mode, budget):
+    """The note-context reply's fields for a session's note; ``source`` is its one (backend, address) reader."""
+    backend, address = source
     reply = {'kind': 'session', 'item': '', 'itemBytes': 0, 'itemCut': False, 'availability': None,
              'history': '', 'historyBoundaries': [], 'historyTurns': 0, 'historyBytes': 0, 'users': 0, 'historyMode': mode,
-             'after': '', 'afterTurns': 0, 'afterBytes': 0, 'conversation': None, 'unavailable': None}
-    reasons = []
-    for backend, address in candidates:
-        try:
-            text, boundaries, users = before(read_page, backend, address, None, mode, budget)
-        except ReaderError as error:
-            reasons.append(backend + ': ' + str(error))
-            continue
-        reply.update(history=text, historyBoundaries=boundaries, historyTurns=len(boundaries),
-                     historyBytes=len(text.encode('utf-8')), users=users, conversation={'backend': backend, 'seq': None})
-        return reply
-    reply['unavailable'] = '; '.join(reasons) or 'no copy of its conversation'
+             'after': '', 'afterTurns': 0, 'afterBytes': 0, 'conversation': None, 'unavailable': None,
+             'copy': source_copy(source)}
+    text, boundaries, users = before(read_page, backend, address, None, mode, budget)
+    reply.update(history=text, historyBoundaries=boundaries, historyTurns=len(boundaries),
+                 historyBytes=len(text.encode('utf-8')), users=users, conversation={'backend': backend, 'seq': None})
     return reply
