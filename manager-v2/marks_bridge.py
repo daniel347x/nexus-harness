@@ -1680,7 +1680,7 @@ def _star_program_or_session(marks: MarkStore, subject: str, on: bool, row: dict
 #   id=opc-v2@mutate_mark,
 #   slice_labels=opc-v2,opc-v2-reader,opc-marks,
 #   kind=ast,
-#   comment=Applies one validated V2 mark or turn-note write: pre-state strictly through Room.marks and Room tag definitions (turn stars recheck atomically inside the mark transaction through Room.over on the writer Store), every mutation through engine.mark.MarkStore (resolved via engine.store.default_path()) with Room and MarkStore closed immediately in finally for 0 idle engine store FDs, using exact V1 subjects and semantics for read/unread, stars (+ turn captured note with explicit bounded capture_meta & label fields, plus program Keep/retention), full C8 turn notes (put_note/delete_note forwarding base, operation_id, retry, parts, expected_version, and explicit capture_meta), showcase pins, bookmarks, shared tags (attaching compact turn meta on never-starred turns), session names, batch_read, and create_tag.,
+#   comment=Applies one validated V2 mark or turn-note write directly through engine.mark.MarkStore (bypassing SessionPins; resolved via engine.store.default_path() with Room and MarkStore closed in finally for 0 idle FDs): pre-state via Room.marks and tag definitions (turn stars recheck atomically inside MarkStore.batch via Room.over), direct MarkStore.set_mark for program keep and program/session star (including retained_keep restar via _star_program_or_session), read/unread, C8 turn notes, showcase pins, bookmarks, shared tags, session names, batch_read, and create_tag.,
 # ]
 def mutate_mark(
     engine_db_path: Path | str | None | Any,

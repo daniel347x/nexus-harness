@@ -129,7 +129,7 @@ def birth(
 #   id=engine.state.programs@declare_kind,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Manager-only declaring act for programs.kind (Design §2.1.1): checks role:primary hold in tx, CAS WHERE kind IS NULL, idempotent on same kind, refuses conflict on different kind.,
+#   comment=Manager-only declaring act for programs.kind: checks role:primary hold in tx, CAS WHERE kind IS NULL, idempotent on same kind, refuses conflict on different kind.,
 # ]
 def declare_kind(
     tx: Any,
@@ -174,7 +174,7 @@ def declare_kind(
 #   id=engine.state.programs@promote,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Program-lead-only promotion from quick to full (Design §2.1.4): checks program:id hold in tx, CAS WHERE kind = 'quick', idempotent on full, refuses not_recorded on NULL.,
+#   comment=Program-lead-only promotion from quick to full: checks program:id hold in tx, CAS WHERE kind = 'quick', idempotent on full, refuses not_recorded on NULL.,
 # ]
 def promote(
     tx: Any,
@@ -222,7 +222,7 @@ def promote(
 #   id=engine.state.programs@set_exclusions,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Manager-only setter writing the whole unexpanded programs.excluded_families JSON list inside tx (Design §11.2).,
+#   comment=Manager-only setter writing the whole unexpanded programs.excluded_families JSON list inside tx.,
 # ]
 def set_exclusions(
     tx: Any,
@@ -523,7 +523,7 @@ def _seal_attested(
 #   id=engine.state.programs@seal,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Seals a program in one transaction (Design §2.1): attests caller once, verifies ('alloc','state') when F3 X7 is bound, ends tenures with sealed carries and O(1) gone: returns, returns waiting messages, closes open sessions via X6, and runs bound X7.,
+#   comment=Seals a program in one transaction: attests caller once, verifies ('alloc','state') when F3 X7 is bound, ends tenures with sealed carries and O(1) gone: returns, returns waiting messages, closes open sessions via X6, and runs bound X7.,
 # ]
 def seal(
     tx: Any,
@@ -561,7 +561,7 @@ def seal(
 #   id=engine.state.programs@reopen,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Reopens a sealed/null-lifecycle program by role:primary or attested app listing reopen, invoking bound X12 program_fence before committing CAS lifecycle='open'.,
+#   comment=Reopens a sealed or null-lifecycle program by role:primary or attested app listing reopen: short-circuits lifecycle=='open' as reopened=False before invoking bound X12 program_fence, then commits CAS lifecycle='open' clearing sealed_at and sealed_by; no X17 post-archive gate yet.,
 # ]
 def reopen(
     tx: Any,

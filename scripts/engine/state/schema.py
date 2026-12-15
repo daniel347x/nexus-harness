@@ -17,7 +17,7 @@ SCHEMA_NAME: str = "state"
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Core-only 4-table DDL (programs 21, sessions 41, messages 31, cutover 2+1; 95 fact cols + structural cutover.id; 4 PKs + 9+9 core indexes; zero defaults, no piece columns/tables/indexes, no records table).,
+#   comment=Core-only 4-table DDL (programs 21, sessions 41, messages 31, cutover 2+1; 95 managed fact cols + structural cutover.id; 4 PKs + 9+9 core indexes; zero defaults, no piece columns/tables/indexes, no records or archive tables).,
 # ]
 STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
@@ -177,7 +177,7 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Applies STATE_SCHEMA through Store.schema('state', ...) raising writer/reader floors to len(STATE_SCHEMA) (1) atomically inside one state transaction; no production caller at P2.,
+#   comment=Applies STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (1) atomically inside one state transaction; no production caller invokes ensure() yet.,
 # ]
 def ensure(store: Store) -> int:
     """Install the core `state` schema and raise its writer/reader floors to `len(STATE_SCHEMA)`."""

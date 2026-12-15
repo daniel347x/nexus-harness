@@ -56,7 +56,7 @@ def _parse_stat(text: str) -> tuple[str, int] | None:
 #   id=engine.state.process@read_process,
 #   slice_labels=opc-data-map,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single OS process-liveness oracle (I-9, Design §3.2): answers alive, gone, or not known from /proc/<pid>/stat and kernel boot_id, accepting int or stripped decimal str pid_start and never collapsing not known into gone or a boolean.,
+#   comment=Single OS process-liveness oracle: answers alive, gone, or not known from /proc/<pid>/stat and kernel boot_id, accepting int or stripped decimal str pid_start and never collapsing not known into gone or a boolean.,
 # ]
 def read_process(
     pid: Any,

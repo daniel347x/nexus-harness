@@ -47,7 +47,7 @@ def _non_empty_session_vars(env: Mapping[str, Any]) -> list[tuple[str, str]]:
 #   id=engine.identity@session_identity,
 #   slice_labels=opc-data-map,opc-program-core,
 #   kind=ast,
-#   comment=Single caller session-identity reader (I-3, Design §3.1): requires exactly one non-empty value among CC_CONTEXT_EXECUTION_ID, AGY_CONTEXT_EXECUTION_ID, and OPENCODE_SESSION_ID; raises IdentityRefused(no_identity | several_identities) with zero precedence, fallback, or process-tree walk.,
+#   comment=Single caller session-identity reader: requires exactly one non-empty value among CC_CONTEXT_EXECUTION_ID, AGY_CONTEXT_EXECUTION_ID, and OPENCODE_SESSION_ID; raises IdentityRefused(no_identity | several_identities) with zero precedence, fallback, or process-tree walk.,
 # ]
 def session_identity(environ: Mapping[str, Any] | None = None) -> str:
     """Return the caller's sole non-empty launcher session identity, or raise IdentityRefused."""
@@ -123,7 +123,7 @@ def load_non_session_actors(config_path: str | os.PathLike[str] | None = None) -
 #   id=engine.identity@attested_unit,
 #   slice_labels=opc-data-map,opc-program-core,
 #   kind=ast,
-#   comment=Linux cgroup-v2 system-unit attestation in the caller's own process (I-3, Design §3.1): requires initial cgroup namespace cgroup:[4026531835], single line 0::/system.slice/<unit>.service, no session identity env var, and a listed non_session_actors row in config/field_ownership.toml; returns (kind, bare_unit) or raises IdentityRefused(not_attested).,
+#   comment=Linux cgroup-v2 system-unit attestation in the caller's own process: requires initial cgroup namespace cgroup:[4026531835], single line 0::/system.slice/<unit>.service, no session identity env var, and a listed non_session_actors row (9 job:* units; app:oc-manager-app excluded) in config/field_ownership.toml; returns (kind, bare_unit) or raises IdentityRefused(not_attested).,
 # ]
 def attested_unit(
     cgroup_file: str | os.PathLike[str] | None = None,
@@ -184,7 +184,7 @@ def attested_unit(
 #   id=engine.identity@load_extension_fillers,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=ONE runtime reader of config/field_ownership.toml extension_fillers and message_key_families via DEFAULT_OWNERSHIP_CONFIG (zero parameters); imports declared module:factory callables, builds immutable CoreExtensions and BoundFillerContext instances, and fails loudly on malformed config or broken declared fillers.,
+#   comment=Single zero-parameter runtime reader of config/field_ownership.toml extension_fillers and message_key_families via DEFAULT_OWNERSHIP_CONFIG: validates interfaces in {X1-X10, X12-X15} (X11 core, no X16/X17), store_modules in {alloc, desk}, and unique key prefixes, imports declared module:factory callables into immutable CoreExtensions and BoundFillerContext instances, and raises FillerLoadError on malformed config or broken fillers.,
 # ]
 def load_extension_fillers() -> "CoreExtensions":
     """Read DEFAULT_OWNERSHIP_CONFIG fresh and build the ONE bound CoreExtensions registry."""

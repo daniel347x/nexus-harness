@@ -260,7 +260,7 @@ def _insert_message_impl(
 #   id=engine.state.messages@insert_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Sole SQL INSERT into messages: enforces key idempotency, explicit delivery (steer|queue), no_program refusal on missing program: target, ring X12 fence, X14 wake/record hooks, and sealed-program invariant 9.,
+#   comment=Sole SQL INSERT into messages: enforces key idempotency, explicit delivery (steer|queue), no_program refusal on missing program: target, ring X12 session_fence, X14 wake/record hooks, and immediate returned/sealed state on sealed programs.,
 # ]
 def insert_message(
     tx: Any,
@@ -302,7 +302,7 @@ def insert_message(
 #   id=engine.state.messages@send_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core Mail.send entry point: attests session caller or kernel-attested unit + listed act (or system sender), maps verb-boundary delivery default, enforces one-answer rule on root ask key, and delegates to insert_message.,
+#   comment=Core message-send entry point (delegated to by engine.msg.store.Mail.send): attests session caller or kernel-attested unit + listed act (or system sender), maps verb-boundary delivery default, enforces one-answer rule on root ask key, and delegates to insert_message.,
 # ]
 def send_message(
     tx: Any,
@@ -477,7 +477,7 @@ def _carry_impl(
 #   id=engine.state.messages@carry,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Creates one idempotent carry row keyed carry:<row_id> copying root sender, record, and delivery (Design §5.6), skipping superseded roots and honoring sealed-program invariant 9.,
+#   comment=Creates one idempotent carry row keyed carry:<row_id> copying root sender, record, and delivery, skipping superseded roots and returning sealed-program targets as returned/sealed.,
 # ]
 def carry(tx: Any, row_id: int, *, now: float | None = None) -> tuple[dict[str, Any], bool] | None:
     """Create a labelled carry of `row_id`, copying `sender`, `record`, and `delivery` from its root."""
@@ -518,7 +518,7 @@ def notice(
 #   id=engine.state.messages@mark_restored,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Restore act (Design §7): snapshots waiting/passing rows and waiting covered: ring targets first, transitions snapshotted rows to not known, and emits deduped engine notices per §5.3.,
+#   comment=Post-restore act: snapshots waiting/passing rows and waiting covered: ring targets first, transitions snapshotted rows to not known, and emits deduped restore notices.,
 # ]
 def mark_restored(tx: Any, *, now: float | None = None) -> int:
     """Mark every `waiting` and `passing` row `'not known'` after backup restore and emit §5.3 notices."""
@@ -610,7 +610,7 @@ def _return_waiting_bound(
 #   id=engine.state.messages@drop_body,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core Mail.drop_body act (Design §5.1 & §5.6): requires kernel-attested job:oc-engine-retention listing drop_body, unconditionally excludes waiting/passing/not known, verifies 5 core no-reselect rules, and CAS-nulls body with body_dropped_at.,
+#   comment=Message-body retention act: requires kernel-attested job:oc-engine-retention listing drop_body, unconditionally excludes waiting/passing/not known, verifies 5 core no-reselect rules, and CAS-nulls body with body_dropped_at.,
 # ]
 def drop_body(
     tx: Any,
@@ -706,7 +706,7 @@ def withdraw_waiting(
 #   id=engine.state.messages@resolve_not_known,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Resolves a not known message (drop or resend): enforces Rule 7 required F1 X15 gate on Claude targets, core Neon generation hold, sealed invariant 9, and A1 clearing of all per-delivery + reply fields while keeping claims.,
+#   comment=Resolves a not known message (drop or resend): requires executable F1 X15 gate on Claude targets, core Neon generation hold, sealed-program returned/sealed handling, and clearing of all per-delivery and reply fields while keeping claims.,
 # ]
 def resolve_not_known(
     tx: Any,

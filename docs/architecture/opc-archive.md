@@ -24,6 +24,18 @@ durable mailbox). No archiving path reads `quick_policy`, `.oc_config.json`,
 `SessionPins` or a private runtime list, and no notice writes a `.admitted`,
 `.dispatched` or `.seen` sidecar.
 
+> **Committed Before vs. unimplemented After (`d2/part2` `b39b91edf`, tree `42aef8e7a5ab37686349bfc4be84aaceb4177b3e`):**
+> The four Mermaid diagrams below accurately describe the **existing legacy Workflowy archiving implementation**
+> (`oc_archive_schedule`, `oc_archive_daily`, `oc_archive_cut`, `oc_archive_sealed`, `oc_carry_forward`,
+> `oc_freeze`, `oc_freeze.socket_overlap`, and `oc_freeze_sweep`), alongside Unit 7 7a's read-only storage and cache
+> census `oc.sh archive measure` (`scripts/oc_archive.py`: `measure`, `measure_trimming`, `main`) and cleaned
+> `scripts/oc_archive_inventory.py`. Keep marks read by `oc_archive_sealed.keep_marks` and
+> `oc_carry_forward._room_marks` come from `Room.marks` (whose committed Keep/Star/Undo write seam is drawn in
+> [data map](opc-data-map.md) §1a). **F8's proposed archive tables (`archive_operations`, `archived_programs`, etc.)
+> and core hooks `X16` (archive fence) / `X17` (post-archive reopen gate) are NOT built at `b39b91edf`** and are kept
+> strictly distinct as unimplemented After; see [data map](opc-data-map.md) for the committed `Store`,
+> `engine.state`, and `CoreExtensions` Before.
+
 ## The daily run, end to end
 
 ```mermaid

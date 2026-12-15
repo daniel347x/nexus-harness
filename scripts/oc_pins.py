@@ -27,7 +27,7 @@ _PIN_KEY = re.compile(r'(?:program:[A-Z0-9]{6}|program:\[ap:[A-Z0-9]{6}\]'
 #   id=opc-history@SessionPins,
 #   slice_labels=opc-history,opc-pane,opc-data-map,
 #   kind=ast,
-#   comment=The one program/session star and Keep store over MarkStore, with no JSON or lock-file persistence. Every mutation preserves its return shape and captures a thread-local last_event_id before closing the store, so concurrent App writers can await their own committed Hub cursor. Clear retains program entries, restar restores them, Keep never invents a star and Undo never overwrites an active entry.,
+#   comment=Program and session star/Keep wrapper over MarkStore (no JSON or lock files): set, mark, apply_batch, remove_many, and restore each run inside one MarkStore.batch() Store.write('mark') transaction with zero external I/O, capturing thread-local last_event_id before closing. Clear retains program entries (setting retained_keep), restar via set or restore reactivates retained_keep, Keep never invents a star, and Undo skips active stars.,
 # ]
 class SessionPins:
     """Pins -> {pinned_at: epoch seconds[, mark: 'keep']}, shared across processes.
@@ -235,7 +235,7 @@ class SessionPins:
     #   id=opc-history@SessionPins.apply_batch,
     #   slice_labels=opc-history,opc-marks,
     #   kind=ast,
-    #   comment=Every per-key pin change runs in ONE MarkStore transaction; after commit, captures the calling thread's last_event_id and returns unchanged per-key outcomes, active entries and route revision.,
+    #   comment=Runs multi-key star, restar, and Keep callbacks (used by V1 StarsKind POST /api/marks/stars) inside ONE outer MarkStore.batch() Store.write('mark') transaction with zero external I/O; after commit, captures thread-local last_event_id and returns per-key prior/result outcomes, active entries, and stars revision.,
     # ]
     def apply_batch(self, changes):
         """One transaction for every per-key change; answers each key's entry as read (prior) and as
@@ -280,6 +280,12 @@ class SessionPins:
             self._events.last_event_id = ms.last_event_id
         return removed
 
+    # @beacon[
+    #   id=opc-history@SessionPins.restore,
+    #   slice_labels=opc-history,opc-marks,
+    #   kind=ast,
+    #   comment=Multi-program and session Undo in ONE outer MarkStore.batch() Store.write('mark') transaction (called by POST /api/program-cards/restore): skips keys with an active star, calls set_mark(star, set_at=pinned_at, preserve_set_at=False) (which still restores retained_keep if present), and calls set_mark(keep) when entry.mark=='keep'.,
+    # ]
     def restore(self, entries):
         """Undo in ONE transaction; an active pin keeps its newer fields.
 
