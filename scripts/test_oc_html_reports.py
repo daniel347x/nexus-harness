@@ -266,3 +266,104 @@ def test_reports_mutators_check_caller_in_transaction(world, monkeypatch):
 def test_reports_schema_has_no_report_kind(world):
     store, _, _ = world
     assert "report_kind" not in {r["name"] for r in store.read("PRAGMA table_info(prog_reports)")}
+
+
+def test_open_and_land_default_cards_sync_uses_explicit_store(world, tmp_path, monkeypatch):
+    """WO-2: open_report and land_report forward store= into _refresh_cards when cards_sync=None, leaving OC_ENGINE_DIR untouched."""
+    store_a, repo, wf = world
+    default_dir = tmp_path / "default_engine"
+    default_dir.mkdir()
+    monkeypatch.setenv("OC_ENGINE_DIR", str(default_dir))
+
+    with Store.open(default_dir / "engine.sqlite3") as store_b:
+        schema.ensure(store_b)
+        CardsStore(store_b)
+        ReportsStore(store_b)
+        with store_b.write("state") as tx:
+            tx.execute(
+                "INSERT INTO programs(id, kind, title, started_at, lifecycle) "
+                "VALUES (?, 'full', 'Default B program', 1700000000.0, 'open')",
+                (P,),
+            )
+            tx.execute(
+                "INSERT INTO sessions(id, engine, role, holds_seat, covered_seq, close_on_done) "
+                "VALUES (?, 'opencode', 'worker', 0, 0, 0)",
+                (S,),
+            )
+        CardsStore(store_b).upsert_card(P, card_ap="[ap:CARDB1]", purpose_text="Default store B purpose")
+
+    CardsStore(store_a).upsert_card(P, card_ap="[ap:CARDA1]", purpose_text="Explicit store A purpose")
+
+    # 1. open_report with home program=P and default cards_sync=None refreshes only store A's card page.
+    out_open = asyncio.run(
+        H.open_report(
+            wf,
+            about="[ap:ABOUT1]",
+            name="Store A report",
+            trigger="stop",
+            brief="The brief",
+            program=P,
+            by=S,
+            store=store_a,
+            repo=repo,
+        )
+    )
+    assert not any("card_sync_failed" in line for line in out_open)
+    card_edits = [p for _, v, p in wf.calls if v == "edit" and p["node_handle"] in ("[ap:CARDA1]", "[ap:CARDB1]")]
+    assert len(card_edits) == 1
+    assert card_edits[0]["node_handle"] == "[ap:CARDA1]"
+    assert "Explicit store A purpose" in card_edits[0]["note"]
+    assert "Store A report" in card_edits[0]["note"]
+
+    # 2. open_report + land_report via --also [P] with default cards_sync=None refreshes only store A's card page.
+    R2 = "[ap:REPT02]"
+    orig_call = wf.call
+
+    async def capture_r2(family, verb, params):
+        if verb == "point.capture":
+            wf.calls.append((family, verb, dict(params)))
+            wf.notes[R2] = params["content"]
+            return json.dumps(dict(success=True, detail=dict(ap_id=R2)))
+        return await orig_call(family, verb, params)
+
+    wf.calls.clear()
+    wf.call = capture_r2
+    out_open2 = asyncio.run(
+        H.open_report(
+            wf,
+            about="[ap:ABOUT1]",
+            name="Also report",
+            trigger="stop",
+            brief="Also brief",
+            also=[P],
+            by=S,
+            store=store_a,
+            repo=repo,
+        )
+    )
+    assert not any("card_sync_failed" in line for line in out_open2)
+    folder2 = H.oc_export.artifact_dir(repo.path, "REPT02")
+    (folder2 / "index.html").write_text('<title>Also</title><h1>[ap:REPT02]</h1><section id="lead">Also lead.</section>')
+    wf.calls.clear()
+    out_land2 = asyncio.run(
+        H.land_report(
+            wf,
+            R2,
+            by=S,
+            store=store_a,
+            repo=repo,
+            no_commit=True,
+        )
+    )
+    assert not any("card_sync_failed" in line for line in out_land2)
+    land_card_edits = [p for _, v, p in wf.calls if v == "edit" and p["node_handle"] in ("[ap:CARDA1]", "[ap:CARDB1]")]
+    assert len(land_card_edits) == 1
+    assert land_card_edits[0]["node_handle"] == "[ap:CARDA1]"
+    assert "Explicit store A purpose" in land_card_edits[0]["note"]
+    assert "Also report" in land_card_edits[0]["note"]
+
+    from engine.room import Room
+
+    with Store.reader(default_dir / "engine.sqlite3") as reader_b:
+        assert CardsStore.get_card(reader_b, P)["card_ap"] == "[ap:CARDB1]"
+        assert Room.over(reader_b).reports(program=P, include_also=True)["items"] == []

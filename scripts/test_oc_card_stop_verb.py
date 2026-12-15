@@ -528,6 +528,53 @@ def test_each_closed_pair_has_one_consumer_dispatch(tmp_path: Path) -> None:
         store.close()
 
 
+def test_card_run_explicit_db_writes_only_selected_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """WO-2: explicit --db forwards active_store into ProgramCards(store=active_store), leaving OC_ENGINE_DIR untouched."""
+    from engine.prog import cards as cards_schema, reports as reports_schema
+
+    default_dir = tmp_path / "default_engine"
+    explicit_dir = tmp_path / "explicit_engine"
+    default_dir.mkdir()
+    explicit_dir.mkdir()
+    monkeypatch.setenv("OC_ENGINE_DIR", str(default_dir))
+
+    db_a = explicit_dir / "engine.sqlite3"
+    db_b = default_dir / "engine.sqlite3"
+
+    for db_file in (db_a, db_b):
+        st = Store.open(db_file)
+        try:
+            state_schema.ensure(st)
+            ensure_mark_schema(st)
+            cards_schema.ensure(st)
+            reports_schema.ensure(st)
+            _seed_program(st, PROG)
+            env = _seed_session(st, "ses_lead_db", seat=f"program:{PROG}", holds_seat=1)
+        finally:
+            st.close()
+
+    wf = _FakeWorkflowy({
+        ("anchor", "point.capture"): {"success": True, "detail": {"ap_id": "[ap:PAGEA1]"}},
+        ("node", "move"): {"success": True},
+    })
+    rc = asyncio.run(
+        oc_card.run(
+            _card_ns(purpose="Written only to explicit store A", db=str(db_a)),
+            env=env,
+            wf=wf,
+        )
+    )
+    assert rc == 0
+
+    with Store.reader(db_a) as reader_a, Store.reader(db_b) as reader_b:
+        card_a = cards_schema.CardsStore.get_card(reader_a, PROG)
+        card_b = cards_schema.CardsStore.get_card(reader_b, PROG)
+    assert card_a is not None
+    assert card_a["purpose_text"] == "Written only to explicit store A"
+    assert card_a["card_ap"] == "[ap:PAGEA1]"
+    assert card_b is None
+
+
 # ----------------------------------------------------------------------------- named expected-reds owned by Unit 2 (B8/D1/D3/B2)
 
 
