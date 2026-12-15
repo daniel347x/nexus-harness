@@ -325,21 +325,20 @@ def _private_memory_state_dir(tmp_path, monkeypatch):
 #   id=oc-conftest@_scratch_history_settings,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Autouse History and Manager Library isolation: eagerly imports oc_history_settings, writes a per-test JSON config in a separate tmp_path_factory folder pointing library_dir, lock_dir, archive_path, and export_dir under tmp_path, sets OC_SESSION_HISTORY_CONFIG, and patches DEFAULTS for library_dir and lock_dir.,
+#   comment=Autouse History and Manager Library isolation: eagerly imports the real settings module, writes a complete per-test config naming all six output paths under tmp_path, and selects that exact config through CONFIG_PATH without an environment override or a replacement module.,
 # ]
 @pytest.fixture(autouse=True)
 def _scratch_history_settings(tmp_path, tmp_path_factory, monkeypatch):
-    """Isolate marks/locks without adding the guard's config to a test's output directory."""
+    """Select a complete private History config without adding it to the test's output directory."""
     import oc_history_settings
     paths = {key: str(tmp_path / value) for key, value in (
-        ('library_dir', 'library'), ('lock_dir', 'locks'),
-        ('archive_path', 'history/archive.sqlite3'), ('export_dir', 'exports'))}
+        ('library_dir', 'library'), ('lock_dir', 'locks'), ('measure_dir', 'measure'),
+        ('originals_dir', 'originals'), ('archive_path', 'history/archive.sqlite3'),
+        ('export_dir', 'exports'))}
     # Mark-path tests use tmp_path; only the guard's own config belongs elsewhere.
     config = tmp_path_factory.mktemp('history-settings') / 'history-settings.json'
     config.write_text(json.dumps(paths), encoding='utf-8')
-    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
-    for key in ('library_dir', 'lock_dir'):
-        monkeypatch.setitem(oc_history_settings.DEFAULTS, key, paths[key])
+    monkeypatch.setattr(oc_history_settings, 'CONFIG_PATH', config)
 
 
 @pytest.fixture(scope="session")
