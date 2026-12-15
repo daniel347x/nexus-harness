@@ -43,6 +43,7 @@ import yaml
 
 from anchor_ids import try_parse_handle
 from engine.store import SCHEMA_CODE_VERSIONS, StaleBuildError, Store, StoreError, default_path
+from oc_seal import unframe_note_read
 from workflowy_invocation import WorkflowyToolError, tool_error
 
 BOOKKEEPING_SCHEMA_NAME = "prog.bookkeeping"
@@ -626,6 +627,7 @@ async def _write_and_verify_page(
             },
         )
 
+    actual_note = unframe_note_read(actual_note)
     expected_bytes = expected_render.encode("utf-8")
     actual_bytes = actual_note.encode("utf-8")
     if actual_bytes != expected_bytes:
