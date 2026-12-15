@@ -354,7 +354,7 @@ def _inspect_7a_on_reader(reader: Store) -> tuple[bool, str | None]:
     if (
         int(engine_row["version"]) < required_engine
         or int(engine_row["min_writer_version"]) < required_engine
-        or int(engine_row["min_reader_version"]) < required_engine
+        or int(engine_row["min_reader_version"]) < 10
     ):
         return (
             False,
