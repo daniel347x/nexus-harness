@@ -85,7 +85,7 @@ def _extract_usage(raw_usage: Any) -> dict[str, Any] | None:
 #   id=claude_records@queued_delivery,
 #   slice_labels=opc-v2-reader,opc-memory,
 #   kind=ast,
-#   comment=The one recognition of Claude's delivered mid-turn input; typed origin only (task-notification, relay, or queued) with source_uuid and delivery_id and zero text classification.,
+#   comment=The one recognition of Claude's delivered mid-turn input; typed origin only (task-notification, relay, or None) with source_uuid and delivery_id and zero text classification.,
 # ]
 def queued_delivery(record: Any) -> dict[str, Any] | None:
     """Recognize a delivered queued_command attachment by typed fields only."""
@@ -105,7 +105,7 @@ def queued_delivery(record: Any) -> dict[str, Any] | None:
     elif isinstance(origin_kind, str) and origin_kind:
         origin = "relay"
     else:
-        origin = "queued"
+        origin = None
     source = queued.get("source_uuid")
     source_uuid = source if isinstance(source, str) and 0 < len(source) <= 256 else None
     delivery = queued.get("delivery_id")

@@ -364,7 +364,7 @@ def test_queued_delivery_typed_origin_only_and_delivery_id() -> None:
         "origin": "relay",
     }
 
-    # Untyped queued_command stays 'queued' even with prose that previously triggered text classification.
+    # Untyped queued_command has origin None even with prose that previously triggered text classification.
     dan_prose = {
         "uuid": "att-1",
         "type": "attachment",
@@ -387,8 +387,8 @@ def test_queued_delivery_typed_origin_only_and_delivery_id() -> None:
             "delivery_id": "del-cond",
         },
     }
-    assert cr.queued_delivery(dan_prose)["origin"] == "queued"
-    assert cr.queued_delivery(conductor_prose)["origin"] == "queued"
+    assert cr.queued_delivery(dan_prose)["origin"] is None
+    assert cr.queued_delivery(conductor_prose)["origin"] is None
 
     merged = cr.merge_answer(
         [
@@ -410,7 +410,7 @@ def test_queued_delivery_typed_origin_only_and_delivery_id() -> None:
     )
     assert [m["id"] for m in merged] == ["u-0", "src-dan", "src-cond", "src-w"]
     assert merged[1]["kind"] == "user"
-    assert merged[1]["origin"] == "queued"
+    assert merged[1]["origin"] is None
     assert merged[1]["alias"] == "del-dan"
     assert merged[1]["queued"] is True
     assert merged[1]["is_meta"] is False
