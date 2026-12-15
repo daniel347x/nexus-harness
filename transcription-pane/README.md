@@ -2571,6 +2571,12 @@ follow/manual session transfers its joined words to the legacy owner after accep
 retained-id guarantee, and the desktop Recent-root inline note keeps its old owner. The phone writes none of
 the old `pane_m_v1:drafts` keys. Activation for every composer surface: a guarded pane-server restart, then a desktop and `/m` page reload. The ElevenLabs Scribe tooltip is kept on the Reply and launch microphones.
 
+Desktop Delete also clears an identical stored copy from another tab; an idle tab no longer writes its
+deleted active pill back. Actual local Refine jobs, recordings and unsaved words keep their words during
+storage sync; a stored `refining` mark alone holds nothing and is repaired on reload and sync, with the
+words kept. An old deletion's Restore slot has no draft id, so reload cannot identify a previously
+deleted draft from similar words, colour or time. Independently changed words are not that deletion.
+
 ### The banner on an older Manager (desktop and phone)
 
 An older Manager conversation looks just like the current one, so Dan could dictate to it by mistake. When the Manager

@@ -68,6 +68,9 @@ SUITES += ('starred-tags',)
 SUITES += ('rounds-tags',)
 SUITES += ('view-tags',)
 SUITES += ('v2-tag-close',)
+SUITES += ('desktop-draft-delete',)
+FIXTURE_ALIASES['desktop-draft-delete-baseline'] = 'desktop-draft-delete.html?baseline=1'
+EVIDENCE_SUITES += ('desktop-draft-delete-baseline',)
 MEASUREMENT_SUITES['rounds-tags-scale'] = 'rounds-tags.html?scale=1'
 MEASUREMENT_SUITES['view-tags-scale-3000'] = 'view-tags.html?scale=3000'
 SUITES += ('phone-first-dictated-send',)
@@ -129,6 +132,7 @@ CDP_SUITES += ('phone-draft-storage-mirror-busy',)
 CDP_SUITES += tuple(f'phone-draft-storage-{case}' for case in ('leg9-ack-cleanup', 'leg9-retry', 'leg9-edited', 'leg9-save-failure'))
 CDP_SUITES += ('rounds-tags', 'rounds-list')
 CDP_SUITES += ('view-tags',)
+CDP_SUITES += ('desktop-draft-delete', 'desktop-draft-delete-baseline')
 CDP_SUITES += ('u25-p55-piece-check',)
 CDP_SUITES += ('phone-glare',)
 # Item-stars needs real frames for native note visibility and phone keyboard focus delivery; its assertions and waits stay unchanged.

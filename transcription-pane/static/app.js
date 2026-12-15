@@ -4703,7 +4703,7 @@ function wireNeonLoginChip() {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The desktop main drafts controls recovery and shortcuts surround shared core Reply. The header keeps plain Neon login copy plus its existing cached quota glow; its unchanged count-button slot reads Neon and Claude concurrently only on click, with independent results in one popover and stale replies rejected. Neon groups live execution ids with unidentified processes separate; raw process count alone decides sign-in. Claude reads the host's open inventory. Failures show unavailable, never zero. Reply keeps its Programs lookup and owns shortcuts while open; Manager delivery uses its retained-id adapter. Only non-Manager OpenCode transfers use the legacy owner; main RA&S and dictation stay unchanged.,
+//   comment=The desktop main drafts controls recovery and shortcuts surround shared core Reply. The legacy store reads actual per-draft Refine jobs so storage sync preserves real work but not an orphaned mark. The header keeps Neon login copy its cached quota glow and independent on-click Neon and Claude counts with stale replies rejected. Reply keeps its Programs lookup and shortcuts while open; Manager delivery uses its retained-id adapter. Only non-Manager OpenCode transfers use the legacy owner; main RA&S and dictation stay unchanged.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -4711,7 +4711,7 @@ function wire() {
   // The drafts: the old single draft becomes the first (yellow) one; the box shows the active draft as it was left.
   if (globalThis.opcDrafts && typeof document.createElement === 'function' && $('drafts')) {
     try {
-      drafts = opcDrafts.create({prefix: 'pane_drafts_v1', page: state.pageEpoch});
+      drafts = opcDrafts.create({prefix: 'pane_drafts_v1', page: state.pageEpoch, isRefining: id => jobs.has(id)});
       const d = drafts.load(box.value); shownDraft = d.id;
       if (box.value !== d.text) { box.value = d.text; draftChanged(); saveDraft(); }
       opcDrafts.mount($('drafts'), drafts, {pick: switchDraft, add: () => switchDraft(null), act: (kind, id) => void draftAction(kind, id)});

@@ -37,11 +37,11 @@
   //   id=opc-pane@createDrafts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Per-device main drafts over the shared immutable edit owner: current words and one Undo or parked alternate per draft. A verified successor retires only its own superseded revisions; exact journal snapshots and foreign lines stay. Legacy piled-up originals first transfer their longest words to the existing recovery holder. Load claims exact own versions without republishing and keeps the strip usable when only its index cannot save. sent keeps its boolean contract and can name on a probe which failure kept acknowledged words (changed/witness vs hand-off/read/removal/retained cleanup failures). Foreign adoption source identities exact receipt settlement recording holds colours one deleted entry and independent background jobs retain their existing owners. A recording's hold ends only when no recording writes there; an empty pill it leaves outside the box then vanishes like any left empty draft.,
+  //   comment=Per-device main drafts over the shared immutable edit owner: current words and one Undo or parked alternate per draft. Verified successors retire their own superseded revisions; exact journal snapshots and independent foreign words stay. Load claims own versions without republishing and repairs orphaned Refine marks on reload and storage sync. Sync respects a removed durable draft instead of rewriting an idle tab's copy; actual local Refine jobs recording holds and unsaved words keep their owner. Delete ends identical copies of the same draft id without treating similar words as a draft identity. Legacy originals recovery receipt settlement colours and the one deleted slot retain their existing owners.,
   // ]
   function create({ prefix, storage = root.localStorage, page = 'page', now = () => Date.now(), tabId = null,
     random = () => root.crypto.randomUUID(), later = (fn, ms) => root.setTimeout(fn, ms),
-    recoverOriginals = null, onStorageError = () => {} } = {}) {
+    recoverOriginals = null, onStorageError = () => {}, isRefining = () => false } = {}) {
     const INDEX = prefix, ITEM = prefix + ':';
     const drafts = new Map(), live = new Map();  // id -> record; id -> {mark, note} for this page only
     const spokenFor = new Set();  // ids a recording began on (Leg 18): not empty for a sweep while its words are in flight
@@ -143,13 +143,20 @@
       return acknowledgedPast(d.id, parsed);
     }
     // Own line, or the displayed foreign line, plus any source line adoption recorded. Never a later write.
-    function settlementLine(d, id) {
+    function settlementLine(d, id, duplicates = false) {
       const own = d.owner === ownerId() && d.recordId && !d.adoptedFrom;
       const base = own ? ownLine(id) : foreignDisplayedLine(d);
       const extra = sourceVersions(rememberedLines(d, parseRecord(d.witness || (d.adoptedFrom && d.adoptedFrom.witness))));
       const seen = new Set();
       const line = [];
-      for (const entry of [...base, ...extra]) {
+      // A deliberate Delete also ends another owner's exact copy, not its independently changed words.
+      // A Send receipt still settles only the versions its witness names.
+      const copies = duplicates ? edits().read({ includeResolved: true }).filter(entry =>
+        entry.record.targetKind === 'main' && entry.record.key === (parseRecord(d.witness)?.key || id) &&
+        entry.record.text === d.text && (entry.record.original ?? null) === (d.alt?.kind === 'original' ? d.alt.text : null) &&
+        (entry.record.parked ?? null) === (d.alt?.kind === 'refined' ? d.alt.text : null))
+        .flatMap(entry => acknowledgedPast(id, entry.record)) : [];
+      for (const entry of [...base, ...extra, ...copies]) {
         if (!entry || !entry.witness || seen.has(entry.witness.key)) continue;
         seen.add(entry.witness.key);
         line.push(entry);
@@ -457,6 +464,11 @@
       order = [...new Set([...listed, ...orphans])];
       deleted = index?.deleted && typeof index.deleted.text === 'string' ? index.deleted : null;
       active = drafts.has(index?.active) ? index.active : order[order.length - 1] || null;
+      // A stored mark is not a running job. Read-only sync must repair it too, without rewriting a foreign line.
+      for (const d of drafts.values()) if (d.mark === 'refining' && !isRefining(d.id)) {
+        d.mark = 'failed'; d.note = 'Its Refine did not finish (a reload or a closed tab cut it off); the text is kept.';
+        if (writing && !foreignShown(d)) { try { persist(d); } catch (_) {} }
+      }
       if (!writing) return api.active();
       // Two drafts on one colour (two tabs created at once): the later one moves to a free colour.
       const seen = new Set();
@@ -468,10 +480,6 @@
           if (c >= 0) { d.color = c; if (!foreignShown(d)) { try { persist(d); } catch (_) {} } }
         }
         seen.add(d.color);
-      }
-      for (const d of drafts.values()) if (d.mark === 'refining') {
-        d.mark = 'failed'; d.note = 'Its Refine did not finish (a reload or a closed tab cut it off); the text is kept.';
-        if (!foreignShown(d)) { try { persist(d); } catch (_) {} }
       }
       if (!drafts.size) { const d = make(String(legacyText || ''), freeColor(), null, true); active = d.id; }
       else if (writing && legacyText && ![...drafts.values()].some(d => d.text === legacyText)) {
@@ -592,7 +600,7 @@
       // not stick keeps every version.
       remove(id, { keep = true, release } = {}) {
         const d = drafts.get(id); if (!d) return null;
-        const line = settlementLine(d, id);
+        const line = settlementLine(d, id, true);
         const older = line.filter(entry => !d.witness || entry.witness.key !== d.witness.key);
         if (unreadableVersion()) throw new Error('browser storage would not delete the draft');
         if (older.length) {
@@ -758,19 +766,24 @@
         later(() => { drafts.delete(id); live.delete(id); order = order.filter(x => x !== id); try { persistIndex(); } catch (_) {} changed('remove'); }, SENT_MS);
         return true;
       },
-      // Another tab of this page changed a draft or the index: take its drafts, never the box's own active draft text.
+      // A durable draft another tab removed stays removed, even if an idle tab showed it. Only real local work
+      // or a failed save keeps absent words; a persisted refining mark is not that work.
       sync(event) {
         if (event && event.key !== null && event.key !== INDEX && !event.key?.startsWith(ITEM)) return false;
         const keepActive = active, mine = drafts.get(active) ? { ...drafts.get(active) } : null, ghosts = [...live];
+        const working = api.list().filter(d => isRefining(d.id) || spokenFor.has(d.id) || d.memoryOnly || live.get(d.id)?.mark === 'sending');
         load('', { write: false });
-        if (mine && (!drafts.has(keepActive) ? mine.text.trim() : drafts.get(keepActive).text !== mine.text)) {
-          // The draft in this tab's box stays this tab's: saved again if the other tab sent or deleted it while it held
-          // text here; if both tabs edited it, this tab keeps its text and the next edit's save decides (the last writer
-          // wins, as the one draft always did), with nothing written back from here meanwhile.
-          if (!drafts.has(keepActive)) { order.push(keepActive); drafts.set(keepActive, mine); try { persist(mine); } catch (_) {} }
-          else drafts.set(keepActive, mine);
+        for (const d of working) {
+          const absent = !drafts.has(d.id);
+          if (absent) order.push(d.id);
+          drafts.set(d.id, d);
+          if (absent) { try { persist(d); } catch (_) {} }
         }
+        // A still-stored active version keeps its own words through a concurrent edit, without publishing.
+        if (mine?.witness && drafts.has(keepActive) && drafts.get(keepActive).text !== mine.text &&
+          read(mine.witness.key) === mine.witness.value) drafts.set(keepActive, mine);
         if (drafts.has(keepActive)) active = keepActive;
+        if (!drafts.has(active)) { const d = api.list().find(empty) || make('', freeColor(), null, true); active = d.id; }
         for (const [id, mark] of ghosts) if (drafts.has(id) || mark.mark === 'sent') live.set(id, mark);
         changed('sync');
         return true;
