@@ -50,7 +50,7 @@ def _engine_path():
     return default_path()
 
 
-def _ensure_store(*, cards: bool = False, marks: bool = True) -> None:
+def _ensure_store(*, cards: bool = False, marks: bool = True, desk: bool = False) -> None:
     from engine.mark import schema as mark_schema
     from engine.purge import schema as purge_schema
     from engine.state import schema as state_schema
@@ -62,9 +62,13 @@ def _ensure_store(*, cards: bool = False, marks: bool = True) -> None:
         if marks:
             mark_schema.ensure(store)
         if cards:
-            from engine.prog import cards as card_schema
+            from engine import prog as prog_schema
 
-            card_schema.ensure(store)
+            prog_schema.ensure(store)
+        if desk:
+            from engine.desk import schema as desk_schema
+
+            desk_schema.ensure(store)
 
 
 def _write_state(sql: str, args: tuple = ()) -> None:
@@ -72,6 +76,14 @@ def _write_state(sql: str, args: tuple = ()) -> None:
 
     with Store.open(_engine_path()) as store:
         with store.write("state") as tx:
+            tx.execute(sql, args)
+
+
+def _write_prog(sql: str, args: tuple = ()) -> None:
+    from engine.store import Store
+
+    with Store.open(_engine_path()) as store:
+        with store.write("prog") as tx:
             tx.execute(sql, args)
 
 
@@ -240,7 +252,7 @@ def test_v2_tag_filter_is_the_one_shared_transcription_pane_core(tmp_path, monke
     assert v2server.dispatch(handler, "/v2/tag-filter.js", "") is True
     kind, code, body, ctype, _cache = handler.answer
     assert kind == "bytes" and code == 200 and b"export function match" in body
-    assert ctype.startswith("application/javascript")
+    assert ctype in ("text/javascript; charset=utf-8", "application/javascript; charset=utf-8")
 
 
 def test_v2_asset_never_escapes_the_static_folder():
@@ -262,14 +274,22 @@ def test_marks_read_room_and_write_markstore(tmp_path):
     assert v2server.dispatch(handler, "/api/v2/marks", "") is True
     kind, code, payload = handler.answer
     assert kind == "json" and code == 200 and payload["active"] is True
+    assert payload["marks"]["sessions"][CLAUDE_SID]["starred"] is True
+    assert "session_marks" not in payload
+
+    turn_handler = FakeHandler("POST", {"subject": f"turn:{CLAUDE_SID}@msg_1", "kind": "read", "action": "set", "value": True})
+    assert v2server.dispatch(turn_handler, "/api/v2/marks", "") is True
+    kind, code, payload = turn_handler.answer
+    assert kind == "json" and code == 200 and payload["value"] is True
     assert payload["session_marks"]["session_id"] == CLAUDE_SID
+    assert payload["session_marks"]["turns"][f"turn:{CLAUDE_SID}@msg_1"]["read"] is True
 
     read = FakeHandler()
     assert v2server.dispatch(read, "/api/v2/marks", f"session={CLAUDE_SID}") is True
     _kind, code, payload = read.answer
     assert code == 200 and payload["available"] is True
     assert payload["session"]["starred"] is True
-    assert payload["turns"] == {}
+    assert payload["turns"][f"turn:{CLAUDE_SID}@msg_1"]["read"] is True
 
     global_read = FakeHandler()
     assert v2server.dispatch(global_read, "/api/v2/marks", "") is True
@@ -309,8 +329,8 @@ def test_programs_payload_lists_open_sessions_and_program_marks(tmp_path):
     _write_state("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, program, "
                  "started_at) VALUES (?, 'claude', 'worker', 0, 0, 0, '[ap:ABC123]', ?)",
                  (CLAUDE_SID, 1_800_000_000.0))
-    _write_state("INSERT INTO prog_cards (program, purpose_text, updated_at, version) "
-                 "VALUES ('[ap:ABC123]', 'the purpose', 1800000000.0, 1)")
+    _write_prog("INSERT INTO prog_cards (program, purpose_text, updated_at, version) "
+                "VALUES ('[ap:ABC123]', 'the purpose', 1800000000.0, 1)")
 
     store = marks_bridge._open_mark_store(marks_bridge.USE_DEFAULT_ENGINE_DB)
     try:
@@ -503,7 +523,13 @@ def test_docket_decision_reads_the_c7_archive_labelled_historical(tmp_path):
 
 
 def test_desk_ruling_missing_answers_not_found(tmp_path):
-    _ensure_store()
+    _ensure_store(desk=False)
+    with _room() as room:
+        with pytest.raises(marks_bridge.MarkBridgeError) as missing_schema:
+            reader.decision_payload(room, "DR-20261215-149")
+    assert missing_schema.value.code == 503
+
+    _ensure_store(desk=True)
     with _room() as room:
         with pytest.raises(marks_bridge.MarkBridgeError) as failure:
             reader.decision_payload(room, "DR-20261215-149")
