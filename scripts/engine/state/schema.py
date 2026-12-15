@@ -1,0 +1,189 @@
+"""Core first-class state DDL for Destination 2 (`programs`, `sessions`, `messages`, `cutover`).
+
+Creates ONLY the four core tables (3 core domain tables + one-row `cutover`, 95 core fact columns +
+structural `cutover.id`), closed-set/form CHECK constraints, and 18 core secondary indexes (9 `sessions`
++ 9 `messages`) settled on locked `packet-d33` rev 33 (`[ap:ZOOST3]`, §12.3 line 85, §2.1, §3.1, §5.1,
+§8) and P2's scoped LOCK `[ap:2ESIGD]` (B1-B6, B3 reconciliation). Zero silent defaults, zero foreign
+keys, zero triggers, zero piece-owned columns/tables/indexes, and zero `records` table (§4 lines 3, 13,
+21 held OPEN for Dan `[ap:4O92RO]`). No production caller invokes `ensure(store)` at P2.
+"""
+from __future__ import annotations
+
+from ..store import Store
+
+SCHEMA_NAME: str = "state"
+
+# @beacon[
+#   id=engine.state.schema@STATE_SCHEMA,
+#   slice_labels=opc-data-map,opc-stores,
+#   kind=ast,
+#   comment=Core-only 4-table DDL (programs 21, sessions 41, messages 31, cutover 2+1; 95 fact cols + structural cutover.id; 4 PKs + 9+9 core indexes; zero defaults, no piece columns/tables/indexes, no records table).,
+# ]
+STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
+    (
+        """CREATE TABLE IF NOT EXISTS programs (
+            id TEXT PRIMARY KEY NOT NULL,
+            kind TEXT CHECK (kind IS NULL OR kind IN ('full', 'quick')),
+            title TEXT,
+            started_at REAL,
+            started_by TEXT,
+            excluded_families TEXT,
+            paused_until TEXT,
+            stance TEXT CHECK (stance IS NULL OR stance IN ('done', 'halted', 'waiting')),
+            stance_note TEXT,
+            stance_until REAL,
+            stance_at REAL,
+            stance_by TEXT,
+            lifecycle TEXT CHECK (lifecycle IS NULL OR lifecycle IN ('open', 'sealed')),
+            sealed_at REAL,
+            sealed_by TEXT,
+            pause_why TEXT,
+            pause_ref TEXT,
+            notes_ap TEXT,
+            skyview TEXT,
+            brief TEXT,
+            project_map TEXT
+        )""",
+        """CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY NOT NULL,
+            engine TEXT NOT NULL CHECK (engine IN ('claude', 'opencode', 'antigravity')),
+            program TEXT,
+            socket TEXT,
+            parent TEXT,
+            role TEXT NOT NULL,
+            model TEXT,
+            requested_model TEXT,
+            requested_ladder TEXT,
+            requested_rung TEXT,
+            generation INTEGER,
+            pid INTEGER,
+            pid_start INTEGER,
+            boot_id TEXT,
+            binding_sha256 TEXT,
+            spool TEXT,
+            read_offset INTEGER,
+            seat TEXT CHECK (
+                seat IS NULL
+                OR seat IN ('role:primary', 'role:inbox', 'role:desk', 'role:allocator')
+                OR (
+                    substr(seat, 1, 12) = 'program:[ap:'
+                    AND substr(seat, -1) = ']'
+                    AND length(seat) > 13
+                    AND instr(substr(seat, 13, length(seat) - 13), ']') = 0
+                    AND instr(substr(seat, 13, length(seat) - 13), ' ') = 0
+                )
+            ),
+            seat_number INTEGER,
+            holds_seat INTEGER NOT NULL CHECK (holds_seat IN (0, 1)),
+            seat_input INTEGER,
+            covered_seq INTEGER NOT NULL,
+            stop_kind TEXT CHECK (
+                stop_kind IS NULL OR stop_kind IN ('done', 'partial', 'failed', 'halted', 'waiting', 'handoff')
+            ),
+            stopped_at REAL,
+            context_tokens INTEGER,
+            context_window INTEGER,
+            context_at REAL,
+            started_at REAL,
+            started_by_job TEXT,
+            close_requested_at REAL,
+            close_requested_by TEXT,
+            engine_session_id TEXT,
+            program_kind TEXT CHECK (program_kind IS NULL OR program_kind IN ('program', 'freestanding')),
+            transcript_path TEXT,
+            run_dir TEXT,
+            run_scope TEXT,
+            drained_generation INTEGER,
+            close_on_done INTEGER NOT NULL CHECK (close_on_done IN (0, 1)),
+            label TEXT,
+            excluded_families TEXT,
+            prompt_source TEXT
+        )""",
+        """CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY,
+            key TEXT NOT NULL,
+            kind TEXT NOT NULL CHECK (kind IN ('steer', 'ask', 'answer', 'ring', 'notice', 'carry')),
+            sender TEXT,
+            "to" TEXT NOT NULL,
+            body TEXT,
+            record TEXT,
+            reply_to INTEGER,
+            supersedes INTEGER,
+            carry_of INTEGER,
+            wake TEXT NOT NULL CHECK (
+                wake = 'now'
+                OR (substr(wake, 1, 3) = 'at:' AND length(trim(substr(wake, 4))) > 0)
+                OR (substr(wake, 1, 8) = 'covered:' AND length(trim(substr(wake, 9))) > 0)
+                OR (substr(wake, 1, 5) = 'gone:' AND length(trim(substr(wake, 6))) > 0)
+            ),
+            delivery TEXT NOT NULL CHECK (delivery IN ('steer', 'queue')),
+            created_at REAL NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('waiting', 'passing', 'passed', 'not known', 'returned')),
+            passed_to TEXT,
+            native_id TEXT,
+            generation INTEGER,
+            claim_pid INTEGER,
+            claim_start INTEGER,
+            claim_boot TEXT,
+            claims INTEGER NOT NULL,
+            rang_on TEXT CHECK (
+                rang_on IS NULL OR rang_on IN (
+                    'gone', 'closed', 'returned', 'time',
+                    'covered:done', 'covered:partial', 'covered:failed',
+                    'covered:halted', 'covered:waiting', 'covered:handoff'
+                )
+            ),
+            marked_at REAL,
+            passed_at REAL,
+            passed_seq INTEGER,
+            replied_at REAL,
+            reply_error TEXT,
+            refused_at REAL,
+            refused_why TEXT,
+            returned_why TEXT CHECK (
+                returned_why IS NULL
+                OR returned_why IN ('sealed', 'session_closed', 'superseded', 'dropped', 'covered', 'retired')
+            ),
+            body_dropped_at REAL
+        )""",
+        """CREATE TABLE IF NOT EXISTS cutover (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            boot_id TEXT NOT NULL,
+            recorded_at REAL NOT NULL
+        )""",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_key ON messages(key)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_passing_passed_to ON messages(passed_to) WHERE state = 'passing'",
+        "CREATE INDEX IF NOT EXISTS idx_messages_supersedes ON messages(supersedes)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_state ON messages(state)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_carry_of ON messages(carry_of)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_passed_to_state ON messages(passed_to, state)",
+        "CREATE INDEX IF NOT EXISTS idx_messages_owes_work ON messages(passed_to, passed_seq) WHERE state = 'passed' AND (sender IS NULL OR sender != 'job:oc-base-warm')",
+        'CREATE INDEX IF NOT EXISTS idx_messages_to_state_id ON messages("to", state, id)',
+        "CREATE INDEX IF NOT EXISTS idx_messages_drop_body ON messages(id) WHERE body IS NOT NULL AND state IN ('passed', 'returned')",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_seat_held ON sessions(seat) WHERE holds_seat = 1",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_seat_seat_number ON sessions(seat, seat_number) WHERE seat IS NOT NULL",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_engine_session_id ON sessions(engine_session_id)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_open_engine_role ON sessions(engine, role) WHERE close_requested_at IS NULL",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_open_parent_role ON sessions(parent, role) WHERE close_requested_at IS NULL",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_socket ON sessions(socket)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_program ON sessions(program)",
+        "CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_open_label ON sessions(label) WHERE close_requested_at IS NULL",
+    ),
+)
+
+
+# @beacon[
+#   id=engine.state.schema@ensure,
+#   slice_labels=opc-data-map,opc-stores,
+#   kind=ast,
+#   comment=Applies STATE_SCHEMA through Store.schema('state', ...) raising writer/reader floors to len(STATE_SCHEMA) (1) atomically inside one state transaction; no production caller at P2.,
+# ]
+def ensure(store: Store) -> int:
+    """Install the core `state` schema and raise its writer/reader floors to `len(STATE_SCHEMA)`."""
+    return store.schema(
+        SCHEMA_NAME,
+        STATE_SCHEMA,
+        min_writer_version=len(STATE_SCHEMA),
+        min_reader_version=len(STATE_SCHEMA),
+    )

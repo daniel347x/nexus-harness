@@ -42,7 +42,7 @@ ALLOWED_MODULE_PAIRS: frozenset[tuple[str, str]] = frozenset({
     ("alloc", "state"),
 })
 _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
-    "state": frozenset({"programs", "sessions", "messages"}),
+    "state": frozenset({"programs", "sessions", "messages", "cutover"}),
     "warm": frozenset({"warm_bases"}),
     "seats": frozenset({"seats_fork_reports", "seats_fork_programs"}),
 }
@@ -51,11 +51,12 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
 #   id=engine-store@SCHEMA_CODE_VERSIONS,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with no lazy import and no default 0; any unlisted name in engine_schema raises StoreError at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
+#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with "state": (1, "kept") listed (12 kept + 21 retired), no lazy import and no default 0; preserves StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
 # ]
 SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
-    # Kept schemas at P1 (11 literal entries; state arrives with 2a's DDL, login arrives later)
+    # Kept schemas at P2 (12 literal entries; state present, login arrives later)
     "engine": (10, "kept"),
+    "state": (1, "kept"),
     "seats.forks": (1, "kept"),
     "desk": (3, "kept"),
     "alloc": (3, "kept"),
@@ -397,7 +398,7 @@ def _is_unadmitted_git_checkout() -> bool:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=One SQLite store (I-1 + F1) across MODULES (engine, state, seats, desk, alloc, mark, prog, relay, warm) with exact-table authorization for state/warm/seats and prefix authorization for the rest, single-module or static pair writes (desk+state, alloc+state), F1 live-store refusals before any mkdir/connect/schema, static literal SCHEMA_CODE_VERSIONS (unknown schema name raises StoreError unconditionally), breaking ENGINE_SCHEMA step 10 (floors 10/10, drops cut engine tables, reads no restore marker), and B2 transaction-interior writer floor checks inside outermost BEGIN IMMEDIATE.,
+#   comment=One SQLite store (I-1 + F1) across MODULES (engine, state, seats, desk, alloc, mark, prog, relay, warm) with exact-table authorization for state ({programs, sessions, messages, cutover})/warm/seats and prefix authorization for the rest, single-module or static pair writes (desk+state, alloc+state), F1 live-store refusals before any mkdir/connect/schema, static literal SCHEMA_CODE_VERSIONS admitting "state" as "kept" (12 kept + 21 retired; unknown schema name raises StoreError unconditionally), breaking ENGINE_SCHEMA step 10 (floors 10/10, drops cut engine tables, reads no restore marker), and B2 transaction-interior writer floor checks inside outermost BEGIN IMMEDIATE.,
 # ]
 class Store:
     """One engine store: one SQLite connection enforcing I-1's module/pair authority, static literal schema floors,

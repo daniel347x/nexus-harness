@@ -13,10 +13,12 @@ import time
 
 import pytest
 
+from engine.alloc.schema import SCHEMA as ALLOC_SCHEMA
 from engine.desk.schema import DESK_SCHEMA
 from engine.mark.schema import SCHEMA as MARK_SCHEMA
 from engine.relay.schema import RELAY_SCHEMA
 from engine.seats.forks import FORKS_SCHEMA
+from engine.state.schema import ensure as ensure_state
 import engine.store as engine_store
 from engine.store import (
     ALLOWED_MODULE_PAIRS,
@@ -385,8 +387,8 @@ def test_unknown_schema_name_refused(tmp_path):
 def test_retired_names_admitted_until_cutover(tmp_path):
     retired_entries = {name: ver for name, (ver, status) in SCHEMA_CODE_VERSIONS.items() if status == "retired"}
     assert len(retired_entries) == 21
-    # B4 exclusions: no desk.w4e_fixture, no mark.w4e_fixture, no state, no login at P1.
-    for excluded in ("desk.w4e_fixture", "mark.w4e_fixture", "state", "login"):
+    # B4 exclusions: no desk.w4e_fixture, no mark.w4e_fixture, no login (state admitted at P2).
+    for excluded in ("desk.w4e_fixture", "mark.w4e_fixture", "login"):
         assert excluded not in SCHEMA_CODE_VERSIONS
 
     path = tmp_path / "retired.sqlite3"
@@ -423,6 +425,7 @@ def test_retired_names_admitted_until_cutover(tmp_path):
 def test_kept_schema_steps_name_no_baton_table():
     kept_on_branch = {
         "engine": ("engine.store", "ENGINE_SCHEMA"),
+        "state": ("engine.state.schema", "STATE_SCHEMA"),
         "seats.forks": ("engine.seats.forks", "FORKS_SCHEMA"),
         "desk": ("engine.desk.schema", "DESK_SCHEMA"),
         "alloc": ("engine.alloc.schema", "SCHEMA"),
@@ -524,3 +527,117 @@ def test_open_refuses_live_store_from_checkout():
 def test_open_refuses_mnt_path():
     with pytest.raises(StoreError, match="never under /mnt/"):
         Store.open("/mnt/c/tmp/p1-f1-never-created/engine.sqlite3")
+
+
+def test_two_static_pairs_admitted_any_other_set_refused():
+    store = Store.memory()
+    try:
+        assert ensure_state(store) == 1
+        assert store.schema("desk", DESK_SCHEMA) == 3
+        assert store.schema("alloc", ALLOC_SCHEMA) == 3
+        assert store.schema("mark", MARK_SCHEMA) == 2
+
+        # 1. ("desk", "state") writes desk_counters + messages atomically, admits subset nesting,
+        #    and refuses mark_meta with WriteRefused rolling back both tables.
+        with store.write(("desk", "state")) as tx:
+            tx.execute("INSERT INTO desk_counters(key, value, updated_at_ms) VALUES ('pair-d', 1, 1000)")
+            tx.execute(
+                'INSERT INTO messages(key, kind, "to", wake, delivery, created_at, state, claims) '
+                "VALUES ('m-desk-1', 'steer', 'cc-1', 'now', 'steer', 1.0, 'waiting', 0)"
+            )
+            with store.write("desk") as inner_desk:
+                inner_desk.execute("INSERT INTO desk_counters(key, value, updated_at_ms) VALUES ('pair-d2', 2, 1001)")
+            with store.write("state") as inner_state:
+                inner_state.execute(
+                    'INSERT INTO messages(key, kind, "to", wake, delivery, created_at, state, claims) '
+                    "VALUES ('m-desk-2', 'steer', 'cc-1', 'now', 'steer', 2.0, 'waiting', 0)"
+                )
+        assert sorted(r["key"] for r in store.read("SELECT key FROM desk_counters")) == ["pair-d", "pair-d2"]
+        assert sorted(r["key"] for r in store.read("SELECT key FROM messages")) == ["m-desk-1", "m-desk-2"]
+
+        with pytest.raises(WriteRefused):
+            with store.write(("desk", "state")) as tx:
+                tx.execute("INSERT INTO desk_counters(key, value, updated_at_ms) VALUES ('pair-d-rb', 9, 1002)")
+                tx.execute(
+                    'INSERT INTO messages(key, kind, "to", wake, delivery, created_at, state, claims) '
+                    "VALUES ('m-desk-rb', 'steer', 'cc-1', 'now', 'steer', 3.0, 'waiting', 0)"
+                )
+                tx.execute("INSERT INTO mark_meta(key, value, updated_at) VALUES ('bad', '1', 1.0)")
+        assert store.read("SELECT * FROM desk_counters WHERE key='pair-d-rb'") == []
+        assert store.read("SELECT * FROM messages WHERE key='m-desk-rb'") == []
+        assert store.read("SELECT * FROM mark_meta") == []
+
+        # 2. ("alloc", "state") writes alloc_program_policy + messages atomically, admits subset nesting,
+        #    and refuses mark_meta with WriteRefused rolling back both tables.
+        with store.write(("alloc", "state")) as tx:
+            tx.execute(
+                "INSERT INTO alloc_program_policy(program, source, updated_by, updated_at) "
+                "VALUES ('[ap:PAIR01]', 'seed', 'cc-1', 1.0)"
+            )
+            tx.execute(
+                'INSERT INTO messages(key, kind, "to", wake, delivery, created_at, state, claims) '
+                "VALUES ('m-alloc-1', 'steer', 'cc-1', 'now', 'steer', 4.0, 'waiting', 0)"
+            )
+            with store.write("alloc") as inner_alloc:
+                inner_alloc.execute(
+                    "INSERT INTO alloc_program_policy(program, source, updated_by, updated_at) "
+                    "VALUES ('[ap:PAIR02]', 'seed', 'cc-1', 2.0)"
+                )
+            with store.write("state") as inner_state:
+                inner_state.execute(
+                    'INSERT INTO messages(key, kind, "to", wake, delivery, created_at, state, claims) '
+                    "VALUES ('m-alloc-2', 'steer', 'cc-1', 'now', 'steer', 5.0, 'waiting', 0)"
+                )
+        assert sorted(r["program"] for r in store.read("SELECT program FROM alloc_program_policy")) == [
+            "[ap:PAIR01]",
+            "[ap:PAIR02]",
+        ]
+        assert sorted(
+            r["key"] for r in store.read("SELECT key FROM messages WHERE key LIKE 'm-alloc-%'")
+        ) == ["m-alloc-1", "m-alloc-2"]
+
+        with pytest.raises(WriteRefused):
+            with store.write(("alloc", "state")) as tx:
+                tx.execute(
+                    "INSERT INTO alloc_program_policy(program, source, updated_by, updated_at) "
+                    "VALUES ('[ap:PAIRRB]', 'seed', 'cc-1', 3.0)"
+                )
+                tx.execute(
+                    'INSERT INTO messages(key, kind, "to", wake, delivery, created_at, state, claims) '
+                    "VALUES ('m-alloc-rb', 'steer', 'cc-1', 'now', 'steer', 6.0, 'waiting', 0)"
+                )
+                tx.execute("INSERT INTO mark_meta(key, value, updated_at) VALUES ('bad', '1', 1.0)")
+        assert store.read("SELECT * FROM alloc_program_policy WHERE program='[ap:PAIRRB]'") == []
+        assert store.read("SELECT * FROM messages WHERE key='m-alloc-rb'") == []
+        assert store.read("SELECT * FROM mark_meta") == []
+
+        # 3. Every other module set raises StoreError naming the rejected value BEFORE BEGIN IMMEDIATE.
+        trace: list[str] = []
+        store.db.set_trace_callback(trace.append)
+        try:
+            rejected = [
+                ("state", "desk"),
+                ("state", "alloc"),
+                ("desk", "alloc"),
+                ("desk", "mark"),
+                ("mark", "state"),
+                ("prog", "state"),
+                ("desk", "state", "alloc"),
+                ["desk", "state"],
+                {"desk", "state"},
+                ("desk", "desk"),
+                ("state", "state"),
+                ("unlisted", "state"),
+                "unlisted",
+            ]
+            for bad in rejected:
+                with pytest.raises(StoreError) as exc_info:
+                    with store.write(bad):
+                        pass
+                assert repr(bad) in str(exc_info.value) or str(bad) in str(exc_info.value)
+                assert not store.db.in_transaction
+            assert trace == []
+        finally:
+            store.db.set_trace_callback(None)
+    finally:
+        store.close()
