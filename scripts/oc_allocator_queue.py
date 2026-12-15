@@ -22,9 +22,17 @@ from pathlib import Path
 
 import yaml
 
-from oc_allocator_compile import care_value
-from oc_common import WorkflowyHTTP, prose_flag
+from oc_allocator_compile import care_value, prose_flag
 from oc_posture import QUEUE_PAGE, iso, parse_moment
+
+WorkflowyHTTP = None
+
+
+def _workflowy_http_cls():
+    if WorkflowyHTTP is not None:
+        return WorkflowyHTTP
+    from oc_common import WorkflowyHTTP as _cls
+    return _cls
 
 AP_HANDLE = re.compile(r"^(?:program:)?\[ap:[A-Za-z0-9]+\]$", re.I)
 CLASSES = ("critical", "important", "background")
@@ -38,57 +46,6 @@ def warn(text):
 def _clip(text, limit: int) -> str:
     clean = " ".join(str(text or "").split())
     return clean if len(clean) <= limit else clean[: max(limit - 1, 1)].rstrip() + "…"
-
-
-def _alloc_table(store, table) -> bool:
-    """Whether one store holds a table."""
-    return bool(store.read("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)))
-
-
-def _calling_conductor_session(room):
-    """The calling Conductor's session when this process is one, else None (Dan, Manager, worker, helper)."""
-    try:
-        from engine.meta import calling_session
-        sid = calling_session()
-    except Exception:  # noqa: BLE001 — an unreadable environment names no session
-        sid = None
-    if not sid:
-        return None
-    try:
-        answer = room.me(index_only=True)
-        data = (answer or {}).get("data") if isinstance(answer, dict) else None
-        if isinstance(data, dict):
-            if data.get("role") in ("primary", "inbox", "manager", "allocator"):
-                return None   # a standing Manager/Allocator role is never fenced as a Conductor
-            if {data.get("role"), data.get("lifetime_class"), data.get("kind")} & {"conductor", "conductor_fork"}:
-                return str(data.get("session") or sid)
-    except Exception:  # noqa: BLE001 — an unindexed session falls through to the tables
-        pass
-    return _conductor_session_from_tables(room.store, sid)
-
-
-def _conductor_session_from_tables(store, sid):
-    """The tables' own answer for a session the index does not carry; a standing role is never fenced."""
-    try:
-        if _alloc_table(store, "seats_tenures"):
-            columns = {row["name"] for row in store.read("PRAGMA table_info(seats_tenures)")}
-            if store.read("SELECT 1 FROM seats_tenures WHERE session=? AND ended_at IS NULL "
-                          "AND role IN ('primary','inbox','allocator') LIMIT 1", (sid,)):
-                return None
-            if "scope" in columns:
-                if store.read("SELECT 1 FROM seats_tenures WHERE role='conductor' AND session=? LIMIT 1", (sid,)):
-                    return sid
-            elif store.read("SELECT 1 FROM seats_tenures WHERE role LIKE '[ap:%' AND session=? LIMIT 1", (sid,)):
-                return sid
-        if _alloc_table(store, "meta_programs") and store.read(
-                "SELECT 1 FROM meta_programs WHERE conductor=? LIMIT 1", (sid,)):
-            return sid
-        if _alloc_table(store, "meta_tenures") and store.read(
-                "SELECT 1 FROM meta_tenures WHERE session=? LIMIT 1", (sid,)):
-            return sid
-    except Exception:  # noqa: BLE001 — an unreadable table names no Conductor
-        return None
-    return None
 
 
 # ----------------------------------------------------------------------------- the typed store
@@ -195,28 +152,61 @@ def _release_parts(release, active):
     raise ValueError(f"unknown --release value: {release!r}")
 
 
+def _room_queue_snapshot(room) -> dict:
+    """Build the mirror snapshot strictly from Room answers (never Store.reader)."""
+    queue_rows = _items(room.allocator_queue(include_removed=False))
+    holds = _items(room.allocator_holds(active_only=True))
+    spikes = _items(room.allocator_spikes(active_only=False))
+    blockers = {
+        row["hold_id"]: list(row.get("blockers") or ())
+        for row in holds
+        if row.get("hold_id")
+    }
+    spike_programs = {
+        row["spike_id"]: list(row.get("programs") or ())
+        for row in spikes
+        if row.get("spike_id")
+    }
+    spike_families = {
+        row["spike_id"]: list(row.get("families") or ())
+        for row in spikes
+        if row.get("spike_id")
+    }
+    return {
+        "queue": queue_rows,
+        "holds": holds,
+        "blockers": blockers,
+        "spikes": spikes,
+        "spike_programs": spike_programs,
+        "spike_families": spike_families,
+    }
+
+
 async def _mirror(wf, page) -> dict | None:
-    """Publish the committed queue page strictly after the commit, from a fresh read-only store."""
+    """Publish the committed queue page strictly after the commit, reading only through Room."""
     if wf is None:
         return None
-    from engine.alloc.render import sync_queue_mirror
-    from engine.store import Store
-    store = None
+    from engine.alloc.render import _push_note, _queue_generation, render_queue_mirror
+    room = None
     try:
-        store = Store.reader()
-        result = await sync_queue_mirror(store, wf, handle=page)
-        if isinstance(result, dict) and result.get("mirror_synced") is False:
-            warn(f"the queue page was not mirrored: {result.get('error')}")
-        return result
-    except Exception as error:  # noqa: BLE001 - SQLite stays committed; the mirror says so and carries on
-        warn(f"the queue page was not mirrored: {' '.join(str(error).split())[:200]}")
-        return None
+        room = _open_room()
+        snapshot = _room_queue_snapshot(room)
+        text = render_queue_mirror(snapshot)
+        generation = _queue_generation(snapshot)
+    except Exception as error:  # noqa: BLE001 — SQLite stays committed; name the failure in output
+        detail = " ".join(str(error).split())[:200] or type(error).__name__
+        warn(f"the queue page was not mirrored: {detail}")
+        return {"mirror_synced": False, "handle": page, "error": detail}
     finally:
-        if store is not None:
-            try:
-                store.close()
-            except Exception:  # noqa: BLE001 - an already-closed reader closes nothing
-                pass
+        if room is not None:
+            room.store.close()
+    try:
+        await _push_note(wf, page, text)
+    except Exception as error:  # noqa: BLE001 — SQLite stays committed; name the failure in output
+        detail = " ".join(str(error).split())[:200] or type(error).__name__
+        warn(f"the queue page was not mirrored: {detail}")
+        return {"mirror_synced": False, "handle": page, "error": detail}
+    return {"mirror_synced": True, "handle": page, "mirror_generation": generation}
 
 
 def _queue_updates(changes: dict) -> dict:
@@ -312,7 +302,7 @@ def _validate_release_changes(active, changes: dict, *, key_id: str) -> None:
 
 
 def _apply_release(writer, active, changes: dict, *, key_id, prog, now: float, stamp_hold: bool,
-                   caller_conductor_session=None) -> bool:
+                   caller=None, env=None) -> bool:
     """Create, re-date, replace or lift the one active hold named by `changes`; → whether anything changed."""
     hold_change = changes.get("hold", _MISSING)
     touched = "release" in changes or "held_at" in changes
@@ -327,9 +317,13 @@ def _apply_release(writer, active, changes: dict, *, key_id, prog, now: float, s
     if hold_change is False:
         if active is None:
             return False
-        writer.lift_hold(hold_id=active["hold_id"], reason=str(changes.get("why") or ""),
-                         expected_version=active["version"], updated_by="allocator_queue",
-                         caller_conductor_session=caller_conductor_session)
+        writer.lift_hold(
+            hold_id=active["hold_id"],
+            reason=str(changes.get("why") or ""),
+            expected_version=active["version"],
+            caller=caller,
+            env=env,
+        )
         return True
     if hold_change is None:
         return False
@@ -337,40 +331,60 @@ def _apply_release(writer, active, changes: dict, *, key_id, prog, now: float, s
     reason = hold_change if isinstance(hold_change, str) else ""
     held_at = None
     if changes.get("held_at") is not None:
-        held_at = _parse_strict_moment(changes.get("held_at"),
-                                       f"invalid held_at timestamp: {changes.get('held_at')!r}")
+        held_at = _parse_strict_moment(
+            changes.get("held_at"),
+            f"invalid held_at timestamp: {changes.get('held_at')!r}",
+        )
     elif stamp_hold:
         held_at = now
     if active is not None:
         active_kind = active.get("release_kind")
         if not isinstance(active_kind, str) or not active_kind.strip():
             raise ValueError("existing hold release_kind is not recorded")
-        same_shape = (active_kind == kind
-                      and active.get("release_at") == release_at
-                      and [str(b) for b in active.get("blockers") or ()] == blockers)
+        same_shape = (
+            active_kind == kind
+            and active.get("release_at") == release_at
+            and [str(b) for b in active.get("blockers") or ()] == blockers
+        )
         updates = {"reason_text": reason or str(active.get("reason_text") or "")}
         if held_at is not None:
             updates["held_at"] = held_at
         if same_shape:
-            writer.set_hold(hold_id=active["hold_id"], row=updates, expected_version=active["version"],
-                            updated_by="allocator_queue", caller_conductor_session=caller_conductor_session)
+            writer.set_hold(
+                hold_id=active["hold_id"],
+                row=updates,
+                expected_version=active["version"],
+                caller=caller,
+                env=env,
+            )
             return True
-        writer.lift_hold(hold_id=active["hold_id"], reason=reason or "replaced",
-                         expected_version=active["version"], updated_by="allocator_queue",
-                         caller_conductor_session=caller_conductor_session)
-    writer.create_hold(hold_id=f"hold-{key_id}-{int(now)}", queue_key=key_id, program=prog, state="active",
-                       owner_kind="dan", held_at=held_at if held_at is not None else now, release_kind=kind,
-                       release_at=release_at, reason_text=reason, blockers=blockers,
-                       updated_by="allocator_queue", caller_conductor_session=caller_conductor_session)
+        writer.lift_hold(
+            hold_id=active["hold_id"],
+            reason=reason or "replaced",
+            expected_version=active["version"],
+            caller=caller,
+            env=env,
+        )
+    writer.create_hold(
+        hold_id=f"hold-{key_id}-{int(now)}",
+        queue_key=key_id,
+        program=prog,
+        state="active",
+        held_at=held_at if held_at is not None else now,
+        release_kind=kind,
+        release_at=release_at,
+        reason_text=reason,
+        blockers=blockers,
+        caller=caller,
+        env=env,
+    )
     return True
 
 
 def _edit_queue(writer, room, program, changes: dict, *, remove, before, after, stamp_hold,
-                resume_only, now: float, caller_conductor_session=None, allow_create: bool = True) -> bool:
-    """One queue row's typed write: create, update, reorder, hold or remove; never a note edit."""
+                resume_only, now: float, allow_create: bool = True, caller=None, env=None) -> bool:
+    """One queue row's typed write behind I-3 fenced Allocator acts; never a note edit."""
     prog, key_id = _program_key(program)
-    if prog is not None:
-        require_holds([prog])   # a direct Python caller of edit() is fenced exactly like the CLI
     entry, active = _entry_and_hold(room, program)
     if resume_only:
         if active is None:
@@ -383,8 +397,12 @@ def _edit_queue(writer, room, program, changes: dict, *, remove, before, after, 
     if remove:
         if entry is None:
             return False
-        writer.remove_queue_entry(queue_key=entry["queue_key"], expected_version=entry["version"],
-                                  caller_conductor_session=caller_conductor_session)
+        writer.remove_queue_entry(
+            queue_key=entry["queue_key"],
+            expected_version=entry["version"],
+            caller=caller,
+            env=env,
+        )
         return True
     updates = _queue_updates(changes)
     if entry is None:
@@ -397,11 +415,10 @@ def _edit_queue(writer, room, program, changes: dict, *, remove, before, after, 
         if "care" not in updates:
             raise ValueError("alloc_queue.care is not recorded: supply --care strict, careful, flexible, or open")
         _validate_release_changes(active, changes, key_id=key_id)
-        row = {"queue_key": key_id, "words": key_id, "source": "dan", **updates}
+        row = {"queue_key": key_id, "words": key_id, **updates}
         if prog is not None:
             row["program"] = prog
-        writer.create_queue_entry(row=row, updated_by="allocator_queue",
-                                  caller_conductor_session=caller_conductor_session)
+        writer.create_queue_entry(row=row, caller=caller, env=env)
         wanted_order = None
     else:
         wanted_order = _desired_order(_items(room.allocator_queue(include_removed=False)), key_id, before, after) \
@@ -410,23 +427,34 @@ def _edit_queue(writer, room, program, changes: dict, *, remove, before, after, 
             updates["sort_order"] = wanted_order[key_id]
         _validate_release_changes(active, changes, key_id=key_id)
         if updates:
-            writer.set_queue_entry(queue_key=entry["queue_key"], row=updates, expected_version=entry["version"],
-                                   updated_by="allocator_queue", caller_conductor_session=caller_conductor_session)
-    held = _apply_release(writer, active, changes, key_id=key_id, prog=prog, now=now, stamp_hold=stamp_hold,
-                          caller_conductor_session=caller_conductor_session)
+            writer.set_queue_entry(
+                queue_key=entry["queue_key"],
+                row=updates,
+                expected_version=entry["version"],
+                caller=caller,
+                env=env,
+            )
+    held = _apply_release(
+        writer, active, changes, key_id=key_id, prog=prog, now=now,
+        stamp_hold=stamp_hold, caller=caller, env=env,
+    )
     if wanted_order is not None:
         rows = {row["queue_key"]: row for row in _items(room.allocator_queue(include_removed=False))}
         for queue_key, position in wanted_order.items():
             row = rows.get(queue_key)
             if row is not None and int(row.get("sort_order") or 0) != position:
-                writer.set_queue_entry(queue_key=queue_key, row={"sort_order": position},
-                                       expected_version=row["version"], updated_by="allocator_queue",
-                                       caller_conductor_session=caller_conductor_session)
+                writer.set_queue_entry(
+                    queue_key=queue_key,
+                    row={"sort_order": position},
+                    expected_version=row["version"],
+                    caller=caller,
+                    env=env,
+                )
     return bool(updates or held or entry is None)
 
 
 def _edit_spikes(writer, room, program, changes: dict, *, remove, now: float,
-                 caller_conductor_session=None) -> bool:
+                 caller=None, env=None) -> bool:
     """Add one spike with its typed programs/families, or expire one by its one-based show number."""
     spikes = _items(room.allocator_spikes(active_only=False))
     if remove:
@@ -439,14 +467,20 @@ def _edit_spikes(writer, room, program, changes: dict, *, remove, now: float,
         if not 0 < index <= len(spikes):
             raise ValueError(f"spike {program}: not found")
         row = spikes[index - 1]
-        require_holds(list(row.get("programs") or ()))
-        writer.set_spike(spike_id=row["spike_id"], state="expired", cancelled_at=now,
-                         cancelled_by="allocator_queue", expected_version=row["version"],
-                         caller_conductor_session=caller_conductor_session)
+        writer.set_spike(
+            spike_id=row["spike_id"],
+            state="expired",
+            cancelled_at=now,
+            expected_version=row["version"],
+            caller=caller,
+            env=env,
+        )
         return True
     start = _parse_strict_moment(changes.get("from"), "a spike needs valid --from and --release-by timestamps")
-    release = _parse_strict_moment(changes.get("release_by"),
-                                   "a spike needs valid --from and --release-by timestamps")
+    release = _parse_strict_moment(
+        changes.get("release_by"),
+        "a spike needs valid --from and --release-by timestamps",
+    )
     if release <= start:
         raise ValueError("a spike requires --release-by strictly after --from")
     programs = changes.get("for") or []
@@ -463,12 +497,21 @@ def _edit_spikes(writer, room, program, changes: dict, *, remove, now: float,
         raise ValueError("a spike needs a numeric --pace in (0, 1]") from exc
     if not (math.isfinite(pace) and 0.0 < pace <= 1.0):
         raise ValueError("a spike needs a numeric --pace in (0, 1]")
-    require_holds(programs)
-    writer.create_spike(row={"spike_id": f"spike-{int(now)}-{len(spikes) + 1}", "label": _clip(why, 80) or "spike",
-                             "starts_at": start, "release_by": release, "pace": pace, "state": "pending",
-                             "note": None if why is None else str(why)},
-                        programs=programs, families=families, updated_by="allocator_queue",
-                        caller_conductor_session=caller_conductor_session)
+    writer.create_spike(
+        row={
+            "spike_id": f"spike-{int(now)}-{len(spikes) + 1}",
+            "label": _clip(why, 80) or "spike",
+            "starts_at": start,
+            "release_by": release,
+            "pace": pace,
+            "state": "pending",
+            "note": "" if why is None else str(why),
+        },
+        programs=programs,
+        families=families,
+        caller=caller,
+        env=env,
+    )
     return True
 
 
@@ -476,32 +519,29 @@ def _edit_spikes(writer, room, program, changes: dict, *, remove, now: float,
 #   id=oc-allocator-queue@edit,
 #   slice_labels=opc-allocator-agent,opc-allocator,
 #   kind=ast,
-#   comment=The single queue writer, shared by the CLI and lifecycle owners: commits the typed row in engine.sqlite3 behind Allocator first (create requiring declared class and care when allow_create=True, update with version CAS, in-place sort_order reorder refusing missing/dual/self anchors, hold create/redate/replace/lift, or spike add/expire) and publishes the one-way queue mirror after commit. Every refusal (Conductor fence, Room error envelope, invalid input, missing entry/anchor, store/version error) propagates loudly out of edit() with zero silent swallow.,
+#   comment=The single queue writer behind I-3 fenced Allocator acts: commits the typed row in engine.sqlite3 first (create requiring declared class and care when allow_create=True, update with version CAS, in-place sort_order reorder refusing missing/dual/self anchors, hold create/redate/replace/lift, or spike add/expire) and publishes the one-way queue mirror strictly through Room after commit. Every refusal (I-3 authority, R6 sealed, Room error envelope, invalid input, missing entry/anchor, store/version error) propagates loudly out of edit() with zero silent swallow.,
 # ]
 async def edit(wf, program, changes=None, *, page=QUEUE_PAGE, key="allocator_queue", remove=False,
                before=None, after=None, raw_entry=None, out=print, stamp_hold=True, resume_only=False,
-               allow_create=True):
-    """The single queue writer: SQLite first, the mirror strictly after the commit."""
+               allow_create=True, caller=None, env=None):
+    """The single queue writer: SQLite first behind I-3 fenced acts, the Room mirror strictly after the commit."""
     changes = dict(changes or {})
     store = None
     changed = False
     try:
         store, writer, room = _open_alloc()
         now = time.time()
-        conductor_sid = _calling_conductor_session(room)
         if key == "spikes":
-            changed = _edit_spikes(writer, room, program, changes, remove=remove, now=now,
-                                   caller_conductor_session=conductor_sid)
+            changed = _edit_spikes(writer, room, program, changes, remove=remove, now=now, caller=caller, env=env)
         else:
-            changed = _edit_queue(writer, room, program, changes, remove=remove, before=before, after=after,
-                                  stamp_hold=stamp_hold, resume_only=resume_only, now=now,
-                                  caller_conductor_session=conductor_sid, allow_create=allow_create)
+            changed = _edit_queue(
+                writer, room, program, changes, remove=remove, before=before, after=after,
+                stamp_hold=stamp_hold, resume_only=resume_only, now=now,
+                allow_create=allow_create, caller=caller, env=env,
+            )
     finally:
         if store is not None:
-            try:
-                store.close()
-            except Exception:  # noqa: BLE001 - an already-closed writer closes nothing
-                pass
+            store.close()
     if changed:
         label = f"spike {program or 'new'}" if key == "spikes" else program
         out(f"🎛️ {label}: {'removed' if remove else 'committed'} in engine.sqlite3, {iso(time.time())}")
@@ -520,19 +560,6 @@ def queue_flags(parser, *, keep=False):
         parser.add_argument("--keep-hold", action="store_true", help="keep the allocator hold across this resume")
 
 
-# @beacon[
-#   id=oc-allocator-queue@require_holds,
-#   slice_labels=opc-allocator-agent,opc-addressing,
-#   kind=ast,
-#   comment=The program fence before one allocator-overlay edit: each program a mutating verb changes (add, set, hold, lift, remove, move, both spike forms) is checked through conductor_fence.require_conductor_hold before any store opens, so a retired Conductor edits nobody's overlay and commits nothing. Reads (show) never ask, and every non-Conductor caller passes.,
-# ]
-def require_holds(programs) -> None:
-    """Refuse a retired Conductor before an overlay edit names any program it no longer holds."""
-    from conductor_fence import require_conductor_hold
-    for program in dict.fromkeys(p for p in programs if p):
-        require_conductor_hold(program)
-
-
 async def event(program, args=None, **kwargs):
     """Use a separate client so an overlay failure never invalidates its caller's client.
 
@@ -542,7 +569,7 @@ async def event(program, args=None, **kwargs):
     try:
         client, wf = None, None
         try:
-            client = WorkflowyHTTP()
+            client = _workflowy_http_cls()()
             wf = await client.__aenter__()
         except Exception as error:  # noqa: BLE001 - the mirror is optional; the typed write is not
             warn(f"{program}: the page mirror is unavailable ({error}); the typed overlay still commits")
@@ -700,17 +727,13 @@ def render_show(queue: dict, *, program: str | None = None, verbose: bool = Fals
 
 
 def _render_mirror(queue: dict) -> str:
-    """The queue page's own YAML, rendered from the committed generation the mirror publishes."""
-    from engine.alloc.render import _queue_snapshot, render_queue_mirror
-    from engine.store import Store
-    store = None
+    """The queue page's own YAML, rendered strictly from Room (never Store.reader)."""
+    from engine.alloc.render import render_queue_mirror
+    room = _open_room()
     try:
-        store = Store.reader()
-        with store.read_snapshot():
-            return render_queue_mirror(_queue_snapshot(store)).rstrip()
-    except Exception:  # noqa: BLE001 - a typed dump of the read rows is always available
-        return "\n".join(yaml.safe_dump(entry, sort_keys=False, allow_unicode=True, width=100000).rstrip()
-                         for entry in queue.get("entries") or [])
+        return render_queue_mirror(_room_queue_snapshot(room)).rstrip()
+    finally:
+        room.store.close()
 
 
 def _show(args) -> int:
@@ -754,7 +777,6 @@ def parser():
     show.add_argument("--json", action="store_true")
     show.add_argument("-v", "--verbose", action="store_true",
                       help="print the whole queue page YAML including complete notes and holds")
-    sub.add_parser("normalize", help="a no-op: holds already carry their typed reason in engine.sqlite3")
     for name in ("add", "set", "hold", "lift", "remove", "move"):
         child = sub.add_parser(name)
         child.add_argument("program")
@@ -784,33 +806,12 @@ def parser():
     return p
 
 
-def _verb_programs(args) -> list:
-    """The programs one mutating verb names, for the Conductor fence before anything opens."""
-    if args.command in ("show", "normalize"):
-        return []
-    if args.command == "spike":
-        if args.action == "add":
-            return list(args.programs or [])
-        room = _open_room()
-        try:
-            spikes = _items(room.allocator_spikes(active_only=False))
-        finally:
-            room.store.close()
-        row = spikes[args.number - 1] if 0 < args.number <= len(spikes) else None
-        return list((row or {}).get("programs") or ())
-    return [getattr(args, "program", None)]
-
-
 async def run(args):
-    require_holds(_verb_programs(args))
     if args.command == "show":
         return _show(args)
-    if args.command == "normalize":
-        print("🎛️ allocator queue: every hold already carries its typed reason in engine.sqlite3; nothing to convert.")
-        return 0
     client, wf = None, None
     try:
-        client = WorkflowyHTTP()
+        client = _workflowy_http_cls()()
         wf = await client.__aenter__()
     except Exception as error:  # noqa: BLE001 - the typed write commits whether or not the mirror can
         warn(f"the page mirror is unavailable ({error}); the typed write still commits")
@@ -848,7 +849,7 @@ async def run(args):
 #   id=oc-allocator-queue@main,
 #   slice_labels=opc-allocator-agent,
 #   kind=ast,
-#   comment=Run the allocator overlay verbs through oc.sh: read-only show (exiting 2 on unreadable queue) never opens a writer, and every mutation commits engine.sqlite3 first and then publishes the one-way queue mirror. A Conductor that no longer holds a program is refused with exit 5 before any write or inside the transaction. Invalid flags, missing required inputs, Room errors, and all other failures print to stderr and exit non-zero (2).,
+#   comment=Run the allocator overlay verbs through oc.sh: read-only show (exiting 2 on unreadable queue) never opens a writer, and every mutating verb runs one I-3 fenced Allocator act in engine.sqlite3 and then publishes the one-way queue mirror via Room. Authority refusals exit 5; invalid flags, missing required inputs, Room errors, and all other failures print to stderr and exit non-zero (2).,
 # ]
 def main(argv=None):
     try:
@@ -857,7 +858,7 @@ def main(argv=None):
     except SystemExit as exc:
         return 0 if exc.code is None else (int(exc.code) if isinstance(exc.code, int) else 1)
     except Exception as error:
-        if type(error).__name__ == "ConductorRetiredError":
+        if type(error).__name__ == "ConductorRetiredError" or getattr(error, "code", None) == "no_authority":
             print(str(error), file=sys.stderr)
             return 5
         print(f"allocator_queue: {error}", file=sys.stderr)

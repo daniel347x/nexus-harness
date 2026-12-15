@@ -2,19 +2,61 @@
 
 Holds the declared ``LANGUAGE`` vocabularies (``classes`` and ``care`` with no defaults
 and no ``ordinary`` class), ``care_value``, ``ladder_policy``, ``SeatCatalog``,
-``_role``, ``role_ladder``, ``_jsonable``, and launch-mode projection helpers shared
+``_role``, ``_jsonable``, and launch-mode projection helpers shared
 across seat choice and allocator CLI boundaries.
 """
 from __future__ import annotations
 
 from datetime import date, datetime
+import argparse
 import json
 import math
-import os
 from pathlib import Path
+import sys
 
-from oc_allocator import Agents, AGENTS_DIR, RULES, model_family, provider_families, _group_of, _ledger_settings
+from allocator_providers import call_families as _provider_call_families
 import seat_roles   # config/launch_modes.toml's launch-mode authority, read by the one stdlib registry loader
+
+
+def read_text_source(path: str | None, *, strip: bool = True, allow_empty: bool = False) -> str:
+    """Read literal UTF-8 text from a file path or '-' (stdin); refuse missing or empty input."""
+    if not path:
+        raise SystemExit("give the text with --file PATH (or --file - for stdin)")
+    if path == "-":
+        source = getattr(sys.stdin, "buffer", sys.stdin).read()
+        data = source.decode("utf-8-sig", "replace") if isinstance(source, bytes) else source
+    else:
+        p = Path(path)
+        if not p.exists():
+            raise SystemExit(f"--file {path}: not found")
+        data = p.read_text(encoding="utf-8-sig")
+    if not allow_empty and not data.strip():
+        raise SystemExit(f"--file {path}: empty")
+    return data.strip() if strip else data
+
+
+def prose_flag(parser, flag, *, file_flags=(), group=None, required=False, strip=True, allow_empty=False, **kwargs):
+    """Add --X TEXT / --X-file PATH (- is stdin), preserving argparse semantics."""
+    positional = not flag.startswith("-")
+    files = file_flags or (("--" if positional else "") + flag.replace("_", "-") + "-file",)
+    if positional:
+        kwargs.update(nargs="?", default=argparse.SUPPRESS)
+
+    def from_file(path):
+        try:
+            return read_text_source(path, strip=strip, allow_empty=allow_empty)
+        except (OSError, UnicodeError, SystemExit) as error:
+            parser.exit(2, f"{parser.prog}: error: {files[0]} {path!r}: {error}\n")
+
+    target = group if group is not None else parser.add_mutually_exclusive_group(required=required)
+    inline = target.add_argument(flag, **kwargs)
+    file_options = dict(kwargs)
+    file_options.pop("nargs", None)
+    file_options.update(dest=inline.dest, default=argparse.SUPPRESS, metavar="PATH", type=from_file)
+    if file_options.get("help"):
+        file_options["help"] = f"read {flag.lstrip('-')} literally from PATH (- for stdin)"
+    target.add_argument(*files, **file_options)
+    return inline
 
 
 # @beacon[
@@ -36,10 +78,6 @@ LANGUAGE = {
         "open": {"importance": 2, "band": [1, 4]},
     },
 }
-
-
-def state_dir() -> Path:
-    return Path(os.environ.get("OC_ALLOCATOR_STATE", "~/.local/state/opencode-companion/allocator")).expanduser()
 
 
 def _jsonable(value):
@@ -122,27 +160,25 @@ def role_ladder(role: str | None, roles: dict[str, str], ladders: dict | None = 
     return target
 
 
-def is_chinese_model(model: str | None) -> bool:
-    """Whether `model`'s maker family is in the allocator's RULES['no_chinese'] exclusion table."""
-    return bool(model) and model_family(model) in RULES["no_chinese"]
+_KEPT_LADDER_KEYS = frozenset({"preferred", "acceptable", "last_resort", "roles", "ladder_name"})
 
 
 # @beacon[
 #   id=oc-allocator-compile@ladder_policy,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Export one seat-ladders/1 block's ladders, normalized role-to-ladder map (None when unrecorded, ValueError when non-mapping), RULES['no_chinese'] exclusion, and always-empty cash_routes (absent budget never opens an OpenRouter cash route).,
+#   comment=Export one seat-ladders/1 block's three-tier ladders (preferred, acceptable, last_resort) and normalized role-to-ladder map (None when unrecorded, ValueError when non-mapping) with zero retired policy keys.,
 # ]
-def ladder_policy(block: dict | None, *, agents_dir: str | Path = AGENTS_DIR) -> dict:
-    """Read ladders, normalized roles, and RULES['no_chinese'] from one ladders block.
-
-    Accepts either a full seat-ladders/1 block (`seat_ladders`, `roles`) or a bare `seat_ladders`
-    dict (legacy callers/mocks). Returns ``roles: None`` when ``roles`` is absent or ``None``,
-    raises ``ValueError`` if ``roles`` is present and not a mapping, and returns empty
-    ``cash_routes`` (an absent budget opens no OpenRouter cash route).
-    """
+def ladder_policy(block: dict | None) -> dict:
+    """Read three-tier ladders and normalized roles from one ladders block."""
     block = block if isinstance(block, dict) else {}
-    ladders = block["seat_ladders"] if isinstance(block.get("seat_ladders"), dict) else block
+    raw_ladders = block["seat_ladders"] if isinstance(block.get("seat_ladders"), dict) else block
+    ladders: dict = {}
+    for name, body in raw_ladders.items():
+        if isinstance(body, dict):
+            ladders[name] = {k: v for k, v in body.items() if k in _KEPT_LADDER_KEYS}
+        else:
+            ladders[name] = body
     raw_roles = block.get("roles")
     if "roles" not in block or raw_roles is None:
         roles: dict[str, str] | None = None
@@ -163,8 +199,6 @@ def ladder_policy(block: dict | None, *, agents_dir: str | Path = AGENTS_DIR) ->
     return {
         "ladders": ladders,
         "roles": roles,
-        "no_chinese": RULES["no_chinese"],
-        "cash_routes": frozenset(),
     }
 
 
@@ -172,88 +206,68 @@ def ladder_policy(block: dict | None, *, agents_dir: str | Path = AGENTS_DIR) ->
 #   id=oc-allocator-compile@SeatCatalog,
 #   slice_labels=opc-allocator,opc-agents-prompts,
 #   kind=ast,
-#   comment=Resolve agent names, quick twins and model@level routes directly from agent_catalog and its native quick projection, including declared launch modes and role-specific launch projection; explicit legacy fixture directories retain their own model frontmatter reader.,
+#   comment=Resolve agent names, quick twins, and model@level routes strictly from agent_catalog, oc_backend.native_quick_workers, and allocator_providers.call_families with zero subscriptions.json reads, zero .md frontmatter fallbacks, and zero swallowed errors.,
 # ]
 class SeatCatalog:
-    """Resolve names exactly, then quick-NAME, or every route of model@level.
+    """Resolve names exactly, then quick-NAME, or every route of model@level from declared catalogs only."""
 
-    Agents owns the model reader and the allocator's existing provider-prefix
-    mapping owns the pools, including registry-defined ledger providers.
-    Host-only native entries read their eligible launch modes from the catalog
-    projection instead of hard-coding quick-only.
-    """
-
-    def __init__(self, directory: Path | str | None = None):
-        import agent_catalog
-        self.directory = Path(directory) if directory is not None else None
-        self.live = (self.directory is None or self.directory == agent_catalog.DEFAULT_PATH
-                     or not self.directory.is_dir() or not any(self.directory.glob("*.md")))
-        if self.live:
-            self.directory = None
-        self.agents = Agents(self.directory)
-        families = provider_families()
-        for account, settings in _ledger_settings().items():
-            families[account.split(":", 1)[-1]] = tuple(f"{p}/" for p in settings.get("providers", []))
-        self.table = sorted(((prefix, pool) for pool, prefixes in families.items()
-                             for prefix in prefixes), key=lambda item: (-len(item[0]), item))
-        self.cache = {}
-
-    def route(self, name, *, launch=None):
-        import agent_catalog
-        catalog = agent_catalog.load_catalog() if self.live else None
-        if not self.live and name in self.cache:
-            cached = self.cache[name]
+    def __init__(self, catalog_path: Path | str | None = None):
+        if catalog_path is not None:
+            path = Path(catalog_path)
+            if path.is_dir():
+                raise ValueError("SeatCatalog reads config/agents.toml only; .md agent directories are retired")
+            self.catalog_path: Path | None = path
         else:
-            from oc_backend import native_quick_worker
-            native = native_quick_worker(name)
-            if native:
-                cached = {"agent": name, "seat": f"{native['model']}@{native['effort']}",
-                          "model": f"{native['backend']}/{native['model']}", "pool": native["family"],
-                          "launch": _route_launch(native.get("launch"))}
-            else:
-                model = self.agents.model(name, "seat")
-                if self.live:
-                    ref = catalog[name].model_ref
-                else:
-                    text = (self.directory / f"{name}.md").read_text(encoding="utf-8")
-                    front = text.split("\n---", 1)[0] if text.startswith("---") else text
-                    ref = next(line.partition(":")[2].strip().strip("'\"")
-                               for line in front.splitlines() if line.startswith("model:"))
-                level = ref.partition("#")[2] or "default"
-                cached = {"agent": name, "seat": f"{model.partition('/')[2] or model}@{level}",
-                          "model": model, "pool": _group_of(self.table, model)}
-            self.cache[name] = cached
-        result = dict(cached)
-        if "launch" in result:
-            result["launch"] = _route_launch(result["launch"], launch)
-        return result
+            self.catalog_path = None
 
-    def resolve(self, entry, *, launch=None):
-        if not isinstance(entry, str):
-            return []
+    def _load(self):
         import agent_catalog
-        import model_catalog
-        catalog = agent_catalog.load_catalog() if self.live else None
+        from oc_backend import native_quick_workers
+
+        catalog = agent_catalog.load_catalog(path=self.catalog_path)
+        natives = native_quick_workers() if self.catalog_path is None else agent_catalog.native_quick_workers_projection(path=self.catalog_path)
+        families = _provider_call_families()
+        return catalog, natives, families
+
+    def route(self, name: str, *, launch=None) -> dict:
+        catalog, natives, families = self._load()
+        native = natives.get(name)
+        if native is not None:
+            return {
+                "agent": name,
+                "seat": f"{native['model']}@{native['effort']}",
+                "model": f"{native['backend']}/{native['model']}",
+                "pool": native["family"],
+                "launch": _route_launch(native.get("launch"), launch),
+            }
+        spec = catalog.get(name)
+        if spec is None or spec.model is None:
+            raise KeyError(f"unknown or unmodelled agent: {name!r}")
+        model = spec.model
+        level = spec.effort or "default"
+        provider = model.split("/", 1)[0] if "/" in model else ""
+        return {
+            "agent": name,
+            "seat": f"{model.partition('/')[2] or model}@{level}",
+            "model": model,
+            "pool": families.get(provider),
+        }
+
+    def resolve(self, entry, *, launch=None) -> list[dict]:
+        if not isinstance(entry, str) or not entry.strip():
+            return []
+        catalog, natives, _families = self._load()
         if "@" in entry:
             routes = []
-            from oc_backend import native_quick_workers
-            names = sorted((set(catalog) if self.live else
-                            {file.stem for file in self.directory.glob("*.md")}) | native_quick_workers().keys())
+            names = sorted(
+                {name for name, spec in catalog.items() if spec.model is not None} | set(natives)
+            )
             for name in names:
-                try:
-                    route = self.route(name, launch=launch)
-                except (agent_catalog.InvalidAgentCatalogError, model_catalog.InvalidModelsConfig):
-                    raise
-                except (ValueError, OSError):
-                    continue
+                route = self.route(name, launch=launch)
                 if route["seat"] == entry:
                     routes.append(route)
             return routes
         for name in (entry, f"quick-{entry}"):
-            try:
+            if name in natives or (name in catalog and catalog[name].model is not None):
                 return [self.route(name, launch=launch)]
-            except (agent_catalog.InvalidAgentCatalogError, model_catalog.InvalidModelsConfig):
-                raise
-            except (ValueError, OSError):
-                continue
         return []
