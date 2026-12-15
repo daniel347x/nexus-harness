@@ -4,14 +4,12 @@ What a caller learns:
 
 - ``ReportsStore(store)`` is the one writer of ``prog_reports``, ``prog_report_links`` and ``prog_report_briefs``;
   it applies ``prog.reports`` on a writable store and never touches the cards, rows or W4-D bookkeeping tables.
-- The cutover gate is the cards' one: every writer and reader calls ``CardsStore.require_migrated`` first, so an
-  unmigrated store raises ``CardsNotMigrated`` (``cards_migration_pending``, exit 75) instead of answering empty.
-- Every mutation is one literal ``"prog"`` transaction with a compare-and-set ``version`` (``ProgConflict``) and its
-  ``prog.report_changed`` fact in the same transaction.
+- Every mutation checks I-3's caller inside its own literal ``"prog"`` transaction.
+- Compare-and-set ``version`` conflicts roll back the act, with no Workflowy call inside the transaction.
 - ``land_report`` records landing provenance in that same transaction: the first landing stamps an immutable
   ``landed_at`` (``updated_at`` stays null), a relanding preserves ``landed_at`` and stamps ``updated_at``; an optional
   ``landed_by``, ``title``, ``links`` and the latest brief's ``writer_result_text`` commit atomically with it.
-- ``get_briefs``, ``get_report`` and ``list_reports`` are the gated read-only readers (brief order, report links,
+- ``get_briefs``, ``get_report`` and ``list_reports`` are the read-only readers (brief order, report links,
   optional ``also_program`` membership); none of them scans Workflowy.
 - ``render_report_head`` is the deterministic one-way head of one report and its links, never a reader of Workflowy.
 """
@@ -23,7 +21,8 @@ from collections.abc import Mapping
 from typing import Any, Callable, Sequence
 
 from ..store import ProgConflict, ProgInvalidRecord, ProgNotFound, Store, WriteRefused
-from .cards import CardsStore, _optional_epoch, _optional_text, _positive_limit, _required_text, _row, anchor_point
+from ..state.sessions import check_caller
+from .cards import _optional_epoch, _optional_text, _positive_limit, _required_text, _row, anchor_point
 
 SCHEMA_NAME = "prog.reports"
 
@@ -128,11 +127,10 @@ def ensure(store: Store) -> int:
 #   id=engine-prog@ReportsStore,
 #   slice_labels=opc-cards-reports,opc-engine,opc-html-report,
 #   kind=ast,
-#   comment=Sole CAS SQLite authority for prog_reports, prog_report_links, and prog_report_briefs with one-transaction landing provenance plus gated report, brief, and also-program readers.,
+#   comment=Own reports links and brief history with I-3 checked inside each mutator's prog transaction; landing provenance and links commit together while readers have no migration gate and no page supplies report facts.,
 # ]
 class ReportsStore:
-    """One report, its links, its landing provenance and its briefs on one engine store; the one CAS writer and the
-    gated readers."""
+    """One retained report authority with caller-checked mutations and SQL-only readers."""
 
     def __init__(self, store: Store, *, clock: Callable[[], float] = time.time):
         self.store = store
@@ -147,25 +145,25 @@ class ReportsStore:
 
     # ------------------------------------------------------------------ writers
 
-    def open_report(self, report_ap: str, *, title: str, home_program: str | None = None,
+    def open_report(self, report_ap: str, *, caller: str, title: str, home_program: str | None = None,
                     about_ref: str | None = None, trigger_kind: str = "stop", state: str = "open",
                     brief_text: str | None = None, opened_by: str | None = None,
                     words_since_at: float | None = None, now: float | None = None,
                     expected_version: int | None = None) -> dict[str, Any]:
         """Create a report and optional first brief, or append a reuse brief while preserving landing provenance."""
-        CardsStore.require_migrated(self.store)
         handle = anchor_point(report_ap, "report_ap")
         title = _required_text(title, "title")
         program = None if home_program is None else anchor_point(home_program, "home_program")
         trigger_kind = _choice(trigger_kind, "trigger_kind", TRIGGER_KINDS)
         state = _choice(state, "state", REPORT_STATES)
         reference = _optional_text(about_ref, "about_ref")
-        opened = _optional_text(opened_by, "opened_by")
+        opened = _required_text(caller, "caller")
         brief = _optional_text(brief_text, "brief_text")
         since = _optional_epoch(words_since_at, "words_since_at")
         stamp = float(self.clock()) if now is None else _optional_epoch(now, "now")
 
         with self.store.write("prog") as tx:
+            check_caller(tx, caller)
             existing = _row(tx.execute("SELECT * FROM prog_reports WHERE report_ap = ?", (handle,)).fetchone())
             if existing is None:
                 if expected_version is not None:
@@ -197,51 +195,46 @@ class ReportsStore:
                     "brief_text) VALUES (?, ?, ?, ?, ?, ?)",
                     (handle, seq, stamp, opened, since, brief),
                 )
-            tx.event("prog.report_changed", program=program, subject=handle,
-                     body={"report_ap": handle, "state": state, "version": version})
             report = self._report(tx, handle)
         return report
 
-    def add_link(self, report_ap: str, target_ap: str, *, link_kind: str) -> dict[str, Any]:
-        """Link one report to one target AP; a repeated link is a no-op, and ``prog.report_changed`` commits."""
-        CardsStore.require_migrated(self.store)
+    def add_link(self, report_ap: str, target_ap: str, *, caller: str, link_kind: str) -> dict[str, Any]:
+        """Check the caller and link a report to a target; a repeated link is a no-op."""
         handle = anchor_point(report_ap, "report_ap")
         target = anchor_point(target_ap, "target_ap")
         link_kind = _choice(link_kind, "link_kind", LINK_KINDS)
 
         with self.store.write("prog") as tx:
+            check_caller(tx, caller)
             report = self._report(tx, handle)
             cursor = tx.execute(
                 "INSERT OR IGNORE INTO prog_report_links(report_ap, target_ap, link_kind) VALUES (?, ?, ?)",
                 (handle, target, link_kind),
             )
-            tx.event("prog.report_changed", program=report.get("home_program"), subject=handle,
-                     body={"report_ap": handle, "target_ap": target, "link_kind": link_kind,
-                           "inserted": bool(cursor.rowcount)})
         return {"report_ap": handle, "target_ap": target, "link_kind": link_kind,
                 "inserted": bool(cursor.rowcount), "version": int(report["version"])}
 
-    def land_report(self, report_ap: str, *, artifact_path: str, html_sha256: str,
+    def land_report(self, report_ap: str, *, caller: str, artifact_path: str, html_sha256: str,
                     landed_by: str | None = None, title: str | None = None,
                     links: Sequence[tuple[str, str] | Mapping[str, str]] | None = None,
                     writer_result_text: str | None = None, now: float | None = None,
                     expected_version: int | None = None) -> dict[str, Any]:
-        """Land one report in one CAS transaction: artifact, digest, provenance, optional title/links/writer result and
-        one ``prog.report_changed``. The first landing stamps ``landed_at``; a relanding preserves it and stamps
+        """Land one report in one caller-checked CAS transaction with artifact, digest, provenance and links.
+        The first landing stamps ``landed_at``; a relanding preserves it and stamps
         ``updated_at``."""
-        CardsStore.require_migrated(self.store)
         handle = anchor_point(report_ap, "report_ap")
         path = _required_text(artifact_path, "artifact_path")
         digest = _required_text(html_sha256, "html_sha256")
         if not _SHA256.fullmatch(digest):
             raise ProgInvalidRecord(f"html_sha256 must be 64 lowercase hex characters, not {html_sha256!r}")
         new_title = _optional_text(title, "title")
-        new_landed_by = _optional_text(landed_by, "landed_by")
+        new_landed_by = _required_text(caller, "caller")
         link_pairs = _link_pairs(links)
         writer_text = _optional_text(writer_result_text, "writer_result_text")
         stamp = float(self.clock()) if now is None else _optional_epoch(now, "now")
 
         with self.store.write("prog") as tx:
+            check_caller(tx, caller)
             report = self._report(tx, handle)
             current = int(report["version"])
             if expected_version is not None and int(expected_version) != current:
@@ -268,8 +261,6 @@ class ReportsStore:
                         "UPDATE prog_report_briefs SET writer_result_text = ? WHERE report_ap = ? AND seq = ?",
                         (writer_text, handle, int(latest)),
                     )
-            tx.event("prog.report_changed", program=report.get("home_program"), subject=handle,
-                     body={"report_ap": handle, "state": "landed", "version": current + 1})
             landed = self._report(tx, handle)
         return landed
 
@@ -278,7 +269,6 @@ class ReportsStore:
     @staticmethod
     def get_briefs(store: Store, report_ap: str) -> list[dict[str, Any]]:
         """Every brief of one report, oldest first; zero writes."""
-        CardsStore.require_migrated(store)
         handle = anchor_point(report_ap, "report_ap")
         rows = store.read(
             "SELECT * FROM prog_report_briefs WHERE report_ap = ? ORDER BY seq ASC", (handle,))
@@ -287,7 +277,6 @@ class ReportsStore:
     @staticmethod
     def get_report(store: Store, report_ap: str, *, include_briefs: bool = True) -> dict[str, Any] | None:
         """One report row with its links and, by default, its briefs (three fixed indexed queries); zero writes."""
-        CardsStore.require_migrated(store)
         handle = anchor_point(report_ap, "report_ap")
         rows = store.read("SELECT * FROM prog_reports WHERE report_ap = ?", (handle,))
         if not rows:
@@ -311,7 +300,6 @@ class ReportsStore:
     def list_reports(store: Store, *, home_program: str | None = None, include_also: bool = False,
                      state: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
         """Reports, newest creation first; ``include_also`` also matches ``also_program`` links; zero writes."""
-        CardsStore.require_migrated(store)
         count = _positive_limit(limit)
         where: list[str] = []
         args: list[Any] = []
@@ -341,7 +329,7 @@ class ReportsStore:
         """One report's deterministic one-way head: identity, state, artifact and links."""
         lines = [f"📄 Report · {report.get('report_ap')} · {report.get('title')}"]
         state = str(report.get("state") or "")
-        home = f" · {report['home_program']}" if report.get("home_program") else ""
+        home = f" · {report['home_program']}" if report.get("home_program") else " · no home program"
         lines.append(f"State: {state}{home}")
         if report.get("artifact_path"):
             digest = report.get("html_sha256") or ""
