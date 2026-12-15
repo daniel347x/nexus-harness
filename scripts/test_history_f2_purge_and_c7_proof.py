@@ -179,7 +179,7 @@ class _IsolatedEnv:
         monkeypatch.setenv('CLAUDE_CONFIG_DIR', str(self.claude_dir))
         monkeypatch.setattr(trim, 'ANTIGRAVITY_ROOT', self.agy_root)
         # Never allow any test to contact the live OpenCode server on 127.0.0.1:4096.
-        monkeypatch.setattr(oc_client, 'OPENCODE_BASE', 'http://127.0.0.1:1')
+        monkeypatch.setattr('transport_routes.opencode_base', lambda *, path=None: 'http://127.0.0.1:1')
         monkeypatch.setattr(oc_client, 'auth_header', lambda password=None: 'Basic b2ZmbGluZTp0ZXN0')
 
         from engine import identity
@@ -546,7 +546,7 @@ class _LocalOpenCodeServer:
         base = f'http://127.0.0.1:{port}'
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
-        monkeypatch.setattr(oc_client, 'OPENCODE_BASE', base)
+        monkeypatch.setattr('transport_routes.opencode_base', lambda *, path=None: base)
         monkeypatch.setattr(oc_client, 'auth_header', lambda password=None: 'Basic dGVzdDp0ZXN0')
         return base
 
