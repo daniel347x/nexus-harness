@@ -37,7 +37,7 @@
   //   id=opc-pane@createDrafts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Per-device main drafts over the shared immutable edit owner: current words and one Undo or parked alternate per draft. Verified successors retire their own superseded revisions; independent foreign words stay. Load claims own versions without republishing and repairs orphaned Refine marks on reload and storage sync. Sync respects a removed durable draft instead of rewriting an idle tab's copy; actual local Refine jobs recording holds and unsaved words keep their owner. Delete ends identical copies of the same draft id without treating similar words as a draft identity. Legacy originals recovery receipt settlement colours and the one deleted slot retain their existing owners.,
+  //   comment=Per-device main drafts over the shared immutable edit owner: current words and one Undo or parked alternate per draft. Verified successors retire their own superseded revisions; independent foreign words stay. Load claims own versions without republishing and repairs orphaned Refine marks on reload and storage sync. Sync respects a removed durable draft instead of rewriting an idle tab's copy; actual local Refine jobs recording holds and unsaved words keep their owner. Delete hands protected words to recovery and verifies captured physical removal before settling its own memory-only tuples, so a refused physical removal keeps the visible draft persistable and a replacement blank cannot flush deleted words back. Identical copies use the same draft id, never similar words as identity. Legacy originals recovery receipt settlement colours and the one deleted slot retain their existing owners.,
   // ]
   function create({ prefix, storage = root.localStorage, page = 'page', now = () => Date.now(), tabId = null,
     random = () => root.crypto.randomUUID(), later = (fn, ms) => root.setTimeout(fn, ms),
@@ -584,16 +584,22 @@
       remove(id, { keep = true, release } = {}) {
         const d = drafts.get(id); if (!d) return null;
         const line = settlementLine(d, id, true);
+        // A failed publish can leave the facade's old witness while this owner holds a newer unverified tuple.
+        // End those identities too, before making the empty draft can publish and flush their protected words.
+        const memory = edits().read({ includeResolved: true, targetKind: 'main', key: id }).filter(entry =>
+          entry.record.owner === ownerId() && !entry.witness && entry.outcome === 'memoryOnly');
         const older = line.filter(entry => !d.witness || entry.witness.key !== d.witness.key);
+        let settleMemory = false;
         if (unreadableVersion()) throw new Error('browser storage would not delete the draft');
-        if (older.length) {
-          const words = line.flatMap(entry => protectedWords(entry.record));
+        if (older.length || memory.length) {
+          const words = [...line, ...memory].flatMap(entry => protectedWords(entry.record));
           // A verified holder is required before an older original goes. No holder offered: leave those versions
           // stored (today's single-version delete still removes the current one). A holder that does not stick
           // keeps every version.
           const held = !words.length || handOff(words, release);
           if (words.length && typeof release === 'function' && !held) throw new Error('browser storage would not delete the draft');
-          if (held && (typeof release === 'function' || !words.length)) {
+          settleMemory = held && (typeof release === 'function' || !words.length);
+          if (settleMemory) {
             for (const entry of older) {
               const gone = edits().clear(entry.record.id, entry.witness, { released: true }) || removeExact(entry.witness);
               if (!gone && !positivelyGone(entry.witness.key, entry.witness.value)) throw new Error('browser storage would not delete the draft');
@@ -606,6 +612,11 @@
             : removeExact(d.witness);
           if (!gone && !positivelyGone(d.witness.key, d.witness.value)) throw new Error('browser storage would not delete the draft');
         } else if (!removeLegacy(id)) throw new Error('browser storage would not delete the draft');
+        // Keep the owner alive if the displayed physical version could not be removed.
+        if (settleMemory) for (const entry of memory) {
+          if (!edits().clear(entry.record.id, null, { released: true }) && edits().read(entry.record.id))
+            throw new Error('browser storage would not delete the draft');
+        }
         drafts.delete(id); live.delete(id); order = order.filter(x => x !== id);
         if (keep && (d.text.trim() || d.alt)) deleted = { text: d.text, alt: d.alt, color: d.color, at: now() };
         if (active === id) { active = null; const blank = api.list().find(empty) || make(''); active = blank.id; }

@@ -27,6 +27,18 @@
         Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});
         Object.defineProperty(navigator,'sendBeacon',{configurable:true,value:()=>true});
         window.confirm=()=>{fx.confirmations++;return true;};
+        const set=Storage.prototype.setItem,get=Storage.prototype.getItem;
+        let unverified=null;
+        Storage.prototype.setItem=function(key,value){
+          if(fx.failVersions&&String(key).startsWith('pane_drafts_v1:'))throw new DOMException('Fixture version write failed.','QuotaExceededError');
+          const result=set.call(this,key,value);
+          if(fx.failReadback&&String(key).startsWith('pane_drafts_v1:'))unverified=key;
+          return result;
+        };
+        Storage.prototype.getItem=function(key){
+          if(fx.failReadback&&key===unverified)throw new Error('Fixture version readback failed.');
+          return get.call(this,key);
+        };
         localStorage.setItem('refine_provider','anthropic');localStorage.setItem('refine_anthropic_model','claude-opus-5-5');
         window.fetch=async url=>{throw Error('No live transport permitted: '+url);};
       }`;
@@ -126,6 +138,35 @@
       check('Restore deleted deliberately recovers the full cyan words and Undo',
         repaired.box.value===WORDS&&repaired.store.active()?.alt?.text==='Original cyan words.');
       check('The repaired desktop has no unhandled errors',repaired.errors.length===0);
+      if(new URLSearchParams(location.search).has('memory')){
+        repaired.frame.remove();
+        for(const failure of ['write','readback']){
+          localStorage.clear();
+          const owner=await open('memory-'+failure);
+          owner.type('Invented raw words before the failed Refine save.');
+          const target=owner.store.activeId();
+          owner.failVersions=failure==='write';owner.failReadback=failure==='readback';
+          const pending=owner.api.refine();await until(()=>owner.calls.length===1,'held memory-only Refine');
+          owner.calls[0].resolve({text:'Invented cleaned words after Refine.',cost:0,estimated:false});
+          await pending;
+          check(failure+': a failed Refine save keeps the current words and full Undo in memory',
+            owner.store.get(target)?.memoryOnly===true&&owner.store.get(target)?.text==='Invented cleaned words after Refine.'&&
+            owner.store.get(target)?.alt?.text==='Invented raw words before the failed Refine save.'&&owner.api.jobs.size===0);
+          owner.failVersions=false;owner.failReadback=false;
+          owner.remove(target);
+          check(failure+': the confirmed X removes the pill and its unverified physical and memory owners',
+            owner.confirmations===1&&!owner.store.get(target)&&
+            !Object.keys(localStorage).filter(key=>key.startsWith('pane_drafts_v1:')).some(key=>JSON.parse(localStorage.getItem(key)).key===target));
+          owner.store.sync({key:'pane_drafts_v1'});
+          await open('memory-'+failure);
+          check(failure+': a full document reload cannot discover the deleted draft again',!owner.store.get(target));
+          await owner.api.draftAction('restore',owner.store.activeId());
+          check(failure+': Restore deleted keeps complete current words and Undo',
+            owner.box.value==='Invented cleaned words after Refine.'&&owner.store.active()?.alt?.text==='Invented raw words before the failed Refine save.');
+          check(failure+': the fixture reported no unhandled errors',owner.errors.length===0);
+          owner.frame.remove();
+        }
+      }
     }
     check('No fixture page reported an unhandled error',a.errors.length===0&&b.errors.length===0);
     document.body.dataset.testPassed='true';

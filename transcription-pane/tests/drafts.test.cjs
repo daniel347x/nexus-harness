@@ -313,3 +313,72 @@ test('a recording\'s hold keeps a fresh pill while words may land; released and 
   const d = s.get(c.id); s.hold(d.id); s.unhold(d.id);
   assert.ok(s.get(d.id), 'the empty pill in the box stays');
 });
+
+for (const failure of ['write', 'readback']) test('Leg 2: Delete settles a memory-only draft after a failed ' + failure, () => {
+  const storage = memory(), s = store(storage).s;
+  const d = s.load('Invented original words.');
+  const unrelated = s.add('Invented cleaned words.');
+  s.switchTo(d.id);
+  const set = storage.setItem, get = storage.getItem;
+  let broken = true, lastWrite = null;
+  storage.setItem = (key, value) => {
+    if (broken && key.startsWith('p:') && failure === 'write') throw new Error('Fixture write failed.');
+    set(key, value);
+    if (broken && key.startsWith('p:')) lastWrite = key;
+  };
+  storage.getItem = key => {
+    if (broken && key === lastWrite && failure === 'readback') throw new Error('Fixture readback failed.');
+    return get(key);
+  };
+  assert.throws(() => s.transition(d.id, { text: 'Invented cleaned words.',
+    alt: { text: 'Invented original words.', kind: 'original' } }), /browser storage readback failed/);
+  assert.equal(s.get(d.id).memoryOnly, true);
+  broken = false;
+  const released = [];
+  s.remove(d.id, { release: words => { released.push(...words); return true; } });
+  assert.equal(s.get(d.id), null);
+  assert.ok(released.includes('Invented original words.'), 'The existing recovery hand-off covers the unverified Undo.');
+  const versions = [...storage.map].filter(([key]) => key.startsWith('p:')).map(([, raw]) => JSON.parse(raw));
+  assert.ok(!versions.some(record => record.key === d.id), 'No physical copy may be flushed back by the replacement blank draft.');
+  s.sync({ key: 'p' }); assert.equal(s.get(d.id), null);
+  const reload = store(storage).s; reload.load('');
+  assert.equal(reload.get(d.id), null);
+  assert.equal(reload.get(unrelated.id).text, 'Invented cleaned words.', 'Matching words are not identity.');
+  const restored = reload.restoreDeleted();
+  assert.equal(restored.text, 'Invented cleaned words.'); assert.equal(restored.alt.text, 'Invented original words.');
+});
+
+test('Leg 2: Delete ends all own memory-only identities of a never-durable draft', () => {
+  const storage = memory(), set = storage.setItem;
+  let broken = true;
+  storage.setItem = (key, value) => { if (broken && key.startsWith('p:')) throw new Error('Fixture write failed.'); set(key, value); };
+  const s = store(storage).s, d = s.load('Never-durable invented words.');
+  s.mark(d.id, 'refining');
+  broken = false;
+  s.remove(d.id, { release: () => true });
+  s.sync({ key: 'p' });
+  assert.equal(s.get(d.id), null);
+  const reload = store(storage).s; reload.load('');
+  assert.equal(reload.get(d.id), null); assert.equal(reload.deleted().text, 'Never-durable invented words.');
+});
+
+test('Leg 2: a failed witness deletion keeps the memory owner usable for the next edit', () => {
+  const storage = memory(), s = store(storage).s, d = s.load('Invented old words.');
+  const witness = s.witnessOf(d.id), set = storage.setItem, remove = storage.removeItem;
+  let failWrite = true, failRemoval = true;
+  storage.setItem = (key, value) => { if (failWrite && key.startsWith('p:')) throw new Error('Fixture write failed.'); set(key, value); };
+  assert.throws(() => s.transition(d.id, { text: 'Invented newer words.',
+    alt: { text: 'Invented complete original.', kind: 'original' } }), /browser storage readback failed/);
+  failWrite = false;
+  storage.removeItem = key => { if (failRemoval && key === witness.key) throw new Error('Fixture removal failed.'); remove(key); };
+  assert.throws(() => s.remove(d.id, { release: () => true }), /browser storage would not delete/);
+  assert.equal(s.get(d.id).text, 'Invented newer words.');
+  assert.equal(s.get(d.id).alt.text, 'Invented complete original.');
+  assert.equal(storage.getItem(witness.key), witness.value);
+  failRemoval = false;
+  assert.doesNotThrow(() => s.setText(d.id, 'Invented next words after recovery.'));
+  assert.equal(s.get(d.id).memoryOnly, false);
+  const reload = store(storage).s; reload.load('');
+  assert.equal(reload.get(d.id).text, 'Invented next words after recovery.');
+  assert.equal(reload.get(d.id).alt.text, 'Invented complete original.');
+});
