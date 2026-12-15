@@ -1,6 +1,7 @@
 """P1.2 tests for I-3 (scripts/engine/identity.py) and I-13 (config/field_ownership.toml)."""
 from __future__ import annotations
 
+import hashlib
 import inspect
 from pathlib import Path
 import sys
@@ -24,9 +25,14 @@ from engine.state import (
     CoreExtensions,
     FillerLoadError,
     StateRefused,
+    messages,
+    programs,
     require_executable_filler,
+    schema,
     seal_write_modules,
+    sessions,
 )
+from engine.store import Store
 
 
 def _make_ns_link(tmp_path: Path, target: str = INIT_CGROUP_NS, name: str = "ns_cgroup") -> Path:
@@ -394,3 +400,172 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
     with pytest.raises(FillerLoadError) as miss_exc:
         require_executable_filler("F1", "X1")
     assert miss_exc.value.piece is None
+
+    # Every 2c public core writer in programs/sessions/messages forbids bypass/path parameters.
+    forbidden = {"extensions", "piece", "config_path", "cgroup_file", "ns_link", "process_reader"}
+    for mod_obj in (programs, sessions, messages):
+        for name, fn in inspect.getmembers(mod_obj, inspect.isfunction):
+            if name.startswith("_") or fn.__module__ != mod_obj.__name__:
+                continue
+            params = set(inspect.signature(fn).parameters.keys())
+            assert not (forbidden & params), f"{mod_obj.__name__}.{name} exposes forbidden params {forbidden & params}"
+
+
+def _open_state_store() -> Store:
+    store = Store.memory()
+    schema.ensure(store)
+    return store
+
+
+def _seed_session(
+    tx,
+    sid: str,
+    *,
+    engine: str = "claude",
+    role: str = "worker",
+    generation: int | None = 1,
+    binding_secret: str | None = "secret-tok",
+    close_requested_at: float | None = None,
+    seat: str | None = None,
+    holds_seat: int = 0,
+) -> None:
+    binding_sha = hashlib.sha256(binding_secret.encode("utf-8")).hexdigest() if binding_secret else None
+    tx.execute(
+        """INSERT INTO sessions (
+            id, engine, program, socket, parent, role,
+            model, requested_model, requested_ladder, requested_rung,
+            generation, pid, pid_start, boot_id, binding_sha256,
+            spool, read_offset, seat, seat_number, holds_seat, seat_input,
+            covered_seq, stop_kind, stopped_at,
+            context_tokens, context_window, context_at,
+            started_at, started_by_job, close_requested_at, close_requested_by,
+            engine_session_id, program_kind, transcript_path, run_dir, run_scope,
+            drained_generation, close_on_done, label, excluded_families, prompt_source
+        ) VALUES (
+            ?, ?, NULL, NULL, NULL, ?,
+            NULL, NULL, NULL, NULL,
+            ?, NULL, NULL, ?, ?,
+            NULL, NULL, ?, NULL, ?, NULL,
+            0, NULL, NULL,
+            NULL, NULL, NULL,
+            100.0, NULL, ?, NULL,
+            NULL, 'freestanding', NULL, ?, NULL,
+            NULL, 0, NULL, NULL, NULL
+        )""",
+        (
+            sid,
+            engine,
+            role,
+            generation,
+            "boot-1" if engine != "opencode" else None,
+            binding_sha,
+            seat,
+            holds_seat,
+            close_requested_at,
+            "/tmp/run" if engine != "opencode" else None,
+        ),
+    )
+
+
+def test_generation_and_binding_checked():
+    store = _open_state_store()
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-1", engine="claude", generation=2, binding_secret="cc-secret")
+            _seed_session(tx, "agy-1", engine="antigravity", generation=3, binding_secret="agy-secret")
+            _seed_session(tx, "ses_1", engine="opencode", generation=None, binding_secret=None)
+
+            # Claude exact match succeeds (positional-or-keyword env supported).
+            ok_cc = sessions.check_caller(
+                tx,
+                "cc-1",
+                {"CC_CONTEXT_EXECUTION_ID": "cc-1", "CC_CONTEXT_GENERATION": "2", "CC_CONTEXT_BINDING": "cc-secret"},
+            )
+            assert ok_cc["id"] == "cc-1"
+
+            # Stale generation on Claude refuses stale_generation.
+            with pytest.raises(StateRefused) as exc_info:
+                sessions.check_caller(
+                    tx,
+                    "cc-1",
+                    {"CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "cc-secret"},
+                )
+            assert exc_info.value.code == "stale_generation"
+
+            # Wrong or missing binding on Claude refuses binding_mismatch.
+            with pytest.raises(StateRefused) as exc_info:
+                sessions.check_caller(
+                    tx,
+                    "cc-1",
+                    {"CC_CONTEXT_GENERATION": "2", "CC_CONTEXT_BINDING": "wrong"},
+                )
+            assert exc_info.value.code == "binding_mismatch"
+
+            # Neon exact match succeeds; stale generation and binding mismatch refuse.
+            ok_agy = sessions.check_caller(
+                tx,
+                env={"AGY_CONTEXT_EXECUTION_ID": "agy-1", "AGY_CONTEXT_GENERATION": "3", "AGY_CONTEXT_BINDING": "agy-secret"},
+            )
+            assert ok_agy["id"] == "agy-1"
+            with pytest.raises(StateRefused) as exc_info:
+                sessions.check_caller(tx, "agy-1", {"AGY_CONTEXT_GENERATION": "2", "AGY_CONTEXT_BINDING": "agy-secret"})
+            assert exc_info.value.code == "stale_generation"
+            with pytest.raises(StateRefused) as exc_info:
+                sessions.check_caller(tx, "agy-1", {"AGY_CONTEXT_GENERATION": "3", "AGY_CONTEXT_BINDING": ""})
+            assert exc_info.value.code == "binding_mismatch"
+
+            # OpenCode checks no generation/binding; disagrees with mismatched env var -> identity_mismatch.
+            assert sessions.check_caller(tx, "ses_1", {"OPENCODE_SESSION_ID": "ses_1"})["id"] == "ses_1"
+            with pytest.raises(StateRefused) as exc_info:
+                sessions.check_caller(tx, "ses_1", {"OPENCODE_SESSION_ID": "ses_other"})
+            assert exc_info.value.code == "identity_mismatch"
+    finally:
+        store.close()
+
+
+def test_close_requested_refused():
+    store = _open_state_store()
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-closed", engine="claude", generation=1, binding_secret="s", close_requested_at=500.0)
+            with pytest.raises(StateRefused) as exc_info:
+                sessions.check_caller(
+                    tx,
+                    "cc-closed",
+                    {"CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "s"},
+                )
+            assert exc_info.value.code == "close_requested"
+    finally:
+        store.close()
+
+
+def test_no_session_row_refused():
+    store = _open_state_store()
+    try:
+        with store.write("state") as tx:
+            with pytest.raises(StateRefused) as exc_info:
+                sessions.check_caller(tx, "cc-missing", {})
+            assert exc_info.value.code == "no_session_row"
+            with pytest.raises(StateRefused) as exc_info:
+                sessions.check_caller(tx, env={"OPENCODE_SESSION_ID": "ses_missing"})
+            assert exc_info.value.code == "no_session_row"
+    finally:
+        store.close()
+
+
+def test_holds_read_inside_write_transaction():
+    store = _open_state_store()
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "ses_mgr", engine="opencode", role="manager", generation=None, binding_secret=None, seat="role:primary", holds_seat=1)
+            _seed_session(tx, "ses_other", engine="opencode", role="manager", generation=None, binding_secret=None, seat="role:primary", holds_seat=0)
+            assert sessions.holds(tx, "ses_mgr", "role:primary") is True
+            assert sessions.holds(tx, "ses_other", "role:primary") is False
+            assert sessions.holds(tx, "ses_mgr", "role:desk") is False
+            # Swap inside same tx -> holds immediately reflects live tx state.
+            tx.execute("UPDATE sessions SET holds_seat = 0 WHERE id = 'ses_mgr'")
+            tx.execute("UPDATE sessions SET holds_seat = 1 WHERE id = 'ses_other'")
+            assert sessions.holds(tx, "ses_mgr", "role:primary") is False
+            assert sessions.holds(tx, "ses_other", "role:primary") is True
+    finally:
+        store.close()

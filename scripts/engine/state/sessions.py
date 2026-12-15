@@ -1,0 +1,2205 @@
+"""Core single-owner writers, I-3 checks, bounded owes_work, and X11 proofs for `sessions` (Destination 2, 2c)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import time
+from typing import Any, Mapping, Sequence
+
+from .. import identity
+from ..identity import IdentityRefused, _non_empty_session_vars
+from . import CoreExtensions, FillerLoadError, StateRefused, require_executable_filler, seal_write_modules
+from .process import read_process
+
+_AP_ID_RE = re.compile(r"^\[ap:[A-Za-z0-9]{3,}\]$")
+_VALID_ENGINES = frozenset({"claude", "opencode", "antigravity"})
+_STANDING_SEATS = frozenset({"role:primary", "role:inbox", "role:desk", "role:allocator"})
+_RECOVERABLE_STANDING_SEATS = frozenset({"role:inbox", "role:desk", "role:allocator"})
+_VALID_STOP_KINDS = frozenset({"done", "partial", "failed", "halted", "waiting", "handoff"})
+_STOP_STANCE_KINDS = frozenset({"done", "halted", "waiting"})
+
+_CORE_SESSION_COLUMNS: frozenset[str] = frozenset({
+    "id",
+    "engine",
+    "program",
+    "socket",
+    "parent",
+    "role",
+    "model",
+    "requested_model",
+    "requested_ladder",
+    "requested_rung",
+    "generation",
+    "pid",
+    "pid_start",
+    "boot_id",
+    "binding_sha256",
+    "spool",
+    "read_offset",
+    "seat",
+    "seat_number",
+    "holds_seat",
+    "seat_input",
+    "covered_seq",
+    "stop_kind",
+    "stopped_at",
+    "context_tokens",
+    "context_window",
+    "context_at",
+    "started_at",
+    "started_by_job",
+    "close_requested_at",
+    "close_requested_by",
+    "engine_session_id",
+    "program_kind",
+    "transcript_path",
+    "run_dir",
+    "run_scope",
+    "drained_generation",
+    "close_on_done",
+    "label",
+    "excluded_families",
+    "prompt_source",
+})
+
+
+def _load_extensions_requiring(piece: str, interface: str) -> CoreExtensions:
+    try:
+        exts = identity.load_extension_fillers()
+    except FillerLoadError as exc:
+        if exc.piece == piece:
+            raise StateRefused(
+                f"required_piece_missing:{piece}",
+                f"required filler {piece} failed to load for {interface}: {exc.message}",
+                details={"piece": piece, "interface": interface},
+            ) from None
+        raise
+    require_executable_filler(piece, interface, registry=exts)
+    return exts
+
+
+def _validate_ap_id(value: Any, *, field: str = "id") -> str:
+    if not isinstance(value, str) or not _AP_ID_RE.match(value):
+        raise StateRefused("invalid_argument", f"{field} must be a bracketed [ap:CORE] handle, got {value!r}")
+    return value
+
+
+def _validate_seat_syntax(seat: Any) -> str:
+    if not isinstance(seat, str):
+        raise StateRefused("invalid_argument", f"invalid seat: {seat!r}")
+    if seat in _STANDING_SEATS:
+        return seat
+    if seat.startswith("program:") and _AP_ID_RE.match(seat[len("program:") :]):
+        return seat
+    raise StateRefused("invalid_argument", f"invalid seat address: {seat!r}")
+
+
+def _parse_stored_exclusions(raw: Any) -> list[str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        return list(raw)
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            raise StateRefused("not_proved", f"malformed excluded_families JSON: {raw!r}") from None
+        if not isinstance(parsed, list) or not all(isinstance(x, str) and x.strip() for x in parsed):
+            raise StateRefused("not_proved", f"invalid excluded_families value: {raw!r}")
+        return parsed
+    raise StateRefused("not_proved", f"invalid excluded_families value: {raw!r}")
+
+
+def _sha256_hex(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+def _parse_int_env(env: Mapping[str, Any], name: str) -> int | None:
+    raw = env.get(name)
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return int(raw.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _read_effective_exclusions_for_session(tx: Any, row: Mapping[str, Any]) -> list[str] | None:
+    if row["program"] is not None:
+        prog = tx.execute(
+            "SELECT excluded_families FROM programs WHERE id = ?",
+            (row["program"],),
+        ).fetchone()
+        if prog is None:
+            raise StateRefused("no_program", f"program {row['program']} has no row")
+        if prog["excluded_families"] is None:
+            raise StateRefused("not_recorded", f"exclusions for program {row['program']} are not recorded")
+        return _parse_stored_exclusions(prog["excluded_families"])
+    return _parse_stored_exclusions(row["excluded_families"])
+
+
+# @beacon[
+#   id=engine.state.sessions@check_caller,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=In-transaction I-3 caller check (Design §3.1): resolves session_identity when omitted, checks explicit session_id against env when provided, enforces open row plus Claude/Neon generation and SHA256 binding verification.,
+# ]
+def check_caller(
+    tx: Any,
+    session_id: str | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Attest a session caller inside `tx`, enforcing open status and Claude/Neon generation+binding."""
+    if session_id is None:
+        try:
+            sid = identity.session_identity(os.environ if env is None else env)
+        except IdentityRefused as err:
+            raise StateRefused(err.code, err.message) from None
+    else:
+        sid = session_id
+        if env is not None:
+            found = _non_empty_session_vars(env)
+            if len(found) > 1:
+                names = ", ".join(name for name, _ in found)
+                raise StateRefused(
+                    "several_identities",
+                    f"multiple session identity environment variables set: {names}",
+                )
+            if len(found) == 1 and found[0][1] != session_id:
+                raise StateRefused(
+                    "identity_mismatch",
+                    f"caller {session_id!r} disagrees with {found[0][0]}={found[0][1]!r}",
+                )
+
+    row = tx.execute("SELECT * FROM sessions WHERE id = ?", (sid,)).fetchone()
+    if row is None:
+        raise StateRefused("no_session_row", f"session {sid!r} has no row")
+    if row["close_requested_at"] is not None:
+        raise StateRefused("close_requested", f"session {sid!r} has close requested")
+
+    check_env = os.environ if env is None else env
+    engine = row["engine"]
+    if engine == "claude":
+        gen = _parse_int_env(check_env, "CC_CONTEXT_GENERATION")
+        if gen is None or gen != row["generation"]:
+            raise StateRefused(
+                "stale_generation",
+                f"CC_CONTEXT_GENERATION={check_env.get('CC_CONTEXT_GENERATION')!r} does not match generation {row['generation']}",
+            )
+        binding = check_env.get("CC_CONTEXT_BINDING")
+        if not isinstance(binding, str) or not binding or row["binding_sha256"] != _sha256_hex(binding):
+            raise StateRefused("binding_mismatch", f"CC_CONTEXT_BINDING does not match session {sid!r}")
+    elif engine == "antigravity":
+        gen = _parse_int_env(check_env, "AGY_CONTEXT_GENERATION")
+        if gen is None or gen != row["generation"]:
+            raise StateRefused(
+                "stale_generation",
+                f"AGY_CONTEXT_GENERATION={check_env.get('AGY_CONTEXT_GENERATION')!r} does not match generation {row['generation']}",
+            )
+        binding = check_env.get("AGY_CONTEXT_BINDING")
+        if not isinstance(binding, str) or not binding or row["binding_sha256"] != _sha256_hex(binding):
+            raise StateRefused("binding_mismatch", f"AGY_CONTEXT_BINDING does not match session {sid!r}")
+    return dict(row)
+
+
+# @beacon[
+#   id=engine.state.sessions@holds,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Indexed in-transaction seat-hold predicate (Design §3.5, invariant 8) over UNIQUE idx_sessions_seat_held.,
+# ]
+def holds(tx: Any, session_id: str, seat: str) -> bool:
+    """Return True iff `session_id` currently holds `seat` (`holds_seat = 1`) in `tx`."""
+    row = tx.execute(
+        "SELECT id FROM sessions WHERE seat = ? AND holds_seat = 1",
+        (seat,),
+    ).fetchone()
+    return row is not None and row["id"] == session_id
+
+
+# @beacon[
+#   id=engine.state.sessions@owes_work,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Single-source two-probe bounded owes_work implementation shared with Room.session_owes_work (T2BC-1, Design §5.5): probes passing UNIQUE index and idx_messages_owes_work partial index excluding job:oc-base-warm while keeping null-sender carries.,
+# ]
+def owes_work(tx: Any, session_id: str) -> bool:
+    """Return True iff `session_id` has a non-warm `passing` or uncovered `passed` message."""
+    sess = tx.execute("SELECT covered_seq FROM sessions WHERE id = ?", (session_id,)).fetchone()
+    if sess is None:
+        raise StateRefused("no_session_row", f"session {session_id!r} has no row")
+
+    passing = tx.execute(
+        """SELECT 1 FROM messages
+           WHERE passed_to = ? AND state = 'passing'
+             AND (sender IS NULL OR sender != 'job:oc-base-warm')
+           LIMIT 1""",
+        (session_id,),
+    ).fetchone()
+    if passing is not None:
+        return True
+
+    uncovered = tx.execute(
+        """SELECT 1 FROM messages
+           WHERE passed_to = ? AND state = 'passed'
+             AND (sender IS NULL OR sender != 'job:oc-base-warm')
+             AND passed_seq > ?
+           LIMIT 1""",
+        (session_id, sess["covered_seq"]),
+    ).fetchone()
+    return uncovered is not None
+
+
+def _expand_exclusions(
+    exclusions: Sequence[str] | None,
+    catalog: Mapping[str, Any] | None,
+) -> tuple[frozenset[str] | None, dict[str, Any] | None]:
+    if exclusions is None:
+        return None, {"proved": False, "code": "not_recorded", "reason": "exclusions are not recorded"}
+    if not isinstance(exclusions, (list, tuple)):
+        return None, {"proved": False, "code": "not_proved", "reason": "exclusions must be a sequence"}
+    if len(exclusions) == 0:
+        return frozenset(), None
+    if not isinstance(catalog, Mapping):
+        return None, {"proved": False, "code": "not_proved", "reason": "model catalog is absent"}
+    rules = catalog.get("rules")
+    expanded: set[str] = set()
+    for entry in exclusions:
+        if not isinstance(entry, str) or not entry.strip():
+            return None, {"proved": False, "code": "not_proved", "reason": f"invalid exclusion entry {entry!r}"}
+        if entry.startswith("rule:"):
+            rule_name = entry[len("rule:") :]
+            if not isinstance(rules, Mapping) or rule_name not in rules:
+                return None, {"proved": False, "code": "not_proved", "reason": f"unknown exclusion rule {entry!r}"}
+            members = rules[rule_name]
+            if not isinstance(members, (list, tuple, set, frozenset)) or not members:
+                return None, {"proved": False, "code": "not_proved", "reason": f"empty or invalid rule {entry!r}"}
+            for fam in members:
+                if not isinstance(fam, str) or not fam.strip():
+                    return None, {"proved": False, "code": "not_proved", "reason": f"invalid family in {entry!r}"}
+                expanded.add(fam)
+        else:
+            expanded.add(entry)
+    return frozenset(expanded), None
+
+
+def _check_catalog_model(
+    model_id: Any,
+    expanded_exclusions: frozenset[str],
+    catalog: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    if not isinstance(model_id, str) or not model_id.strip():
+        return {"proved": False, "code": "not_proved", "reason": "model is absent"}
+    if not isinstance(catalog, Mapping):
+        return {"proved": False, "code": "not_proved", "reason": "model catalog is absent"}
+    models = catalog.get("models")
+    if not isinstance(models, Mapping) or model_id not in models:
+        return {"proved": False, "code": "not_proved", "reason": f"model {model_id!r} not in catalog"}
+    entry = models[model_id]
+    if not isinstance(entry, Mapping):
+        return {"proved": False, "code": "not_proved", "reason": f"malformed catalog entry for {model_id!r}"}
+    family = entry.get("family")
+    if not isinstance(family, str) or not family.strip():
+        return {"proved": False, "code": "not_proved", "reason": f"model {model_id!r} lacks catalog family"}
+    if family in expanded_exclusions:
+        return {
+            "proved": False,
+            "code": "not_proved",
+            "reason": f"model {model_id!r} family {family!r} is excluded",
+        }
+    return {"proved": True, "code": None, "reason": None}
+
+
+def _check_catalog_ladder(
+    ladder_id: Any,
+    expanded_exclusions: frozenset[str],
+    catalog: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    if not isinstance(ladder_id, str) or not ladder_id.strip():
+        return {"proved": False, "code": "not_proved", "reason": "ladder is absent"}, ()
+    if not isinstance(catalog, Mapping):
+        return {"proved": False, "code": "not_proved", "reason": "model catalog is absent"}, ()
+    ladders = catalog.get("ladders")
+    if not isinstance(ladders, Mapping) or ladder_id not in ladders:
+        return {"proved": False, "code": "not_proved", "reason": f"ladder {ladder_id!r} not in catalog"}, ()
+    rungs = ladders[ladder_id]
+    if not isinstance(rungs, (list, tuple)) or not rungs:
+        return {"proved": False, "code": "not_proved", "reason": f"ladder {ladder_id!r} is empty"}, ()
+    for rung in rungs:
+        res = _check_catalog_model(rung, expanded_exclusions, catalog)
+        if not res["proved"]:
+            return res, ()
+    return {"proved": True, "code": None, "reason": None}, tuple(rungs)
+
+
+# @beacon[
+#   id=engine.state.sessions@x11_admit_request,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Core X11 request admission proof (Design §12 X11, §11.3): exact catalog lookup for requested_model or every rung of requested_ladder; fails closed on missing catalog/model/rule/ladder with zero substring fallback.,
+# ]
+def x11_admit_request(
+    exclusions: Sequence[str] | None,
+    *,
+    requested_model: str | None,
+    requested_ladder: str | None = None,
+    catalog: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Pure core X11 admission check over exact catalog entries; fails closed on any absence."""
+    expanded, err = _expand_exclusions(exclusions, catalog)
+    if err is not None:
+        return err
+    assert expanded is not None
+    if len(expanded) == 0:
+        return {"proved": True, "code": None, "reason": None}
+    if requested_model is not None:
+        return _check_catalog_model(requested_model, expanded, catalog)
+    if requested_ladder is not None:
+        res, _rungs = _check_catalog_ladder(requested_ladder, expanded, catalog)
+        return res
+    return {
+        "proved": False,
+        "code": "not_proved",
+        "reason": "neither requested_model nor requested_ladder is recorded",
+    }
+
+
+def x11_prove_claim(
+    exclusions: Sequence[str] | None,
+    *,
+    engine: str,
+    model: str | None,
+    requested_model: str | None,
+    requested_ladder: str | None = None,
+    catalog: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Pure core X11 claim proof per engine (Claude confirmed model; Neon request + receipt; OpenCode request)."""
+    expanded, err = _expand_exclusions(exclusions, catalog)
+    if err is not None:
+        return err
+    assert expanded is not None
+    if len(expanded) == 0:
+        return {"proved": True, "code": None, "reason": None}
+
+    if engine == "claude":
+        return _check_catalog_model(model, expanded, catalog)
+    if engine == "antigravity":
+        req_res = x11_admit_request(
+            exclusions,
+            requested_model=requested_model,
+            requested_ladder=requested_ladder,
+            catalog=catalog,
+        )
+        if not req_res["proved"]:
+            return req_res
+        if not isinstance(model, str) or not model.strip():
+            return {"proved": False, "code": "not_proved", "reason": "Neon setup receipt model is not recorded"}
+        if requested_model is not None:
+            if model != requested_model:
+                return {
+                    "proved": False,
+                    "code": "not_proved",
+                    "reason": f"Neon setup receipt {model!r} does not match requested_model {requested_model!r}",
+                }
+            return {"proved": True, "code": None, "reason": None}
+        _l_res, rungs = _check_catalog_ladder(requested_ladder, expanded, catalog)
+        if model not in rungs:
+            return {
+                "proved": False,
+                "code": "not_proved",
+                "reason": f"Neon setup receipt {model!r} is not an admitted rung of ladder {requested_ladder!r}",
+            }
+        return {"proved": True, "code": None, "reason": None}
+    if engine == "opencode":
+        return x11_admit_request(
+            exclusions,
+            requested_model=requested_model,
+            requested_ladder=requested_ladder,
+            catalog=catalog,
+        )
+    return {"proved": False, "code": "not_proved", "reason": f"unknown engine {engine!r}"}
+
+
+def x11_prove_protected_seating(
+    tx: Any,
+    *,
+    session_id: str,
+    exclusions: Sequence[str] | None,
+    proof_facts: Mapping[str, Any] | None,
+    catalog: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Per-engine CAS proof at protected program seating (Design §10.2 step 4); raises StateRefused on failure."""
+    expanded, err = _expand_exclusions(exclusions, catalog)
+    if err is not None:
+        raise StateRefused(err["code"], err["reason"])
+    assert expanded is not None
+    if len(expanded) == 0:
+        return {"proved": True, "code": None, "reason": None}
+
+    row = tx.execute(
+        """SELECT engine, generation, model, requested_model, requested_ladder, close_requested_at
+           FROM sessions WHERE id = ?""",
+        (session_id,),
+    ).fetchone()
+    if row is None:
+        raise StateRefused("no_session_row", f"session {session_id!r} has no row")
+    if row["close_requested_at"] is not None:
+        raise StateRefused("close_requested", f"session {session_id!r} has close requested")
+    if not isinstance(proof_facts, Mapping):
+        raise StateRefused("not_proved", "protected seating proof_facts are absent")
+
+    engine = row["engine"]
+    if engine == "claude":
+        pf_gen = proof_facts.get("generation")
+        pf_model = proof_facts.get("model")
+        if proof_facts.get("route_supported") is not True:
+            raise StateRefused("not_proved", "Claude protected seating requires route_supported=True")
+        if pf_gen is None or isinstance(pf_gen, bool) or row["generation"] != pf_gen:
+            raise StateRefused("not_proved", "Claude generation moved since step 3 confirmation")
+        if not isinstance(pf_model, str) or row["model"] != pf_model:
+            raise StateRefused("not_proved", "Claude confirmed model changed or is null since step 3")
+        res = _check_catalog_model(pf_model, expanded, catalog)
+        if not res["proved"]:
+            raise StateRefused(res["code"], res["reason"])
+        return res
+
+    if engine == "antigravity":
+        pf_gen = proof_facts.get("generation")
+        pf_model = proof_facts.get("model")
+        if pf_gen is None or isinstance(pf_gen, bool) or row["generation"] != pf_gen:
+            raise StateRefused("not_proved", "Neon generation moved since step 3 confirmation")
+        if not isinstance(pf_model, str) or row["model"] != pf_model:
+            raise StateRefused("not_proved", "Neon setup receipt model changed or is null since step 3")
+        if row["requested_model"] is not None:
+            if row["requested_model"] != pf_model:
+                raise StateRefused("not_proved", "Neon requested_model does not equal confirmed setup receipt")
+            res = _check_catalog_model(pf_model, expanded, catalog)
+            if not res["proved"]:
+                raise StateRefused(res["code"], res["reason"])
+            return res
+        pf_ladder = proof_facts.get("requested_ladder")
+        if not isinstance(pf_ladder, str) or row["requested_ladder"] != pf_ladder:
+            raise StateRefused("not_proved", "Neon requested_ladder missing or changed since step 3")
+        res, rungs = _check_catalog_ladder(pf_ladder, expanded, catalog)
+        if not res["proved"]:
+            raise StateRefused(res["code"], res["reason"])
+        if pf_model not in rungs:
+            raise StateRefused("not_proved", f"Neon model {pf_model!r} not in ladder {pf_ladder!r}")
+        return res
+
+    if engine == "opencode":
+        pf_req_model = proof_facts.get("requested_model")
+        if pf_req_model is not None:
+            if not isinstance(pf_req_model, str) or row["requested_model"] != pf_req_model:
+                raise StateRefused("not_proved", "OpenCode requested_model missing or changed since step 3")
+            res = _check_catalog_model(pf_req_model, expanded, catalog)
+            if not res["proved"]:
+                raise StateRefused(res["code"], res["reason"])
+            return res
+        pf_ladder = proof_facts.get("requested_ladder")
+        if (
+            row["requested_model"] is None
+            and isinstance(pf_ladder, str)
+            and row["requested_ladder"] == pf_ladder
+        ):
+            res, _rungs = _check_catalog_ladder(pf_ladder, expanded, catalog)
+            if not res["proved"]:
+                raise StateRefused(res["code"], res["reason"])
+            return res
+        raise StateRefused("not_proved", "OpenCode protected seating proof_facts missing requested_model/ladder")
+
+    raise StateRefused("not_proved", f"unknown engine {engine!r}")
+
+
+# @beacon[
+#   id=engine.state.sessions@pre_effect_start,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=OpenCode pre-effect transaction before native load/fork (Design §12.3 rule 8): enforces Rule 7 F1 on manager_fork and runs bound X12 pre_effect and optional X1 pre_effect hooks.,
+# ]
+def pre_effect_start(
+    tx: Any,
+    *,
+    start_key: str,
+    engine: str,
+    native_source: str,
+    start_args: Mapping[str, Any] | None = None,
+    preflight: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Commit pre-effect X12 purge fence / use row (and X1 pre_effect hooks) before OpenCode load/fork."""
+    if engine != "opencode":
+        raise StateRefused("invalid_argument", f"pre_effect_start is OpenCode-only, got engine={engine!r}")
+    if not isinstance(start_key, str) or not start_key.strip():
+        raise StateRefused("invalid_argument", "start_key must be a non-empty string")
+    if not isinstance(native_source, str) or not native_source.strip():
+        raise StateRefused("invalid_argument", "native_source must be a non-empty string")
+
+    args_map = dict(start_args) if isinstance(start_args, Mapping) else {}
+    role = args_map.get("role")
+    if role == "manager_fork":
+        exts = _load_extensions_requiring("F1", "X1")
+    else:
+        exts = identity.load_extension_fillers()
+
+    ts = time.time() if now is None else float(now)
+    for _piece, hook in exts.hooks_for("X12"):
+        hook(
+            tx,
+            phase="pre_effect",
+            session=None,
+            program=args_map.get("program"),
+            source=native_source,
+            start_key=start_key,
+            engine=engine,
+            outcome=None,
+            now=ts,
+        )
+
+    for phase in ("gate", "record"):
+        for _piece, hook in exts.hooks_for("X1"):
+            hook(
+                tx,
+                phase=phase,
+                mode="pre_effect",
+                engine=engine,
+                role=role,
+                session=None,
+                generation=None,
+                model=None,
+                requested_model=args_map.get("requested_model"),
+                requested_ladder=args_map.get("requested_ladder"),
+                requested_rung=args_map.get("requested_rung"),
+                parent=args_map.get("parent"),
+                program=args_map.get("program"),
+                seat=args_map.get("seat"),
+                caller=args_map.get("caller"),
+                start_args=start_args,
+                native_source=native_source,
+                preflight=preflight,
+                start_key=start_key,
+                now=ts,
+            )
+
+    return {"start_key": start_key, "engine": engine, "native_source": native_source}
+
+
+# @beacon[
+#   id=engine.state.sessions@start,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Core I-16 sessions.start writer (41 core cols only): validates row, attests caller_check/started_by_job, enforces Rule 7 executable F1 on Claude and manager_fork, runs X11/X12/X1, and handles OpenCode post_create_refusal_mode closed row + X6.,
+# ]
+def start(
+    tx: Any,
+    *,
+    core_row: Mapping[str, Any],
+    caller_check: Mapping[str, Any] | None = None,
+    preflight: Mapping[str, Any] | None = None,
+    start_args: Mapping[str, Any] | None = None,
+    native_source: str | None = None,
+    post_create_refusal_mode: bool = False,
+    catalog: Mapping[str, Any] | None = None,
+    env: Mapping[str, Any] | None = None,
+    attested_job_start: bool = False,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Insert a new core `sessions` row inside `tx`.
+
+    Accepted limit (Dan [ap:JN7YK8], 2026-12-14 16:07:02 EST): on OpenCode and Neon,
+    requested_model (plus Neon's immutable setup receipt) is our recorded primary-session
+    fact; external midway model switches outside our acts and models called by a session's
+    own tools or sub-agents are accepted limits, never held here.
+    """
+    if not isinstance(core_row, Mapping):
+        raise StateRefused("invalid_argument", "core_row must be a mapping")
+    unknown_keys = sorted(set(core_row.keys()) - _CORE_SESSION_COLUMNS)
+    if unknown_keys:
+        raise StateRefused("invalid_argument", f"non-core or unknown columns in core_row: {unknown_keys}")
+    if core_row.get("started_by_job") is not None:
+        raise StateRefused("invalid_argument", "started_by_job may not be supplied in core_row; use attested_job_start")
+
+    sid = core_row.get("id")
+    if not isinstance(sid, str) or not sid.strip():
+        raise StateRefused("invalid_argument", "core_row.id must be a non-empty string")
+    engine = core_row.get("engine")
+    if engine not in _VALID_ENGINES:
+        raise StateRefused("invalid_argument", f"invalid engine: {engine!r}")
+    role = core_row.get("role")
+    if not isinstance(role, str) or not role.strip():
+        raise StateRefused("invalid_argument", "core_row.role must be a non-empty string")
+
+    close_on_done = core_row.get("close_on_done")
+    if isinstance(close_on_done, bool) or close_on_done not in (0, 1):
+        raise StateRefused("invalid_argument", f"close_on_done must be explicitly 0 or 1, got {close_on_done!r}")
+
+    program = core_row.get("program")
+    program_kind = core_row.get("program_kind")
+    if program is not None:
+        _validate_ap_id(program, field="program")
+        if program_kind != "program":
+            raise StateRefused("invalid_argument", "program_kind must be 'program' when program is non-null")
+        if core_row.get("excluded_families") is not None:
+            raise StateRefused("invalid_argument", "sessions.excluded_families must be None when program is non-null")
+    else:
+        if program_kind != "freestanding":
+            raise StateRefused("invalid_argument", "program_kind must be 'freestanding' when program is None")
+
+    # Core birth invariants on columns owned by later acts.
+    if core_row.get("model") is not None:
+        raise StateRefused("invalid_argument", "sessions.model must be None at start")
+    if core_row.get("holds_seat", 0) != 0 or isinstance(core_row.get("holds_seat", 0), bool):
+        raise StateRefused("invalid_argument", "sessions.holds_seat must be 0 at start")
+    if core_row.get("covered_seq", 0) != 0 or isinstance(core_row.get("covered_seq", 0), bool):
+        raise StateRefused("invalid_argument", "sessions.covered_seq must be 0 at start")
+    for must_be_none in (
+        "seat_number",
+        "seat_input",
+        "spool",
+        "read_offset",
+        "stop_kind",
+        "stopped_at",
+        "context_tokens",
+        "context_window",
+        "context_at",
+        "close_requested_at",
+        "close_requested_by",
+        "engine_session_id",
+        "transcript_path",
+        "run_scope",
+        "drained_generation",
+    ):
+        if core_row.get(must_be_none) is not None:
+            raise StateRefused("invalid_argument", f"sessions.{must_be_none} must be None at start")
+
+    generation = core_row.get("generation")
+    boot_id = core_row.get("boot_id")
+    binding_sha256 = core_row.get("binding_sha256")
+    run_dir = core_row.get("run_dir")
+    if core_row.get("pid") is not None or core_row.get("pid_start") is not None:
+        raise StateRefused("invalid_argument", "pid and pid_start must be None at start")
+    if engine in ("claude", "antigravity"):
+        if isinstance(generation, bool) or generation != 1:
+            raise StateRefused("invalid_argument", f"{engine} start requires generation == 1, got {generation!r}")
+        for req_name, req_val in (("boot_id", boot_id), ("binding_sha256", binding_sha256), ("run_dir", run_dir)):
+            if not isinstance(req_val, str) or not req_val.strip():
+                raise StateRefused("invalid_argument", f"{engine} start requires non-empty {req_name}")
+    else:
+        if any(v is not None for v in (generation, boot_id, binding_sha256, run_dir)):
+            raise StateRefused(
+                "invalid_argument",
+                "OpenCode start requires generation, boot_id, binding_sha256, and run_dir to be None",
+            )
+
+    seat_val = core_row.get("seat")
+    if seat_val is not None:
+        _validate_seat_syntax(seat_val)
+    socket_val = core_row.get("socket")
+    if socket_val is not None:
+        _validate_ap_id(socket_val, field="socket")
+
+    if program is not None:
+        prog_row = tx.execute(
+            "SELECT lifecycle, excluded_families FROM programs WHERE id = ?",
+            (program,),
+        ).fetchone()
+        if prog_row is None:
+            raise StateRefused("no_program", f"program {program} has no row")
+        if prog_row["lifecycle"] != "open":
+            raise StateRefused("program_not_open", f"program {program} lifecycle is {prog_row['lifecycle']!r}, not 'open'")
+        if prog_row["excluded_families"] is None:
+            raise StateRefused("not_recorded", f"exclusions for program {program} are not recorded")
+        effective_exclusions = _parse_stored_exclusions(prog_row["excluded_families"])
+        stored_exclusions_json: str | None = None
+    else:
+        raw_ex = core_row.get("excluded_families")
+        if raw_ex is None:
+            effective_exclusions = None
+            stored_exclusions_json = None
+        elif isinstance(raw_ex, list):
+            if not all(isinstance(x, str) and x.strip() and x == x.strip() for x in raw_ex):
+                raise StateRefused("invalid_argument", "excluded_families list entries must be non-empty strings")
+            effective_exclusions = list(raw_ex)
+            stored_exclusions_json = json.dumps(effective_exclusions)
+        elif isinstance(raw_ex, str):
+            effective_exclusions = _parse_stored_exclusions(raw_ex)
+            stored_exclusions_json = json.dumps(effective_exclusions)
+        else:
+            raise StateRefused("invalid_argument", f"invalid excluded_families: {raw_ex!r}")
+
+    caller_row: dict[str, Any] | None = None
+    if caller_check is not None:
+        if not isinstance(caller_check, Mapping):
+            raise StateRefused("invalid_argument", "caller_check must be a mapping")
+        caller_row = check_caller(tx, caller_check.get("caller"), caller_check.get("env"))
+        if role == "manager_fork" and caller_row["role"] != "manager":
+            raise StateRefused(
+                "not_a_forking_role",
+                f"manager_fork requires caller role 'manager', got {caller_row['role']!r}",
+            )
+        if role == "conductor_fork" and caller_row["role"] != "conductor":
+            raise StateRefused(
+                "not_a_forking_role",
+                f"conductor_fork requires caller role 'conductor', got {caller_row['role']!r}",
+            )
+
+    started_by_job: str | None = None
+    if attested_job_start:
+        try:
+            unit_kind, bare_unit = identity.attested_unit(environ=env)
+            actors = identity.load_non_session_actors()
+        except IdentityRefused as err:
+            raise StateRefused(err.code, err.message) from None
+        if unit_kind != "job":
+            raise StateRefused("no_authority", f"attested_job_start requires a job unit, got {unit_kind}:{bare_unit}")
+        actor_row = actors.get(f"{bare_unit}.service")
+        if actor_row is None or not (
+            "scheduled_start" in actor_row["acts"] or "standing_recover" in actor_row["acts"]
+        ):
+            raise StateRefused(
+                "act_not_listed",
+                f"job:{bare_unit} does not list 'scheduled_start' or 'standing_recover'",
+            )
+        if core_row.get("parent") is not None:
+            raise StateRefused("invalid_argument", "listed-job start requires parent to be None")
+        started_by_job = f"job:{bare_unit}"
+
+    # Rule 7: F1 X1 is required for Claude starts and manager_fork on every engine.
+    if engine == "claude" or role == "manager_fork":
+        exts = _load_extensions_requiring("F1", "X1")
+    else:
+        exts = identity.load_extension_fillers()
+
+    label = core_row.get("label")
+    if label is not None:
+        if not isinstance(label, str) or not label.strip():
+            raise StateRefused("invalid_argument", "label must be a non-empty string when given")
+        if (
+            tx.execute(
+                "SELECT 1 FROM sessions WHERE label = ? AND close_requested_at IS NULL LIMIT 1",
+                (label,),
+            ).fetchone()
+            is not None
+        ):
+            raise StateRefused("label_in_use", f"open session label {label!r} is already in use")
+
+    ts = time.time() if now is None else float(now)
+    started_at = ts if core_row.get("started_at") is None else float(core_row["started_at"])
+    req_model = core_row.get("requested_model")
+    req_ladder = core_row.get("requested_ladder")
+    req_rung = core_row.get("requested_rung")
+    parent_val = core_row.get("parent")
+    prompt_source = core_row.get("prompt_source")
+    caller_id = caller_row["id"] if caller_row is not None else started_by_job
+
+    def _run_gates() -> None:
+        if effective_exclusions is not None and len(effective_exclusions) > 0:
+            admit = x11_admit_request(
+                effective_exclusions,
+                requested_model=req_model,
+                requested_ladder=req_ladder,
+                catalog=catalog,
+            )
+            if not admit["proved"]:
+                raise StateRefused(admit["code"], admit["reason"])
+
+        if native_source is not None and engine in ("claude", "antigravity"):
+            for _piece, hook in exts.hooks_for("X12"):
+                hook(
+                    tx,
+                    phase="start",
+                    session=sid,
+                    program=program,
+                    source=native_source,
+                    start_key=None,
+                    engine=engine,
+                    outcome=None,
+                    now=ts,
+                )
+
+        for _piece, hook in exts.hooks_for("X1"):
+            hook(
+                tx,
+                phase="gate",
+                mode="start",
+                engine=engine,
+                role=role,
+                session=sid,
+                generation=generation,
+                model=None,
+                requested_model=req_model,
+                requested_ladder=req_ladder,
+                requested_rung=req_rung,
+                parent=parent_val,
+                program=program,
+                seat=seat_val,
+                caller=caller_id,
+                start_args=start_args,
+                native_source=native_source,
+                preflight=preflight,
+                start_key=None,
+                now=ts,
+            )
+
+    def _insert_row(*, close_at: float | None, close_by: str | None) -> None:
+        try:
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, program, socket, parent, role,
+                    model, requested_model, requested_ladder, requested_rung,
+                    generation, pid, pid_start, boot_id, binding_sha256,
+                    spool, read_offset, seat, seat_number, holds_seat, seat_input,
+                    covered_seq, stop_kind, stopped_at,
+                    context_tokens, context_window, context_at,
+                    started_at, started_by_job, close_requested_at, close_requested_by,
+                    engine_session_id, program_kind, transcript_path, run_dir, run_scope,
+                    drained_generation, close_on_done, label, excluded_families, prompt_source
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?,
+                    NULL, ?, ?, ?,
+                    ?, NULL, NULL, ?, ?,
+                    NULL, NULL, ?, NULL, 0, NULL,
+                    0, NULL, NULL,
+                    NULL, NULL, NULL,
+                    ?, ?, ?, ?,
+                    NULL, ?, NULL, ?, NULL,
+                    NULL, ?, ?, ?, ?
+                )""",
+                (
+                    sid,
+                    engine,
+                    program,
+                    socket_val,
+                    parent_val,
+                    role,
+                    req_model,
+                    req_ladder,
+                    req_rung,
+                    generation,
+                    boot_id,
+                    binding_sha256,
+                    seat_val,
+                    started_at,
+                    started_by_job,
+                    close_at,
+                    close_by,
+                    program_kind,
+                    run_dir,
+                    close_on_done,
+                    label,
+                    stored_exclusions_json,
+                    prompt_source,
+                ),
+            )
+        except sqlite3.IntegrityError as err:
+            msg = str(err)
+            if "label" in msg:
+                raise StateRefused("label_in_use", f"open session label {label!r} is already in use") from None
+            raise
+
+    if post_create_refusal_mode:
+        try:
+            _run_gates()
+        except StateRefused as exc:
+            closer = (
+                caller_row["id"]
+                if caller_row is not None
+                else started_by_job
+                if attested_job_start
+                else parent_val or "engine"
+            )
+            _insert_row(close_at=ts, close_by=closer)
+            for _piece, hook in exts.hooks_for("X6"):
+                hook(tx, session=sid, closer=closer, door=None, now=ts)
+            if native_source is not None:
+                for _piece, hook in exts.hooks_for("X12"):
+                    hook(
+                        tx,
+                        phase="outcome",
+                        session=sid,
+                        program=program,
+                        source=native_source,
+                        start_key=None,
+                        engine=engine,
+                        outcome=f"refused:{exc.code}",
+                        now=ts,
+                    )
+            return {
+                "session": sid,
+                "generation": generation,
+                "refused": True,
+                "code": exc.code,
+                "message": exc.message,
+                "close_requested_at": ts,
+            }
+    else:
+        _run_gates()
+
+    _insert_row(close_at=None, close_by=None)
+
+    for _piece, hook in exts.hooks_for("X1"):
+        hook(
+            tx,
+            phase="record",
+            mode="start",
+            engine=engine,
+            role=role,
+            session=sid,
+            generation=generation,
+            model=None,
+            requested_model=req_model,
+            requested_ladder=req_ladder,
+            requested_rung=req_rung,
+            parent=parent_val,
+            program=program,
+            seat=seat_val,
+            caller=caller_id,
+            start_args=start_args,
+            native_source=native_source,
+            preflight=preflight,
+            start_key=None,
+            now=ts,
+        )
+
+    if native_source is not None and engine == "opencode":
+        for _piece, hook in exts.hooks_for("X12"):
+            hook(
+                tx,
+                phase="outcome",
+                session=sid,
+                program=program,
+                source=native_source,
+                start_key=None,
+                engine=engine,
+                outcome="created",
+                now=ts,
+            )
+
+    return {"session": sid, "generation": generation, "refused": False}
+
+
+# @beacon[
+#   id=engine.state.sessions@begin_opencode_model_switch,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=OpenCode two-tx model switch Tx1 (Design §3.1, Dan [ap:H72OHQ]): validates OpenCode & unclosed, checks X11 admission, and clears requested_* to NULL before HTTP with zero witness/journal.,
+# ]
+def begin_opencode_model_switch(
+    tx: Any,
+    *,
+    session: str,
+    requested_model: str | None,
+    requested_ladder: str | None = None,
+    requested_rung: str | None = None,
+    catalog: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Tx1 of OpenCode model switch: validate X11 and clear `requested_*` to NULL before HTTP.
+
+    Accepted limits (Design §3.1 & §6.5; Dan [ap:H72OHQ] simplicity ruling): no switch
+    witness, lock file, clock, or crash-repair journal; concurrent own-act switches both
+    passed X11, and an interrupted/lost-reply switch or external switch outside our acts
+    is an accepted limit.
+    """
+    row = tx.execute("SELECT * FROM sessions WHERE id = ?", (session,)).fetchone()
+    if row is None:
+        raise StateRefused("no_session_row", f"session {session!r} has no row")
+    if row["engine"] != "opencode":
+        raise StateRefused("invalid_argument", f"model switch is OpenCode-only, got engine={row['engine']!r}")
+    if row["close_requested_at"] is not None:
+        raise StateRefused("close_requested", f"session {session!r} has close requested")
+
+    exclusions = _read_effective_exclusions_for_session(tx, row)
+    if exclusions is not None and len(exclusions) > 0:
+        admit = x11_admit_request(
+            exclusions,
+            requested_model=requested_model,
+            requested_ladder=requested_ladder,
+            catalog=catalog,
+        )
+        if not admit["proved"]:
+            raise StateRefused(admit["code"], admit["reason"])
+
+    cur = tx.execute(
+        """UPDATE sessions
+           SET requested_model = NULL, requested_ladder = NULL, requested_rung = NULL
+           WHERE id = ? AND engine = 'opencode' AND close_requested_at IS NULL""",
+        (session,),
+    )
+    return {"cleared": cur.rowcount == 1}
+
+
+# @beacon[
+#   id=engine.state.sessions@complete_opencode_model_switch,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=OpenCode two-tx model switch Tx2 (Design §3.1, Dan [ap:H72OHQ]): writes requested_* strictly on 2xx succeeded=True for an unclosed OpenCode session, leaving NULL on any failure.,
+# ]
+def complete_opencode_model_switch(
+    tx: Any,
+    *,
+    session: str,
+    succeeded: bool,
+    requested_model: str | None = None,
+    requested_ladder: str | None = None,
+    requested_rung: str | None = None,
+) -> dict[str, Any]:
+    """Tx2 of OpenCode model switch: record `requested_*` on 2xx, else keep NULL."""
+    if not succeeded:
+        return {"updated": False}
+    cur = tx.execute(
+        """UPDATE sessions
+           SET requested_model = ?, requested_ladder = ?, requested_rung = ?
+           WHERE id = ? AND engine = 'opencode' AND close_requested_at IS NULL""",
+        (requested_model, requested_ladder, requested_rung, session),
+    )
+    return {"updated": cur.rowcount == 1}
+
+
+def _close_session_attested(
+    tx: Any,
+    *,
+    session: str,
+    actor: str,
+    door: str | None = None,
+    now: float | None = None,
+    exts: CoreExtensions | None = None,
+    require_started_by_job: str | None = None,
+) -> dict[str, Any]:
+    row = tx.execute(
+        "SELECT close_requested_at FROM sessions WHERE id = ?",
+        (session,),
+    ).fetchone()
+    if row is None:
+        raise StateRefused("no_session_row", f"session {session!r} has no row")
+
+    ts = time.time() if now is None else float(now)
+    if require_started_by_job is not None:
+        cur = tx.execute(
+            """UPDATE sessions
+               SET close_requested_at = ?, close_requested_by = ?
+               WHERE id = ? AND close_requested_at IS NULL AND started_by_job = ?""",
+            (ts, actor, session, require_started_by_job),
+        )
+    else:
+        cur = tx.execute(
+            """UPDATE sessions
+               SET close_requested_at = ?, close_requested_by = ?
+               WHERE id = ? AND close_requested_at IS NULL""",
+            (ts, actor, session),
+        )
+
+    if cur.rowcount == 0:
+        existing = tx.execute(
+            "SELECT close_requested_at FROM sessions WHERE id = ?",
+            (session,),
+        ).fetchone()
+        return {"close_requested_at": existing["close_requested_at"], "changed": False}
+
+    loaded_exts = identity.load_extension_fillers() if exts is None else exts
+    app_door = door if actor.startswith("app:") else None
+    for _piece, hook in loaded_exts.hooks_for("X6"):
+        hook(tx, session=session, closer=actor, door=app_door, now=ts)
+    return {"close_requested_at": ts, "changed": True}
+
+
+# @beacon[
+#   id=engine.state.sessions@close_failed_start,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Claude-host close of its own failed new start (Design §3.1): writes close_requested_by='claude-host' once + bound X6 and returns close_requested_at float.,
+# ]
+def close_failed_start(
+    tx: Any,
+    *,
+    session: str,
+    now: float | None = None,
+) -> float:
+    """Close a failed new start as `'claude-host'` once, invoking bound X6; return `close_requested_at`."""
+    res = _close_session_attested(tx, session=session, actor="claude-host", door=None, now=now)
+    return float(res["close_requested_at"])
+
+
+def _holder_cannot_act(
+    holder: Mapping[str, Any] | None,
+    expect_holder_generation: int | None,
+) -> bool:
+    if holder is None:
+        return True
+    if holder["close_requested_at"] is not None:
+        return True
+    if holder["engine"] == "opencode":
+        return False
+    if expect_holder_generation is None or isinstance(expect_holder_generation, bool):
+        return False
+    if holder["generation"] != expect_holder_generation:
+        return False
+    return read_process(holder["pid"], holder["pid_start"], holder["boot_id"]) == "gone"
+
+
+# @beacon[
+#   id=engine.state.sessions@seat,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Core I-6 seating CAS (Design §3.5): checks all 5 authority cases in tx, program_mismatch/close_requested/X11/X12, bounded O(log N) seat_number max via idx_sessions_seat_seat_number, first_input, carries copying delivery, gone: ring or OpenCode superseded return, optional handoff outgoing close + X6, and X2.,
+# ]
+def seat(
+    tx: Any,
+    *,
+    seat: str,
+    session: str,
+    expect_holder: str | None,
+    first_input: Mapping[str, Any],
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    attested_recovery: bool = False,
+    expect_holder_generation: int | None = None,
+    number: int | None = None,
+    birth_program: str | None = None,
+    handoff_close_outgoing: bool = False,
+    protected_proof: Mapping[str, Any] | None = None,
+    catalog: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Seat `session` into `seat` in one atomic CAS transaction (Design §3.5)."""
+    from . import messages
+
+    _validate_seat_syntax(seat)
+    if not isinstance(first_input, Mapping):
+        raise StateRefused("first_input_required", "every seating requires first_input")
+    for req_field in ("key", "kind", "sender", "body", "delivery"):
+        if req_field not in first_input:
+            raise StateRefused("first_input_required", f"first_input missing required field {req_field!r}")
+
+    new_row = tx.execute("SELECT * FROM sessions WHERE id = ?", (session,)).fetchone()
+    if new_row is None:
+        raise StateRefused("no_session_row", f"new holder session {session!r} has no row")
+    if new_row["close_requested_at"] is not None:
+        raise StateRefused("close_requested", f"new holder session {session!r} has close requested")
+    if new_row["seat"] not in (None, seat):
+        raise StateRefused(
+            "seat_mismatch",
+            f"session {session!r} already belongs to seat {new_row['seat']!r}, cannot take {seat!r}",
+        )
+
+    is_program_seat = seat.startswith("program:")
+    target_program = seat[len("program:") :] if is_program_seat else None
+    if is_program_seat and new_row["program"] != target_program:
+        raise StateRefused(
+            "program_mismatch",
+            f"session {session!r} program {new_row['program']!r} does not match seat {seat!r}",
+        )
+
+    current_holder = tx.execute(
+        "SELECT * FROM sessions WHERE seat = ? AND holds_seat = 1",
+        (seat,),
+    ).fetchone()
+    current_holder_id = current_holder["id"] if current_holder is not None else None
+    if current_holder_id != expect_holder:
+        raise StateRefused(
+            "holder_changed",
+            f"seat {seat!r} holder is {current_holder_id!r}, expected {expect_holder!r}",
+            details={"seat": seat, "holder": current_holder_id},
+        )
+
+    # Evaluate the 5 exact authority cases inside tx (Design §3.5:8-12).
+    case_num: int | None = None
+    caller_actor: str | None = None
+
+    if birth_program is not None:
+        if (
+            seat == f"program:{birth_program}"
+            and expect_holder is None
+            and tx.execute("SELECT 1 FROM programs WHERE id = ?", (birth_program,)).fetchone() is not None
+        ):
+            case_num = 3
+            if caller is not None:
+                caller_actor = check_caller(tx, caller, env)["id"]
+    elif attested_recovery:
+        if seat in _RECOVERABLE_STANDING_SEATS:
+            try:
+                unit_kind, bare_unit = identity.attested_unit(environ=env)
+                actors = identity.load_non_session_actors()
+            except IdentityRefused as err:
+                raise StateRefused(err.code, err.message) from None
+            if (unit_kind, bare_unit) == ("job", "oc-standing-recover"):
+                actor_row = actors.get("oc-standing-recover.service")
+                if actor_row is None or "standing_recover" not in actor_row["acts"]:
+                    raise StateRefused("act_not_listed", "job:oc-standing-recover does not list 'standing_recover'")
+                if _holder_cannot_act(current_holder, expect_holder_generation):
+                    case_num = 5
+                    caller_actor = "job:oc-standing-recover"
+    else:
+        # Check session caller cases (1 and 2) when caller or session env is present.
+        has_caller_claim = caller is not None or bool(_non_empty_session_vars(os.environ if env is None else env))
+        if has_caller_claim:
+            caller_row = check_caller(tx, caller, env)
+            cid = caller_row["id"]
+            caller_actor = cid
+            if expect_holder == cid and holds(tx, cid, seat):
+                case_num = 1
+            elif holds(tx, cid, "role:primary"):
+                case_num = 2
+            elif is_program_seat and holds(tx, cid, "role:desk"):
+                case_num = 2
+            elif is_program_seat and holds(tx, cid, "role:allocator") and _holder_cannot_act(
+                current_holder, expect_holder_generation
+            ):
+                case_num = 2
+        if case_num is None and seat == "role:primary" and _holder_cannot_act(
+            current_holder, expect_holder_generation
+        ):
+            case_num = 4
+
+    if case_num is None:
+        raise StateRefused(
+            "no_authority",
+            f"caller is not authorized to seat {seat!r} (current holder: {current_holder_id!r})",
+            details={"seat": seat, "holder": current_holder_id},
+        )
+
+    if handoff_close_outgoing:
+        if expect_holder is None or expect_holder == session:
+            raise StateRefused("invalid_argument", "handoff_close_outgoing requires a distinct expect_holder")
+        if caller_actor is None or not (
+            caller_actor == expect_holder or holds(tx, caller_actor, "role:primary")
+        ):
+            raise StateRefused(
+                "no_authority",
+                f"caller {caller_actor!r} may not close outgoing holder {expect_holder!r}",
+            )
+
+    # Protected-program X11 CAS check on program:P seats.
+    if is_program_seat:
+        prog_row = tx.execute(
+            "SELECT excluded_families FROM programs WHERE id = ?",
+            (target_program,),
+        ).fetchone()
+        if prog_row is None:
+            raise StateRefused("no_program", f"program {target_program} has no row")
+        if prog_row["excluded_families"] is None:
+            raise StateRefused("not_recorded", f"exclusions for program {target_program} are not recorded")
+        prog_exclusions = _parse_stored_exclusions(prog_row["excluded_families"])
+        if prog_exclusions:
+            x11_prove_protected_seating(
+                tx,
+                session_id=session,
+                exclusions=prog_exclusions,
+                proof_facts=protected_proof,
+                catalog=catalog,
+            )
+
+    ts = time.time() if now is None else float(now)
+    exts = identity.load_extension_fillers()
+
+    # X12 purge fence before writes.
+    for _piece, hook in exts.hooks_for("X12"):
+        hook(
+            tx,
+            phase="session_fence",
+            session=session,
+            program=target_program,
+            source=None,
+            start_key=None,
+            engine=new_row["engine"],
+            outcome=None,
+            now=ts,
+        )
+
+    # Bounded O(log N) O10 numbering over covering partial index idx_sessions_seat_seat_number.
+    prior_row = tx.execute(
+        """SELECT seat_number FROM sessions
+           WHERE seat = ? AND seat IS NOT NULL
+           ORDER BY seat_number DESC LIMIT 1""",
+        (seat,),
+    ).fetchone()
+    prior_max = prior_row["seat_number"] if prior_row is not None else None
+
+    if case_num == 3:
+        if number is not None:
+            raise StateRefused("number_refused", f"birth seating for {seat!r} sets seat_number=1; number refused")
+        seat_number = 1
+    elif prior_max is None:
+        if number is None or isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            raise StateRefused("number_required", f"first bind of {seat!r} requires positive integer number")
+        seat_number = number
+    else:
+        if number is not None:
+            raise StateRefused(
+                "number_refused",
+                f"seat {seat!r} already has seat_number {prior_max}; explicit number refused",
+            )
+        seat_number = int(prior_max) + 1
+
+    # CAS holder swap.
+    if expect_holder is not None:
+        swap_cur = tx.execute(
+            "UPDATE sessions SET holds_seat = 0 WHERE id = ? AND seat = ? AND holds_seat = 1",
+            (expect_holder, seat),
+        )
+        if swap_cur.rowcount != 1:
+            raise StateRefused("holder_changed", f"outgoing holder {expect_holder!r} no longer holds {seat!r}")
+
+    tx.execute(
+        "UPDATE sessions SET seat = ?, seat_number = ?, holds_seat = 1 WHERE id = ?",
+        (seat, seat_number, session),
+    )
+
+    first_msg, _created = messages._insert_message_impl(
+        tx,
+        key=first_input["key"],
+        kind=first_input["kind"],
+        sender=first_input["sender"],
+        to=session,
+        body=first_input["body"],
+        delivery=first_input["delivery"],
+        record=first_input.get("record"),
+        reply_to=first_input.get("reply_to"),
+        supersedes=first_input.get("supersedes"),
+        carry_of=None,
+        wake=first_input.get("wake"),
+        door=first_input.get("door"),
+        now=ts,
+        exts=exts,
+    )
+    tx.execute(
+        "UPDATE sessions SET seat_input = ? WHERE id = ?",
+        (first_msg["id"], session),
+    )
+
+    carry_rows: list[dict[str, Any]] = []
+    if expect_holder is not None:
+        assert current_holder is not None
+        uncovered = tx.execute(
+            """SELECT id FROM messages
+               WHERE passed_to = ? AND state = 'passed' AND "to" = ? AND passed_seq > ?
+               ORDER BY id""",
+            (expect_holder, seat, current_holder["covered_seq"]),
+        ).fetchall()
+        for urow in uncovered:
+            carried = messages._carry_impl(tx, urow["id"], now=ts, exts=exts)
+            if carried is not None:
+                carry_rows.append(carried[0])
+
+    # gone: ring for program: seats (Design §5.5:13).
+    gone_ring_id: int | None = None
+    if is_program_seat:
+        prev_gone_key = f"gone:{seat}:{expect_holder}" if expect_holder is not None else None
+        if new_row["engine"] in ("claude", "antigravity"):
+            ring_sender = caller_actor or first_input.get("sender")
+            if not ring_sender:
+                raise StateRefused("invalid_argument", "cannot determine sender for gone: ring")
+            supersedes_id: int | None = None
+            if prev_gone_key is not None:
+                prev_ring = tx.execute(
+                    "SELECT id FROM messages WHERE key = ?",
+                    (prev_gone_key,),
+                ).fetchone()
+                if prev_ring is not None:
+                    supersedes_id = prev_ring["id"]
+            gone_msg, _g_created = messages._insert_message_impl(
+                tx,
+                key=f"gone:{seat}:{session}",
+                kind="ring",
+                sender=ring_sender,
+                to="role:inbox",
+                body=f"{session} ({seat}) process gone",
+                delivery="steer",
+                record=None,
+                reply_to=None,
+                supersedes=supersedes_id,
+                carry_of=None,
+                wake=f"gone:{session}",
+                door=None,
+                now=ts,
+                exts=exts,
+            )
+            gone_ring_id = gone_msg["id"]
+        elif new_row["engine"] == "opencode" and prev_gone_key is not None:
+            tx.execute(
+                "UPDATE messages SET state = 'returned', returned_why = 'superseded' WHERE key = ? AND state = 'waiting'",
+                (prev_gone_key,),
+            )
+
+    if handoff_close_outgoing:
+        assert expect_holder is not None and caller_actor is not None
+        _close_session_attested(
+            tx,
+            session=expect_holder,
+            actor=caller_actor,
+            door=None,
+            now=ts,
+            exts=exts,
+        )
+
+    for _piece, hook in exts.hooks_for("X2"):
+        hook(tx, seat=seat, session=session, previous=expect_holder, case=case_num, now=ts)
+
+    return {
+        "seat_number": seat_number,
+        "previous": expect_holder,
+        "carries": carry_rows,
+        "seat_input": first_msg["id"],
+        "gone_ring_id": gone_ring_id,
+    }
+
+
+# @beacon[
+#   id=engine.state.sessions@stop,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Core I-7 stop verb (Design §3.1): no-timeout level wait on passing covers, Store.write(seal_write_modules()) on done, already-covered total no-op FIRST (T2BC-3), covered_seq CAS, stance, quick-lead seal via Room.marks(tx=) before close/close_on_done, owes_work -> X5.,
+# ]
+def stop(
+    store: Any,
+    *,
+    caller: str,
+    covers: int,
+    kind: str,
+    stance: str | None = None,
+    stance_note: str | None = None,
+    stance_until: float | None = None,
+    close: bool = False,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+    poll_interval: float = 0.02,
+) -> dict[str, Any]:
+    """Record a session stop covering `covers` inside one transaction (Design §3.1:41-52)."""
+    from . import programs
+
+    if not isinstance(kind, str) or kind not in _VALID_STOP_KINDS:
+        raise StateRefused("invalid_argument", f"invalid stop kind: {kind!r}")
+    mapped_stance = kind if kind in _STOP_STANCE_KINDS else None
+    if stance is not None and stance != mapped_stance:
+        raise StateRefused(
+            "invalid_argument",
+            f"explicit stance {stance!r} disagrees with stop kind {kind!r} (expected {mapped_stance!r})",
+        )
+
+    # No-timeout level wait while covers is passing to caller (Design §3.1:45).
+    while True:
+        rows = store.read("SELECT state, passed_to FROM messages WHERE id = ?", (covers,))
+        if rows and rows[0]["state"] == "passing" and rows[0]["passed_to"] == caller:
+            time.sleep(poll_interval)
+            continue
+        break
+
+    write_modules = seal_write_modules() if kind == "done" else "state"
+    ts = time.time() if now is None else float(now)
+
+    with store.write(write_modules) as tx:
+        caller_row = check_caller(tx, caller, env)
+        msg = tx.execute(
+            "SELECT id, state, passed_to, passed_seq FROM messages WHERE id = ?",
+            (covers,),
+        ).fetchone()
+        if msg is None:
+            raise StateRefused("covers_not_passed", f"message M-{covers} does not exist")
+        if msg["state"] != "passed" or msg["passed_to"] != caller or msg["passed_seq"] is None:
+            raise StateRefused(
+                "covers_not_passed",
+                f"message M-{covers} is {msg['state']!r} (passed_to={msg['passed_to']!r}), not passed to {caller!r}",
+                details={"message_id": covers, "state": msg["state"], "passed_to": msg["passed_to"]},
+            )
+
+        # Already-covered TOTAL NO-OP FIRST (Design §3.1:45, T2BC-3): zero writes, zero hook calls.
+        if caller_row["covered_seq"] >= msg["passed_seq"]:
+            return {"covered_seq": caller_row["covered_seq"], "changed": False}
+
+        if caller_row["engine"] in ("claude", "antigravity"):
+            cur = tx.execute(
+                """UPDATE sessions
+                   SET covered_seq = ?, stop_kind = ?, stopped_at = ?
+                   WHERE id = ? AND close_requested_at IS NULL AND covered_seq < ? AND generation = ?""",
+                (msg["passed_seq"], kind, ts, caller, msg["passed_seq"], caller_row["generation"]),
+            )
+        else:
+            cur = tx.execute(
+                """UPDATE sessions
+                   SET covered_seq = ?, stop_kind = ?, stopped_at = ?
+                   WHERE id = ? AND close_requested_at IS NULL AND covered_seq < ?""",
+                (msg["passed_seq"], kind, ts, caller, msg["passed_seq"]),
+            )
+        if cur.rowcount == 0:
+            latest = tx.execute("SELECT covered_seq FROM sessions WHERE id = ?", (caller,)).fetchone()
+            return {"covered_seq": latest["covered_seq"], "changed": False}
+
+        exts = identity.load_extension_fillers()
+        caller_seat = caller_row["seat"]
+        held_program = (
+            caller_seat[len("program:") :]
+            if isinstance(caller_seat, str)
+            and caller_seat.startswith("program:")
+            and holds(tx, caller, caller_seat)
+            else None
+        )
+
+        if held_program is not None:
+            programs.set_stance(
+                tx,
+                id=held_program,
+                stance=mapped_stance,
+                stance_note=stance_note,
+                stance_until=stance_until,
+                caller=caller,
+                env=env,
+                now=ts,
+            )
+
+        # Quick-lead --done seal BEFORE own close/close_on_done (Design §3.1:52, §2.1:27).
+        if kind == "done" and held_program is not None:
+            prog = tx.execute(
+                "SELECT kind, lifecycle FROM programs WHERE id = ?",
+                (held_program,),
+            ).fetchone()
+            if prog is not None and prog["kind"] == "quick" and prog["lifecycle"] in ("open", None):
+                from ..room import Room
+
+                marks_res = Room(tx.store).marks(kind="keep", subject=held_program, tx=tx)
+                if not isinstance(marks_res, Mapping) or not marks_res.get("ok"):
+                    code = marks_res.get("code", "unknown_coverage") if isinstance(marks_res, Mapping) else "unknown_coverage"
+                    message = (
+                        marks_res.get("message", "cannot read keep marks")
+                        if isinstance(marks_res, Mapping)
+                        else "cannot read keep marks"
+                    )
+                    raise StateRefused(str(code), str(message))
+                keep_items = marks_res.get("items")
+                if keep_items is None:
+                    keep_items = marks_res.get("data") or []
+                if not keep_items:
+                    programs._seal_attested(
+                        tx,
+                        id=held_program,
+                        actor=caller,
+                        door=None,
+                        now=ts,
+                        exts=exts,
+                    )
+
+        closing_self = bool(close or (kind == "done" and caller_row["close_on_done"] == 1))
+        if closing_self:
+            _close_session_attested(tx, session=caller, actor=caller, door=None, now=ts, exts=exts)
+
+        still_owes = owes_work(tx, caller)
+        for _piece, hook in exts.hooks_for("X5"):
+            hook(
+                tx,
+                caller=caller,
+                kind=kind,
+                covers=covers,
+                owes_work=still_owes,
+                close=closing_self,
+                now=ts,
+            )
+
+        return {"covered_seq": msg["passed_seq"], "changed": True}
+
+
+# @beacon[
+#   id=engine.state.sessions@request_close,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Core I-8 close writer (Design §3.1, T2BC-2): enforces 4 exact close actors incl. attested listed job matching started_by_job (zero timeout code), expect_seat CAS, once-only close_requested_at, and bound X6.,
+# ]
+def request_close(
+    tx: Any,
+    *,
+    session: str,
+    by: str | None = None,
+    expect_seat: str | None = None,
+    door: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    failed_start_by_host: bool = False,
+    attested_actor: bool = False,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Request close on `session` under one of the 4 exact core close actors + optional `expect_seat` CAS."""
+    require_started_by_job: str | None = None
+    actor_door: str | None = None
+
+    if failed_start_by_host:
+        if by not in (None, "claude-host"):
+            raise StateRefused("invalid_argument", f"failed_start_by_host requires by=None or 'claude-host', got {by!r}")
+        actor = "claude-host"
+    elif attested_actor:
+        try:
+            unit_kind, bare_unit = identity.attested_unit(environ=env)
+            actors = identity.load_non_session_actors()
+        except IdentityRefused as err:
+            raise StateRefused(err.code, err.message) from None
+        actor_row = actors.get(f"{bare_unit}.service")
+        if actor_row is None or "close" not in actor_row["acts"]:
+            raise StateRefused(
+                "act_not_listed",
+                f"{unit_kind}:{bare_unit} does not list act 'close' in config/field_ownership.toml",
+            )
+        actor = f"{unit_kind}:{bare_unit}"
+        if unit_kind == "app":
+            actor_door = door
+        elif unit_kind == "job":
+            target_row = tx.execute(
+                "SELECT started_by_job FROM sessions WHERE id = ?",
+                (session,),
+            ).fetchone()
+            if target_row is None:
+                raise StateRefused("no_session_row", f"session {session!r} has no row")
+            if target_row["started_by_job"] != actor:
+                raise StateRefused(
+                    "no_authority",
+                    f"{actor} may close only sessions with started_by_job={actor!r}, got {target_row['started_by_job']!r}",
+                )
+            require_started_by_job = actor
+        else:
+            raise StateRefused("no_authority", f"unsupported attested actor kind {unit_kind!r}")
+    else:
+        caller_row = check_caller(tx, by, env)
+        actor = caller_row["id"]
+
+    if expect_seat is not None:
+        _validate_seat_syntax(expect_seat)
+        if failed_start_by_host or attested_actor:
+            raise StateRefused("no_authority", "expect_seat requires a session holding role:primary or that seat")
+        if not (holds(tx, actor, "role:primary") or holds(tx, actor, expect_seat)):
+            raise StateRefused(
+                "no_authority",
+                f"caller {actor!r} holds neither role:primary nor {expect_seat!r}",
+            )
+        target = tx.execute(
+            "SELECT seat, holds_seat FROM sessions WHERE id = ?",
+            (session,),
+        ).fetchone()
+        if target is None:
+            raise StateRefused("no_session_row", f"session {session!r} has no row")
+        if target["seat"] != expect_seat or target["holds_seat"] != 1:
+            raise StateRefused(
+                "holder_changed",
+                f"session {session!r} no longer holds {expect_seat!r}",
+            )
+
+    return _close_session_attested(
+        tx,
+        session=session,
+        actor=actor,
+        door=actor_door,
+        now=now,
+        require_started_by_job=require_started_by_job,
+    )
+
+
+def wait_for_no_passing(
+    store: Any,
+    *,
+    session: str,
+    poll_interval: float = 0.02,
+) -> None:
+    """No-timeout level wait until no message is `passing` to `session`."""
+    while True:
+        rows = store.read(
+            "SELECT 1 FROM messages WHERE passed_to = ? AND state = 'passing' LIMIT 1",
+            (session,),
+        )
+        if not rows:
+            return
+        time.sleep(poll_interval)
+
+
+# @beacon[
+#   id=engine.state.sessions@next_generation,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Core host generation-advance CAS (Design §3.1): enforces Rule 7 F1 on Claude, drain/boot_id unobserved-end gate, M3 sessions.model default, X11 admission, preserves g-1 spool/read_offset and live Neon run_scope, writes generation carries, and runs X1 resume hooks.,
+# ]
+def next_generation(
+    tx: Any,
+    *,
+    session: str,
+    expected_generation: int,
+    boot_id: str,
+    binding_sha256: str,
+    requested_model: str | None = None,
+    requested_ladder: str | None = None,
+    requested_rung: str | None = None,
+    prompt_source: str | None = None,
+    live_replacement: bool = False,
+    current_boot_id: str | None = None,
+    preflight: Mapping[str, Any] | None = None,
+    start_args: Mapping[str, Any] | None = None,
+    catalog: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Advance a Claude or Neon session to `expected_generation + 1` inside `tx`."""
+    from . import messages
+
+    row = tx.execute("SELECT * FROM sessions WHERE id = ?", (session,)).fetchone()
+    if row is None:
+        raise StateRefused("no_session_row", f"session {session!r} has no row")
+    engine = row["engine"]
+    if engine not in ("claude", "antigravity"):
+        raise StateRefused("invalid_argument", f"next_generation is Claude/Neon-only, got engine={engine!r}")
+    if row["close_requested_at"] is not None:
+        raise StateRefused("close_requested", f"session {session!r} has close requested")
+    if isinstance(expected_generation, bool) or row["generation"] != expected_generation:
+        raise StateRefused(
+            "stale_generation",
+            f"expected generation {expected_generation!r}, stored generation is {row['generation']!r}",
+        )
+    if not isinstance(boot_id, str) or not boot_id.strip():
+        raise StateRefused("invalid_argument", "boot_id must be a non-empty string")
+    if not isinstance(binding_sha256, str) or not binding_sha256.strip():
+        raise StateRefused("invalid_argument", "binding_sha256 must be a non-empty string")
+
+    # Rule 7: F1 X1 required for every Claude resume.
+    if engine == "claude":
+        exts = _load_extensions_requiring("F1", "X1")
+    else:
+        exts = identity.load_extension_fillers()
+
+    # Drain / unobserved-end kernel boot_id proof (Design §3.1:28, 37).
+    effective_boot = boot_id if current_boot_id is None else current_boot_id
+    is_drained = row["drained_generation"] == expected_generation
+    ended_on_later_boot = False
+    if not is_drained:
+        if row["boot_id"] is not None:
+            ended_on_later_boot = effective_boot != row["boot_id"]
+        elif row["drained_generation"] is None:
+            cutover_row = tx.execute("SELECT boot_id FROM cutover WHERE id = 1").fetchone()
+            if cutover_row is not None and cutover_row["boot_id"]:
+                ended_on_later_boot = effective_boot != cutover_row["boot_id"]
+
+    if not live_replacement and not is_drained and not ended_on_later_boot:
+        raise StateRefused(
+            "generation_end_not_known",
+            f"generation {expected_generation} of {session!r} is neither drained nor proved ended on a later boot",
+        )
+
+    # M3 (Design §3.1:10): resume without --model reads sessions.model (never requested_model).
+    eff_req_model = requested_model
+    eff_req_ladder = requested_ladder
+    eff_req_rung = requested_rung
+    if eff_req_model is None and eff_req_ladder is None:
+        if row["model"] is None:
+            raise StateRefused(
+                "model_not_known",
+                f"session {session!r} has null confirmed model; explicit --model is required to resume",
+            )
+        eff_req_model = row["model"]
+
+    exclusions = _read_effective_exclusions_for_session(tx, row)
+    if exclusions is not None and len(exclusions) > 0:
+        admit = x11_admit_request(
+            exclusions,
+            requested_model=eff_req_model,
+            requested_ladder=eff_req_ladder,
+            catalog=catalog,
+        )
+        if not admit["proved"]:
+            raise StateRefused(admit["code"], admit["reason"])
+
+    new_gen = expected_generation + 1
+    ts = time.time() if now is None else float(now)
+
+    for _piece, hook in exts.hooks_for("X1"):
+        hook(
+            tx,
+            phase="gate",
+            mode="resume",
+            engine=engine,
+            role=row["role"],
+            session=session,
+            generation=new_gen,
+            model=None,
+            requested_model=eff_req_model,
+            requested_ladder=eff_req_ladder,
+            requested_rung=eff_req_rung,
+            parent=row["parent"],
+            program=row["program"],
+            seat=row["seat"],
+            caller=None,
+            start_args=start_args,
+            native_source=None,
+            preflight=preflight,
+            start_key=None,
+            now=ts,
+        )
+
+    # Clear Neon run_scope ONLY when g-1 is already drained or proved ended on a later boot;
+    # keep g-1's run_scope intact during live replacement on the same boot so g-1's drain reads it.
+    clear_run_scope = engine == "antigravity" and (is_drained or ended_on_later_boot)
+
+    # Leave spool and read_offset untouched as g-1's for R32-1 pre-spawn drain.
+    set_clauses = [
+        "generation = ?",
+        "model = NULL",
+        "requested_model = ?",
+        "requested_ladder = ?",
+        "requested_rung = ?",
+        "pid = NULL",
+        "pid_start = NULL",
+        "boot_id = ?",
+        "binding_sha256 = ?",
+    ]
+    params: list[Any] = [
+        new_gen,
+        eff_req_model,
+        eff_req_ladder,
+        eff_req_rung,
+        boot_id,
+        binding_sha256,
+    ]
+    if prompt_source is not None:
+        set_clauses.append("prompt_source = ?")
+        params.append(prompt_source)
+    if clear_run_scope:
+        set_clauses.append("run_scope = NULL")
+    params.extend([session, expected_generation])
+
+    cur = tx.execute(
+        f"UPDATE sessions SET {', '.join(set_clauses)} WHERE id = ? AND generation = ? AND close_requested_at IS NULL",
+        params,
+    )
+    if cur.rowcount != 1:
+        raise StateRefused("stale_generation", f"generation CAS failed for {session!r}")
+
+    # §5.6 writer 2: generation carries for uncovered passed messages from earlier generations.
+    uncovered = tx.execute(
+        """SELECT id FROM messages
+           WHERE passed_to = ? AND state = 'passed'
+             AND generation < ? AND passed_seq > ?
+           ORDER BY id""",
+        (session, new_gen, row["covered_seq"]),
+    ).fetchall()
+    carry_rows: list[dict[str, Any]] = []
+    for urow in uncovered:
+        carried = messages._carry_impl(tx, urow["id"], now=ts, exts=exts)
+        if carried is not None:
+            carry_rows.append(carried[0])
+
+    for _piece, hook in exts.hooks_for("X1"):
+        hook(
+            tx,
+            phase="record",
+            mode="resume",
+            engine=engine,
+            role=row["role"],
+            session=session,
+            generation=new_gen,
+            model=None,
+            requested_model=eff_req_model,
+            requested_ladder=eff_req_ladder,
+            requested_rung=eff_req_rung,
+            parent=row["parent"],
+            program=row["program"],
+            seat=row["seat"],
+            caller=None,
+            start_args=start_args,
+            native_source=None,
+            preflight=preflight,
+            start_key=None,
+            now=ts,
+        )
+
+    return {"session": session, "generation": new_gen, "carries": carry_rows}
+
+
+# @beacon[
+#   id=engine.state.sessions@clear_run_scope_after_drain,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Neon post-drain pre-spawn run_scope clear CAS (D-576 Note 2, Design §3.1:12,27,61): requires generation=g, pid IS NULL, drained_generation=g-1, AND close_requested_at IS NULL.,
+# ]
+def clear_run_scope_after_drain(tx: Any, *, session: str, generation: int) -> bool:
+    """Clear Neon `run_scope` after `g - 1` drained and before `g` spawns, iff still unclosed."""
+    cur = tx.execute(
+        """UPDATE sessions
+           SET run_scope = NULL
+           WHERE id = ? AND generation = ? AND pid IS NULL
+             AND drained_generation = ? AND close_requested_at IS NULL""",
+        (session, generation, generation - 1),
+    )
+    return cur.rowcount == 1
+
+
+# @beacon[
+#   id=engine.state.sessions@record_process,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Core host spawn CAS (Veto boot_id note & R32-1, Design §3.1:13,16,23,27,61): NEVER writes boot_id; atomically writes pid, pid_start, spool, read_offset=0, optional engine_session_id/run_scope under generation+pid IS NULL (+run_scope IS NULL on Neon).,
+# ]
+def record_process(
+    tx: Any,
+    *,
+    session: str,
+    generation: int,
+    pid: int,
+    pid_start: int,
+    spool: str,
+    engine_session_id: str | None = None,
+    run_scope: str | None = None,
+) -> dict[str, bool]:
+    """Record a spawned generation's process witness, new `spool`, and `read_offset = 0`; never writes `boot_id`."""
+    row = tx.execute(
+        "SELECT engine, close_requested_at FROM sessions WHERE id = ?",
+        (session,),
+    ).fetchone()
+    if row is None:
+        raise StateRefused("no_session_row", f"session {session!r} has no row")
+
+    set_clauses = [
+        "pid = ?",
+        "pid_start = ?",
+        "spool = ?",
+        "read_offset = 0",
+    ]
+    params: list[Any] = [pid, pid_start, spool]
+
+    if engine_session_id is not None:
+        set_clauses.append("engine_session_id = CASE WHEN engine_session_id IS NULL THEN ? ELSE engine_session_id END")
+        params.append(engine_session_id)
+    if run_scope is not None:
+        set_clauses.append("run_scope = CASE WHEN run_scope IS NULL THEN ? ELSE run_scope END")
+        params.append(run_scope)
+
+    where = "WHERE id = ? AND generation = ? AND pid IS NULL"
+    params.extend([session, generation])
+    if row["engine"] == "antigravity":
+        where += " AND run_scope IS NULL"
+
+    cur = tx.execute(f"UPDATE sessions SET {', '.join(set_clauses)} {where}", params)
+    latest = tx.execute(
+        "SELECT close_requested_at FROM sessions WHERE id = ?",
+        (session,),
+    ).fetchone()
+    return {
+        "updated": cur.rowcount == 1,
+        "close_requested": latest is not None and latest["close_requested_at"] is not None,
+    }
+
+
+# @beacon[
+#   id=engine.state.sessions@record_output,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Core host output-commit CAS enforcing R32-1 symmetrical two-case fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset/context/Claude model, coupled Neon messages pinned by passed_to+generation, error notices, and bound X13.,
+# ]
+def record_output(
+    tx: Any,
+    *,
+    session: str,
+    spool_generation: int,
+    spool_path: str,
+    read_offset: int,
+    context_tokens: int | None = None,
+    context_window: int | None = None,
+    context_at: float | None = None,
+    clear_claude_model: bool = False,
+    neon_replies: Sequence[tuple[str, float | None, str | None]] = (),
+    wire_refusal: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Commit host-read spool progress, usage, and coupled Neon replies under R32-1's two-case CAS fence."""
+    from . import messages
+
+    set_clauses = ["read_offset = ?"]
+    params: list[Any] = [read_offset]
+    if context_tokens is not None:
+        set_clauses.append("context_tokens = ?")
+        params.append(context_tokens)
+    if context_window is not None:
+        set_clauses.append("context_window = ?")
+        params.append(context_window)
+    if context_at is not None:
+        set_clauses.append("context_at = ?")
+        params.append(context_at)
+    if clear_claude_model:
+        set_clauses.append("model = CASE WHEN engine = 'claude' THEN NULL ELSE model END")
+
+    params.extend([session, spool_path, spool_generation, spool_generation, spool_generation + 1])
+    cur = tx.execute(
+        f"""UPDATE sessions
+            SET {', '.join(set_clauses)}
+            WHERE id = ?
+              AND spool = ?
+              AND (drained_generation IS NULL OR drained_generation < ?)
+              AND (
+                  (generation = ? AND pid IS NOT NULL)
+                  OR (generation = ? AND pid IS NULL)
+              )""",
+        params,
+    )
+    if cur.rowcount == 0:
+        return {"updated": False, "neon_replies_updated": 0}
+
+    ts = time.time() if now is None else float(now)
+    exts = identity.load_extension_fillers()
+
+    neon_replies_updated = 0
+    for native_id, replied_at, reply_error in neon_replies:
+        rcur = tx.execute(
+            """UPDATE messages
+               SET replied_at = ?, reply_error = ?
+               WHERE native_id = ? AND generation = ? AND passed_to = ?""",
+            (replied_at, reply_error, native_id, spool_generation, session),
+        )
+        neon_replies_updated += rcur.rowcount
+        if rcur.rowcount > 0 and reply_error is not None:
+            matched_msgs = tx.execute(
+                """SELECT id, sender FROM messages
+                   WHERE native_id = ? AND generation = ? AND passed_to = ?
+                   ORDER BY id""",
+                (native_id, spool_generation, session),
+            ).fetchall()
+            for msg_row in matched_msgs:
+                ring_rows = tx.execute(
+                    """SELECT "to" FROM messages
+                       WHERE state = 'waiting' AND kind = 'ring' AND wake = ?
+                       ORDER BY id""",
+                    (f"covered:{msg_row['id']}",),
+                ).fetchall()
+                targets = list(dict.fromkeys(r["to"] for r in ring_rows))
+                if not targets:
+                    sender = msg_row["sender"]
+                    if (
+                        sender is not None
+                        and tx.execute("SELECT 1 FROM sessions WHERE id = ?", (sender,)).fetchone() is not None
+                    ):
+                        targets = [sender]
+                    else:
+                        targets = ["role:primary"]
+                for target in targets:
+                    messages._insert_message_impl(
+                        tx,
+                        key=f"neon-reply-error:{msg_row['id']}:{target}",
+                        kind="notice",
+                        sender="claude-host",
+                        to=target,
+                        body=(
+                            f"Neon error reply for M-{msg_row['id']} on {session} "
+                            f"generation {spool_generation}: {reply_error}"
+                        ),
+                        delivery="steer",
+                        record=None,
+                        reply_to=None,
+                        supersedes=None,
+                        carry_of=None,
+                        wake="now",
+                        door=None,
+                        now=ts,
+                        exts=exts,
+                    )
+
+    sess_row = tx.execute("SELECT role FROM sessions WHERE id = ?", (session,)).fetchone()
+    owes = owes_work(tx, session)
+    for _piece, hook in exts.hooks_for("X13"):
+        hook(
+            tx,
+            session=session,
+            role=sess_row["role"],
+            generation=spool_generation,
+            context_tokens=context_tokens,
+            context_window=context_window,
+            context_at=context_at,
+            neon_replies=tuple(neon_replies),
+            wire_refusal=wire_refusal,
+            owes_work=owes,
+            now=ts,
+        )
+
+    return {
+        "updated": True,
+        "neon_replies_updated": neon_replies_updated,
+        "owes_work": owes,
+    }
+
+
+def confirm_model(tx: Any, *, session: str, generation: int, model: str) -> bool:
+    """Write engine-confirmed `sessions.model` once per generation for Claude or Neon (never OpenCode)."""
+    if not isinstance(model, str) or not model.strip():
+        raise StateRefused("invalid_argument", "model must be a non-empty string")
+    cur = tx.execute(
+        """UPDATE sessions
+           SET model = ?
+           WHERE id = ? AND generation = ?
+             AND engine IN ('claude', 'antigravity')
+             AND model IS NULL""",
+        (model, session, generation),
+    )
+    return cur.rowcount == 1
+
+
+def clear_model(tx: Any, *, session: str, generation: int) -> bool:
+    """Clear `sessions.model` to NULL on Claude ONLY.
+
+    On Neon (antigravity), `sessions.model` is the generation's immutable setup receipt
+    (Dan [ap:JN7YK8], 2026-12-14 16:07:02 EST; Design §3.1:10) and is never nulled by a
+    later config_option_update, so this CAS matches strictly `engine = 'claude'`.
+    """
+    cur = tx.execute(
+        "UPDATE sessions SET model = NULL WHERE id = ? AND generation = ? AND engine = 'claude'",
+        (session, generation),
+    )
+    return cur.rowcount == 1
+
+
+def record_transcript_path(
+    tx: Any,
+    *,
+    session: str,
+    generation: int,
+    transcript_path: str,
+) -> bool:
+    """Record `sessions.transcript_path` via CAS on generation when NULL or equal; False on mismatch."""
+    if not isinstance(transcript_path, str) or not transcript_path.strip():
+        raise StateRefused("invalid_argument", "transcript_path must be a non-empty string")
+    cur = tx.execute(
+        """UPDATE sessions
+           SET transcript_path = ?
+           WHERE id = ? AND generation = ?
+             AND (transcript_path IS NULL OR transcript_path = ?)""",
+        (transcript_path, session, generation, transcript_path),
+    )
+    return cur.rowcount == 1
+
+
+def record_drained(tx: Any, *, session: str, generation: int) -> bool:
+    """Monotonically advance `sessions.drained_generation` to `generation`."""
+    cur = tx.execute(
+        """UPDATE sessions
+           SET drained_generation = ?
+           WHERE id = ? AND (drained_generation IS NULL OR drained_generation < ?)""",
+        (generation, session, generation),
+    )
+    return cur.rowcount == 1
+
+
+def declare_socket(
+    tx: Any,
+    *,
+    session: str,
+    socket: str,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> bool:
+    """Declare `sessions.socket` once via CAS `WHERE socket IS NULL` by self or `role:primary`."""
+    caller_row = check_caller(tx, caller, env)
+    valid_socket = _validate_ap_id(socket, field="socket")
+    if tx.execute("SELECT 1 FROM sessions WHERE id = ?", (session,)).fetchone() is None:
+        raise StateRefused("no_session_row", f"session {session!r} has no row")
+    if caller_row["id"] != session and not holds(tx, caller_row["id"], "role:primary"):
+        raise StateRefused(
+            "no_authority",
+            f"caller {caller_row['id']} may not declare socket for {session!r}",
+        )
+    cur = tx.execute(
+        "UPDATE sessions SET socket = ? WHERE id = ? AND socket IS NULL",
+        (valid_socket, session),
+    )
+    return cur.rowcount == 1
