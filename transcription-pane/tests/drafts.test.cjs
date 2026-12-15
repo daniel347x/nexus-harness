@@ -361,3 +361,24 @@ test('Leg 2: Delete ends all own memory-only identities of a never-durable draft
   const reload = store(storage).s; reload.load('');
   assert.equal(reload.get(d.id), null); assert.equal(reload.deleted().text, 'Never-durable invented words.');
 });
+
+test('Leg 2: a failed witness deletion keeps the memory owner usable for the next edit', () => {
+  const storage = memory(), s = store(storage).s, d = s.load('Invented old words.');
+  const witness = s.witnessOf(d.id), set = storage.setItem, remove = storage.removeItem;
+  let failWrite = true, failRemoval = true;
+  storage.setItem = (key, value) => { if (failWrite && key.startsWith('p:')) throw new Error('Fixture write failed.'); set(key, value); };
+  assert.throws(() => s.transition(d.id, { text: 'Invented newer words.',
+    alt: { text: 'Invented complete original.', kind: 'original' } }), /browser storage readback failed/);
+  failWrite = false;
+  storage.removeItem = key => { if (failRemoval && key === witness.key) throw new Error('Fixture removal failed.'); remove(key); };
+  assert.throws(() => s.remove(d.id, { release: () => true }), /browser storage would not delete/);
+  assert.equal(s.get(d.id).text, 'Invented newer words.');
+  assert.equal(s.get(d.id).alt.text, 'Invented complete original.');
+  assert.equal(storage.getItem(witness.key), witness.value);
+  failRemoval = false;
+  assert.doesNotThrow(() => s.setText(d.id, 'Invented next words after recovery.'));
+  assert.equal(s.get(d.id).memoryOnly, false);
+  const reload = store(storage).s; reload.load('');
+  assert.equal(reload.get(d.id).text, 'Invented next words after recovery.');
+  assert.equal(reload.get(d.id).alt.text, 'Invented complete original.');
+});
