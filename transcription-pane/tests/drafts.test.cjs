@@ -8,7 +8,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { webcrypto } = require('node:crypto');
-const { pane, streamResponse, messageEvents } = require('./pane-fixture.cjs');
+const { pane } = require('./pane-fixture.cjs');
 const src = fs.readFileSync(path.join(__dirname, '../static/drafts.js'), 'utf8');
 const recordsSrc = fs.readFileSync(path.join(__dirname, '../static/edit-records.js'), 'utf8');
 
@@ -231,9 +231,9 @@ test('one Restore slot for every pill kind: a deleted ↩ reply goes back to its
 function desktop() {
   const gates = [];
   const f = pane({ responseHook: () => new Promise(resolve => gates.push(text =>
-    resolve(streamResponse(messageEvents({ stop_reason: 'end_turn', content: [{ type: 'text', text }] }))))) });
-  f.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
-  vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', f.ctx);
+    resolve({ok: true, json: async () => ({ schemaVersion: 1, text })}))) });
+  f.api.state.ocManagerTarget = { backend: 'opencode', sessionId: 'ses_offline', witness: 'w-offline', title: 'Offline Manager', agent: 'manager' };
+  f.plainContext('ses_offline', '[USER]\nEarlier.');
   vm.runInContext(recordsSrc, f.ctx);
   vm.runInContext(src, f.ctx);
   f.box.style.setProperty = (name, value) => { f.box.style[name] = value; };  // the fixture's element has no CSSStyleDeclaration
@@ -242,7 +242,7 @@ function desktop() {
   f.type = text => { f.box.value = text; f.run('draftChanged()'); };
   f.release = text => gates.shift()(text);
   f.provider = async () => { for (let i = 0; i < 50 && !gates.length; i++) await new Promise(r => setImmediate(r)); assert.ok(gates.length, 'provider called'); };
-  f.sends = () => f.requests.filter(([url]) => url === '/api/send').map(([, body]) => body.text);
+  f.sends = () => f.requests.filter(([url]) => url === '/api/send').map(([, body]) => body.submitted);
   return f;
 }
 

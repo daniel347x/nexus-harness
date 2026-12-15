@@ -361,7 +361,7 @@ def write_provenance(receipt, args, repo, runner):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Layout and native dialog checks use real frames where required. phone-running, phone-storage and phone-journal select focused paths in the existing phone Manager fixture; the storage baseline is opt-in evidence only. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds. The Starred hide witness counts geometry reads of folded note bodies on desktop hide/show and phone leave/return. U23's seven query-isolated suites are aliases onto existing fixtures that build that fixture's real frames and run only their piece's checks. The v2-tag-close and tag-filter-and fixtures get the real declarative App metadata for current Rounds and Saved views. Browser and node are one explicit pair (Windows chrome.exe and node.exe by default; a Linux pair by absolute --chrome/--node or OC_BROWSER_CHROME/OC_BROWSER_NODE paths and never PATH) and provenance.json in the receipt names the pair and the served asset trees.,
+#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Non-CDP --dump-dom suites launch through scripts/headless_chrome.sh (--full-chrome, private /tmp/oc-chrome-* profile, --headless=new) with no bare-Chrome fallback. Layout and native dialog checks use real frames where required. phone-running, phone-storage and phone-journal select focused paths in the existing phone Manager fixture; the storage baseline is opt-in evidence only. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds. The Starred hide witness counts geometry reads of folded note bodies on desktop hide/show and phone leave/return. U23's seven query-isolated suites are aliases onto existing fixtures that build that fixture's real frames and run only their piece's checks. The v2-tag-close and tag-filter-and fixtures get the real declarative App metadata for current Rounds and Saved views. Browser and node are one explicit pair (Windows chrome.exe and node.exe by default; a Linux pair by absolute --chrome/--node or OC_BROWSER_CHROME/OC_BROWSER_NODE paths and never PATH) and provenance.json in the receipt names the pair and the served asset trees.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -450,11 +450,13 @@ def main():
                     print(json.dumps(results[-1]), flush=True)
                     (receipt / 'browser.json').write_text(json.dumps(results, indent=2) + '\n')
                     continue
-                process = subprocess.run([args.chrome, '--headless=new', '--disable-gpu', '--no-first-run',
-                    '--no-default-browser-check', f'--virtual-time-budget={VIRTUAL_MS.get(suite, 16000)}', '--window-size=1400,1000',
-                    '--user-data-dir=' + native(profile), '--dump-dom',
-                    f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{fixture}'],
-                    capture_output=True, timeout=45)
+                process = subprocess.run([
+                    'bash', str(repo / 'scripts/headless_chrome.sh'), '--full-chrome',
+                    '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+                    f'--virtual-time-budget={VIRTUAL_MS.get(suite, 16000)}', '--window-size=1400,1000',
+                    '--dump-dom',
+                    f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{fixture}',
+                ], capture_output=True, timeout=45)
                 (receipt / (suite + '.dom')).write_bytes(process.stdout)
                 (receipt / (suite + '.stderr')).write_bytes(process.stderr)
                 dom = process.stdout.decode('utf-8', errors='replace')

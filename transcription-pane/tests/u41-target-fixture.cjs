@@ -61,7 +61,7 @@ function editor(t, {storage, records = [], older = false} = {}) {
   }};
   f.el('claude-sessions-frame').contentWindow = child;
   f.api.state.editorId = 'u41-editor-' + f.api.state.pageEpoch;
-  vm.runInContext('Object.assign(this.api,{recoverClaudeTarget,moveToCurrentManager,freezeRefineTarget,replySends,replySendWaiters});', f.ctx);
+  vm.runInContext('Object.assign(this.api,{moveToCurrentManager,freezeRefineTarget,replySends,replySendWaiters});', f.ctx);
   if (older) {
     vm.runInContext(readAsset('manager-order.js') + '\n' + readAsset('older-manager.js'), f.ctx);
     f.el('older-manager').querySelector = selector => f.el(selector === 'button' ? 'older-button' : 'older-line');
@@ -224,12 +224,10 @@ function withDrafts(f) {
 }
 
 function backgroundStructure(f) {
-  const {messageEvents, streamResponse} = require('./pane-fixture.cjs');
   const provider = deferred(), entered = deferred(), fetch = f.ctx.fetch;
-  const emptyPass = () => streamResponse(messageEvents({
-    stop_reason:'end_turn', content:[{type:'text', text:'[]'}]}));
+  const emptyPass = () => ({ok:true,json:async()=>({schemaVersion:1,text:'[]'})});
   f.ctx.fetch = async (input, options) => {
-    if (String(input) === 'https://api.anthropic.com/v1/messages') {
+    if (String(input) === '/api/note-writer') {
       entered.resolve(); return provider.promise;
     }
     return fetch(input, options);
