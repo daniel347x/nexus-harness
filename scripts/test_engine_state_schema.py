@@ -64,9 +64,9 @@ def test_three_tables_and_their_indexes():
     store = Store.memory()
     try:
         assert SCHEMA_NAME == "state"
-        assert len(STATE_SCHEMA) == 2
-        assert ensure(store) == 2
-        assert ensure(store) == 2  # idempotent
+        assert len(STATE_SCHEMA) == 3
+        assert ensure(store) == 3
+        assert ensure(store) == 3  # idempotent
 
         schema_row = store.read(
             "SELECT name, version, updated_at, min_writer_version, min_reader_version "
@@ -78,7 +78,7 @@ def test_three_tables_and_their_indexes():
             schema_row[0]["version"],
             schema_row[0]["min_writer_version"],
             schema_row[0]["min_reader_version"],
-        ) == ("state", 2, 2, 2)
+        ) == ("state", 3, 3, 3)
         assert schema_row[0]["updated_at"] > 0
 
         created_tables = set(store.tables()) - {"engine_schema"}
@@ -107,6 +107,7 @@ def test_three_tables_and_their_indexes():
                 "transcript_path", "run_dir", "run_scope", "drained_generation",
                 "close_on_done", "label", "excluded_families", "prompt_source",
                 "row", "context_target", "login", "login_dir", "login_scope", "pool", "pool_read",
+                "cwd", "effort",
             ],
             "messages": [
                 "id", "key", "kind", "sender", "to", "body", "record", "reply_to",
@@ -742,7 +743,7 @@ def test_field_rows_name_each_column_once():
     fields = data.get("fields")
     assert isinstance(fields, list), "config/field_ownership.toml must define [[fields]] rows"
     fields = [row for row in fields if row["block"].startswith("engine.state.")]
-    assert len(fields) == 102
+    assert len(fields) == 104
 
     required_keys = ("block", "field", "plane", "table", "column", "owner_script", "moment")
     seen: list[tuple[str, str]] = []
@@ -761,7 +762,7 @@ def test_field_rows_name_each_column_once():
         by_table[row["table"]] = by_table.get(row["table"], 0) + 1
         by_pair[pair] = row
 
-    assert by_table == {"programs": 21, "sessions": 48, "messages": 31, "cutover": 2}
+    assert by_table == {"programs": 21, "sessions": 50, "messages": 31, "cutover": 2}
     assert len(seen) == len(set(seen)), "duplicate (table, column) entries in [[fields]]"
     seen_set = set(seen)
     assert ("cutover", "id") not in seen_set

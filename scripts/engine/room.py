@@ -412,7 +412,7 @@ def _is_paused(paused_until: Any, now: float) -> bool:
 
 
 def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
-    """Project all 47 non-secret columns of `sessions` (40 core + 7 locked F1/F3; never `binding_sha256`)."""
+    """Project all 49 non-secret columns of `sessions` (42 core incl. D-3 cwd/effort + 7 locked F1/F3; never `binding_sha256`)."""
     return {
         "id": row["id"],
         "engine": row["engine"],
@@ -448,6 +448,8 @@ def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
         "program_kind": row["program_kind"],
         "transcript_path": row["transcript_path"],
         "run_dir": row["run_dir"],
+        "cwd": row["cwd"],
+        "effort": row["effort"],
         "run_scope": row["run_scope"],
         "drained_generation": row["drained_generation"],
         "close_on_done": bool(row["close_on_done"]),
@@ -1357,7 +1359,7 @@ class Room:
     #   id=engine-room@Room.session,
     #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Read one session strictly by PK sessions(id): projects all 47 non-secret columns (40 core + 7 locked F1/F3 cols, excluding binding_sha256), three-value OS process verdict, owes_work via engine.state.sessions.owes_work, passing, waiting_rings, oldest_refused, live turn/idle_since/tokens (tx is None and live only), and first-match shows with overlays; absent row refuses not_found before calling owes_work.,
+    #   comment=Read one session strictly by PK sessions(id): projects all 49 non-secret columns (42 core incl. D-3 cwd/effort + 7 locked F1/F3 cols, excluding binding_sha256), three-value OS process verdict, owes_work via engine.state.sessions.owes_work, passing, waiting_rings, oldest_refused, live turn/idle_since/tokens (tx is None and live only), and first-match shows with overlays; absent row refuses not_found before calling owes_work.,
     # ]
     @_query
     def session(self, session_id: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:

@@ -122,6 +122,8 @@ def _base_core_row(
     boot_id: str | None = None,
     binding_secret: str | None = None,
     run_dir: str | None = None,
+    cwd: str | None = None,
+    effort: str | None = None,
     label: str | None = None,
     excluded_families: list[str] | str | None = None,
     prompt_source: str | None = None,
@@ -142,6 +144,8 @@ def _base_core_row(
         "boot_id": (boot_id or "boot-1") if is_host else None,
         "binding_sha256": _sha256(binding_secret or "bind-1") if is_host else None,
         "run_dir": (run_dir or f"/tmp/run/{sid}") if is_host else None,
+        "cwd": (cwd or "/tmp/cwd") if is_host else cwd,
+        "effort": (effort or "high") if is_host else effort,
         "close_on_done": close_on_done,
         "label": label,
         "excluded_families": excluded_families,
@@ -949,7 +953,7 @@ def test_start_x11_admission_all_three_engines_fails_closed_on_missing_catalog(t
                     "oc-prot-ok",
                     engine="opencode",
                     program="[ap:PRT001]",
-                    requested_model=None,
+                    requested_model="openai/gpt-6-sol",
                     requested_ladder="safe_ladder",
                 ),
                 catalog=_SAMPLE_CATALOG,
@@ -969,9 +973,10 @@ def test_start_x11_admission_all_three_engines_fails_closed_on_missing_catalog(t
                     )
                 assert exc.value.code == "not_proved"
 
-            # Excluded family (deepseek via rule:no_chinese), mixed ladder, unknown model, and missing request all fail closed.
+            # Excluded family (deepseek via rule:no_chinese), D-2 ladder-only (null requested_model), unknown model, and missing request all fail closed.
             for sid, req_m, req_l in (
                 ("oc-excl", "deepseek/deepseek-4.1", None),
+                ("oc-safe-ladder-only", None, "safe_ladder"),
                 ("oc-mixed", None, "mixed_ladder"),
                 ("oc-empty-l", None, "empty_ladder"),
                 ("oc-unknown", "openai/unlisted-model", None),

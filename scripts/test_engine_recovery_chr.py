@@ -401,23 +401,23 @@ def test_next_generation_attested_peer_x20_read_only_and_manual_resume(
             tx.execute("INSERT INTO programs(id, kind, excluded_families, lifecycle) VALUES ('[ap:PRG1]', 'full', '[]', 'open')")
             tx.execute("INSERT INTO programs(id, kind, excluded_families, lifecycle) VALUES ('[ap:PRG2]', 'full', '[]', 'sealed')")
             tx.execute(
-                "INSERT INTO sessions(id, engine, program, role, generation, pid, pid_start, boot_id, seat, holds_seat, covered_seq, close_on_done, binding_sha256, started_at) "
-                "VALUES ('ses_rec', 'claude', '[ap:PRG1]', 'conductor', 1, 9001, 100, 'boot-old', 'program:[ap:PRG1]', 1, 0, 0, ?, 100.0)",
+                "INSERT INTO sessions(id, engine, program, role, model, generation, pid, pid_start, boot_id, run_dir, cwd, effort, seat, holds_seat, covered_seq, close_on_done, binding_sha256, started_at) "
+                "VALUES ('ses_rec', 'claude', '[ap:PRG1]', 'conductor', 'anthropic/claude-opus-4-6', 1, 9001, 100, 'boot-old', '/tmp/run/rec', '/tmp/cwd', 'high', 'program:[ap:PRG1]', 1, 0, 0, ?, 100.0)",
                 (_sha256("r1"),),
             )
             tx.execute(
-                "INSERT INTO sessions(id, engine, role, generation, boot_id, seat, holds_seat, covered_seq, close_on_done, binding_sha256, started_at) "
-                "VALUES ('ses_stand', 'claude', 'inbox', 1, 'boot-old', 'role:inbox', 1, 0, 0, ?, 100.0)",
+                "INSERT INTO sessions(id, engine, role, model, generation, boot_id, run_dir, cwd, effort, seat, holds_seat, covered_seq, close_on_done, binding_sha256, started_at) "
+                "VALUES ('ses_stand', 'claude', 'inbox', 'anthropic/claude-opus-4-6', 1, 'boot-old', '/tmp/run/stand', '/tmp/cwd', 'high', 'role:inbox', 1, 0, 0, ?, 100.0)",
                 (_sha256("st1"),),
             )
             tx.execute(
-                "INSERT INTO sessions(id, engine, program, role, generation, boot_id, holds_seat, covered_seq, close_on_done, binding_sha256, started_at) "
-                "VALUES ('ses_sealed_p', 'claude', '[ap:PRG2]', 'worker', 1, 'boot-old', 0, 0, 0, ?, 100.0)",
+                "INSERT INTO sessions(id, engine, program, role, model, generation, boot_id, run_dir, cwd, effort, holds_seat, covered_seq, close_on_done, binding_sha256, started_at) "
+                "VALUES ('ses_sealed_p', 'claude', '[ap:PRG2]', 'worker', 'anthropic/claude-opus-4-6', 1, 'boot-old', '/tmp/run/sp', '/tmp/cwd', 'high', 0, 0, 0, ?, 100.0)",
                 (_sha256("sp1"),),
             )
             tx.execute(
-                "INSERT INTO sessions(id, engine, program, role, generation, pid, pid_start, boot_id, holds_seat, covered_seq, close_on_done, binding_sha256, started_at) "
-                "VALUES ('ses_live', 'claude', '[ap:PRG1]', 'worker', 1, 7777, 555, 'boot-new', 0, 0, 0, ?, 100.0)",
+                "INSERT INTO sessions(id, engine, program, role, model, generation, pid, pid_start, boot_id, run_dir, cwd, effort, holds_seat, covered_seq, close_on_done, binding_sha256, started_at) "
+                "VALUES ('ses_live', 'claude', '[ap:PRG1]', 'worker', 'anthropic/claude-opus-4-6', 1, 7777, 555, 'boot-new', '/tmp/run/live', '/tmp/cwd', 'high', 0, 0, 0, ?, 100.0)",
                 (_sha256("lv1"),),
             )
 
@@ -487,7 +487,7 @@ def test_next_generation_attested_peer_x20_read_only_and_manual_resume(
             with pytest.raises(StateRefused) as exc_x20:
                 sessions.next_generation(
                     tx, session="ses_rec", expected_generation=1, boot_id="boot-new",
-                    binding_sha256=_sha256("r2"), requested_model="anthropic/claude-opus-4-6",
+                    binding_sha256=_sha256("r2"),
                     catalog=_CATALOG, attested_peer="job:oc-session-recover", now=500.0,
                 )
             assert exc_x20.value.code == "recovery_budget_exhausted"
@@ -499,7 +499,7 @@ def test_next_generation_attested_peer_x20_read_only_and_manual_resume(
             events.clear()
             res = sessions.next_generation(
                 tx, session="ses_rec", expected_generation=1, boot_id="boot-new",
-                binding_sha256=_sha256("r2"), requested_model="anthropic/claude-opus-4-6",
+                binding_sha256=_sha256("r2"),
                 catalog=_CATALOG, attested_peer="job:oc-session-recover", now=500.0,
             )
             assert res["generation"] == 2

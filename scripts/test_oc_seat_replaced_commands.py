@@ -81,17 +81,22 @@ def _seed_session(
     seat: str | None = None,
     holds_seat: int = 0,
     generation: int = 1,
+    cwd: str | None = None,
+    effort: str | None = None,
     context_tokens: int | None = None,
     context_window: int | None = None,
 ) -> None:
+    is_host = engine in ("claude", "antigravity")
+    eff_cwd = cwd if cwd is not None else ("/tmp/cwd" if is_host else None)
+    eff_effort = effort if effort is not None else ("high" if is_host else None)
     with store.write("state") as tx:
         tx.execute(
             """
             INSERT INTO sessions (
                 id, engine, program, program_kind, socket, parent, role,
                 model, requested_model, seat, holds_seat, generation, binding_sha256,
-                context_tokens, context_window, covered_seq, close_on_done, started_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1000.0)
+                cwd, effort, context_tokens, context_window, covered_seq, close_on_done, started_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 1000.0)
             """,
             (
                 sid,
@@ -106,7 +111,9 @@ def _seed_session(
                 seat,
                 holds_seat,
                 generation,
-                _BIND_SHA if engine in ("claude", "antigravity") else None,
+                _BIND_SHA if is_host else None,
+                eff_cwd,
+                eff_effort,
                 context_tokens,
                 context_window,
             ),
@@ -121,17 +128,20 @@ class _FakeHost:
 
     def call(self, method: str, **params):
         self.calls.append((method, params))
-        if method in ("start_session", "fork_base"):
+        if method in ("launch", "fork") or (method == "antigravity" and params.get("operation") in ("launch", "fork")):
+            eng = "antigravity" if method == "antigravity" else "claude"
             if self.store is not None:
                 _seed_session(
                     self.store,
                     sid=self.created_id,
-                    engine=params.get("engine", "claude"),
+                    engine=eng,
                     role=params.get("role", "worker"),
                     program=params.get("program"),
-                    socket=params.get("socket"),
+                    socket=params.get("socket_handle"),
                     parent=params.get("parent"),
                     model=params.get("model"),
+                    cwd=params.get("cwd"),
+                    effort=params.get("effort"),
                 )
             return {"session": self.created_id}
         return {"ok": True}
@@ -187,16 +197,17 @@ def test_fork_fields_one_source_each(tmp_path):
         assert rc == 0
         assert len(host.calls) == 1
         method, params = host.calls[0]
-        assert method == "fork_base"
+        assert method == "fork"
         # Engine from base row, program from base row, parent from I-3 caller, model from base row, socket from arg.
-        assert params["engine"] == "claude"
         assert params["program"] == "[ap:PRG201]"
         assert params["parent"] == "cc-cond-201"
         assert params["model"] == "anthropic/claude-opus-5-5"
-        assert params["socket"] == "[ap:JOB201]"
-        assert params["base"] == "cc-base-201"
+        assert params["effort"] == "high"
+        assert params["socket_handle"] == "[ap:JOB201]"
+        assert params["source_execution_id"] == "cc-base-201"
         assert params["role"] == "worker"
-        assert params["auto_resume_on_mail"] == 1
+        assert params["start_args"]["auto_resume_on_mail"] == 1
+        assert "requested_model" not in params
     finally:
         store.close()
 
@@ -238,11 +249,14 @@ def test_create_starts_a_base_row(tmp_path, capsys):
         assert out == "cc-base-new-202"
         assert len(host.calls) == 1
         method, params = host.calls[0]
-        assert method == "start_session"
+        assert method == "launch"
         assert params["role"] == "base"
         assert params["program"] == "[ap:PRG202]"
-        assert params["socket"] == "[ap:MAN202]"
-        assert params["auto_resume_on_mail"] == 0
+        assert params["socket_handle"] == "[ap:MAN202]"
+        assert params["model"] == "anthropic/claude-opus-5-5"
+        assert params["effort"] == "high"
+        assert params["start_args"]["auto_resume_on_mail"] == 0
+        assert "requested_model" not in params
     finally:
         store.close()
 
@@ -435,9 +449,10 @@ def test_self_fork_no_transcript_search(tmp_path):
         )
         assert res["session"] == "cc-mgr-fork-1"
         assert len(host.calls) == 1
-        assert host.calls[0][0] == "fork_base"
-        assert host.calls[0][1]["base"] == "cc-mgr-sf"
+        assert host.calls[0][0] == "fork"
+        assert host.calls[0][1]["source_execution_id"] == "cc-mgr-sf"
         assert host.calls[0][1]["role"] == "manager_fork"
+        assert host.calls[0][1]["effort"] == "high"
     finally:
         store.close()
 

@@ -184,18 +184,18 @@ class _FakeHost:
 
     def call(self, method: str, **params):
         self.calls.append((method, dict(params)))
-        if method == "start_session":
+        if method == "launch" or (method == "antigravity" and params.get("operation") == "launch"):
             pid, pid_start, boot_id = _live_witness() if self.alive else (999999999, 1, "dead-boot-xyz")
             with self.store.write("state") as tx:
                 tx.execute(
                     """INSERT INTO sessions (
                         id, engine, program, parent, role,
                         model, requested_model, generation, pid, pid_start, boot_id, binding_sha256,
-                        seat, holds_seat, covered_seq, started_at, program_kind, run_dir, close_on_done
+                        seat, holds_seat, covered_seq, started_at, program_kind, run_dir, cwd, effort, close_on_done
                     ) VALUES (
                         ?, ?, ?, ?, 'conductor',
                         ?, ?, ?, ?, ?, ?, 'sha-succ',
-                        ?, 0, 0, 200.0, 'program', '/tmp/run-succ', 0
+                        ?, 0, 0, 200.0, 'program', '/tmp/run-succ', ?, ?, 0
                     )""",
                     (
                         self.succ_id,
@@ -203,12 +203,14 @@ class _FakeHost:
                         params["program"],
                         params["parent"],
                         self.confirmed_model,
-                        params["requested_model"],
+                        params["model"],
                         self.generation,
                         pid,
                         pid_start,
                         boot_id,
                         params["seat"],
+                        params.get("cwd") or "/tmp/run-succ/workspace",
+                        params["effort"],
                     ),
                 )
             if self.after_insert is not None:

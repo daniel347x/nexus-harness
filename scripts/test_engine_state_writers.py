@@ -178,11 +178,15 @@ def _seed_session(
     spool: str | None = None,
     read_offset: int | None = None,
     drained_generation: int | None = None,
+    cwd: str | None = None,
+    effort: str | None = None,
 ) -> None:
     is_host = engine in ("claude", "antigravity")
     eff_gen = (1 if is_host else None) if generation is None else generation
     eff_boot = ("boot-1" if is_host else None) if boot_id is None else boot_id
     eff_bind = _sha256(binding_secret) if binding_secret else (_sha256("tok-" + sid) if is_host else None)
+    eff_cwd = cwd if cwd is not None else ("/tmp/cwd" if is_host else None)
+    eff_effort = effort if effort is not None else ("high" if is_host else None)
     tx.execute(
         """INSERT INTO sessions (
             id, engine, program, socket, parent, role,
@@ -192,7 +196,7 @@ def _seed_session(
             covered_seq, stop_kind, stopped_at,
             context_tokens, context_window, context_at,
             started_at, started_by_job, close_requested_at, close_requested_by,
-            engine_session_id, program_kind, transcript_path, run_dir, run_scope,
+            engine_session_id, program_kind, transcript_path, run_dir, cwd, effort, run_scope,
             drained_generation, close_on_done, label, excluded_families, prompt_source
         ) VALUES (
             ?, ?, ?, NULL, NULL, ?,
@@ -202,7 +206,7 @@ def _seed_session(
             ?, NULL, NULL,
             NULL, NULL, NULL,
             100.0, ?, ?, NULL,
-            NULL, ?, NULL, ?, ?,
+            NULL, ?, NULL, ?, ?, ?, ?,
             ?, ?, NULL, NULL, NULL
         )""",
         (
@@ -228,6 +232,8 @@ def _seed_session(
             close_requested_at,
             "program" if program is not None else "freestanding",
             f"/tmp/run/{sid}" if is_host else None,
+            eff_cwd,
+            eff_effort,
             run_scope,
             drained_generation,
             close_on_done,
@@ -2628,6 +2634,10 @@ def test_x11_per_engine_proofs_and_neon_immutable_setup_receipt():
         assert sessions.x11_prove_claim(
             ["rule:no_chinese"], engine="antigravity", model="google/gemini-4-neon",
             requested_model=None, requested_ladder="safe_ladder", catalog=_CATALOG,
+        )["code"] == "not_proved"
+        assert sessions.x11_prove_claim(
+            ["rule:no_chinese"], engine="antigravity", model="google/gemini-4-neon",
+            requested_model="google/gemini-4-neon", requested_ladder="safe_ladder", catalog=_CATALOG,
         )["proved"] is True
         assert sessions.x11_prove_claim(
             ["rule:no_chinese"], engine="opencode", model=None,

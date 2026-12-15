@@ -327,27 +327,61 @@ def _start_conductor_no_input(
         return sid, None
 
     conn = host if host is not None else oc_backend.connect(require_seats=(engine == "claude"), wait=True)
-    reply = conn.call(
-        "start_session",
-        engine=engine,
-        role=CONDUCTOR_AGENT,
-        parent=parent,
-        program=program,
-        seat=f"program:{program}",
-        model=choice["model"],
-        requested_model=canonical_model,
-        variant=variant,
-        title=title,
-        follow_up=False,
-        auto_resume_on_mail=oc_seat.auto_resume_default(CONDUCTOR_AGENT, engine=engine),
-        context_target=target,
-        close_on_done=0,
-        await_confirmation=bool(excluded_families),
-    )
+    from claude_headless import seat_prompt
+
+    canonical = oc_backend.canonical_model_id(engine, canonical_model)
+    wire_start_args = {
+        "role": CONDUCTOR_AGENT,
+        "title": title,
+        "follow_up": False,
+        "auto_resume_on_mail": oc_seat.auto_resume_default(CONDUCTOR_AGENT, engine=engine),
+        "context_target": target,
+    }
+    if engine == "claude":
+        system_prompt = seat_prompt.compose_conductor_prompt()["text"]
+        reply = conn.call(
+            "launch",
+            role=CONDUCTOR_AGENT,
+            parent=parent,
+            program=program,
+            program_kind="program",
+            seat=f"program:{program}",
+            model=canonical,
+            effort=variant,
+            cwd=str(Path.home()),
+            system_prompt=system_prompt,
+            close_on_done=0,
+            await_confirmation=bool(excluded_families),
+            start_args=wire_start_args,
+        )
+        verb_name = "launch"
+    elif engine == "antigravity":
+        system_prompt = seat_prompt.compose_agy_conductor_prompt()["text"]
+        reply = conn.call(
+            "antigravity",
+            operation="launch",
+            role=CONDUCTOR_AGENT,
+            parent=parent,
+            program=program,
+            program_kind="program",
+            seat=f"program:{program}",
+            model=canonical,
+            effort=variant,
+            system_prompt=system_prompt,
+            close_on_done=0,
+            start_args=wire_start_args,
+        )
+        verb_name = "antigravity(launch)"
+    else:
+        raise oc_backend.SeatError(
+            f"❌ invalid_engine: unsupported Conductor engine {engine!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_engine",
+        )
     sid = str((reply or {}).get("session") or (reply or {}).get("execution_id") or (reply or {}).get("id") or "")
     if not sid:
         raise oc_backend.SeatError(
-            "❌ host start_session returned no session id",
+            f"❌ host {verb_name} returned no session id",
             oc_backend.EXIT_ERROR,
             code="host_missing_id",
         )

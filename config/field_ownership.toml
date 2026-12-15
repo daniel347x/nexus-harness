@@ -1113,3 +1113,23 @@ table = "sessions"
 column = "pool_read"
 owner_script = "F3 X1(phase='record')"
 moment = "at session start or resume inside sessions.start or next_generation state transaction recording pool-read evidence alongside pool (nullable, zero SQL default)"
+
+# --- sessions D-3 additive core columns (2 rows, STATE_SCHEMA step 3, packet-d2d3-e / [ap:VU743F]) ---
+
+[[fields]]
+block = "engine.state.sessions"
+field = "cwd"
+plane = "managed"
+table = "sessions"
+column = "cwd"
+owner_script = "claude_headless.host; claude_headless.antigravity; C7 transfer"
+moment = "at Claude/Neon session birth inside sessions.start from start act cwd (absolute path; inherited on fork unless overridden; immutable; null on OpenCode; copied 1:1 from host record at C7)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "effort"
+plane = "managed"
+table = "sessions"
+column = "effort"
+owner_script = "claude_headless.host; claude_headless.antigravity; engine.state.sessions.next_generation; C7 transfer"
+moment = "at Claude/Neon session birth inside sessions.start from validated canonical effort (inherited on fork unless overridden; updated only by explicit operator resume in next_generation; null on OpenCode; copied 1:1 from host record at C7)"

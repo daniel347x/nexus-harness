@@ -4,8 +4,9 @@ Step 1 creates the four core tables (95 core fact columns + structural `cutover.
 indexes (9 `sessions` + 9 `messages`) settled on locked `packet-d33` rev 33 (`[ap:ZOOST3]`). Step 2
 (`2c-hooks`, `CH-F1-1` / `[ap:8F4HCI]`) adds the 7 locked nullable F1/F3 `sessions` columns (zero SQL
 defaults, `context_target` CHECK `(>0 AND <=1)`) and 2 partial indexes (`sessions_open_login_idx`,
-`sessions_open_pool_idx`) for 102 managed fact columns total. Zero SQL defaults, zero foreign keys, zero
-triggers, and zero `records` table (Dan `[ap:ERM79I]`).
+`sessions_open_pool_idx`). Step 3 (`packet-d2d3-e`, Core LOCK amendment D-3 `[ap:VU743F]`) adds 2
+nullable core `sessions` columns (`cwd`, `effort`; zero SQL defaults, zero indexes) for 104 managed fact
+columns total. Zero SQL defaults, zero foreign keys, zero triggers, and zero `records` table (Dan `[ap:ERM79I]`).
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ SCHEMA_NAME: str = "state"
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=2-step state DDL (programs 21, sessions 48 = 41 core + 7 locked nullable F1/F3 cols incl. CH-F1-1 context_target CHECK, messages 31, cutover 2+1; 102 managed fact cols + structural cutover.id; 4 PKs + 11 sessions + 9 messages indexes; zero defaults, no unlocked F4 cols, no records table).,
+#   comment=3-step state DDL (programs 21, sessions 50 = 43 core incl. D-3 cwd/effort + 7 locked nullable F1/F3 cols incl. CH-F1-1 context_target CHECK, messages 31, cutover 2+1; 104 managed fact cols + structural cutover.id; 4 PKs + 11 sessions + 9 messages indexes; zero defaults, no records table).,
 # ]
 STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
@@ -182,6 +183,11 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
         "ALTER TABLE sessions ADD COLUMN pool_read TEXT",
         "CREATE INDEX IF NOT EXISTS sessions_open_pool_idx ON sessions(engine, pool) WHERE close_requested_at IS NULL AND pool IS NOT NULL",
     ),
+    # Step 3 (packet-d2d3-e · Core LOCK amendment D-3 [ap:VU743F]): 2 nullable core sessions cols (zero defaults, zero indexes).
+    (
+        "ALTER TABLE sessions ADD COLUMN cwd TEXT",
+        "ALTER TABLE sessions ADD COLUMN effort TEXT",
+    ),
 )
 
 
@@ -189,7 +195,7 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Applies 2-step STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (2) atomically inside one state transaction.,
+#   comment=Applies 3-step STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (3) atomically inside one state transaction.,
 # ]
 def ensure(store: Store) -> int:
     """Install the core `state` schema and raise its writer/reader floors to `len(STATE_SCHEMA)`."""

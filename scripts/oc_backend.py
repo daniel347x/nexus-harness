@@ -314,13 +314,105 @@ def backend_for(agent_or_model: str | dict, *, announce: bool = True, stream=Non
 
 
 # @beacon[
+#   id=oc-backend@canonical_model_id,
+#   slice_labels=opc-claude-seats,opc-agents-prompts,
+#   kind=ast,
+#   comment=ONE canonical model normalizer (B2(a)): maps Claude models to anthropic/<native> via model_catalog.is_valid_claude_max_model, Neon models to antigravity/<native> via model_catalog.antigravity_models, and OpenCode models to <provider>/<model> via model_parts; refuses wrong provider, #variant, [1m], or unknown strings loudly.,
+# ]
+def canonical_model_id(engine: str, model: Any) -> str:
+    """Return exact canonical `<provider>/<model>` (zero `#variant`, zero `[1m]`) for `engine`."""
+    if not isinstance(model, str) or not model.strip() or model != model.strip():
+        raise SeatError(f"❌ invalid_model: model must be a non-empty string, got {model!r}", code="invalid_model")
+    if "#" in model:
+        raise SeatError(
+            f"❌ invalid_model: {model!r} carries #variant; pass canonical <provider>/<model> only",
+            code="invalid_model",
+        )
+    if "[1m]" in model.lower():
+        raise SeatError(
+            f"❌ invalid_model: {model!r} carries paid [1m] suffix; pass canonical <provider>/<model> only",
+            code="invalid_model",
+        )
+    if engine == "claude":
+        if "/" in model:
+            provider, _, native = model.partition("/")
+            if provider != "anthropic" or not native or "/" in native:
+                raise SeatError(
+                    f"❌ invalid_model: {model!r} is not a Claude anthropic/<native> model",
+                    code="invalid_model",
+                )
+        else:
+            native = model
+        if not model_catalog.is_valid_claude_max_model(native, allow_family_alias=True):
+            raise SeatError(
+                f"❌ invalid_model: {model!r} is not a catalog Claude Max model or family alias",
+                code="invalid_model",
+            )
+        return f"anthropic/{native}"
+    if engine == "antigravity":
+        if "/" in model:
+            provider, _, native = model.partition("/")
+            if provider != "antigravity" or not native or "/" in native:
+                raise SeatError(
+                    f"❌ invalid_model: {model!r} is not an antigravity/<native> model",
+                    code="invalid_model",
+                )
+        else:
+            native = model
+        known = model_catalog.antigravity_models()
+        if native not in known:
+            raise SeatError(
+                f"❌ invalid_model: {model!r} is not a catalog Antigravity model",
+                code="invalid_model",
+            )
+        return f"antigravity/{native}"
+    if engine == "opencode":
+        if "/" not in model:
+            raise SeatError(
+                f"❌ invalid_model: OpenCode model must be '<provider>/<model>', got {model!r}",
+                code="invalid_model",
+            )
+        parts = model_parts(model)
+        return f"{parts['provider']}/{parts['model']}"
+    raise SeatError(f"❌ invalid_engine: unsupported engine {engine!r}", code="invalid_engine")
+
+
+# @beacon[
+#   id=oc-backend@native_model_arg,
+#   slice_labels=opc-claude-seats,opc-agents-prompts,
+#   kind=ast,
+#   comment=ONE canonical-to-native engine model translator (B2(a)): strictly requires canonical anthropic/<native> (claude) or antigravity/<native> (antigravity), refusing bare, wrong-provider, #variant, [1m], or unknown strings loudly, and returns bare <native>.,
+# ]
+def native_model_arg(engine: str, canonical_model: str) -> str:
+    """Translate canonical `anthropic/<native>` or `antigravity/<native>` strictly to bare `<native>`."""
+    if engine not in ("claude", "antigravity"):
+        raise SeatError(
+            f"❌ invalid_engine: native_model_arg supports only claude/antigravity, got {engine!r}",
+            code="invalid_engine",
+        )
+    if not isinstance(canonical_model, str) or not canonical_model or canonical_model != canonical_model.strip():
+        raise SeatError(
+            f"❌ invalid_model: canonical_model must be a non-empty string, got {canonical_model!r}",
+            code="invalid_model",
+        )
+    prefix = "anthropic/" if engine == "claude" else "antigravity/"
+    if not canonical_model.startswith(prefix):
+        raise SeatError(
+            f"❌ invalid_model: native_model_arg({engine!r}) requires canonical '{prefix}<native>', got {canonical_model!r}",
+            code="invalid_model",
+        )
+    verified = canonical_model_id(engine, canonical_model)
+    return verified[len(prefix) :]
+
+
+# @beacon[
 #   id=oc-backend@claude_launch_choice,
 #   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=Validate Claude launch model and effort strictly over model_catalog, agent_catalog, and own arguments with zero host-state or display-pricing reads.,
+#   comment=Validate Claude launch model and effort strictly over model_catalog, agent_catalog, and own arguments with zero host-state or display-pricing reads; returns bare model, canonical_model (anthropic/<native>), effort, and model_ref.,
 # ]
 def claude_launch_choice(agent: str | None = None, model: str | None = None, variant: str | None = None) -> dict:
-    """{"model": host model name, "effort": level, "model_ref": "anthropic/…#level"} over model_catalog + args."""
+    """{"model": bare name, "canonical_model": "anthropic/…", "effort": level, "model_ref": "anthropic/…#level"}."""
     efforts = model_catalog.canonical_efforts()
     fields = agent_front_matter(agent) if agent else {"model": None, "backend": None}
     spec = model or fields["model"]
@@ -337,18 +429,20 @@ def claude_launch_choice(agent: str | None = None, model: str | None = None, var
         raise SeatError(f"❌ no thinking level for {spec}: give --variant ({'|'.join(efforts)})")
     if effort not in efforts:
         raise SeatError(f"❌ thinking level {effort!r} is not a Claude Code effort ({'|'.join(efforts)})")
-    if not model_catalog.is_valid_claude_max_model(parts["model"], allow_family_alias=True):
-        raise SeatError(
-            f"❌ {parts['model']}: the Claude host admits catalog Claude Max model names or family aliases only"
-        )
-    return {"model": parts["model"], "effort": effort, "model_ref": f"anthropic/{parts['model']}#{effort}"}
+    canonical = canonical_model_id("claude", f"anthropic/{parts['model']}")
+    return {
+        "model": parts["model"],
+        "canonical_model": canonical,
+        "effort": effort,
+        "model_ref": f"{canonical}#{effort}",
+    }
 
 
 # @beacon[
 #   id=oc-backend@agy_launch_choice,
 #   slice_labels=opc-claude-seats,opc-agents-prompts,
 #   kind=ast,
-#   comment=Resolve Antigravity model and thinking level strictly against registered pairs: refuses omitted variant and unsupported variant or inherited_variant loudly by name with zero default or matched[0] fallback.,
+#   comment=Resolve Antigravity model and thinking level strictly against registered pairs: refuses omitted variant and unsupported variant or inherited_variant loudly by name with zero default or matched[0] fallback; returns bare model, canonical_model (antigravity/<native>), effort, variant, agent, and model_ref.,
 # ]
 def agy_launch_choice(model: str, variant: str | None = None, *, inherited_variant: str | None = None) -> dict:
     """Resolve Antigravity model/variant strictly; omitted or unsupported variant/inherited_variant refuses by name."""
@@ -389,12 +483,14 @@ def agy_launch_choice(model: str, variant: str | None = None, *, inherited_varia
             code="unsupported_variant",
         )
     alias, entry = chosen
+    canonical = canonical_model_id("antigravity", f"antigravity/{entry['model']}")
     return {
         "model": entry["model"],
+        "canonical_model": canonical,
         "effort": effort,
         "variant": effort,
         "agent": alias,
-        "model_ref": f"antigravity/{entry['model']}#{effort}",
+        "model_ref": f"{canonical}#{effort}",
     }
 
 

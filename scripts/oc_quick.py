@@ -735,7 +735,17 @@ def _run_quick(
             if a.route == "fork":
                 base_row = oc_seat._require_room_session(target_room, a.fork_from, live=False)
                 w_engine = base_row["engine"]
-                w_model = None if w_engine == "opencode" else base_row.get("model")
+                if w_engine == "opencode":
+                    w_model = None
+                    w_effort = None
+                else:
+                    w_model, w_effort = oc_seat._resolve_fork_model_and_effort(
+                        w_engine,
+                        base_row=base_row,
+                        explicit_model=None,
+                        explicit_variant=None,
+                        label=f"fork base {a.fork_from!r}",
+                    )
                 worker_res = oc_seat.dispatch_two_tx(
                     store=target_store,
                     room=target_room,
@@ -747,6 +757,7 @@ def _run_quick(
                     m1_key=f"quick-worker:{root}:{job}",
                     model=w_model,
                     requested_model=w_model,
+                    variant=w_effort,
                     title=a.title,
                     row=a.row,
                     close_on_done=1,
@@ -766,6 +777,18 @@ def _run_quick(
                     room=target_room,
                     catalog=catalog,
                 )
+                validated = oc_seat._validate_engine_launch_choice(
+                    worker_backend,
+                    agent=choice["agent"],
+                    model=choice["model"],
+                    variant=choice["variant"],
+                )
+                eff_model = validated["canonical_model"] if worker_backend in ("claude", "antigravity") else choice["model"]
+                eff_req_model = eff_model if worker_backend in ("claude", "antigravity") else choice["requested_model"]
+                eff_effort = validated["effort"] if worker_backend in ("claude", "antigravity") else choice["variant"]
+                eff_agent = validated.get("agent") or choice["agent"]
+                eff_cwd = str(oc_seat.QUICK_DIR) if worker_backend == "claude" else None
+                eff_prompt = oc_seat._compose_system_prompt(worker_backend, mode="quick", agent=eff_agent)
                 worker_res = oc_seat.dispatch_two_tx(
                     store=target_store,
                     room=target_room,
@@ -775,10 +798,10 @@ def _run_quick(
                     socket=job,
                     body=f"Your socket is {job}: read it in full and follow it.",
                     m1_key=f"quick-worker:{root}:{job}",
-                    agent=choice["agent"],
-                    model=choice["model"],
-                    requested_model=choice["requested_model"],
-                    variant=choice["variant"],
+                    agent=eff_agent,
+                    model=eff_model,
+                    requested_model=eff_req_model,
+                    variant=eff_effort,
                     title=a.title,
                     row=a.row,
                     close_on_done=1,
@@ -786,6 +809,8 @@ def _run_quick(
                     env=env,
                     catalog=catalog,
                     host=host,
+                    cwd=eff_cwd,
+                    system_prompt=eff_prompt,
                 )
             worker_sid = worker_res["session"]
             state = "running"
