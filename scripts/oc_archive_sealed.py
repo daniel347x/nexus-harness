@@ -290,9 +290,9 @@ def _check_room_sealed_and_unkept(prog_handle: str, *, room: Any = None) -> dict
 
 # @beacon[
 #   id=oc-archive-sealed@export_sealed_root,
-#   slice_labels=opc-archive,
+#   slice_labels=opc-archive,opc-history,
 #   kind=ast,
-#   comment=Explicit protected export and deletion of one sealed program root: attests role:primary via aligned I-3 (or receives attested daily-job actor), enforces Room.program lifecycle=='sealed' and zero active Room.marks(kind='keep') without any private lock, runs non-deduplicated cache.refresh + oc_seal_status.read_root (positive archived=True exits 0 as already_archived; unreadable refuses source_not_found; transient refuses source_transient_error), checks NEXUS freeze register pins/register integrity, writes verified -retry-N export + witness cache.refresh + comparable() check, and deletes strictly via oc_freeze.archive_delete keeping the verified file on refusal or lost reply.,
+#   comment=Explicit protected export and deletion of one sealed program root: attests role:primary via aligned I-3 (or receives attested daily-job actor), enforces Room.program lifecycle=='sealed' and zero active Room.marks(kind='keep') without any private lock, runs non-deduplicated cache.refresh + oc_seal_status.read_root (positive archived=True exits 0 as already_archived with zero CH-P-16 echo; unreadable refuses source_not_found; transient refuses source_transient_error), checks NEXUS freeze register pins/register integrity, computes canonical <stem>.json directly before retry_path (-retry-1/-retry-2) without overwriting kept files, runs witness cache.refresh + comparable() check, and deletes strictly via oc_freeze.archive_delete keeping the verified file on refusal or lost reply.,
 # ]
 async def export_sealed_root(
     wf: Any,
@@ -323,8 +323,6 @@ async def export_sealed_root(
             "program": prog_handle,
             "core": core,
             "id": root.get("id"),
-            "archive_file": root.get("archive_file"),
-            "archive_root": root.get("archive_root"),
             "by": who,
         }
     if root["error"] == "unreadable":
@@ -373,12 +371,12 @@ async def export_sealed_root(
             raise SealedArchiveRefused("contested_or_unverified_frozen_root", str(error)) from None
 
     prog_title = str(pdata.get("title") or title_of(root) or prog_handle)
-    archive_name, win_path, local_path = cut.archive_target(
+    archive_name, _base_win, base_local = cut.canonical_archive_target(
         {"title": prog_title, "ap_id": prog_handle, "uuid": root_id},
         None,
         library_dir=library_dir,
     )
-    local_path = retry_path(local_path)
+    local_path = retry_path(base_local)
     win_path = cut.workflowy_folder(library_dir) / local_path.name
 
     if not apply:

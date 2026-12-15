@@ -5,8 +5,6 @@ First-class NEXUS freeze register and Room (engine.sqlite3) authority only:
   - oc.sh archive_cut [ap:P] --pages H... (--target D | --create-target --parent P [--name T]) [--apply]
   - oc.sh archive_cut --move-root-to DEST [ap:P] [--apply]
   - oc.sh archive_cut export DOCK [--apply]
-  - oc.sh archive_cut export DOCK --record-receipt FILE --apply
-  - oc.sh archive_cut ledger-repair [--apply]
   - oc.sh archive_cut [ap:P] --attest-snapshot FILE --attest-dock DOCK [--attest-apply]
 
 Dry run by default. Every mutating act attests its caller via aligned I-3, validates all
@@ -162,10 +160,6 @@ class LedgerTornTailError(LedgerError):
     """The final cuts.jsonl line lacks a trailing newline."""
 
 
-class LedgerRepairConflictError(LedgerError):
-    """An existing repair side file holds bytes different from the damaged piece."""
-
-
 # -----------------------------------------------------------------------------
 # Helpers & aligned I-3 attestation
 # -----------------------------------------------------------------------------
@@ -302,15 +296,13 @@ def workflowy_folder(library_dir: str | Path | None = None) -> PureWindowsPath:
     return PureWindowsPath(*parts)
 
 
-def archive_target(
+def canonical_archive_target(
     root: dict[str, Any],
     number: int | None = None,
-    now: datetime | None = None,
     *,
     library_dir: str | Path | None = None,
 ) -> tuple[str, PureWindowsPath, Path]:
-    """Return (archive_name, Windows path, local path) without overwriting existing files."""
-    now = now or datetime.now(timezone.utc)
+    """Return canonical (archive_name, Windows path, local path) as <stem>.json without date-alternation."""
     raw_title = root.get("title") or title(root) or "archive"
     head = raw_title.split(" — ", 1)[0].strip()
     base = raw_title if number is None else f"{head} · earlier record, cut at -{number:03d}"
@@ -326,6 +318,27 @@ def archive_target(
     )
     local_dir = Path(library_dir if library_dir is not None else oc_history_settings.load().library_dir) / "workflowy"
     win_dir = workflowy_folder(library_dir)
+    filename = f"{stem}.json"
+    return base, win_dir / filename, local_dir / filename
+
+
+def archive_target(
+    root: dict[str, Any],
+    number: int | None = None,
+    now: datetime | None = None,
+    *,
+    library_dir: str | Path | None = None,
+) -> tuple[str, PureWindowsPath, Path]:
+    """Return (archive_name, Windows path, local path) without overwriting existing files."""
+    now = now or datetime.now(timezone.utc)
+    base, win_canonical, local_canonical = canonical_archive_target(
+        root,
+        number=number,
+        library_dir=library_dir,
+    )
+    local_dir = local_canonical.parent
+    win_dir = win_canonical.parent
+    stem = local_canonical.stem
     for name_suffix, file_suffix in (
         ("", ""),
         (f" · {now:%Y-%m-%d}", f"-{now:%Y%m%d}"),
@@ -334,7 +347,7 @@ def archive_target(
         filename = stem + file_suffix + ".json"
         if not os.path.lexists(local_dir / filename):
             return base + name_suffix, win_dir / filename, local_dir / filename
-    candidate = _retry_name(local_dir / f"{stem}.json")
+    candidate = _retry_name(local_canonical)
     return base, win_dir / candidate.name, candidate
 
 
@@ -542,36 +555,22 @@ def ledger_path(path: str | Path | None = None) -> Path:
     return Path(path) if path is not None else DEFAULT_LEDGER_PATH
 
 
-def _fsync_dir(directory: Path) -> None:
-    fd = os.open(str(directory), os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def inspect_ledger(path: str | Path | None = None) -> dict[str, Any]:
-    """Read raw cuts.jsonl bytes and classify clean receipts vs malformed lines and torn tails.
-
-    Absent file returns empty events/pieces; any other OSError propagates loudly.
-    """
+# @beacon[
+#   id=oc-archive-cut@ledger_read,
+#   slice_labels=opc-basic,opc-archive,
+#   kind=ast,
+#   comment=Strict fail-closed cuts.jsonl reader with inline line and tail validation: absent file returns empty list, non-ENOENT OSErrors raise loudly, any non-object JSON line raises LedgerMalformedError (ledger_malformed with line and byte offset), and any trailing bytes without newline raise LedgerTornTailError (ledger_torn_tail with byte offset).,
+# ]
+def ledger_read(path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Read every receipt from cuts.jsonl; refuse malformed lines or torn tails loudly."""
     target = ledger_path(path)
     try:
         raw = target.read_bytes()
     except FileNotFoundError:
-        return {
-            "path": target,
-            "exists": False,
-            "raw": b"",
-            "events": [],
-            "clean_chunks": [],
-            "pieces": [],
-        }
+        return []
 
     events: list[dict[str, Any]] = []
-    clean_chunks: list[bytes] = []
     pieces: list[dict[str, Any]] = []
-
     offset = 0
     lineno = 0
     total = len(raw)
@@ -606,36 +605,15 @@ def inspect_ledger(path: str | Path | None = None) -> dict[str, Any]:
             })
         else:
             events.append(obj)
-            clean_chunks.append(chunk)
         offset = nl + 1
 
-    return {
-        "path": target,
-        "exists": True,
-        "raw": raw,
-        "events": events,
-        "clean_chunks": clean_chunks,
-        "pieces": pieces,
-    }
-
-
-# @beacon[
-#   id=oc-archive-cut@ledger_read,
-#   slice_labels=opc-basic,opc-archive,
-#   kind=ast,
-#   comment=Strict cuts.jsonl reader: absent file returns empty list, non-ENOENT OSErrors raise loudly, any non-object JSON line raises LedgerMalformedError (ledger_malformed with line and byte offset), and any trailing bytes without newline raise LedgerTornTailError (ledger_torn_tail with byte offset).,
-# ]
-def ledger_read(path: str | Path | None = None) -> list[dict[str, Any]]:
-    """Read every receipt from cuts.jsonl; refuse malformed lines or torn tails loudly."""
-    info = inspect_ledger(path)
-    pieces = info["pieces"]
     if pieces:
         malformed = [p for p in pieces if p["kind"] == "malformed"]
         if malformed:
             first = malformed[0]
             raise LedgerMalformedError(
                 "ledger_malformed",
-                f"{info['path']}: malformed JSON object at line {first['line']} (byte offset {first['offset']})",
+                f"{target}: malformed JSON object at line {first['line']} (byte offset {first['offset']})",
                 offset=first["offset"],
                 line=first["line"],
                 pieces=pieces,
@@ -643,12 +621,12 @@ def ledger_read(path: str | Path | None = None) -> list[dict[str, Any]]:
         torn = pieces[0]
         raise LedgerTornTailError(
             "ledger_torn_tail",
-            f"{info['path']}: torn tail without trailing newline at byte offset {torn['offset']} (line {torn['line']})",
+            f"{target}: torn tail without trailing newline at byte offset {torn['offset']} (line {torn['line']})",
             offset=torn["offset"],
             line=torn["line"],
             pieces=pieces,
         )
-    return info["events"]
+    return events
 
 
 # @beacon[
@@ -673,7 +651,7 @@ def ledger_append(event: dict[str, Any], *, path: str | Path | None = None) -> d
             if last != b"\n":
                 raise LedgerTornTailError(
                     "ledger_torn_tail",
-                    f"{target}: last byte is not newline (size {size}); run archive_cut ledger-repair first",
+                    f"{target}: last byte is not newline (size {size}); operator must truncate torn tail before appending",
                     offset=size,
                 )
 
@@ -688,156 +666,6 @@ def ledger_append(event: dict[str, Any], *, path: str | Path | None = None) -> d
     finally:
         os.close(fd)
     return record
-
-
-# @beacon[
-#   id=oc-archive-cut@ledger_repair,
-#   slice_labels=opc-archive,
-#   kind=ast,
-#   comment=Explicit 6-step crash-safe cuts.jsonl repair (role:primary via aligned I-3 on --apply): preserves every malformed line or torn tail into exact cuts.jsonl.<kind>-<offset>-<sha256> side files via exclusive temp + fsync + non-replacing link + dir fsync (refusing ledger_repair_conflict on mismatched existing side bytes), then atomically replaces cuts.jsonl with clean lines plus one repair receipt and fsyncs the directory.,
-# ]
-def ledger_repair(
-    *,
-    apply: bool = False,
-    path: str | Path | None = None,
-    actor: str | None = None,
-    store: Any = None,
-    env: Mapping[str, Any] | None = None,
-    _step_hook=None,
-) -> dict[str, Any]:
-    """Inspect or repair damaged pieces in cuts.jsonl without deleting damaged bytes."""
-    target = ledger_path(path)
-    info = inspect_ledger(target)
-    pieces = info["pieces"]
-    summary_pieces = [
-        {
-            "kind": p["kind"],
-            "line": p["line"],
-            "offset": p["offset"],
-            "length": p["length"],
-            "sha256": p["sha256"],
-            "file": f"{target.name}.{p['kind']}-{p['offset']}-{p['sha256']}",
-        }
-        for p in pieces
-    ]
-
-    if not apply:
-        return {
-            "path": str(target),
-            "apply": False,
-            "damaged": summary_pieces,
-            "clean_count": len(info["events"]),
-            "repaired": False,
-        }
-
-    who = actor if actor is not None else attest_caller(required_seats=("role:primary",), store=store, env=env)
-    if not pieces:
-        return {
-            "path": str(target),
-            "apply": True,
-            "damaged": [],
-            "clean_count": len(info["events"]),
-            "repaired": False,
-            "by": who,
-        }
-
-    directory = target.parent
-    directory.mkdir(parents=True, exist_ok=True)
-
-    # Step (1): write each damaged piece exclusively to its deterministic temp name and fsync it.
-    tmp_paths: list[tuple[dict[str, Any], Path, Path]] = []
-    for piece, meta in zip(pieces, summary_pieces):
-        tmp = directory / f"{target.name}.repair-tmp-{piece['offset']}-{piece['sha256']}"
-        side = directory / meta["file"]
-        tmp.unlink(missing_ok=True)
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        try:
-            view = memoryview(piece["raw"])
-            sent = 0
-            while sent < len(view):
-                sent += os.write(fd, view[sent:])
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        tmp_paths.append((piece, tmp, side))
-    if _step_hook is not None:
-        _step_hook(1)
-
-    # Step (2): non-replacing link to each side file (comparing bytes if already present), then unlink temp.
-    for piece, tmp, side in tmp_paths:
-        if not os.path.lexists(side):
-            os.link(str(tmp), str(side))
-        else:
-            existing_bytes = side.read_bytes()
-            if existing_bytes != piece["raw"]:
-                tmp.unlink(missing_ok=True)
-                raise LedgerRepairConflictError(
-                    "ledger_repair_conflict",
-                    f"side file {side} already exists with different bytes; ledger untouched",
-                    offset=piece["offset"],
-                    line=piece["line"],
-                    pieces=summary_pieces,
-                )
-        tmp.unlink(missing_ok=True)
-    if _step_hook is not None:
-        _step_hook(2)
-
-    # Step (3): fsync directory so every side-file binding is durable before modifying cuts.jsonl.
-    _fsync_dir(directory)
-    if _step_hook is not None:
-        _step_hook(3)
-
-    # Step (4): write clean lines + one repair receipt to exclusive cuts.jsonl.repair-new and fsync it.
-    repair_receipt = {
-        "at": datetime.now(timezone.utc).isoformat(),
-        "event": "repair",
-        "pieces": [
-            {
-                "kind": m["kind"],
-                "offset": m["offset"],
-                "length": m["length"],
-                "sha256": m["sha256"],
-                "file": m["file"],
-            }
-            for m in summary_pieces
-        ],
-        "by": who,
-    }
-    repair_line = (json.dumps(repair_receipt, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-    new_bytes = b"".join(info["clean_chunks"]) + repair_line
-    new_path = directory / f"{target.name}.repair-new"
-    new_path.unlink(missing_ok=True)
-    fd = os.open(str(new_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    try:
-        view = memoryview(new_bytes)
-        sent = 0
-        while sent < len(view):
-            sent += os.write(fd, view[sent:])
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    if _step_hook is not None:
-        _step_hook(4)
-
-    # Step (5): atomic replace over cuts.jsonl.
-    os.replace(str(new_path), str(target))
-    if _step_hook is not None:
-        _step_hook(5)
-
-    # Step (6): fsync directory to persist replacement.
-    _fsync_dir(directory)
-    if _step_hook is not None:
-        _step_hook(6)
-
-    return {
-        "path": str(target),
-        "apply": True,
-        "damaged": summary_pieces,
-        "clean_count": len(info["events"]),
-        "repaired": True,
-        "receipt": repair_receipt,
-        "by": who,
-    }
 
 
 def recorded_placements(events: Sequence[dict[str, Any]], root_id: str, program_ap: str):
@@ -1279,7 +1107,7 @@ async def _direct_child_ids(wf: Any, dock_id: str) -> list[str]:
 #   id=oc-archive-cut@export_cut_dock,
 #   slice_labels=opc-archive,
 #   kind=ast,
-#   comment=Protected export and deletion of one cut Dock (role:primary via aligned I-3): prechecks cuts.jsonl, runs non-deduplicated cache.refresh, distinguishes positive archived=True (requiring matching delete or delete-attested receipt, else refusing already_archived_missing_ledger_receipt) from unreadable (source_not_found) and transient (source_transient_error), verifies every direct child is a registered frozen root with zero pins/register mismatch, writes verified export using -retry-N without overwriting kept files, runs witness cache.refresh, deletes strictly via oc_freeze.archive_delete, and appends one delete receipt.,
+#   comment=Protected export and deletion of one cut Dock (role:primary via aligned I-3): prechecks cuts.jsonl, runs non-deduplicated cache.refresh, distinguishes positive archived=True (requiring matching delete receipt, else refusing already_archived_missing_ledger_receipt) from unreadable (source_not_found) and transient (source_transient_error), verifies every direct child is a registered frozen root with zero pins/register mismatch, writes verified export using canonical <stem>.json + -retry-N without overwriting kept files, runs witness cache.refresh, deletes strictly via oc_freeze.archive_delete, and appends one delete receipt.,
 # ]
 async def export_cut_dock(
     wf: Any,
@@ -1324,7 +1152,7 @@ async def export_cut_dock(
         raise CutRefused(
             "already_archived_missing_ledger_receipt",
             f"{dock_handle} ({dock_id}) is positively archived in NEXUS, but cuts.jsonl holds no delete receipt; "
-            f"verify system.archives.list and run: oc.sh archive_cut export {dock_handle} --record-receipt <file> --apply",
+            "verify system.archives.list",
         )
 
     if root["error"] == "unreadable":
@@ -1371,12 +1199,12 @@ async def export_cut_dock(
             raise CutRefused("contested_or_unverified_frozen_root", str(error)) from None
 
     dock_title = title({"name": root.get("name") or ""}) or dock_handle
-    archive_name, win_path, local_path = archive_target(
+    archive_name, _base_win, base_local = canonical_archive_target(
         {"title": dock_title, "ap_id": dock_handle if dock_handle.startswith("[ap:") else None, "uuid": dock_id},
         None,
         library_dir=library_dir,
     )
-    local_path = _retry_name(local_path)
+    local_path = _retry_name(base_local)
     win_path = workflowy_folder(library_dir) / local_path.name
 
     if not apply:
@@ -1466,111 +1294,6 @@ async def export_cut_dock(
         if installed and not delete_attempted:
             local_path.unlink(missing_ok=True)
         raise
-
-
-def _match_archive_list_entry(
-    files: Sequence[Any],
-    archive_file: str,
-    dock_id: str | None,
-    dock_archive_root: str | None,
-) -> dict[str, Any] | None:
-    wanted_norm = archive_file.replace("\\", "/")
-    wanted_name = PurePosixPath(wanted_norm).name
-    for entry in files:
-        if not isinstance(entry, dict):
-            continue
-        raw_file = entry.get("file") or entry.get("path") or ""
-        if not isinstance(raw_file, str) or not raw_file:
-            continue
-        entry_norm = raw_file.replace("\\", "/")
-        entry_name = PurePosixPath(entry_norm).name
-        if entry_norm != wanted_norm and entry_name != wanted_name:
-            continue
-        entry_root = entry.get("root_id") or entry.get("node_id") or entry.get("root")
-        if entry_root is not None and dock_id is not None:
-            if str(entry_root) not in {str(dock_id), str(dock_archive_root or "")}:
-                continue
-        return entry
-    return None
-
-
-# @beacon[
-#   id=oc-archive-cut@record_receipt,
-#   slice_labels=opc-archive,
-#   kind=ast,
-#   comment=Explicit operator attestation of a missing delete receipt (role:primary via aligned I-3): prechecks cuts.jsonl, requires non-deduplicated cache.refresh, read_root(dock) archived=True, and system.archives.list naming the exact archive file for that Dock, then appends one delete-attested pairing receipt without claiming we performed the delete.,
-# ]
-async def record_receipt(
-    wf: Any,
-    dock_handle: str,
-    archive_file: str,
-    *,
-    apply: bool = False,
-    store: Any = None,
-    env: Mapping[str, Any] | None = None,
-    ledger: str | Path | None = None,
-    actor: str | None = None,
-) -> dict[str, Any]:
-    """Attest a verified NEXUS Dock-to-archive-file pairing into cuts.jsonl as delete-attested."""
-    who = (
-        actor
-        if actor is not None
-        else attest_caller(required_seats=("role:primary",), store=store, env=env)
-    )
-    if apply:
-        ledger_read(ledger)
-
-    await cache_refresh(wf)
-    root = await oc_seal_status.read_root(wf, dock_handle)
-    if root["error"] is not None or root["archived"] is not True:
-        raise CutRefused(
-            "dock_not_archived",
-            f"cannot record receipt for {dock_handle}: read_root did not return positive archived=True "
-            f"(error={root.get('error')}, archived={root.get('archived')})",
-        )
-    dock_id = str(root["id"])
-
-    raw_list = await wf.call("system", "archives.list", {"detail": "full"})
-    try:
-        listed = json.loads(raw_list)
-    except (TypeError, ValueError) as error:
-        raise CutRefused("archives_list_unreadable", f"system.archives.list unreadable: {error}") from None
-    err = tool_error(listed) if isinstance(listed, dict) else {}
-    files = listed.get("files") if isinstance(listed, dict) else None
-    if not isinstance(listed, dict) or err or listed.get("success") is False or not isinstance(files, list):
-        raise CutRefused("archives_list_failed", f"system.archives.list failed: {str(raw_list)[:300]}")
-
-    matched = _match_archive_list_entry(files, archive_file, dock_id, root.get("archive_root"))
-    if matched is None:
-        raise CutRefused(
-            "archive_file_not_listed",
-            f"system.archives.list does not name {archive_file!r} for Dock {dock_handle} ({dock_id})",
-        )
-
-    # Cross-check read_root's own CH-P-16 archive_file provenance when present.
-    prov_file = root.get("archive_file")
-    if isinstance(prov_file, str) and prov_file:
-        prov_name = PurePosixPath(prov_file.replace("\\", "/")).name
-        want_name = PurePosixPath(archive_file.replace("\\", "/")).name
-        if prov_name != want_name:
-            raise CutRefused(
-                "archive_file_mismatch",
-                f"read_root names archive_file {prov_file!r}, which does not match {archive_file!r}",
-            )
-
-    event = {
-        "event": "delete-attested",
-        "dock": dock_id,
-        "dock_handle": dock_handle,
-        "file": archive_file,
-        "by": who,
-        "basis": {"archived": True, "archives_list": matched},
-    }
-    if not apply:
-        return {"apply": False, "event": event}
-
-    written = ledger_append(event, path=ledger)
-    return {"apply": True, "event": written}
 
 
 # -----------------------------------------------------------------------------
@@ -1789,25 +1512,23 @@ def _build_main_parser() -> argparse.ArgumentParser:
 def _build_export_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="oc.sh archive_cut export")
     parser.add_argument("dock", help="cut Dock handle to export and delete")
-    parser.add_argument("--record-receipt", metavar="FILE", help="record delete-attested pairing for an archived Dock")
-    parser.add_argument("--apply", action="store_true", help="execute export/delete or append receipt")
+    parser.add_argument("--apply", action="store_true", help="execute export and delete (default: dry run)")
     parser.add_argument("--ledger", type=Path, default=None, help="explicit cuts.jsonl path")
     parser.add_argument("--library-dir", type=Path, default=None, help="explicit ManagerLibrary directory")
     return parser
 
 
-def _build_repair_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="oc.sh archive_cut ledger-repair")
-    parser.add_argument("--apply", action="store_true", help="repair cuts.jsonl preserving damaged pieces")
-    parser.add_argument("--ledger", type=Path, default=None, help="explicit cuts.jsonl path")
-    return parser
+def _workflowy_client():
+    from oc_view import Workflowy
+
+    return Workflowy()
 
 
 # @beacon[
 #   id=oc-archive-cut@main,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=CLI dispatcher for explicit archive_cut (cut --pages/--handles, --move-root-to, export [--record-receipt], ledger-repair, offline --attest-snapshot) with dry run default, zero private flock files, zero ambient env overrides, and clean SIGTERM/SIGHUP handler restoration.,
+#   comment=CLI dispatcher for explicit archive_cut (cut --pages/--handles, --move-root-to, export, offline --attest-snapshot) with dry run default, zero private flock files, zero ambient env overrides, and clean SIGTERM/SIGHUP handler restoration.,
 # ]
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -1817,23 +1538,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     previous = {signum: signal.signal(signum, interrupted) for signum in (signal.SIGTERM, signal.SIGHUP)}
     try:
-        if raw_argv and raw_argv[0] == "ledger-repair":
-            args = _build_repair_parser().parse_args(raw_argv[1:])
-            result = ledger_repair(apply=args.apply, path=args.ledger)
-            print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0
-
         if raw_argv and raw_argv[0] == "export":
             args = _build_export_parser().parse_args(raw_argv[1:])
 
             async def _run_export():
-                from oc_view import Workflowy
-
-                async with Workflowy() as wf:
-                    if args.record_receipt:
-                        return await record_receipt(
-                            wf, args.dock, args.record_receipt, apply=args.apply, ledger=args.ledger
-                        )
+                async with _workflowy_client() as wf:
                     return await export_cut_dock(
                         wf, args.dock, apply=args.apply, ledger=args.ledger, library_dir=args.library_dir
                     )
@@ -1856,9 +1565,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return run_attestation(args, ledger=args.ledger)
 
         async def _run_cut():
-            from oc_view import Workflowy
-
-            async with Workflowy() as wf:
+            async with _workflowy_client() as wf:
                 if args.move_root_to and not args.pages:
                     return await move_root_to(wf, prog, args.move_root_to, apply=args.apply)
                 cut_res = await apply_cut(

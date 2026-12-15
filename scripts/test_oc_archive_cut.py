@@ -57,21 +57,32 @@ class SignalHandlerTests(unittest.TestCase):
             def parse_args(self, argv):
                 seen.append((signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGHUP)))
                 if self.fail:
-                    raise ValueError("no such program")
-                return argparse.Namespace(apply=False, ledger=None)
+                    raise ValueError("no such dock")
+                return argparse.Namespace(dock="u-dock", apply=False, ledger=None, library_dir=None)
 
-        with patch.object(A, "_build_repair_parser", lambda: Parser()), \
-                patch.object(A, "ledger_repair", lambda **kw: {"ok": True}), \
+        class FakeWFClient:
+            async def __aenter__(self):
+                return object()
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        async def fake_export_cut_dock(*_args, **_kwargs):
+            return {"ok": True}
+
+        with patch.object(A, "_build_export_parser", lambda: Parser()), \
+                patch.object(A, "_workflowy_client", FakeWFClient), \
+                patch.object(A, "export_cut_dock", fake_export_cut_dock), \
                 contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(A.main(["ledger-repair"]), 0)
+            self.assertEqual(A.main(["export", "u-dock"]), 0)
         self.assertIsNot(seen[-1][0], callers)
         self.assertIsNot(seen[-1][1], callers)
         self.assertIs(signal.getsignal(signal.SIGTERM), callers)
         self.assertIs(signal.getsignal(signal.SIGHUP), callers)
 
-        with patch.object(A, "_build_repair_parser", lambda: Parser(fail=True)), \
+        with patch.object(A, "_build_export_parser", lambda: Parser(fail=True)), \
                 contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(A.main(["ledger-repair"]), 1)
+            self.assertEqual(A.main(["export", "u-dock"]), 1)
         self.assertIs(signal.getsignal(signal.SIGTERM), callers)
         self.assertIs(signal.getsignal(signal.SIGHUP), callers)
 
