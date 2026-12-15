@@ -52,7 +52,9 @@ flowchart TD
 `archive_daily` without `--apply` is a dry run that moves nothing; `--apply` never
 implies `--sweep-apply`; the scheduled slot passes both. `oc.sh archive_schedule
 --status` (`oc_archive_alerts.status`) reads the timer, the last slot and the held
-programs from local files plus the notice's embedded `delivery` state only.
+programs from local files plus the notice's embedded `delivery` state only. Its held
+total and needs-a-fix list include `sealed_programs` rows marked `exported_not_deleted`,
+using their recorded `bytes`: a verified export does not mean the live root was deleted.
 
 ## One full program: plan, cut, then sweep
 

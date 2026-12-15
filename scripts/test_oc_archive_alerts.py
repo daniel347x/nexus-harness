@@ -154,6 +154,33 @@ def test_standing_holds_alert_large_record_holds_after_about_a_day(tmp_path):
     assert json.loads((tmp_path / "holds.json").read_text()) == {}  # bounded: only what is held now
 
 
+@pytest.mark.parametrize("recorded_sizes", [False, True])
+def test_status_counts_exported_sealed_roots_whose_delete_failed(tmp_path, recorded_sizes):
+    folder = tmp_path / "daily" / "schedule"
+    write_slot(folder, "2026-11-25")
+    sealed = [{"program": f"[ap:{core}]", "title": f"Program · {core}",
+               "outcome": "exported_not_deleted", "why": "node.delete refused: pinned_target",
+               **({"bytes": 4 * MIB} if recorded_sizes else {})}
+              for core in ("EYKTCP", "64F35O", "3CXB7C", "MOU3W0", "UCYLD5")]
+    report = {"apply": True, "selected": [],
+              "programs": [row("[ap:ERR001]", size=MIB, hold_records=[PARSE_REC]),
+                           row("[ap:REC001]", size=2 * MIB, hold_records=[RECORD_REC])],
+              "sealed_programs": sealed + [{"program": "[ap:CLEAN1]", "outcome": "archived", "bytes": 50 * MIB}]}
+    receipt = tmp_path / "daily" / "daily-20261124T190002Z.json"
+    receipt.write_text(json.dumps(report))
+    state = alerts.status(folder, NOW + timedelta(hours=4), systemctl=fake_systemctl())
+    summary = ("held 23.0 MiB in 7 programs (6 need a fix)" if recorded_sizes else
+               "held at least 3.0 MiB in 7 programs (5 sizes not recorded) (6 need a fix)")
+    assert summary in state["line"]
+    assert len(state["fixes"]) == 6
+    for sealed_row in sealed:
+        line, = [line for line in state["fixes"] if sealed_row["program"] in line]
+        assert ("4.0 MiB" if recorded_sizes else "size not recorded") in line
+        assert "exported, delete failed" in line
+    assert all("[ap:CLEAN1]" not in line for line in state["fixes"])
+    assert state["receipt"] == str(receipt)
+
+
 def test_report_issues_name_every_held_program_errors_first():
     report = {"apply": True, "archives": [],
               "programs": [row("[ap:ERR001]", holds=[PARSE_HOLD], hold_records=[PARSE_REC], size=4 * MIB, title="MCI"),

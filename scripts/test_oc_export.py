@@ -278,7 +278,8 @@ def test_the_commit_message_has_reason_and_journal_lines(world):
     assert "Reason: now: first look" in message and "Journal-Through: activity-2026-11.jsonl:42" in message
 
 
-def test_housekeeping_runs_idle_priority_with_ref_lock_timeouts_and_no_writer_lock(tmp_path, monkeypatch):
+@pytest.mark.parametrize("auto", [True, False])
+def test_housekeeping_runs_idle_priority_with_ref_lock_timeouts_and_no_writer_lock(tmp_path, monkeypatch, auto):
     repo = Repo(tmp_path / "nexus-data")
     repo.init()
     seen = []
@@ -288,13 +289,60 @@ def test_housekeeping_runs_idle_priority_with_ref_lock_timeouts_and_no_writer_lo
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     monkeypatch.setattr("oc_export_git.subprocess.run", fake_run)
-    repo.housekeeping()
+    repo.housekeeping(auto=auto)
     assert len(seen) == 1
     cmd, kwargs = seen[0]
-    assert "gc" in cmd and "--auto" in cmd and "--quiet" in cmd
+    assert "gc" in cmd and ("--auto" in cmd) is auto and "--quiet" in cmd
     assert "core.filesRefLockTimeout=10000" in cmd and "core.packedRefsTimeout=10000" in cmd
     assert kwargs["timeout"] == 3600
     assert repo._lock is None and repo._run_lock is None
+
+
+def test_plain_housekeeping_packs_a_small_view_without_changing_gc_auto(world):
+    repo = world["repo"]
+    program(world["src"])
+    export(world)
+    head = repo.head()
+    assert "\npacks: 0\n" in repo.git("count-objects", "-v")
+    repo.housekeeping(auto=False)
+    after = dict(line.split(": ", 1) for line in repo.git("count-objects", "-v").splitlines())
+    assert int(after["packs"]) > 0 and int(after["count"]) == 0
+    assert repo.head() == head and repo.git("config", "--get", "gc.auto").strip() == "0"
+
+
+@pytest.mark.parametrize("with_view", [False, True])
+@pytest.mark.parametrize("sweep", [False, True])
+def test_cmd_run_housekeeping_covers_both_repositories_only_after_sweep_unlocks(
+    world, tmp_path, monkeypatch, with_view, sweep,
+):
+    repo, ex = world["repo"], world["ex"]
+    view = tmp_path / "view" if with_view else None
+    ex.settings.view_repository = view
+    seen = []
+
+    async def no_work(*args):
+        return []
+
+    async def with_source(repo, settings, body):
+        return await body(ex)
+
+    def housekeeping(target, *, detach=False, auto=True):
+        assert repo._run_lock is None and repo._lock is None
+        seen.append((target.path, detach, auto))
+
+    monkeypatch.setattr(E, "load_settings", lambda: ex.settings)
+    monkeypatch.setattr(E, "open_repo", lambda settings, *, create: repo)
+    monkeypatch.setattr(E, "_memory_state_for_repo", lambda repo: None)
+    monkeypatch.setattr(E, "with_source", with_source)
+    monkeypatch.setattr(E, "publish_view", lambda *args: None)
+    monkeypatch.setattr(E, "write_status", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ex, "tick", no_work)
+    monkeypatch.setattr(ex, "sweep", no_work)
+    monkeypatch.setattr(ex, "sweep_due", lambda: False)
+    monkeypatch.setattr(Repo, "housekeeping", housekeeping)
+    assert E.cmd_run(SimpleNamespace(sweep=sweep)) == 0
+    expected = [(repo.path, True, True)] + ([(view, True, False)] if with_view else [])
+    assert seen == (expected if sweep else [])
 
 
 def test_housekeeping_returns_with_a_pack_in_a_small_fixture(world):

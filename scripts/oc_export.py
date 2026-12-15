@@ -2057,7 +2057,7 @@ async def with_source(repo: Repo, settings: Settings, body, *, journal=True):
 #   id=oc-export@cmd_run,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=The timer's entry (oc-export.service, every minute): takes run.lock non-blocking (skips when held), drains pending foreground memory requests before Workflowy connect, runs tick() and due sweep() (each unit prepares outside writer.lock and applies under Repo.bulk()), publishes the read-only E: clone via publish_view when configured, writes S10.6/S10.5 export/status.json, releases run.lock, and spawns idle-priority git gc after sweep outside both locks.,
+#   comment=The timer's entry (oc-export.service, every minute): takes run.lock non-blocking (skips when held), drains pending foreground memory requests before Workflowy connect, runs tick() and due sweep() (each unit prepares outside writer.lock and applies under Repo.bulk()), publishes the read-only E: clone via publish_view when configured, writes S10.6/S10.5 export/status.json, releases run.lock, and after sweep spawns idle-priority git gc outside both locks: --auto for the writable repo and plain gc for the configured view clone.,
 # ]
 def cmd_run(args) -> int:
     settings = load_settings()
@@ -2118,6 +2118,11 @@ def cmd_run(args) -> int:
                 repo.housekeeping(detach=True)
             except Exception as error:  # noqa: BLE001
                 print(f"housekeeping: {error}", file=sys.stderr)
+            if settings.view_repository is not None:
+                try:
+                    Repo(settings.view_repository).housekeeping(detach=True, auto=False)
+                except Exception as error:  # noqa: BLE001
+                    print(f"view housekeeping: {error}", file=sys.stderr)
 
 
 def cmd_now(args) -> int:

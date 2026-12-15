@@ -243,7 +243,7 @@ def repair_text(row):
 
 def hold_class(row):
     """'error' (needs a fix, alerts every run), 'record' (alerts only large and standing) or None (not held)."""
-    if row.get("outcome") == "error":
+    if row.get("outcome") in ("error", "exported_not_deleted"):
         return "error"
     if row.get("outcome") != "held":
         return None
@@ -412,7 +412,10 @@ def program_issue(row, extra=""):
 
 
 def held_rows(report):
+    """Held cut rows and exported sealed roots still live after a failed delete, with receipt sizes."""
     rows = [r for r in report.get("programs") or () if hold_class(r)]
+    rows += [{**r, "tree_bytes": r.get("bytes")} for r in report.get("sealed_programs") or ()
+             if r.get("outcome") == "exported_not_deleted"]
     return sorted(rows, key=lambda r: (hold_class(r) != "error", -(r.get("tree_bytes") or 0)))
 
 
@@ -435,6 +438,8 @@ def _sized(rows, what):
 
 def cause_class(row):
     """The kind of fix a held program needs, in two or three words, decided from typed hold kinds."""
+    if row.get("outcome") == "exported_not_deleted":
+        return "exported, delete failed"
     if row.get("outcome") == "error":
         return "failed run"
     kinds = _hold_kinds(row)
@@ -452,10 +457,10 @@ def fix_lines(report):
 #   id=oc-archive-alerts@held_summary,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The pile-up headline of a receipt: the held total with its program count and how many need a fix, then programs still large. A size the receipt does not carry is said plainly ('size not recorded in this receipt', 'at least'), never summed as 0.0 MiB.,
+#   comment=The pile-up headline of a receipt: held cut programs plus exported sealed roots whose delete failed, with their recorded sizes, program count and how many need a fix, then programs still large. A size the receipt does not carry is said plainly ('size not recorded in this receipt', 'at least'), never summed as 0.0 MiB.,
 # ]
 def held_summary(report):
-    """'held 63.2 MiB in 13 programs (5 need a fix)' from a receipt's program rows; '' when nothing is held."""
+    """'held 63.2 MiB in 13 programs (5 need a fix)' from cut and sealed-root rows; '' when nothing is held."""
     rows = held_rows(report)
     large = [r for r in report.get("programs") or () if not hold_class(r) and still_large(r)]
     if not rows and not large:

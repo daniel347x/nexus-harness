@@ -16,7 +16,7 @@ Locks (P4 rev 2.8 §11c S10.1/S10.2, drvfs-safe S10.5 fix-forward):
   (writes a live waiting mark in ``.git/nexus-export/waiting/`` before opening ``writer.lock``, takes a blocking
   flock, verifies ``RETIRED`` + inode) or ``Repo.bulk()`` (yields immediately whenever a live waiting mark stands,
   polling every 50 ms until clear).
-- ``Repo.housekeeping()`` runs ``git gc --auto`` at idle priority without holding ``writer.lock`` or ``run.lock``,
+- ``Repo.housekeeping()`` runs ``git gc --auto`` (plain ``gc`` for the view clone) at idle priority without holding ``writer.lock`` or ``run.lock``,
   backed by ``core.filesRefLockTimeout=10000`` and ``core.packedRefsTimeout=10000``.
 """
 from __future__ import annotations
@@ -224,7 +224,7 @@ def _same_inode(handle, path: Path) -> bool:
 #   id=oc-export-git@Repo,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=nexus-data's committer: exact paths only (add, rm, mv), never a status or a working-tree walk; two locks in dedicated .git/nexus-export-locks/ (outside .git/nexus-export/ for drvfs-safe S10.5 retirement: run_lock for one export run at a time, writer.lock entered only through foreground() and bulk() with waiting marks, blocking flock, RETIRED 2-hop redirect and post-flock RETIRED/inode verification); sets core.filesRefLockTimeout and core.packedRefsTimeout to 10000 ms; housekeeping runs git gc at idle priority outside both locks; ancestry request-trailer lookup and latest Journal-Through lookup.,
+#   comment=nexus-data's committer: exact paths only (add, rm, mv), never a status or a working-tree walk; two locks in dedicated .git/nexus-export-locks/ (outside .git/nexus-export/ for drvfs-safe S10.5 retirement: run_lock for one export run at a time, writer.lock entered only through foreground() and bulk() with waiting marks, blocking flock, RETIRED 2-hop redirect and post-flock RETIRED/inode verification); sets core.filesRefLockTimeout and core.packedRefsTimeout to 10000 ms; housekeeping runs idle-priority git gc outside both locks, automatic for the writable repo and plain gc for the view clone; ancestry request-trailer lookup and latest Journal-Through lookup.,
 # ]
 class Repo:
     def __init__(self, path: Path):
@@ -668,7 +668,7 @@ class Repo:
         if self.head():
             self.git("read-tree", "HEAD")
 
-    def _gc_argv(self) -> list[str]:
+    def _gc_argv(self, *, auto: bool = True) -> list[str]:
         prefix: list[str] = []
         if shutil.which("ionice"):
             prefix += ["ionice", "-c", "3"]
@@ -678,17 +678,18 @@ class Repo:
                 "-c", "gc.auto=6700", "-c", "gc.autoDetach=false",
                 "-c", f"core.filesRefLockTimeout={REF_LOCK_TIMEOUT_MS}",
                 "-c", f"core.packedRefsTimeout={REF_LOCK_TIMEOUT_MS}",
-                "gc", "--auto", "--quiet"]
+                "gc", *(["--auto"] if auto else []), "--quiet"]
 
-    def housekeeping(self, *, detach: bool = False, spawn=None):
+    def housekeeping(self, *, detach: bool = False, auto: bool = True, spawn=None):
         """Git's own housekeeping at idle priority, taking neither writer.lock nor run.lock.
 
         Sets core.filesRefLockTimeout and core.packedRefsTimeout to 10000 ms so concurrent commits
         wait on gc's ref locks rather than failing. When detach=True (called after sweep releases
         run.lock), launches an independent idle-priority child via oc_usage_wake._SPAWN.
+        auto=False packs the view clone explicitly without changing its stored gc.auto=0.
         """
         self.ensure_ref_lock_timeouts()
-        cmd = self._gc_argv()
+        cmd = self._gc_argv(auto=auto)
         env = {**os.environ, **GIT_ENV}
         if detach:
             if spawn is None:

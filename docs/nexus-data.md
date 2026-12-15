@@ -116,7 +116,8 @@ oc.sh export manifest-backfill [--dry-run]  one-time idempotent backfill of the 
   (`oc_seal_status.program_cores`, sealed programs included), skipping roots tagged `#git--none`, plus every exported
   Dock; rebuilds `STARRED.md` from the
   App's ★ and 📌 files; and spawns idle-priority `git gc --auto --quiet` after releasing `run.lock` (outside both
-  `run.lock` and `writer.lock`). At the end of each run, when `view_repository` is configured and not paused,
+  `run.lock` and `writer.lock`), plus idle-priority plain `git gc --quiet` for the configured E: view clone,
+  whose stored `gc.auto=0` stays unchanged. At the end of each run, when `view_repository` is configured and not paused,
   `publish_view` fast-forwards the read-only E: clone and writes `view_head`, `view_behind_s`, and `view_blocked` into
   `~/.local/state/opencode-companion/export/status.json`. Git decides: an unchanged file makes no commit.
 - **`now`** is the checkpoint: it exports the program (or tagged Dock) that holds X, or every one beneath X, in full,

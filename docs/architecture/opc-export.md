@@ -32,7 +32,8 @@ clone, and what a writer that cannot get the lock does. Layout, commit format an
 **Outside the lock, by design:** report and artifact authors write their files into their artifact folder with no lock
 (as today); `oc_html.land_report` no longer writes `lead.json` before the lock — `lead.json`'s new bytes (or removal)
 ride a durable `artifact` request and are written/removed only under `writer.lock`. `git gc --auto` runs as an
-idle-priority detached child (`ionice -c 3 nice -n 19`) holding neither `writer.lock` nor `run.lock`. Every repo open
+idle-priority detached child (`ionice -c 3 nice -n 19`) holding neither `writer.lock` nor `run.lock`; the same nightly
+step spawns plain `git gc --quiet` for the configured E: view clone, leaving its stored `gc.auto=0` unchanged. Every repo open
 enforces `core.filesRefLockTimeout=3000` and `core.packedRefsTimeout=3000`.
 
 ```mermaid
@@ -53,10 +54,11 @@ flowchart LR
     MARK -->|"blocking flock: at most one apply ahead"| W
     W --> APPLY["reconcile with HEAD, exact paths, write beside and rename each unit's and the root manifest.json in the same commit;<br/>the one trailer rule, cursor; gitwriter.drain of pending requests"]
     APPLY --> HOT[("~/nexus-data on ext4: the one writable copy<br/>(E: until live relocate --apply)")]
-    GC["git gc: idle priority, no writer, no run.lock"] -.-> HOT
+    GC["git gc: idle priority, no writer, no run.lock<br/>--auto for Linux, plain gc for the E: view"] -.-> HOT
     AUTH["artifact authors: files written with no lock, as today"] -.-> HOT
     READS["Desk reads: one named ruling; windows by day folder;<br/>open-cards.json; one cat-file --batch;<br/>a program's card_path from the root manifest.json"] --> HOT
     HOT -->|"publish_view pull --ff-only after each export run: about a minute behind"| EV[("E: nexus-data: Dan's read-only view,<br/>group K, the Library capsule")]
+    GC -.-> EV
     DESK -.->|"level-5 ingest in a detached child"| IDX[("memory index")]
 ```
 
@@ -125,7 +127,7 @@ sequenceDiagram
     end
     R->>E: publish_view E: by pull --ff-only (when configured), then write export/status.json
     R->>RL: unlock
-    R-->>E: git gc as an idle-priority child, with no writer and no run lock
+    R-->>E: git gc as idle-priority children for Linux (--auto) and the configured E: view (plain gc), with no writer and no run lock
 ```
 
 **One trailer rule (S10.1):** every commit carries a `Journal-Through` trailer ONLY when it has committed every change
