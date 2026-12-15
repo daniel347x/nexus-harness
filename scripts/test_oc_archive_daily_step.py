@@ -217,6 +217,46 @@ def test_dry_run_default_and_apply_runs_cut_then_due_sealed_then_clean(tmp_path:
         store.close()
 
 
+def test_dev_clean_message_without_pending_code_is_reraised(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        now = 1_800_000_000.0
+        _seed_program(
+            store,
+            "[ap:SEAL03]",
+            kind="quick",
+            lifecycle="sealed",
+            sealed_at=now - 3 * 86400,
+        )
+        error = RuntimeError("Unexpected cleanup failure mentioning dev_roots_pending_design_rev")
+        assert not hasattr(error, "code")
+
+        async def fake_export_sealed(wf, prog, **kwargs):
+            return {"program": prog, "outcome": "archived"}
+
+        def fake_clean(prog, **kwargs):
+            raise error
+
+        mail = FakeMail()
+        with pytest.raises(RuntimeError) as raised:
+            run(D.run_daily(
+                FakeWF({}),
+                apply=True,
+                room=Room.over(store),
+                mail=mail,
+                ledger=tmp_path / "cuts.jsonl",
+                daily_dir=tmp_path / "daily",
+                now_fn=lambda: now,
+                export_sealed_fn=fake_export_sealed,
+                clean_dev_fn=fake_clean,
+                attested_actor="job:oc-archive-daily",
+            ))
+        assert raised.value is error
+        assert mail.sent == []
+    finally:
+        store.close()
+
+
 def test_receipt_names_each_held_root_with_its_open_session_and_judges_nothing(tmp_path: Path) -> None:
     store = _open_store(tmp_path)
     try:

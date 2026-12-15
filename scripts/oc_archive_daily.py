@@ -693,7 +693,7 @@ async def run_daily(
                     })
                 except Exception as error:  # noqa: BLE001 — handle ONLY dev_roots_pending_design_rev cleanly
                     code = getattr(error, "code", None)
-                    if code == "dev_roots_pending_design_rev" or "dev_roots_pending_design_rev" in str(error):
+                    if code == "dev_roots_pending_design_rev":
                         report["dev_clean"].append({
                             "program": prog_handle,
                             "status": "pending_design_rev",
