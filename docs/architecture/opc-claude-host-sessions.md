@@ -5,12 +5,56 @@
 [host store, tables and meta keys](opc-host-store.md) (`opc-host-store`),
 [Claude seats](opc-claude-seats.md) (`opc-claude-seats`),
 [seat lifecycle](opc-seat-lifecycle.md) (`opc-seat-lifecycle`),
+[data map](opc-data-map.md) (`opc-data-map`, `opc-room-api`: core `engine.state.sessions` close/stop/carry and `Room` readers),
+[Program Core](opc-program-core.md) (`opc-program-core`, `opc-room-api`),
 [Manager launch](opc-manager.md) (`opc-manager`),
 [runtime compatibility](opc-runtime-compat.md) (`opc-runtime-compat`).
 
-**Drawn from:** committed `opencode-companion` baseline `28dab6a910b22852c71fc774cf05a14f3e9d78cb` (source facts only, not an attestation of code loaded by resident processes). This page describes current code honestly — including dead collector code, the `workflowy_invocations` state machine, account selector files, flock probes, and external `/proc` kills — and proposes no new mechanism. Paths below are relative to `scripts/claude_headless/` unless stated otherwise.
+**Committed source identities (never mixed):**
+- **Staging Before (`d2/part2` `6faeb5fc4c69891d85d6eaa115f0852c9766d44d`, tree `00f586742e12c329da53db7191d108b72cd18013`):** Unit 3 3a (`edbe735ed`) replaced `close_task.py` and `census.py` with the pidfd + `cgroup.kill` generation stop actuator (`Host.stop_session` → `close_task.stop_generation`, `census.{by_binding,reap_defunct,scope_emptied}`) and injected `CC_CONTEXT_GENERATION` in `Host.launch` (`host.py:4652`). Drawn in **§0** below. Unbuilt After (`CH-CUT`, `job:oc-seat-cutoff`, `Host.dispatch('stop_session')`) is **not** present at `6faeb5fc4`.
+- **Production Before (`origin/main` `2e344e4ea961fde37764cc54e2d5cafd426c46a8`, tree `c6eb9bb15657e89505a3ffd689638ef7a72792d5`):** running production Claude host sessions (`close_task.run` / EOF / release checklist; `Host.stop_session` and `stop_generation` do not exist on `origin/main`). Drawn in **§§1–4** below (between `28dab6a91` and `2e344e4ea`, `host.py` added storage-failure preservation until release commits and lock-contention channel resilience without changing close ownership).
 
-## 1. Conversation, process generation and close ownership
+These are committed source facts only, not an attestation of code loaded by resident processes. Paths below are relative to `scripts/claude_headless/` unless stated otherwise.
+
+## 0. Built stop actuator on `d2/part2` (`6faeb5fc4`): `Host.stop_session` → `close_task.stop_generation`
+
+At `d2/part2` `6faeb5fc4`, `close_task.py` (`STOP_GRACE_S = 10.0`, `KILL_GRACE_S = 10.0`) and `census.py` hold the built I-8 / U3-P7 generation stop actuator and pure OS `/proc` + cgroup v2 helpers. `Host.stop_session` (`host.py:5394–5416`) delegates strictly to `close_task.stop_generation` (`close_task.py:261–551`) for both admitted callers: `reason='close'` (permanent close; error codes `process_not_known` / `close_stuck`) and `reason='replace'` (live-generation replacement; error codes `frontend_not_known` / `old_generation_stop_stuck`). Neither writes `host.sqlite3`, `close_requested_at`, or `drained_generation`; neither stores `close_stuck`, calls bare `os.kill`, or uses sleep polling.
+
+```mermaid
+flowchart TD
+    Entry["Host.stop_session (host.py:5394)<br/>Python async method (not yet wired in Host.dispatch IPC at 6faeb5fc4)<br/>delegates strictly to close_task.stop_generation(reason='close'|'replace')"]
+    Boot["Step 0 · Boot-id check (close_task.py:303)<br/>effective_boot_id vs /proc/sys/kernel/random/boot_id<br/>unreadable → not_known · mismatch → already_absent"]
+    Wit["Step 1 · Frontend witness (close_task.py:317)<br/>open_verified_pidfd(pid, pid_start, boot_id)<br/>os.pidfd_open(pid) + re-verify boot_id &amp; /proc/&lt;pid&gt;/stat (not Z/X) while holding fd"]
+    Branch{"run_scope is not None?"}
+
+    Scoped["Step 2a · Scoped population stop (Neon / declared run_scope)<br/>census.scope_emptied(run_scope, recorded_boot_id) reads cgroup.events<br/>frontend gone &amp; emptied → already_absent"]
+    ScTerm["If frontend alive: pidfd_send_signal(SIGTERM)<br/>+ off-loop _await_pidfds(10 s via loop.add_reader)<br/>recheck scope_emptied → orphans_ended if gone &amp; emptied"]
+    ScKill["Escalate: write '1' to &lt;scope&gt;/cgroup.kill<br/>+ pidfd_send_signal(SIGKILL) if frontend alive<br/>+ off-loop _await_scope_emptied (epoll EPOLLPRI|EPOLLERR, 10 s) &amp; _await_pidfds(10 s)"]
+
+    Unscoped["Step 2b · Claude identity-carrying population stop (run_scope=None)<br/>asyncio.to_thread(census.by_binding, session_id, generation)<br/>own-UID /proc scan for exact CC_CONTEXT_EXECUTION_ID + CC_CONTEXT_GENERATION<br/>(injected by Host.launch host.py:4652); unreadable entries → unknown_proc_entries"]
+    UnOpen["open_verified_pidfd for each matched process<br/>none open → not_known (proc_entries_unreadable) if unknown else already_absent"]
+    UnSig["pidfd_send_signal(SIGTERM) all open fds + off-loop _await_pidfds(10 s)<br/>remaining → pidfd_send_signal(SIGKILL) + _await_pidfds(10 s)<br/>rescan census.by_binding"]
+
+    Res["Synchronous 7-key result (zero host.sqlite3 / close_requested_at writes)<br/>{status: already_absent | orphans_ended | close_stuck | not_known,<br/>code, reason, pids, scope, detail, unknown_proc_entries}"]
+    Reap["Sibling helper · census.reap_defunct (census.py:172)<br/>immediate os.waitpid(pid, WNOHANG) on own zombie children (state Z, ppid=host_pid)<br/>zero age timer, zero /proc.iterdir swallows"]
+
+    Entry --> Boot --> Wit --> Branch
+    Branch -->|"yes (scoped)"| Scoped --> ScTerm --> ScKill --> Res
+    Branch -->|"no (Claude)"| Unscoped --> UnOpen --> UnSig --> Res
+    Res -.->|"unrelated to close_task; pure OS reap"| Reap
+```
+
+| Staging surface at `d2/part2` `6faeb5fc4` | Status at `6faeb5fc4` | Notes vs. `origin/main` `2e344e4ea` and unbuilt After |
+|---|---|---|
+| `Host.stop_session` (`host.py:5394`), `close_task.stop_generation` (`:261`), `open_verified_pidfd` (`:32`), `_await_pidfds` (`:103`), `_await_scope_emptied` (`:137`) | **Built on `d2/part2` `6faeb5fc4`** | Absent on `origin/main` `2e344e4ea`. Zero `host.sqlite3` writes; never stores `close_stuck`. |
+| `census.by_binding` (`:67`), `census.reap_defunct` (`:172`), `census.scope_emptied` (`:214`), `Host.launch` `CC_CONTEXT_GENERATION` (`host.py:4652`) | **Built on `d2/part2` `6faeb5fc4`** | Replaced pre-3a `census.py` and added generation env binding for Claude population stop. |
+| `Host.dispatch` IPC route for `'stop_session'` (`host.py:5949–6330`) | **Not wired yet at `6faeb5fc4`** | `'implemented'` and `dispatch` still list `'close_session'` / `'close_input'`, not `'stop_session'`. |
+| CH-CUT / `job:oc-seat-cutoff` / `seat_cutoff_close` | **Unbuilt After (excluded from Before)** | Zero production callers invoke `Host.stop_session` at `6faeb5fc4`; core close rules live in [opc-data-map.md](opc-data-map.md). |
+| Legacy close/release callers in `host.py` (`NativeSession.{close_input,writer,exited}`, `Host.{reconstruct,lifecycle_tick,release_ended,close_session,_start_claude_witness_close,serve}`, `dispatch('close_input')`), `adoption.py:start`, `antigravity.py` (`Native` exits, `Runtime.{close,drain,reconstruct}`) | **Unported / inactive on `d2/part2` `6faeb5fc4`** | Still import removed pre-3a `close_task.{start,admit,terminal,validate_request,receipt,preflight,preempt,effect_started,begin_release,census_once,reconstruct_releases,release_tick,served,_save,_alive,retire_collection_items,_clear_neon_own_turn}`; those helpers remain live on `origin/main` `2e344e4ea` (§§1–4). |
+
+---
+
+## 1. Conversation, process generation and close ownership (Production Before · `origin/main` `2e344e4ea`)
 
 ```mermaid
 flowchart TD
@@ -23,8 +67,8 @@ flowchart TD
     Native["Native stdout frames<br/>session_state_changed, init, result, task levels,<br/>rate_limit_event, control_request"]
     Project["NativeSession.project + NativeSession.update<br/>direct control tables (NO events/rows table!);<br/>workflowy_invocations state machine; Catalog cards hook"]
     Settled["Monotonic settled_since clock on NativeSession<br/>cleared by activity, blockers, or standing holds"]
-    Closers["Who ACTUALLY closes a Claude process at 28dab6a91:<br/>1. Engine Close → Host.close_session (automatic/final/operator/forced)<br/>2. Operator → Host.close_input (incl. force witness-terminate)<br/>3. Supervisor.consider_quota_close → settle_for_restart(allow_stop=False) + close_input<br/>4. Guarded restart.py → settle_for_restart + close_input<br/>5. External oc_unbog.stop_idle → raw os.kill(pid, 15) after /proc scan<br/>(Host Collector has NO tick(); collect_session is UNCALLED dead code)"]
-    Actuator["NativeSession.close_input → writer end_session / EOF<br/>→ close_task.run (30 s wait, SIGTERM, 10 s, SIGKILL, 10 s, close_stuck)"]
+    Closers["Who ACTUALLY closes a Claude process on origin/main (2e344e4ea):<br/>1. Engine Close → Host.close_session (automatic/final/operator/forced)<br/>2. Operator → Host.close_input (incl. force witness-terminate)<br/>3. Supervisor.consider_quota_close → settle_for_restart(allow_stop=False) + close_input<br/>4. Guarded restart.py → settle_for_restart + close_input<br/>5. External oc_unbog.stop_idle → raw os.kill(pid, 15) after /proc scan<br/>(Host Collector has NO tick(); collect_session is UNCALLED dead code;<br/>on d2/part2 6faeb5fc4 see §0 Host.stop_session → close_task.stop_generation)"]
+    Actuator["Production Before (2e344e4ea): NativeSession.close_input → writer end_session / EOF<br/>→ close_task.run (30 s wait, SIGTERM, 10 s, SIGKILL, 10 s, close_stuck)<br/>(replaced on d2/part2 6faeb5fc4 by §0 stop_generation)"]
     Exit["NativeSession.exited → close_task.terminal<br/>binding census off-loop, drains, persist_generation_auth,<br/>retire_generation_stdout, Store.retire_generation, release_ended"]
     Retain["Owner gone; resident object released<br/>sessions record, operating tables, raw files &amp; JSONL kept"]
     Resume["Host.resume_snapshot (seats) or Host.reconnect (Manager-only)<br/>same UUID &amp; snapshots; next generation"]
@@ -45,9 +89,9 @@ Fresh prompts compose through `prompt_composer.compose` over `config/prompt_slot
 
 **What a fork, a resume and a reconnect carry (`docs/architecture/opc-agents-prompts.md` §4):** `Host.launch(fork_from=BASE)` uses the base's `prompt.md` as the fork's system prompt (omitted, the base's is used; given, it must equal it, else refused) and, for a fork of a Manager and that fork's resumes, the base's `agents.json` byte-identically. `Host.launch(resume=True)` refuses a text whose hash differs from the stored `prompt_sha256`, and `Host.resume_snapshot` reads the old `prompt.md` back. `Host.reconnect` (Manager only) keeps a live process as it is and replaces a proved-gone owner through `resume_snapshot`; warm adoption (`adoption.takeover` / `build`) sends nothing. None of these reads a newly composed text: only a fresh launch does.
 
-## 2. What the host knows, and from which level
+## 2. What the host knows, and from which level (Production Before · `origin/main` `2e344e4ea`)
 
-| Held fact or public state | Producer, store and authority at `28dab6a91` |
+| Held fact or public state | Producer, store and authority (`origin/main` `2e344e4ea`) |
 |---|---|
 | `launching`, `initializing`, `ready`, `launch_blocked` | Host orchestration states in `sessions.record` (`Host.launch`, `NativeSession.project`, `controls.ensure_workflowy_ready`). Not native turn states. |
 | `native_session_state` | Claude Code `session_state_changed` push (`idle`, `running`, `requires_action`) or correlated `initialize` readback (`NativeSession.project`). |
@@ -60,18 +104,18 @@ Fresh prompts compose through `prompt_composer.compose` over `config/prompt_slot
 | Archived / forgotten tombstone | `Host.forget` admits proved-gone Claude sessions (`archived`, `forget_pending=True`), then `Host.run_forgets` deletes the 8 `FORGET_TABLES` (`receipts`, `controls`, `recoveries`, `results`, `stream_ends`, `workflowy_invocations`, `background_task_inputs`, `escalations`) + `observations` by owner (`observations_by_owner`) and removes run dir, native JSONL and subagent dir (`remove_forget_files`). **No `working_store` table or row Projector exists.** `Host.reinstate` lifts a completed Claude tombstone and re-seeds `stream_ends`. |
 | Silence (`observe_silence`) | Time since stdout/stderr activity in `Supervisor.tick`; observation only, never proves idle or triggers automatic continuation. |
 
-## 3. Process release, close ownership and Collection (actual vs retired)
+## 3. Process release, close ownership and Collection (Production Before · `origin/main` `2e344e4ea`)
 
 - **Settlement clock & holds (`NativeSession.update`, `settlement.settlement_blockers`):** `NativeSession` maintains monotonic `settled_since` only while native idle, known empty tasks, no standing holds (`Host.hold` / `Host.release` for `tenure`, `base`, `stays` stored on `sessions.record`), and no active blockers. `adoption.build` restores a same-boot monotonic span from direct control tables (`stream_ends`, `stdin_closed_generation`, `pending_native_requests_json`, `workflowy_invocations`) with **no event-history replay**.
-- **Engine owns automatic close policy; host `Collector` does NOT reap:** at `28dab6a91`, `collector.Collector` (`collector.py:223–312`) is **read-only telemetry** (`health()`, `memory_snapshot_inputs()`, `check_automatic()`, no-op `note()`). `Host.lifecycle_tick` (`host.py:5110–5149`) never calls `Collector.tick()` or `collection.collect_session` (`collection.py:110` is **uncalled dead code**). External engine `Close` calls `Host.close_session` (`host.py:5359`, routing through `close_task.admit` -> `close_task.preflight`/`preempt` -> `close_task.run`) and `Host.seed_readback` (`host.py:5417`, one-shot `initialize` + `observe_readback` when the sole blocker is `background_level_unknown`).
+- **Engine owns automatic close policy; host `Collector` does NOT reap:** on `origin/main` `2e344e4ea`, `collector.Collector` (`collector.py:223–312`) is **read-only telemetry** (`health()`, `memory_snapshot_inputs()`, `check_automatic()`, no-op `note()`). `Host.lifecycle_tick` never calls `Collector.tick()` or `collection.collect_session` (`collection.py` is **uncalled dead code**). External engine `Close` calls `Host.close_session` (routing through `close_task.admit` -> `close_task.preflight`/`preempt` -> `close_task.run`) and `Host.seed_readback` (one-shot `initialize` + `observe_readback` when the sole blocker is `background_level_unknown`). On `d2/part2` `6faeb5fc4`, `close_task.py` holds only `stop_generation` (§0) and these legacy `close_task.*` calls are unported/inactive.
 - **Launch envelope & `rules.collection_refusal` (`catalog/rules.py:235`):** version-independent admission returning typed `{code, text}` or `None` (`unknown_profile_keys`/`unknown_env_names` no longer refuse; `unknown_subtype` is re-judged against `config/native_surface.toml`; idle-proof checks still refuse). Called by `card_writer.claude_card` / `may_close` when evaluating close eligibility.
-- **Close actuator (`close_task.run`):** shared by Claude and Neon. Writes native `end_session` (channels) or stdin EOF (pipes), then waits 30 s, witness-checked SIGTERM, 10 s, witness-checked SIGKILL, 10 s, else marks `close_stuck`. On host restart after `stdin_closed_generation` is journaled, `Host.serve` (`host.py:6431–6439`) re-enters `close_task.start`; if only `input_close_authorized` was written without actual EOF, adoption resets `close` to `none` (`close_not_written`).
+- **Production close actuator (`close_task.run` on `origin/main` `2e344e4ea`; replaced by §0 `stop_generation` on `d2/part2` `6faeb5fc4`):** shared by Claude and Neon on `origin/main`. Writes native `end_session` (channels) or stdin EOF (pipes), then waits 30 s, witness-checked SIGTERM, 10 s, witness-checked SIGKILL, 10 s, else marks `close_stuck`. On host restart after `stdin_closed_generation` is journaled, `Host.serve` re-enters `close_task.start`; if only `input_close_authorized` was written without actual EOF, adoption resets `close` to `none` (`close_not_written`).
 - **Quota-halt close (`supervision.py:745–779`):** `Supervisor.tick` checks every live session every 5 s; on a `quota_halt` session held only by `UNKNOWN_LEVEL`, `close_halted` calls `collection.settle_for_restart(allow_stop=False)` and then `session.close_input(reason='quota_halt')`.
 - **Warm adoption (`adoption.takeover` / `build` / `catch_up`):** reattaches live channels processes at committed `stream_ends` offsets (`channels.attach` checks fd 0/1/2), holds Send until suffix read + permission replies + readback finish, never replays user input. Pipe processes cannot reattach and remain `ownership_unknown`.
 
-## 4. Honest ledger: private state machines, account files, scans and bypasses
+## 4. Honest ledger: private state machines, account files, scans and bypasses (Production Before · `origin/main` `2e344e4ea`)
 
-| Mechanism | File & lines (`28dab6a91`) | What it actually does today |
+| Mechanism | File & lines (`origin/main` `2e344e4ea`) | What it actually does |
 |---|---|---|
 | `workflowy_invocations` adoption & recovery state machine | `workflowy.py:215–312`, `host.py:2173–2245`, `store.py:587–619`, `adoption.py:198` | Not merely a display: matches tool calls by `(agent_id, tool_name, input_raw)` signature across reissues, adopts unresolved lineages, splices `_nexus` invocation/intent fields into tool inputs, persists decisions/outcomes in `workflowy_invocations`, and denies permissions (`upstream_outcome_unknown`) when recovery cannot verify the upstream call. |
 | Account selector file & locks | `accounts.py:49–119, 280–387, 458–494, 578–595, 732–766`, `host.py:4244–4396` | Stores active Claude login in private `~/.local/state/opencode-companion/claude-account.json` under private flocks (`account-selector.lock`, `account-transition.lock`); `observe_login` constructs revision hashes from `.credentials.json` / `.claude.json` mtime/inode; `known_login_expiry` opens `host.sqlite3?mode=ro` directly to read `meta` (`login-expiry:*`) and `recoveries` (swallowing SQLite/OS errors to `None`); `login_health` uses a 3-day `SIGN_IN_WINDOW` and `LOGIN_LEAD`. |
