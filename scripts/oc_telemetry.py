@@ -1957,13 +1957,21 @@ def session_checkouts(steps: list[dict], socket: str, cwd: str) -> CheckoutPaths
     return CheckoutPaths(roots)
 
 
+# @beacon[
+#   id=oc-telemetry@python_source_read,
+#   slice_labels=opc-basic,opc-history,opc-usage-store,
+#   kind=ast,
+#   comment=Trace printed Python source reads without executing commands. Keep literal path alternatives only where a caller can use them as paths; output and opaque calls propagate source provenance without expanding unrelated SQL or diagnostic strings.,
+# ]
 def python_source_read(script: str, resolve, kind_of=path_kind) -> tuple[str, str]:
     """Conservative literal/data-flow trace for printed Python file windows (Path.read_text, open().read/readlines).
 
     Values carry literal path candidates separately from source text. Loops/containers, line slices, joins and f-strings
     preserve text; len/hash/AST summaries don't become source. Unsupported output transforms or dynamic read paths
     produce an uncertain candidate, not a guessed B1. Dynamic conditional output is uncertain too; literal false
-    branches don't expose source. This is deliberately not a Python interpreter.
+    branches don't expose source. Literal alternatives are evaluated only where
+    they can supply a path, not inside arbitrary output or opaque call arguments.
+    This is deliberately not a Python interpreter.
     """
     if not re.search(r"\.(?:read_text|read|readlines)\s*\(", script) or not re.search(r"\bprint\s*\(|stdout|stderr", script):
         return "", ""
@@ -1991,13 +1999,14 @@ def python_source_read(script: str, resolve, kind_of=path_kind) -> tuple[str, st
             if isinstance(name, ast.Name):
                 env[name.id] = value
 
-    def value(node):
+    def value(node, literals=True):
         if isinstance(node, ast.Constant):
-            return ({node.value}, set()) if isinstance(node.value, str) else empty
+            return ({node.value}, set()) if literals and isinstance(node.value, str) else empty
         if isinstance(node, ast.Name):
-            return env.get(node.id, empty)
+            paths, sources = env.get(node.id, empty)
+            return (paths if literals else set()), sources
         if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Div)):
-            left, right = value(node.left), value(node.right)
+            left, right = value(node.left, literals), value(node.right, literals)
             if left[1] or right[1]:
                 return set(), left[1] | right[1]  # source-derived text isn't a literal filename
             literals = {(a.rstrip("/") + "/" + b.lstrip("/")) if isinstance(node.op, ast.Div) else a + b
@@ -2006,11 +2015,15 @@ def python_source_read(script: str, resolve, kind_of=path_kind) -> tuple[str, st
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
             for gen in node.generators:
                 bind(gen.target, value(gen.iter))
-            return value(node.value) if isinstance(node, ast.DictComp) else value(node.elt)
+            return value(node.value if isinstance(node, ast.DictComp) else node.elt, literals)
         if isinstance(node, ast.Call):
             name = node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", "")
-            receiver = value(node.func.value) if isinstance(node.func, ast.Attribute) else empty
-            args = merge(value(a) for a in node.args)
+            passthrough = name in ("splitlines", "split", "join", "strip", "rstrip", "lstrip", "items", "keys", "values",
+                                   "enumerate", "list", "tuple", "sorted", "str", "format")
+            paths = literals and (passthrough or name in ("Path", "open"))
+            receiver = value(node.func.value, paths or name in ("read_text", "read", "readlines")) \
+                if isinstance(node.func, ast.Attribute) else empty
+            args = merge(value(a, paths) for a in node.args)
             if name in ("Path", "open"):
                 return args[0], set()
             if name == "cwd" and isinstance(node.func, ast.Attribute) and ast.unparse(node.func.value) == "Path":
@@ -2028,15 +2041,14 @@ def python_source_read(script: str, resolve, kind_of=path_kind) -> tuple[str, st
                                    and ast.unparse(node.func.value) in ("sys.stdout", "sys.stderr")):
                 shown.update({"?"} if conditional and args[1] else args[1])
                 return empty
-            if name in ("splitlines", "split", "join", "strip", "rstrip", "lstrip", "items", "keys", "values",
-                        "enumerate", "list", "tuple", "sorted", "str", "format"):
+            if passthrough:
                 return combined
             return set(), ({"?"} if combined[1] else set())  # an unknown call's string arguments aren't its return path
         if isinstance(node, ast.Attribute):
             return empty  # .name/.suffix etc. are metadata, not file contents
         if isinstance(node, (ast.Compare, ast.BoolOp, ast.UnaryOp)):
             return empty  # booleans/comparisons of text are not that text
-        return merge(value(child) for child in ast.iter_child_nodes(node))
+        return merge(value(child, literals) for child in ast.iter_child_nodes(node))
 
     def walk(nodes):
         nonlocal conditional

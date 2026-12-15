@@ -2959,7 +2959,7 @@ def capture(con, settings=None, *, sources=None, telemetry=None):
 
 
 def capture_summary(result):
-    """One bounded journal/meta record, including per-key publication deferrals."""
+    """One bounded journal/meta record, including publication deferrals and existing phase timings."""
     summary = {'state': result.get('state')}
     summary.update({key: _sweep_count(result.get(key, 0)) for key in ('archived', 'unchanged', 'skipped', 'incomplete', 'gone', 'failed')})
     summary['duration_seconds'] = round(result['duration_seconds'], 2) if type(result.get('duration_seconds')) in (int, float) else None
@@ -2969,6 +2969,10 @@ def capture_summary(result):
     summary['deferred_ids'] = [_sweep_text(value, SWEEP_ID_JSON_BYTES)
                                for value in result.get('deferred', [])[:SWEEP_DISPLAY_IDS]]
     summary['source_counts'] = {key: _sweep_count(value) for key, value in (result.get('source_counts') or {}).items()}
+    metrics = result.get('metrics') or {}
+    summary['timing_seconds'] = {key.removesuffix('_seconds'): round(metrics[key], 2)
+                                 for key in ('host_seconds', 'opencode_seconds', 'telemetry_seconds')
+                                 if type(metrics.get(key)) in (int, float)}
     if 'host_prune' in result:
         summary['host_prune'] = result['host_prune']
     for key in ('failures', 'source_failures'):

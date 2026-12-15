@@ -208,6 +208,18 @@ def test_status_shows_the_last_capture_and_a_stopped_one(archive_env, monkeypatc
     assert h.status(settings())['capture_state'] == 'stale'
 
 
+def test_capture_summary_keeps_existing_phase_timings_without_host_payloads():
+    result = {
+        'state': 'ok', 'duration_seconds': 123.456,
+        'metrics': {'host_seconds': 1.234, 'opencode_seconds': 2.345,
+                    'telemetry_seconds': 100.567, 'host_calls': [{'large': 'payload'}]},
+    }
+    summary = h.capture_summary(result)
+    assert summary['timing_seconds'] == {'host': 1.23, 'opencode': 2.35, 'telemetry': 100.57}
+    assert 'host_calls' not in summary
+    assert h.capture_summary({'state': 'ok', 'duration_seconds': 0})['timing_seconds'] == {}
+
+
 def test_capture_finishes_while_a_sweeps_archive_is_still_blocked(archive_env, monkeypatch, capsys):
     e = archive_env
     h.meta_set(e.con, 'seals_backfilled_at', MS)

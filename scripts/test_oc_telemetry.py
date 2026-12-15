@@ -4,6 +4,7 @@ The golden sessions are frozen under fixtures/telemetry/ in the tool's own compa
 its metadata and compact steps), so these tests never read the live databases. Refreeze them from the live records
 (WSL, after a deliberate extraction change) with:  python3 scripts/test_oc_telemetry.py --freeze [SID ...]
 """
+import ast
 import gzip
 import json
 import re
@@ -538,6 +539,43 @@ def test_failed_file_read_is_not_source():
 ])
 def test_shell_contents_vs_listings_and_python_windows(cmd, kind):
     assert T.shell_kind(cmd, REPO)[0] == kind
+
+
+@pytest.mark.parametrize("consumer", ["print", "query"])
+def test_python_output_does_not_expand_unrelated_literal_products(monkeypatch, consumer):
+    """A loop's SQL or diagnostic strings are not candidate filenames."""
+    script = (
+        "from pathlib import Path\n"
+        "Path('report.json').read_text()\n"
+        "for name in ['alpha', 'beta', 'gamma']:\n"
+        f" {consumer}(name + name + name + name + name + name)\n"
+        "print('done')\n"
+    )
+    tree = ast.parse(script)
+    additions = []
+
+    class Literal(str):
+        def __add__(self, other):
+            additions.append((self, other))
+            return Literal(super().__add__(other))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            node.value = Literal(node.value)
+    monkeypatch.setattr(T.ast, "parse", lambda _script: tree)
+    assert T.python_source_read(script, lambda path: path) == ("", "")
+    assert additions == []
+
+
+@pytest.mark.parametrize("expression", [
+    "Path('src/' + 'a.py').read_text()",
+    "'\\n'.join(Path('src/' + name + '.py').read_text() for name in ['a', 'b'])",
+    "custom_transform(Path('src/' + 'a.py').read_text())",
+])
+def test_python_output_still_resolves_paths_and_propagates_source(expression):
+    script = "from pathlib import Path\nprint(" + expression + ")\n"
+    expected = "src-read-unknown" if expression.startswith("custom_transform") else "src-read?"
+    assert T.python_source_read(script, lambda path: REPO + "/" + path)[0] == expected
 
 
 def test_opaque_earlier_python_is_flagged_without_moving_b1():
