@@ -5,8 +5,9 @@ read-only status — beside the mailbox it flips. The private one-time witness t
 """
 from __future__ import annotations
 
+from typing import Any
+
 from .store import Mail, WorkerWitness
-from .worker import MailWorker
 from .vocab import (
     CutoverBlocked,
     InvalidEnvelope,
@@ -35,3 +36,11 @@ __all__ = [
     "import_and_flip",
     "cutover_status",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "MailWorker":
+        from .worker import MailWorker
+
+        return MailWorker
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
