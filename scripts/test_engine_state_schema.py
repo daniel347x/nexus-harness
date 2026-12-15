@@ -418,7 +418,7 @@ def test_only_state_writes_the_three_tables():
         assert other_modules == [
             "engine", "seats", "desk", "alloc", "mark", "prog", "relay", "warm",
             "optimizer", "purge", "supervision", "operations", "dev_roots", "snapshots",
-            "login",
+            "login", "app",
         ]
         refused_writes = (
             "INSERT INTO programs(id) VALUES ('[ap:P99999]')",
@@ -741,8 +741,8 @@ def test_field_rows_name_each_column_once():
         data = tomllib.load(fh)
 
     # P1's 9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch + Unit 7 7i-a's 4 F2 jobs
-    # + Unit 4 4c-f5's phone-links + Unit 3 3l's login-watch + Unit 3 3k's session-recover (19 landed actors;
-    # oc-tripwire carries interrupt_all).
+    # + Unit 4 4c-f5's phone-links + Unit 3 3l's login-watch + Unit 3 3k's session-recover
+    # + Unit 2 F4's mem-ingest & mem-claims notice act (20 landed actors; oc-tripwire carries interrupt_all).
     expected_actors = {
         "oc-boom.service": ("job:oc-boom", ["own_failure", "notice"]),
         "oc-allocator-loop.service": ("job:oc-allocator-loop", ["own_failure"]),
@@ -752,7 +752,7 @@ def test_field_rows_name_each_column_once():
         "oc-upgrade-watch.service": ("job:oc-upgrade-watch", ["own_failure", "notice"]),
         "oc-base-warm.service": ("job:oc-base-warm", ["own_failure", "warm_prompt"]),
         "oc-engine-daily.service": ("job:oc-engine-daily", ["own_failure", "scheduled_start", "close"]),
-        "oc-mem-claims.service": ("job:oc-mem-claims", ["own_failure", "scheduled_start", "close"]),
+        "oc-mem-claims.service": ("job:oc-mem-claims", ["own_failure", "notice", "scheduled_start", "close"]),
         "oc-optimizer.service": ("job:oc-optimizer", ["own_failure", "notice", "scheduled_start", "close"]),
         "oc-engine-alert.service": ("job:oc-engine-alert", ["own_failure", "notice"]),
         "oc-infra-watch.service": ("job:oc-infra-watch", ["own_failure", "notice"]),
@@ -763,11 +763,12 @@ def test_field_rows_name_each_column_once():
         "oc-phone-links.service": ("job:oc-phone-links", ["own_failure"]),
         "oc-login-watch.service": ("job:oc-login-watch", ["own_failure", "notice", "login_resume", "use_account"]),
         "oc-session-recover.service": ("job:oc-session-recover", ["own_failure", "notice", "session_recover"]),
+        "oc-mem-ingest.service": ("job:oc-mem-ingest", ["own_failure"]),
     }
     raw_actors = data.get("non_session_actors")
-    assert isinstance(raw_actors, list) and len(raw_actors) == 19
+    assert isinstance(raw_actors, list) and len(raw_actors) == 20
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
-    assert len(loaded_actors) == 19
+    assert len(loaded_actors) == 20
     assert {u: (row["id"], row["acts"]) for u, row in loaded_actors.items()} == expected_actors
     assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
         "oc-engine-daily.service", "oc-mem-claims.service", "oc-optimizer.service",
@@ -776,7 +777,7 @@ def test_field_rows_name_each_column_once():
     fields = data.get("fields")
     assert isinstance(fields, list), "config/field_ownership.toml must define [[fields]] rows"
     fields = [row for row in fields if row["block"].startswith("engine.state.")]
-    assert len(fields) == 105
+    assert len(fields) == 109
 
     required_keys = ("block", "field", "plane", "table", "column", "owner_script", "moment")
     seen: list[tuple[str, str]] = []
@@ -795,12 +796,14 @@ def test_field_rows_name_each_column_once():
         by_table[row["table"]] = by_table.get(row["table"], 0) + 1
         by_pair[pair] = row
 
-    assert by_table == {"programs": 22, "sessions": 50, "messages": 31, "cutover": 2}
+    assert by_table == {"programs": 22, "sessions": 50, "messages": 35, "cutover": 2}
     assert len(seen) == len(set(seen)), "duplicate (table, column) entries in [[fields]]"
     seen_set = set(seen)
     assert ("cutover", "id") not in seen_set
     assert ("sessions", "started_by_job") in seen_set
     assert ("messages", "delivery") in seen_set
+    for f4_col in ("door", "original_text", "reply_segments_json", "author_kind"):
+        assert ("messages", f4_col) in seen_set
 
     run_scope_row = by_pair[("sessions", "run_scope")]
     assert "MOVING" not in run_scope_row["moment"] and "MOVING" not in run_scope_row["owner_script"]
