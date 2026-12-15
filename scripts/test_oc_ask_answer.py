@@ -1,0 +1,925 @@
+"""Unit 4 checkpoint 4a tests for oc_ask.py (U4-P1 + U4-P7 + CQ-1)."""
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+import sys
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import oc_ask
+from engine import identity
+from engine.msg.store import Mail
+from engine.room import Room
+from engine.state import StateRefused
+from engine.state import schema as state_schema
+from engine.store import Store
+
+
+def _sha256(secret: str) -> str:
+    return hashlib.sha256(secret.encode("utf-8")).hexdigest()
+
+
+def _open_store(tmp_path: Path) -> Store:
+    store = Store.open(tmp_path / "u4_4a_ask.sqlite3")
+    state_schema.ensure(store)
+    return store
+
+
+def _seed_program(store: Store, prog_id: str, *, lifecycle: str = "open") -> None:
+    with store.write("state") as tx:
+        tx.execute(
+            """INSERT INTO programs (id, kind, title, started_at, started_by, excluded_families, lifecycle)
+               VALUES (?, 'full', 'Ask Test Program', 1000.0, 'ses_seed', '[]', ?)""",
+            (prog_id, lifecycle),
+        )
+
+
+def _seed_session(
+    store: Store,
+    sid: str,
+    *,
+    engine: str = "opencode",
+    role: str = "worker",
+    program: str | None = None,
+    socket: str | None = None,
+    seat: str | None = None,
+    seat_number: int | None = None,
+    holds_seat: int = 0,
+    close_requested_at: float | None = None,
+) -> dict[str, str]:
+    gen = 1 if engine in ("claude", "antigravity") else None
+    secret = f"sec-{sid}" if engine in ("claude", "antigravity") else None
+    bhash = _sha256(secret) if secret else None
+    boot_id = "boot-ask-1" if engine in ("claude", "antigravity") else None
+    run_dir = "/tmp/run-ask" if engine in ("claude", "antigravity") else None
+
+    with store.write("state") as tx:
+        tx.execute(
+            """INSERT INTO sessions (
+                id, engine, program, socket, parent, role,
+                generation, boot_id, binding_sha256, run_dir,
+                seat, seat_number, holds_seat, covered_seq,
+                started_at, close_requested_at, program_kind, close_on_done
+            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1000.0, ?, ?, 0)""",
+            (
+                sid,
+                engine,
+                program,
+                socket,
+                role,
+                gen,
+                boot_id,
+                bhash,
+                run_dir,
+                seat,
+                seat_number,
+                holds_seat,
+                close_requested_at,
+                "program" if program else "freestanding",
+            ),
+        )
+
+    if engine == "claude":
+        return {
+            "CC_CONTEXT_EXECUTION_ID": sid,
+            "CC_CONTEXT_GENERATION": "1",
+            "CC_CONTEXT_BINDING": secret or "",
+        }
+    if engine == "antigravity":
+        return {
+            "AGY_CONTEXT_EXECUTION_ID": sid,
+            "AGY_CONTEXT_GENERATION": "1",
+            "AGY_CONTEXT_BINDING": secret or "",
+        }
+    return {"OPENCODE_SESSION_ID": sid}
+
+
+def _write_q(tmp_path: Path, name: str, text: str) -> Path:
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_ask_is_one_mail_send(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_asker_one", socket="[ap:ASK001]")
+        _seed_session(store, "cc-target-one", engine="claude")
+        qf = _write_q(tmp_path, "q1.md", "What is the current status?")
+        lines: list[str] = []
+
+        args = oc_ask.build_parser().parse_args(
+            ["cc-target-one", "--file", str(qf), "--key", "one-send", "--no-record"]
+        )
+        rc = oc_ask.ask(args, store=store, env=asker_env, out=lines.append)
+        assert rc == 0
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 1
+        row = Room.over(store).message_by_key("ask:ses_asker_one:one-send")["data"]
+        assert row["kind"] == "ask"
+        assert row["sender"] == "ses_asker_one"
+        assert row["to"] == "cc-target-one"
+        assert row["delivery"] == "queue"
+        assert row["state"] == "waiting"
+        assert row["body"] == "What is the current status?"
+        assert any(f"M-{row['id']}" in line for line in lines)
+    finally:
+        store.close()
+
+
+def test_ask_defaults_to_delivery_queue_and_accepts_queue_flag_on_every_engine_without_midturn_steer(
+    tmp_path: Path,
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_asker_all")
+        _seed_session(store, "cc-busy-1", engine="claude")
+        _seed_session(store, "ses_busy_1", engine="opencode")
+        _seed_session(store, "agy-busy-1", engine="antigravity")
+        _seed_program(store, "[ap:PRGA01]")
+        qf = _write_q(tmp_path, "q.md", "Wait for turn end.")
+
+        targets = [
+            ("cc-def", ["cc-busy-1", "--file", str(qf), "--no-record", "--key", "cc-def"], "cc-busy-1"),
+            ("cc-q", ["cc-busy-1", "--queue", "--file", str(qf), "--no-record", "--key", "cc-q"], "cc-busy-1"),
+            ("oc-def", ["ses_busy_1", "--file", str(qf), "--no-record", "--key", "oc-def"], "ses_busy_1"),
+            ("oc-q", ["ses_busy_1", "--queue", "--file", str(qf), "--no-record", "--key", "oc-q"], "ses_busy_1"),
+            ("agy-def", ["agy-busy-1", "--file", str(qf), "--no-record", "--key", "agy-def"], "agy-busy-1"),
+            ("agy-q", ["agy-busy-1", "--queue", "--file", str(qf), "--no-record", "--key", "agy-q"], "agy-busy-1"),
+            ("seat-def", ["--manager", "inbox", "--file", str(qf), "--no-record", "--key", "seat-def"], "role:inbox"),
+            ("seat-q", ["--manager", "primary", "--queue", "--file", str(qf), "--no-record", "--key", "seat-q"], "role:primary"),
+            ("prog-def", ["[ap:PRGA01]", "--file", str(qf), "--no-record", "--key", "prog-def"], "program:[ap:PRGA01]"),
+            ("prog-q", ["[ap:PRGA01]", "--queue", "--file", str(qf), "--no-record", "--key", "prog-q"], "program:[ap:PRGA01]"),
+        ]
+        for key, cli, expected_to in targets:
+            args = oc_ask.build_parser().parse_args(cli)
+            rc = oc_ask.ask(args, store=store, env=asker_env, out=lambda _s: None)
+            assert rc == 0
+            row = Room.over(store).message_by_key(f"ask:ses_asker_all:{key}")["data"]
+            assert row["kind"] == "ask"
+            assert row["to"] == expected_to
+            assert row["delivery"] == "queue"
+    finally:
+        store.close()
+
+
+def test_ask_accepts_standing_seats_and_socket_target(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_addr_caller")
+        _seed_program(store, "[ap:PRG200]")
+        _seed_session(store, "cc-sock-unique", engine="claude", socket="[ap:SOCK01]")
+        _seed_session(store, "ses_sock_dup1", engine="opencode", socket="[ap:SOCK02]")
+        _seed_session(store, "ses_sock_dup2", engine="opencode", socket="[ap:SOCK02]")
+        _seed_session(store, "ses_sock_closed", engine="opencode", socket="[ap:SOCK03]", close_requested_at=1050.0)
+        qf = _write_q(tmp_path, "addr.md", "Routing test.")
+
+        for key, cli, expected_to in (
+            ("t-sid", ["cc-sock-unique", "--file", str(qf), "--no-record", "--key", "t-sid"], "cc-sock-unique"),
+            ("t-prog", ["[ap:PRG200]", "--file", str(qf), "--no-record", "--key", "t-prog"], "program:[ap:PRG200]"),
+            ("t-inb", ["--manager", "inbox", "--file", str(qf), "--no-record", "--key", "t-inb"], "role:inbox"),
+            ("t-dsk", ["--manager", "desk", "--file", str(qf), "--no-record", "--key", "t-dsk"], "role:desk"),
+            ("t-pri", ["--manager", "primary", "--file", str(qf), "--no-record", "--key", "t-pri"], "role:primary"),
+            ("t-alc", ["role:allocator", "--file", str(qf), "--no-record", "--key", "t-alc"], "role:allocator"),
+            ("t-sck", ["[ap:SOCK01]", "--file", str(qf), "--no-record", "--key", "t-sck"], "cc-sock-unique"),
+        ):
+            assert oc_ask.ask(oc_ask.build_parser().parse_args(cli), store=store, env=asker_env, out=lambda _s: None) == 0
+            row = Room.over(store).message_by_key(f"ask:ses_addr_caller:{key}")["data"]
+            assert row["to"] == expected_to
+
+        # Closed or unknown socket refuses no_session_for_socket
+        with pytest.raises(oc_ask.Refused, match="no_session_for_socket"):
+            oc_ask.ask(
+                oc_ask.build_parser().parse_args(["[ap:SOCK03]", "--file", str(qf), "--no-record"]),
+                store=store,
+                env=asker_env,
+            )
+
+        # Multiple open sessions on one socket refuses ambiguous_socket
+        with pytest.raises(oc_ask.Refused, match="ambiguous_socket"):
+            oc_ask.ask(
+                oc_ask.build_parser().parse_args(["[ap:SOCK02]", "--file", str(qf), "--no-record"]),
+                store=store,
+                env=asker_env,
+            )
+
+        # Unknown bare session id refuses no_session_row
+        with pytest.raises(oc_ask.Refused, match="no_session_row"):
+            oc_ask.ask(
+                oc_ask.build_parser().parse_args(["cc-does-not-exist", "--file", str(qf), "--no-record"]),
+                store=store,
+                env=asker_env,
+            )
+    finally:
+        store.close()
+
+
+def test_ask_key_deduplicates_retries_and_skips_window_b_capture(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_key_ask", socket="[ap:ASK900]")
+        _seed_session(store, "ses_target_k")
+        qf = _write_q(tmp_path, "qk.md", "Dedup question.")
+        captures: list[tuple[str, str]] = []
+
+        def fake_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            return "[ap:QAREC1]"
+
+        cli = ["ses_target_k", "--file", str(qf), "--key", "retry-ask"]
+        rc1 = oc_ask.ask(oc_ask.build_parser().parse_args(cli), store=store, env=asker_env, capture=fake_capture, out=lambda _s: None)
+        rc2 = oc_ask.ask(oc_ask.build_parser().parse_args(cli), store=store, env=asker_env, capture=fake_capture, out=lambda _s: None)
+        assert rc1 == 0
+        assert rc2 == 0
+        assert len(captures) == 1
+        assert captures[0][0] == "[ap:ASK900]"
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 1
+        row = Room.over(store).message_by_key("ask:ses_key_ask:retry-ask")["data"]
+        assert row["record"] == "[ap:QAREC1]"
+    finally:
+        store.close()
+
+
+def test_ask_defaults_to_caller_socket_or_refuses_no_fallback(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        with_sock_env = _seed_session(store, "ses_with_sock", socket="[ap:HOME01]")
+        no_sock_env = _seed_session(store, "ses_no_sock", socket=None)
+        _seed_session(store, "ses_target_s", socket="[ap:TARG01]")
+        qf = _write_q(tmp_path, "qs.md", "Placement question.")
+        captured_parents: list[str] = []
+
+        def fake_capture(parent: str, title: str, body: str) -> str:
+            captured_parents.append(parent)
+            return f"[ap:QA00{len(captured_parents)}]"
+
+        # 1. Explicit --socket wins over caller socket
+        rc = oc_ask.ask(
+            oc_ask.build_parser().parse_args(
+                ["ses_target_s", "--socket", "[ap:EXPL01]", "--key", "s1", "--file", str(qf)]
+            ),
+            store=store,
+            env=with_sock_env,
+            capture=fake_capture,
+            out=lambda _s: None,
+        )
+        assert rc == 0
+        assert captured_parents == ["[ap:EXPL01]"]
+        assert Room.over(store).message_by_key("ask:ses_with_sock:s1")["data"]["record"] == "[ap:QA001]"
+
+        # 2. Default uses caller's launch-recorded socket (never target's)
+        rc = oc_ask.ask(
+            oc_ask.build_parser().parse_args(["ses_target_s", "--key", "s2", "--file", str(qf)]),
+            store=store,
+            env=with_sock_env,
+            capture=fake_capture,
+            out=lambda _s: None,
+        )
+        assert rc == 0
+        assert captured_parents == ["[ap:EXPL01]", "[ap:HOME01]"]
+
+        # 3. --no-record skips capture
+        rc = oc_ask.ask(
+            oc_ask.build_parser().parse_args(["ses_target_s", "--no-record", "--key", "s3", "--file", str(qf)]),
+            store=store,
+            env=no_sock_env,
+            capture=fake_capture,
+            out=lambda _s: None,
+        )
+        assert rc == 0
+        assert len(captured_parents) == 2
+        assert Room.over(store).message_by_key("ask:ses_no_sock:s3")["data"]["record"] is None
+
+        # 4. Caller with null socket and no --socket/--no-record refuses no_caller_socket (zero fallback!)
+        with pytest.raises(oc_ask.Refused, match="no_caller_socket"):
+            oc_ask.ask(
+                oc_ask.build_parser().parse_args(["ses_target_s", "--key", "s4", "--file", str(qf)]),
+                store=store,
+                env=no_sock_env,
+                capture=fake_capture,
+            )
+        assert len(captured_parents) == 2
+        assert Room.over(store).message_by_key("ask:ses_no_sock:s4")["ok"] is False
+    finally:
+        store.close()
+
+
+def test_ask_resolves_no_seat_at_send(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_empty_seat_asker")
+        _seed_program(store, "[ap:PRG300]")
+        qf = _write_q(tmp_path, "empty.md", "Wait for next holder.")
+
+        for seat in ("role:desk", "role:inbox", "role:primary", "program:[ap:PRG300]"):
+            assert Room.over(store).seat(seat)["data"]["status"] == "no_holder"
+
+        for key, cli, expected_to in (
+            ("e-desk", ["--manager", "desk", "--file", str(qf), "--no-record", "--key", "e-desk"], "role:desk"),
+            ("e-inb", ["--manager", "inbox", "--file", str(qf), "--no-record", "--key", "e-inb"], "role:inbox"),
+            ("e-pri", ["--manager", "primary", "--file", str(qf), "--no-record", "--key", "e-pri"], "role:primary"),
+            ("e-prg", ["[ap:PRG300]", "--file", str(qf), "--no-record", "--key", "e-prg"], "program:[ap:PRG300]"),
+        ):
+            assert oc_ask.ask(oc_ask.build_parser().parse_args(cli), store=store, env=asker_env, out=lambda _s: None) == 0
+            row = Room.over(store).message_by_key(f"ask:ses_empty_seat_asker:{key}")["data"]
+            assert row["to"] == expected_to
+            assert row["delivery"] == "queue"
+            assert row["state"] == "waiting"
+    finally:
+        store.close()
+
+
+def test_g7_has_no_code_default_window_or_fraction() -> None:
+    src = Path(oc_ask.__file__).read_text(encoding="utf-8")
+    assert "498303" not in src
+    assert "0.90" not in src
+    assert "0.95" not in src
+
+    # Partial or host-shaped reports lacking explicit declared lines return None (never guess defaults)
+    assert oc_ask.context_reading() is None
+    assert oc_ask.context_reading(report={"occupancy_tokens": 450000, "window_tokens": 500000}) is None
+    assert oc_ask.context_reading(report={"used": 450000, "window": 500000}) is None
+    assert oc_ask.context_reading(session={"context_tokens": 450000, "context_window": 500000}) is None
+
+    # Unknown reading never refuses
+    oc_ask.context_guard("cc-unknown-1", None)
+
+    # Complete explicit reading warns at handoff and refuses at land-by unless force=True
+    warnings: list[str] = []
+    reading = oc_ask.context_reading(report={"used": 850, "window": 1000, "handoff": 0.80, "land_by": 0.90})
+    assert reading == {"used": 850, "window": 1000, "handoff": 0.80, "land_by": 0.90}
+    oc_ask.context_guard("cc-warn-1", reading, out=warnings.append)
+    assert len(warnings) == 1
+
+    past = oc_ask.context_reading(report={"used": 950, "window": 1000, "handoff": 0.80, "land_by": 0.90})
+    with pytest.raises(oc_ask.Refused, match="context_past_land_by"):
+        oc_ask.context_guard("cc-full-1", past)
+    forced_warnings: list[str] = []
+    oc_ask.context_guard("cc-full-1", past, force=True, out=forced_warnings.append)
+    assert len(forced_warnings) == 1
+
+
+def test_ask_wait_observer_reads_message_by_key_only_and_exits_2_on_max(tmp_path: Path) -> None:
+    """CQ-1: observe_answer reads ONLY Room.message, Room.message_by_key('answer:<id>'), and Room.messages(supersedes=...)."""
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_wait_asker")
+        ans_env = _seed_session(store, "ses_wait_target")
+        mail = Mail(store)
+        ask_row, _ = mail.send(kind="ask", body="Status?", key="ask:ses_wait_asker:w1", to="ses_wait_target", env=asker_env)
+        root_id = ask_row["id"]
+
+        class RecordingRoom:
+            def __init__(self, inner: Room) -> None:
+                self._inner = inner
+                self.calls: list[tuple[str, Any]] = []
+
+            def message(self, message_id: int | str) -> dict[str, Any]:
+                self.calls.append(("message", message_id))
+                return self._inner.message(message_id)
+
+            def message_by_key(self, key: str) -> dict[str, Any]:
+                self.calls.append(("message_by_key", key))
+                return self._inner.message_by_key(key)
+
+            def messages(self, **kwargs: Any) -> dict[str, Any]:
+                self.calls.append(("messages", kwargs))
+                return self._inner.messages(**kwargs)
+
+            def __getattr__(self, name: str) -> Any:
+                raise AssertionError(f"unexpected Room method called by observe_answer: {name}")
+
+        # 1. No answer yet -> exits 2 when --max elapses
+        rec = RecordingRoom(Room.over(store))
+        now = [0.0]
+        rc, got = oc_ask.observe_answer(
+            rec,  # type: ignore[arg-type]
+            root_id,
+            1.0,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            out=lambda _s: None,
+        )
+        assert rc == 2
+        assert got is None
+        assert ("message", root_id) in rec.calls
+        assert ("message_by_key", f"answer:{root_id}") in rec.calls
+        assert all(name in ("message", "message_by_key", "messages") for name, _ in rec.calls)
+
+        # 2. First answer lands, then a superseding revision lands -> observer follows supersedes chain and returns 0
+        ans1, _ = mail.send(kind="answer", reply_to=root_id, body="Initial answer", env=ans_env)
+        ans2, _ = mail.send(
+            kind="steer",
+            body="Revised answer",
+            key=f"answer:{root_id}:rev2",
+            to="ses_wait_asker",
+            supersedes=ans1["id"],
+            env=ans_env,
+        )
+        rec2 = RecordingRoom(Room.over(store))
+        printed: list[str] = []
+        rc2, got2 = oc_ask.observe_answer(rec2, root_id, 5.0, out=printed.append)  # type: ignore[arg-type]
+        assert rc2 == 0
+        assert got2 is not None and got2["id"] == ans2["id"]
+        assert printed == ["Revised answer"]
+        assert ("messages", {"supersedes": ans1["id"]}) in rec2.calls
+
+        # 3. Root ask marked returned -> observer exits 4
+        ask_ret, _ = mail.send(kind="ask", body="Drop me", key="ask:ses_wait_asker:w2", to="ses_wait_target", env=asker_env)
+        with store.write("state") as tx:
+            tx.execute("UPDATE messages SET state = 'returned', returned_why = 'dropped' WHERE id = ?", (ask_ret["id"],))
+        rc3, got3 = oc_ask.observe_answer(Room.over(store), ask_ret["id"], 5.0, out=lambda _s: None)
+        assert rc3 == 4
+        assert got3 is None
+    finally:
+        store.close()
+
+
+def test_ask_wait_exit_2_prints_the_wait_on_reattach_line(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_reattach_asker")
+        _seed_session(store, "ses_reattach_target")
+        qf = _write_q(tmp_path, "qr.md", "Still working?")
+        lines: list[str] = []
+        now = [0.0]
+
+        args = oc_ask.build_parser().parse_args(
+            ["ses_reattach_target", "--file", str(qf), "--no-record", "--key", "re1", "--wait", "--max", "0.5"]
+        )
+        rc = oc_ask.ask(
+            args,
+            store=store,
+            env=asker_env,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            out=lines.append,
+        )
+        assert rc == 2
+        mid = Room.over(store).message_by_key("ask:ses_reattach_asker:re1")["data"]["id"]
+        assert any(f"oc.sh ask --wait-on M-{mid}" in line for line in lines)
+    finally:
+        store.close()
+
+
+def test_wait_on_reattaches_without_sending_writing_mail_or_a_record(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_wo_asker")
+        ans_env = _seed_session(store, "ses_wo_target")
+        mail = Mail(store)
+        ask_row, _ = mail.send(kind="ask", body="Check?", key="ask:ses_wo_asker:wo1", to="ses_wo_target", env=asker_env)
+        before_count = store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"]
+        captures: list[str] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append(parent)
+            raise AssertionError("wait-on must never capture a Workflowy record")
+
+        # Timeout case writes nothing and captures nothing (even with empty env!)
+        now = [0.0]
+        args_wait = oc_ask.build_parser().parse_args(["--wait-on", f"M-{ask_row['id']}", "--max", "0.2"])
+        rc_wait = oc_ask.ask(
+            args_wait,
+            store=store,
+            env={},
+            capture=forbid_capture,
+            clock=lambda: now[0],
+            sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+            out=lambda _s: None,
+        )
+        assert rc_wait == 2
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == before_count
+        assert captures == []
+
+        # Answer lands -> --wait-on returns 0 and prints it, still zero new writes/captures
+        mail.send(kind="answer", reply_to=ask_row["id"], body="All green.", env=ans_env)
+        after_ans_count = store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"]
+        lines: list[str] = []
+        rc_done = oc_ask.ask(
+            args_wait,
+            store=store,
+            env={},
+            capture=forbid_capture,
+            out=lines.append,
+        )
+        assert rc_done == 0
+        assert lines == ["All green."]
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == after_ans_count
+        assert captures == []
+    finally:
+        store.close()
+
+
+def test_wait_on_refuses_no_message_and_not_an_ask(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_wo_err")
+        steer_row, _ = Mail(store).send(
+            kind="steer",
+            body="Not an ask",
+            key="steer:ses_wo_err:s1",
+            to="role:inbox",
+            env=caller_env,
+        )
+
+        with pytest.raises(oc_ask.Refused, match="no_message"):
+            oc_ask.ask(oc_ask.build_parser().parse_args(["--wait-on", "M-999999"]), store=store, env={})
+
+        with pytest.raises(oc_ask.Refused, match="not_an_ask"):
+            oc_ask.ask(oc_ask.build_parser().parse_args(["--wait-on", f"M-{steer_row['id']}"]), store=store, env={})
+    finally:
+        store.close()
+
+
+def test_cut_flags_rejected(tmp_path: Path) -> None:
+    ap = oc_ask.build_parser()
+    for argv in (
+        ["cc-1", "--when", "idle"],
+        ["cc-1", "--when-idle", "300"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            ap.parse_args(argv)
+        assert exc.value.code == 2
+
+    # Pending D4-15 --check-answer refuses visibly without running
+    store = _open_store(tmp_path)
+    try:
+        with pytest.raises(oc_ask.Refused, match="pending_d4_15"):
+            oc_ask.ask(
+                ap.parse_args(["--wait-on", "M-1", "--check-answer"]),
+                store=store,
+                env={},
+            )
+    finally:
+        store.close()
+
+
+def test_answer_refused_when_non_session_sender(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        answerer_env = _seed_session(store, "ses_ans_auth")
+        asker_env = _seed_session(store, "ses_ans_orig")
+        mail = Mail(store)
+
+        # Non-session sender (attested listed job) -> no_reply_address
+        cfg = tmp_path / "field_ownership.toml"
+        cfg.write_text(
+            "extension_fillers = []\n"
+            "message_key_families = []\n\n"
+            "[[non_session_actors]]\n"
+            'id = "job:oc-tripwire"\n'
+            'kind = "job"\n'
+            'unit = "oc-tripwire.service"\n'
+            'acts = ["own_failure", "notice"]\n',
+            encoding="utf-8",
+        )
+        cg = tmp_path / "cgroup"
+        cg.write_text("0::/system.slice/oc-tripwire.service\n", encoding="utf-8")
+        ns = tmp_path / "ns_cgroup"
+        ns.symlink_to(identity.INIT_CGROUP_NS)
+        monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+        monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", cg)
+        monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns)
+
+        job_ask, _ = mail.send(
+            kind="ask",
+            body="Alert ask?",
+            key="k-job-ask-ans",
+            to="role:primary",
+            attested_actor=True,
+            act="notice",
+            env={},
+        )
+        with pytest.raises(StateRefused) as err_job:
+            mail.send(kind="answer", reply_to=job_ask["id"], body="Reply", env=answerer_env)
+        assert err_job.value.code == "no_reply_address"
+
+        # Null sender -> no_reply_address
+        with store.write("state") as tx:
+            cur = tx.execute(
+                """INSERT INTO messages (
+                    key, kind, sender, "to", body, wake, delivery, created_at, state, claims
+                ) VALUES ('k-null-ask-ans', 'ask', NULL, 'role:inbox', 'Old ask', 'now', 'queue', 900.0, 'waiting', 0)"""
+            )
+            null_id = int(cur.lastrowid)
+        with pytest.raises(StateRefused) as err_null:
+            mail.send(kind="answer", reply_to=null_id, body="Reply", env=answerer_env)
+        assert err_null.value.code == "no_reply_address"
+
+        # Session sender -> succeeds
+        sess_ask, _ = mail.send(
+            kind="ask",
+            body="Session ask?",
+            key="k-sess-ask-ans",
+            to="ses_ans_auth",
+            env=asker_env,
+        )
+        ans, created = mail.send(kind="answer", reply_to=sess_ask["id"], body="Session reply", env=answerer_env)
+        assert created is True
+        assert ans["to"] == "ses_ans_orig"
+        assert ans["key"] == f"answer:{sess_ask['id']}"
+    finally:
+        store.close()
+
+
+def test_observe_answer_prints_recorded_returned_why_or_not_recorded(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_ret_asker")
+        _seed_session(store, "ses_ret_target")
+        mail = Mail(store)
+
+        ask_with_why, _ = mail.send(
+            kind="ask",
+            body="Question with reason",
+            key="ask:ses_ret_asker:with-why",
+            to="ses_ret_target",
+            env=asker_env,
+        )
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state = 'returned', returned_why = 'dropped' WHERE id = ?",
+                (ask_with_why["id"],),
+            )
+        lines_with: list[str] = []
+        rc_with, got_with = oc_ask.observe_answer(
+            Room.over(store), ask_with_why["id"], 5.0, out=lines_with.append
+        )
+        assert rc_with == 4
+        assert got_with is None
+        joined_with = "\n".join(lines_with)
+        assert "dropped" in joined_with
+        assert "undelivered" not in joined_with
+        assert "not recorded" not in joined_with
+
+        ask_no_why, _ = mail.send(
+            kind="ask",
+            body="Question without reason",
+            key="ask:ses_ret_asker:no-why",
+            to="ses_ret_target",
+            env=asker_env,
+        )
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state = 'returned', returned_why = NULL WHERE id = ?",
+                (ask_no_why["id"],),
+            )
+        lines_none: list[str] = []
+        rc_none, got_none = oc_ask.observe_answer(
+            Room.over(store), ask_no_why["id"], 5.0, out=lines_none.append
+        )
+        assert rc_none == 4
+        assert got_none is None
+        joined_none = "\n".join(lines_none)
+        assert "returned_why: not recorded" in joined_none
+        assert "undelivered" not in joined_none
+    finally:
+        store.close()
+
+
+def test_standalone_check_model_refused_loudly(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_cm_asker", socket="[ap:ASKCM1]")
+        _seed_session(store, "cc-cm-target", engine="claude")
+        qf = _write_q(tmp_path, "qcm.md", "Standalone check-model test.")
+        captures: list[tuple[str, str]] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            raise AssertionError("must not capture on pending_4h refusal")
+
+        ap = oc_ask.build_parser()
+        for argv in (
+            ["cc-cm-target", "--check-model", "claude-haiku-5-5:high", "--file", str(qf)],
+            ["cc-cm-target", "--check-model", "", "--file", str(qf), "--no-record"],
+            ["--wait-on", "M-1", "--check-model", "claude-haiku-5-5:high"],
+        ):
+            with pytest.raises(oc_ask.Refused) as exc_info:
+                oc_ask.ask(ap.parse_args(argv), store=store, env=asker_env, capture=forbid_capture)
+            msg = str(exc_info.value)
+            assert "pending_4h" in msg
+            assert "--check-model" in msg
+            assert "D4-15" in msg
+            assert "11-s11-BVE3OL.md:27, :104, :154" in msg
+
+        # Verify CLI main() exits non-zero (4) before opening any store and prints refusal to stderr
+        capsys.readouterr()
+        rc = oc_ask.main(["cc-cm-target", "--check-model", "claude-haiku-5-5:high", "--file", str(qf), "--no-record"])
+        err = capsys.readouterr().err
+        assert rc == 4
+        assert "pending_4h" in err
+        assert "--check-model" in err
+
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+    finally:
+        store.close()
+
+
+def test_observe_answer_surfaces_non_not_found_room_errors_without_stale_answer(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_err_asker")
+        ans_env = _seed_session(store, "ses_err_target")
+        mail = Mail(store)
+        ask_row, _ = mail.send(kind="ask", body="Status?", key="ask:ses_err_asker:e1", to="ses_err_target", env=asker_env)
+        root_id = ask_row["id"]
+        real_room = Room.over(store)
+
+        # 1. Non-not_found error from Room.message_by_key surfaces immediately (exit 4, not timeout exit 2)
+        class KeyErrorRoom:
+            def message(self, message_id: int | str) -> dict[str, Any]:
+                return real_room.message(message_id)
+
+            def message_by_key(self, key: str) -> dict[str, Any]:
+                return {"ok": False, "code": "unknown_coverage", "message": "stale schema floor"}
+
+            def messages(self, **kwargs: Any) -> dict[str, Any]:
+                return real_room.messages(**kwargs)
+
+        lines_key: list[str] = []
+        rc_key, got_key = oc_ask.observe_answer(
+            KeyErrorRoom(),  # type: ignore[arg-type]
+            root_id,
+            10.0,
+            out=lines_key.append,
+        )
+        assert rc_key == 4
+        assert got_key is None
+        assert any("unknown_coverage" in line and "stale schema floor" in line for line in lines_key)
+
+        # 2. Error from Room.messages(supersedes=...) surfaces immediately (exit 4, NEVER stale answer exit 0)
+        ans1, _ = mail.send(kind="answer", reply_to=root_id, body="STALE SUPERSEDED ANSWER", env=ans_env)
+        mail.send(
+            kind="steer",
+            body="FINAL REVISED ANSWER",
+            key=f"answer:{root_id}:rev2",
+            to="ses_err_asker",
+            supersedes=ans1["id"],
+            env=ans_env,
+        )
+
+        class SupersedesErrorRoom:
+            def message(self, message_id: int | str) -> dict[str, Any]:
+                return real_room.message(message_id)
+
+            def message_by_key(self, key: str) -> dict[str, Any]:
+                return real_room.message_by_key(key)
+
+            def messages(self, **kwargs: Any) -> dict[str, Any]:
+                return {"ok": False, "code": "unknown_coverage", "message": "sqlite read failed"}
+
+        lines_sup: list[str] = []
+        rc_sup, got_sup = oc_ask.observe_answer(
+            SupersedesErrorRoom(),  # type: ignore[arg-type]
+            root_id,
+            10.0,
+            out=lines_sup.append,
+        )
+        assert rc_sup == 4
+        assert got_sup is None
+        joined_sup = "\n".join(lines_sup)
+        assert "unknown_coverage" in joined_sup
+        assert "sqlite read failed" in joined_sup
+        assert "STALE SUPERSEDED ANSWER" not in joined_sup
+    finally:
+        store.close()
+
+
+def test_ask_keyed_retry_surfaces_non_not_found_room_error_without_capture_or_send(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_kerr_asker", socket="[ap:ASKKE1]")
+        _seed_session(store, "cc-kerr-target", engine="claude")
+        qf = _write_q(tmp_path, "qke.md", "Keyed retry Room error check.")
+        captures: list[tuple[str, str]] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            raise AssertionError("must not capture when Room.message_by_key fails")
+
+        monkeypatch.setattr(
+            Room,
+            "message_by_key",
+            lambda _self, _key, **_kw: {"ok": False, "code": "unknown_coverage", "message": "db floor mismatch"},
+        )
+
+        args = oc_ask.build_parser().parse_args(
+            ["cc-kerr-target", "--file", str(qf), "--key", "retry-err"]
+        )
+        with pytest.raises(oc_ask.Refused) as exc_info:
+            oc_ask.ask(args, store=store, env=asker_env, capture=forbid_capture)
+        assert "unknown_coverage" in str(exc_info.value)
+        assert "db floor mismatch" in str(exc_info.value)
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+    finally:
+        store.close()
+
+
+def test_ask_explicit_empty_arguments_refused_before_opening_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+
+    qf = _write_q(tmp_path, "qemp.md", "Empty arg guard.")
+
+    def forbid_open(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("must not open Store on explicit empty argument")
+
+    monkeypatch.setattr(oc_ask.Store, "open", staticmethod(forbid_open))
+    monkeypatch.setattr(oc_ask.Store, "reader", staticmethod(forbid_open))
+
+    def forbid_capture(*_args: Any, **_kwargs: Any) -> str:
+        raise AssertionError("must not capture on explicit empty argument")
+
+    ap = oc_ask.build_parser()
+    cases = [
+        (["--wait-on", ""], "--wait-on"),
+        (["--wait-on", "   "], "--wait-on"),
+        (["cc-target-1", "--wait-on", "", "--file", str(qf)], "--wait-on"),
+        (["", "--manager", "inbox", "--file", str(qf)], "target"),
+        (["", "--file", str(qf)], "target"),
+        (["cc-target-1", "--file", ""], "--file"),
+        (["cc-target-1", "--key", "", "--file", str(qf)], "--key"),
+        (["cc-target-1", "--socket", "", "--no-record", "--file", str(qf)], "--socket"),
+    ]
+    for argv, expected_name in cases:
+        with pytest.raises(oc_ask.Refused) as exc_info:
+            oc_ask.ask(ap.parse_args(argv), store=None, env={}, capture=forbid_capture)
+        msg = str(exc_info.value)
+        assert "invalid_argument" in msg
+        assert expected_name in msg
+
+    # Direct Namespace with manager="" also refuses rather than falling through via truthiness
+    ns_empty_mgr = argparse.Namespace(
+        target="cc-target-1",
+        manager="",
+        file=str(qf),
+        key=None,
+        queue=False,
+        wait=False,
+        max=540.0,
+        wait_on=None,
+        force_context=False,
+        no_record=True,
+        socket=None,
+        check_answer=False,
+        check_model=None,
+    )
+    with pytest.raises(oc_ask.Refused, match="invalid_argument.*--manager"):
+        oc_ask.ask(ns_empty_mgr, store=None, env={}, capture=forbid_capture)
+
+    # CLI main() exits non-zero (4) on --wait-on "" even when target + valid file are given
+    capsys.readouterr()
+    rc = oc_ask.main(["cc-target-1", "--wait-on", "", "--file", str(qf)])
+    err = capsys.readouterr().err
+    assert rc == 4
+    assert "invalid_argument" in err
+    assert "--wait-on" in err
+
+
+def test_observe_answer_reports_dropped_or_null_answer_body_honestly(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_body_asker")
+        ans_env = _seed_session(store, "ses_body_target")
+        mail = Mail(store)
+
+        ask1, _ = mail.send(kind="ask", body="Q1?", key="ask:ses_body_asker:b1", to="ses_body_target", env=asker_env)
+        ans1, _ = mail.send(kind="answer", reply_to=ask1["id"], body="Temp", env=ans_env)
+        with store.write("state") as tx:
+            tx.execute("UPDATE messages SET body = NULL, body_dropped_at = 2000.0 WHERE id = ?", (ans1["id"],))
+        lines1: list[str] = []
+        rc1, got1 = oc_ask.observe_answer(Room.over(store), ask1["id"], 1.0, out=lines1.append)
+        assert rc1 == 4
+        assert got1 is None
+        assert any("body_dropped" in line for line in lines1)
+
+        ask2, _ = mail.send(kind="ask", body="Q2?", key="ask:ses_body_asker:b2", to="ses_body_target", env=asker_env)
+        ans2, _ = mail.send(kind="answer", reply_to=ask2["id"], body="Temp2", env=ans_env)
+        with store.write("state") as tx:
+            tx.execute("UPDATE messages SET body = NULL, body_dropped_at = NULL WHERE id = ?", (ans2["id"],))
+        lines2: list[str] = []
+        rc2, got2 = oc_ask.observe_answer(Room.over(store), ask2["id"], 1.0, out=lines2.append)
+        assert rc2 == 4
+        assert got2 is None
+        assert any("not recorded" in line for line in lines2)
+    finally:
+        store.close()
