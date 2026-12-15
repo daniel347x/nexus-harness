@@ -136,6 +136,25 @@ class Module(unittest.TestCase):
         self.assertEqual(len(list(self.state.glob('*.wav'))), 3)
         self.assertEqual(len(list(self.state.glob('*.json'))), 3)
 
+    def test_the_prune_uses_each_recordings_own_write_time_and_lists_an_unrecorded_one(self):
+        self.configure()
+        # Three recordings whose recorded write times run opposite to their file times: "old" was written first but
+        # touched last, "new" written last but touched first. Only the recording's own `at` may decide.
+        for name, at, mtime in (('20260101T000000Z-aaaaaaaa', '20260101T000000Z', 900.0),
+                                ('20260102T000000Z-bbbbbbbb', '20260102T000000Z', 100.0),
+                                ('20260103T000000Z-cccccccc', '20260103T000000Z', 50.0)):
+            (self.state / (name + '.wav')).write_bytes(wav())
+            (self.state / (name + '.json')).write_text(json.dumps({'at': at, 'status': 'ok'}))
+            os.utime(self.state / (name + '.wav'), (mtime, mtime))
+        (self.state / 'unrecorded-dddddddd.wav').write_bytes(wav())  # no outcome file: its time is not recorded
+        os.utime(self.state / 'unrecorded-dddddddd.wav', (1.0, 1.0))
+        result = dictation._prune(self.state, keep=2)
+        assert sorted(result['kept']) == ['20260102T000000Z-bbbbbbbb.wav', '20260103T000000Z-cccccccc.wav']
+        assert result['removed'] == ['20260101T000000Z-aaaaaaaa.wav', '20260101T000000Z-aaaaaaaa.json']
+        assert result['unrecorded'] == ['unrecorded-dddddddd.wav'] and result['failed'] == []
+        assert (self.state / 'unrecorded-dddddddd.wav').exists(), 'a recording whose time is unknown is never dropped'
+        assert not (self.state / '20260101T000000Z-aaaaaaaa.wav').exists()
+
     def test_the_page_recorders_own_trace_is_kept_beside_the_recording_never_returned(self):
         # Leg 3 (12-03): the phone's recorder writes its own trace to the server, so nobody asks Dan for diagnostics.
         self.configure()

@@ -414,7 +414,7 @@ def http_error(code, detail=None):
 
 
 class VoiceTests(unittest.TestCase):
-    """ElevenLabsVoice.synthesize against a fake opener: request shape, retries, plain-words failures."""
+    """ElevenLabsVoice.synthesize against a fake opener: request shape, one attempt, plain-words failures."""
 
     def setUp(self):
         self.config = {"api_key": "offline-fixture-not-a-key"}
@@ -423,7 +423,7 @@ class VoiceTests(unittest.TestCase):
     def opener(self, *replies):
         calls, queue = [], list(replies)
 
-        def open_(request, timeout=None):
+        def open_(request):
             calls.append(request)
             reply = queue.pop(0)
             if isinstance(reply, BaseException):
@@ -433,7 +433,7 @@ class VoiceTests(unittest.TestCase):
 
     def test_a_success_answers_the_audio_and_the_character_cost(self):
         opener, calls = self.opener(Reply(b"mp3-bytes", {"character-cost": "37"}))
-        voice = ra.ElevenLabsVoice(opener, lambda delay: self.fail("a success never sleeps"))
+        voice = ra.ElevenLabsVoice(opener)
         audio, cost = voice.synthesize(self.config, self.voice, "hello there", "before", "after")
         self.assertEqual((audio, cost), (b"mp3-bytes", 37))
         self.assertEqual(len(calls), 1)
@@ -452,7 +452,7 @@ class VoiceTests(unittest.TestCase):
 
     def test_empty_neighbours_are_not_sent_and_a_missing_cost_stays_none(self):
         opener, calls = self.opener(Reply(b"mp3-bytes"))
-        self.assertEqual(ra.ElevenLabsVoice(opener, lambda _: None).synthesize(self.config, self.voice, "solo"),
+        self.assertEqual(ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "solo"),
                          (b"mp3-bytes", None))
         body = json.loads(calls[0].data)
         self.assertNotIn("previous_text", body)
@@ -460,29 +460,26 @@ class VoiceTests(unittest.TestCase):
 
     def test_a_401_fails_fast_with_tts_key_and_no_retry(self):
         opener, calls = self.opener(http_error(401))
-        sleeps = []
         with self.assertRaises(ra.ReadAloudError) as error:
-            ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x")
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-key"))
         self.assertIn("api_key", str(error.exception))
-        self.assertEqual((len(calls), sleeps), (1, []))
+        self.assertEqual(len(calls), 1)
 
     def test_a_404_and_a_422_are_tts_voice(self):
         for code in (404, 422):
             with self.subTest(code=code):
                 opener, calls = self.opener(http_error(code, {"message": "voice not found"}))
-                sleeps = []
                 with self.assertRaises(ra.ReadAloudError) as error:
-                    ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x")
+                    ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
                 self.assertEqual((error.exception.code, error.exception.status), (502, "tts-voice"))
                 self.assertIn("voice not found", str(error.exception))
-                self.assertEqual((len(calls), sleeps), (1, []))
+                self.assertEqual(len(calls), 1)
 
     def test_another_4xx_is_tts_refused_with_its_detail(self):
         opener, calls = self.opener(http_error(400, "bad payload"))
         with self.assertRaises(ra.ReadAloudError) as error:
-            ra.ElevenLabsVoice(opener, lambda _: self.fail("a 4xx never retries")).synthesize(
-                self.config, self.voice, "x")
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-refused"))
         self.assertIn("400", str(error.exception))
         self.assertIn("bad payload", str(error.exception))
@@ -491,52 +488,41 @@ class VoiceTests(unittest.TestCase):
     def test_a_quota_429_is_not_retried(self):
         opener, calls = self.opener(http_error(429, {"status": "quota_exceeded", "message": "Your quota is exhausted"}))
         with self.assertRaises(ra.ReadAloudError) as error:
-            ra.ElevenLabsVoice(opener, lambda _: self.fail("a quota 429 never retries")).synthesize(
-                self.config, self.voice, "x")
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-quota"))
         self.assertIn("exceeded", str(error.exception))
         self.assertEqual(len(calls), 1)
 
-    def test_a_429_with_quota_words_but_non_quota_status_still_retries(self):
-        opener, calls = self.opener(
-            http_error(429, {"status": "too_many_concurrent_requests", "message": "concurrent quota busy"}),
-            Reply(b"ok", {"character-cost": "4"}),
-        )
-        sleeps = []
-        self.assertEqual(ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x"),
-                         (b"ok", 4))
-        self.assertEqual((sleeps, len(calls)), ([0.5], 2))
-
-    def test_a_429_then_a_200_is_retried_after_the_widgets_first_delay(self):
-        opener, calls = self.opener(http_error(429, {"message": "slow down"}), Reply(b"ok", {"character-cost": "3"}))
-        sleeps = []
-        self.assertEqual(ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x"),
-                         (b"ok", 3))
-        self.assertEqual(sleeps, [0.5])
-        self.assertEqual(len(calls), 2)
-
-    def test_a_network_failure_is_retried(self):
-        opener, calls = self.opener(urllib.error.URLError("connection reset"), Reply(b"ok"))
-        sleeps = []
-        self.assertEqual(ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x"),
-                         (b"ok", None))
-        self.assertEqual((sleeps, len(calls)), ([0.5], 2))
-
-    def test_six_server_errors_end_in_tts_unavailable_after_the_full_backoff(self):
-        opener, calls = self.opener(*[http_error(500) for _ in range(6)])
-        sleeps = []
+    def test_a_transient_429_answers_tts_unavailable_at_once(self):
+        opener, calls = self.opener(http_error(429, {"status": "too_many_concurrent_requests", "message": "concurrent quota busy"}),
+                                     Reply(b"ok", {"character-cost": "4"}))
         with self.assertRaises(ra.ReadAloudError) as error:
-            ra.ElevenLabsVoice(opener, sleeps.append).synthesize(self.config, self.voice, "x")
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
+        self.assertEqual((error.exception.code, error.exception.status), (502, "tts-unavailable"))
+        self.assertIn("429", str(error.exception))
+        self.assertIn("concurrent quota busy", str(error.exception))
+        self.assertEqual(len(calls), 1)
+
+    def test_a_network_failure_answers_tts_unavailable_at_once(self):
+        opener, calls = self.opener(urllib.error.URLError("connection reset"), Reply(b"ok"))
+        with self.assertRaises(ra.ReadAloudError) as error:
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
+        self.assertEqual((error.exception.code, error.exception.status), (502, "tts-unavailable"))
+        self.assertIn("connection reset", str(error.exception))
+        self.assertEqual(len(calls), 1)
+
+    def test_one_server_error_answers_tts_unavailable_at_once(self):
+        opener, calls = self.opener(http_error(500))
+        with self.assertRaises(ra.ReadAloudError) as error:
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-unavailable"))
         self.assertIn("HTTP 500", str(error.exception))
-        self.assertEqual(sleeps, list(ra.RETRY_DELAYS))
-        self.assertEqual(len(calls), 6)
+        self.assertEqual(len(calls), 1)
 
     def test_empty_audio_is_tts_empty(self):
         opener, calls = self.opener(Reply(b""))
         with self.assertRaises(ra.ReadAloudError) as error:
-            ra.ElevenLabsVoice(opener, lambda _: self.fail("empty audio never retries")).synthesize(
-                self.config, self.voice, "x")
+            ra.ElevenLabsVoice(opener).synthesize(self.config, self.voice, "x")
         self.assertEqual((error.exception.code, error.exception.status), (502, "tts-empty"))
         self.assertEqual(len(calls), 1)
 

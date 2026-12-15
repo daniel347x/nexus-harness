@@ -1,4 +1,5 @@
-"""A test owns every list follower it starts; no daemon leaks into later mocks."""
+"""Live-isolation guards: no test opens the live engine store, spends a live Neon quota read or reads the
+published crunch policy."""
 import sys
 from pathlib import Path
 
@@ -54,45 +55,3 @@ def no_live_crunch_policy(monkeypatch):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
     import claude_crunch
     monkeypatch.setattr(claude_crunch, "_read", lambda: {})
-
-
-@pytest.fixture(autouse=True)
-def owned_claude_list_followers(monkeypatch):
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    import claude_live
-    original = claude_live.ClaudeList.__init__
-    owned = []
-
-    def create(store, *args, **kwargs):
-        original(store, *args, **kwargs)
-        owned.append(store)
-
-    monkeypatch.setattr(claude_live.ClaudeList, '__init__', create)
-    yield
-    for store in owned:
-        store.close()
-    for store in owned:
-        thread = store.thread
-        if thread is not None and thread.is_alive():
-            thread.join(0.2)
-
-
-@pytest.fixture(autouse=True)
-def owned_app_room_hubs(monkeypatch):
-    """Each isolated engine directory owns its Hub and closes every reader thread it starts."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    import app_room_hub
-    original = app_room_hub.AppRoomHub.__init__
-    previous = app_room_hub._default_hub
-    app_room_hub.set_hub(None)
-    owned = []
-
-    def create(hub, *args, **kwargs):
-        original(hub, *args, **kwargs)
-        owned.append(hub)
-
-    monkeypatch.setattr(app_room_hub.AppRoomHub, "__init__", create)
-    yield
-    for hub in owned:
-        hub.stop()
-    app_room_hub.set_hub(previous)

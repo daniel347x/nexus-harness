@@ -144,9 +144,9 @@ class PaneSamplerTests(unittest.TestCase):
         sampler = self.sampler()
         self.serve(sampler)
         sampler.step()  # opens the minute
-        with patch.object(server.Handler, '_proxy', lambda handler: handler._json(200, {'data': {}})):
-            for sid in ('ses_fixtureA', 'ses_fixtureB', 'ses_fixtureC'):
-                self.assertEqual(self.get(f'/oc/api/session/{sid}/message')[0], 200)
+        with patch.object(server.Handler, '_dispatch', lambda handler: handler._json(200, {'data': {}})):
+            for name in ('one.png', 'two.png', 'three.png'):
+                self.assertEqual(self.get(f'/files/mnt/e/shots/{name}')[0], 200)
         self.assertEqual(records(self.lines, 'route'), [], 'a fast request writes no line of its own')
         self.clock.now += 30
         sampler.step()
@@ -154,9 +154,9 @@ class PaneSamplerTests(unittest.TestCase):
         self.clock.now += 30
         sampler.step()
         minute = records(self.lines, 'route-minute')
-        self.assertEqual(len(minute), 1, self.lines)  # one route: its three ids are one parameter
+        self.assertEqual(len(minute), 1, self.lines)  # one route: its three file paths are one parameter
         row = minute[0]
-        self.assertEqual((row['route'], row['count']), ('/oc/api/session/{sessionID}/message', 3))
+        self.assertEqual((row['route'], row['count']), ('/files/{path}', 3))
         self.assertLessEqual(row['wall_max_ms'], row['wall_ms'])
         self.assertLessEqual(row['cpu_max_ms'], row['cpu_ms'])
         self.assertLess(row['wall_max_ms'], 250)
@@ -167,9 +167,7 @@ class PaneSamplerTests(unittest.TestCase):
         for path, name in (('/api/claude/sessions', '/api/claude/sessions'),
                            ('/src/companion/' + 'a' * 40 + '/app.js', '/src/companion/{commit}/app.js'),
                            ('/src/nexus/' + 'b' * 40 + '/katex/katex.min.js', '/src/nexus/{commit}/katex/katex.min.js'),
-                           ('/files/mnt/e/shots/one.png', '/files/{path}'),
-                           ('/oc/api/session/ses_1/message/msg_2/part/prt_3', '/oc/api/session/{sessionID}/message/{messageID}/part/{partID}'),
-                           ('/oc/api/session/active', '/oc/api/session/active')):
+                           ('/files/mnt/e/shots/one.png', '/files/{path}')):
             self.assertEqual(pane_sampler.route_name(path), name)
 
     def test_over_one_core_writes_one_sampler_block_naming_the_busy_thread(self):

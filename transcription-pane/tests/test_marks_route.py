@@ -1,9 +1,9 @@
 """/api/marks/<kind>: the marks layer's one route over the migrated engine store.
 
 round-reads, view-saved and the legacy marks are served from one private, migrated ``engine.sqlite3``
-(``_mark_store_fixture``): no Library document, shard or lock file is read or written. Reads answer from the
-process ``AppRoomHub`` (``hub_fixture``): the fixture admits the program-records schema and runs one cold lap, so
-the first GET already answers from RAM.
+(``_mark_store_fixture``): no Library document, shard or lock file is read or written. Every kind reads that store
+itself, per request (``mark_document.read_marks``); ``hub_fixture`` only makes sure that store exists and carries
+its cutover stamps.
 """
 import sys
 import tempfile
@@ -21,7 +21,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _mark_store_fixture import T0, scenario, seed_view, sql_rows  # noqa: E402  (also sets the pane and scripts paths)
 
-import hub_fixture  # noqa: E402  (one real Hub over this test's private store)
+import hub_fixture  # noqa: E402  (the private migrated store every reader opens)
 import marks  # noqa: E402
 import server  # noqa: E402
 from mark_document import MarkDocument  # noqa: E402
@@ -57,8 +57,8 @@ def body(changes, session=SESSION):
 def document(reply):
     """A reply without its revision.
 
-    The revision is opaque: a write replies with the store's numeric counter, while the next read answers the
-    Hub's ``hub:<event id>`` segment, so only the document (schema, kind, shard, entries/reads) is compared.
+    The revision is opaque; a round-reads read and its write both answer the store's own counters (this
+    conversation's shard and the baseline), so only the document (schema, kind, shard, entries/reads) is compared.
     """
     return {key: value for key, value in reply.items() if key != 'revision'}
 
@@ -76,8 +76,8 @@ class RouteCase(unittest.TestCase):
         self.addCleanup(patch.undo)
         self.path, self.settings = scenario(tmp, patch)
         self.seed()
-        # The Hub is the only reader: one cold lap now, before the server's first GET.
-        self.hub = hub_fixture.bind(self.path)
+        # The private migrated store is the only preparation: round-reads reads it directly, per request.
+        hub_fixture.bind(self.path)
         self.store = RoundReads(clock=lambda: SINCE)
         self.httpd = httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         httpd.marks = marks.Registry({'round-reads': marks.RoundReadsKind(self.store)})
@@ -91,7 +91,7 @@ class RouteCase(unittest.TestCase):
         self.addCleanup(stop)
 
     def seed(self):
-        """The raw fixture rows the Hub's first cold lap must see (a later raw seed needs ``hub_fixture.bind``)."""
+        """The raw fixture rows the next store read answers; a raw seed needs no re-bind."""
         sql_rows(self.path, "INSERT INTO mark_meta VALUES ('round_reads_since',?,?)", (str(SINCE), T0))
 
     def request(self, route=ROUTE, method='GET', data=None, headers=(), raw=None):
@@ -178,7 +178,7 @@ class MarksRoute(RouteCase):
             'schemaVersion': 1, 'kind': 'round-reads', 'session': SESSION, 'revision': first['revision'], 'unchanged': True})
         written = self.request(method='POST', data=body({key('msg_a'): True}))[1]
         status, reply = self.request(of(key('msg_a'), first['revision']))
-        # The write moved this conversation's revision (the Hub now answers hub:<event id>), so the old stamp is stale.
+        # The write moved this conversation's revision (the store's own shard counter), so the old stamp is stale.
         assert status == 200 and document(reply) == document(written) and reply['revision'] != first['revision']
         assert self.request(of(key('msg_a'), reply['revision']))[1]['unchanged'] is True
 
@@ -356,7 +356,7 @@ class ItemFavoritesAlias(unittest.TestCase):
         patch = pytest.MonkeyPatch()
         self.addCleanup(patch.undo)
         self.path, self.settings = scenario(Path(self._folder.name), patch)
-        self.hub = hub_fixture.bind(self.path)
+        hub_fixture.bind(self.path)
         from item_stars import ItemStars
         self.store = ItemStars(clock=lambda: 50)
         self.httpd = httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)

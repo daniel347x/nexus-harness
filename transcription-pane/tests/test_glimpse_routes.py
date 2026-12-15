@@ -93,10 +93,9 @@ class RouteTests(unittest.TestCase):
             self.assertNotIn("Access-Control-Allow-Origin", headers)
 
     def test_refresh_activity_route_is_stateless_and_construction_failure_is_unavailable(self):
-        import glimpse_client
         from test_glimpse_client import REFRESH_SAMPLE
         with patch.object(self.client, "read_refresh_activity", create=True,
-                          side_effect=lambda: (dict(REFRESH_SAMPLE), glimpse_client._refresh_clock_point())):
+                          side_effect=lambda: dict(REFRESH_SAMPLE)):
             first = self.request("/api/glimpse/refresh-activity", method="GET")
             second = self.request("/api/glimpse/refresh-activity", method="GET")
         self.assertEqual(first[0], 200)
@@ -119,10 +118,10 @@ class RouteTests(unittest.TestCase):
         peer.start()
         result = []
         try:
-            with patch.dict("os.environ", {"WORKFLOWY_BROKER_DIAL_HOST": "127.0.0.1",
-                                          "WORKFLOWY_BROKER_PORT": str(stub.server_port)}), \
+            with patch("glimpse_client.broker_url",
+                       return_value=f"http://127.0.0.1:{stub.server_port}/_nexus/refresh-activity"), \
                     patch.object(self.httpd, "glimpse_client_factory", side_effect=lambda: GlimpseClient(
-                        url=f"http://127.0.0.1:{stub.server_port}/mcp", token="fixture-token", timeout=10)):
+                        url=f"http://127.0.0.1:{stub.server_port}/mcp", token="fixture-token")):
                 render = threading.Thread(target=lambda: result.append(self.render({"node": "abcd1234"})), daemon=True)
                 render.start()
                 self.assertTrue(stub.hold_initialize.wait(5))
