@@ -510,7 +510,14 @@ def _private_archive_cut_ledger(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _private_export_settings(tmp_path, monkeypatch):
     """No test may reach the live nexus-data: the export is not set up unless a test points this at its own file."""
-    monkeypatch.setenv("OC_EXPORT_SETTINGS", str(tmp_path / "no-export" / "export.json"))
+    no_export = tmp_path / "no-export"
+
+    def _redirect(mod):
+        monkeypatch.setattr(mod, "DEFAULT_SETTINGS_PATH", no_export / "export.json")
+        monkeypatch.setattr(mod, "DEFAULT_STATUS_PATH", no_export / "status.json")
+
+    with _guard_module_on_import("oc_export", _redirect):
+        yield
 
 
 

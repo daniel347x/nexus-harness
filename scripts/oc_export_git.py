@@ -6,16 +6,16 @@ The export never walks the working tree (on E: through WSL every file costs a sl
 store (`ls-tree`, `grep` on HEAD), and asks `diff --cached` whether anything changed. A run that changed nothing makes
 no commit.
 
-Locks (P4 rev 2.8 §11c S10.1/S10.2, drvfs-safe S10.5 fix-forward):
+Locks (P4 rev 2.8 §11c S10.1/S10.2, drvfs-safe S10.5 fix-forward, Destination 2 direct OS flock):
 - ``run.lock`` and ``writer.lock`` live in ``.git/nexus-export-locks/`` (outside ``.git/nexus-export/``) so
   renaming ``.git/nexus-export/`` to ``.git/nexus-export.retired/`` on WSL drvfs never holds an open lock
   descriptor inside the renamed directory (avoiding NTFS ``EACCES``).
-- ``run.lock`` serializes one export run at a time (tick + sweep, checkpoint, export now). Foreground writers never
+- ``run.lock`` serializes one export run at a time (run, sweep, checkpoint, export now). Foreground writers never
   take it.
 - ``writer.lock`` is held only for an apply or request drain. Callers enter strictly through ``Repo.foreground()``
-  (writes a live waiting mark in ``.git/nexus-export/waiting/`` before opening ``writer.lock``, takes a blocking
-  flock, verifies ``RETIRED`` + inode) or ``Repo.bulk()`` (yields immediately whenever a live waiting mark stands,
-  polling every 50 ms until clear).
+  (writes a live waiting mark in ``.git/nexus-export/waiting/`` before opening ``writer.lock``, takes direct OS
+  blocking ``fcntl.flock(LOCK_EX)``, verifies ``RETIRED`` + inode) or ``Repo.bulk()`` (drops ``writer.lock`` and
+  raises ``Busy`` immediately whenever a live waiting mark stands, with zero polling or sleep).
 - ``Repo.housekeeping()`` runs ``git gc --auto`` at idle priority without holding ``writer.lock`` or ``run.lock``,
   backed by ``core.filesRefLockTimeout=10000`` and ``core.packedRefsTimeout=10000``.
 """
@@ -39,9 +39,6 @@ GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
 IDENTITY = ("nexus-data export", "nexus-data@localhost")
 REF_LOCK_TIMEOUT_MS = "10000"
 RETIRED_MAX_HOPS = 2
-DOUBLE_RETIRED_RETRY_S = 0.5
-DOUBLE_RETIRED_POLL_S = 0.05
-BULK_YIELD_POLL_S = 0.05
 
 _WAIT_MARK_LOCK = threading.Lock()
 _WAIT_MARK_COUNTS: dict[Path, int] = {}
@@ -52,29 +49,27 @@ class GitError(RuntimeError):
 
 
 class Busy(RuntimeError):
-    """Another writer holds the repository, or double-RETIRED blocked resolution."""
+    """Another writer holds the repository, live foreground waiters stand, or double-RETIRED blocked resolution."""
 
 
 def proc_start_time(pid: int) -> str | None:
-    """The shared process witness's start tick as a string (the form stored in wait marks and claims), or None for
-    an absent, exited or zombie process. ``oc_export_relocate`` keeps reading a synthetic /proc with its own read."""
+    """The I-9 process witness's start tick as a string, or None for an absent, exited or zombie process."""
     from engine.state.process import capture_witness
     seen = capture_witness(pid)
     return str(seen["pid_start"]) if seen else None
 
 
 def proc_boot_id() -> str | None:
-    """This boot's id, recorded beside a new start tick so a start tick reused after a reboot cannot match."""
+    """This boot's id via I-9, recorded beside a new start tick so a start tick reused after reboot cannot match."""
     from engine.state.process import capture_witness
     seen = capture_witness(os.getpid())
     return seen["boot_id"] if seen else None
 
 
 def proc_alive(pid: int, start_time: str, boot_id: str | None = None) -> bool:
-    """True iff pid is alive, not a zombie, and carries the exact recorded start tick; a recorded boot id (new
-    records) must be this boot's. A legacy record without one still proves the start tick on this boot."""
-    from proc_witness import witness_matches
-    return witness_matches({"pid": pid, "start_ticks": start_time, "boot_id": boot_id}) is True
+    """True iff pid is alive, not a zombie, and carries the exact recorded start tick and boot id via I-9."""
+    from engine.state.process import read_process
+    return read_process(pid, start_time, boot_id) == "alive"
 
 
 def _read_retired(nx_path: Path) -> Path | None:
@@ -127,73 +122,91 @@ def _resolve_retired_once(repo_path: Path, max_hops: int = RETIRED_MAX_HOPS) -> 
         hops += 1
 
 
-def _flock_blocking(handle, timeout: float | None = None, *, label: str = "nexus-data") -> None:
-    """Acquire exclusive flock without polling: fast LOCK_NB try, then genuine blocking LOCK_EX.
+def _flock_blocking(handle) -> None:
+    """Acquire exclusive flock directly via OS blocking LOCK_EX (zero polling, zero deadline)."""
+    fcntl.flock(handle, fcntl.LOCK_EX)
 
-    When timeout is finite, a daemon thread blocks in LOCK_EX so wakeup is immediate on release;
-    if the deadline expires first, the thread closes ``handle`` immediately if/when LOCK_EX returns.
-    """
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return
-    except BlockingIOError:
-        pass
-    if timeout is not None and timeout <= 0:
-        raise Busy(f"another writer holds {label}") from None
-    if timeout is None:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        return
-    acquired = threading.Event()
-    guard = threading.Lock()
-    state = {"abandoned": False, "error": None}
 
-    def waiter():
+def parse_waiting_mark(name: str) -> tuple[int, str, str] | None:
+    """Parse one waiting-mark filename '<pid>-<start_time>~<boot_id>'; returns None on any other shape."""
+    if not name or name.startswith("."):
+        return None
+    pid_s, sep, rest = name.partition("-")
+    if not sep or not pid_s.isdigit() or not rest:
+        return None
+    start_s, tilde, boot = rest.partition("~")
+    if not tilde or not start_s or not start_s.isdigit() or not boot:
+        return None
+    pid = int(pid_s)
+    if pid <= 0:
+        return None
+    return pid, start_s, boot
+
+
+# @beacon[
+#   id=oc-export-git@verified_waiters,
+#   slice_labels=opc-export,
+#   kind=ast,
+#   comment=Single parser and I-9 capture_witness verifier of waiting marks (<pid>-<start_time>~<boot_id>) shared by Repo.has_live_waiters (prune=True) and oc_export_relocate (prune=False); no bootless compatibility branch.,
+# ]
+def verified_waiters(
+    waiting_dirs: Path | list[Path] | tuple[Path, ...],
+    *,
+    prune: bool = False,
+    proc_root: Path = Path("/proc"),
+) -> set[tuple[int, str]]:
+    """Parse and verify waiting marks via I-9 capture_witness(pid): pid, pid_start, and current boot_id must match."""
+    from engine.state.process import capture_witness
+
+    dirs = [waiting_dirs] if isinstance(waiting_dirs, (str, Path)) else list(waiting_dirs)
+    verified: set[tuple[int, str]] = set()
+    for wdir in dirs:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-        except BaseException as exc:  # noqa: BLE001
-            with guard:
-                state["error"] = exc
-                abandoned = state["abandoned"]
-                acquired.set()
-            if abandoned:
+            entries = list(Path(wdir).iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            parsed = parse_waiting_mark(entry.name)
+            if parsed is None:
+                if prune:
+                    with contextlib.suppress(OSError):
+                        entry.unlink()
+                continue
+            pid, start_s, boot = parsed
+            witness = capture_witness(pid, proc=proc_root)
+            if (
+                witness is not None
+                and witness["pid"] == pid
+                and str(witness["pid_start"]) == start_s
+                and witness["boot_id"] == boot
+            ):
+                verified.add((pid, start_s))
+            elif prune:
                 with contextlib.suppress(OSError):
-                    handle.close()
-            return
-        with guard:
-            abandoned = state["abandoned"]
-            if not abandoned:
-                acquired.set()
-        if abandoned:
-            with contextlib.suppress(OSError):
-                handle.close()
-
-    thread = threading.Thread(target=waiter, name="nexus-flock-wait", daemon=True)
-    thread.start()
-    if not acquired.wait(timeout):
-        with guard:
-            if not acquired.is_set():
-                state["abandoned"] = True
-                err = Busy(f"another writer holds {label}")
-                err._handle_abandoned = True
-                raise err from None
-    if state["error"] is not None:
-        raise state["error"]
+                    entry.unlink()
+    return verified
 
 
 def _acquire_wait_mark(waiting_dir: Path) -> Path:
-    """Write .git/nexus-export/waiting/<pid>-<start_time>~<boot_id> before opening writer.lock. The boot suffix is
-    new; a reader still accepts a legacy name without it."""
+    """Write .git/nexus-export/waiting/<pid>-<start_time>~<boot_id> before opening writer.lock."""
+    from engine.state.process import capture_witness
+
     pid = os.getpid()
-    start_time = proc_start_time(pid) or "0"
-    boot = proc_boot_id()
-    stem = f"{pid}-{start_time}" + (f"~{boot}" if boot else "")
+    witness = capture_witness(pid)
+    if witness is None:
+        raise Busy(f"cannot capture I-9 process witness for waiting mark pid {pid}")
+    start_time = str(witness["pid_start"])
+    boot = witness["boot_id"]
+    stem = f"{pid}-{start_time}~{boot}"
     waiting_dir.mkdir(parents=True, exist_ok=True)
     mark = waiting_dir / stem
     with _WAIT_MARK_LOCK:
         count = _WAIT_MARK_COUNTS.get(mark, 0)
         if count == 0 or not mark.exists():
             side = waiting_dir / f".{stem}.{threading.get_ident()}.tmp"
-            side.write_text(f"{pid} {start_time} {boot or ''}\n", encoding="ascii")
+            side.write_text(f"{pid} {start_time} {boot}\n", encoding="ascii")
             os.replace(side, mark)
         _WAIT_MARK_COUNTS[mark] = count + 1
     return mark
@@ -225,7 +238,7 @@ def _same_inode(handle, path: Path) -> bool:
 #   id=oc-export-git@Repo,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=nexus-data's committer: exact paths only (add, rm, mv), never a status or a working-tree walk; two locks in dedicated .git/nexus-export-locks/ (outside .git/nexus-export/ for drvfs-safe S10.5 retirement: run_lock for one export run at a time, writer.lock entered only through foreground() and bulk() with waiting marks, blocking flock, RETIRED 2-hop redirect and post-flock RETIRED/inode verification); sets core.filesRefLockTimeout and core.packedRefsTimeout to 10000 ms; housekeeping runs git gc at idle priority outside both locks; ancestry request-trailer lookup and latest Journal-Through lookup.,
+#   comment=nexus-data's committer: exact paths only (add, rm, mv), never a status or a working-tree walk; two locks in dedicated .git/nexus-export-locks/ (run_lock for one export run at a time, writer.lock entered through foreground() and bulk() with direct OS flock LOCK_EX or LOCK_NB, I-9 waiting marks, immediate Busy on double-RETIRED or live foreground waiters in bulk(), and post-flock RETIRED/inode verification); sets core.filesRefLockTimeout and core.packedRefsTimeout to 10000 ms; synchronous idle-priority housekeeping outside both locks; ancestry request-trailer lookup.,
 # ]
 class Repo:
     def __init__(self, path: Path):
@@ -233,13 +246,13 @@ class Repo:
         self._lock = None
         self._run_lock = None
         self._timeouts_ensured = False
-        self.last_wait_s: float = 0.0
+        self.last_foreground_wait: float = 0.0
 
     # ------------------------------------------------------------------ plumbing
-    def git(self, *args: str, input_text: str | None = None, check: bool = True, timeout: int = 600) -> str:
+    def git(self, *args: str, input_text: str | None = None, check: bool = True) -> str:
         env = {**os.environ, **GIT_ENV}
         done = subprocess.run(["git", "-C", str(self.path), *args], input=input_text, capture_output=True,
-                              text=True, encoding="utf-8", errors="replace", env=env, timeout=timeout)
+                              text=True, encoding="utf-8", errors="replace", env=env)
         if check and done.returncode != 0:
             raise GitError(f"git {' '.join(args[:3])}: {(done.stderr or done.stdout).strip()[:400]}")
         return done.stdout if check else (done.returncode, done.stdout)
@@ -271,50 +284,21 @@ class Repo:
     def run_lock_path(self) -> Path:
         return self.git_dir / "nexus-export-locks" / "run.lock"
 
-    def resolve_retired(self, *, retry_double: bool = False) -> Path:
-        """Follow bounded 2-hop RETIRED regular-file redirects, updating self.path.
-
-        Double-RETIRED fails closed with Busy immediately when retry_double is False (Repo.bulk / run_lock);
-        foreground callers retry briefly (500 ms at 50 ms intervals) before failing closed with Busy.
-        """
+    def resolve_retired(self) -> Path:
+        """Follow bounded 2-hop RETIRED regular-file redirects, updating self.path; double-RETIRED fails Busy immediately."""
         origin = self.path
-        deadline = (time.monotonic() + DOUBLE_RETIRED_RETRY_S) if retry_double else None
-        while True:
-            resolved, double_retired = _resolve_retired_once(origin, max_hops=RETIRED_MAX_HOPS)
-            if not double_retired:
-                self.path = resolved
-                return resolved
-            if not retry_double or time.monotonic() >= deadline:
-                raise Busy(f"nexus-export double-RETIRED at {origin}") from None
-            time.sleep(DOUBLE_RETIRED_POLL_S)
+        resolved, double_retired = _resolve_retired_once(origin, max_hops=RETIRED_MAX_HOPS)
+        if double_retired:
+            raise Busy(f"nexus-export double-RETIRED at {origin}") from None
+        self.path = resolved
+        return resolved
 
     def has_live_waiters(self) -> bool:
-        """True if any live foreground waiter mark stands in .git/nexus-export/waiting/; prunes dead marks."""
+        """True if any live foreground waiter mark stands in .git/nexus-export/waiting/; prunes dead/malformed marks via I-9."""
         nx = self.git_dir / "nexus-export"
         if _read_retired(nx) is not None:
             return False
-        waiting = nx / "waiting"
-        try:
-            entries = list(waiting.iterdir())
-        except OSError:
-            return False
-        alive = False
-        for entry in entries:
-            name = entry.name
-            if name.startswith("."):
-                continue
-            pid_s, sep, rest = name.partition("-")
-            if not sep or not pid_s.isdigit() or not rest:
-                continue
-            start_s, _, boot = rest.partition("~")
-            if not start_s:
-                continue
-            if proc_alive(int(pid_s), start_s, boot or None):
-                alive = True
-            else:
-                with contextlib.suppress(OSError):
-                    entry.unlink()
-        return alive
+        return bool(verified_waiters([nx / "waiting"], prune=True))
 
     def record_foreground_wait(self, wait_s: float, *, now: float | None = None) -> None:
         """Append one foreground wait sample (under writer.lock) for S10.6 export/status.json."""
@@ -331,25 +315,24 @@ class Repo:
             pass
 
     # ------------------------------------------------------------------ locks
-    def lock(self, *, wait: bool = False, wait_s: float | None = None):
-        """Low-level writer.lock acquisition; production callers use Repo.foreground() or Repo.bulk()."""
+    def lock(self, *, wait: bool = False):
+        """Low-level writer.lock acquisition: direct OS blocking LOCK_EX or non-blocking LOCK_EX | LOCK_NB."""
         nx = self.git_dir / "nexus-export"
         if _read_retired(nx) is not None:
             raise FileExistsError(f"nexus-export is RETIRED at {nx}")
         lock_path = self.lock_dir() / "writer.lock"
         handle = open(lock_path, "a")
         try:
-            if wait or wait_s is not None:
-                _flock_blocking(handle, wait_s if wait_s is not None else None, label=str(self.path))
+            if wait:
+                _flock_blocking(handle)
             else:
                 try:
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     raise Busy(f"another export holds {self.path}") from None
-        except BaseException as exc:
-            if not getattr(exc, "_handle_abandoned", False):
-                with contextlib.suppress(OSError):
-                    handle.close()
+        except BaseException:
+            with contextlib.suppress(OSError):
+                handle.close()
             raise
         self._lock = handle
         return self
@@ -367,21 +350,19 @@ class Repo:
             self._run_lock = None
 
     @contextlib.contextmanager
-    def foreground(self, *, wait_s: float | None = 900.0):
-        """Acquire writer.lock with foreground priority (waiting mark + blocking flock + RETIRED/inode check)."""
+    def foreground(self, *, wait: bool = True):
+        """Acquire writer.lock with foreground priority (waiting mark + direct OS flock + RETIRED/inode check)."""
         started = time.monotonic()
-        deadline = None if wait_s is None else started + wait_s
         hops = 0
         while True:
-            self.resolve_retired(retry_double=True)
+            self.resolve_retired()
             nx = self.git_dir / "nexus-export"
             waiting = nx / "waiting"
             lock_path = self.writer_lock_path
             mark = None
             try:
                 mark = _acquire_wait_mark(waiting)
-                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-                self.lock(wait=True, wait_s=remaining)
+                self.lock(wait=wait)
             except (FileExistsError, NotADirectoryError, FileNotFoundError):
                 _release_wait_mark(mark)
                 self.unlock()
@@ -414,25 +395,23 @@ class Repo:
                 continue
             _release_wait_mark(mark)
             break
-        self.last_wait_s = max(0.0, time.monotonic() - started)
-        self.record_foreground_wait(self.last_wait_s)
+        self.last_foreground_wait = max(0.0, time.monotonic() - started)
+        self.record_foreground_wait(self.last_foreground_wait)
         try:
             yield self
         finally:
             self.unlock()
 
     @contextlib.contextmanager
-    def bulk(self, *, wait_s: float | None = None):
-        """Acquire writer.lock for export/bulk applies, yielding immediately to any live foreground waiter."""
-        deadline = None if wait_s is None else time.monotonic() + wait_s
+    def bulk(self, *, wait: bool = True):
+        """Acquire writer.lock for export/bulk applies; drops lock and raises Busy immediately if foreground waits."""
         hops = 0
         while True:
-            self.resolve_retired(retry_double=False)
+            self.resolve_retired()
             nx = self.git_dir / "nexus-export"
             lock_path = self.writer_lock_path
-            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
             try:
-                self.lock(wait=True, wait_s=remaining)
+                self.lock(wait=wait)
             except (FileExistsError, NotADirectoryError, FileNotFoundError):
                 self.unlock()
                 hops += 1
@@ -457,13 +436,7 @@ class Repo:
                 continue
             if self.has_live_waiters():
                 self.unlock()
-                while self.has_live_waiters():
-                    if _read_retired(nx) is not None:
-                        break
-                    if deadline is not None and time.monotonic() >= deadline:
-                        raise Busy(f"foreground waiters held {self.path}") from None
-                    time.sleep(BULK_YIELD_POLL_S)
-                continue
+                raise Busy(f"foreground waiters held {self.path}") from None
             break
         try:
             yield self
@@ -471,12 +444,11 @@ class Repo:
             self.unlock()
 
     @contextlib.contextmanager
-    def run_lock(self, *, wait: bool = False, wait_s: float | None = None):
-        """Serialize one export run (tick+sweep, checkpoint, now); foreground writers never take run.lock."""
-        deadline = None if wait_s is None else time.monotonic() + wait_s
+    def run_lock(self, *, wait: bool = False):
+        """Serialize one export run (run, sweep, checkpoint, now); direct OS LOCK_EX or non-blocking LOCK_NB."""
         hops = 0
         while True:
-            self.resolve_retired(retry_double=False)
+            self.resolve_retired()
             nx = self.git_dir / "nexus-export"
             lock_path = self.run_lock_path
             try:
@@ -490,9 +462,8 @@ class Repo:
                     raise Busy(f"nexus-export retired while acquiring run.lock at {self.path}") from None
                 continue
             try:
-                if wait or wait_s is not None:
-                    remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
-                    _flock_blocking(handle, remaining, label=f"run.lock ({self.path})")
+                if wait:
+                    _flock_blocking(handle)
                 else:
                     try:
                         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -563,13 +534,6 @@ class Repo:
 
     def head_message(self) -> str:
         return self.git("log", "-1", "--format=%B") if self.head() else ""
-
-    def latest_export_message(self) -> str:
-        """Commit message of the newest commit reachable from HEAD carrying a Journal-Through trailer."""
-        if not self.head():
-            return ""
-        code, out = self.git("log", "-1", "--grep=^Journal-Through:", "--format=%B", check=False)
-        return out if code == 0 else ""
 
     def find_request_commit(self, base: str | None, request_id: str) -> str | None:
         """Return the commit SHA in base..HEAD (by ancestry, no clock) carrying exact `Request: <id>`, else None."""
@@ -681,25 +645,12 @@ class Repo:
                 "-c", f"core.packedRefsTimeout={REF_LOCK_TIMEOUT_MS}",
                 "gc", "--auto", "--quiet"]
 
-    def housekeeping(self, *, detach: bool = False, spawn=None):
-        """Git's own housekeeping at idle priority, taking neither writer.lock nor run.lock.
-
-        Sets core.filesRefLockTimeout and core.packedRefsTimeout to 10000 ms so concurrent commits
-        wait on gc's ref locks rather than failing. When detach=True (called after sweep releases
-        run.lock), launches an independent idle-priority child via oc_usage_wake._SPAWN.
-        """
+    def housekeeping(self) -> str:
+        """Git's own housekeeping at idle priority inside the caller's unit, taking neither writer.lock nor run.lock."""
         self.ensure_ref_lock_timeouts()
         cmd = self._gc_argv()
         env = {**os.environ, **GIT_ENV}
-        if detach:
-            if spawn is None:
-                import oc_usage_wake
-                spawn = oc_usage_wake._SPAWN
-            return spawn(cmd, env=env, unit_prefix="oc-export-gc-",
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         start_new_session=True, close_fds=True)
-        done = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                              env=env, timeout=3600)
+        done = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
         if done.returncode != 0:
             raise GitError(f"git gc: {(done.stderr or done.stdout).strip()[:400]}")
         return done.stdout

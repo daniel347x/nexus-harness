@@ -41,6 +41,7 @@ from oc_export_git import (
     REF_LOCK_TIMEOUT_MS,
     Repo,
     _read_retired,
+    verified_waiters,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -689,21 +690,9 @@ def _close_quiet(handles: list) -> None:
     handles.clear()
 
 
-def _read_verified_waiters(waiting_dirs: list[Path]) -> set[tuple[int, str]]:
-    """Return {(pid, start_time)} entries from S10.2+ .git/nexus-export.retired/waiting/ (and race dirs)."""
-    verified: set[tuple[int, str]] = set()
-    for wdir in waiting_dirs:
-        try:
-            entries = list(wdir.iterdir())
-        except OSError:
-            continue
-        for entry in entries:
-            if entry.name.startswith("."):
-                continue
-            pid_s, sep, start_s = entry.name.partition("-")
-            if sep and pid_s.isdigit() and start_s:
-                verified.add((int(pid_s), start_s))
-    return verified
+def _read_verified_waiters(waiting_dirs: list[Path], *, proc_root: Path = Path("/proc")) -> set[tuple[int, str]]:
+    """Return verified {(pid, start_time)} entries via oc_export_git's single waiting-mark parser/verifier."""
+    return verified_waiters(waiting_dirs, proc_root=proc_root)
 
 
 def _proc_state_in(proc_root: Path, pid: int) -> str | None:
@@ -815,7 +804,7 @@ def scan_unverified_holders(
     if not target_inodes:
         return []
     my_pid = os.getpid() if self_pid is None else self_pid
-    verified = _read_verified_waiters(waiting_dirs)
+    verified = _read_verified_waiters(waiting_dirs, proc_root=proc_root)
     holders: list[dict[str, Any]] = []
     seen_pids: set[int] = set()
 
@@ -1426,11 +1415,10 @@ def _apply_class1(
         updated = E.Settings(
             repository=l_path,
             cap=settings.cap,
-            quiet=settings.quiet,
-            wait=settings.wait,
             configured=True,
             view_repository=e_path,
             view_paused=effective_pause,
+            docks=list(settings.docks),
         )
         E.save_settings(updated, settings_file)
     except BaseException as exc:
@@ -1773,11 +1761,10 @@ def _apply_class3(
         updated = E.Settings(
             repository=l_path,
             cap=settings.cap,
-            quiet=settings.quiet,
-            wait=settings.wait,
             configured=True,
             view_repository=e_path,
             view_paused=pause_view,
+            docks=list(settings.docks),
         )
         E.save_settings(updated, settings_file)
         restore_timer_on_error = False
@@ -1875,11 +1862,10 @@ def set_view_paused(
         updated = E.Settings(
             repository=settings.repository,
             cap=settings.cap,
-            quiet=settings.quiet,
-            wait=settings.wait,
             configured=True,
             view_repository=settings.view_repository,
             view_paused=bool(paused),
+            docks=list(settings.docks),
         )
         E.save_settings(updated, settings_file)
         view_status = publish_view(
