@@ -104,13 +104,14 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
 
   MANAGER targets (--manager, or a --sid that is a Manager conversation; either backend): one session steering a
   Manager, under Dan's rules, enforced here by oc_managers.steer_rule on the state `oc.sh managers` prints:
-    · any Manager session may steer any other Manager session: current or older primary, open or closed sub-session
+    · any Manager session may steer any Manager session, itself included (an outside helper such as Claude Desktop
+      sends under its stamp): current or older primary, open or closed sub-session
     · older primary targets get a status line naming the current Manager; closed sub-sessions get their page status
     · only the current primary's message tells a closed sub-session to reopen first, then proceed
     · any known non-Manager (a Conductor, a worker, lead seat or helper, a Manager's fork, a session known only by
       its id) may steer the current primary or open sub-sessions only and never rules (--asks only, at most MANAGER_CAP
       characters: put detail in a node, pass its handle)
-    · refused, nothing sent: a folded page, yourself, an unknown sender, target or current Manager, a missing target
+    · refused, nothing sent: a folded page, an unknown sender, target or current Manager, a missing target
       conversation, a --session from a conversation known not to be a Manager (a borrowed stamp). A non-Manager's
       closed or older target is shown the exact command to steer the current Manager instead
     Bare --manager (or --manager current) is the Manager on duty, oc_managers.current_target: the inbox agent while it

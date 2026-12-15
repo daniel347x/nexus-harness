@@ -15,13 +15,14 @@ A conversation is found by its typed Manager-Session number (oc_doorbells' store
 When several carry one number, the most recently active one is shown and the output says so.
 
 Steering between Managers (Dan's rules; `oc.sh steer --manager` enforces them with steer_rule, on this same state):
-  · any Manager session may steer any other Manager session: current or older primary, open or closed sub-session
+  · any Manager session may steer any Manager session, itself included (an outside helper such as Claude Desktop
+    sends under its stamp): current or older primary, open or closed sub-session
   · an older primary target gets a status line naming the current Manager; a closed sub-session gets its page status
   · only the current primary's message tells a closed sub-session to reopen first, then proceed
   · any known non-Manager session (a Conductor, a worker, lead seat or helper, a Manager's fork, the inbox agent, a
     session known only by its id) may steer the current primary or open sub-sessions only and never rules; a
     conversation known not to be a Manager never acts as one (its --session)
-  · refused: a folded page (it cannot be reopened); yourself; an unknown sender, target or current Manager; a target
+  · refused: a folded page (it cannot be reopened); an unknown sender, target or current Manager; a target
     whose conversation cannot be found. A non-Manager's closed or older target is pointed at the current Manager
 The Manager on duty (bare `oc.sh steer --manager`, current_target): the inbox agent while it covers or is starting
 (oc_inbox_agent, `Inbox:` line; it batches for the primary), else the current primary directly; neither reachable →
@@ -906,7 +907,7 @@ def classify(state: dict, sid: str) -> dict:
 #   id=oc-managers@steer_rule,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared Manager steering policy: any Manager session may message any other current or older primary or open or closed sub-session. Older and closed targets get plain status lines; only the current primary tells a closed target to reopen. Known non-Managers retain current-primary and open-sub-session access only. Refused: yourself, unknown sender or current Manager, nonexistent primary targets and folded pages. Conversation lookup is checked by the delivery route.,
+#   comment=Shared Manager steering policy: any Manager session may message any current or older primary or open or closed sub-session, itself included (an outside helper such as Claude Desktop sends under the Manager's stamp). Older and closed targets get plain status lines; only the current primary tells a closed target to reopen. Known non-Managers retain current-primary and open-sub-session access only. Refused: unknown sender or current Manager, nonexistent primary targets and folded pages. Conversation lookup is checked by the delivery route.,
 # ]
 def steer_rule(state: dict, sender: str | None, target: str, who: dict | None = None) -> dict:
     """Any Manager may message another Manager, including older primaries and closed sub-sessions.
@@ -928,9 +929,7 @@ def steer_rule(state: dict, sender: str | None, target: str, who: dict | None = 
         return out(False, "sender unknown", "who is sending is unknown: pass --session NNN (a sub-session: NNN-x)")
     else:
         s, t = classify(state, sender), classify(state, target)
-    me, them = s["id"], t["id"]
-    if me == them:
-        return out(False, "yourself", f"Manager-Session-{them} is you")
+    them = t["id"]   # a Manager steering itself takes its target's ordinary rule (an outside helper sends under its stamp)
     if t["kind"] == "primary":
         if t["state"] == "newer":
             return out(False, "no such session", f"there is no Manager-Session-{them}: the newest Manager-Session Dock "
