@@ -167,8 +167,6 @@ def _validate(data, source: Path) -> None:
     rules = data["rules"]
     if not isinstance(rules, dict) or not rules:
         fail("rules", "must be an object of rule name to the families it refuses")
-    if "cash_routes" in rules:
-        fail("rules.cash_routes", "is not part of this file: cash routes live in oc_allocator_compile")
     for name, members in rules.items():
         if not isinstance(members, list) or not all(isinstance(m, str) for m in members):
             fail(f"rules.{name}", "must be a list of family names")

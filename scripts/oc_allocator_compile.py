@@ -139,27 +139,6 @@ def _route_launch(value, mode: str | None = None):
     return modes[0] if len(modes) == 1 else list(modes)
 
 
-def role_ladder(role: str | None, roles: dict[str, str], ladders: dict | None = None) -> str | None:
-    """Resolve one role word through the allocator's normalized `roles:` map (hyphen-folded too); None if unmapped."""
-    if not role or not isinstance(roles, dict):
-        return None
-    key = _role(role)
-    folded = " ".join(key.replace("-", " ").split())
-    target = roles.get(key) or roles.get(folded)
-    if target is None:
-        for raw_key, candidate in roles.items():
-            rk = _role(raw_key)
-            if rk in (key, folded) or " ".join(rk.replace("-", " ").split()) == folded:
-                target = candidate
-                break
-    if not isinstance(target, str) or not target.strip():
-        return None
-    target = target.strip()
-    if ladders is not None and target not in ladders:
-        return None
-    return target
-
-
 _KEPT_LADDER_KEYS = frozenset({"preferred", "acceptable", "last_resort", "roles", "ladder_name"})
 
 
