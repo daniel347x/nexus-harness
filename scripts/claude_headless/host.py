@@ -242,6 +242,15 @@ def released_receipt(receipt):
                 or receipt.get('released_by_operator') or receipt.get('released_as_stale'))
 
 
+STORAGE_BUSY = 'StorageBusy'  # a channel session's store write lost to SQLite lock contention; released by the tick
+
+
+def storage_busy(error):
+    """True for SQLite lock contention (SQLITE_BUSY or SQLITE_LOCKED, extended codes included): transient, not damage."""
+    code = getattr(error, 'sqlite_errorcode', None)
+    return isinstance(code, int) and code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 def witness(pid):
     """One live process's identity witness in the host's recorded shape, or None when it is not live.
 
@@ -966,10 +975,10 @@ class NativeSession:
     #   id=opc@NativeSession.failed_storage,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=Pause channel parsing without losing unread bytes; a real ENOSPC or SQLITE_FULL becomes the existing SpaceExhausted type even before the root tick, so positive space releases it. Other storage errors and the pipe lane keep their existing explicit release.,
+    #   comment=Pause channel parsing without losing unread bytes; a real ENOSPC or SQLITE_FULL becomes the existing SpaceExhausted type even before the root tick, so positive space releases it; SQLITE_BUSY/LOCKED lock contention (a warm restart's overlap) becomes StorageBusy, which the same tick releases once the release's own write commits. Other storage errors and the pipe lane keep their existing explicit release.,
     # ]
     def failed_storage(self, error):
-        """Record the storage failure; only proved channel disk-full errors join automatic release."""
+        """Record the storage failure; only proved channel disk-full or lock-contention errors join automatic release."""
         if self.on_channels:
             self.process.pause()  # retain every unread byte; release rewinds to committed stream ends
         if not self.infrastructure_error:
@@ -981,6 +990,8 @@ class NativeSession:
         if self.on_channels and full:
             self.channel_space_loss = True
             self.infrastructure_error = channels.SpaceExhausted.__name__
+        elif self.on_channels and storage_busy(error):
+            self.infrastructure_error = STORAGE_BUSY  # nothing lost: unread bytes wait behind the pause
         else:
             self.infrastructure_error = type(error).__name__
         self.record['infrastructure_error'] = self.infrastructure_error
@@ -5152,10 +5163,10 @@ class Host:
     #   id=opc@Host.channel_storage_tick,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=One statvfs per one-second lifecycle tick: zero available bytes pauses live channel readers with unknown loss; positive space releases typed SpaceExhausted failures whether the tick or a native read/write noticed full storage first, retrying a failed release on the next tick.,
+    #   comment=One statvfs per one-second lifecycle tick: zero available bytes pauses live channel readers with unknown loss; positive space releases typed SpaceExhausted failures whether the tick or a native read/write noticed full storage first, and typed StorageBusy (SQLite lock contention) failures, retrying a failed release on the next tick (a store still locked raises no new incident).,
     # ]
     def channel_storage_tick(self):
-        """Observe zero space once per root; release only the existing typed channel disk-full failures."""
+        """Observe zero space once per root; release the typed channel disk-full and lock-contention failures."""
         volume = os.statvfs(self.root)
         empty = volume.f_bavail * volume.f_frsize == 0
         for sid, session in list(self.sessions.items()):
@@ -5177,6 +5188,12 @@ class Host:
                     session.failed_storage(error)
                 else:
                     self.disk_full_sessions.discard(sid)
+            elif (session.infrastructure_error or session.record.get('infrastructure_error')) == STORAGE_BUSY:
+                try:  # the release's own commit is the probe that the lock has gone
+                    session.clear_infrastructure_error('host store lock contention ended (SQLITE_BUSY/LOCKED)')
+                except Exception as error:
+                    if not storage_busy(error):
+                        session.failed_storage(error)  # a different failure keeps its explicit release
         self.disk_full_sessions.intersection_update(self.sessions)
 
     # @beacon[

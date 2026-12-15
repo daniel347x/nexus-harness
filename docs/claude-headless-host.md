@@ -159,6 +159,10 @@ native output loss length unknown. An ENOSPC or SQLite full-disk error noticed b
 or read first carries the same `SpaceExhausted` type. When space returns the tick automatically
 journals and releases these typed failures, sets protocol attention and takes one native readback. Freeing
 space is the only human step. There is no reserve threshold, launch gate, truncation or rotation.
+A channel write that loses SQLite lock contention (`SQLITE_BUSY` or `SQLITE_LOCKED`, as during a warm
+restart's overlap) carries the typed `StorageBusy` instead: nothing is lost, and the same tick releases it
+once the release's own write commits, retrying quietly while the store stays locked. Every other storage
+error keeps its explicit release (`oc.sh seat resolve … --clear-infrastructure`).
 A fill-and-free wholly between ticks or during a host gap is not detected. The same holds if the
 disk cannot persist the flip, the host dies, and space is freed in the gap; a missing native reply
 may need a readback or steer. Native transcripts and tools' files are not removed.
