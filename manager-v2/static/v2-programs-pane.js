@@ -1,6 +1,6 @@
 /* Manager App v2 shared direct-mount Programs pane (Room-only).
  * Mounted directly in desktop sessions.html (#v2-programs-host), phone /m (#m-programs-host),
- * and standalone :9912 (#v2-programs-host) with zero iframes and strictly .v2-mount-scoped DOM.
+ * and /v2/ (#v2-programs-host) with zero iframes and strictly .v2-mount-scoped DOM.
  *
  * Strictly Room-only (D-63 / D-94):
  * - Programs, card_summary, seat_cards, time_spark, and capabilities from GET /api/v2/programs.
@@ -149,7 +149,7 @@
   //   id=opc-v2@mountV2Programs,
   //   slice_labels=opc-v2,opc-v2-programs,opc-programs,opc-cards-reports,
   //   kind=ast,
-  //   comment=Direct-mount shared V2 Programs pane mounted identically on desktop (#v2-programs-host), phone /m (#m-programs-host), and standalone :9912 over /api/v2/programs (Room + v2.sqlite3:sessions LIMIT 300): renders clickable programs with live card_summary, up to 3 RAM seat cards, row-2 right flexible token spark (fail-closed) and fixed-width time spark (RAM Room.sessions), hover (desktop) / touch-hold+button (phone) program card detail via /api/v2/programs/<handle>/card, and the ONE universal HTML-reports popover strictly via /api/v2/reports.,
+  //   comment=Direct-mount shared V2 Programs pane mounted identically on desktop (#v2-programs-host), phone /m (#m-programs-host), and /v2/ over /api/v2/programs: reads Room programs, cards (/api/v2/programs/<handle>/card), and reports (/api/v2/reports) fresh per request with zero client-side caches, wires Pause/Unpause/Seal/Unseal/Reopen (/api/program-seal) and session Close (/api/session/close), and surfaces all mark and action errors visibly.,
   // ]
   function mountV2Programs(hostEl, options = {}) {
     if (!hostEl) throw new Error('mountV2Programs requires a host element');
@@ -169,14 +169,11 @@
       mode,
       visible: options.visible !== false,
       activeSessionId: options.sessionId ? M.extractId(options.sessionId) : null,
-      programsRev: -1,
       programsData: null,
       activeProgramHandle: null,
       programFilter: 'all', // 'all' | 'starred' | 'pinned' | 'bookmarked'
       busy: false,
       destroyed: false,
-      cardCache: new Map(), // `${rev}:${handle}` -> response
-      reportsCache: new Map(), // `${rev}:${handle}` -> response
       hoverEl: null,
       hoverHandle: null,
       hoverTimer: null,
@@ -184,6 +181,53 @@
       reportsEl: null,
       reportsAnchor: null,
     };
+
+    const mkOpId = () => (globalThis.crypto?.randomUUID?.() || (`v2op-${Date.now()}-${Math.random().toString(36).slice(2)}`));
+
+    function describeDoorError(label, err) {
+      if (err && (err.status === 403 || err.data?.error === 'dan_door_required')) {
+        if (err.data?.error === 'dan_door_required' || /dan_door_required/.test(err.message || '')) {
+          return `${label} requires a Dan door (pair this device or use Cloudflare Access).`;
+        }
+      }
+      return `${label} failed: ${err?.message || String(err)}`;
+    }
+
+    async function toggleMarkWithFeedback(payload, label) {
+      try {
+        await marksClient.postMark(payload);
+      } catch (err) {
+        setStatus(describeDoorError(label, err));
+      }
+    }
+
+    async function runProgramSealAction(handle, action, label) {
+      try {
+        await marksClient.fetchJson('/api/program-seal', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ program: handle, action, operationId: mkOpId() }),
+        });
+        setStatus(`${label} sent for ${handle}.`);
+        void pollPrograms(true);
+      } catch (err) {
+        setStatus(describeDoorError(label, err));
+      }
+    }
+
+    async function runSessionCloseAction(sid) {
+      try {
+        await marksClient.fetchJson('/api/session/close', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ targetRef: sid }),
+        });
+        setStatus(`Close requested for ${sid}.`);
+        void pollPrograms(true);
+      } catch (err) {
+        setStatus(describeDoorError('Session close', err));
+      }
+    }
 
     const root = doc.createElement('div');
     root.className = `v2-mount v2-programs-mount v2-programs-mode-${mode}`;
@@ -590,16 +634,11 @@
       positionFloating(doc, cardEl, anchorEl, mode);
 
       if (!caps.card) return;
-      const cacheKey = `${state.programsRev}:${prog.handle}`;
-      let res = state.cardCache.get(cacheKey);
-      if (!res) {
-        try {
-          res = await marksClient.fetchJson(`/api/v2/programs/${encodeURIComponent(prog.handle)}/card`);
-          state.cardCache.set(cacheKey, res);
-          if (state.cardCache.size > 64) state.cardCache.clear();
-        } catch (err) {
-          res = { ok: true, available: false, reason: err.message || 'Card read failed', card: null, owed: [], reports: [] };
-        }
+      let res;
+      try {
+        res = await marksClient.fetchJson(`/api/v2/programs/${encodeURIComponent(prog.handle)}/card`);
+      } catch (err) {
+        res = { ok: false, available: false, reason: err.message || 'Card read failed', card: null, owed: [], reports: [] };
       }
       if (state.destroyed || state.hoverEl !== cardEl || state.hoverHandle !== prog.handle) return;
       detailSlot.replaceChildren();
@@ -713,16 +752,11 @@
       positionFloating(doc, pop, anchorEl, mode);
 
       if (!caps.reports) return;
-      const cacheKey = `${state.programsRev}:${handle}`;
-      let res = state.reportsCache.get(cacheKey);
-      if (!res) {
-        try {
-          res = await marksClient.fetchJson(`/api/v2/reports?home_program=${encodeURIComponent(handle)}`);
-          state.reportsCache.set(cacheKey, res);
-          if (state.reportsCache.size > 64) state.reportsCache.clear();
-        } catch (err) {
-          res = { ok: true, available: false, reason: err.message || 'Reports read failed', items: [] };
-        }
+      let res;
+      try {
+        res = await marksClient.fetchJson(`/api/v2/reports?home_program=${encodeURIComponent(handle)}`);
+      } catch (err) {
+        res = { ok: false, available: false, reason: err.message || 'Reports read failed', items: [] };
       }
       if (state.destroyed || state.reportsEl !== pop) return;
       body.replaceChildren();
@@ -894,7 +928,7 @@
       starBtn.title = sm.starred ? 'Unstar session' : 'Star session';
       starBtn.onclick = async e => {
         e.stopPropagation();
-        try { await marksClient.postMark({ subject: `session:${sess.id}`, kind: 'star', action: 'toggle' }); } catch (_) {}
+        await toggleMarkWithFeedback({ subject: `session:${sess.id}`, kind: 'star', action: 'toggle' }, 'Session star');
       };
 
       const pinBtn = doc.createElement('button');
@@ -904,7 +938,7 @@
       pinBtn.title = sm.pinned ? 'Unpin session' : 'Pin session';
       pinBtn.onclick = async e => {
         e.stopPropagation();
-        try { await marksClient.postMark({ subject: `session:${sess.id}`, kind: 'showcase', action: 'toggle' }); } catch (_) {}
+        await toggleMarkWithFeedback({ subject: `session:${sess.id}`, kind: 'showcase', action: 'toggle' }, 'Session pin');
       };
 
       const tagBtn = doc.createElement('button');
@@ -916,11 +950,24 @@
         e.stopPropagation();
         marksClient.openTagPopover(tagBtn, `session:${sess.id}`, 'Session tags', {
           getTags: () => currentTagsForSubject(`session:${sess.id}`),
-          onError: err => setStatus('Tag write failed: ' + err.message),
+          onError: err => setStatus(describeDoorError('Tag write', err)),
         });
       };
 
       actions.append(renameBtn, starBtn, pinBtn, tagBtn);
+      if (sess.state !== 'closed' && sess.lifecycle !== 'closed' && !sess.close_requested_at) {
+        const closeBtn = doc.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'v2-mark-btn v2-session-close-btn';
+        closeBtn.textContent = '⏹';
+        closeBtn.title = 'Close session';
+        closeBtn.setAttribute('aria-label', `Close session ${sess.id}`);
+        closeBtn.onclick = async e => {
+          e.stopPropagation();
+          await runSessionCloseAction(sess.id);
+        };
+        actions.append(closeBtn);
+      }
       top.append(actions);
 
       const sub = doc.createElement('div');
@@ -1048,7 +1095,7 @@
       starBtn.type = 'button';
       starBtn.className = 'v2-mark-btn' + (pm.starred ? ' active v2-star-on' : '');
       starBtn.textContent = pm.starred ? '★ Starred' : '☆ Star';
-      starBtn.onclick = async () => { try { await marksClient.postMark({ subject: subj, kind: 'star', action: 'toggle' }); } catch (_) {} };
+      starBtn.onclick = async () => { await toggleMarkWithFeedback({ subject: subj, kind: 'star', action: 'toggle' }, 'Program star'); };
 
       const keepBtn = doc.createElement('button');
       keepBtn.type = 'button';
@@ -1056,19 +1103,19 @@
       keepBtn.textContent = pm.keep ? 'Kept ✓' : 'Keep';
       keepBtn.disabled = !pm.starred;
       keepBtn.title = pm.starred ? 'Toggle Keep mark on this starred program' : 'Star the program first (Keep never invents a star)';
-      keepBtn.onclick = async () => { try { await marksClient.postMark({ subject: subj, kind: 'keep', action: 'toggle' }); } catch (_) {} };
+      keepBtn.onclick = async () => { await toggleMarkWithFeedback({ subject: subj, kind: 'keep', action: 'toggle' }, 'Program keep'); };
 
       const pinBtn = doc.createElement('button');
       pinBtn.type = 'button';
       pinBtn.className = 'v2-mark-btn' + (pm.pinned ? ' active' : '');
       pinBtn.textContent = pm.pinned ? '📌 Pinned' : '📌 Pin';
-      pinBtn.onclick = async () => { try { await marksClient.postMark({ subject: subj, kind: 'showcase', action: 'toggle' }); } catch (_) {} };
+      pinBtn.onclick = async () => { await toggleMarkWithFeedback({ subject: subj, kind: 'showcase', action: 'toggle' }, 'Program pin'); };
 
       const bmBtn = doc.createElement('button');
       bmBtn.type = 'button';
       bmBtn.className = 'v2-mark-btn' + (pm.bookmarked ? ' active' : '');
       bmBtn.textContent = pm.bookmarked ? '🔖 Bookmarked' : '🔖 Bookmark';
-      bmBtn.onclick = async () => { try { await marksClient.postMark({ subject: subj, kind: 'bookmark', action: 'toggle' }); } catch (_) {} };
+      bmBtn.onclick = async () => { await toggleMarkWithFeedback({ subject: subj, kind: 'bookmark', action: 'toggle' }, 'Program bookmark'); };
 
       const tagBtn = doc.createElement('button');
       tagBtn.type = 'button';
@@ -1100,6 +1147,40 @@
         marksBar.append(pills);
       }
       detailHeader.append(marksBar);
+
+      const lifecycleBar = doc.createElement('div');
+      lifecycleBar.className = 'v2-detail-marks v2-lifecycle-bar';
+      const isPaused = Boolean(prog.paused || progStatus.toLowerCase() === 'paused');
+      const isSealed = Boolean(prog.lifecycle === 'sealed' || progStatus.toLowerCase() === 'sealed');
+      const pauseBtn = doc.createElement('button');
+      pauseBtn.type = 'button';
+      pauseBtn.className = 'v2-mark-btn';
+      pauseBtn.textContent = isPaused ? 'Resume' : 'Pause';
+      pauseBtn.onclick = async () => {
+        await runProgramSealAction(handle, isPaused ? 'unpause' : 'pause', isPaused ? 'Unpause' : 'Pause');
+      };
+      lifecycleBar.append(pauseBtn);
+      if (isSealed) {
+        const unsealBtn = doc.createElement('button');
+        unsealBtn.type = 'button';
+        unsealBtn.className = 'v2-mark-btn';
+        unsealBtn.textContent = 'Unseal';
+        unsealBtn.onclick = async () => { await runProgramSealAction(handle, 'unseal', 'Unseal'); };
+        const reopenBtn = doc.createElement('button');
+        reopenBtn.type = 'button';
+        reopenBtn.className = 'v2-mark-btn';
+        reopenBtn.textContent = 'Reopen';
+        reopenBtn.onclick = async () => { await runProgramSealAction(handle, 'reopen', 'Reopen'); };
+        lifecycleBar.append(unsealBtn, reopenBtn);
+      } else {
+        const sealBtn = doc.createElement('button');
+        sealBtn.type = 'button';
+        sealBtn.className = 'v2-mark-btn';
+        sealBtn.textContent = 'Seal';
+        sealBtn.onclick = async () => { await runProgramSealAction(handle, 'seal', 'Seal'); };
+        lifecycleBar.append(sealBtn);
+      }
+      detailHeader.append(lifecycleBar);
 
       detailSessHead.textContent = `Sessions (${sessions.length})`;
       const frag = doc.createDocumentFragment();
@@ -1262,21 +1343,21 @@
         starBtn.className = 'v2-mark-btn' + (pm.starred ? ' active v2-star-on' : '');
         starBtn.textContent = pm.starred ? '★' : '☆';
         starBtn.title = pm.starred ? 'Unstar program' : 'Star program';
-        starBtn.onclick = async e => { e.stopPropagation(); try { await marksClient.postMark({ subject: subj, kind: 'star', action: 'toggle' }); } catch (_) {} };
+        starBtn.onclick = async e => { e.stopPropagation(); await toggleMarkWithFeedback({ subject: subj, kind: 'star', action: 'toggle' }, 'Program star'); };
 
         const pinBtn = doc.createElement('button');
         pinBtn.type = 'button';
         pinBtn.className = 'v2-mark-btn' + (pm.pinned ? ' active' : '');
         pinBtn.textContent = '📌';
         pinBtn.title = pm.pinned ? 'Unpin program' : 'Pin program';
-        pinBtn.onclick = async e => { e.stopPropagation(); try { await marksClient.postMark({ subject: subj, kind: 'showcase', action: 'toggle' }); } catch (_) {} };
+        pinBtn.onclick = async e => { e.stopPropagation(); await toggleMarkWithFeedback({ subject: subj, kind: 'showcase', action: 'toggle' }, 'Program pin'); };
 
         const bmBtn = doc.createElement('button');
         bmBtn.type = 'button';
         bmBtn.className = 'v2-mark-btn' + (pm.bookmarked ? ' active' : '');
         bmBtn.textContent = '🔖';
         bmBtn.title = pm.bookmarked ? 'Remove bookmark' : 'Bookmark program';
-        bmBtn.onclick = async e => { e.stopPropagation(); try { await marksClient.postMark({ subject: subj, kind: 'bookmark', action: 'toggle' }); } catch (_) {} };
+        bmBtn.onclick = async e => { e.stopPropagation(); await toggleMarkWithFeedback({ subject: subj, kind: 'bookmark', action: 'toggle' }, 'Program bookmark'); };
 
         const tagBtn = doc.createElement('button');
         tagBtn.type = 'button';
@@ -1397,10 +1478,7 @@
       try {
         const data = await marksClient.fetchJson('/api/v2/programs');
         if (state.destroyed) return;
-        if (force || data.rev !== state.programsRev) {
-          state.programsRev = data.rev;
-          renderPrograms(data);
-        }
+        renderPrograms(data);
       } catch (err) {
         if (!state.destroyed) {
           setStatus(err && err.unavailable ? M.UNAVAIL_MSG : ('V2 unavailable: ' + (err?.message || 'error')));
@@ -1508,7 +1586,6 @@
           activeSessionId: state.activeSessionId,
           activeProgramHandle: state.activeProgramHandle,
           programFilter: state.programFilter,
-          programsRev: state.programsRev,
           capabilities: capabilities(),
           programsCount: (state.programsData?.programs || []).length,
           recentCount: (state.programsData?.recent || []).length,

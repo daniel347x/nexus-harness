@@ -1,7 +1,7 @@
 /* Manager App v2 shared direct-mount widget styles.
  * STRICT SCOPING: ZERO :root, html, body, *, a, button, input, select top-level rules.
  * Every rule is strictly scoped under .v2-mount so it mounts cleanly in desktop sessions.html,
- * phone /m (inheriting glare.css :root[data-glare="on"] variables), and standalone :9912.
+ * phone /m (inheriting glare.css :root[data-glare="on"] variables), and in-process /v2/.
  * GOTCHA #20 compliant tables (cell ch floor, never overflow-wrap:anywhere on cells/ancestors).
  */
 
@@ -67,6 +67,7 @@
   color: inherit;
 }
 
+.v2-mount[hidden],
 .v2-mount [hidden] {
   display: none !important;
 }
@@ -902,6 +903,12 @@
   font-weight: 700;
 }
 
+.v2-rounds-mount .v2-tag-chip[data-required="true"] {
+  border: 2px solid #78dfb3;
+  background: #163e32;
+  color: #a5f1d0;
+  font-weight: 650;
+}
 .v2-rounds-mount .v2-tag-chip[data-excluded="true"] {
   background: rgba(255, 107, 97, 0.22) !important;
   border-color: #ff6b61 !important;
@@ -1030,7 +1037,7 @@
   font-size: 12px;
 }
 
-/* Desk-stamped turn ruling chips & on-demand Room.decision disclosure */
+/* Desk-stamped turn ruling chips & on-demand /api/v2/decisions/<id> disclosure */
 .v2-mount .v2-desk-chips {
   display: flex;
   flex-direction: column;

@@ -1,0 +1,210 @@
+<!doctype html><meta charset="utf-8">
+<title>Tag editor close controls on desktop Rounds and Starred, phone and legacy Saved views</title>
+<style>body{margin:0}iframe{display:block;border:0;width:1000px;height:700px}pre{white-space:pre-wrap}</style>
+<pre id="results">running…</pre>
+<script>
+// Actual desktop and phone markup, current V2 Rounds and marks modules, and the actual legacy View page.
+// Only startup, local storage and transport are fixture-owned. Every request and tag assignment is inert.
+// The App's trusted-input driver supplies real mouse presses and Escape; no production page or store is used.
+(async () => {
+  const checks = [], errors = [], observations = [], knownLegacyErrors = [];
+  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const until = async (fn, name) => {
+    for (let n = 0; n < 800; n++) { if (fn()) return; await sleep(5); }
+    throw Error(name + ' did not settle');
+  };
+  const check = (name, passed, detail) => {
+    checks.push({name, passed: !!passed, detail});
+    if (!passed) throw Error(name);
+  };
+  const scenario = async (name, fn) => {
+    const before = checks.length;
+    try { await fn(); }
+    catch (error) {
+      if (checks.length === before || checks.at(-1).passed) checks.push({name, passed: false, detail: String(error.stack || error)});
+    }
+  };
+  let token = 0;
+  const mouse = async (frame, node, action) => {
+    const r = node.getBoundingClientRect(), outer = frame.getBoundingClientRect(), id = ++token;
+    window.mouseRequest = {action, x: outer.left + r.left + r.width / 2, y: outer.top + r.top + r.height / 2, token: id};
+    await until(() => window.mouseApplied === id, 'Trusted mouse ' + action);
+  };
+  const tap = async (frame, node) => {
+    await mouse(frame, node, 'press'); await mouse(frame, node, 'release'); await sleep(30);
+  };
+  const escape = async () => {
+    const id = ++token;
+    window.keyRequest = {key: 'Escape', code: 'Escape', token: id};
+    await until(() => window.keyApplied === id, 'Trusted Escape'); await sleep(30);
+  };
+  const text = async path => {
+    const response = await fetch(path);
+    if (!response.ok) throw Error('Missing fixture asset: ' + path);
+    return response.text();
+  };
+  const base = '/transcription-pane/static/', v2 = '/manager-v2/static/';
+  const files = {};
+  async function read(name, root = base) { return files[root + name] ||= await text(root + name); }
+  const strip = html => html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '').replace(/<link\b[^>]*>/gi, '');
+  const script = (d, source) => { const node = d.createElement('script'); node.textContent = source; d.body.append(node); };
+  async function frameFor(html, width) {
+    const frame = document.createElement('iframe'); frame.style.width = width + 'px'; document.body.insertBefore(frame, document.getElementById('results'));
+    const ready = new Promise(resolve => frame.onload = resolve); frame.srcdoc = html; await ready;
+    const w = frame.contentWindow, d = w.document, storage = new Map();
+    Object.defineProperty(w, 'localStorage', {value: {getItem: key => storage.get(key) ?? null,
+      setItem: (key, value) => storage.set(key, String(value)), removeItem: key => storage.delete(key)}});
+    w.addEventListener('error', event => errors.push(event.message));
+    w.addEventListener('unhandledrejection', event => errors.push(String(event.reason)));
+    return {frame, w, d};
+  }
+  const visible = node => !!node && node.getClientRects().length > 0 && node.getBoundingClientRect().height > 0;
+  async function currentHost(phone, scope, width = phone ? 390 : 1000) {
+    const label = (phone ? 'Phone ' + width : 'Desktop') + ' ' + (scope === 'all' ? 'Starred' : 'Rounds');
+    const styles = await read(phone ? 'm.css' : 'sessions.css') + '\n' + await read('v2-widgets.css', v2) +
+      (phone ? '\n' + await read('glare.css') : '');
+    let html = strip(await read(phone ? 'm.html' : 'sessions.html')).replace('</head>', '<style>' + styles + '</style></head>');
+    if (!phone) html = html.replace('<html lang="en">', '<html lang="en" class="rounds-on hide-sidebar hide-conversation">')
+      .replace('<body>', '<body class="embedded">');
+    const h = await frameFor(html, width), {frame, w, d} = h;
+    let pane;
+    try {
+      if (phone) d.getElementById('m-rounds').hidden = false;
+      script(d, await read('v2-marks-client.js', v2)); script(d, await read('v2-rounds-pane.js', v2));
+      const sid = 'ses_tag_close_fixture', defs = [{tag_id: 'fixture01', name: 'Fixture tag', color: 'blue'}], posts = [];
+      const items = [1, 2].map(n => ({subject: 'turn:' + sid + '@message-' + n, session_id: sid, session_name: 'Fixture Manager',
+        role: 'assistant', runtime: 'opencode', seq: n, ts: 1797340000000 + n, excerpt: 'Invented turn ' + n + '.',
+        tags: [], starred: scope === 'all', read: true}));
+      const client = w.opcV2Marks.createMarksClient({doc: d, fetchImpl: async (url, init = {}) => {
+        if (init.method === 'POST') {
+          const payload = JSON.parse(init.body); posts.push(payload);
+          const item = items.find(row => row.subject === payload.subject);
+          if (payload.kind === 'tag' && item) item.tags = payload.action === 'set' ? [payload.value] : [];
+          return new w.Response(JSON.stringify({ok: true}));
+        }
+        return new w.Response(JSON.stringify({ok: true, scope, session_id: sid, rev: posts.length + 1,
+          unread_count: 0, tag_defs: defs, items}));
+      }});
+      pane = w.opcV2Rounds.mountV2Rounds(d.getElementById(phone ? 'm-rounds-host' : 'v2-rounds-host'),
+        {marksClient: client, sessionId: sid, defaultScope: scope});
+      await until(() => d.querySelectorAll('button[title="Tag turn"]').length === 2, label + ' rows');
+      const icon = n => d.querySelectorAll('button[title="Tag turn"]')[n], pop = () => d.querySelector('.v2-tag-popover');
+      const closed = () => pop().hidden && !visible(pop()) && w.getComputedStyle(pop()).display === 'none';
+      const open = async () => {
+        await tap(frame, icon(1));
+        check(label + ': its tag button opens the editor', !pop().hidden && visible(pop()));
+      };
+      await open();
+      await tap(frame, pop().querySelector('button[title="Close"]'));
+      observations.push({host: label, action: 'Close', hidden: pop().hidden, display: w.getComputedStyle(pop()).display});
+      check(label + ': Close hides the editor in state and on screen', closed(), observations.at(-1));
+      await open();
+      await tap(frame, pop().querySelector('input'));
+      const opener = icon(1), top = d.scrollingElement.scrollTop;
+      await escape();
+      check(label + ': Escape closes and restores focus to the opener without scrolling',
+        closed() && d.activeElement === opener && d.scrollingElement.scrollTop === top);
+      await open(); await tap(frame, icon(1));
+      check(label + ': a second press on the same entry closes it', closed());
+      await open();
+      // The other entry is above the current opener, outside the editor placed below it.
+      await tap(frame, icon(0));
+      check(label + ': another entry keeps one editor open', !pop().hidden && visible(pop()) && d.querySelectorAll('.v2-tag-popover').length === 1);
+      await tap(frame, pop().querySelector('.v2-tag-pop-row'));
+      await until(() => posts.length === 1, label + ' immediate tag write');
+      check(label + ': the other entry receives its immediate tag command',
+        posts[0].subject === items[0].subject && posts[0].kind === 'tag' && posts[0].action === 'set' &&
+        posts[0].value === defs[0].tag_id && !pop().hidden, posts[0]);
+      await until(() => pop().querySelector('.v2-tag-pop-row.assigned'), label + ' assigned tag');
+      await tap(frame, pop().querySelector('.v2-tag-pop-row'));
+      await until(() => posts.length === 2, label + ' immediate tag removal');
+      check(label + ': tag removal stays immediate and closing writes no mark',
+        posts[1].subject === items[0].subject && posts[1].kind === 'tag' && posts[1].action === 'clear' && posts.length === 2);
+      await tap(frame, pop().querySelector('button[title="Close"]'));
+      check(label + ': the edited panel still closes', closed() && posts.length === 2);
+    } finally { pane?.destroy(); frame.remove(); }
+  }
+  async function savedView(phone, metadata) {
+    const label = (phone ? 'Phone' : 'Desktop') + ' legacy View Saved';
+    const frame = document.createElement('iframe'); frame.id = phone ? 'm-glimpse-frame' : 'desktop-view-frame';
+    frame.style.width = (phone ? 390 : 900) + 'px'; document.body.insertBefore(frame, document.getElementById('results'));
+    const savedKey = 'view:node:ap:FIXTURE', rootKey = 'node:ap:FIXTURE';
+    const saved = {[savedKey]: {entries: [{id: 0, root: true, handle: '[ap:FIXTURE]', how: 'node',
+      name: 'Fixture saved view', description: 'Invented saved view', metadataVersion: 1, from: 'outside'}],
+      cursor: 0, note: '', device: 'desktop', saved: 1}};
+    window.tagCloseView = {metadata, saved, requests: [], errors};
+    const mock = `
+      const fx = parent.tagCloseView, mem = new Map();
+      window.opcAppMetadata = {get: () => fx.metadata, ready: async () => fx.metadata, ...fx.metadata};
+      Object.defineProperty(window, 'localStorage', {value: {getItem: k => mem.get(k) ?? null,
+        setItem: (k, v) => mem.set(k, String(v)), removeItem: k => mem.delete(k)}});
+      window.fetch = async (url, init = {}) => {
+        const u = new URL(String(url), parent.location.href), method = init.method || 'GET'; fx.requests.push([u.pathname, method]);
+        let data;
+        if (u.pathname === '/api/glimpse/catalog') data = {schemaVersion: 1, docks: [], groups: [], errors: []};
+        else if (u.pathname === '/api/marks/view-roots') data = {schemaVersion: 1, kind: 'view-roots', revision: '1', entries: {}};
+        else if (u.pathname === '/api/marks/view-saved') data = {schemaVersion: 1, kind: 'view-saved', revision: '1', entries: fx.saved};
+        else if (u.pathname === '/api/marks/item-tags') data = {schemaVersion: 1, kind: 'item-tags', revision: '1',
+          entries: {'tag:fixture01': {name: 'Fixture tag', color: 'blue', created: 1}}};
+        else throw Error('No live transport: ' + u.pathname);
+        if (method !== 'GET') throw Error('Unexpected View write: ' + u.pathname);
+        return new Response(JSON.stringify(data));
+      };
+      addEventListener('error', e => fx.errors.push(e.error?.stack || e.message));
+      addEventListener('unhandledrejection', e => fx.errors.push(String(e.reason)));
+    `;
+    let html = await read('glimpse.html');
+    html = html.replace(/(src|href)="\/([^"]+\.(?:js|css))"/g,
+      (_, attr, file) => attr + '="' + (file.startsWith('nexus-md/') ? '/' : base) + file + '"')
+      .replace('<head>', '<head><script>' + mock.replace(/<\/script/gi, '<\\/script') + '<' + '/script>');
+    try {
+      const ready = new Promise(resolve => frame.onload = resolve); frame.srcdoc = html; await ready;
+      const w = frame.contentWindow, d = w.document;
+      await until(() => w.opcGlimpseView?.history() && w.opcMarks?.kind('view-saved').available, label + ' ready');
+      w.opcGlimpseView.history().openRoots('saved');
+      await until(() => w.opcItemTags?.usable() && d.querySelector('[data-key="' + rootKey + '"] .opc-tags-entry-more'), label + ' card');
+      const more = () => d.querySelector('[data-key="' + rootKey + '"] .opc-tags-entry-more');
+      const panel = () => d.querySelector('.opc-tags-panel');
+      const open = async () => {
+        await tap(frame, more());
+        await tap(frame, d.querySelector('.opc-tags-entry-menu:popover-open .opc-tags-entry-action'));
+        check(label + ': its Saved card opens the unchanged shared editor', panel()?.matches(':popover-open') && visible(panel()));
+      };
+      await open(); await tap(frame, panel().querySelector('.opc-tags-panel-close'));
+      check(label + ': Close still hides the editor', !panel().matches(':popover-open') && !visible(panel()));
+      await open(); await tap(frame, panel().querySelector('.opc-tags-new-name')); await escape();
+      check(label + ': Escape still closes and restores focus', !panel().matches(':popover-open') && !visible(panel()) && d.activeElement === more());
+      check(label + ': closing neither renders a view nor writes a mark', window.tagCloseView.requests.every(([, method]) => method === 'GET'));
+    } catch (error) {
+      const w = frame.contentWindow, d = w.document;
+      error.stack += '\nView fixture state: ' + JSON.stringify({requests: window.tagCloseView.requests,
+        tagsUsable: w.opcItemTags?.usable(), cards: d.getElementById('g-roots-list')?.innerHTML,
+        status: d.getElementById('g-roots-status')?.textContent});
+      throw error;
+    } finally { frame.remove(); delete window.tagCloseView; }
+  }
+  try {
+    const metadata = await (await fetch('v2-tag-close-metadata.json')).json();
+    if (new URLSearchParams(location.search).get('only') !== 'saved') {
+      for (const scope of ['conversation', 'all']) await scenario('Desktop ' + scope, () => currentHost(false, scope));
+      for (const width of [375, 390]) await scenario('Phone ' + width, () => currentHost(true, 'conversation', width));
+    }
+    for (const phone of [false, true]) await scenario('Legacy Saved ' + (phone ? 'phone' : 'desktop'), () => savedView(phone, metadata));
+    // The unchanged legacy editor passes pointerenter's event as cancelHover's optional owner.
+    // Retain that pre-existing exception explicitly; only that exact old handler is excluded here.
+    const unexpected = errors.filter(error => {
+      if (error.includes("Cannot read properties of undefined (reading 'ownerDocument')") &&
+          /HTMLDivElement\.cancelHover .*\/transcription-pane\/static\/item-tags\.js:418:30/.test(error)) {
+        knownLegacyErrors.push(error); return false;
+      }
+      return true;
+    });
+    check('No unexpected page errors or live requests occurred', unexpected.length === 0, unexpected);
+  } catch (error) { checks.push({name: 'Fixture completion', passed: false, detail: String(error.stack || error)}); }
+  const result = {passed: checks.filter(row => row.passed).length, failed: checks.filter(row => !row.passed).length,
+    checks, observations, knownLegacyErrors,
+    limitations: 'Isolated headless Chrome with actual desktop and phone markup, real shared modules and inert transport. Trusted mouse and Escape input. The unchanged legacy cancelHover pointerenter exception is retained separately. Phone-width Chrome is not physical iPhone or WebKit acceptance.'};
+  document.getElementById('results').textContent = JSON.stringify(result, null, 2);
+  document.body.dataset.testPassed = String(result.failed === 0);
+})();
+</script>

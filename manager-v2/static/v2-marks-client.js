@@ -1,5 +1,5 @@
 /* Manager App v2 shared in-memory browser client over /api/v2/{marks,rounds,managers,notes,decisions}.
- * Loaded directly by desktop sessions.html, standalone :9912 index.html, and (in Track 2) phone /m.
+ * Loaded directly by desktop sessions.html, /v2/ index.html, and phone /m.
  * Replaces cross-iframe postMessage sync between conversation and rounds with direct in-memory subscribers.
  */
 (() => {
@@ -19,10 +19,11 @@
       /\b(agy-native:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i,
     ]) {
       const m = re.exec(text);
-      if (m) return m[1].startsWith('ses_') ? m[1] : m[1].toLowerCase();
+      // Syntax-only casing normalization: OpenCode ses_ ids are case-sensitive; hex ids lowercase.
+      if (m) return /^ses_/.test(m[1]) ? m[1] : m[1].toLowerCase();
     }
     const bare = UUID_RE.exec(text);
-    return bare ? 'cc-' + bare[0].toLowerCase() : null;
+    return bare ? bare[0].toLowerCase() : null;
   }
 
   function stripNoteHeader(raw) {
@@ -49,7 +50,7 @@
     if (typeof globalThis.opcMessageMarkdown?.deskMessageEntries === 'function') {
       return globalThis.opcMessageMarkdown.deskMessageEntries(source);
     }
-    // Pure stamp parser fallback for standalone :9912 (matches message-markdown.js grammar).
+    // Pure stamp parser fallback when message-markdown.js is not loaded.
     const entries = [];
     const seen = new Set();
     const add = (id, body, fallback = {}) => {
@@ -149,6 +150,16 @@
     return span;
   }
 
+  function formatModelLabel(model, engineOrRuntime) {
+    const text = String(model || '').trim();
+    if (!text) return '';
+    const eng = String(engineOrRuntime || '').toLowerCase();
+    if ((eng === 'antigravity' || eng === 'neon') && !/confirmed at setup/i.test(text)) {
+      return `${text} (confirmed at setup)`;
+    }
+    return text;
+  }
+
   function renderTagPills(doc, container, tagIds, tagDefsById) {
     if (!container) return;
     container.replaceChildren();
@@ -171,7 +182,7 @@
   //   id=opc-v2@createMarksClient,
   //   slice_labels=opc-v2,opc-v2-conversation,opc-v2-rounds,opc-marks,
   //   kind=ast,
-  //   comment=Single in-memory browser client over /api/v2/{marks,rounds,managers,notes,decisions} with subscriber fan-out (replacing cross-iframe postMessage sync between conversation and rounds), accurate received/status error classification for structured note retries, shared floating tag-picker popover, shared standalone inline note editor, and HTTP 503 availability tracking with zero blind mutations.,
+  //   comment=Single in-memory browser client over /api/v2/{marks,rounds,managers,notes,decisions} reading fresh per request with zero client-side caches, subscriber fan-out, loud error propagation, Neon confirmed-at-setup model labelling, shared floating tag-picker popover with Escape focus return to its opener, shared standalone inline note editor, and HTTP 503 availability tracking.,
   // ]
   function createMarksClient({ baseUrl = '', fetchImpl = null, doc = typeof document !== 'undefined' ? document : null, onExternalNotify = null } = {}) {
     const doFetch = fetchImpl || ((...args) => globalThis.fetch(...args));
@@ -181,12 +192,10 @@
     let tagDefsById = new Map();
     let roundReadsSince = null;
     let recentManagers = [];
-    let managersFetchedAt = 0;
     let unavailable = false;
     let unavailableMessage = '';
     const sessionMarksBySid = new Map();
     const turnMarksBySid = new Map();
-    const decisionCache = new Map();
     const listeners = new Set();
 
     let popoverEl = null;
@@ -278,12 +287,8 @@
       return data;
     }
 
-    async function fetchManagers(force = false) {
-      if (!force && managersFetchedAt && (Date.now() - managersFetchedAt) < 5000 && recentManagers.length) {
-        return { ok: true, available: true, managers: recentManagers };
-      }
+    async function fetchManagers() {
       const data = await fetchJson('/api/v2/managers');
-      managersFetchedAt = Date.now();
       if (Array.isArray(data.managers)) {
         recentManagers = data.managers;
         emit({ type: 'managers', managers: recentManagers, data });
@@ -305,12 +310,9 @@
       return fetchJson(`/api/v2/notes/${encodeURIComponent(subjectKind)}/${encodedId}?include_captured=1&include_parts=1`);
     }
 
-    async function fetchDecision(rulingId, { force = false } = {}) {
+    async function fetchDecision(rulingId) {
       const clean = String(rulingId || '').trim().toUpperCase();
-      if (!force && decisionCache.has(clean)) return decisionCache.get(clean);
-      const data = await fetchJson(`/api/v2/decisions/${encodeURIComponent(clean)}`);
-      decisionCache.set(clean, data);
-      return data;
+      return fetchJson(`/api/v2/decisions/${encodeURIComponent(clean)}`);
     }
 
     async function postMark(payload) {
@@ -349,7 +351,13 @@
         try { onExternalNotify({ type: 'marks', payload, result: data, sessionId: sid }); } catch (_) {}
       }
       if (payload && payload.kind === 'name') {
-        void fetchManagers(true).catch(() => {});
+        void fetchManagers().catch(err => {
+          emit({
+            type: 'managers_error',
+            error: err,
+            message: 'Managers refresh failed: ' + (err?.message || String(err)),
+          });
+        });
       }
       return data;
     }
@@ -430,7 +438,9 @@
         });
         doc.addEventListener('keydown', e => {
           if (e.key === 'Escape' && popoverEl && !popoverEl.hidden) {
+            const anchorEl = popoverTarget?.anchorEl;
             closeTagPopover();
+            anchorEl?.focus({ preventScroll: true });
           }
         });
       }
@@ -672,6 +682,7 @@
     fmtClock,
     fmtMeasuredAt,
     runtimeBadge,
+    formatModelLabel,
     renderTagPills,
     UNAVAIL_MSG,
   });
