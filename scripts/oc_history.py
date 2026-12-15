@@ -1740,22 +1740,43 @@ def capture_summary(result):
 #   id=opc-history@sweep_summary,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Project the existing bounded diagnostic counts and failure samples without mutating full sweep evidence or exit truth; no plan, host inventory or growing success payload reaches stdout.,
+#   comment=Project the existing bounded diagnostic counts and failure samples plus F2 purge counts without mutating full sweep evidence or exit truth; no growing success payload reaches stdout.,
 # ]
 def sweep_summary(result):
     exports = result['exports']
-    return {**capture_summary(result), 'exports': {
+    summary = {**capture_summary(result), 'exports': {
         'exported': len(exports['exported']),
         'failures': _summary_failures(exports['failures']),
         'failures_count': len(exports['failures'])}}
+    purge = result.get('purge')
+    if isinstance(purge, dict):
+        summary['purge'] = {
+            'recovered': len(purge.get('recovered', ())),
+            'purged': len(purge.get('purged', ())),
+            'withdrawn': len(purge.get('withdrawn', ())),
+            'plan_returned': len(purge.get('plan_returned', ())),
+            'planned': len(purge.get('planned', ())),
+            'held': len(purge.get('held', ())),
+            'notice_key': purge.get('notice_key'),
+            'failures': _summary_failures(purge.get('failures', ())),
+            'failures_count': len(purge.get('failures', ())),
+        }
+    return summary
 
 
 def _write_trim_status(con, settings, result=None, *, error=None):
     result = {} if result is None else result
+    purge = result.get('purge') if isinstance(result.get('purge'), dict) else {}
+    trimmed = len(purge.get('purged', ())) + len(purge.get('recovered', ()))
+    held_pairs = purge.get('held', ())
+    held_dict = {t: r for t, r in held_pairs} if held_pairs else {}
+    purge_failures = purge.get('failures', ())
     value = {'at': datetime.now(timezone.utc).isoformat(),
              'last_sweep_at': meta_get(con, 'last_sweep_at'),
-             'last_trim_at': None, 'trimmed': 0, 'held': {}, 'failed': result.get('failed'),
-             'ok': error is None and result.get('failed') == 0 and not result.get('unresolved'),
+             'last_trim_at': now_ms() if trimmed > 0 else meta_get(con, 'last_trim_at'),
+             'trimmed': trimmed, 'held': held_dict, 'failed': result.get('failed'),
+             'ok': (error is None and result.get('failed') == 0
+                    and not result.get('unresolved') and not purge_failures),
              'error': str(error) if error is not None else None,
              'unresolved': result.get('unresolved')}
     folder = Path(settings.archive_path).parent
@@ -1774,23 +1795,50 @@ def _write_trim_status(con, settings, result=None, *, error=None):
 
 # @beacon[
 #   id=opc-history@sweep,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Scheduled sweep waits only in kernel flock, then captures Selection() and publishes fail-closed period images; no live deletion, host action, seal mirror, notice or age sweep is reachable.,
+#   comment=Scheduled sweep takes history_lock(blocking=True) strictly for attested oc-history-sweep.service (blocking=False otherwise), captures Selection(), publishes fail-closed period images, and runs F2 3-step history_trim.sweep_purges under the held lock.,
 # ]
-def sweep(con, settings=None, *, sources=None, room=None, engine_store=None):
+def sweep(con, settings=None, *, sources=None, room=None, engine_store=None, blocking=None,
+          env=None, opencode=None, antigravity_root=None, proc_root=None,
+          claude_sessions_dir=None, tmp_root=None, boot_id_path=None, cgroup_root=None):
+    import history_trim
+
     settings = oc_history_settings.load() if settings is None else settings
+    eff_blocking = history_trim.is_attested_sweep_unit(env=env) if blocking is None else bool(blocking)
     result = None
-    with history_lock(settings, 'sweep', blocking=True):
+    with history_lock(settings, 'sweep', blocking=eff_blocking):
         try:
             extra = {'engine_store': engine_store} if engine_store is not None else {}
             result = archive(
                 con, Selection(), sources=sources, room=room, settings=settings,
                 recorded_by='job:oc-history-sweep', **extra)
             result['exports'] = export_archive(con, settings)
-            result['state'] = 'failed' if result['failed'] or result['exports']['failures'] else (
-                'partial' if result['unresolved'] else 'ok')
+            purge_res = history_trim.sweep_purges(
+                con=con,
+                settings=settings,
+                sources=sources,
+                room=room,
+                store=engine_store,
+                opencode=opencode,
+                antigravity_root=antigravity_root,
+                proc_root=proc_root,
+                claude_sessions_dir=claude_sessions_dir,
+                tmp_root=tmp_root,
+                boot_id_path=boot_id_path,
+                cgroup_root=cgroup_root,
+                env=env,
+                _lock_held=True,
+            )
+            result['purge'] = purge_res
+            result['state'] = (
+                'failed'
+                if (result['failed'] or result['exports']['failures'] or purge_res['failures'])
+                else ('partial' if result['unresolved'] else 'ok')
+            )
             _run_receipt(con, 'sweep', result)
+            if purge_res['purged'] or purge_res['recovered']:
+                meta_set(con, 'last_trim_at', now_ms())
             _write_trim_status(con, settings, result)
             return result
         except BaseException as error:
@@ -2683,8 +2731,15 @@ def parser():
     prune.add_argument('--dry-run', action='store_true')
     prune.add_argument('--key')
     purge = verbs.add_parser('purge')
-    purge.add_argument('--key', required=True)
-    purge.add_argument('--path', nargs='+')
+    purge.add_argument('--key')
+    purge.add_argument('--batch')
+    purge.add_argument('--replan', action='store_true')
+    purge.add_argument('--list', nargs='?', const=True, default=False)
+    purge.add_argument('--foreign', action='store_true')
+    purge.add_argument('--engine')
+    purge.add_argument('--path', action='append', nargs='+')
+    purge.add_argument('--transcript-path')
+    purge.add_argument('--no-transcript', action='store_true')
     purge.add_argument('--apply', action='store_true')
     facts = verbs.add_parser('facts')
     facts.add_argument('--backfill', action='store_true', required=True)
@@ -2697,29 +2752,82 @@ def parser():
 
 # @beacon[
 #   id=opc-history@main,
-#   slice_labels=opc-history,
+#   slice_labels=opc-history,opc-trim,
 #   kind=ast,
-#   comment=Dispatch rebuilt History verbs; prune and purge delegate before settings are read so every live deletion reaches the named pending-design refusal, capture uses native bytes plus Room, and older-original restore never reactivates the host.,
+#   comment=Dispatch rebuilt F2 History verbs: purge (--key, --batch, --replan, --list, --foreign --list, --path, --transcript-path, --no-transcript, --apply), restore (I-3 attested, purges->restored), capture, sweep (3-step F2), export, compact-month, and verify.,
 # ]
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
         if args.verb == 'install-capture':
             return history_capture_units.install_capture_units(dry_run=args.dry_run)
-        if args.verb in ('prune', 'purge'):
-            import history_trim
-            dry = args.dry_run if args.verb == 'prune' else not args.apply
-            result = (history_trim.trim_one(args.key, dry_run=dry)
-                      if args.key is not None else history_trim.run(dry_run=dry))
-            print(compact(result))
-            return int(bool(result['failures']))
         settings = oc_history_settings.load()
+        if args.verb == 'prune':
+            import history_trim
+            if args.key is not None:
+                result = history_trim.trim_one(
+                    args.key, settings=settings, dry_run=args.dry_run, require_caller=not args.dry_run)
+            else:
+                result = history_trim.run(settings=settings, dry_run=args.dry_run)
+            print(compact(result))
+            return int(bool(result.get('failures')) or (not args.dry_run and bool(result.get('skipped'))))
+        if args.verb == 'purge':
+            import history_trim
+            flat_paths = [p for group in (args.path or ()) for p in group] or None
+            if args.foreign and args.list:
+                eng = args.list if isinstance(args.list, str) else args.engine
+                if not eng:
+                    raise ValueError('purge --foreign --list requires an engine (claude|opencode|antigravity)')
+                result = history_trim.list_foreign(eng)
+                print(compact(result))
+                return 0
+            if args.list:
+                result = history_trim.list_purges()
+                print(compact(result))
+                return 0
+            if args.replan:
+                if not args.key:
+                    raise ValueError('purge --replan requires --key <target>')
+                result = history_trim.replan_purge(args.key, require_caller=True)
+                print(compact(result))
+                return 0 if result.get('ok') else 1
+            if args.batch:
+                if not args.apply:
+                    raise ValueError('purge --batch requires --apply')
+                result = history_trim.purge_batch(
+                    args.batch,
+                    settings=settings,
+                    paths=flat_paths,
+                    transcript_path=args.transcript_path,
+                    no_transcript=args.no_transcript,
+                    require_caller=True,
+                )
+                print(compact(result))
+                return 0 if result.get('ok') else 1
+            if args.key:
+                if args.apply:
+                    result = history_trim.purge_one(
+                        args.key,
+                        settings=settings,
+                        paths=flat_paths,
+                        transcript_path=args.transcript_path,
+                        no_transcript=args.no_transcript,
+                        require_caller=True,
+                    )
+                    print(compact(result))
+                    return 0 if result.get('ok') else 1
+                result = history_trim.trim_one(args.key, settings=settings, dry_run=True)
+                print(compact(result))
+                return int(bool(result.get('failures')))
+            result = history_trim.list_purges()
+            print(compact(result))
+            return 0
         if args.verb == 'status':
             print(compact({**status(settings), 'capture_timer': history_capture_units.timer_status()}))
             return 0
         if args.verb == 'restore':
             import history_trim
-            result = history_trim.restore(args.key, settings=settings)
+            result = history_trim.restore_purged(args.key, settings=settings, require_caller=True)
             _print_restore(result)
             return int(bool(result['exports']['failures']) or any(
                 item['outcome'] not in ('restored', 'already-restored') for item in result['conversations']))
@@ -2742,7 +2850,12 @@ def main(argv=None):
             elif args.verb == 'sweep':
                 result = sweep(con, settings)
                 print(compact(sweep_summary(result)))
-                return int(bool(result['failed'] or result['unresolved'] or result['exports']['failures']))
+                return int(bool(
+                    result['failed']
+                    or result['unresolved']
+                    or result['exports']['failures']
+                    or result.get('purge', {}).get('failures')
+                ))
             elif args.verb == 'export':
                 result = export_archive(con, settings, month=args.month)
             elif args.verb == 'facts':
@@ -2774,6 +2887,11 @@ def main(argv=None):
     except (HistoryBusy, OSError, ValueError, RuntimeError, sqlite3.Error) as error:
         print('oc.sh history: ' + str(error), file=sys.stderr)
         return 1
+    except Exception as error:
+        if type(error).__name__ in ('StateRefused', 'IdentityRefused'):
+            print('oc.sh history: ' + str(error), file=sys.stderr)
+            return 1
+        raise
 
 
 if __name__ == '__main__':

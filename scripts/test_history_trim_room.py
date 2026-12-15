@@ -341,14 +341,14 @@ def test_clause5_three_program_answers_bare_none_holds(tmp_path):
         report = H.plan(con=con, settings=settings, sources=sources, room=room, verified=verify,
                         opencode_sessions=lambda: [])
         by_key = {row['key']: row for row in report['sessions']}
-        assert report['eligible'] == ['opencode:ses_aaa', 'opencode:ses_bbb']
+        assert report['eligible'] == ['opencode:ses_aaa', 'opencode:ses_bbb', 'opencode:ses_iii']
         assert by_key['opencode:ses_aaa']['eligible'] is True
         assert by_key['opencode:ses_aaa']['program_scope'] == ['program', '[ap:PROG01]']
         assert by_key['opencode:ses_bbb']['eligible'] is True
+        assert by_key['opencode:ses_iii']['eligible'] is True
         for held, rule in (('opencode:ses_ccc', 'program'), ('opencode:ses_ddd', 'program'),
                            ('opencode:ses_eee', 'program'), ('opencode:ses_fff', 'program'),
                            ('opencode:ses_ggg', 'program'), ('opencode:ses_hhh', 'program'),
-                           ('opencode:ses_iii', 'freestanding_pending'),
                            ('opencode:ses_jjj', 'program'), ('opencode:ses_kkk', 'marked'),
                            ('opencode:ses_lll', 'marked')):
             assert by_key[held]['eligible'] is False, held
@@ -357,8 +357,6 @@ def test_clause5_three_program_answers_bare_none_holds(tmp_path):
         assert 'owes_work is not known' in by_key['opencode:ses_ddd']['reason']
         assert 'stop_kind' in by_key['opencode:ses_eee']['reason']
         assert 'not recorded' in by_key['opencode:ses_fff']['reason']
-        assert 'pending' in by_key['opencode:ses_iii']['reason']
-        assert 'F2' in by_key['opencode:ses_iii']['reason']
         assert 'session is kept' in by_key['opencode:ses_kkk']['reason']
         assert 'program is starred' in by_key['opencode:ses_lll']['reason']
         # Program groups follow Room facts, never archive attribution columns.
@@ -511,10 +509,9 @@ def test_unknown_or_holding_facts_cannot_become_eligible(tmp_path, changes):
 
 def test_antigravity_purge_only_writes_no_original_and_waits_for_unit7_reduced_history_fact(tmp_path):
     source = Path(H.__file__).read_text(encoding='utf-8')
-    assert 'tarfile' not in source
-    assert '_publish_original' not in source
     assert '_write_originals' not in source
     assert 'antigravity-agy-' not in source
+    assert 'trim_pending_design_rev' not in source
     settings = _settings(tmp_path)
     projects = tmp_path / 'projects'
     con = history.open_archive(settings.archive_path)
@@ -545,19 +542,46 @@ def test_antigravity_purge_only_writes_no_original_and_waits_for_unit7_reduced_h
         admitted = {row['key']: row for row in admitted_plan['sessions']}[key]
         assert admitted['eligible'] is True
         assert admitted_plan['eligible'] == [key]
-        # Nothing writes a raw Antigravity original: no original exists now or after any live attempt.
+        # Nothing writes a raw Antigravity original: no original exists now or after a live F2 sweep.
         originals = Path(settings.originals_dir)
         assert not originals.exists() or not any(originals.rglob('*'))
-        calls_before = len(room.trim_calls)
-        live = H.run(con=con, settings=settings, dry_run=False, print_report=False)
-        assert live['deleted'] == []
-        assert live['originals'] == []
-        assert live['failures'] and live['failures'][0]['code'] == 'trim_pending_design_rev'
-        single = H.trim_one(key, settings=settings, dry_run=False, print_report=False)
-        assert single['deleted'] == []
-        assert single['failures'] and single['failures'][0]['code'] == 'trim_pending_design_rev'
-        assert len(room.trim_calls) == calls_before
-        assert not originals.exists() or not any(originals.rglob('antigravity-agy-*.tar.gz'))
+        from engine.mark import schema as mark_schema
+        from engine.purge import ensure as ensure_purge
+        from engine.room import Room as RealRoom
+        from engine.state import schema as state_schema
+        from engine.store import Store
+
+        store = Store.memory()
+        try:
+            state_schema.ensure(store)
+            mark_schema.ensure(store)
+            ensure_purge(store)
+            with store.write(('purge', 'state')) as tx:
+                tx.execute(
+                    "INSERT INTO sessions ("
+                    "id, engine, role, generation, holds_seat, covered_seq, started_at, "
+                    "close_requested_at, program_kind, engine_session_id, transcript_path, "
+                    "boot_id, drained_generation, close_on_done"
+                    ") VALUES (?, 'antigravity', 'worker', 1, 0, 0, 100.0, 200.0, 'freestanding', NULL, NULL, 'prior-boot', 1, 0)",
+                    (ident,),
+                )
+                tx.execute(
+                    "INSERT INTO purges (target, engine, engine_session_id, state, plan_count) "
+                    "VALUES (?, 'antigravity', NULL, 'pending', 0)",
+                    (ident,),
+                )
+            real_room = RealRoom.over(store)
+            live = H.run(con=con, settings=settings, dry_run=False, print_report=False, room=real_room, store=store)
+            assert live['deleted'] == []
+            assert live['originals'] == []
+            assert ('agy-' + _uuid(7), 'engine_session_id_not_recorded') in live['waiting']
+            single = H.trim_one(key, con=con, settings=settings, dry_run=False, print_report=False,
+                                room=real_room, store=store)
+            assert single['deleted'] == []
+            assert single['purge']['reason'] == 'engine_session_id_not_recorded'
+            assert not originals.exists() or not any(originals.rglob('antigravity-agy-*.tar.gz'))
+        finally:
+            store.close()
         row = con.execute('SELECT pruned_at, restored_at FROM sessions WHERE key=?', (key,)).fetchone()
         assert row['pruned_at'] is None and row['restored_at'] is None
     finally:
@@ -596,10 +620,12 @@ def test_trim_and_restore_use_os_flock_with_zero_sleep_polls(tmp_path):
         assert not target.exists()
         row = con.execute('SELECT pruned_at, restored_at FROM sessions WHERE key=?', (key,)).fetchone()
         assert row['pruned_at'] == 555 and row['restored_at'] is None
-        # Read-only trim planning needs no maintenance lock; live trim refuses before any lock or write.
+        # Read-only trim planning needs no maintenance lock; live purge raises HistoryBusy at once.
         recorded_transcript = str(projects / 'slug' / (_uuid(21) + '.jsonl'))
         room = FakeRoom({ident: _facts(program_scope=('program', '[ap:PROG01]'), program_lifecycle='sealed',
                                        transcript_path=recorded_transcript)})
+        from engine.store import Store
+        busy_store = Store.memory()
         fd = os.open(maintenance, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -607,11 +633,11 @@ def test_trim_and_restore_use_os_flock_with_zero_sleep_polls(tmp_path):
                         sources=sources, room=room, verified=lambda key, **kwargs: (True, 'ok'),
                         opencode_sessions=lambda: [])
             assert dry['plan']['eligible'] == [key]
-            refused = H.trim_one(key, settings=settings, dry_run=False, print_report=False)
-            assert refused['failures'][0]['code'] == 'trim_pending_design_rev'
-            assert refused['deleted'] == [] and refused['originals'] == []
+            with pytest.raises(history.HistoryBusy):
+                H.trim_one(key, settings=settings, dry_run=False, print_report=False, store=busy_store)
         finally:
             os.close(fd)
+            busy_store.close()
         # Held per-session OS flock: restore raises HistoryBusy at once with zero effects.
         session_lock = Path(settings.lock_dir) / 'history-sessions' / (
             hashlib.sha256(key.encode('utf-8')).hexdigest() + '.lock')
