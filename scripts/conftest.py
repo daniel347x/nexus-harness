@@ -10,6 +10,8 @@ the files and tests in EXCLUSIVE carry the `exclusive` marker, so they run alone
 No test may open the live engine store either: every test's store is its own (OC_ENGINE_DIR, below), and a SQLite
 connection to the account's live engine.sqlite3, by any path, URI or OC_ENGINE_DIR, is refused and fails its test.
 """
+import contextlib
+from importlib.abc import MetaPathFinder
 import json
 import os
 from pathlib import Path
@@ -73,12 +75,9 @@ EXCLUSIVE = {
     "test_engine_check.py::test_accepting_connections_or_headers_is_not_a_real_answer": "a refusal within 1 s",
     "test_engine_check.py::test_real_requests_answer_in_time_with_auth_and_record_latency": "a real request's latency",
     "test_engine_deadline.py": "deadline windows (2-8 s) against a real daemon stand-in",
-    "test_engine_meta.py::test_budgets_a_pass_over_5000_cards_a_cold_and_an_indexed_program":
-        "performance budget: 0.05 s and 1 s passes over 5000 cards",
     "test_memory_cap_native.py": "real runtimes in a disposable systemd namespace",
     "test_neon_close_race.py": "real-process proof: real Neon seats on a scratch host (opt-in, marked slow)",
     "test_observer_budget_real.py": "real-process proofs; a 0.3-2.5 s cleanup window",
-    "test_oc_allocator_journal.py::test_many_attempts_have_a_small_indexed_read": "performance budget: 0.1 s",
     "test_oc_allocator_price.py::test_sweep_efficiency_and_hundred_rows_within_five_seconds":
         "performance budget: 5 s",
     "test_oc_cached_reads.py::test_a_bounded_run_returns_raises_or_times_out_without_waiting_for_the_work":
@@ -165,17 +164,101 @@ def _fail_on_live_engine_store_opens(before: int) -> None:
                     "a test opens only a store it created (OC_ENGINE_DIR or a private path)", pytrace=False)
 
 
+_ACTIVE_IMPORT_GUARDS: dict[str, list] = {}
+
+
+class _GuardingLoader:
+    """Thin loader proxy that applies active test guards immediately after real module execution."""
+
+    def __init__(self, loader, fullname: str):
+        self._loader = loader
+        self._fullname = fullname
+
+    def create_module(self, spec):
+        create = getattr(self._loader, "create_module", None)
+        return create(spec) if create is not None else None
+
+    def exec_module(self, module):
+        module.__loader__ = self._loader
+        if getattr(module, "__spec__", None) is not None:
+            module.__spec__.loader = self._loader
+        self._loader.exec_module(module)
+        for apply in list(_ACTIVE_IMPORT_GUARDS.get(self._fullname, ())):
+            apply(module)
+
+    def __getattr__(self, name):
+        return getattr(self._loader, name)
+
+
+class _ModuleImportGuard(MetaPathFinder):
+    """sys.meta_path finder that wraps only modules with active per-test import guards."""
+
+    def find_spec(self, fullname, path, target=None):
+        if not _ACTIVE_IMPORT_GUARDS.get(fullname):
+            return None
+        for finder in list(sys.meta_path):
+            if isinstance(finder, _ModuleImportGuard):
+                continue
+            find_spec = getattr(finder, "find_spec", None)
+            if find_spec is None:
+                continue
+            spec = find_spec(fullname, path, target)
+            if spec is not None:
+                if spec.loader is not None and hasattr(spec.loader, "exec_module"):
+                    spec.loader = _GuardingLoader(spec.loader, fullname)
+                return spec
+        return None
+
+
+def _install_module_import_guard() -> None:
+    """Ensure exactly one _ModuleImportGuard sits at sys.meta_path[0]."""
+    if sys.meta_path and isinstance(sys.meta_path[0], _ModuleImportGuard):
+        if not any(isinstance(finder, _ModuleImportGuard) for finder in sys.meta_path[1:]):
+            return
+    existing = next((finder for finder in sys.meta_path if isinstance(finder, _ModuleImportGuard)), None)
+    sys.meta_path[:] = [finder for finder in sys.meta_path if not isinstance(finder, _ModuleImportGuard)]
+    sys.meta_path.insert(0, existing or _ModuleImportGuard())
+
+
+# @beacon[
+#   id=oc-conftest@_guard_module_on_import,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Per-test context manager registering an attribute-patch callback in _ACTIVE_IMPORT_GUARDS for fullname: installs _ModuleImportGuard at sys.meta_path[0], applies immediately inside try when fullname is already in sys.modules or via _GuardingLoader.exec_module before import/from-import/reload returns with zero error suppression, and unregisters by identity in finally even if immediate apply raises.,
+# ]
+@contextlib.contextmanager
+def _guard_module_on_import(fullname: str, apply):
+    """Apply ``apply(mod)`` immediately if ``fullname`` is loaded, and on any subsequent import or reload in scope."""
+    _install_module_import_guard()
+    _ACTIVE_IMPORT_GUARDS.setdefault(fullname, []).append(apply)
+    try:
+        mod = sys.modules.get(fullname)
+        if mod is not None:
+            apply(mod)
+        yield
+    finally:
+        callbacks = _ACTIVE_IMPORT_GUARDS.get(fullname)
+        if callbacks is not None:
+            for index in range(len(callbacks) - 1, -1, -1):
+                if callbacks[index] is apply:
+                    del callbacks[index]
+                    break
+            if not callbacks:
+                _ACTIVE_IMPORT_GUARDS.pop(fullname, None)
+
+
 # @beacon[
 #   id=oc-conftest@pytest_configure,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Pytest configuration entry point: installs the irremovable sqlite3.connect live-engine-store audit hook once via _install_live_engine_store_guard against engine.store._canonical_live_path(), registers the exclusive and slow markers, and isolates each pytest-xdist worker's TMPDIR and tempfile.tempdir beneath the runner's temp root.,
+#   comment=Pytest configuration entry point: installs the irremovable sqlite3.connect live-engine-store audit hook once via _install_live_engine_store_guard against engine.store._canonical_live_path() and installs _ModuleImportGuard at sys.meta_path[0] via _install_module_import_guard, registers the exclusive and slow markers, and isolates each pytest-xdist worker's TMPDIR and tempfile.tempdir beneath the runner's temp root.,
 # ]
 def pytest_configure(config):
     """Register the `exclusive` marker; give each xdist worker its own TMPDIR beneath the runner's private one, so a
     fixed name under tempfile.gettempdir() (a lock, a staged file) is never shared between workers. Install the live
-    engine store guard."""
+    engine store guard and the bounded on-import guard."""
     _install_live_engine_store_guard()
+    _install_module_import_guard()
     config.addinivalue_line("markers", "exclusive: runs alone after the parallel pass of run_tests.sh --parallel N")
     config.addinivalue_line("markers", "slow: a long real-runtime proof, opt-in by its own environment switch; "
                                        "`-m 'not slow'` leaves it out")
@@ -207,17 +290,24 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.exclusive)
 
 
+def _inert_card_done(program):
+    return None
+
+
 # @beacon[
 #   id=oc-conftest@_no_live_card_queue_child,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Autouse detached-spawn guard: eagerly imports oc_allocator_queue (transitively importing oc_common, oc_view, oc_claude_view, and oc_posture) and replaces card_done with a no-op so quick-card writes never spawn detached oc.sh allocator_queue remove children.,
+#   comment=Autouse detached-spawn guard: registers _guard_module_on_import("oc_allocator_queue", ...) to replace card_done with _inert_card_done on import or reload so quick-card writes never spawn detached oc.sh allocator_queue remove children without eagerly importing oc_allocator_queue.,
 # ]
 @pytest.fixture(autouse=True)
 def _no_live_card_queue_child(monkeypatch):
     """A done card must never start the real detached queue writer from an offline test."""
-    import oc_allocator_queue
-    monkeypatch.setattr(oc_allocator_queue, "card_done", lambda program: None)
+    with _guard_module_on_import(
+        "oc_allocator_queue",
+        lambda mod: monkeypatch.setattr(mod, "card_done", _inert_card_done),
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -294,22 +384,25 @@ def _no_live_doorbell_registry(tmp_path, monkeypatch):
 #   id=oc-conftest@_private_standing_agent_state,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Autouse standing-agent state isolation: eagerly imports oc_allocator_agent and oc_inbox_agent and redirects both modules' STATE_DIR paths into per-test tmp_path subdirectories.,
+#   comment=Autouse standing-agent state isolation: eagerly imports oc_allocator_agent to redirect its STATE_DIR into tmp_path/allocator-agent and registers _guard_module_on_import("oc_inbox_agent", ...) to redirect oc_inbox_agent.STATE_DIR into tmp_path/inbox-agent on import or reload.,
 # ]
 @pytest.fixture(autouse=True)
 def _private_standing_agent_state(tmp_path, monkeypatch):
     """Steering and status tests read and write only private inbox and allocator registrations."""
     import oc_allocator_agent
-    import oc_inbox_agent
     monkeypatch.setattr(oc_allocator_agent, "STATE_DIR", tmp_path / "allocator-agent")
-    monkeypatch.setattr(oc_inbox_agent, "STATE_DIR", tmp_path / "inbox-agent")
+    with _guard_module_on_import(
+        "oc_inbox_agent",
+        lambda mod: monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-agent"),
+    ):
+        yield
 
 
 # @beacon[
 #   id=oc-conftest@_private_engine_store,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Autouse engine store, send-refusal, and inbox _SEATS guard: eagerly imports oc_inbox_agent, points OC_ENGINE_DIR at tmp_path/engine, clears OC_STANDING_ROLES, sets OC_ENGINE_SENDS=off so Door refuses live sends and host lifecycle calls, swaps oc_inbox_agent._SEATS to a per-test dict, and closes every opened store and clears the dict at teardown to prevent FD exhaustion past select()'s 1023 limit.,
+#   comment=Autouse engine store, send-refusal, and inbox _SEATS guard: unconditionally points OC_ENGINE_DIR at tmp_path/engine, clears OC_STANDING_ROLES, and sets OC_ENGINE_SENDS=off so Door refuses live sends and host lifecycle calls; registers _guard_module_on_import("oc_inbox_agent", ...) to swap oc_inbox_agent._SEATS to a per-test dict and closes every opened store and clears the dict in baseline plain teardown to prevent FD exhaustion past select()'s 1023 limit.,
 # ]
 @pytest.fixture(autouse=True)
 def _private_engine_store(tmp_path, monkeypatch):
@@ -321,16 +414,20 @@ def _private_engine_store(tmp_path, monkeypatch):
     inbox through asyncio.to_thread; any thread may use or close an engine store). Kept, every such test would leave its
     store open (three descriptors: the file, -wal and -shm) to the end of the run; a long run passes descriptor 1023,
     and select() refuses a socket numbered above it (the payload proxy's tests then fail, spin and hang)."""
-    import oc_inbox_agent
     monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
     monkeypatch.delenv("OC_STANDING_ROLES", raising=False)
     monkeypatch.setenv("OC_ENGINE_SENDS", "off")   # a Door built without fakes refuses: no test reaches a live session
     opened: dict = {}
-    monkeypatch.setattr(oc_inbox_agent, "_SEATS", opened)
-    yield
-    for seats in opened.values():
-        seats.store.close()
-    opened.clear()
+    with _guard_module_on_import(
+        "oc_inbox_agent",
+        lambda mod: monkeypatch.setattr(mod, "_SEATS", opened),
+    ):
+        try:
+            yield
+        finally:
+            for seats in opened.values():
+                seats.store.close()
+            opened.clear()
 
 
 # @beacon[
@@ -429,27 +526,29 @@ def _no_live_quota_usage(monkeypatch):
     monkeypatch.setattr(oc_backend, "_quota_usage", lambda account, now: {"ok": False})
 
 
+def _workflowy_fixture_url():
+    url = os.environ.get("WORKFLOWY_MCP_URL")
+    if not url:
+        raise RuntimeError("tests never reach the live Workflowy daemon: set WORKFLOWY_MCP_URL to a fixture")
+    return url
+
+
 # @beacon[
 #   id=oc-conftest@_no_live_workflowy_daemon,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Autouse Workflowy daemon guard: eagerly imports oc_common and oc_view (transitively importing oc_claude_view) and patches _mcp_url on both modules (because oc_common binds _mcp_url directly from oc_view) to require WORKFLOWY_MCP_URL or raise RuntimeError immediately before dialing the live daemon.,
+#   comment=Autouse Workflowy daemon guard: registers _guard_module_on_import on both "oc_view" and "oc_common" (because oc_common binds _mcp_url directly from oc_view) to patch _mcp_url to _workflowy_fixture_url, requiring WORKFLOWY_MCP_URL or raising RuntimeError immediately before dialing the live daemon without eagerly importing either module.,
 # ]
 @pytest.fixture(autouse=True)
 def _no_live_workflowy_daemon(monkeypatch):
     """The default Workflowy clients find the LIVE daemon by themselves (the broker token file, OpenCode's MCP config);
     the host's stdlib publisher can now use them. A test reaches only the daemon it names in WORKFLOWY_MCP_URL (or by
     patching _mcp_url); anything else fails at once, before a connection: never a live read or write, never a hang."""
-    import os
-    import oc_common
-    import oc_view
-    def fixture_only():
-        url = os.environ.get("WORKFLOWY_MCP_URL")
-        if not url:
-            raise RuntimeError("tests never reach the live Workflowy daemon: set WORKFLOWY_MCP_URL to a fixture")
-        return url
-    monkeypatch.setattr(oc_view, "_mcp_url", fixture_only)
-    monkeypatch.setattr(oc_common, "_mcp_url", fixture_only)
+    with (
+        _guard_module_on_import("oc_view", lambda mod: monkeypatch.setattr(mod, "_mcp_url", _workflowy_fixture_url)),
+        _guard_module_on_import("oc_common", lambda mod: monkeypatch.setattr(mod, "_mcp_url", _workflowy_fixture_url)),
+    ):
+        yield
 
 
 # @beacon[
