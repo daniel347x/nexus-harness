@@ -402,7 +402,7 @@
       }
     },
     "C": {
-      "title": "Claude transcripts, host run folders, and Antigravity CLI stores",
+      "title": "Claude transcripts and host run folders",
       "kind": "tree",
       "delta": true,
       "criticality": "critical",
@@ -412,10 +412,7 @@
       "full_shards": 8,
       "sources": [
         ".claude/projects",
-        ".local/state/opencode-companion/claude-headless",
-        ".gemini/antigravity-cli/conversations",
-        ".gemini/antigravity-cli/brain",
-        ".gemini/antigravity-cli/annotations"
+        ".local/state/opencode-companion/claude-headless"
       ],
       "required": [
         ".claude/projects",
@@ -429,7 +426,8 @@
         ".local/state/opencode-companion/claude-headless/antigravity-parked",
         ".local/state/opencode-companion/claude-headless/antigravity-parked/*",
         ".local/state/opencode-companion/claude-headless/antigravity-restoring",
-        ".local/state/opencode-companion/claude-headless/antigravity-restoring/*"
+        ".local/state/opencode-companion/claude-headless/antigravity-restoring/*",
+        ".local/state/opencode-companion/claude-headless/antigravity/*/hooks.bin"
       ],
       "tiers": [
         "15m",

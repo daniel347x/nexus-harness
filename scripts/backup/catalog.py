@@ -16,7 +16,7 @@ import json
 import os
 import posixpath
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -647,6 +647,99 @@ def catalog_fingerprint(asset: Asset) -> str:
 def assets_for_tier(cat: Catalog, tier: str) -> list[Asset]:
     """Return every Asset participating in the given backup tier in catalog order."""
     return [asset for asset in cat.groups.values() if tier in asset.tiers]
+
+
+def _excluded(rel: str, patterns: Sequence[str]) -> bool:
+    for pattern in patterns:
+        pat = pattern.rstrip("/")
+        if fnmatch.fnmatchcase(rel, pat):
+            return True
+        if "/" not in pat and fnmatch.fnmatchcase(os.path.basename(rel), pat):
+            return True
+    return False
+
+
+def _normalize_scope_rel(rel: str) -> str | None:
+    if not isinstance(rel, str):
+        return None
+    parts: list[str] = []
+    for part in rel.split("/"):
+        if part == "" or part == ".":
+            continue
+        if part == "..":
+            return None
+        parts.append(part)
+    if not parts:
+        return None
+    return "/".join(parts)
+
+
+def _source_match_depth(parts: list[str], source: str) -> int | None:
+    clean = source.strip("/")
+    if not clean:
+        return None
+    if clean == ".":
+        return 0
+    src_parts = [p for p in clean.split("/") if p and p != "."]
+    if not src_parts or ".." in src_parts or len(parts) < len(src_parts):
+        return None
+    if any(ch in clean for ch in GLOB_CHARS):
+        if all(fnmatch.fnmatchcase(parts[i], src_parts[i]) for i in range(len(src_parts))):
+            return len(src_parts)
+        return None
+    if parts[: len(src_parts)] == src_parts:
+        return len(src_parts)
+    return None
+
+
+def scope_admits_member(
+    sources: Sequence[str],
+    exclude: Sequence[str] | Any,
+    rel: str,
+) -> bool:
+    """The ONE shared tree-scope membership predicate used by both walk_tree and Library projection.
+
+    Returns True iff `rel` falls under at least one entry in `sources` and neither the matched
+    source entry nor any descendant prefix through `rel` is rejected by `exclude`.
+    """
+    skip = exclude if callable(exclude) else (lambda p: _excluded(p, exclude))
+    if rel == ".":
+        return any(s.strip("/") == "." for s in sources) and not skip(".")
+    norm = _normalize_scope_rel(rel)
+    if norm is None:
+        return False
+    parts = norm.split("/")
+    for source in sources:
+        depth = _source_match_depth(parts, source)
+        if depth is None:
+            continue
+        if depth == 0:
+            if skip("."):
+                continue
+            start = 1
+        else:
+            start = depth
+        rejected = False
+        for i in range(start, len(parts) + 1):
+            if skip("/".join(parts[:i])):
+                rejected = True
+                break
+        if not rejected:
+            return True
+    return False
+
+
+# @beacon[
+#   id=backup@asset_admits_member,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Single catalog-owned tree-member scope predicate over Asset.{effective_sources,effective_excludes}, backed by the same scope_admits_member function used by walk_tree and Library projection.,
+# ]
+def asset_admits_member(asset: Asset, rel: str) -> bool:
+    """True iff POSIX relative path `rel` is admitted by `asset`'s effective sources and excludes."""
+    if _normalize_scope_rel(rel) is None:
+        return False
+    return scope_admits_member(asset.effective_sources, asset.effective_excludes, rel)
 
 
 def _source_covers_path(

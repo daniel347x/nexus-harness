@@ -50,10 +50,13 @@ from . import vault as _vault
 from .catalog import (
     Asset,
     Catalog,
+    _excluded,
+    asset_admits_member,
     assets_for_tier,
     catalog_fingerprint,
     classify_watched_entry,
     is_clean_group_receipt,
+    scope_admits_member,
 )
 from .decisions import (
     GLOB_CHARS,
@@ -208,16 +211,6 @@ def _run_capture(argv: Sequence[str], env: dict[str, str], cwd: Path | str, time
         return None, b"", f"{type(error).__name__}: {error}".encode()
 
 
-def _excluded(rel: str, patterns: Sequence[str]) -> bool:
-    for pattern in patterns:
-        pat = pattern.rstrip("/")
-        if fnmatch.fnmatchcase(rel, pat):
-            return True
-        if "/" not in pat and fnmatch.fnmatchcase(os.path.basename(rel), pat):
-            return True
-    return False
-
-
 def _file_stamp(st: os.stat_result) -> tuple[int, int, int, int, int, int]:
     return st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
@@ -293,7 +286,7 @@ def walk_tree(
     *,
     stable: bool = False,
 ) -> dict[str, Any]:
-    """Walk a file tree without following symlinks, expanding glob source entries cleanly against home."""
+    """Walk a file tree without following symlinks, enforcing scope_admits_member across roots and descendants."""
     files: dict[str, dict[str, Any]] = {}
     dirs: list[dict[str, Any]] = []
     seen_dirs: set[str] = set()
@@ -304,23 +297,25 @@ def walk_tree(
     special = 0
     by_source: dict[str, dict[str, int]] = {}
     file_source: dict[str, str] = {}
-    skip = exclude if callable(exclude) else (lambda rel: _excluded(rel, exclude))
 
     for source in sources:
         rel_key = source.strip("/")
         if not rel_key:
             continue
+        src_scope = (rel_key,)
         if any(ch in rel_key for ch in GLOB_CHARS):
-            matches = sorted(glob.glob(str(home / rel_key)))
+            matches = sorted(glob.glob(rel_key, root_dir=home, include_hidden=True))
             rel_targets = []
             for m in matches:
-                rel_m = os.path.relpath(m, home).replace(os.sep, "/").strip("/")
-                if rel_m and not rel_m.startswith("..") and not skip(rel_m):
+                rel_m = m.replace(os.sep, "/").strip("/")
+                if rel_m and not rel_m.startswith("..") and scope_admits_member(src_scope, exclude, rel_m):
                     rel_targets.append(rel_m)
             if not rel_targets:
                 absent.append(rel_key)
                 continue
         else:
+            if not scope_admits_member(src_scope, exclude, rel_key):
+                continue
             rel_targets = [rel_key]
 
         counts = by_source.setdefault(rel_key, {"files": 0, "bytes": 0})
@@ -364,7 +359,7 @@ def walk_tree(
                     continue
                 for entry in entries:
                     rel = f"{rel_dir}/{entry.name}"
-                    if skip(rel) or rel in files:
+                    if not scope_admits_member(src_scope, exclude, rel) or rel in files:
                         continue
                     try:
                         st = entry.stat(follow_symlinks=False)
@@ -2528,21 +2523,37 @@ def _unchanged_copy(
     }
 
 
-def _find_delta_base(snaps: list[dict[str, Any]], group: str, tier: str, now_utc: datetime) -> dict[str, Any] | None:
+# @beacon[
+#   id=backup@_find_delta_base,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Selects the newest clean full snapshot matching expected catalog_fingerprint for a delta tree group (C or S), forcing a clean post-change full base on scope edits without pinning old bases.,
+# ]
+def _find_delta_base(
+    snaps: list[dict[str, Any]],
+    group: str,
+    tier: str,
+    now_utc: datetime,
+    *,
+    expected_fingerprint: str | None = None,
+) -> dict[str, Any] | None:
+    def _eligible(s: dict[str, Any]) -> bool:
+        if not s.get("receipt"):
+            return False
+        g = (s["receipt"].get("groups") or {}).get(group)
+        if not is_clean_group_receipt(g) or g.get("mode") != "full":
+            return False
+        if expected_fingerprint is not None and g.get("catalog_fingerprint") != expected_fingerprint:
+            return False
+        return True
+
     if group == "C":
         if tier == "daily":
             return None
-        return next(
-            (
-                s
-                for s in reversed(snaps)
-                if s["receipt"] and ((s["receipt"].get("groups") or {}).get("C") or {}).get("mode") == "full"
-            ),
-            None,
-        )
-    # Other delta groups (e.g. daily delta Group S): reuse a full base from within the last 7 days.
+        return next((s for s in reversed(snaps) if _eligible(s)), None)
+    # Other delta groups (e.g. daily delta Group S): reuse a clean matching full base from within the last 7 days.
     for s in reversed(snaps):
-        if s["receipt"] and ((s["receipt"].get("groups") or {}).get(group) or {}).get("mode") == "full":
+        if _eligible(s):
             if (now_utc - s["at"]) < timedelta(days=7):
                 return s
             return None
@@ -2996,7 +3007,11 @@ def _pack_unit(
         gname = asset.group
         try:
             if asset.kind == "tree":
-                base = _find_delta_base(snaps, gname, tier, started) if asset.delta else None
+                base = (
+                    _find_delta_base(snaps, gname, tier, started, expected_fingerprint=catalog_fingerprint(asset))
+                    if asset.delta
+                    else None
+                )
                 result = pack_tree_group(
                     cat,
                     asset,
@@ -3382,8 +3397,16 @@ def _omitted(name: str, patterns: Sequence[str]) -> bool:
     return any(fnmatch.fnmatchcase(name, p) for p in patterns)
 
 
+def _rules_admits(name: str, rules: dict[str, Any]) -> bool:
+    scope_sources = rules.get("scope_sources")
+    if scope_sources is not None:
+        if not scope_admits_member(scope_sources, rules.get("scope_excludes") or (), name):
+            return False
+    return not _omitted(name, rules["omit"])
+
+
 def _library_member(name: str, data: bytes, rules: dict[str, Any]) -> tuple[bytes, dict[str, int]] | None:
-    if _omitted(name, rules["omit"]):
+    if not _rules_admits(name, rules):
         return None
     counts: dict[str, int] = {}
     if rules["mask"] and name.endswith(".json") and len(data) <= MINE_JSON_MAX:
@@ -3410,6 +3433,9 @@ def _library_tar_job(job: tuple[str, str | None, set[str] | None, dict[str, Any]
                 if wanted is not None and not (member.isfile() and member.name in wanted):
                     continue
                 if member.isfile():
+                    if not _rules_admits(member.name, rules):
+                        stats["omitted"].append(member.name)
+                        continue
                     extracted = tar.extractfile(member)
                     data = extracted.read() if extracted is not None else b""
                     kept = _library_member(member.name, data, rules)
@@ -3440,7 +3466,12 @@ def _library_tar_job(job: tuple[str, str | None, set[str] | None, dict[str, Any]
                         )
                     else:
                         tar_out.addfile(info, io.BytesIO(data))
-                elif _omitted(member.name, rules["omit"]):
+                elif member.islnk():
+                    if not _rules_admits(member.name, rules) or not _rules_admits(member.linkname, rules):
+                        stats["omitted"].append(member.name)
+                    elif tar_out is not None:
+                        tar_out.addfile(member)
+                elif not _rules_admits(member.name, rules):
                     stats["omitted"].append(member.name)
                 elif tar_out is not None:
                     tar_out.addfile(member)
@@ -3501,20 +3532,24 @@ def _rules(cat: Catalog, group: str, sec: SecretSet, mask_extra: Sequence[str] =
     asset = cat.groups.get(group)
     lib = asset.library if asset is not None else {}
     none_mode = cat.library_credentials == "none"
-    return {
+    out: dict[str, Any] = {
         "group": group,
         "omit": list(lib.get("omit", [])) + list(mask_extra) if none_mode else list(mask_extra),
         "mask": none_mode,
         "needles": sec.needles(),
         "known": set(sec.values),
     }
+    if asset is not None and group == "C":
+        out["scope_sources"] = tuple(asset.effective_sources)
+        out["scope_excludes"] = tuple(asset.effective_excludes)
+    return out
 
 
 # @beacon[
 #   id=backup@collect_library_secrets,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Collects known secret values into memory only from newest local snapshots (A, H, I, live run mcp.json headers, and staged B credential tables) for best-effort Library scrubbing.,
+#   comment=Collects known secret values into memory only from newest local snapshots (A, H, I, Group C declared tree mcp.json reads governed by asset_admits_member, and staged B credential tables) for best-effort Library scrubbing.,
 # ]
 def collect_library_secrets(
     cat: Catalog,
@@ -3544,12 +3579,20 @@ def collect_library_secrets(
                         sec.mine(data, f"{group}:{member.name}", raw=_omitted(member.name, raw))
             except (OSError, tarfile.TarError, EOFError) as error:
                 problems.append(f"{group}: {snap['name']}/{item['file']} could not be read for its secrets: {error}")
-    runs = cat.home / ".local/state/opencode-companion/claude-headless"
-    for path in sorted(glob.glob(str(runs / "*" / "g*" / "mcp.json"))):
-        try:
-            sec.mine(Path(path).read_bytes(), f"C:{os.path.relpath(path, cat.home)}")
-        except OSError as error:
-            problems.append(f"C: {path}: {error}")
+    asset_c = cat.groups.get("C")
+    if asset_c is not None and asset_c.kind == "tree":
+        c_root = group_root(cat, asset_c)
+        listing = walk_tree(c_root, asset_c.effective_sources, asset_c.effective_excludes)
+        for rel in sorted(listing["files"]):
+            if os.path.basename(rel) != "mcp.json" or not asset_admits_member(asset_c, rel):
+                continue
+            member = listing["files"][rel]
+            if int(member.get("size") or 0) > MINE_JSON_MAX:
+                continue
+            try:
+                sec.mine(Path(member["path"]).read_bytes(), f"C:{rel}")
+            except OSError as error:
+                problems.append(f"C: {member['path']}: {error}")
     if "B" in sources:
         snap, _result = sources["B"]
         try:
@@ -3679,6 +3722,7 @@ def _write_c_manifest(tmpdir: Path, state: dict[str, Any], base: str, changed: i
 
 def _library_c_changed(cat: Catalog, source: tuple[dict[str, Any], dict[str, Any]], tmpdir: Path, sec: SecretSet, ctx: dict[str, Any], workers: int) -> dict[str, Any]:
     snap, result = source
+    asset_c = cat.groups["C"]
     base_files = (_load_manifest(snap["path"], "C") or {}).get("files") or {}
     if not base_files:
         raise SnapshotError(f"{snap['name']} has no readable C manifest")
@@ -3686,7 +3730,13 @@ def _library_c_changed(cat: Catalog, source: tuple[dict[str, Any], dict[str, Any
     if state is None:
         raise SnapshotError("the Library holds no C copy yet: the weekly transcripts set comes first")
     rules = _rules(cat, "C", sec)
-    wanted = {rel for rel, v in base_files.items() if state.get(rel) != [v[0], v[1]] and not _omitted(rel, rules["omit"])}
+    wanted = {
+        rel
+        for rel, v in base_files.items()
+        if state.get(rel) != [v[0], v[1]]
+        and asset_admits_member(asset_c, rel)
+        and not _omitted(rel, rules["omit"])
+    }
     _verify_packed(snap["path"], result["packed"])
     members: list[tuple[dict[str, Any], bytes]] = []
     stats_all: dict[str, Any] = {"omitted": [], "masked": {}}
@@ -3698,9 +3748,13 @@ def _library_c_changed(cat: Catalog, source: tuple[dict[str, Any], dict[str, Any
                 stats_all["omitted"] += st_res["omitted"]
                 _add_counts(stats_all["masked"], st_res["masked"])
     members.sort(key=lambda m: m[0]["name"])
-    lib_lvl = int(cat.groups["C"].raw.get("library_level", 6))
+    lib_lvl = int(asset_c.raw.get("library_level", 6))
     packed = [_write_tar(tmpdir / "C.tar.gz", members, lib_lvl)]
-    new_state = {rel: [v[0], v[1]] for rel, v in base_files.items() if not _omitted(rel, rules["omit"])}
+    new_state = {
+        rel: [v[0], v[1]]
+        for rel, v in base_files.items()
+        if asset_admits_member(asset_c, rel) and not _omitted(rel, rules["omit"])
+    }
     packed.append(_write_c_manifest(tmpdir, new_state, snap["name"], len(members)))
     ctx["c_state"] = new_state
     return {
@@ -3717,18 +3771,28 @@ def _library_c_changed(cat: Catalog, source: tuple[dict[str, Any], dict[str, Any
 
 def _library_c_full(cat: Catalog, source: tuple[dict[str, Any], dict[str, Any]], tmpdir: Path, sec: SecretSet, ctx: dict[str, Any], workers: int) -> dict[str, Any]:
     snap, result = source
+    asset_c = cat.groups["C"]
     base_files = (_load_manifest(snap["path"], "C") or {}).get("files") or {}
     rules = _rules(cat, "C", sec)
     _verify_packed(snap["path"], result["packed"])
-    if not rules["mask"] and not rules["omit"]:
+    state = {
+        rel: [v[0], v[1]]
+        for rel, v in base_files.items()
+        if asset_admits_member(asset_c, rel) and not _omitted(rel, rules["omit"])
+    }
+    scope_matches = result.get("catalog_fingerprint") == catalog_fingerprint(asset_c)
+    if scope_matches and not rules["mask"] and not rules["omit"]:
         packed = [_copy_file(snap["path"] / p["file"], tmpdir / p["file"], p["sha256"]) for p in result["packed"]]
         stats_list: list[dict[str, Any]] = []
+        files_count = result.get("files") if result.get("files") is not None else len(state)
+        raw_bytes = result.get("bytes")
     else:
-        jobs = [(str(snap["path"] / p["file"]), str(tmpdir / p["file"]), None, rules, cat.groups["C"].level) for p in result["packed"]]
+        jobs = [(str(snap["path"] / p["file"]), str(tmpdir / p["file"]), None, rules, asset_c.level) for p in result["packed"]]
         with _pool(min(workers, len(jobs))) as pool:
             stats_list = list(pool.map(_library_tar_job, jobs))
         packed = [{k: s[k] for k in ("file", "bytes", "sha256")} for s in stats_list]
-    state = {rel: [v[0], v[1]] for rel, v in base_files.items() if not _omitted(rel, rules["omit"])}
+        files_count = sum(s["files"] for s in stats_list)
+        raw_bytes = sum(s["raw_bytes"] for s in stats_list)
     packed.append(_write_c_manifest(tmpdir, state, snap["name"], len(state)))
     ctx["c_state"] = state
     masked: dict[str, int] = {}
@@ -3737,8 +3801,8 @@ def _library_c_full(cat: Catalog, source: tuple[dict[str, Any], dict[str, Any]],
     return {
         "status": "ok",
         "from": snap["name"],
-        "files": sum(s["files"] for s in stats_list) or len(state),
-        "raw_bytes": sum(s["raw_bytes"] for s in stats_list),
+        "files": files_count,
+        "raw_bytes": raw_bytes,
         "masked": masked,
         "omitted": sum(len(s["omitted"]) for s in stats_list),
         "packed": packed,
@@ -3875,7 +3939,7 @@ def _library_repository(cat: Catalog, tmpdir: Path, zl: dict[str, Zone]) -> dict
 #   id=backup@library_build_set,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Builds one Library set (daily including Group N engine.sqlite3 when configured, separate memory and nexus-data items, new exports, or weekly transcripts/host) in staging with best-effort credential scrubbing; an item counts as built only under the one clean-receipt rule.,
+#   comment=Builds one Library set (daily including Group N engine.sqlite3 when configured, separate memory and nexus-data items, new exports, or weekly transcripts/host) in staging with best-effort credential scrubbing; filters Group C tar members (files, dirs, symlinks, hardlinks) and C-manifest.json.gz through catalog.asset_admits_member/scope_admits_member and disables verbatim _copy_file whenever catalog_fingerprint mismatches, with zero copied exclusions in library.omit; an item counts as built only under the one clean-receipt rule.,
 # ]
 def library_build_set(
     cat: Catalog,
