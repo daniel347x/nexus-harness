@@ -20,6 +20,7 @@ import os
 import re
 import selectors
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -29,14 +30,17 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import agent_catalog  # noqa: E402
+import allocator_providers  # noqa: E402
+import background_seat_policy  # noqa: E402
 import gpt62_launch_guard  # noqa: E402
 import model_catalog  # noqa: E402
 import oc_backend  # noqa: E402
 import oc_client  # noqa: E402
 import oc_receipt  # noqa: E402
+import oc_seat_posture  # noqa: E402
 import seat_roles  # noqa: E402
 import session_ids  # noqa: E402
-from engine import identity  # noqa: E402
+from engine import identity, state as state_pkg  # noqa: E402
 from engine.identity import IdentityRefused  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import StateRefused, close_write_modules, messages as state_messages, sessions as state_sessions  # noqa: E402
@@ -97,6 +101,9 @@ REPO = HERE.parent
 CONFIG_PATH = HERE / ".oc_config.json"
 DEFAULT_CATALOG_PATH = REPO / "config" / "allocator-providers.json"
 VARIANTS: tuple[str, ...] = model_catalog.canonical_efforts()
+QUICK_DIR = Path.home() / ".local" / "share" / "opencode-companion" / "quick-worker"
+CAST_CWD = Path.home()
+_VALID_DAN_DOORS = frozenset({"door1", "door2", "cloudflare_access", "paired_device"})
 
 _AUTO_RESUME_ROLES = frozenset({
     "conductor",
@@ -433,223 +440,23 @@ def await_first_input_delivery(
 
 # ------------------------------------------------------------------------------------ seat choice & admission
 
-def _expand_exclusions(
-    exclusions: Sequence[str] | None,
-    catalog: Mapping[str, Any] | None,
-) -> set[str]:
-    """Expand program exclusions against catalog rules; fail closed on missing catalog or unknown rule."""
-    if not exclusions:
-        return set()
-    if not isinstance(catalog, Mapping):
-        raise oc_backend.SeatError(
-            "❌ not_proved: provider catalog is missing; cannot expand program exclusions",
-            oc_backend.EXIT_ERROR,
-            code="not_proved",
-        )
-    rules = catalog.get("rules")
-    if not isinstance(rules, Mapping):
-        rules = {}
-    expanded: set[str] = set()
-    for entry in exclusions:
-        if isinstance(entry, str) and entry.startswith("rule:"):
-            rule_name = entry[len("rule:") :]
-            if rule_name not in rules or not isinstance(rules[rule_name], list):
-                raise oc_backend.SeatError(
-                    f"❌ not_proved: exclusion rule {entry!r} is not declared in catalog rules",
-                    oc_backend.EXIT_ERROR,
-                    code="not_proved",
-                )
-            for fam in rules[rule_name]:
-                expanded.add(str(fam))
-        else:
-            expanded.add(str(entry))
-    return expanded
+
+def _normalize_standing_role_cli(raw: str | None) -> str | None:
+    """Normalize CLI --standing-role at the parser boundary to exact Design §3.5 'role:<name>'."""
+    if raw is None:
+        return None
+    text = str(raw).strip().lower()
+    if not text:
+        return None
+    return text if text.startswith("role:") else f"role:{text}"
 
 
-def _catalog_family(model: str, catalog: Mapping[str, Any] | None) -> str:
-    """Exact catalog lookup of model family; unknown model or missing catalog fails closed."""
-    if not isinstance(catalog, Mapping) or not isinstance(catalog.get("models"), Mapping):
-        raise oc_backend.SeatError(
-            f"❌ not_proved: provider catalog lacks exact models table for {model!r}",
-            oc_backend.EXIT_ERROR,
-            code="not_proved",
-        )
-    entry = catalog["models"].get(model)
-    if not isinstance(entry, Mapping) or not isinstance(entry.get("family"), str) or not entry["family"].strip():
-        raise oc_backend.SeatError(
-            f"❌ not_proved: model {model!r} is absent from provider catalog or lacks family",
-            oc_backend.EXIT_ERROR,
-            code="not_proved",
-        )
-    return entry["family"].strip()
-
-
-def _closed_families_for_program(room: Room, program: str | None) -> set[str]:
-    """Read closed families from Room.allocator(program) when alloc tables exist; empty when programless."""
-    if not program:
-        return set()
-    ans = room.allocator(program)
-    if not isinstance(ans, dict) or ans.get("ok") is not True:
-        return set()
-    data = ans.get("data") or {}
-    closed = data.get("closed_families") or ()
-    return {str(f) for f in closed if f}
-
-
-def choose_seat(
-    *,
-    role: str,
-    program: str | None = None,
-    agent: str | None = None,
-    model: str | None = None,
-    variant: str | None = None,
-    ladder: str | None = None,
-    rungs: Sequence[Mapping[str, Any] | str] | None = None,
-    closed_families: Sequence[str] | None = None,
-    room: Room | None = None,
-    catalog: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """First-class seat choice: passes over excluded/closed ladder rungs, refuses explicit excluded/closed --model."""
-    eff_catalog = load_provider_catalog() if catalog is None else catalog
-    exclusions: list[str] = []
-    eff_closed: set[str] = set(closed_families or ())
-
-    if room is not None and program is not None:
-        prog = _require_room_program(room, program)
-        if prog.get("excluded_families") is None:
-            raise oc_backend.SeatError(
-                f"❌ not_recorded: excluded_families for program {program} is not recorded",
-                oc_backend.EXIT_ERROR,
-                code="not_recorded",
-            )
-        exclusions = list(prog["excluded_families"])
-        if closed_families is None:
-            eff_closed = _closed_families_for_program(room, program)
-
-    # Explicit --model: never swapped; refused loudly if excluded or closed.
-    if model is not None:
-        if exclusions:
-            admit = state_sessions.x11_admit_request(exclusions, requested_model=model, catalog=eff_catalog)
-            if not admit["proved"]:
-                raise oc_backend.SeatError(
-                    f"❌ {admit['code']}: {admit['reason']}",
-                    oc_backend.EXIT_ERROR,
-                    code=admit["code"],
-                )
-        if eff_closed:
-            fam = _catalog_family(model, eff_catalog)
-            if fam in eff_closed:
-                raise oc_backend.SeatError(
-                    f"❌ family_closed: explicit model {model!r} belongs to closed family {fam!r}",
-                    oc_backend.EXIT_ERROR,
-                    code="family_closed",
-                )
-        return {
-            "agent": agent,
-            "model": model,
-            "variant": variant,
-            "requested_model": model,
-            "requested_ladder": None,
-            "requested_rung": None,
-        }
-
-    # Ladder walk (explicit rungs or catalog ladder): skip excluded & closed rungs, fail on unknown family.
-    effective_rungs: list[dict[str, Any]] = []
-    if rungs is not None:
-        for idx, item in enumerate(rungs):
-            if isinstance(item, str):
-                effective_rungs.append({"rung": f"r{idx + 1}", "model": item, "agent": agent, "variant": variant})
-            elif isinstance(item, Mapping):
-                effective_rungs.append(dict(item))
-    elif ladder is not None:
-        if not isinstance(eff_catalog, Mapping) or not isinstance(eff_catalog.get("ladders"), Mapping):
-            raise oc_backend.SeatError(
-                f"❌ not_proved: ladder {ladder!r} unreadable (catalog has no ladders)",
-                oc_backend.EXIT_ERROR,
-                code="not_proved",
-            )
-        raw_rungs = eff_catalog["ladders"].get(ladder)
-        if not isinstance(raw_rungs, list) or not raw_rungs:
-            raise oc_backend.SeatError(
-                f"❌ not_proved: ladder {ladder!r} is missing or empty in catalog",
-                oc_backend.EXIT_ERROR,
-                code="not_proved",
-            )
-        for idx, item in enumerate(raw_rungs):
-            if isinstance(item, str):
-                effective_rungs.append({"rung": f"r{idx + 1}", "model": item, "agent": agent, "variant": variant})
-            elif isinstance(item, Mapping):
-                effective_rungs.append(dict(item))
-
-    if effective_rungs:
-        expanded_exclusions = _expand_exclusions(exclusions, eff_catalog)
-        for rung_entry in effective_rungs:
-            r_model = rung_entry.get("model")
-            if not isinstance(r_model, str) or not r_model.strip():
-                raise oc_backend.SeatError(
-                    f"❌ invalid_ladder_rung: rung {rung_entry!r} has no model",
-                    oc_backend.EXIT_ERROR,
-                    code="invalid_ladder_rung",
-                )
-            fam = _catalog_family(r_model, eff_catalog)
-            if fam in expanded_exclusions or fam in eff_closed:
-                continue
-            return {
-                "agent": rung_entry.get("agent") or agent,
-                "model": r_model,
-                "variant": rung_entry.get("variant") or variant,
-                "requested_model": r_model,
-                "requested_ladder": ladder,
-                "requested_rung": str(rung_entry.get("rung") or r_model),
-            }
-        raise oc_backend.SeatError(
-            f"❌ no_admitted_rung: every rung in ladder {ladder or role!r} is excluded or closed",
-            oc_backend.EXIT_ERROR,
-            code="no_admitted_rung",
-        )
-
-    # Agent-only selection (from agent_catalog or native quick alias).
-    if not agent:
-        raise oc_backend.SeatError("❌ give --agent or --model", oc_backend.EXIT_ERROR, code="missing_model")
-    native = oc_backend.native_quick_worker(agent)
-    if native is not None:
-        resolved_model = f"{native['backend']}/{native['model']}"
-        resolved_variant = variant or native.get("effort")
-    else:
-        fm = oc_backend.agent_front_matter(agent)
-        if not fm["model"]:
-            raise oc_backend.SeatError(
-                f"❌ agent {agent!r} has no model line; pass --model",
-                oc_backend.EXIT_ERROR,
-                code="missing_model",
-            )
-        parts = oc_backend.model_parts(fm["model"])
-        resolved_model = f"{parts['provider']}/{parts['model']}"
-        resolved_variant = variant or parts["variant"]
-    if exclusions:
-        admit = state_sessions.x11_admit_request(exclusions, requested_model=resolved_model, catalog=eff_catalog)
-        if not admit["proved"]:
-            raise oc_backend.SeatError(
-                f"❌ {admit['code']}: {admit['reason']}",
-                oc_backend.EXIT_ERROR,
-                code=admit["code"],
-            )
-    if eff_closed:
-        fam = _catalog_family(resolved_model, eff_catalog)
-        if fam in eff_closed:
-            raise oc_backend.SeatError(
-                f"❌ family_closed: agent {agent!r} model {resolved_model!r} belongs to closed family {fam!r}",
-                oc_backend.EXIT_ERROR,
-                code="family_closed",
-            )
-    return {
-        "agent": agent,
-        "model": resolved_model,
-        "variant": resolved_variant,
-        "requested_model": resolved_model,
-        "requested_ladder": None,
-        "requested_rung": None,
-    }
+def _check_neon_allowed(**kwargs: Any) -> bool:
+    """Evaluate background_seat_policy.neon_allowed, mapping BackgroundSeatError to SeatError."""
+    try:
+        return background_seat_policy.neon_allowed(**kwargs)
+    except background_seat_policy.BackgroundSeatError as exc:
+        raise oc_backend.SeatError(f"❌ {exc}", oc_backend.EXIT_ERROR, code=exc.code) from exc
 
 
 # @beacon[
@@ -729,7 +536,7 @@ def _validate_engine_launch_choice(
     variant: str | None,
     allow_gpt62: bool = False,
 ) -> dict[str, Any]:
-    """Validate launch choice for the single RB-3 engine answer."""
+    """Validate launch choice for the single RB-3 engine answer (returns canonical_model + effort)."""
     if engine == "claude":
         return oc_backend.claude_launch_choice(agent=agent, model=model, variant=variant)
     if engine == "antigravity":
@@ -740,7 +547,96 @@ def _validate_engine_launch_choice(
         return oc_backend.agy_launch_choice(model or "", variant, inherited_variant=inherited)
     if model and "gpt-6.2" in model.lower() and not allow_gpt62:
         gpt62_launch_guard.check_launch(model, allow_gpt62=allow_gpt62)
-    return {"model": model, "effort": variant, "model_ref": model}
+    canonical = (
+        oc_backend.canonical_model_id("opencode", model.split("#", 1)[0])
+        if (isinstance(model, str) and "/" in model)
+        else model
+    )
+    return {"model": model, "canonical_model": canonical, "effort": variant, "model_ref": model}
+
+
+def _compose_system_prompt(engine: str, *, mode: str, agent: str | None) -> str | None:
+    """Compose fresh Claude/Neon launch system_prompt via the declared doctrine builders."""
+    if engine == "opencode":
+        return None
+    if engine == "claude":
+        if agent:
+            from claude_headless import seat_prompt
+
+            if mode == "quick":
+                return seat_prompt.compose_quick_worker_prompt(agent)["text"]
+            return seat_prompt.compose_cast_worker_prompt(agent)["text"]
+        import prompt_composer
+
+        profile = "claude_quick_worker" if mode == "quick" else "claude_cast_worker"
+        return prompt_composer.compose(profile)["text"]
+    if engine == "antigravity":
+        from claude_headless import antigravity as agy_mod
+
+        return agy_mod.compose_quick_worker_prompt(agent or "quick-neon-xhigh")["text"]
+    raise oc_backend.SeatError(
+        f"❌ invalid_engine: unsupported engine {engine!r}",
+        oc_backend.EXIT_ERROR,
+        code="invalid_engine",
+    )
+
+
+def _resolve_fork_model_and_effort(
+    engine: str,
+    *,
+    base_row: Mapping[str, Any],
+    explicit_model: str | None,
+    explicit_variant: str | None,
+    label: str,
+) -> tuple[str, str]:
+    """Resolve canonical `<provider>/<model>` and validated effort for a Claude/Neon fork (SE-D2D3-38)."""
+    if explicit_model is not None:
+        raw_model, sep, inline_effort = str(explicit_model).strip().partition("#")
+        canonical_in = oc_backend.canonical_model_id(engine, raw_model)
+        spec = f"{canonical_in}#{inline_effort}" if sep else canonical_in
+        if explicit_variant is not None or sep:
+            if engine == "claude":
+                validated = oc_backend.claude_launch_choice(model=spec, variant=explicit_variant)
+            else:
+                validated = oc_backend.agy_launch_choice(spec, explicit_variant)
+            return validated["canonical_model"], validated["effort"]
+        base_effort = base_row.get("effort")
+        if base_effort is None:
+            raise oc_backend.SeatError(
+                f"❌ effort_not_recorded: {label} has null effort and --variant was not supplied",
+                oc_backend.EXIT_ERROR,
+                code="effort_not_recorded",
+            )
+        if engine == "claude":
+            validated = oc_backend.claude_launch_choice(model=canonical_in, variant=base_effort)
+        else:
+            validated = oc_backend.agy_launch_choice(canonical_in, inherited_variant=base_effort)
+        return validated["canonical_model"], validated["effort"]
+
+    base_model = base_row.get("model")
+    if not base_model:
+        raise oc_backend.SeatError(
+            f"❌ model_not_known: {label} has null model and --model was not supplied",
+            oc_backend.EXIT_ERROR,
+            code="model_not_known",
+        )
+    canonical_base = oc_backend.canonical_model_id(engine, base_model)
+    eff_effort = explicit_variant if explicit_variant is not None else base_row.get("effort")
+    if eff_effort is None:
+        raise oc_backend.SeatError(
+            f"❌ effort_not_recorded: {label} has null effort and --variant was not supplied",
+            oc_backend.EXIT_ERROR,
+            code="effort_not_recorded",
+        )
+    if engine == "claude":
+        validated = oc_backend.claude_launch_choice(model=canonical_base, variant=eff_effort)
+    else:
+        validated = oc_backend.agy_launch_choice(
+            canonical_base,
+            variant=explicit_variant,
+            inherited_variant=None if explicit_variant is not None else base_row.get("effort"),
+        )
+    return validated["canonical_model"], validated["effort"]
 
 
 def _route_once(agent: str | None, model: str | None) -> str:
@@ -923,6 +819,8 @@ def _start_engine_session(
     fork_base: str | None = None,
     before: str | None = None,
     override_context: bool = False,
+    cwd: str | None = None,
+    system_prompt: str | None = None,
 ) -> str:
     """Execute Tx 1 session birth on the resolved engine and return the new session id."""
     start_args: dict[str, Any] = {
@@ -936,6 +834,7 @@ def _start_engine_session(
         "requested_ladder": requested_ladder,
         "requested_rung": requested_rung,
         "variant": variant,
+        "title": title,
         "agent": agent,
         "follow_up": False,
         "auto_resume_on_mail": auto_resume_on_mail,
@@ -948,7 +847,7 @@ def _start_engine_session(
     if engine == "opencode":
         start_key = f"start:{uuid.uuid4().hex}"
         if fork_base is not None:
-            with store.write("state") as tx:
+            with store.write(state_pkg.start_write_modules()) as tx:
                 state_sessions.pre_effect_start(
                     tx,
                     start_key=start_key,
@@ -959,6 +858,20 @@ def _start_engine_session(
             try:
                 created = oc_client.oc_fork(fork_base, before=before)
             except Exception as exc:  # noqa: BLE001
+                with store.write(state_pkg.start_write_modules()) as tx:
+                    exts = identity.load_extension_fillers()
+                    for _piece, hook in exts.hooks_for("X12"):
+                        hook(
+                            tx,
+                            phase="outcome",
+                            session=None,
+                            program=program,
+                            source=fork_base,
+                            start_key=start_key,
+                            engine="opencode",
+                            outcome="error",
+                            now=time.time(),
+                        )
                 raise oc_backend.SeatError(
                     f"❌ OpenCode fork of {fork_base} failed: {exc}",
                     oc_backend.EXIT_ERROR,
@@ -1009,13 +922,14 @@ def _start_engine_session(
         if program is None and excluded_families is not None:
             core_row["excluded_families"] = list(excluded_families)
         try:
-            with store.write("state") as tx:
+            with store.write(state_pkg.start_write_modules()) as tx:
                 res = state_sessions.start(
                     tx,
                     core_row=core_row,
                     caller_check={"caller": caller_id, "env": env} if caller_id is not None else None,
                     start_args=start_args,
                     native_source=fork_base,
+                    start_key=start_key,
                     post_create_refusal_mode=True,
                     catalog=catalog,
                     env=env,
@@ -1035,41 +949,117 @@ def _start_engine_session(
             )
         return new_id
 
-    # Claude or Antigravity: call host U3-P1 start/fork IPC (passing arguments only, zero client quota/cap copy).
-    conn = host if host is not None else oc_backend.connect(require_seats=(engine == "claude"), wait=True)
-    rpc_method = "fork_base" if fork_base is not None else "start_session"
-    rpc_params: dict[str, Any] = {
-        "engine": engine,
+    # Claude or Antigravity: call host B2 launch/fork IPC with ONE canonical model, effort, cwd, system_prompt.
+    if engine not in ("claude", "antigravity"):
+        raise oc_backend.SeatError(
+            f"❌ invalid_engine: unsupported engine {engine!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_engine",
+        )
+    raw_model = model if model is not None else requested_model
+    canonical_model = oc_backend.canonical_model_id(engine, raw_model) if raw_model is not None else None
+    wire_start_args: dict[str, Any] = {
         "role": role,
         "row": row,
-        "parent": parent,
-        "program": program,
-        "socket": socket,
-        "seat": seat,
-        "model": model,
-        "requested_model": requested_model,
-        "requested_ladder": requested_ladder,
-        "requested_rung": requested_rung,
-        "variant": variant,
         "title": title,
+        "agent": agent,
         "follow_up": False,
         "auto_resume_on_mail": auto_resume_on_mail,
         "context_target": target,
-        "close_on_done": close_on_done,
-        "excluded_families": list(excluded_families) if (program is None and excluded_families is not None) else None,
         "override_context": override_context,
     }
     if fork_base is not None:
-        rpc_params["base"] = fork_base
-    reply = conn.call(rpc_method, **rpc_params)
+        wire_start_args["fork_from"] = fork_base
+
+    rpc_params: dict[str, Any] = {
+        "role": role,
+        "parent": parent,
+        "program": program,
+        "program_kind": "program" if program is not None else "freestanding",
+        "socket_handle": socket,
+        "seat": seat,
+        "model": canonical_model,
+        "effort": variant,
+        "requested_ladder": requested_ladder,
+        "requested_rung": requested_rung,
+        "close_on_done": close_on_done,
+        "excluded_families": list(excluded_families) if (program is None and excluded_families is not None) else None,
+        "start_args": wire_start_args,
+    }
+    if cwd is not None:
+        rpc_params["cwd"] = cwd
+    if system_prompt is not None:
+        rpc_params["system_prompt"] = system_prompt
+    if fork_base is not None:
+        rpc_params["source_execution_id"] = fork_base
+
+    conn = host if host is not None else oc_backend.connect(require_seats=(engine == "claude"), wait=True)
+    if engine == "claude":
+        rpc_verb = "fork" if fork_base is not None else "launch"
+        reply = conn.call(rpc_verb, **rpc_params)
+    else:
+        op = "fork" if fork_base is not None else "launch"
+        rpc_verb = f"antigravity({op})"
+        reply = conn.call("antigravity", operation=op, **rpc_params)
     new_id = str((reply or {}).get("session") or (reply or {}).get("execution_id") or (reply or {}).get("id") or "")
     if not new_id:
         raise oc_backend.SeatError(
-            f"❌ host {rpc_method} returned no session id",
+            f"❌ host {rpc_verb} returned no session id",
             oc_backend.EXIT_ERROR,
             code="host_missing_id",
         )
     return new_id
+
+
+def _attest_app_dan_door(
+    env: Mapping[str, Any] | None,
+    *,
+    required_act: str,
+    door: str | None,
+) -> str:
+    """Attest an `app:*` unit listing `required_act` in config/field_ownership.toml under Dan door 1 or 2."""
+    from engine.app.pairings import is_dan_door
+
+    try:
+        unit_kind, bare_unit = identity.attested_unit(environ=env)
+        actors = identity.load_non_session_actors()
+    except IdentityRefused as err:
+        raise oc_backend.SeatError(f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code) from None
+    if unit_kind != "app":
+        raise oc_backend.SeatError(
+            f"❌ no_authority: only an attested app unit may perform {required_act!r}, got {unit_kind}:{bare_unit}",
+            oc_backend.EXIT_ERROR,
+            code="no_authority",
+        )
+    actor_row = actors.get(f"{bare_unit}.service")
+    if actor_row is None or required_act not in actor_row["acts"]:
+        raise oc_backend.SeatError(
+            f"❌ act_not_listed: app:{bare_unit} does not list {required_act!r}",
+            oc_backend.EXIT_ERROR,
+            code="act_not_listed",
+        )
+    if not is_dan_door(door):
+        raise oc_backend.SeatError(
+            f"❌ dan_door_required: app:{bare_unit} {required_act!r} requires Dan door 1 or 2, got {door!r}",
+            oc_backend.EXIT_ERROR,
+            code="dan_door_required",
+        )
+    return f"app:{bare_unit}"
+
+
+def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host: Any = None) -> None:
+    """Stop one session's live engine after `close_requested_at` is durable."""
+    if engine == "opencode":
+        try:
+            oc_client.oc_interrupt(sid)
+        except Exception:  # noqa: BLE001 — close_requested_at is already durable
+            pass
+    elif engine == "claude":
+        conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
+        conn.call("close_session", session_id=sid, generation=generation)
+    elif engine == "antigravity":
+        conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
+        conn.call("antigravity", operation="close", session_id=sid, generation=generation)
 
 
 def dispatch_two_tx(
@@ -1100,6 +1090,9 @@ def dispatch_two_tx(
     no_wait: bool = False,
     env: Mapping[str, Any] | None = None,
     attested_job_start: bool = False,
+    attested_app_start: bool = False,
+    app_act: str | None = None,
+    door: str | None = None,
     catalog: Mapping[str, Any] | None = None,
     host: Any = None,
     fork_base: str | None = None,
@@ -1109,6 +1102,8 @@ def dispatch_two_tx(
     ring_key: str | None = None,
     dispatch_args: Mapping[str, Any] | None = None,
     now: float | None = None,
+    cwd: str | None = None,
+    system_prompt: str | None = None,
 ) -> dict[str, Any]:
     """Two-transaction dispatch: check M1 key → Tx 1 session row → Tx 2 M1 + ring + X8 fillers → optional watch."""
     from engine.state import _write_modules_for, close_write_modules, seat_write_modules
@@ -1116,6 +1111,18 @@ def dispatch_two_tx(
     if delivery not in ("steer", "queue"):
         raise oc_backend.SeatError(
             f"❌ invalid_argument: delivery must be 'steer' or 'queue', got {delivery!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if attested_job_start and attested_app_start:
+        raise oc_backend.SeatError(
+            "❌ invalid_argument: attested_job_start and attested_app_start are mutually exclusive",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if attested_app_start and (parent is not None or standing_role is not None):
+        raise oc_backend.SeatError(
+            "❌ invalid_argument: attested_app_start requires parent=None and standing_role=None",
             oc_backend.EXIT_ERROR,
             code="invalid_argument",
         )
@@ -1132,9 +1139,10 @@ def dispatch_two_tx(
             "deduped": True,
         }
 
-    # Resolve caller identity (I-3 session caller or listed-job act-5 start).
+    # Resolve caller identity (I-3 session caller, listed-job act-5 start, or Dan-door App start).
     caller_id: str | None = None
     job_sender: str | None = None
+    app_sender: str | None = None
     if attested_job_start:
         if parent is not None:
             raise oc_backend.SeatError(
@@ -1155,14 +1163,22 @@ def dispatch_two_tx(
                 code="act_not_listed",
             )
         job_sender = f"job:{bare_unit}"
+    elif attested_app_start:
+        app_sender = _attest_app_dan_door(env, required_act=app_act or "mail", door=door)
     else:
         try:
             caller_id = identity.session_identity(env)
         except IdentityRefused as err:
             raise oc_backend.SeatError(f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code) from None
 
-    eff_parent = None if attested_job_start else (parent if parent is not None else caller_id)
-    if not attested_job_start and parent is not None and caller_id is not None and parent != caller_id:
+    eff_parent = None if (attested_job_start or attested_app_start) else (parent if parent is not None else caller_id)
+    if (
+        not attested_job_start
+        and not attested_app_start
+        and parent is not None
+        and caller_id is not None
+        and parent != caller_id
+    ):
         raise oc_backend.SeatError(
             f"❌ parent_not_caller: --parent-seat {parent!r} does not equal caller {caller_id!r}",
             oc_backend.EXIT_ERROR,
@@ -1260,11 +1276,13 @@ def dispatch_two_tx(
         fork_base=fork_base,
         before=before,
         override_context=override_context,
+        cwd=cwd,
+        system_prompt=system_prompt,
     )
 
     # Tx 2: insert M1 (or seat case 2 with M1 for standing_role) + dispatcher I-10 ring + registered X8 hooks.
     ring_id: int | None = None
-    sender_actor = job_sender if attested_job_start else caller_id
+    sender_actor = job_sender if attested_job_start else (app_sender if attested_app_start else caller_id)
     eff_body = body(sid) if callable(body) else body
     x8_results: dict[str, Any] = {}
     try:
@@ -1293,7 +1311,23 @@ def dispatch_two_tx(
                 )
                 m1_id = int(seat_res["seat_input"])
             else:
-                if attested_job_start:
+                if attested_app_start:
+                    msg_row, _created = state_messages.send_message(
+                        tx,
+                        kind="steer",
+                        body=eff_body,
+                        key=m1_key,
+                        to=sid,
+                        delivery=delivery,
+                        record=socket,
+                        door=door,
+                        author_kind="app_notice",
+                        act="mail",
+                        env=env,
+                        attested_actor=True,
+                        now=now,
+                    )
+                elif attested_job_start:
                     msg_row, _created = state_messages.send_message(
                         tx,
                         kind="steer",
@@ -1321,7 +1355,7 @@ def dispatch_two_tx(
                         now=now,
                     )
                 m1_id = int(msg_row["id"])
-                if caller_id is not None and not attested_job_start:
+                if caller_id is not None and not attested_job_start and not attested_app_start:
                     eff_ring_to = ring_to if ring_to is not None else caller_id
                     eff_ring_key = ring_key if ring_key is not None else f"ring:{eff_ring_to}:{m1_id}"
                     ring_row, _rc = state_messages.send_message(
@@ -1354,9 +1388,22 @@ def dispatch_two_tx(
                             x8_results[piece] = hook_res
     except StateRefused as exc:
         close_note = ""
+        close_gen: int | None = None
         try:
             with store.write(close_write_modules()) as close_tx:
-                if attested_job_start:
+                if attested_app_start:
+                    state_sessions.request_close(
+                        close_tx,
+                        session=sid,
+                        env=env,
+                        attested_actor=True,
+                        door=door,
+                        now=now,
+                    )
+                    closed_ans = room.session(sid, tx=close_tx, live=False)
+                    if isinstance(closed_ans, dict) and closed_ans.get("ok") is True:
+                        close_gen = (closed_ans.get("data") or {}).get("generation")
+                elif attested_job_start:
                     state_sessions.request_close(
                         close_tx,
                         session=sid,
@@ -1372,9 +1419,14 @@ def dispatch_two_tx(
                         env=env,
                         now=now,
                     )
-        except StateRefused as close_exc:
-            if close_exc.code != "already_closed":
-                close_note = f" (close of {sid} refused: {close_exc.code}: {close_exc.message})"
+            if attested_app_start:
+                _stop_session_engine(engine, sid, close_gen, host=host)
+        except (StateRefused, oc_backend.SeatError) as close_exc:
+            if getattr(close_exc, "code", None) != "already_closed":
+                msg_txt = getattr(close_exc, "message", str(close_exc))
+                close_note = f" (close of {sid} refused: {getattr(close_exc, 'code', 'error')}: {msg_txt})"
+        except Exception as stop_exc:  # noqa: BLE001 — preserve original Tx 2 refusal
+            close_note = f" (engine stop of {sid} failed: {stop_exc})"
         raise oc_backend.SeatError(
             f"❌ {exc.code}: {exc.message}{close_note}",
             oc_backend.EXIT_ERROR,
@@ -1391,6 +1443,237 @@ def dispatch_two_tx(
     }
     if x8_results:
         result["x8"] = x8_results
+    if not no_wait:
+        result["delivery"] = await_first_input_delivery(room, m1_id, sid)
+    return result
+
+
+# @beacon[
+#   id=oc-seat@launch_manager_session,
+#   slice_labels=opc-seat-lifecycle,opc-pane,
+#   kind=ast,
+#   comment=ONE admitted Manager seating API across claude, opencode, and antigravity: dedupes M1 key, attests app:oc-manager-app act 'new_manager' under Dan door 1/2 (or CLI bootstrap sender='engine'), checks Room.seat('role:primary') before any engine launch (refusing primary_already_seated on live holder), validates model/effort, starts role='manager' via _start_engine_session, seats via Core I-6 case 4 sessions.seat with clean rollback close on refusal, and optionally awaits M1 delivery.,
+# ]
+def launch_manager_session(
+    *,
+    store: Store,
+    room: Room,
+    engine: str,
+    body: str | Callable[[str], str],
+    m1_key: str,
+    model: str | None = None,
+    requested_model: str | None = None,
+    variant: str | None = None,
+    cwd: str | None = None,
+    system_prompt: str | None = None,
+    socket: str | None = None,
+    title: str | None = None,
+    agent: str | None = None,
+    number: int | None = None,
+    delivery: str = "steer",
+    no_wait: bool = False,
+    attested_app_start: bool = False,
+    door: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    catalog: Mapping[str, Any] | None = None,
+    host: Any = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Start and seat `role:primary` across Claude, OpenCode, or Antigravity via Core I-6 case 4."""
+    from engine.state import close_write_modules, seat_write_modules
+
+    if delivery not in ("steer", "queue"):
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: delivery must be 'steer' or 'queue', got {delivery!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if engine not in ("claude", "opencode", "antigravity"):
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: engine must be 'claude', 'opencode', or 'antigravity', got {engine!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+
+    # Pre-Tx-1 M1 key deduplication.
+    existing = room.message_by_key(m1_key)
+    if isinstance(existing, dict) and existing.get("ok") is True and isinstance(existing.get("data"), dict):
+        row_data = existing["data"]
+        return {
+            "session": row_data["to"],
+            "seat": "role:primary",
+            "message_id": row_data["id"],
+            "key": m1_key,
+            "deduped": True,
+        }
+
+    # Attestation: Dan door 1/2 App press or CLI cold bootstrap.
+    if attested_app_start:
+        sender_actor = _attest_app_dan_door(env, required_act="new_manager", door=door)
+        first_input_door: str | None = door
+        first_input_author_kind: str | None = "app_notice"
+    else:
+        sender_actor = "engine"
+        first_input_door = None
+        first_input_author_kind = None
+
+    # Pre-start Room.seat("role:primary") check BEFORE any engine launch.
+    seat_ans = room.seat("role:primary")
+    if not isinstance(seat_ans, dict) or seat_ans.get("ok") is not True:
+        err = (seat_ans or {}).get("error") if isinstance(seat_ans, dict) else {}
+        code = (err or {}).get("code") or "unknown_coverage"
+        msg = (err or {}).get("message") or "failed to read role:primary seat"
+        raise oc_backend.SeatError(f"❌ {code}: {msg}", oc_backend.EXIT_ERROR, code=code)
+    seat_data = seat_ans.get("data") or {}
+    expect_holder: str | None = None
+    expect_holder_generation: int | None = None
+    if seat_data.get("status") == "held":
+        holder_id = seat_data["holder"]
+        holder_data = _require_room_session(room, holder_id, live=True)
+        can_replace = (
+            holder_data.get("close_requested_at") is not None
+            or (
+                holder_data.get("engine") in ("claude", "antigravity")
+                and holder_data.get("process") == "gone"
+            )
+        )
+        if not can_replace:
+            raise oc_backend.SeatError(
+                f"❌ primary_already_seated: role:primary is held by live session {holder_id!r}",
+                oc_backend.EXIT_ERROR,
+                code="primary_already_seated",
+            )
+        expect_holder = holder_id
+        expect_holder_generation = holder_data.get("generation")
+
+    # Pre-effect model/effort/tx2 validation before spawning any process.
+    if variant is not None and (not isinstance(variant, str) or variant not in VARIANTS):
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: variant must be one of {VARIANTS}, got {variant!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if engine in ("claude", "antigravity"):
+        raw_model = model if model is not None else requested_model
+        eff_model = oc_backend.canonical_model_id(engine, raw_model) if raw_model is not None else None
+        eff_requested_model = eff_model
+        eff_cwd = cwd
+        eff_system_prompt = system_prompt
+    else:
+        eff_model = None
+        eff_requested_model = requested_model if requested_model is not None else model
+        eff_cwd = None
+        eff_system_prompt = None
+
+    try:
+        tx2_modules = seat_write_modules()
+    except StateRefused as exc:
+        raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+
+    # Tx 1: start role="manager" on the target engine.
+    sid = _start_engine_session(
+        store=store,
+        engine=engine,
+        role="manager",
+        program=None,
+        socket=socket,
+        parent=None,
+        model=eff_model,
+        requested_model=eff_requested_model,
+        requested_ladder=None,
+        requested_rung=None,
+        variant=variant,
+        title=title,
+        agent=agent,
+        row=None,
+        target=None,
+        seat="role:primary",
+        excluded_families=None,
+        auto_resume_on_mail=1 if engine in ("claude", "antigravity") else 0,
+        close_on_done=0,
+        caller_id=None,
+        env=env,
+        attested_job_start=False,
+        catalog=catalog,
+        host=host,
+        cwd=eff_cwd,
+        system_prompt=eff_system_prompt,
+    )
+
+    # Tx 2: Core I-6 case 4 seating with M1 first_input.
+    eff_body = body(sid) if callable(body) else body
+    try:
+        with store.write(tx2_modules) as tx:
+            seat_res = state_sessions.seat(
+                tx,
+                seat="role:primary",
+                session=sid,
+                expect_holder=expect_holder,
+                expect_holder_generation=expect_holder_generation,
+                first_input={
+                    "key": m1_key,
+                    "kind": "steer",
+                    "sender": sender_actor,
+                    "body": eff_body,
+                    "delivery": delivery,
+                    "record": socket,
+                    "door": first_input_door,
+                    "author_kind": first_input_author_kind,
+                },
+                caller=None,
+                env={},
+                number=number,
+                catalog=catalog,
+                now=now,
+            )
+    except StateRefused as exc:
+        close_note = ""
+        try:
+            if attested_app_start:
+                close_session(
+                    sid,
+                    store=store,
+                    room=room,
+                    host=host,
+                    env=env,
+                    attested_actor=True,
+                    door=door,
+                )
+            else:
+                close_gen: int | None = None
+                with store.write(close_write_modules()) as close_tx:
+                    state_sessions.close_failed_start(
+                        close_tx,
+                        session=sid,
+                        before_process_ran=False,
+                        now=now,
+                    )
+                    closed_ans = room.session(sid, tx=close_tx, live=False)
+                    if isinstance(closed_ans, dict) and closed_ans.get("ok") is True:
+                        close_gen = (closed_ans.get("data") or {}).get("generation")
+                _stop_session_engine(engine, sid, close_gen, host=host)
+        except (StateRefused, oc_backend.SeatError) as close_exc:
+            if getattr(close_exc, "code", None) != "already_closed":
+                msg_txt = getattr(close_exc, "message", str(close_exc))
+                close_note = f" (close of {sid} refused: {getattr(close_exc, 'code', 'error')}: {msg_txt})"
+        except Exception as stop_exc:  # noqa: BLE001 — preserve original Tx 2 refusal
+            close_note = f" (engine stop of {sid} failed: {stop_exc})"
+        raise oc_backend.SeatError(
+            f"❌ {exc.code}: {exc.message}{close_note}",
+            oc_backend.EXIT_ERROR,
+            code=exc.code,
+        ) from None
+
+    m1_id = int(seat_res["seat_input"])
+    result: dict[str, Any] = {
+        "session": sid,
+        "seat": "role:primary",
+        "seat_number": seat_res["seat_number"],
+        "message_id": m1_id,
+        "key": m1_key,
+        "engine": engine,
+        "deduped": False,
+    }
     if not no_wait:
         result["delivery"] = await_first_input_delivery(room, m1_id, sid)
     return result
@@ -1460,7 +1743,7 @@ def _run_opencode_self_fork(
 
     # Step 2: Pre-effect transaction (BEGIN IMMEDIATE via Store.write, X12 + X1 pre-effect gates + caller/count check).
     try:
-        with store.write("state") as tx:
+        with store.write(state_pkg.start_write_modules()) as tx:
             live_caller = state_sessions.check_caller(tx, caller_id, env)
             expected_parent_role = "manager" if fork_role == "manager_fork" else "conductor"
             if live_caller["role"] != expected_parent_role:
@@ -1516,7 +1799,7 @@ def _run_opencode_self_fork(
         forked = oc_client.oc_fork(caller_id, before=before_id)
     except Exception as exc:  # noqa: BLE001
         # Commit X12 error release with zero sessions row written.
-        with store.write("state") as tx:
+        with store.write(state_pkg.start_write_modules()) as tx:
             exts = identity.load_extension_fillers()
             for _piece, hook in exts.hooks_for("X12"):
                 hook(
@@ -1528,7 +1811,7 @@ def _run_opencode_self_fork(
                     start_key=start_key,
                     engine="opencode",
                     outcome="error",
-                    now=None,
+                    now=time.time(),
                 )
         raise oc_backend.SeatError(
             f"❌ opencode_fork_failed: POST /api/session/{caller_id}/fork failed: {exc}",
@@ -1559,7 +1842,13 @@ def _run_opencode_self_fork(
         "seat": None,
         "close_on_done": 0,
     }
-    write_mod: str | tuple[str, str] = ("alloc", "state") if f3_active else "state"
+    base_write_mod = state_pkg.start_write_modules()
+    if f3_active:
+        mod_set = set(base_write_mod) if isinstance(base_write_mod, tuple) else {base_write_mod}
+        mod_set.add("alloc")
+        write_mod: str | tuple[str, ...] = tuple(sorted(mod_set))
+    else:
+        write_mod = base_write_mod
     race_refused: dict[str, Any] | None = None
     open_fork_ids: list[str] = []
     with store.write(write_mod) as tx:
@@ -1581,6 +1870,7 @@ def _run_opencode_self_fork(
                 preflight=preflight_info,
                 start_args=start_args,
                 native_source=caller_id,
+                start_key=start_key,
                 post_create_refusal_mode=True,
                 catalog=catalog,
                 env=env,
@@ -1594,6 +1884,7 @@ def _run_opencode_self_fork(
                 preflight=preflight_info,
                 start_args=start_args,
                 native_source=caller_id,
+                start_key=start_key,
                 post_create_refusal_mode=True,
                 catalog=catalog,
                 env=env,
@@ -1673,6 +1964,7 @@ def _start_self_fork(
     override_context: bool = False,
     variant: str | None = None,
     model: str | None = None,
+    cwd: str | None = None,
     row: str | None = None,
     no_wait: bool = False,
     no_auto_resume: bool = False,
@@ -1725,7 +2017,7 @@ def _start_self_fork(
             m1_key = f"self-fork:{caller_id}:{uuid.uuid4().hex}"
 
         if engine == "opencode":
-            return _run_opencode_self_fork(
+            out = _run_opencode_self_fork(
                 store=target_store,
                 room=target_room,
                 caller_row=caller_row,
@@ -1740,6 +2032,8 @@ def _start_self_fork(
                 catalog=eff_catalog,
                 f3_active=f3_active,
             )
+            out.setdefault("program", caller_row.get("program"))
+            return out
 
         # Claude & Neon: read host-written context_tokens/context_window from Room.session(parent), enforce R9.
         c_toks = caller_row.get("context_tokens")
@@ -1764,15 +2058,15 @@ def _start_self_fork(
             why_unknown=why_unknown,
         )
 
-        # Forward to host U3-P1 whole-conversation native fork (zero transcript-tail search, zero grace window).
-        eff_model = model or caller_row.get("model")
-        if eff_model is None:
-            raise oc_backend.SeatError(
-                f"❌ model_not_known: parent {caller_id} has null model and --model was not supplied",
-                oc_backend.EXIT_ERROR,
-                code="model_not_known",
-            )
-        return dispatch_two_tx(
+        # Forward to host B2 whole-conversation native fork (canonical model + inherited/validated effort, zero default).
+        eff_model, eff_effort = _resolve_fork_model_and_effort(
+            engine,
+            base_row=caller_row,
+            explicit_model=model,
+            explicit_variant=variant,
+            label=f"parent {caller_id}",
+        )
+        out = dispatch_two_tx(
             store=target_store,
             room=target_room,
             engine=engine,
@@ -1785,7 +2079,7 @@ def _start_self_fork(
             parent=caller_id,
             model=eff_model,
             requested_model=eff_model,
-            variant=variant,
+            variant=eff_effort,
             title=title,
             row=row,
             no_auto_resume=no_auto_resume,
@@ -1797,7 +2091,10 @@ def _start_self_fork(
             host=host,
             fork_base=caller_id,
             override_context=override_context,
+            cwd=cwd,
         )
+        out.setdefault("program", caller_row.get("program"))
+        return out
     finally:
         _close_if_owned(target_store, owned)
 
@@ -1815,6 +2112,7 @@ def start_manager_fork(
     override_context: bool = False,
     variant: str | None = None,
     model: str | None = None,
+    cwd: str | None = None,
     row: str | None = None,
     no_wait: bool = False,
     no_auto_resume: bool = False,
@@ -1834,6 +2132,7 @@ def start_manager_fork(
         override_context=override_context,
         variant=variant,
         model=model,
+        cwd=cwd,
         row=row,
         no_wait=no_wait,
         no_auto_resume=no_auto_resume,
@@ -1860,6 +2159,7 @@ def start_conductor_self_fork(
     before: str | None = None,
     override_context: bool = False,
     variant: str | None = None,
+    cwd: str | None = None,
     no_wait: bool = False,
     no_auto_resume: bool = False,
     environ: Mapping[str, Any] | None = None,
@@ -1878,6 +2178,7 @@ def start_conductor_self_fork(
         before=before,
         override_context=override_context,
         variant=variant,
+        cwd=cwd,
         no_wait=no_wait,
         no_auto_resume=no_auto_resume,
         env=environ,
@@ -1923,7 +2224,7 @@ def _read_manifest_block(handle: str) -> str:
 #   id=oc-seat@cmd_create,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create a seat base (role=base) via single backend_for call and Core sessions.start + M1 manifest prompt; zero seat-base map file or sb- handles, prints the base's session id.,
+#   comment=Create a seat base (role=base) via oc_seat_posture.choose_seat + background_seat_policy.neon_allowed, single backend_for call, and Core sessions.start + M1 manifest prompt (recording requested_model/requested_ladder/requested_rung); zero seat-base map file or sb- handles, prints the base's session id.,
 # ]
 def cmd_create(
     a: argparse.Namespace,
@@ -1934,28 +2235,43 @@ def cmd_create(
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
     manifest_text: str | None = None,
+    receipt: dict[str, Any] | None = None,
 ) -> int:
     """Start a seat base (`role='base'`) and print its session id."""
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
     try:
         eff_catalog = load_provider_catalog() if catalog is None else catalog
-        choice = choose_seat(
-            role="base",
-            program=a.program,
-            agent=a.agent,
-            model=a.model,
-            variant=a.variant,
+        neon_allowed = _check_neon_allowed(
+            own=background_seat_policy.Classification(launcher="oc_seat.create"),
+        )
+        choice = oc_seat_posture.choose_seat(
+            "base",
+            a.program,
+            a.agent,
+            a.model,
+            a.variant,
+            neon_allowed,
             room=target_room,
             catalog=eff_catalog,
         )
-        engine = _route_once(choice["agent"], choice["model"])
-        _validate_engine_launch_choice(
+        engine = _route_once(choice.agent, choice.model)
+        validated = _validate_engine_launch_choice(
             engine,
-            agent=choice["agent"],
-            model=choice["model"],
-            variant=choice["variant"],
+            agent=choice.agent,
+            model=choice.model,
+            variant=choice.variant,
             allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
         )
+        eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
+        eff_req_model = validated["canonical_model"]
+        eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
+        eff_agent = validated.get("agent") or choice.agent
+        eff_cwd = (
+            (getattr(a, "cwd", None) or str(CAST_CWD))
+            if engine == "claude"
+            else (getattr(a, "cwd", None) if engine == "antigravity" else None)
+        )
+        eff_prompt = _compose_system_prompt(engine, mode="cast", agent=eff_agent)
         manifest = manifest_text if manifest_text is not None else _read_manifest_block(a.manifest_ap)
         body = f"Seat base ({a.role}) for {a.program}\n\n{manifest}"
         res = dispatch_two_tx(
@@ -1968,18 +2284,31 @@ def cmd_create(
             body=body,
             m1_key=f"create:{a.program}:{a.manifest_ap}:{uuid.uuid4().hex[:8]}",
             delivery="steer",
-            model=choice["model"],
-            requested_model=choice["requested_model"],
-            variant=choice["variant"],
+            model=eff_model,
+            requested_model=eff_req_model,
+            requested_ladder=choice.ladder,
+            requested_rung=choice.rung,
+            variant=eff_effort,
             title=f"base ({a.role}) · {a.program}",
-            agent=choice["agent"],
+            agent=eff_agent,
             no_auto_resume=True,
             close_on_done=0,
             no_wait=True,
             env=env,
             catalog=eff_catalog,
             host=host,
+            cwd=eff_cwd,
+            system_prompt=eff_prompt,
         )
+        if receipt is not None:
+            receipt.update({
+                "session": res["session"],
+                "socket": a.manifest_ap,
+                "agent": choice.agent,
+                "root": a.program,
+                "allocation": "adopted" if res.get("deduped") else "created",
+                "ignited": True,
+            })
         print(res["session"])
         return 0
     finally:
@@ -2001,6 +2330,7 @@ def cmd_fork_self(
     config_path: Path | None = None,
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
+    receipt: dict[str, Any] | None = None,
 ) -> int:
     """Run Conductor self-fork (`fork --self`)."""
     res = start_conductor_self_fork(
@@ -2009,6 +2339,7 @@ def cmd_fork_self(
         before=getattr(a, "before", None),
         override_context=bool(getattr(a, "override_context", False)),
         variant=getattr(a, "variant", None),
+        cwd=getattr(a, "cwd", None),
         no_wait=bool(getattr(a, "no_wait", False)),
         no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
         environ=env,
@@ -2018,6 +2349,15 @@ def cmd_fork_self(
         config_path=config_path,
         catalog=catalog,
     )
+    if receipt is not None:
+        receipt.update({
+            "session": res["session"],
+            "socket": None,
+            "agent": None,
+            "root": res.get("program"),
+            "allocation": "adopted" if res.get("deduped") else "created",
+            "ignited": True,
+        })
     print(f"{res['session']} M-{res['message_id']}")
     return 0
 
@@ -2026,7 +2366,7 @@ def cmd_fork_self(
 #   id=oc-seat@cmd_fork,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Fork an existing base session (--base S) using Room.session(S)['engine'] with zero backend_for call and one source per field, or delegate --self to cmd_fork_self; runs Core X11 admission across all three engines.,
+#   comment=Fork an existing base session (--base S) using Room.session(S)['engine'] with zero backend_for call and one source per field, or delegate --self to cmd_fork_self; sets close_on_done=0 when --keep-open else 1 on --base forks and fills Contract C receipt directly.,
 # ]
 def cmd_fork(
     a: argparse.Namespace,
@@ -2037,10 +2377,20 @@ def cmd_fork(
     config_path: Path | None = None,
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
+    receipt: dict[str, Any] | None = None,
 ) -> int:
     """Fork a base session (`--base S`) or self-fork a Conductor (`--self`)."""
     if getattr(a, "fork_self", False):
-        return cmd_fork_self(a, store=store, room=room, host=host, config_path=config_path, catalog=catalog, env=env)
+        return cmd_fork_self(
+            a,
+            store=store,
+            room=room,
+            host=host,
+            config_path=config_path,
+            catalog=catalog,
+            env=env,
+            receipt=receipt,
+        )
 
     base_id = getattr(a, "base", None)
     if not base_id:
@@ -2073,16 +2423,17 @@ def cmd_fork(
                     code="model_not_applicable",
                 )
             eff_model = None
+            eff_effort = getattr(a, "variant", None)
             req_model = base_row.get("requested_model")
             req_ladder = base_row.get("requested_ladder")
         else:
-            eff_model = explicit_model if explicit_model is not None else base_row.get("model")
-            if not eff_model:
-                raise oc_backend.SeatError(
-                    f"❌ model_not_known: base {base_id!r} has null model and --model was not supplied",
-                    oc_backend.EXIT_ERROR,
-                    code="model_not_known",
-                )
+            eff_model, eff_effort = _resolve_fork_model_and_effort(
+                engine,
+                base_row=base_row,
+                explicit_model=explicit_model,
+                explicit_variant=getattr(a, "variant", None),
+                label=f"base {base_id!r}",
+            )
             req_model = eff_model
             req_ladder = None
 
@@ -2104,18 +2455,28 @@ def cmd_fork(
             model=eff_model,
             requested_model=req_model,
             requested_ladder=req_ladder,
-            variant=getattr(a, "variant", None),
+            variant=eff_effort,
             title=getattr(a, "title", None),
             row=getattr(a, "row", None),
             target=getattr(a, "target", None),
             no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
-            close_on_done=0,
+            close_on_done=0 if getattr(a, "keep_open", False) else 1,
             no_wait=bool(getattr(a, "no_wait", False)),
             env=env,
             catalog=eff_catalog,
             host=host,
             fork_base=base_id,
+            cwd=getattr(a, "cwd", None),
         )
+        if receipt is not None:
+            receipt.update({
+                "session": res["session"],
+                "socket": socket,
+                "agent": None,
+                "root": program,
+                "allocation": "adopted" if res.get("deduped") else "created",
+                "ignited": True,
+            })
         print(f"{res['session']} M-{res['message_id']}")
         return 0
     finally:
@@ -2126,7 +2487,7 @@ def cmd_fork(
 #   id=oc-seat@cmd_dispatch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Dispatch a fresh program worker or lead seat in two transactions (sessions.start then M1 + dispatcher I-10 ring), with single RB-3 backend_for call, Core X11 admission across all three engines, listed-job act-5 support, and Desk D-648 pt 2 delivery watch.,
+#   comment=Dispatch a fresh program worker or lead seat in two transactions (sessions.start then M1 + dispatcher I-10 ring) via oc_seat_posture.choose_seat + background_seat_policy.neon_allowed (recording requested_model/requested_ladder/requested_rung), setting close_on_done=0 for --lead/--keep-open else 1, populating Contract C receipt directly, with single RB-3 backend_for call, Core X11 admission across all three engines, listed-job act-5 support, and Desk D-648 pt 2 delivery watch.,
 # ]
 def cmd_dispatch(
     a: argparse.Namespace,
@@ -2137,30 +2498,48 @@ def cmd_dispatch(
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
     attested_job_start: bool = False,
+    receipt: dict[str, Any] | None = None,
 ) -> int:
     """Dispatch a fresh program worker or lead seat in two transactions."""
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
     try:
         eff_catalog = load_provider_catalog() if catalog is None else catalog
         role = "seat" if getattr(a, "lead", False) else "worker"
-        choice = choose_seat(
-            role=role,
-            program=a.program,
-            agent=a.agent,
-            model=getattr(a, "model", None),
-            variant=getattr(a, "variant", None),
+        neon_allowed = _check_neon_allowed(
+            own=background_seat_policy.Classification(
+                row=getattr(a, "row", None),
+                launcher="oc_seat.dispatch",
+            ),
+        )
+        choice = oc_seat_posture.choose_seat(
+            role,
+            a.program,
+            a.agent,
+            getattr(a, "model", None),
+            getattr(a, "variant", None),
+            neon_allowed,
             ladder=getattr(a, "ladder", None),
             room=target_room,
             catalog=eff_catalog,
         )
-        engine = _route_once(choice["agent"], choice["model"])
-        _validate_engine_launch_choice(
+        engine = _route_once(choice.agent, choice.model)
+        validated = _validate_engine_launch_choice(
             engine,
-            agent=choice["agent"],
-            model=choice["model"],
-            variant=choice["variant"],
+            agent=choice.agent,
+            model=choice.model,
+            variant=choice.variant,
             allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
         )
+        eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
+        eff_req_model = validated["canonical_model"]
+        eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
+        eff_agent = validated.get("agent") or choice.agent
+        eff_cwd = (
+            (getattr(a, "cwd", None) or str(CAST_CWD))
+            if engine == "claude"
+            else (getattr(a, "cwd", None) if engine == "antigravity" else None)
+        )
+        eff_prompt = _compose_system_prompt(engine, mode="cast", agent=eff_agent)
         body = f"Dispatch ({role}) for program {a.program} · socket {a.socket}"
         m1_key = getattr(a, "key", None) or f"dispatch:{a.program}:{a.socket}"
         res = dispatch_two_tx(
@@ -2173,23 +2552,34 @@ def cmd_dispatch(
             body=body,
             m1_key=m1_key,
             delivery="queue" if getattr(a, "queue", False) else "steer",
-            model=choice["model"],
-            requested_model=choice["requested_model"],
-            requested_ladder=choice["requested_ladder"],
-            requested_rung=choice["requested_rung"],
-            variant=choice["variant"],
+            model=eff_model,
+            requested_model=eff_req_model,
+            requested_ladder=choice.ladder,
+            requested_rung=choice.rung,
+            variant=eff_effort,
             title=getattr(a, "title", None),
-            agent=choice["agent"],
+            agent=eff_agent,
             row=getattr(a, "row", None),
             target=getattr(a, "target", None),
             no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
-            close_on_done=1 if attested_job_start else 0,
+            close_on_done=0 if (getattr(a, "lead", False) or getattr(a, "keep_open", False)) else 1,
             no_wait=bool(getattr(a, "no_wait", False)),
             env=env,
             attested_job_start=attested_job_start,
             catalog=eff_catalog,
             host=host,
+            cwd=eff_cwd,
+            system_prompt=eff_prompt,
         )
+        if receipt is not None:
+            receipt.update({
+                "session": res["session"],
+                "socket": a.socket,
+                "agent": choice.agent,
+                "root": a.program,
+                "allocation": "adopted" if res.get("deduped") else "created",
+                "ignited": True,
+            })
         print(f"{res['session']} M-{res['message_id']}")
         return 0
     finally:
@@ -2200,7 +2590,7 @@ def cmd_dispatch(
 #   id=oc-seat@cmd_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start a quick worker/helper, standing role, OpenCode --fork-from/--before fork, or Manager --fork-self under single backend_for routing, first-class seat choice, Core X11 admission, LOCKED R9/R22 self-fork, and Desk D-648 pt 2 delivery watch.,
+#   comment=Start a quick worker/helper, standing role, OpenCode --fork-from/--before fork, or Manager --fork-self via the one chooser oc_seat_posture.choose_seat + background_seat_policy.neon_allowed (one-hop parent seat/row inheritance, D-2 rung pin, R4 freestanding exclusions), single backend_for routing, Core X11 admission, close_on_done=0 for --fork-self/--standing-role/--keep-open else 1, Contract C receipt population, LOCKED R9/R22 self-fork, and Desk D-648 pt 2 delivery watch.,
 # ]
 def cmd_quick(
     a: argparse.Namespace,
@@ -2212,6 +2602,7 @@ def cmd_quick(
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
     attested_job_start: bool = False,
+    receipt: dict[str, Any] | None = None,
 ) -> int:
     """Start a quick worker/helper, standing role, or Manager self-fork."""
     if getattr(a, "fork_self", False):
@@ -2223,6 +2614,7 @@ def cmd_quick(
             override_context=bool(getattr(a, "override_context", False)),
             variant=getattr(a, "variant", None),
             model=getattr(a, "model", None),
+            cwd=getattr(a, "cwd", None),
             row=getattr(a, "row", None),
             no_wait=bool(getattr(a, "no_wait", False)),
             no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
@@ -2233,6 +2625,15 @@ def cmd_quick(
             config_path=config_path,
             catalog=catalog,
         )
+        if receipt is not None:
+            receipt.update({
+                "session": res["session"],
+                "socket": None,
+                "agent": None,
+                "root": res.get("program"),
+                "allocation": "adopted" if res.get("deduped") else "created",
+                "ignited": True,
+            })
         print(f"{res['session']} M-{res['message_id']}")
         return 0
 
@@ -2245,11 +2646,17 @@ def cmd_quick(
         parent_seat = getattr(a, "parent_seat", None)
         is_helper = bool(getattr(a, "helper", False)) or bool(parent_seat)
         standing_role = getattr(a, "standing_role", None)
+        norm_standing = _normalize_standing_role_cli(standing_role)
+        chooser_role = (
+            norm_standing[len("role:") :]
+            if norm_standing is not None
+            else ("helper" if is_helper else "worker")
+        )
         role = standing_role if standing_role else ("helper" if is_helper else "worker")
 
         program = getattr(a, "program", None)
-        if program is None and parent_seat:
-            parent_row = _require_room_session(target_room, parent_seat, live=False)
+        parent_row = _require_room_session(target_room, parent_seat, live=False) if parent_seat else None
+        if program is None and parent_row is not None:
             program = parent_row.get("program")
 
         freestanding_exclusions = ["rule:no_chinese"] if (program is None and getattr(a, "no_chinese", False)) else None
@@ -2292,7 +2699,7 @@ def cmd_quick(
                 target=getattr(a, "target", None),
                 excluded_families=freestanding_exclusions,
                 no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
-                close_on_done=0,
+                close_on_done=0 if (standing_role or getattr(a, "keep_open", False)) else 1,
                 no_wait=bool(getattr(a, "no_wait", False)),
                 env=env,
                 attested_job_start=attested_job_start,
@@ -2301,27 +2708,57 @@ def cmd_quick(
                 fork_base=fork_from,
                 before=before,
             )
+            if receipt is not None:
+                receipt.update({
+                    "session": res["session"],
+                    "socket": a.socket,
+                    "agent": None,
+                    "root": program,
+                    "allocation": "adopted" if res.get("deduped") else "created",
+                    "ignited": True,
+                })
             print(f"{res['session']} M-{res['message_id']}")
             return 0
 
-        choice = choose_seat(
-            role=role,
-            program=program,
-            agent=getattr(a, "agent", None),
-            model=getattr(a, "model", None),
-            variant=getattr(a, "variant", None),
+        neon_allowed = _check_neon_allowed(
+            own=background_seat_policy.Classification(
+                standing_role=norm_standing,
+                row=getattr(a, "row", None),
+                launcher="oc_seat.quick",
+            ),
+            parent_seat=parent_row.get("seat") if parent_row else None,
+            parent_row=parent_row.get("row") if parent_row else None,
+        )
+        choice = oc_seat_posture.choose_seat(
+            chooser_role,
+            program,
+            getattr(a, "agent", None),
+            getattr(a, "model", None),
+            getattr(a, "variant", None),
+            neon_allowed,
             ladder=getattr(a, "ladder", None),
+            exclusions=freestanding_exclusions,
             room=target_room,
             catalog=eff_catalog,
         )
-        engine = _route_once(choice["agent"], choice["model"])
-        _validate_engine_launch_choice(
+        engine = _route_once(choice.agent, choice.model)
+        validated = _validate_engine_launch_choice(
             engine,
-            agent=choice["agent"],
-            model=choice["model"],
-            variant=choice["variant"],
+            agent=choice.agent,
+            model=choice.model,
+            variant=choice.variant,
             allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
         )
+        eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
+        eff_req_model = validated["canonical_model"]
+        eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
+        eff_agent = validated.get("agent") or choice.agent
+        eff_cwd = (
+            (getattr(a, "cwd", None) or str(QUICK_DIR))
+            if engine == "claude"
+            else (getattr(a, "cwd", None) if engine == "antigravity" else None)
+        )
+        eff_prompt = _compose_system_prompt(engine, mode="quick", agent=eff_agent)
         maps_note = ""
         if getattr(a, "map", None) and not getattr(a, "no_map", False):
             maps_note = " · maps: " + ", ".join(a.map)
@@ -2340,25 +2777,36 @@ def cmd_quick(
             m1_key=m1_key,
             delivery="queue" if getattr(a, "queue", False) else "steer",
             parent=parent_seat,
-            model=choice["model"],
-            requested_model=choice["requested_model"],
-            requested_ladder=choice["requested_ladder"],
-            requested_rung=choice["requested_rung"],
-            variant=choice["variant"],
+            model=eff_model,
+            requested_model=eff_req_model,
+            requested_ladder=choice.ladder,
+            requested_rung=choice.rung,
+            variant=eff_effort,
             title=getattr(a, "title", None),
-            agent=choice["agent"],
+            agent=eff_agent,
             row=getattr(a, "row", None),
             target=getattr(a, "target", None),
             standing_role=standing_role,
             excluded_families=freestanding_exclusions,
             no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
-            close_on_done=1 if attested_job_start else 0,
+            close_on_done=0 if (standing_role or getattr(a, "keep_open", False)) else 1,
             no_wait=bool(getattr(a, "no_wait", False)),
             env=env,
             attested_job_start=attested_job_start,
             catalog=eff_catalog,
             host=host,
+            cwd=eff_cwd,
+            system_prompt=eff_prompt,
         )
+        if receipt is not None:
+            receipt.update({
+                "session": res["session"],
+                "socket": a.socket,
+                "agent": choice.agent,
+                "root": program,
+                "allocation": "adopted" if res.get("deduped") else "created",
+                "ignited": True,
+            })
         print(f"{res['session']} M-{res['message_id']}")
         return 0
     finally:
@@ -2366,60 +2814,141 @@ def cmd_quick(
 
 
 # @beacon[
-#   id=oc-seat@cmd_resume,
-#   slice_labels=opc-basic,
+#   id=oc-seat@resume_session,
+#   slice_labels=opc-basic,opc-claude-seats,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Generation resume on Room.session(S)['engine']: verifies I-3 caller holds role:primary or program:P, runs Core X11 admission (programless judged on engine+catalog), and calls host next-generation with NO input (no --socket, no direct send).,
+#   comment=ONE admitted generation-resume act (D-3 & B2): enforces 3-caller authority (role:primary/program:P session hold, attested app:oc-manager-app act 'resume' under Dan door 1/2, or attested job:oc-login-watch act 'login_resume' on Claude non-Manager), normalizes model via oc_backend without forcing --variant, runs D-2 requested_model X11 or exact allocator_providers.model_entry catalog check, and calls host resume (Claude) or antigravity(operation='resume') (Neon) with zero cwd/system_prompt/default effort.,
 # ]
-def cmd_resume(
-    a: argparse.Namespace,
+def resume_session(
+    sid: str,
     *,
+    model: str | None = None,
+    variant: str | None = None,
+    expect_generation: int | None = None,
+    live_replacement: bool = False,
+    follow_up: bool = False,
+    expect_login: str | None = None,
+    attested_actor: bool = False,
+    door: str | None = None,
     store: Store | None = None,
     room: Room | None = None,
     host: Any = None,
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
-) -> int:
-    """Start next generation for session S with NO input."""
+) -> dict[str, Any]:
+    """Start next generation for Claude/Neon session `sid` via host `resume` / `antigravity(operation='resume')`."""
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
     try:
-        try:
-            caller_id = identity.session_identity(env)
-        except IdentityRefused as err:
-            raise oc_backend.SeatError(f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code) from None
-        sess = _require_room_session(target_room, a.sid, live=False)
+        sess = _require_room_session(target_room, sid, live=False)
         engine = sess["engine"]
         if engine == "opencode":
             raise oc_backend.SeatError(
-                f"❌ not_offered: session {a.sid!r} runs on opencode which has no generation resume",
+                f"❌ not_offered: session {sid!r} runs on opencode which has no generation resume",
                 oc_backend.EXIT_ERROR,
                 code="not_offered",
             )
+        if engine not in ("claude", "antigravity"):
+            raise oc_backend.SeatError(
+                f"❌ invalid_engine: unsupported engine {engine!r}",
+                oc_backend.EXIT_ERROR,
+                code="invalid_engine",
+            )
         program = sess.get("program")
 
-        # Verify I-3 caller holds role:primary or program:P inside store read/tx.
-        with target_store.write("state") as tx:
-            state_sessions.check_caller(tx, caller_id, env)
-            holds_primary = state_sessions.holds(tx, caller_id, "role:primary")
-            holds_program = bool(program) and state_sessions.holds(tx, caller_id, f"program:{program}")
-            if not (holds_primary or holds_program):
+        # 3-caller authority (SE-D2D3-10 / SE-D2D3-16).
+        if attested_actor:
+            try:
+                unit_kind, bare_unit = identity.attested_unit(environ=env)
+                actors = identity.load_non_session_actors()
+            except IdentityRefused as err:
                 raise oc_backend.SeatError(
-                    f"❌ no_authority: caller {caller_id!r} holds neither role:primary nor program:{program}",
+                    f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code
+                ) from None
+            actor_row = actors.get(f"{bare_unit}.service")
+            if unit_kind == "app" and bare_unit == "oc-manager-app":
+                if actor_row is None or "resume" not in actor_row["acts"]:
+                    raise oc_backend.SeatError(
+                        "❌ act_not_listed: app:oc-manager-app does not list 'resume'",
+                        oc_backend.EXIT_ERROR,
+                        code="act_not_listed",
+                    )
+                if not isinstance(door, str) or door not in _VALID_DAN_DOORS:
+                    raise oc_backend.SeatError(
+                        f"❌ door_required: app:oc-manager-app resume requires Dan door 1 or 2, got {door!r}",
+                        oc_backend.EXIT_ERROR,
+                        code="door_required",
+                    )
+            elif unit_kind == "job" and bare_unit == "oc-login-watch":
+                if actor_row is None or "login_resume" not in actor_row["acts"]:
+                    raise oc_backend.SeatError(
+                        "❌ act_not_listed: job:oc-login-watch does not list 'login_resume'",
+                        oc_backend.EXIT_ERROR,
+                        code="act_not_listed",
+                    )
+                if engine != "claude" or sess.get("role") == "manager":
+                    raise oc_backend.SeatError(
+                        f"❌ no_authority: job:oc-login-watch may resume Claude non-Manager sessions only (got {engine}/{sess.get('role')!r})",
+                        oc_backend.EXIT_ERROR,
+                        code="no_authority",
+                    )
+            else:
+                raise oc_backend.SeatError(
+                    f"❌ no_authority: attested actor {unit_kind}:{bare_unit} may not resume sessions",
                     oc_backend.EXIT_ERROR,
                     code="no_authority",
                 )
+        else:
+            try:
+                caller_id = identity.session_identity(env)
+            except IdentityRefused as err:
+                raise oc_backend.SeatError(
+                    f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code
+                ) from None
+            with target_store.write("state") as tx:
+                state_sessions.check_caller(tx, caller_id, env)
+                holds_primary = state_sessions.holds(tx, caller_id, "role:primary")
+                holds_program = bool(program) and state_sessions.holds(tx, caller_id, f"program:{program}")
+                if not (holds_primary or holds_program):
+                    raise oc_backend.SeatError(
+                        f"❌ no_authority: caller {caller_id!r} holds neither role:primary nor program:{program}",
+                        oc_backend.EXIT_ERROR,
+                        code="no_authority",
+                    )
 
-        eff_model = getattr(a, "model", None) or sess.get("model")
-        if not eff_model:
-            raise oc_backend.SeatError(
-                f"❌ model_not_known: session {a.sid!r} has null model and --model was not supplied",
-                oc_backend.EXIT_ERROR,
-                code="model_not_known",
-            )
-        variant = getattr(a, "variant", None)
-        _validate_engine_launch_choice(engine, agent=None, model=eff_model, variant=variant)
+        # Normalize model & optional explicit effort without forcing --variant.
+        explicit_model_arg = model
+        explicit_effort: str | None = None
+        if explicit_model_arg is not None:
+            raw_m, has_hash, inline_eff = str(explicit_model_arg).strip().partition("#")
+            canonical_in = oc_backend.canonical_model_id(engine, raw_m)
+            if variant is not None or has_hash:
+                spec = f"{canonical_in}#{inline_eff}" if has_hash else canonical_in
+                if engine == "claude":
+                    validated = oc_backend.claude_launch_choice(model=spec, variant=variant)
+                else:
+                    validated = oc_backend.agy_launch_choice(spec, variant)
+                canonical_model = validated["canonical_model"]
+                explicit_effort = validated["effort"]
+            else:
+                canonical_model = canonical_in
+        else:
+            recorded_model = sess.get("model")
+            if not recorded_model:
+                raise oc_backend.SeatError(
+                    f"❌ model_not_known: session {sid!r} has null model and --model was not supplied",
+                    oc_backend.EXIT_ERROR,
+                    code="model_not_known",
+                )
+            canonical_model = oc_backend.canonical_model_id(engine, recorded_model)
+            if variant is not None:
+                if engine == "claude":
+                    validated = oc_backend.claude_launch_choice(model=canonical_model, variant=variant)
+                else:
+                    validated = oc_backend.agy_launch_choice(canonical_model, variant)
+                canonical_model = validated["canonical_model"]
+                explicit_effort = validated["effort"]
 
-        eff_catalog = load_provider_catalog() if catalog is None else catalog
+        # D-2 requested_model-only admission (programless checks exact allocator_providers.model_entry).
         if program is not None:
             prog = _require_room_program(target_room, program)
             if prog.get("lifecycle") != "open":
@@ -2436,7 +2965,8 @@ def cmd_resume(
                     code="not_recorded",
                 )
             if prog_ex:
-                admit = state_sessions.x11_admit_request(prog_ex, requested_model=eff_model, catalog=eff_catalog)
+                eff_catalog = load_provider_catalog() if catalog is None else catalog
+                admit = state_sessions.x11_admit_request(prog_ex, requested_model=canonical_model, catalog=eff_catalog)
                 if not admit["proved"]:
                     raise oc_backend.SeatError(
                         f"❌ {admit['code']}: {admit['reason']}",
@@ -2444,24 +2974,163 @@ def cmd_resume(
                         code=admit["code"],
                     )
         else:
-            # Programless start/resume: judged on engine + catalog entry only (no exclusions read).
-            _catalog_family(eff_model, eff_catalog)
+            if catalog is None:
+                entry = allocator_providers.model_entry(canonical_model)
+            else:
+                models_map = catalog.get("models") if isinstance(catalog, Mapping) else None
+                entry = models_map.get(canonical_model) if isinstance(models_map, Mapping) else None
+            if not isinstance(entry, Mapping) or not isinstance(entry.get("family"), str) or not entry["family"].strip():
+                raise oc_backend.SeatError(
+                    f"❌ not_proved: model {canonical_model!r} is not declared in catalog models",
+                    oc_backend.EXIT_ERROR,
+                    code="not_proved",
+                )
 
+        exp_gen = sess.get("generation") if expect_generation is None else expect_generation
         conn = host if host is not None else oc_backend.connect(require_seats=(engine == "claude"), wait=True)
-        reply = conn.call(
-            "resume_session",
-            session=a.sid,
-            engine=engine,
-            model=eff_model,
-            variant=variant,
-            follow_up=bool(getattr(a, "follow_up", False)),
-            expected_generation=sess.get("generation"),
-        )
-        new_gen = (reply or {}).get("generation")
-        print(f"{a.sid} generation={new_gen}")
-        return 0
+        if engine == "claude":
+            rpc_params: dict[str, Any] = {
+                "execution_id": sid,
+                "expect_generation": exp_gen,
+            }
+            if explicit_model_arg is not None:
+                rpc_params["model"] = canonical_model
+            if explicit_effort is not None:
+                rpc_params["effort"] = explicit_effort
+            if live_replacement:
+                rpc_params["live_replacement"] = True
+            if follow_up:
+                rpc_params["follow_up"] = True
+            if expect_login is not None:
+                rpc_params["expect_login"] = expect_login
+            reply = conn.call("resume", **rpc_params)
+        else:
+            rpc_params = {
+                "operation": "resume",
+                "execution_id": sid,
+                "expect_generation": exp_gen,
+            }
+            if explicit_model_arg is not None:
+                rpc_params["model"] = canonical_model
+            if explicit_effort is not None:
+                rpc_params["effort"] = explicit_effort
+            if live_replacement:
+                rpc_params["live_replacement"] = True
+            reply = conn.call("antigravity", **rpc_params)
+
+        return {
+            "session": sid,
+            "engine": engine,
+            "program": program,
+            "generation": (reply or {}).get("generation"),
+            "reply": dict(reply) if isinstance(reply, Mapping) else {},
+        }
     except StateRefused as exc:
         raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+    finally:
+        _close_if_owned(target_store, owned)
+
+
+# @beacon[
+#   id=oc-seat@cmd_resume,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=CLI entry for generation resume: delegates to resume_session (D-3 & B2 narrow host resume / antigravity(operation='resume'), no --socket, no direct send) and fills Contract C receipt directly.,
+# ]
+def cmd_resume(
+    a: argparse.Namespace,
+    *,
+    store: Store | None = None,
+    room: Room | None = None,
+    host: Any = None,
+    catalog: Mapping[str, Any] | None = None,
+    env: Mapping[str, Any] | None = None,
+    receipt: dict[str, Any] | None = None,
+) -> int:
+    """Start next generation for session S with NO input."""
+    res = resume_session(
+        a.sid,
+        model=getattr(a, "model", None),
+        variant=getattr(a, "variant", None),
+        follow_up=bool(getattr(a, "follow_up", False)),
+        store=store,
+        room=room,
+        host=host,
+        catalog=catalog,
+        env=env,
+    )
+    if receipt is not None:
+        receipt.update({
+            "session": a.sid,
+            "socket": None,
+            "agent": None,
+            "root": res.get("program"),
+        })
+    print(f"{a.sid} generation={res['generation']}")
+    return 0
+
+
+# @beacon[
+#   id=oc-seat@close_session,
+#   slice_labels=opc-seat-lifecycle,opc-pane,
+#   kind=ast,
+#   comment=ONE close owner across all three engines: enforces Dan door 1 or 2 when an attested app:* unit closes (dan_door_required), delegates to Core I-8 sessions.request_close (with attested_actor and door) + wait_for_no_passing, and stops the recorded engine (oc_interrupt, host close_session, or host antigravity close).,
+# ]
+def close_session(
+    sid: str,
+    *,
+    store: Store | None = None,
+    room: Room | None = None,
+    host: Any = None,
+    env: Mapping[str, Any] | None = None,
+    attested_actor: bool = False,
+    door: str | None = None,
+) -> dict[str, Any]:
+    """Close session `sid` through Core I-8 (`request_close`, `wait_for_no_passing`, ONE engine stop)."""
+    from engine.app.pairings import is_dan_door
+
+    target_store, target_room, owned = _open_store_and_room(store=store, room=room)
+    try:
+        sess = _require_room_session(target_room, sid, live=False)
+        engine = sess["engine"]
+        try:
+            with target_store.write(close_write_modules()) as tx:
+                if attested_actor:
+                    try:
+                        unit_kind, bare_unit = identity.attested_unit(environ=env)
+                    except IdentityRefused as err:
+                        raise StateRefused(err.code, err.message) from None
+                    if unit_kind == "app" and not is_dan_door(door):
+                        raise oc_backend.SeatError(
+                            f"❌ dan_door_required: app:{bare_unit} close requires Dan door 1 or 2, got {door!r}",
+                            oc_backend.EXIT_ERROR,
+                            code="dan_door_required",
+                        )
+                close_res = state_sessions.request_close(
+                    tx,
+                    session=sid,
+                    attested_actor=attested_actor,
+                    door=door,
+                    env=env,
+                )
+                closed_ans = target_room.session(sid, tx=tx, live=False)
+        except StateRefused as exc:
+            raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+        if not isinstance(closed_ans, dict) or closed_ans.get("ok") is not True:
+            err = (closed_ans or {}).get("error") if isinstance(closed_ans, dict) else {}
+            code = (err or {}).get("code") or "no_session_row"
+            msg = (err or {}).get("message") or f"session {sid!r} has no row"
+            raise oc_backend.SeatError(f"❌ {code}: {msg}", oc_backend.EXIT_ERROR, code=code)
+        generation = closed_ans["data"]["generation"]
+        state_sessions.wait_for_no_passing(target_store, session=sid)
+        _stop_session_engine(engine, sid, generation, host=host)
+        return {
+            "session": sid,
+            "engine": engine,
+            "generation": generation,
+            "changed": close_res["changed"],
+            "close_requested_at": close_res["close_requested_at"],
+        }
     finally:
         _close_if_owned(target_store, owned)
 
@@ -2470,7 +3139,7 @@ def cmd_resume(
 #   id=oc-seat@cmd_close,
 #   slice_labels=opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Close a session via Core I-8 (sessions.request_close + wait_for_no_passing) and stop its engine using Room.session(S)['engine'] (oc_interrupt for opencode, host close_session for claude, host antigravity close for antigravity with session_id and closed generation); zero idle gate and zero prefix inference.,
+#   comment=CLI close verb delegating directly to close_session with optional attested_actor and door (serving session callers, job:oc-mem-claims, and app:oc-manager-app through ONE close owner).,
 # ]
 def cmd_close(
     a: argparse.Namespace,
@@ -2479,40 +3148,21 @@ def cmd_close(
     room: Room | None = None,
     host: Any = None,
     env: Mapping[str, Any] | None = None,
+    attested_actor: bool = False,
+    door: str | None = None,
 ) -> int:
-    """Close session S through I-8 (`request_close`, `wait_for_no_passing`, engine stop)."""
-    target_store, target_room, owned = _open_store_and_room(store=store, room=room)
-    try:
-        sess = _require_room_session(target_room, a.sid, live=False)
-        engine = sess["engine"]
-        try:
-            with target_store.write(close_write_modules()) as tx:
-                state_sessions.request_close(tx, session=a.sid, env=env)
-                closed_ans = target_room.session(a.sid, tx=tx, live=False)
-        except StateRefused as exc:
-            raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
-        if not isinstance(closed_ans, dict) or closed_ans.get("ok") is not True:
-            err = (closed_ans or {}).get("error") if isinstance(closed_ans, dict) else {}
-            code = (err or {}).get("code") or "no_session_row"
-            msg = (err or {}).get("message") or f"session {a.sid!r} has no row"
-            raise oc_backend.SeatError(f"❌ {code}: {msg}", oc_backend.EXIT_ERROR, code=code)
-        generation = closed_ans["data"]["generation"]
-        state_sessions.wait_for_no_passing(target_store, session=a.sid)
-        if engine == "opencode":
-            try:
-                oc_client.oc_interrupt(a.sid)
-            except Exception:  # noqa: BLE001 — close_requested_at is already durable
-                pass
-        elif engine == "claude":
-            conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-            conn.call("close_session", session_id=a.sid, generation=generation)
-        elif engine == "antigravity":
-            conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-            conn.call("antigravity", operation="close", session_id=a.sid, generation=generation)
-        print(f"closed {a.sid} ({engine})")
-        return 0
-    finally:
-        _close_if_owned(target_store, owned)
+    """Close session S through I-8 (`close_session`)."""
+    res = close_session(
+        a.sid,
+        store=store,
+        room=room,
+        host=host,
+        env=env,
+        attested_actor=attested_actor,
+        door=door,
+    )
+    print(f"closed {a.sid} ({res['engine']})")
+    return 0
 
 
 # @beacon[
@@ -2966,6 +3616,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--role", required=True, choices=("lead", "helper"), help="base opening wording")
     c.add_argument("--manifest-ap", required=True, help="seat-base node holding ## Manifest block")
     c.add_argument("--variant", choices=VARIANTS, help="thinking level")
+    c.add_argument("--cwd", help="explicit working directory (Claude/Neon)")
     c.add_argument("--json", action="store_true", help="emit trailing Contract C JSON receipt")
     c.set_defaults(fn=cmd_create)
 
@@ -2982,10 +3633,12 @@ def build_parser() -> argparse.ArgumentParser:
     prose_flag(f, "--title", help="fork title")
     f.add_argument("--no-wait", action="store_true", help="return after committing M1 without waiting for delivery")
     f.add_argument("--no-auto-resume", action="store_true", help="set auto_resume_on_mail=0")
+    f.add_argument("--keep-open", action="store_true", help="keep session open after --done stop (close_on_done=0)")
     f.add_argument("--queue", action="store_true", help="deliver M1 with delivery='queue' instead of 'steer'")
     f.add_argument("--variant", choices=VARIANTS, help="thinking level")
     f.add_argument("--target", type=float, help="context target fraction")
     f.add_argument("--model", help="override model (Claude/Neon base only; refused on OpenCode)")
+    f.add_argument("--cwd", help="override working directory (Claude/Neon)")
     f.add_argument("--row", help="cast/codebook row")
     f.add_argument("--key", help="explicit idempotent M1 message key")
     f.add_argument("--json", action="store_true", help="emit trailing Contract C JSON receipt")
@@ -3009,10 +3662,12 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--model", help="override provider/model")
     q.add_argument("--ladder", help="allocator ladder name for seat choice")
     q.add_argument("--variant", choices=VARIANTS, help="thinking level")
+    q.add_argument("--cwd", help="explicit working directory (Claude/Neon)")
     q.add_argument("--target", type=float, help="context target fraction")
     prose_flag(q, "--title", help="session title")
     q.add_argument("--no-wait", action="store_true", help="return after committing M1 without waiting for delivery")
     q.add_argument("--no-auto-resume", action="store_true", help="set auto_resume_on_mail=0")
+    q.add_argument("--keep-open", action="store_true", help="keep session open after --done stop (close_on_done=0)")
     q.add_argument("--queue", action="store_true", help="deliver M1 with delivery='queue' instead of 'steer'")
     q.add_argument("--row", help="cast/codebook row")
     q.add_argument("--standing-role", help="seat new session into role:<R> (caller must hold role:primary)")
@@ -3029,10 +3684,12 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--model", help="override agent provider/model")
     d.add_argument("--ladder", help="allocator ladder name for seat choice")
     d.add_argument("--variant", choices=VARIANTS, help="thinking level")
+    d.add_argument("--cwd", help="explicit working directory (Claude/Neon)")
     d.add_argument("--target", type=float, help="context target fraction")
     prose_flag(d, "--title", help="session title")
     d.add_argument("--no-wait", action="store_true", help="return after committing M1 without waiting for delivery")
     d.add_argument("--no-auto-resume", action="store_true", help="set auto_resume_on_mail=0")
+    d.add_argument("--keep-open", action="store_true", help="keep session open after --done stop (close_on_done=0)")
     d.add_argument("--queue", action="store_true", help="deliver M1 with delivery='queue' instead of 'steer'")
     d.add_argument("--row", help="cast/codebook row")
     d.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
@@ -3121,17 +3778,22 @@ parser = build_parser
 #   id=oc-seat@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=CLI entry point for Destination 2 oc_seat: parses commands, dispatches to Core/Room-backed verbs, emits optional Contract C JSON receipts, and reports StaleBuildError as exit 75.,
+#   comment=CLI entry point for Destination 2 oc_seat: parses commands, dispatches to Core/Room-backed verbs with explicit receipt out-dict (leaving row=None), emits optional Contract C JSON receipts from start/resume results directly, and reports StaleBuildError as exit 75.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     """Run one oc_seat command."""
     ap = build_parser()
     a = ap.parse_args(argv)
-    want_json = bool(getattr(a, "json", False)) and a.cmd in ("quick", "dispatch", "fork", "create", "resume")
+    want_receipt = (
+        bool(getattr(a, "json", False)) or oc_receipt._env_receipt_file() is not None
+    ) and a.cmd in ("quick", "dispatch", "fork", "create", "resume")
     rec: dict[str, Any] = {}
     try:
-        rc = a.fn(a)
-        if want_json:
+        if a.cmd in ("quick", "dispatch", "fork", "create", "resume"):
+            rc = a.fn(a, receipt=rec)
+        else:
+            rc = a.fn(a)
+        if want_receipt:
             outcome = "ok" if rc == 0 else ("unknown" if rc == oc_backend.EXIT_UNKNOWN else "failed")
             err = None if rc == 0 else oc_receipt.make_error("operation_failed", f"exit {rc}")
             oc_receipt.emit_receipt(outcome, error=err, **rec)
@@ -3144,7 +3806,7 @@ def main(argv: list[str] | None = None) -> int:
         return 75
     except oc_backend.SeatError as e:
         rc = oc_backend.report(e)
-        if want_json:
+        if want_receipt:
             outcome = "unknown" if (e.lost or rc == oc_backend.EXIT_UNKNOWN) else "failed"
             oc_receipt.emit_receipt(outcome, error=oc_receipt.make_error(e), **rec)
         return rc

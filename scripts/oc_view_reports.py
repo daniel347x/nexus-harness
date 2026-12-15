@@ -1,25 +1,23 @@
-"""Bounded conductors-and-reports projection for the boom (observation only)."""
+"""Bounded conductors-and-reports projection for the boom (Destination 2, U9-P1)."""
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import json
 import re
-import subprocess
-import sys
-import time
-from pathlib import Path
+from typing import Any
 
-from oc_client import msg_created, msg_text, msg_tools, msg_type, oc_list
-from oc_running import brief, metadata, short_ids
-from engine.meta.rules import activity, links, session_socket
-from oc_binding import row_session_id
-from oc_claude_view import agy_messages, is_agy_id, is_claude_id, phase_note
-from oc_claude_view import messages as claude_messages
+from oc_client import msg_created, msg_text, msg_tools, msg_type
+from oc_running import brief, short_ids
+
+
+def _meta(session: Any) -> dict[str, Any]:
+    md = session.get("metadata") if isinstance(session, dict) else None
+    return md if isinstance(md, dict) else {}
 from workflowy_read import split_node_read
 
 ACCOUNT_CALLS = 24
 ACCOUNT_BYTES = 64 * 1024
-ACCOUNT_SECONDS = 4.5
 
 
 def crop_ends(text, end=500, head=None):
@@ -64,9 +62,6 @@ def rounds(messages):
     return groups
 
 
-from dataclasses import dataclass
-
-
 @dataclass(frozen=True)
 class HandoffTurn:
     """Typed result of resolving a previous Conductor's closing turn: ``final`` text when known, else ``error``."""
@@ -92,7 +87,6 @@ def handoff_turn(messages, successor_created) -> HandoffTurn:
                            if created > successor_created and msg_type(m) not in ("assistant", "idle")), len(ordered))
     last_at_creation = before[-1][1]
     idle = msg_type(last_at_creation) == "idle"
-    # Some histories expose terminal completion time without a separate idle marker.
     if msg_type(last_at_creation) == "assistant" and last_at_creation.get("finish") == "stop":
         try:
             completed = int((last_at_creation.get("time") or {}).get("completed") or 0)
@@ -109,12 +103,7 @@ def handoff_turn(messages, successor_created) -> HandoffTurn:
 
 
 def final_of_handoff_turn(messages, successor_created):
-    """Close the turn spanning successor creation, not the later incoming return/steer turn.
-
-    Idle records are lifecycle markers, NOT incoming messages. A known idle state at creation
-    means no turn spans it: use the last pre-creation assistant text instead. Tool-only assistant
-    messages belong to the ongoing turn; they neither close it nor start a wake-up.
-    """
+    """Close the turn spanning successor creation, not the later incoming return/steer turn."""
     turn = handoff_turn(messages, successor_created)
     return (turn.final if turn.error is None else turn.error), turn.wakes
 
@@ -133,8 +122,35 @@ def last_worker_text(session, messages):
     return msg_text(texts[-1]) if texts else "No assistant text yet."
 
 
+def _recorded_time(session: dict[str, Any]) -> float:
+    """Recorded session timestamp in milliseconds from Room's row or session dict (never inferred)."""
+    t = session.get("time") or {}
+    for val in (t.get("updated"), t.get("created"), session.get("updated_at"), session.get("started_at")):
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return float(val * 1000 if val < 1e11 else val)
+    return 0.0
+
+
+def _recorded_parent(session: dict[str, Any]) -> list[str]:
+    parent = session.get("parent") or session.get("parentID") or _meta(session).get("parent")
+    return [parent] if isinstance(parent, str) and parent else []
+
+
+def _recorded_socket(session: dict[str, Any]) -> str | None:
+    raw = session.get("socket") or _meta(session).get("socket")
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
+def _row_session_id(row: dict[str, Any]) -> str | None:
+    for key in ("session_id", "session", "holder", "opencode_session_id"):
+        val = row.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 def selected_workers(inventory, entry, status_ok, status, finished=5, workers=None):
-    rows = sorted(inventory.workers(entry), key=lambda s: (-activity(s), s["id"]))
+    rows = sorted(inventory.workers(entry), key=lambda s: (-_recorded_time(s), s["id"]))
     live = [s for s in rows if status_ok and status.get(s["id"], "idle") != "idle"]
     rest = [s for s in rows if s not in live]
     if workers == "all":
@@ -146,7 +162,7 @@ def selected_workers(inventory, entry, status_ok, status, finished=5, workers=No
 
 
 def dispatch_number(inventory, entry, worker):
-    pending, seen = list(links(worker)), set()
+    pending, seen = list(_recorded_parent(worker)), set()
     while pending and len(seen) < 64:
         sid = pending.pop(0)
         if sid in seen:
@@ -156,18 +172,18 @@ def dispatch_number(inventory, entry, worker):
             n = entry.numbers[sid]
             return f"-{n:03d}" if n is not None else "unknown number"
         if sid in inventory.by_id:
-            pending.extend(links(inventory.by_id[sid]))
-    return "UNKNOWN"
+            pending.extend(_recorded_parent(inventory.by_id[sid]))
+    return "not recorded"
 
 
 # @beacon[
 #   id=oc-view@read_accounts,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Bounded direct-child human accounts for selected reports and sockets; the shared node.read splitter removes leading archive and elision banners while archive labels guards crops and fallback errors stay explicit.,
+#   comment=Read bounded direct-child human accounts for selected reports and sockets via Workflowy without wall-clock timeouts or silent error swallows.,
 # ]
 async def read_accounts(requests, progress=None, client=None, program=None):
-    """Read bounded accounts through shared node framing, retaining existing display normalization."""
+    """Read bounded accounts through shared node framing with zero wall-clock deadlines or silent swallows."""
     from oc_view import Workflowy, _HEAD_RE
 
     result = {"accounts": {}, "calls": 0, "notes": []}
@@ -188,42 +204,33 @@ async def read_accounts(requests, progress=None, client=None, program=None):
         try:
             data = json.loads(text)
             if isinstance(data, dict) and (data.get("error") or data.get("success") is False):
-                raise RuntimeError("Workflowy read failed")
+                err = data.get("error")
+                raise RuntimeError(f"Workflowy read failed: {err}")
         except json.JSONDecodeError:
             pass
         return text
 
-    async def read():
-        if client is not None:
-            await read_with(client)
-        else:
-            async with Workflowy() as wf:
-                await read_with(wf)
-
     async def read_with(wf):
         nonlocal account_index
         if program:
-            try:
-                headings = await call(wf, "lightning_rod", "render_tags", {
-                    "root_handle": program, "tags": ["prog-human"], "postfix_policy": "slice",
-                    "match_scope": "name", "headings_only": True, "descend_policy": "all",
-                    "push_to_modal": False,
-                })
-                account_index, stack = {}, {}
-                for line in headings.splitlines():
-                    match = _HEAD_RE.match(line)
-                    if not match:
-                        continue
-                    level, short, title = len(match[1]), match[2], match[3]
-                    stack[level] = (short, title)
-                    bare = re.sub(r"^\[ap:[^\]]+\]\s*", "", title.removeprefix("📦 ")).strip().removeprefix("📦 ")
-                    if bare.startswith("🗣️ For the human") and level - 1 in stack:
-                        parent_short, parent_title = stack[level - 1]
-                        ap = re.match(r"\[ap:[A-Z0-9]+\]", parent_title.removeprefix("📦 "), re.I)
-                        for key in (parent_short, ap[0] if ap else parent_short):
-                            account_index[key] = short
-            except Exception:
-                result["notes"].append("human account index unavailable; direct-child lookup fallback")
+            headings = await call(wf, "lightning_rod", "render_tags", {
+                "root_handle": program, "tags": ["prog-human"], "postfix_policy": "slice",
+                "match_scope": "name", "headings_only": True, "descend_policy": "all",
+                "push_to_modal": False,
+            })
+            account_index, stack = {}, {}
+            for line in headings.splitlines():
+                match = _HEAD_RE.match(line)
+                if not match:
+                    continue
+                level, short, title = len(match[1]), match[2], match[3]
+                stack[level] = (short, title)
+                bare = re.sub(r"^\[ap:[^\]]+\]\s*", "", title.removeprefix("📦 ")).strip().removeprefix("📦 ")
+                if bare.startswith("🗣️ For the human") and level - 1 in stack:
+                    parent_short, parent_title = stack[level - 1]
+                    ap = re.match(r"\[ap:[A-Z0-9]+\]", parent_title.removeprefix("📦 "), re.I)
+                    for key in (parent_short, ap[0] if ap else parent_short):
+                        account_index[key] = short
         semaphore = asyncio.Semaphore(4)
 
         async def one(req):
@@ -236,96 +243,134 @@ async def read_accounts(requests, progress=None, client=None, program=None):
 
     async def read_one(wf, req):
         handle = req["handle"]
-        try:
-            child = (account_index.get(handle) or account_index.get(handle[:8])) if account_index is not None else None
-            if not child:
-                # The index covers tagged accounts. An untagged human child still qualifies by name.
-                headings = await call(wf, "glimpse", "run", {
-                    "root_handle": handle, "allow_anchor_dock": True,
-                    "recursive": False, "headings_only": True, "push_to_modal": False,
-                })
-                for line in headings.splitlines():
-                    match = _HEAD_RE.match(line)
-                    if match and len(match[1]) == 2:
-                        title = re.sub(r"^\[ap:[^\]]+\]\s*", "", match[3].removeprefix("📦 ")).strip().removeprefix("📦 ")
-                        if title.startswith("🗣️ For the human"):
-                            child = match[2]
-                            break
-            target = child or (handle if req.get("report") else None)
-            if target:
-                text = await call(wf, "node", "read", {
-                    "node_handle": target, "max_lines": 24, "with_line_numbers": False,
-                })
-                archived, name, note = split_node_read(text)
-                if not archived and name.startswith("⚠"):
-                    raise RuntimeError("unavailable account")
-                note = re.sub(r"^\[note:[^\n]*\]\s*\n?", "", note.lstrip(), count=1)
-                result["accounts"][handle] = {"text": crop_ends(note, 650), "source": target,
-                                               "kind": ("human account" if child else "report note") + (" (archived)" if archived else "")}
-        except Exception as error:
-            result["notes"].append(f"{handle}: {brief(error, 80)}; conversation fallback")
+        child = (account_index.get(handle) or account_index.get(handle[:8])) if account_index is not None else None
+        if not child:
+            headings = await call(wf, "glimpse", "run", {
+                "root_handle": handle, "allow_anchor_dock": True,
+                "recursive": False, "headings_only": True, "push_to_modal": False,
+            })
+            for line in headings.splitlines():
+                match = _HEAD_RE.match(line)
+                if match and len(match[1]) == 2:
+                    title = re.sub(r"^\[ap:[^\]]+\]\s*", "", match[3].removeprefix("📦 ")).strip().removeprefix("📦 ")
+                    if title.startswith("🗣️ For the human"):
+                        child = match[2]
+                        break
+        target = child or (handle if req.get("report") else None)
+        if target:
+            text = await call(wf, "node", "read", {
+                "node_handle": target, "max_lines": 24, "with_line_numbers": False,
+            })
+            archived, name, note = split_node_read(text)
+            if not archived and name.startswith("⚠"):
+                raise RuntimeError(f"unavailable account at {target}: {name}")
+            note = re.sub(r"^\[note:[^\n]*\]\s*\n?", "", note.lstrip(), count=1)
+            result["accounts"][handle] = {
+                "text": crop_ends(note, 650),
+                "source": target,
+                "kind": ("human account" if child else "report note") + (" (archived)" if archived else ""),
+            }
 
-    try:
-        await asyncio.wait_for(read(), timeout=ACCOUNT_SECONDS - 0.5)
-    except Exception:
-        result["notes"].append("account reads timed out/unavailable; conversation fallback")
+    if client is not None:
+        await read_with(client)
+    else:
+        async with Workflowy() as wf:
+            await read_with(wf)
     return result
 
 
-async def fetch_accounts(requests):
-    """Isolate MCP cleanup as well as calls; never leave a hung client delaying the boom."""
-    requests = list({r["handle"]: r for r in requests}.values())
-    if not requests:
+async def fetch_accounts(requests, *, program=None):
+    """Deduplicate and read accounts directly with zero subprocess wrapper or wall-clock timeout."""
+    deduped = list({r["handle"]: r for r in requests}.values())
+    if not deduped:
         return {"accounts": {}, "calls": 0, "notes": []}
-    code = ("import asyncio,json,sys; from oc_view_reports import read_accounts; "
-            "emit=lambda result: print(json.dumps(result),flush=True); "
-            "emit(asyncio.run(read_accounts(json.loads(sys.argv[1]),progress=emit)))")
+    return await read_accounts(deduped, program=program)
+
+
+def _opencode_messages_for_view(raw_messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Project opencode_records.read_conversation messages into the shared view-message shape."""
+    out: list[dict[str, Any]] = []
+    for item in raw_messages:
+        if not isinstance(item, dict):
+            continue
+        if "info" in item and isinstance(item["info"], dict):
+            out.append(item)
+            continue
+        role = item.get("role") or item.get("type") or ""
+        time_obj = item.get("time") if isinstance(item.get("time"), dict) else {}
+        parts = item.get("parts") if isinstance(item.get("parts"), list) else []
+        out.append({
+            "info": {
+                "id": item.get("id"),
+                "role": role,
+                "time": time_obj,
+                "finish": item.get("finish"),
+            },
+            "parts": parts,
+            "type": role,
+            "role": role,
+            "time": time_obj,
+            "finish": item.get("finish"),
+        })
+    return out
+
+
+def report_messages(sid: str, *, room=None, session: dict[str, Any] | None = None):
+    """Read a session's messages by Room.session(sid).engine via opencode_records, claude_records, or agy_records."""
+    from oc_claude_view import messages as claude_or_agy_messages
+    import opencode_records
+
+    row = session
+    owned = False
+    if row is None:
+        if room is None:
+            from engine.room import Room
+            room = Room.open()
+            owned = True
+        try:
+            ans = room.session(sid, live=False)
+        finally:
+            if owned and (not isinstance(ans, dict) or (ans.get("data") or {}).get("engine") == "opencode"):
+                room.store.close()
+                owned = False
+        if not isinstance(ans, dict) or ans.get("ok") is False or ans.get("error"):
+            err = ans.get("error") if isinstance(ans, dict) else ans
+            if isinstance(err, dict) and err.get("code") == "not_found":
+                if owned:
+                    room.store.close()
+                raise RuntimeError(f"no_session_row: {sid}")
+            if owned:
+                room.store.close()
+            raise RuntimeError(f"Room.session({sid}) unreadable: {err}")
+        row = ans.get("data") or {}
     try:
-        process = await asyncio.to_thread(subprocess.run, [sys.executable, "-c", code, json.dumps(requests)],
-                                          cwd=str(Path(__file__).resolve().parent), capture_output=True,
-                                          text=True, encoding="utf-8", timeout=ACCOUNT_SECONDS, check=True)
-        return json.loads(process.stdout.splitlines()[-1])
-    except subprocess.TimeoutExpired as error:
-        output = error.stdout or b""
-        if isinstance(output, bytes):
-            output = output.decode("utf-8", errors="replace")
-        for line in reversed(output.splitlines()):
-            try:
-                result = json.loads(line)
-                result["notes"].append("account deadline reached; unread accounts use conversation fallback")
-                result["calls"] = f"{result['calls']}–{ACCOUNT_CALLS}"
-                return result
-            except (ValueError, KeyError, TypeError):
-                continue
-        return {"accounts": {}, "calls": f"≤{ACCOUNT_CALLS}",
-                "notes": ["account probe unavailable/deadline exceeded; conversation fallback"]}
-    except Exception as error:
-        return {"accounts": {}, "calls": f"≤{ACCOUNT_CALLS}",
-                "notes": [f"account probe unavailable ({type(error).__name__}); conversation fallback"]}
-
-
-def report_messages(sid):
-    """A complete history or an honest failure across all three backends: OpenCode's API (bounded over all cursor
-    pages), Claude's native transcript, or Antigravity's stored host events v2."""
-    if is_agy_id(sid):
-        return agy_messages(sid, include_tool_bodies=False)
-    if is_claude_id(sid):
-        return claude_messages(sid)
-    return oc_list(f"/api/session/{sid}/message", {"order": "asc"}, timeout=4,
-                   deadline=time.monotonic() + 4)
+        engine = str(row.get("engine") or "").strip().lower()
+        if not engine:
+            raise RuntimeError(f"no_session_engine: {sid}")
+        if engine == "opencode":
+            conv = opencode_records.read_conversation(sid)
+            return _opencode_messages_for_view(conv.get("messages") or [])
+        if engine in ("claude", "antigravity"):
+            return claude_or_agy_messages(sid, room=room)
+        raise RuntimeError(f"unsupported_engine: {engine} ({sid})")
+    finally:
+        if owned:
+            room.store.close()
 
 
 # @beacon[
 #   id=oc-view@program_reports,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Last registry conductors across OpenCode, Claude and Antigravity/Neon with handoff-turn closing text before the next incoming message and collapsed wake-ups plus program-wide worker/human accounts, omitting internal Workflowy account-budget diagnostics.,
+#   comment=Project conductors and workers from Room.program, Room.seat, Room.reports, and engine-routed conversation readers (opencode_records/claude_records/agy_records) with visible named read errors and no wall-clock deadlines.,
 # ]
-async def program_reports(inventory, entry, info, args, status_ok, status, messages, ago, wf=None):
+async def program_reports(inventory, entry, info, args, status_ok, status, messages, ago, wf=None, *, room=None):
+    from oc_claude_view import phase_note
+
     rows = sorted((r for r in (info or {}).get("registry", []) if isinstance(r, dict)),
                   key=lambda r: int(r.get("number") or 0))
     if not rows:
-        rows = [{"number": entry.numbers[s["id"]], "opencode_session_id": s["id"]} for s in entry.conductors]
+        rows = [{"number": entry.numbers.get(s["id"]), "session_id": s["id"]} for s in entry.conductors]
     displayed = rows[-getattr(args, "conductors", 3):]
     workers = selected_workers(inventory, entry, status_ok, status, getattr(args, "finished", 5), args.workers)
     histories, errors, requests = {}, {}, []
@@ -336,56 +381,55 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
             try:
                 async with semaphore:
                     histories[sid] = await asyncio.to_thread(messages, sid)
-            except Exception:
-                errors[sid] = "messages unavailable"
+            except Exception as exc:
+                errors[sid] = f"messages unreadable ({type(exc).__name__}: {brief(exc, 120)})"
+
     await asyncio.gather(*(history(sid) for sid in dict.fromkeys(
-        [row_session_id(r) for r in displayed] + [w["id"] for w in workers])))
+        [_row_session_id(r) for r in displayed] + [w["id"] for w in workers])))
     for row in displayed[:-1]:
         if isinstance(row.get("report"), str) and row["report"].strip():
             requests.append({"handle": row["report"], "report": True})
-    # each worker's socket by Meta's rule (its stamp's, else its first prompt's, derived) over the messages read above
-    sockets = {w["id"]: session_socket(w, first_prompt(w, histories.get(w["id"], [])))[0] for w in workers}
+    sockets = {w["id"]: _recorded_socket(w) for w in workers}
     for worker in workers:
         if sockets[worker["id"]]:
             requests.append({"handle": sockets[worker["id"]], "report": False})
     if args.no_workflowy:
         accounts = {"accounts": {}, "calls": 0, "notes": []}
     elif wf is not None:
-        # Reuse the header client: importing/initializing another MCP client can exceed the entire
-        # account deadline on WSL. Cancellation is bounded; the owning run closes this client once.
-        accounts = await read_accounts(list({r["handle"]: r for r in requests}.values()), client=wf, program=entry.key[1])
+        accounts = await read_accounts(
+            list({r["handle"]: r for r in requests}.values()),
+            client=wf,
+            program=entry.key[1],
+        )
     else:
-        accounts = await fetch_accounts(requests)
+        accounts = await fetch_accounts(requests, program=entry.key[1])
     found = accounts["accounts"]
     ids = short_ids(inventory.by_id)
-    lines = [f"  conductors: last {len(displayed)} of {len(rows)} · registry order"]
+    lines = [f"  conductors: last {len(displayed)} of {len(rows)} · seat order"]
     emitted = set(histories)
-    # Allocate short excerpts evenly so workers remain readable even after long conductor closeouts.
     end = min(500, max(100, 2200 // max(1, 2 * max(0, len(displayed) - 1) + len(workers))))
 
     def excerpt(label, text, opening=False):
         lines.append("    " + label + ":")
-        # Keep the handoff summary's opening paragraph (bounded) so successor and saved-state
-        # facts survive even when many displayed conductors reduce the normal per-end budget.
         head = max(end, min(400, len(text.partition("\n")[0]))) if opening else None
         lines.extend("      " + line for line in crop_ends(text, end, head=head).splitlines())
 
     for row in displayed:
-        sid = row_session_id(row)
+        sid = _row_session_id(row)
         number = row.get("number")
         label = f"-{int(number):03d}" if number is not None else "-???"
         current = row is rows[-1]
         s = inventory.by_id.get(sid)
-        st = status.get(sid, "idle") if status_ok and s else "UNKNOWN"
+        st = status.get(sid, "idle") if status_ok and s else "not known"
+        note = phase_note(s) if s else ""
         lines.append(f"  {label} · {ids.get(sid, sid or 'unbound')} · {st} · {'current' if current else 'handed off'}"
-                     + (f" · {brief(phase_note(s), 120)}" if phase_note(s) else ""))
+                     + (f" · {brief(note, 120)}" if note else ""))
         msgs = histories.get(sid, [])
         created = (s.get("time") or {}).get("created") if s else None
         own_msgs = [m for m in msgs if not created or not msg_created(m) or msg_created(m) >= created]
         if sid in errors:
             lines.append("    " + errors[sid])
         elif current:
-            # Suppress only the ignition (first user); subsequent steers remain visible.
             first_user = next((m for m in own_msgs if msg_type(m) == "user"), None)
             recent = [m for m in own_msgs if m is not first_user and msg_type(m) in ("user", "assistant") and msg_text(m).strip()]
             for m in recent[-args.lines:]:
@@ -395,7 +439,7 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
                 lines.append("    No recent text after ignition (session absent or not started).")
         else:
             successor = rows[rows.index(row) + 1]
-            next_session = inventory.by_id.get(row_session_id(successor), {})
+            next_session = inventory.by_id.get(_row_session_id(successor), {})
             boundary = (next_session.get("time") or {}).get("created")
             final, wakes = final_of_handoff_turn(own_msgs, boundary)
             excerpt("handoff-turn final", final, opening=True)
@@ -408,17 +452,18 @@ async def program_reports(inventory, entry, info, args, status_ok, status, messa
             if account:
                 excerpt(f"{account['kind']} {account['source']}", account["text"])
 
-    lines.append(f"  Workers across program: {len(workers)} shown · live first, then newest finished/idle activity (not acceptance)")
+    lines.append(f"  Workers across program: {len(workers)} shown · live first, then newest recorded timestamp (not acceptance)")
     for worker in workers:
         sid = worker["id"]
-        st = ("LIVE" if status.get(sid, "idle") != "idle" else "finished/idle") if status_ok else "UNKNOWN"
-        agent = worker.get("agent") or metadata(worker).get("agent") or "?"
-        lines.append(f"  {ids[sid]} · {st} · {brief(agent, 32)} · {brief(worker.get('title'), 85)} · dispatched {dispatch_number(inventory, entry, worker)} · {ago(activity(worker))}"
-                     + (f" · {brief(phase_note(worker), 100)}" if phase_note(worker) else ""))
+        st = ("LIVE" if status.get(sid, "idle") != "idle" else "finished/idle") if status_ok else "not known"
+        agent = worker.get("agent") or _meta(worker).get("agent") or "not recorded"
+        note = phase_note(worker)
+        lines.append(f"  {ids[sid]} · {st} · {brief(agent, 32)} · {brief(worker.get('title'), 85)} · dispatched {dispatch_number(inventory, entry, worker)} · {ago(_recorded_time(worker))}"
+                     + (f" · {brief(note, 100)}" if note else ""))
         socket = sockets[sid]
         account = found.get(socket)
         if account:
             excerpt(f"socket human account {account['source']} ← {socket}", account["text"])
         else:
-            excerpt("last assistant (account unavailable)" if sid not in errors else "UNKNOWN", errors.get(sid) or last_worker_text(worker, histories.get(sid, [])))
+            excerpt("last assistant (account unavailable)" if sid not in errors else "not known", errors.get(sid) or last_worker_text(worker, histories.get(sid, [])))
     return lines, emitted

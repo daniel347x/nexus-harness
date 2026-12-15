@@ -32,17 +32,16 @@ SUBS_SCHEMA_PATH = REPO / "config" / "subscriptions.schema.json"
 
 REQUIRED_V1_KEYS = (
     "schema",
-    "seat_caps",
     "rules",
     "families",
+    "models",
+    "background_work",
     "family_display",
     "model_variants",
     "model_twins",
     "claude_subscription",
     "peak_clocks",
     "go_peak_models",
-    "defaults",
-    "conversions",
     "refusals",
 )
 
@@ -76,18 +75,18 @@ EXPECTED_SUBSCRIPTION_FAMILIES = {
 }
 
 EXPECTED_PROVIDERS_TABLE = {
-    "claude": ("anthropic", "claude", "multi_login", None, "anthropic"),
-    "chatgpt": ("openai", "chatgpt", "multi_login", None, "openai"),
-    "grok": ("xai", "grok", "single_or_cred", None, "xai"),
-    "kimi": ("kimi-code-plan-global", "kimi", "single_account", "main", "kimi"),
-    "zai": ("zai-coding-plan", "glm", "single_account", "main", "zai"),
-    "opencode-go": ("opencode-go", "go", "single_or_cred", None, "go"),
-    "ollama": ("ollama-cloud", "ollama", "single_account", "main", "ollama"),
-    "commandcode": ("commandcode", "cmdcode", "single_account", "main", "cmdcode"),
-    "opendesign": ("opendesign", "opendesign", "single_account", "main", "opendesign"),
-    "openrouter": ("openrouter", "openrouter", "credential_key", None, "openrouter"),
-    "neon": ("antigravity", "neon", "multi_login", None, None),
-    "ledger": (None, None, "ledger_estimate", None, None),
+    "claude": ("anthropic", "claude", "multi_login", "anthropic"),
+    "chatgpt": ("openai", "chatgpt", "multi_login", "openai"),
+    "grok": ("xai", "grok", "single_or_cred", "xai"),
+    "kimi": ("kimi-code-plan-global", "kimi", "single_account", "kimi"),
+    "zai": ("zai-coding-plan", "glm", "single_account", "zai"),
+    "opencode-go": ("opencode-go", "go", "single_or_cred", "go"),
+    "ollama": ("ollama-cloud", "ollama", "single_account", "ollama"),
+    "commandcode": ("commandcode", "cmdcode", "single_account", "cmdcode"),
+    "opendesign": ("opendesign", "opendesign", "single_account", "opendesign"),
+    "openrouter": ("openrouter", "openrouter", "credential_key", "openrouter"),
+    "neon": ("antigravity", "neon", "multi_login", None),
+    "ledger": (None, None, "ledger_estimate", None),
 }
 
 EXPECTED_LIVE_RETRY_DEFAULTS = {
@@ -146,10 +145,8 @@ def _make_synthetic_configs(tmp_path: Path) -> tuple[Path, Path]:
             "call_provider": "synth-pool",
             "subscription_family": "synth",
             "account_mode": "single_or_cred",
-            "default_account": None,
             "transport_route": "synth",
             "source_label": "synthetic/v1/usage",
-            "refusal_default_account": "main",
         }
     )
     if isinstance(template_provider.get("capabilities"), dict):
@@ -323,34 +320,23 @@ def test_at_pb02_v2_required_keys_shape_guard_and_fail_closed(tmp_path):
     assert set(data["subscription_families"]) == EXPECTED_SUBSCRIPTION_FAMILIES
     assert data["account_display_order"] == ["personal", "work", "third", "main", "default"]
     assert set(data["providers"]) == set(EXPECTED_PROVIDERS_TABLE)
-    for meter_id, (call_prov, sub_fam, mode, def_acct, route_id) in EXPECTED_PROVIDERS_TABLE.items():
+    for meter_id, (call_prov, sub_fam, mode, route_id) in EXPECTED_PROVIDERS_TABLE.items():
         row = data["providers"][meter_id]
         assert row["call_provider"] == call_prov, meter_id
         assert row["subscription_family"] == sub_fam, meter_id
         assert row["account_mode"] == mode, meter_id
         assert "billing_identity" not in row, meter_id
-        assert row["default_account"] == def_acct, meter_id
+        assert "default_account" not in row, meter_id
+        assert "refusal_default_account" not in row, meter_id
         assert row["transport_route"] == route_id, meter_id
-    assert data["providers"]["opencode-go"]["refusal_default_account"] == "main"
 
     # Public typed API checks.
     assert set(ap.subscription_providers()) == set(EXPECTED_PROVIDERS_TABLE)
     assert not hasattr(ap, "billed_providers")
-    assert ap.single_account_map() == {
-        "kimi-code-plan-global": "main",
-        "zai-coding-plan": "main",
-        "ollama-cloud": "main",
-        "commandcode": "main",
-        "opendesign": "main",
-    }
-    assert ap.single_account_map(include_refusal_defaults=True) == {
-        "kimi-code-plan-global": "main",
-        "zai-coding-plan": "main",
-        "ollama-cloud": "main",
-        "commandcode": "main",
-        "opendesign": "main",
-        "opencode-go": "main",
-    }
+    assert not hasattr(ap, "single_account_map")
+    assert not hasattr(ap, "defaults")
+    assert not hasattr(ap, "conversion")
+    assert not hasattr(ap, "window_conversion_spec")
     assert ap.peak_families() == frozenset({"glm", "go"})
     assert ap.deepseek_pools() == frozenset({"go", "ollama", "cmdcode", "opendesign"})
     assert ap.account_display_order() == ("personal", "work", "third", "main", "default")
@@ -380,9 +366,9 @@ def test_at_pb02_v2_required_keys_shape_guard_and_fail_closed(tmp_path):
     bp, lbl, kind = ap.normalize_billing_account("opencode-go", "opencode-go:go")
     assert bp == "opencode-go" and lbl == "go"
     bp, lbl, kind = ap.normalize_billing_account("opencode-go", None)
-    assert bp == "opencode-go" and lbl is None and kind == "unattributed"
+    assert bp == "opencode-go" and lbl is None and kind == "not_recorded"
     bp, lbl, kind = ap.normalize_billing_account("zai-coding-plan", None)
-    assert bp == "zai-coding-plan" and lbl == "main" and kind == "single_account"
+    assert bp == "zai-coding-plan" and lbl is None and kind == "not_recorded"
 
     # Fail-closed: deleting ANY of the 13 _REQUIRED keys raises ProviderDataError.
     for key in REQUIRED_V1_KEYS:

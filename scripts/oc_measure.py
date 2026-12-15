@@ -42,30 +42,18 @@ import argparse
 import asyncio
 import json
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import Workflowy  # noqa: E402
-from oc_pack import (PKG_DIR, PROXY_TTL, block_under, compose, host_path, parse_manifest, render_items,  # noqa: E402
-                     symbol_params)
-from oc_seat import agent_model, seat_base_opening  # noqa: E402
 
 OVERHEAD = 26_000        # OpenCode's system prompt + tool definitions in every warm prefix (measured on earlier warm-ups)
 # Bytes per token by model family (substring of the agent name → ratio), fitted from earlier warm-ups.
 DEFAULT_BPT = (("opus", 2.8), ("fable", 2.8), ("ds41", 4.6), ("deepseek", 4.6), ("qwen", 3.3))
-# $ per million tokens: (cache read, cache write AS BILLED here). Anthropic writes go through the payload proxy, whose
-# TTL sets the write price: 5m = 1.25× base input (default since Manager-Session-064), 1h = 2× ([ap:QS2ZHC]); OpenRouter
-# models list their own. Estimates for orientation.
-_W = 2.0 if PROXY_TTL == "1h" else 1.25
+# $ per million tokens: (cache read, cache write AS BILLED here). Estimates for orientation (5m write rate 1.25x).
+_W = 1.25
 RATES = {"opus55": (0.20, 4.0 * _W), "opus55-or": (0.20, 4.0 * _W), "fable51": (0.25, 10.0 * _W),
          "fable51-or": (0.25, 10.0 * _W), "fable52": (0.20, 8.0 * _W), "qwen3-max": (0.25, 2.50),
          "ds41-flash": (0.006, 0.30)}
-# Render cache: byte counts of rendered items, keyed by the exact manifest line, kept CACHE_TTL_S. The daemon resolves
-# symbol names at ~0.9 s each (a 70-symbol render takes about a minute), so re-measuring an unchanged line (RECON's
-# render line when the conductor measures the full manifest) should cost nothing. --no-cache bypasses it.
-CACHE_PATH = PKG_DIR / "measure_cache.json"
-CACHE_TTL_S = 1800
 
 
 # ----------------------------------------------------------------------------------------------- pure helpers
@@ -84,8 +72,8 @@ def map_roots(items: list[tuple]) -> list[str]:
         if kind == "render" and arg.startswith("lightning_rod render_symbols"):
             try:
                 j = json.loads(arg.split(" ", 2)[2])
-            except Exception:  # noqa: BLE001
-                continue
+            except (IndexError, ValueError) as exc:
+                raise ValueError(f"malformed render_symbols JSON in manifest line {arg!r}: {exc}") from exc
             r = j.get("root_handles")
             return [r] if isinstance(r, str) else list(r or [])
     return []
@@ -98,8 +86,8 @@ def mapped_symbols(items: list[tuple]) -> set[str]:
         if kind == "render" and arg.startswith("lightning_rod render_symbols"):
             try:
                 j = json.loads(arg.split(" ", 2)[2])
-            except Exception:  # noqa: BLE001
-                continue
+            except (IndexError, ValueError) as exc:
+                raise ValueError(f"malformed render_symbols JSON in manifest line {arg!r}: {exc}") from exc
             for s in j.get("symbols") or []:
                 out.add(s if isinstance(s, str) else (s.get("symbol") or s.get("uuid") or ""))
     return out
@@ -113,8 +101,8 @@ def label(kind: str, arg: str) -> str:
             n = len(j.get("symbols") or [])
             ho = " · headings only" if j.get("headings_only") else ""
             return f"{fam_verb} ({n} symbols{ho})" if n else fam_verb
-        except Exception:  # noqa: BLE001
-            return fam_verb
+        except (IndexError, ValueError) as exc:
+            raise ValueError(f"malformed render JSON in {arg!r}: {exc}") from exc
     return arg if len(arg) <= 72 else arg[:69] + "…"
 
 
@@ -125,6 +113,8 @@ def k(tokens: float) -> str:
 # ----------------------------------------------------------------------------------------------- rendering
 
 async def _read_note(handle: str) -> str:
+    from oc_common import Workflowy
+
     async with Workflowy() as wf:
         _, note = await wf.read_note(handle)
         return note
@@ -132,6 +122,8 @@ async def _read_note(handle: str) -> str:
 
 def load_manifest(a) -> tuple[dict, str]:
     """→ ({maps, skyview, skyview_note, items}, where it came from)."""
+    from oc_pack import block_under, host_path, parse_manifest
+
     if a.proposed_ap:
         text = block_under(asyncio.run(_read_note(a.proposed_ap)), "Proposed lines", f"RECON socket {a.proposed_ap}")
         return parse_manifest(text, full=True), a.proposed_ap
@@ -146,32 +138,6 @@ def load_manifest(a) -> tuple[dict, str]:
 
 PARALLEL = 6                              # concurrent reads on the one daemon connection (pure reads; order is kept)
 _SEM: asyncio.Semaphore | None = None
-_CACHE: dict | None = None
-USE_CACHE = True
-
-
-def _cache() -> dict:
-    global _CACHE
-    if _CACHE is None:
-        try:
-            raw = json.loads(CACHE_PATH.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
-            raw = {}
-        now = time.time()
-        _CACHE = {k: v for k, v in raw.items() if isinstance(v, dict) and now - v.get("at", 0) < CACHE_TTL_S}
-    return _CACHE
-
-
-def _cache_save() -> None:
-    if _CACHE is None:
-        return
-    try:
-        CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CACHE_PATH.write_text(json.dumps(_CACHE), encoding="utf-8")
-    except Exception:  # noqa: BLE001
-        pass
-
-
 def body_bytes(text: str) -> int:
     """Bytes of a section body exactly as oc_pack.compose writes it (newlines normalized, outer blank lines stripped)."""
     return len(text.replace("\r\n", "\n").replace("\r", "\n").strip("\n").encode("utf-8"))
@@ -182,25 +148,11 @@ async def _gather(items: list[tuple], wf) -> list[tuple[int | None, str | None]]
     return list(await asyncio.gather(*(render_one(it, wf) for it in items)))
 
 
-def cache_key(item: tuple) -> str:
-    """The render cache's key: the exact manifest line, except that a `symbol` line is keyed by the beacon.snippet call
-    it makes (oc_pack.symbol_params), so a change of oc_pack's symbol default never serves a size rendered under the
-    old one. A line whose flags do not parse keeps its own spelling (rendering it reports the error)."""
-    if item[0] == "symbol":
-        try:
-            return "symbol " + json.dumps(symbol_params(item[1]), sort_keys=True)
-        except SystemExit:
-            pass
-    return f"{item[0]} {item[1]}"
-
-
 async def render_one(item: tuple, wf) -> tuple[int | None, str | None]:
     """(body bytes, None) or (None, error) for one manifest item, through oc_pack.render_items (the path `ensure` uses),
-    on the shared connection `wf`; one item at a time so a failure is reported instead of aborting the measurement.
-    Served from the render cache when the same call was rendered in the last CACHE_TTL_S (cache_key)."""
-    key = cache_key(item)
-    if USE_CACHE and key in _cache():
-        return _cache()[key]["bytes"], None
+    on the shared connection `wf`; one item at a time so a failure is reported instead of aborting the measurement."""
+    from oc_pack import render_items
+
     try:
         global _SEM
         if _SEM is None:
@@ -208,7 +160,6 @@ async def render_one(item: tuple, wf) -> tuple[int | None, str | None]:
         async with _SEM:
             out = await render_items([item], wf=wf)
         n = body_bytes(out[0][2])
-        _cache()[key] = {"bytes": n, "at": time.time()}
         return n, None
     except SystemExit as e:
         return None, str(e)
@@ -234,6 +185,7 @@ async def tier_sizes(name: str, roots: list[str], wf) -> dict:
 
 def cost_line(total_tokens: float, agent: str) -> str:
     if agent.startswith(("sol62", "quick-sol62", "astra62", "quick-astra62")):
+        from oc_seat import agent_model
         from usage_db_prices import gpt62_cost
         model, _, _level = agent_model(agent).partition("#")
         provider, _, model_id = model.partition("/")
@@ -271,6 +223,9 @@ async def measure_manifest(a, mf: dict, source: str, bpt: float, how: str, wf) -
         sections.append((kd, arg, "", note))
         rows.append({"kind": kd, "arg": arg, "bytes": nbytes, "fixed": fixed})
     # the framing (opening line, contents line, section headers, notes) = compose() with empty bodies
+    from oc_pack import compose
+    from oc_seat import seat_base_opening
+
     framing = len(compose("measure", sections, opening=seat_base_opening(role)).encode("utf-8"))
     total_bytes = framing + sum(r["bytes"] for r in rows)
     content_tokens = total_bytes / bpt
@@ -382,10 +337,8 @@ async def measure_symbols(a, bpt: float, roots: list[str], wf) -> list[str]:
 #   comment=oc_measure entry point — size a seat-base manifest before building it; three read tiers per symbol; per-agent calibration,
 # ]
 def main(argv: list[str] | None = None) -> int:
-    try:
+    if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:  # noqa: BLE001
-        pass
     p = argparse.ArgumentParser(description="Measure a seat-base manifest before building it; size candidate symbols "
                                             "at the three read tiers. Read-only.")
     src = p.add_mutually_exclusive_group()
@@ -398,21 +351,19 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--agent", default="opus55", help="the agent that will read the base (calibration + rates); default opus55")
     p.add_argument("--target", type=int, help="target prefix in tokens on that agent, e.g. 100000")
     p.add_argument("--target-kb", type=int, help="target rendered size in KB (the snapshot text, fixed overhead excluded)")
-    p.add_argument("--no-cache", action="store_true", help=f"re-render everything (default: reuse renders of identical "
-                                                           f"lines from the last {CACHE_TTL_S // 60} min)")
     p.add_argument("--role", choices=("lead", "helper"), default="lead", help="lead or helper base (its opening wording)")
     p.add_argument("--cut", type=int, default=10, help="how many largest items to list as cut candidates (default 10)")
     p.add_argument("--tiers", action="store_true", help="size every symbol line at tiers 1 and 2 (one render each)")
     a = p.parse_args(argv)
     if not (a.manifest_ap or a.proposed_ap or a.manifest or a.resource or a.symbols):
         p.error("give a manifest (--manifest-ap / --proposed-ap / --manifest / --resource) and/or --symbols")
+    from oc_seat import agent_model
+
     try:
         agent_model(a.agent)
     except SystemExit as e:
         print(f"❌ {e}")
         return 1
-    global USE_CACHE
-    USE_CACHE = not a.no_cache
     bpt, how = bytes_per_token(a.agent)
     mf, source = load_manifest(a) if (a.manifest_ap or a.proposed_ap or a.manifest or a.resource) else (None, "")
     out, status = asyncio.run(_run(a, mf, source, bpt, how))
@@ -421,6 +372,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 async def _run(a, mf: dict | None, source: str, bpt: float, how: str) -> tuple[list[str], int]:
+    from oc_common import Workflowy
+
     out: list[str] = []
     status = 0
     async with Workflowy() as wf:                     # ONE daemon connection for every render
@@ -434,7 +387,6 @@ async def _run(a, mf: dict | None, source: str, bpt: float, how: str) -> tuple[l
         if a.symbols:
             roots = [a.map_root] if a.map_root else (map_roots(mf["items"]) if mf else [])
             out += ([""] if out else []) + await measure_symbols(a, bpt, roots, wf)
-    _cache_save()
     return out, status
 
 

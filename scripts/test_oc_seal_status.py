@@ -113,8 +113,8 @@ def test_scan_carries_room_fields_and_archived_flag():
     done = rows['DONE01']
     assert (done['root'], done['title'], done['lifecycle'], done['kind'], done['sealed_at']) == (
         '[ap:DONE01]', 'Done one', 'sealed', 'quick', 80.0)
-    assert done['archived'] is True and done['archive_file'].endswith('[ap:DONE01].json')
-    assert done['archive_root'] == '[ap:DONE01]' and done['parent_id'] == 'S1' and done['as_of'] == 42.0
+    assert done['archived'] is True and done['parent_id'] == 'S1' and done['as_of'] == 42.0
+    assert 'archive_file' not in done and 'archive_root' not in done
     full = rows['FULL01']
     assert (full['title'], full['paused_until'], full['stance'], full['shows'], full['lead']) == (
         'Program title', '2027-01-15T08:00:00Z', 'hold', 'paused', 'ses_lead')
@@ -247,24 +247,14 @@ def test_unsealed_walks_every_room_page_and_carries_room_fields():
     assert len(wf.calls) == 105
 
 
-def test_joined_unsealed_unreadable_room_preserves_the_failed_listing_envelope(tmp_path, monkeypatch):
-    import io
-    from contextlib import asynccontextmanager
-    import oc_seal
+def test_unsealed_unreadable_room_refuses_loudly_without_workflowy_calls(tmp_path, monkeypatch):
     from engine.room import Room
 
     def unavailable(cls):
         raise OSError("The fixture Room store is unreadable.")
+
     monkeypatch.setattr(Room, "open", classmethod(unavailable))
     wf = NodeCache({})
-
-    @asynccontextmanager
-    async def connected():
-        yield wf
-
-    monkeypatch.setattr(oc_seal, "connected", connected)
-    out = io.StringIO()
-    assert asyncio.run(oc_seal.run_unsealed(oc_seal.parser().parse_args(["--unsealed", "--json"]), out)) == 1
-    answer = json.loads(out.getvalue())
-    assert answer["ok"] is False and answer["programs"] is None and answer["warnings"]
+    with pytest.raises(OSError, match="The fixture Room store is unreadable"):
+        asyncio.run(st.unsealed(wf))
     assert wf.calls == [] and not list(tmp_path.iterdir())

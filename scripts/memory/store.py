@@ -1,10 +1,12 @@
 """Rebuildable SQLite memory index, schema v3.
 
 open_index(path, cfg=None) returns Index, a sqlite3.Connection with Row results. A
-new file gets the v3 schema; an existing v2 file is migrated atomically.
+brand-new empty database gets the declared v3 schema stamped in PRAGMA user_version;
+any existing database whose PRAGMA user_version != SCHEMA_VERSION refuses loudly
+with MemorySchemaMismatch (memory_schema_mismatch) with zero runtime schema probes.
 open_reader(cfg=None, path=None) opens an EXISTING v3 index read-only: no DDL, no
 journal_mode write, no commit and no incremental vacuum, and any other schema
-version raises IndexMigrationRequired instead of reading a half-old file.
+version raises MemorySchemaMismatch instead of reading an incompatible file.
 Both index.upsert_doc(doc, chunks, edges) and upsert_doc(index, doc, chunks, edges)
 are supported. Documents and chunks are dictionaries using the SQL column names.
 Chunks may omit seq (source order), norm_sha and retrievable; edges may omit
@@ -149,6 +151,31 @@ JOINED = """SELECT c.*, d.key AS doc_key, d.key AS key, d.source_kind, d.source_
  d.adjudication_state, d.meta_json, d.content_sha, d.page_sha
  FROM chunks c JOIN docs d ON d.doc_id=c.doc_id"""
 SCHEMA_VERSION = 3
+FTS_EXTERNAL = True
+TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "index_manifest": (
+        "id", "schema_version", "vector_encoding", "vec_generation", "embed_mode",
+        "l1_filter_version", "l1_reply_version", "l1_reply_pending_json",
+        "last_embed_json", "last_ingest_json", "updated_ts",
+    ),
+    "ingest_watermarks": (
+        "level_scope", "cursor_int", "cursor_text", "store_id", "chain_hash",
+        "rebuild_in_progress", "scan_ts", "last_counts_json", "updated_ts",
+    ),
+    "source_watermarks": (
+        "source_scope", "source_key", "signature", "payload_json", "updated_ts",
+    ),
+    "docs": ("doc_id",) + DOC_COLUMNS,
+    "chunks": (
+        "chunk_id", "doc_id", "seq", "level", "class", "retrievable", "text",
+        "heading", "norm_sha", "canonical_doc_id", "canonical_chunk_index",
+    ),
+    "edges": ("src", "rel", "dst", "src_level", "dst_level", "how", "ts", "meta_json"),
+    "embedding_docs": (
+        "doc_key", "space", "embedded_ts", "observed_sha", "refresh_sha", "refresh_ts",
+    ),
+    "vec": ("chunk_id", "space", "model", "v", "page_sha"),
+}
 _MANIFEST_COLUMNS = frozenset({"vector_encoding", "vec_generation", "embed_mode", "l1_filter_version",
                                "l1_reply_version", "l1_reply_pending_json", "last_embed_json",
                                "last_ingest_json", "updated_ts"})
@@ -158,7 +185,11 @@ _UNSET = object()
 
 
 class IndexMigrationRequired(RuntimeError):
-    """The reader refuses a memory index whose schema version is not the current one."""
+    """Refusal raised when a memory index's PRAGMA user_version does not match SCHEMA_VERSION."""
+
+
+class MemorySchemaMismatch(IndexMigrationRequired):
+    """Named memory_schema_mismatch error raised on PRAGMA user_version mismatch."""
 
 
 def digest(text: str) -> str:
@@ -205,10 +236,10 @@ class Index(sqlite3.Connection):
 #   id=opc-memory@open_index,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=The one read-write opener creates or atomically migrates the schema-v3 index under WAL with incremental reclaim and idempotently adds docs_level_path for indexed L3 path reads without a version bump. Index.commit can wait on another writer and reclaim converted files; strictly read-only callers use open_reader instead.,
+#   comment=The one read-write opener creates the declared schema-v3 index on a brand-new empty DB (PRAGMA user_version == 0 and page_count == 0) under WAL with incremental reclaim, and refuses any existing DB whose PRAGMA user_version != SCHEMA_VERSION with MemorySchemaMismatch (memory_schema_mismatch) using zero runtime schema probes. Strictly read-only callers use open_reader instead.,
 # ]
 def open_index(path: Path | str | None = None, *, cfg: dict | None = None) -> Index:
-    """Open or migrate v3 and ensure its additive level/path index without changing the version."""
+    """Open declared schema v3 (creating on an empty DB); refuse any other user_version loudly."""
     if path is None:
         from memory.config import load
         cfg = cfg or load()
@@ -219,35 +250,29 @@ def open_index(path: Path | str | None = None, *, cfg: dict | None = None) -> In
     db = sqlite3.connect(str(path), factory=Index, timeout=10)
     db.row_factory = sqlite3.Row
     db.config, db.live_info = cfg or {}, {"on": False, "reason": "not requested"}
-    fresh = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='docs'").fetchone() is None
-    if fresh:
-        # SQLite needs this before the first table, not after the file is filled.
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    page_count = db.execute("PRAGMA page_count").fetchone()[0]
+    if version == 0 and page_count == 0:
+        # SQLite needs auto_vacuum before the first table is created.
         db.execute("PRAGMA auto_vacuum=INCREMENTAL")
-    db.execute("PRAGMA journal_mode=WAL")
-    if fresh:
+        db.execute("PRAGMA journal_mode=WAL")
         from memory.codec import ENCODING
         db.executescript(SCHEMA)
+        db.execute(EMBED_SCHEMA)
         create_fts(db)
         db.execute("INSERT INTO index_manifest(id,schema_version,vector_encoding,vec_generation,"
                    "embed_mode,updated_ts) VALUES(1,?,?,0,'not built yet',?)",
                    (SCHEMA_VERSION, ENCODING, int(time.time() * 1000)))
         db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         db.commit()
+    elif version != SCHEMA_VERSION:
+        db.close()
+        raise MemorySchemaMismatch(
+            f"memory_schema_mismatch: {path} has PRAGMA user_version={version}; expected {SCHEMA_VERSION}")
     else:
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        legacy_meta = db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone() is not None
-        if version < SCHEMA_VERSION or legacy_meta:
-            migrate_v2_to_v3(db)
+        db.execute("PRAGMA journal_mode=WAL")
     # The pragma is silently ignored inside a transaction, so every branch commits first.
     db.execute("PRAGMA foreign_keys=ON")
-    # NULL witnesses adopt existing vectors as current until their document changes.
-    if "page_sha" not in {r["name"] for r in db.execute("PRAGMA table_info(vec)")}:
-        db.execute("ALTER TABLE vec ADD COLUMN page_sha TEXT")
-    db.execute(EMBED_SCHEMA)
-    db.execute("CREATE INDEX IF NOT EXISTS docs_level_path ON docs(level, path)")
-    db.commit()
     return db
 
 
@@ -255,7 +280,7 @@ def open_index(path: Path | str | None = None, *, cfg: dict | None = None) -> In
 #   id=opc-memory@open_reader,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Opens an existing memory index with mode=ro and query_only using the same Index read interface and cfg; no DDL journal_mode change commit or incremental vacuum on open. A file whose PRAGMA user_version is not 3 is refused with IndexMigrationRequired, so no reader ever falls back to v2 meta, docs.state or canonical_ref, and a missing file is never created.,
+#   comment=Opens an existing memory index with mode=ro and query_only using the same Index read interface and cfg; no DDL journal_mode change commit or incremental vacuum on open. A file whose PRAGMA user_version is not SCHEMA_VERSION is refused with MemorySchemaMismatch (memory_schema_mismatch) and zero schema probes, and a missing file is never created.,
 # ]
 def open_reader(cfg: dict | None = None, *, path: Path | str | None = None, timeout: float = 10.0) -> Index:
     """Open an existing index read-only; never creates, migrates, checkpoints or reclaims."""
@@ -275,8 +300,8 @@ def open_reader(cfg: dict | None = None, *, path: Path | str | None = None, time
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version != SCHEMA_VERSION:
         db.close()
-        raise IndexMigrationRequired(
-            f"memory index at {resolved} is schema version {version}; schema v{SCHEMA_VERSION} is required")
+        raise MemorySchemaMismatch(
+            f"memory_schema_mismatch: {resolved} has PRAGMA user_version={version}; expected {SCHEMA_VERSION}")
     return db
 
 
@@ -416,170 +441,6 @@ def chunk_by_doc_seq(db, doc_id: int, seq: int) -> dict | None:
                                (int(doc_id), int(seq))).fetchone())
 
 
-# @beacon[
-#   id=opc-memory@migrate_v2_to_v3,
-#   slice_labels=opc-memory,
-#   kind=ast,
-#   comment=One atomic BEGIN IMMEDIATE transaction that upgrades a v2 index to schema v3: validates every legacy document key first, splits docs.state into export_state and adjudication_state, resolves string canonical refs into the integer composite pair, rebuilds the tables, FTS and indexes, and translates every legacy meta row into the typed manifest, ingest watermarks and source watermarks. Individual statements only, never executescript, so any failure rolls back to a byte-identical v2 file.,
-# ]
-def migrate_v2_to_v3(db) -> None:
-    """Upgrade a v2 index to schema v3 in one transaction; a failure leaves the file untouched."""
-    from memory import vocab
-
-    def exists(name: str) -> bool:
-        return db.execute("SELECT 1 FROM sqlite_master WHERE type=? AND name=?",
-                          ("table", name)).fetchone() is not None
-
-    def view_exists(name: str) -> bool:
-        return db.execute("SELECT 1 FROM sqlite_master WHERE type=? AND name=?",
-                          ("view", name)).fetchone() is not None
-
-    def rows(table: str) -> list[dict]:
-        return [dict(row) for row in db.execute(f"SELECT * FROM {table}")]
-
-    if db.in_transaction:
-        db.commit()
-    db.execute("PRAGMA foreign_keys=OFF")
-    try:
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            legacy_meta = {row["key"]: row["value"] for row in db.execute("SELECT key,value FROM meta")} \
-                if exists("meta") else {}
-            old_docs = rows("docs")
-            old_chunks = rows("chunks")
-            old_vectors = rows("vec") if exists("vec") else []
-            old_embedded = rows("embedding_docs") if exists("embedding_docs") else []
-            edge_rows = rows("edges") if exists("edges") else None
-            # Every key is validated before a single table is touched, so a bad key
-            # rolls the whole migration back with the file byte-identical.
-            key_to_doc = {}
-            for doc in old_docs:
-                doc["source_kind"], doc["source_id"] = vocab.split_doc_key(doc["key"])
-                key_to_doc[doc["key"]] = doc["doc_id"]
-            chunk_pairs = {(row["doc_id"], row["seq"]) for row in old_chunks}
-            for level in range(1, 7):
-                if view_exists(f"fts_content_l{level}"):
-                    db.execute(f"DROP VIEW fts_content_l{level}")
-                if exists(f"fts_l{level}"):
-                    db.execute(f"DROP TABLE fts_l{level}")
-            for name in ("vec", "embedding_docs", "edges", "chunks", "docs", "meta"):
-                if exists(name):
-                    db.execute(f"DROP TABLE {name}")
-            for statement in SCHEMA.split(";"):
-                if statement.strip():
-                    db.execute(statement)
-            db.execute(EMBED_SCHEMA)
-            create_fts(db)
-            doc_columns = [r["name"] for r in db.execute("PRAGMA table_info(docs)")]
-            for doc in old_docs:
-                state = doc.get("state")
-                doc["export_state"] = (state if doc["level"] in (3, 6)
-                                       and state in ("live", "frozen") else None)
-                doc["adjudication_state"] = (state if doc["level"] in (4, 5)
-                                             and state in ("active", "superseded", "revoked",
-                                                           "answered", "wiped") else None)
-                db.execute(f"INSERT INTO docs({','.join(doc_columns)}) VALUES("
-                           + ",".join("?" for _ in doc_columns) + ")",
-                           [doc.get(column) for column in doc_columns])
-            chunk_columns = [r["name"] for r in db.execute("PRAGMA table_info(chunks)")]
-            for chunk in old_chunks:
-                pair = (None, None)
-                ref = chunk.get("canonical_ref")
-                if ref:
-                    target_key, _, target_seq = str(ref).rpartition("¶")
-                    target_id = key_to_doc.get(target_key)
-                    if target_seq.isdigit() and target_id is not None and (
-                            target_id, int(target_seq)) in chunk_pairs:
-                        pair = (target_id, int(target_seq))
-                chunk["canonical_doc_id"], chunk["canonical_chunk_index"] = pair
-                db.execute(f"INSERT INTO chunks({','.join(chunk_columns)}) VALUES("
-                           + ",".join("?" for _ in chunk_columns) + ")",
-                           [chunk.get(column) for column in chunk_columns])
-            for table, entries in (("vec", old_vectors), ("embedding_docs", old_embedded)):
-                if not entries:
-                    continue
-                columns = [r["name"] for r in db.execute(f"PRAGMA table_info({table})")]
-                db.executemany(f"INSERT INTO {table}({','.join(columns)}) VALUES("
-                               + ",".join("?" for _ in columns) + ")",
-                               [[entry.get(column) for column in columns] for entry in entries])
-            if edge_rows:
-                columns = [r["name"] for r in db.execute("PRAGMA table_info(edges)")]
-                db.executemany(f"INSERT OR REPLACE INTO edges({','.join(columns)}) VALUES("
-                               + ",".join("?" for _ in columns) + ")",
-                               [[entry.get(column) for column in columns] for entry in edge_rows])
-            now_ms = int(time.time() * 1000)
-            manifest = {
-                "id": 1, "schema_version": SCHEMA_VERSION,
-                "vector_encoding": legacy_meta.get("vector_encoding") or "f16",
-                "vec_generation": _int_or_none(legacy_meta.get("vec_generation")) or 0,
-                "embed_mode": legacy_meta.get("embed_mode") or "not built yet",
-                "l1_filter_version": legacy_meta.get("l1_filter_version"),
-                "l1_reply_version": legacy_meta.get("l1_reply_version"),
-                "l1_reply_pending_json": legacy_meta.get("l1_reply_pending") or "[]",
-                "last_embed_json": legacy_meta.get("last_embed"),
-                "last_ingest_json": legacy_meta.get("last_ingest"),
-                "updated_ts": now_ms,
-            }
-            columns = [r["name"] for r in db.execute("PRAGMA table_info(index_manifest)")]
-            db.execute(f"INSERT INTO index_manifest({','.join(columns)}) VALUES("
-                       + ",".join("?" for _ in columns) + ")",
-                       [manifest.get(column) for column in columns])
-            marks: dict[str, dict] = {}
-
-            def mark(scope: str, **fields) -> None:
-                kept = {name: value for name, value in fields.items() if value is not None}
-                if kept:
-                    marks.setdefault(scope, {}).update(kept)
-
-            mark("l1_history", cursor_int=_int_or_none(legacy_meta.get("l1_archived_at")),
-                 last_counts_json=_json_or_none(legacy_meta.get("last_l1_ingest")))
-            mark("l2_sessions", scan_ts=_int_or_none(legacy_meta.get("l2_scan_at")))
-            mark("l3_nexus", cursor_text=legacy_meta.get("l3_commit"))
-            mark("l3_history", cursor_int=_int_or_none(legacy_meta.get("l3_history_archived_at")),
-                 last_counts_json=_json_or_none(legacy_meta.get("last_l3_history_ingest")))
-            mark("l4_claims", cursor_text=(legacy_meta.get("l4_commit")
-                                          or legacy_meta.get("l45_commit")))
-            mark("l5_desk", store_id=legacy_meta.get("l5_desk_store_id"),
-                 cursor_int=_int_or_none(legacy_meta.get("l5_desk_seq")),
-                 chain_hash=legacy_meta.get("l5_desk_chain_hash"),
-                 rebuild_in_progress=_int_or_none(legacy_meta.get("l5_desk_rebuild_in_progress")))
-            mark("l6_docks", cursor_text=legacy_meta.get("l6_commit"),
-                 scan_ts=_int_or_none(legacy_meta.get("l6_scan_at")))
-            mark("app_notes", scan_ts=_int_or_none(legacy_meta.get("app_notes_scan_at")),
-                 last_counts_json=_json_or_none(legacy_meta.get("app_notes_last")))
-            for scope, fields in marks.items():
-                set_watermark(db, scope, **fields)
-            sources: dict[tuple[str, str], dict] = {}
-            for key, value in legacy_meta.items():
-                if key.startswith("app_notes:"):
-                    sources[("app_notes", key[len("app_notes:"):])] = {
-                        "signature": _json_field(value, "signature"),
-                        "payload_json": _json_or_none(value)}
-                elif key.startswith("app_note_root:"):
-                    sources[("app_note_root", key[len("app_note_root:"):])] = {
-                        "signature": value, "payload_json": None}
-                elif key.startswith("app_note:"):
-                    sources[("app_notes", key)] = {
-                        "signature": None, "payload_json": _json_or_none(value)}
-                elif key.startswith("l2_archive:"):
-                    sources[("l2_archive", key[len("l2_archive:"):])] = {
-                        "signature": value, "payload_json": None}
-            for (scope, source_key), fields in sources.items():
-                set_source_watermark(db, scope, source_key, **fields)
-            for level in range(1, 7):
-                db.execute(f"INSERT INTO fts_l{level}(fts_l{level}) VALUES('rebuild')")
-            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            db.execute("COMMIT")
-        except BaseException:
-            db.execute("ROLLBACK")
-            raise
-    finally:
-        db.execute("PRAGMA foreign_keys=ON")
-    remaining = db.execute("PRAGMA foreign_key_check").fetchall()
-    if remaining:
-        raise ValueError(f"migrated memory index violates {len(remaining)} foreign key(s)")
-
-
 def row_dict(row) -> dict | None:
     if row is None:
         return None
@@ -618,29 +479,16 @@ def add_edges(db, edges):
              json_text(e.get("meta_json", e.get("meta", {})))))
 
 
-def _fts_is_external(db, level: int) -> bool:
-    """Whether one level's FTS index is an external-content table (the v3 shape)."""
-    row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
-                     (f"fts_l{level}",)).fetchone()
-    return bool(row and "content=" in (row[0] or ""))
-
-
 def delete_doc(db, key: str, *, all_edges: bool = False):
     row = db.execute("SELECT doc_id,level FROM docs WHERE key=?", (key,)).fetchone()
     if row is None:
         return
-    if _fts_is_external(db, row["level"]):
-        # External-content deletes need the OLD token values, before cascading
-        # chunks or replacing the document's title; a plain fts5 index refuses that
-        # command and takes a rowid delete instead. Never the other way round: a
-        # rowid delete on external content corrupts the index.
-        db.execute(f"""INSERT INTO fts_l{row['level']}(fts_l{row['level']},rowid,text,heading,title)
-            SELECT 'delete',c.chunk_id,c.text,c.heading,d.title
-            FROM chunks c JOIN docs d USING(doc_id) WHERE c.doc_id=? AND c.retrievable=1""",
-            (row["doc_id"],))
-    else:
-        db.execute(f"DELETE FROM fts_l{row['level']} WHERE rowid IN "
-                   "(SELECT chunk_id FROM chunks WHERE doc_id=?)", (row["doc_id"],))
+    # Declared schema v3 always uses external-content FTS5 tables (FTS_EXTERNAL = True);
+    # delete tokens before cascading chunks or replacing document titles.
+    db.execute(f"""INSERT INTO fts_l{row['level']}(fts_l{row['level']},rowid,text,heading,title)
+        SELECT 'delete',c.chunk_id,c.text,c.heading,d.title
+        FROM chunks c JOIN docs d USING(doc_id) WHERE c.doc_id=? AND c.retrievable=1""",
+        (row["doc_id"],))
     prefix = key + "¶"
     upper = key + chr(ord("¶") + 1)
     if all_edges:

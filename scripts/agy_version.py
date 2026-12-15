@@ -1,42 +1,40 @@
 #!/usr/bin/env python3
-"""Antigravity's wrapper: status · check · mark-good · rollback (P5 [ap:QI5PMT] §6.4).
+"""Antigravity's wrapper: status · check · mark-good · rollback (Unit 3 U3-P18).
 
-Antigravity updates itself, so there is no `update` verb and no script of ours runs `agy` (P2's N10, NP7): every verb
-reads bytes. `check` runs the static checks on the installed binary and writes its verdict (`mode: "post-install"`);
-`mark-good` keeps an atomic copy of the binary, two at most, as `claude_version.keep_copy` does; `rollback` puts the
-newest kept copy back over the binary by temp file and `os.replace`.
-
-    oc.sh agy_version status
-    oc.sh agy_version check [--binary PATH] [--state-root PATH]
-    oc.sh agy_version mark-good [--binary PATH] [--copies-dir PATH]
-    oc.sh agy_version rollback [--binary PATH] [--copies-dir PATH]
-
-Every path comes from flags, then `OC_AGY_BIN`/`XDG_STATE_HOME`, then `$HOME`; the tests run against scratch homes.
-Standard library and local repository modules only.
+Antigravity updates itself, so there is no `update` verb and no script of ours runs `agy`: every
+verb reads bytes directly. `check` runs static checks on the installed binary; `mark-good` keeps up to two atomic copies indexed in `index.json` (newest first, no mtime scanning);
+`rollback` restores an operator-named `--copy SHA` or the index's newest known-good copy after
+verifying its recorded SHA-256. Fixed default paths under `$HOME` with explicit CLI flags only
+(no env overrides, no host socket read, no silent swallows).
 """
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
-import time
+import uuid
 
 KEEP_COPIES = 2
-HOST_HEALTH_DEADLINE_S = 2.0
+INDEX_NAME = "index.json"
+
+
+class AgyVersionError(RuntimeError):
+    """Raised visibly when an operator version/rollback act fails or finds corrupt state."""
 
 
 def default_binary() -> Path:
-    return Path(os.environ.get("OC_AGY_BIN") or os.path.expanduser("~/.local/bin/agy"))
+    return Path.home() / ".local/bin/agy"
 
 
 def default_copies() -> Path:
-    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    return base / "opencode-companion" / "antigravity-known-good"
+    return Path.home() / ".local/state/opencode-companion/antigravity-known-good"
 
 
 def sha256(path: Path) -> str:
-    import hashlib
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         for block in iter(lambda: handle.read(1 << 20), b""):
@@ -44,75 +42,131 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def host_version() -> str | None:
-    """The version the host last read from agy (`health.lifecycle.neon.login_check.agy_version`), or None.
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-    A short-deadline read of the live host, exactly as `oc.sh neon_switch check` reads it; a host that is down or
-    older than this field simply leaves the version unknown (the check records names, not a version).
-    """
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
-        from claude_headless.client import Client, SOCKET_PATH
-        client = Client(Path(os.environ.get("OC_CLAUDE_HOST_SOCKET") or SOCKET_PATH))
-        deadline = time.monotonic() + HOST_HEALTH_DEADLINE_S
-        health = client.request("health", connect_wait=False, deadline=deadline)
-        login_check = ((health.get("lifecycle") or {}).get("neon") or {}).get("login_check") \
-            if isinstance(health, dict) else None
-        if isinstance(login_check, dict) and isinstance(login_check.get("agy_version"), str):
-            return login_check["agy_version"]
-    except Exception:  # noqa: BLE001 — no host, no version; never a reason a verb fails
-        return None
-    return None
+        with open(tmp, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _atomic_copy_file(source: Path, dest: Path, *, mode: int | None = None) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(source, "rb") as src, open(tmp, "wb") as dst:
+            shutil.copyfileobj(src, dst, length=1 << 20)
+            dst.flush()
+            os.fsync(dst.fileno())
+        if mode is not None:
+            os.chmod(tmp, mode)
+        else:
+            shutil.copystat(source, tmp)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def load_index(copies: Path) -> dict:
+    """Load the explicit known-good index; returns empty schema only when index.json is absent."""
+    index_path = copies / INDEX_NAME
+    try:
+        raw = index_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {"schema": 1, "copies": []}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise AgyVersionError(f"corrupt_index: {index_path} is not valid JSON ({exc})") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("copies"), list):
+        raise AgyVersionError(f"corrupt_index: {index_path} must hold a 'copies' list")
+    entries: list[dict] = []
+    for item in data["copies"]:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("sha256"), str)
+            or len(item["sha256"]) != 64
+            or not isinstance(item.get("filename"), str)
+            or not item["filename"]
+        ):
+            raise AgyVersionError(f"corrupt_index: malformed entry in {index_path}")
+        entries.append(item)
+    return {"schema": 1, "copies": entries}
 
 
 def verdict_state(state_root: Path, sha12: str) -> dict | None:
+    """Read advisory verdict for sha12; returns None only when no verdict file exists."""
     import native_check
-    try:
-        return native_check.read_verdict("antigravity", sha12, state_root=state_root)
-    except (OSError, ValueError):
+
+    verdict_path = state_root / f"check-antigravity-{sha12}.json"
+    if not verdict_path.exists():
         return None
+    return native_check.read_verdict("antigravity", sha12, state_root=state_root)
 
 
-def cmd_status(binary: Path, state_root: Path, out=print) -> int:
+def cmd_status(binary: Path, state_root: Path, copies: Path, out=print) -> int:
     if not binary.is_file():
         out(f"agy: {binary} is missing")
         return 1
     digest = sha256(binary)
     verdict = verdict_state(state_root, digest[:12])
+    index = load_index(copies)
+    kept = [entry["sha256"][:12] for entry in index["copies"]]
     out(f"agy: {binary}")
-    out(f"installed: sha12 {digest[:12]} ({binary.stat().st_size} bytes)")
-    out(f"version (host last read): {host_version() or 'unknown'}")
-    out(f"last verdict: {verdict.get('state') if verdict else 'none'}"
-        + (f" (at {verdict.get('at')}, sha12 {verdict.get('binary', {}).get('sha256', '')[:12]})" if verdict else ""))
+    out(f"installed: sha256 {digest} ({binary.stat().st_size} bytes)")
+    out(f"kept copies ({len(kept)}): " + (", ".join(kept) if kept else "none"))
+    out(
+        f"last verdict: {verdict.get('state') if verdict else 'none'}"
+        + (
+            f" (at {verdict.get('at')}, sha12 {verdict.get('binary', {}).get('sha256', '')[:12]})"
+            if verdict
+            else ""
+        )
+    )
     return 0
 
 
 def cmd_check(binary: Path, state_root: Path, out=print) -> int:
     import native_check
+
     if not binary.is_file():
         out(f"check: {binary} is missing")
         return 1
-    try:
-        verdict = native_check.run("antigravity", binary, version=host_version(), mode="post-install",
-                                   state_root=state_root)
-    except (OSError, ValueError) as error:
-        out(f"check: {type(error).__name__}: {error}")
-        return 1
+    verdict = native_check.run(
+        "antigravity",
+        binary,
+        version=None,
+        mode="post-install",
+        state_root=state_root,
+    )
     if verdict.get("aborted"):
         out(f"check: {binary} changed while it was read; nothing was written for sha12 {verdict.get('sha12')}")
         return 1
     items = verdict.get("items") or []
     names = sorted({str(item.get("name")) for item in items if item.get("name")})
-    out(f"check antigravity {verdict.get('version') or '(version unknown)'}: {verdict.get('state')} — "
-        f"{len(items)} item(s)" + (": " + ", ".join(names) if names else ""))
+    out(
+        f"check antigravity: {verdict.get('state')} — "
+        f"{len(items)} item(s)" + (": " + ", ".join(names) if names else "")
+    )
     return 0
-
-
-def kept_copies(copies: Path) -> list[Path]:
-    try:
-        return sorted((path for path in copies.iterdir() if path.is_file() and not path.name.startswith(".")),
-                      key=lambda path: path.stat().st_mtime_ns, reverse=True)
-    except OSError:
-        return []
 
 
 def cmd_mark_good(binary: Path, copies: Path, state_root: Path, out=print) -> int:
@@ -121,53 +175,93 @@ def cmd_mark_good(binary: Path, copies: Path, state_root: Path, out=print) -> in
         return 1
     digest = sha256(binary)
     sha12 = digest[:12]
+    size = binary.stat().st_size
     copies.mkdir(parents=True, exist_ok=True)
     dest = copies / sha12
     if not (dest.is_file() and sha256(dest) == digest):
-        tmp = dest.with_name(f".{sha12}.tmp-{os.getpid()}")
-        # A real copy, never a hard link: agy's updater replaces the binary in place, and a link would be its bytes.
-        shutil.copy2(binary, tmp)
-        os.replace(tmp, dest)
-    for old in kept_copies(copies)[KEEP_COPIES:]:
-        old.unlink(missing_ok=True)
+        _atomic_copy_file(binary, dest)
+
+    index = load_index(copies)
+    remaining = [entry for entry in index["copies"] if entry["sha256"] != digest]
+    new_entry = {
+        "sha256": digest,
+        "sha12": sha12,
+        "filename": sha12,
+        "size": size,
+        "marked_at": _now_iso(),
+    }
+    ordered = [new_entry, *remaining]
+    kept = ordered[:KEEP_COPIES]
+    pruned = ordered[KEEP_COPIES:]
+    _atomic_write_json(copies / INDEX_NAME, {"schema": 1, "copies": kept})
+    kept_files = {entry["filename"] for entry in kept}
+    for old in pruned:
+        if old["filename"] not in kept_files:
+            (copies / old["filename"]).unlink(missing_ok=True)
+
     verdict = verdict_state(state_root, sha12)
-    out(f"marked good: sha12 {sha12} ({binary.stat().st_size} bytes), kept at {dest}")
-    out(f"version (host last read): {host_version() or 'unknown'}; last verdict: "
-        f"{verdict.get('state') if verdict else 'none'}")
+    out(f"marked good: sha12 {sha12} ({size} bytes), kept at {dest}")
+    out(f"last verdict: {verdict.get('state') if verdict else 'none'}")
     return 0
 
 
-def cmd_rollback(binary: Path, copies: Path, out=print) -> int:
-    kept = kept_copies(copies)
-    if not kept:
-        out(f"rollback: no kept copy exists in {copies}")
-        return 1
-    source = kept[0]
-    tmp = binary.with_name(f".{binary.name}.rollback-{os.getpid()}")
-    binary.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(source, tmp)
-    os.chmod(tmp, 0o755)
-    os.replace(tmp, binary)
-    out(f"restored {binary} from the kept copy {source.name} (sha12 {source.name})")
+def cmd_rollback(
+    binary: Path,
+    copies: Path,
+    *,
+    copy_sha: str | None = None,
+    out=print,
+) -> int:
+    index = load_index(copies)
+    entries = index["copies"]
+    if not entries:
+        raise AgyVersionError(f"no_kept_copy: no indexed known-good copy exists in {copies}")
+    if copy_sha is not None:
+        matches = [
+            entry
+            for entry in entries
+            if entry["sha256"] == copy_sha or entry["sha256"].startswith(copy_sha)
+        ]
+        if not matches:
+            raise AgyVersionError(f"copy_not_found: no indexed known-good copy matches {copy_sha!r}")
+        if len(matches) > 1:
+            raise AgyVersionError(f"copy_ambiguous: multiple indexed copies match {copy_sha!r}")
+        chosen = matches[0]
+    else:
+        chosen = entries[0]
+
+    source = copies / chosen["filename"]
+    if not source.is_file():
+        raise AgyVersionError(f"missing_kept_copy: indexed copy {source} is absent on disk")
+    actual = sha256(source)
+    if actual != chosen["sha256"]:
+        raise AgyVersionError(
+            f"corrupt_kept_copy: {source} sha256={actual} does not match indexed {chosen['sha256']}"
+        )
+    _atomic_copy_file(source, binary, mode=0o755)
+    out(f"restored {binary} from indexed known-good copy {chosen['filename']} (sha256 {actual[:12]})")
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agy_version.sh",
-        description="Antigravity (agy) version status, static checks, known-good copies and rollback. "
-                    "It starts no agy, and it has no update verb.")
+        description="Antigravity (agy) version status, static checks, indexed known-good copies and rollback. "
+                    "It starts no agy and has no update verb.",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     def paths_args(command: argparse.ArgumentParser) -> None:
-        command.add_argument("--binary", help="the agy binary (default: OC_AGY_BIN or ~/.local/bin/agy)")
-        command.add_argument("--state-root", help="verdict folder (default: XDG_STATE_HOME/opencode-companion/native-surface)")
-        command.add_argument("--copies-dir", help="kept copies (default: XDG_STATE_HOME/opencode-companion/antigravity-known-good)")
+        command.add_argument("--binary", help="the agy binary (default: ~/.local/bin/agy)")
+        command.add_argument("--state-root", help="verdict folder (default: ~/.local/state/opencode-companion/native-surface)")
+        command.add_argument("--copies-dir", help="indexed kept copies dir (default: ~/.local/state/opencode-companion/antigravity-known-good)")
 
-    paths_args(sub.add_parser("status", help="installed hash, the version the host last read, the last verdict"))
-    paths_args(sub.add_parser("check", help="the static checks on the installed binary; writes its verdict"))
-    paths_args(sub.add_parser("mark-good", help="keep an atomic copy of the binary (two at most)"))
-    paths_args(sub.add_parser("rollback", help="restore the newest kept copy over the binary"))
+    paths_args(sub.add_parser("status", help="installed SHA-256, indexed copies, and last advisory verdict"))
+    paths_args(sub.add_parser("check", help="static checks on the installed binary; writes advisory verdict"))
+    paths_args(sub.add_parser("mark-good", help="keep an atomic copy (at most two) in index.json"))
+    rb = sub.add_parser("rollback", help="restore an indexed known-good copy over the binary")
+    paths_args(rb)
+    rb.add_argument("--copy", dest="copy_sha", default=None, help="exact SHA-256 or unique prefix from index.json")
     return parser
 
 
@@ -175,21 +269,22 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=agy-version@main,
 #   slice_labels=opc-runtime-compat,
 #   kind=ast,
-#   comment=Antigravity's wrapper: status, check, mark-good, rollback. It starts no agy and has no update verb,
+#   comment=Antigravity operator version acts (status, check, mark-good, rollback) using fixed default paths or explicit flags, explicit index.json ordering with SHA-256 verification on rollback, and zero env overrides, host-socket reads, or silent swallows.,
 # ]
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     import native_check
+
     binary = Path(args.binary).expanduser() if args.binary else default_binary()
     state_root = Path(args.state_root).expanduser() if args.state_root else native_check.state_dir()
     copies = Path(args.copies_dir).expanduser() if args.copies_dir else default_copies()
     if args.command == "status":
-        return cmd_status(binary, state_root)
+        return cmd_status(binary, state_root, copies)
     if args.command == "check":
         return cmd_check(binary, state_root)
     if args.command == "mark-good":
         return cmd_mark_good(binary, copies, state_root)
-    return cmd_rollback(binary, copies)
+    return cmd_rollback(binary, copies, copy_sha=args.copy_sha)
 
 
 if __name__ == "__main__":

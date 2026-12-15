@@ -24,6 +24,12 @@ BOARD = "[ap:BRD001]"
 def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
+    from engine.login import schema as login_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
     return store
 
 
@@ -188,6 +194,169 @@ def test_opencode_stop_http_error_surfaces(monkeypatch: pytest.MonkeyPatch) -> N
     assert str(seal_error.value) == message
     assert calls == ["ses_worker", "ses_worker"]
     assert wf.calls == []
+
+
+def test_seal_run_records_landed_writes_before_finish_stop_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WO-3: oc_seal.run records programs.seal (and landed step-2 writes) before finish() stops; rc==3 per [ap:1929W6]."""
+    import argparse
+    import io
+    import oc_client
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+
+    def _seal_ns(**extra: Any) -> argparse.Namespace:
+        base = {
+            "program": PROG,
+            "authority": None,
+            "evidence": None,
+            "account": None,
+            "clear_star": False,
+            "board": None,
+            "db": None,
+            "json": True,
+            "dry_run": False,
+        }
+        base.update(extra)
+        return argparse.Namespace(**base)
+
+    class _RunRoom(_FinishRoomDouble):
+        def __init__(self, real_store: Store) -> None:
+            super().__init__(
+                program_row={
+                    "id": PROG,
+                    "title": "Seal Target",
+                    "stance": "done",
+                    "sealed_at": 1700000100.0,
+                    "sealed_by": "ses_mgr",
+                },
+            )
+            self._real = Room.over(real_store)
+
+        def session(self, sid: str, *, live: bool = False) -> dict[str, Any]:
+            return self._real.session(sid, live=live)
+
+    def _open_full_seal_store(subdir: str) -> Store:
+        d = tmp_path / subdir
+        d.mkdir()
+        st = _open_store(d)
+        purge_schema.ensure(st)
+        supervision_schema.ensure(st)
+        return st
+
+    # Adapt pre-B2 programs.seal return (missing already_sealed/closed/returned/tenures_ended)
+    # strictly in this test while still running the real programs.seal SQLite commit.
+    real_seal = programs.seal
+
+    def _seal_with_locked_shape(tx: Any, **kwargs: Any) -> dict[str, Any]:
+        raw = real_seal(tx, **kwargs)
+        closed_pairs = []
+        for sid in raw.get("closed_sessions", ()):
+            gen_row = tx.execute("SELECT generation FROM sessions WHERE id = ?", (sid,)).fetchone()
+            closed_pairs.append((sid, gen_row["generation"] if gen_row is not None else None))
+        raw_returned = raw.get("returned_waiting", ())
+        return {
+            "sealed": raw["sealed"],
+            "already_sealed": not raw["sealed"],
+            "returned": [] if isinstance(raw_returned, int) else list(raw_returned),
+            "closed": closed_pairs,
+            "tenures_ended": [],
+        }
+
+    monkeypatch.setattr(oc_seal.programs, "seal", _seal_with_locked_shape)
+
+    # Case (a): programs.seal commits, then step (1) OpenCode oc_interrupt returns HTTP 409.
+    store_a = _open_full_seal_store("case_a")
+    try:
+        _seed_program(store_a, PROG, lifecycle="open")
+        _seed_session(store_a, "ses_worker", program=PROG, engine="opencode")
+        env_a = _seed_session(store_a, "ses_mgr", program=None, seat="role:primary", holds_seat=1, engine="opencode")
+        monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: (409, {"_tag": "Conflict", "message": "busy"}))
+        buf_a = io.StringIO()
+        rc_a = asyncio.run(
+            oc_seal.run(
+                _seal_ns(),
+                store=store_a,
+                env=env_a,
+                room=_RunRoom(store_a),
+                wf=_FakeWorkflowy(),
+                out=buf_a,
+            )
+        )
+        payload_a = json.loads(buf_a.getvalue())
+        assert rc_a == 3
+        assert payload_a["ok"] is False
+        assert payload_a["refusal"]["class"] == "uncertain"
+        assert "programs.seal" in payload_a["writes"]
+        assert "capture" not in payload_a["writes"]
+        assert "Nothing written" not in payload_a["message"]
+        assert "outcome is not known." in payload_a["message"]
+        assert store_a.read("SELECT lifecycle FROM programs WHERE id = ?", (PROG,))[0]["lifecycle"] == "sealed"
+    finally:
+        store_a.close()
+
+    # Case (b): programs.seal commits, capture lands in step (2), then step (3) caller's own engine stop raises.
+    store_b = _open_full_seal_store("case_b")
+    try:
+        _seed_program(store_b, PROG, lifecycle="open")
+        env_b = _seed_session(store_b, "ses_lead", program=PROG, seat=f"program:{PROG}", holds_seat=1, engine="opencode")
+        wf_b = _FakeWorkflowy({
+            ("anchor", "point.capture"): {"success": True, "detail": {"ap_id": "[ap:SEAL33]"}},
+        })
+
+        def failing_own_stop(sid: str, gen: int | None) -> None:
+            raise RuntimeError(f"caller stop failed for {sid}")
+
+        buf_b = io.StringIO()
+        rc_b = asyncio.run(
+            oc_seal.run(
+                _seal_ns(),
+                store=store_b,
+                env=env_b,
+                room=_RunRoom(store_b),
+                wf=wf_b,
+                engine_stop=failing_own_stop,
+                out=buf_b,
+            )
+        )
+        payload_b = json.loads(buf_b.getvalue())
+        assert rc_b == 3
+        assert payload_b["ok"] is False
+        assert payload_b["refusal"]["class"] == "uncertain"
+        assert "programs.seal" in payload_b["writes"]
+        assert "capture" in payload_b["writes"]
+        assert "Nothing written" not in payload_b["message"]
+        assert "outcome is not known." in payload_b["message"]
+    finally:
+        store_b.close()
+
+    # Case (c): normal success path has no duplicate entries in reply.data["writes"].
+    store_c = _open_full_seal_store("case_c")
+    try:
+        _seed_program(store_c, PROG, lifecycle="open")
+        env_c = _seed_session(store_c, "ses_mgr_ok", program=None, seat="role:primary", holds_seat=1, engine="opencode")
+        wf_c = _FakeWorkflowy({
+            ("anchor", "point.capture"): {"success": True, "detail": {"ap_id": "[ap:SEAL34]"}},
+        })
+        buf_c = io.StringIO()
+        rc_c = asyncio.run(
+            oc_seal.run(
+                _seal_ns(),
+                store=store_c,
+                env=env_c,
+                room=_RunRoom(store_c),
+                wf=wf_c,
+                engine_stop=lambda sid, gen: None,
+                out=buf_c,
+            )
+        )
+        payload_c = json.loads(buf_c.getvalue())
+        assert rc_c == 0
+        assert payload_c["ok"] is True
+        assert payload_c["writes"] == ["programs.seal", "capture"]
+    finally:
+        store_c.close()
 
 
 def test_finish_stops_only_the_cohort_own_last(tmp_path: Path) -> None:
@@ -383,7 +552,7 @@ def test_board_row_removed_by_edit_note_including_last_line() -> None:
     }
 
     def handle_read(params: dict[str, Any]) -> str:
-        return f"{BOARD} Board\n{notes[params['node_handle']]}"
+        return f"[name: not editable] {BOARD} Board\n\n{notes[params['node_handle']]}"
 
     def handle_edit(params: dict[str, Any]) -> dict[str, Any]:
         h = params["node_handle"]
@@ -404,8 +573,8 @@ def test_board_row_removed_by_edit_note_including_last_line() -> None:
     assert "row removed" in msg_last
     assert notes[BOARD] == "## Board\n- [ap:OTH002] Other"
 
-    # 3. Sole line removes row verbatim.
-    notes[BOARD] = f"- {PROG} Sole Row"
+    # 3. Sole line removes row verbatim against live "\n\n"-framed node.read (zero search_missed).
+    notes[BOARD] = f"- {PROG} Only Program"
     msg_sole = asyncio.run(oc_seal.strip_board_row(wf, BOARD, "SEAL01"))
     assert "row removed" in msg_sole
     assert notes[BOARD] == ""
@@ -417,9 +586,23 @@ def test_board_row_removed_by_edit_note_including_last_line() -> None:
     assert len(wf.calls) == before_calls + 1  # only node.read, zero node.edit
 
 
+def test_read_note_unframes_single_presentation_newline() -> None:
+    cases = [
+        ("[name: not editable] Title\n\nExact body\nLine 2", "Exact body\nLine 2"),
+        ("[name: not editable] Title\n\n\nGenuine leading newline", "\nGenuine leading newline"),
+        ("⚠️⚠️⚠️ ARCHIVED NODE\n[name: not editable] Title\n\nArchived body", "Archived body"),
+        ("[name: not editable] Title", ""),
+        ("[name: not editable] Title\n", ""),
+        ("[name: not editable] Title\n\n", ""),
+    ]
+    for raw, expected in cases:
+        wf = _FakeWorkflowy({("node", "read"): raw})
+        assert asyncio.run(oc_seal.read_note(wf, BOARD)) == expected
+
+
 def test_board_row_ambiguous_refused_writes_nothing() -> None:
     wf = _FakeWorkflowy({
-        ("node", "read"): f"{BOARD} Board\n- {PROG} First copy\n- {PROG} Duplicate copy",
+        ("node", "read"): f"[name: not editable] {BOARD} Board\n\n- {PROG} First copy\n- {PROG} Duplicate copy",
     })
     with pytest.raises(oc_seal.Refusal) as exc:
         asyncio.run(oc_seal.strip_board_row(wf, BOARD, "SEAL01"))

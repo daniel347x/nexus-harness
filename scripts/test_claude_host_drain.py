@@ -42,6 +42,12 @@ def _bind_f1_x1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "_t
 def _open_engine(tmp_path: Path) -> EngineStore:
     store = EngineStore.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
+    from engine.login import schema as login_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
     return store
 
 
@@ -206,7 +212,14 @@ def test_exit_waits_for_started_frames_without_time_bound(tmp_path, monkeypatch)
 
     async def scenario():
         uid = str(uuid.uuid4())
-        res = await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+        res = await h.launch(
+            native_uuid=uid,
+            cwd=str(tmp_path),
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
+            auto_initialize=False,
+        )
         exec_id = res["execution_id"]
         sess = h.sessions[uid]
         sess.ready = True
@@ -263,7 +276,14 @@ def test_queued_writes_answered_not_written(tmp_path, monkeypatch):
 
     async def scenario():
         uid = str(uuid.uuid4())
-        res = await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+        res = await h.launch(
+            native_uuid=uid,
+            cwd=str(tmp_path),
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
+            auto_initialize=False,
+        )
         exec_id = res["execution_id"]
         sess = h.sessions[uid]
         sess.ready = True
@@ -332,7 +352,14 @@ def test_adopter_appends_at_frame_boundary(tmp_path, monkeypatch):
         )
         try:
             _seed_restart_op(h1.store, operation_id="op-boundary", old_witness=h1.own_witness)
-            await h1.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+            await h1.launch(
+                native_uuid=uid,
+                cwd=str(tmp_path),
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="",
+                auto_initialize=False,
+            )
             sess1 = h1.sessions[uid]
             sess1.ready = True
             w = {"pid": os.getpid(), "pid_start": 1, "boot_id": "boot-b"}
@@ -421,7 +448,14 @@ def test_close_session_served_during_exit_ends_holder(tmp_path, monkeypatch):
 
     async def scenario():
         uid = str(uuid.uuid4())
-        res = await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+        res = await h.launch(
+            native_uuid=uid,
+            cwd=str(tmp_path),
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
+            auto_initialize=False,
+        )
         exec_id = res["execution_id"]
         sess = h.sessions[uid]
         sess.ready = True
@@ -467,9 +501,9 @@ def test_other_verbs_refused_host_exiting(tmp_path):
         assert health["stopping"] is True
         # non-health/non-close verbs are refused with host_exiting
         for method, params in (
-            ("launch", {"native_uuid": str(uuid.uuid4()), "cwd": str(tmp_path), "model": "claude-opus-4-6"}),
+            ("launch", {"native_uuid": str(uuid.uuid4()), "cwd": str(tmp_path), "model": "anthropic/claude-opus-4-6", "effort": "high", "system_prompt": ""}),
             ("send", {"execution_id": "cc-1", "generation": 1}),
-            ("resume", {"execution_id": "cc-1", "expect_generation": 1, "cwd": str(tmp_path)}),
+            ("resume", {"execution_id": "cc-1", "expect_generation": 1}),
             ("antigravity", {"operation": "send", "execution_id": "agy-1", "generation": 1}),
         ):
             with pytest.raises(host_mod.SendBusy) as exc_info:
@@ -495,7 +529,14 @@ def test_health_names_drain_holders_with_message(tmp_path, monkeypatch):
 
     async def scenario():
         uid = str(uuid.uuid4())
-        res = await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+        res = await h.launch(
+            native_uuid=uid,
+            cwd=str(tmp_path),
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
+            auto_initialize=False,
+        )
         exec_id = res["execution_id"]
         sess = h.sessions[uid]
         sess.ready = True
@@ -573,7 +614,14 @@ def test_adopter_refuses_input_stream_not_known_without_recorded_drain(tmp_path,
             engine_store=eng,
             launch_builder=lambda gen_dir, **kw: {"argv": [sys.executable, "-c", "import time; time.sleep(60)"], "env": dict(os.environ)},
         )
-        await h1.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+        await h1.launch(
+            native_uuid=uid,
+            cwd=str(tmp_path),
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
+            auto_initialize=False,
+        )
         sess1 = h1.sessions[uid]
         for t in sess1.tasks:
             t.cancel()
@@ -691,7 +739,14 @@ def test_inherited_not_known_stream_never_named_by_a_clean_exit(tmp_path, monkey
             engine_store=eng,
             launch_builder=lambda gen_dir, **kw: {"argv": [sys.executable, "-c", "import time; time.sleep(60)"], "env": dict(os.environ)},
         )
-        await h1.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+        await h1.launch(
+            native_uuid=uid,
+            cwd=str(tmp_path),
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
+            auto_initialize=False,
+        )
         s1 = h1.sessions[uid]
         for t in s1.tasks:
             t.cancel()
@@ -752,8 +807,22 @@ def test_successor_writes_only_to_named_streams(tmp_path, monkeypatch):
             engine_store=eng,
             launch_builder=lambda gen_dir, **kw: {"argv": [sys.executable, "-c", "import time; time.sleep(60)"], "env": dict(os.environ)},
         )
-        await h1.launch(native_uuid=uid_a, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
-        await h1.launch(native_uuid=uid_b, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+        await h1.launch(
+            native_uuid=uid_a,
+            cwd=str(tmp_path),
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
+            auto_initialize=False,
+        )
+        await h1.launch(
+            native_uuid=uid_b,
+            cwd=str(tmp_path),
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
+            auto_initialize=False,
+        )
         # Mark ONLY exec_a in restart_drained_streams (omitting exec_b).
         _seed_restart_op(h1.store, operation_id="op-named", old_witness=h1.own_witness, old_host_drained=0)
         assert restart_record.mark_drained(h1.store, "op-named", old_host_witness=h1.own_witness, streams=[(exec_a, 1)]) is True

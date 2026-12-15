@@ -277,6 +277,6 @@ def test_positive_archived_true_exits_zero(tmp_path: Path) -> None:
         })
         res = run(S.export_sealed_root(wf, PROG, apply=True, room=room, store=store, env=env))
         assert res["outcome"] == "already_archived"
-        assert res["archive_file"] == "E:\\Library\\workflowy\\sealed-program.json"
+        assert "archive_file" not in res and "archive_root" not in res
     finally:
         store.close()

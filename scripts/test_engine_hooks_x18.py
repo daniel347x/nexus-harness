@@ -115,7 +115,9 @@ def test_x18_bound_gate_admits_the_holder_and_refuses_others(
         tmp_path,
         fillers_toml=(
             f'[[extension_fillers]]\npiece = "F6"\nfactory = "{mod_name}:make_f6"\n'
-            'interfaces = ["X18"]\nstore_modules = ["desk"]\n'
+            'interfaces = ["X18"]\nstore_modules = ["desk"]\n\n'
+            '[[extension_fillers]]\npiece = "F4"\nfactory = "engine.app.fillers:build_f4_fillers"\n'
+            'interfaces = ["X14"]\nstore_modules = []\n'
         ),
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
@@ -157,7 +159,7 @@ def test_x18_rule5_core_holder_check_when_desk_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """In a Rule-5 core-only build ('desk' absent from SCHEMA_CODE_VERSIONS), core enforces direct/seat holder check."""
-    no_desk = {k: v for k, v in store_mod.SCHEMA_CODE_VERSIONS.items() if k != "desk"}
+    no_desk = {k: v for k, v in store_mod.SCHEMA_CODE_VERSIONS.items() if k not in ("desk", "app")}
     monkeypatch.setattr(store_mod, "SCHEMA_CODE_VERSIONS", no_desk)
     empty_cfg = _write_ownership(tmp_path, fillers_toml="extension_fillers = []\n", name="empty.toml")
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", empty_cfg)
@@ -212,7 +214,9 @@ def test_room_answer_readers_read_the_one_answer(
         tmp_path,
         fillers_toml=(
             f'[[extension_fillers]]\npiece = "F6"\nfactory = "{mod_name}:make_f6"\n'
-            'interfaces = ["X18"]\nstore_modules = ["desk"]\n'
+            'interfaces = ["X18"]\nstore_modules = ["desk"]\n\n'
+            '[[extension_fillers]]\npiece = "F4"\nfactory = "engine.app.fillers:build_f4_fillers"\n'
+            'interfaces = ["X14"]\nstore_modules = []\n'
         ),
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)

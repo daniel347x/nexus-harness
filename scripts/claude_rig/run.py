@@ -254,30 +254,8 @@ class Rig:
         return json.loads(done.stdout.strip().splitlines()[-1])
 
     def launch(self, count, label, plan=None):
-        """``count`` stand-ins through the host's ordinary launch path; ``plan(index)`` gives each its launch
-        fields (role, program, socket); answers once every one is ready."""
-        def one(index):
-            sid = str(uuid.uuid4())
-            fields = plan(index) if plan else {'role': 'worker'}
-            row = self.call('launch', native_uuid=sid, cwd=str(self.cwd), model='haiku', effort='low',
-                            system_prompt='rig stand-in', labels={'title': f'rig {label} {index}'}, **fields)
-            return row['execution_id'], row['generation']
-        started = time.monotonic()
-        with ThreadPoolExecutor(16) as pool:
-            rows = list(pool.map(one, range(count)))
-        deadline = time.monotonic() + 600
-        pending = {eid for eid, _ in rows}
-        while pending and time.monotonic() < deadline:
-            for eid in list(pending):
-                state = self.call('state', execution_id=eid)
-                if state.get('state') == 'ready' and not state.get('setting_control_pending'):
-                    pending.discard(eid)
-            if pending:
-                time.sleep(.2)
-        if pending:
-            raise RuntimeError(f'{len(pending)} stand-ins never became ready')
-        self.sessions += rows
-        return rows, round(time.monotonic() - started, 3)
+        """``count`` stand-ins on the scratch rig host via oc_seat/admitted start contract."""
+        raise RuntimeError('claude_rig direct raw launch is retired under the U3-P18 route-coverage invariant')
 
     def send(self, eid, generation, text):
         mid = str(uuid.uuid4())
@@ -2044,18 +2022,9 @@ def health_reader(rig):
 
 
 def serving(rig, health, limit=1800):
-    """``(health, seconds)`` once a host with a Catalog announces ``questions`` (its first card build done: before it,
-    the questions the mix asks are refused as "still building"); ``seconds`` None for a host with no Catalog, which
-    never will (its question rows then fail as unknown verbs)."""
-    if 'catalog' not in health and 'catalog_state' not in health:
-        return health, None
-    began = time.monotonic()
-    while health.get('questions') != 1:
-        if time.monotonic() - began > limit:
-            raise RuntimeError(f"the Catalog never served: {health.get('catalog_state')}")
-        time.sleep(1)
-        health = rig.call('health')
-    return health, round(time.monotonic() - began, 1)
+    """Return ``(health, None)`` directly (the legacy Catalog build loop is retired in Destination 2)."""
+    _ = (rig, limit)
+    return health, None
 
 
 # @beacon[

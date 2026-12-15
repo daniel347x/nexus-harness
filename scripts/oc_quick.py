@@ -26,12 +26,14 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import background_seat_policy  # noqa: E402
 import gpt62_launch_guard  # noqa: E402
 import oc_backend  # noqa: E402
 import oc_client  # noqa: E402
 import oc_launch  # noqa: E402
 import oc_receipt  # noqa: E402
 import oc_seat  # noqa: E402
+import oc_seat_posture  # noqa: E402
 from conductor_fence import require_conductor_hold  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.store import Store  # noqa: E402
@@ -735,7 +737,17 @@ def _run_quick(
             if a.route == "fork":
                 base_row = oc_seat._require_room_session(target_room, a.fork_from, live=False)
                 w_engine = base_row["engine"]
-                w_model = None if w_engine == "opencode" else base_row.get("model")
+                if w_engine == "opencode":
+                    w_model = None
+                    w_effort = None
+                else:
+                    w_model, w_effort = oc_seat._resolve_fork_model_and_effort(
+                        w_engine,
+                        base_row=base_row,
+                        explicit_model=None,
+                        explicit_variant=None,
+                        label=f"fork base {a.fork_from!r}",
+                    )
                 worker_res = oc_seat.dispatch_two_tx(
                     store=target_store,
                     room=target_room,
@@ -747,8 +759,10 @@ def _run_quick(
                     m1_key=f"quick-worker:{root}:{job}",
                     model=w_model,
                     requested_model=w_model,
+                    variant=w_effort,
                     title=a.title,
                     row=a.row,
+                    close_on_done=1,
                     no_wait=a.no_wait,
                     env=env,
                     catalog=catalog,
@@ -757,33 +771,63 @@ def _run_quick(
                     before=a.before,
                 )
             else:
-                assert worker_backend is not None
-                choice = oc_seat.choose_seat(
-                    role="worker",
-                    program=root,
-                    agent=a.worker,
+                try:
+                    neon_allowed = background_seat_policy.neon_allowed(
+                        own=background_seat_policy.Classification(row=a.row, launcher="oc_quick.worker"),
+                    )
+                except background_seat_policy.BackgroundSeatError as exc:
+                    raise oc_backend.SeatError(
+                        f"❌ {exc}",
+                        oc_backend.EXIT_ERROR,
+                        code=exc.code,
+                    ) from exc
+                choice = oc_seat_posture.choose_seat(
+                    "worker",
+                    root,
+                    a.worker,
+                    None,
+                    None,
+                    neon_allowed,
                     room=target_room,
                     catalog=catalog,
                 )
+                chosen_engine = oc_seat._route_once(choice.agent, choice.model)
+                validated = oc_seat._validate_engine_launch_choice(
+                    chosen_engine,
+                    agent=choice.agent,
+                    model=choice.model,
+                    variant=choice.variant,
+                )
+                eff_model = validated["canonical_model"] if chosen_engine in ("claude", "antigravity") else choice.model
+                eff_req_model = validated["canonical_model"]
+                eff_effort = validated["effort"] if chosen_engine in ("claude", "antigravity") else choice.variant
+                eff_agent = validated.get("agent") or choice.agent
+                eff_cwd = str(oc_seat.QUICK_DIR) if chosen_engine == "claude" else None
+                eff_prompt = oc_seat._compose_system_prompt(chosen_engine, mode="quick", agent=eff_agent)
                 worker_res = oc_seat.dispatch_two_tx(
                     store=target_store,
                     room=target_room,
-                    engine=worker_backend,
+                    engine=chosen_engine,
                     role="worker",
                     program=root,
                     socket=job,
                     body=f"Your socket is {job}: read it in full and follow it.",
                     m1_key=f"quick-worker:{root}:{job}",
-                    agent=choice["agent"],
-                    model=choice["model"],
-                    requested_model=choice["requested_model"],
-                    variant=choice["variant"],
+                    agent=eff_agent,
+                    model=eff_model,
+                    requested_model=eff_req_model,
+                    requested_ladder=choice.ladder,
+                    requested_rung=choice.rung,
+                    variant=eff_effort,
                     title=a.title,
                     row=a.row,
+                    close_on_done=1,
                     no_wait=a.no_wait,
                     env=env,
                     catalog=catalog,
                     host=host,
+                    cwd=eff_cwd,
+                    system_prompt=eff_prompt,
                 )
             worker_sid = worker_res["session"]
             state = "running"

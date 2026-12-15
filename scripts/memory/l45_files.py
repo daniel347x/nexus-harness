@@ -6,7 +6,6 @@ from datetime import datetime
 from pathlib import Path
 import time
 
-from engine.desk import Desk
 from memory import edges, formats, quote, retention, store, vocab
 from memory import l2_sessions as pages
 from memory.claims_store import ClaimsStore
@@ -259,14 +258,22 @@ def ingest_claims(args, cfg, *, claims=None, repo=None):
             claims.close()
 
 
-def _desk_clocks(snap, rulings):
-    """Read SQL clocks alongside the legacy projection in the exact same page snapshot."""
-    ids = [r["id"] for r in rulings]
-    if not ids:
-        return {}
-    marks = ",".join("?" for _ in ids)
-    return {r["ruling_id"]: dict(r) for r in snap.read(
-        f"SELECT ruling_id, updated_at_ms, updated_seq FROM desk_rulings WHERE ruling_id IN ({marks})", ids)}
+def _ruling_modified_ms(ruling: dict) -> int:
+    """Authoritative ruling update clock from Room Desk facade rows."""
+    raw = ruling.get("updated_at_ms")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        return int(raw)
+    return pages.timestamp((ruling.get("written") or {}).get("at"))
+
+
+def _check_room_desk(answer, label: str) -> dict:
+    if not isinstance(answer, dict) or answer.get("ok") is False or answer.get("error"):
+        err = answer.get("error") if isinstance(answer, dict) else answer
+        raise RuntimeError(f"room_{label}_failed: {err}")
+    data = answer.get("data")
+    if not isinstance(data, dict):
+        raise RuntimeError(f"room_{label}_failed: missing data payload")
+    return data
 
 
 def _delete_ruling(db, key):
@@ -297,10 +304,10 @@ def _begin_page(db):
         db.execute("BEGIN")
 
 
-def _admit_rulings(db, rulings, clocks, cutoff, counts, *, seen=None):
+def _admit_rulings(db, rulings, cutoff, counts, *, seen=None):
     for ruling in rulings:
         rid = ruling["id"]
-        modified = clocks[rid]["updated_at_ms"]
+        modified = _ruling_modified_ms(ruling)
         if cutoff is not None and modified < cutoff:
             counts["expired_skipped"] += 1
             if seen is not None:
@@ -318,9 +325,12 @@ class _DeskGenerationChanged(Exception):
     """A restore changed a page's previously witnessed source prefix; reconcile again."""
 
 
-def _check_desk_prefix(desk, identity, seq, chain):
-    source_id, maximum, witness, _ = desk.seq_witness(seq)
-    if source_id != identity or maximum < seq or witness != chain:
+def _check_desk_prefix(room, identity, seq, chain):
+    witness = _check_room_desk(room.desk_seq_witness(seq), "desk_seq_witness")
+    source_id = witness.get("store_id")
+    maximum = int(witness.get("ruling_seq") or 0)
+    wchain = witness.get("chain_hash")
+    if source_id != identity or maximum < seq or wchain != chain:
         raise _DeskGenerationChanged
 
 
@@ -328,51 +338,41 @@ def _check_desk_prefix(desk, identity, seq, chain):
 #   id=opc-memory@l5_reconcile_rulings,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Reconciles derived Desk L5 in four phases: retain a start witness and the ingest_watermarks('l5_desk') rebuild flag then keyset scan eligible rows then catch up the witnessed tail then atomically prune only Desk L5 and publish progress. Short source snapshots never span index writes; a second restore restarts the scan.,
+#   comment=Reconciles derived Desk L5 strictly through Room.desk_seq_witness and Room.desk_changes_since: tracks ingest_watermarks('l5_desk') rebuild flag, pages every ruling from seq=0 verifying the sequence witness, atomically prunes obsolete Desk L5 rows, and restarts cleanly on generation change.,
 # ]
-def _rebuild_rulings(db, desk, cutoff):
-    """Reconcile eligible L5 Desk rows completely before pruning or advancing progress."""
+def _rebuild_rulings(db, room, cutoff):
+    """Reconcile all Desk rulings via Room's Desk facade before pruning or publishing progress."""
     for attempt in range(3):
         counts = dict(mode="rebuild", documents=0, unchanged=0, deleted=0, expired_skipped=0)
-        # Phase 0: keep the prior watermark intact until Phase 3 commits.
-        with desk.store.read_snapshot():
-            identity, start_seq, _, start_chain = desk.seq_witness(0)
+        head = _check_room_desk(room.desk_seq_witness(0), "desk_seq_witness")
+        identity = head.get("store_id")
         store.set_watermark(db, "l5_desk", rebuild_in_progress=1)
         db.commit()
-        seen, cursor_ms, cursor_id = set(), 0, ""
+        seen: set[str] = set()
+        seq, chain = 0, head.get("chain_hash") or ("0" * 64)
         try:
-            # Phase 1: full eligible population, with equal timestamps ordered by id.
             while True:
-                with desk.store.read_snapshot() as snap:
-                    rulings = desk.eligible_page(
-                        cutoff or 0, after_ms=cursor_ms, after_id=cursor_id, limit=L5_PAGE_SIZE)
-                    clocks = _desk_clocks(snap, rulings)
-                if not rulings:
-                    break
-                last = clocks[rulings[-1]["id"]]
-                cursor_ms, cursor_id = last["updated_at_ms"], last["ruling_id"]
-                _begin_page(db)
-                _admit_rulings(db, rulings, clocks, cutoff, counts, seen=seen)
-                db.commit()
-            # Phase 2: changes that raced the eligible scan, including updates
-            # that moved behind its keyset cursor. Every page checks the prefix.
-            seq, chain = start_seq, start_chain
-            while True:
-                with desk.store.read_snapshot() as snap:
-                    _check_desk_prefix(desk, identity, start_seq, start_chain)
-                    _check_desk_prefix(desk, identity, seq, chain)
-                    rulings, end, end_chain, page_id = desk.changes_since(seq, limit=L5_PAGE_SIZE)
-                    clocks = _desk_clocks(snap, rulings)
-                    if page_id != identity or end_chain is None:
-                        raise _DeskGenerationChanged
+                _check_desk_prefix(room, identity, seq, chain)
+                page = _check_room_desk(
+                    room.desk_changes_since(seq, limit=L5_PAGE_SIZE),
+                    "desk_changes_since",
+                )
+                rulings = page.get("items") or []
+                end = int(page.get("end_seq") or 0)
+                end_chain = page.get("chain_hash")
+                page_id = page.get("store_id")
+                has_more = bool(page.get("has_more"))
+                if page_id != identity or end_chain is None:
+                    raise _DeskGenerationChanged
                 if rulings:
                     _begin_page(db)
-                    _admit_rulings(db, rulings, clocks, cutoff, counts, seen=seen)
+                    _admit_rulings(db, rulings, cutoff, counts, seen=seen)
                     db.commit()
                 seq, chain = end, end_chain
-                if not rulings:
+                if not has_more and not rulings:
                     break
-            # Phase 3: only Desk L5 rows, including pre-cutover Git paths.
+                if not has_more:
+                    break
             _begin_page(db)
             existing = {r[0] for r in db.execute(
                 """SELECT key FROM docs WHERE level=5
@@ -385,8 +385,6 @@ def _rebuild_rulings(db, desk, cutoff):
             return {**counts, "store_id": identity, "seq": seq, "chain_hash": chain}
         except _DeskGenerationChanged:
             db.rollback()
-            # Previously committed pages are derived and safe to revisit. The
-            # flag still forces a complete reconciliation after interruption.
             if attempt == 2:
                 raise RuntimeError("Desk source kept diverging during L5 reconciliation") from None
         except BaseException:
@@ -398,15 +396,15 @@ def _rebuild_rulings(db, desk, cutoff):
 #   id=opc-memory@l5_ingest_rulings,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Requires the live Desk protocol and reads only structured Desk snapshot pages with SQL update clocks. Checks once for pre-fix verified ruling rests_on edges missing quote metadata and uses the existing four-phase L5 rebuild to repair them from structured notes or downgrade unverifiable edges, so later runs stay incremental and L1 can clear pending references without parsing prose. Otherwise commits nonce-chained incremental pages or reconciles restore skew through the same watermark path; never reads Git or a second ruling store and never prunes authoritative rows.,
+#   comment=Reads Desk rulings strictly through Unit 8's Room Desk facade (desk_seq_witness and desk_changes_since), failing loudly on any Room error with zero direct Desk reader; commits nonce-chained incremental pages or full reconciliation through ingest_watermarks('l5_desk').,
 # ]
-def ingest_rulings(args, cfg, *, desk=None, repo=None):
-    """Ingest the sole structured Desk authority and repair pre-fix quote metadata in one rebuild."""
-    owned = desk is None
+def ingest_rulings(args, cfg, *, room=None, repo=None):
+    """Ingest L5 Desk rulings strictly via Room.desk_seq_witness and Room.desk_changes_since."""
+    owned = room is None
     if owned:
-        desk = Desk.reader(cfg.get("engine_store_path"))
+        from engine.room import Room
+        room = Room.open(cfg.get("engine_store_path") if isinstance(cfg, dict) else None)
     try:
-        desk.require_live()
         db = args.store
         now = int(getattr(args, "now_ms", None) or time.time() * 1000)
         cutoff = retention.cutoff_ms(5, now, cfg)
@@ -419,29 +417,37 @@ def ingest_rulings(args, cfg, *, desk=None, repo=None):
             WHERE src LIKE 'ruling:%' AND rel='rests_on' AND how='verified'
               AND (meta_json IS NULL OR meta_json='' OR meta_json='{}'
                    OR meta_json NOT LIKE '%"quote"%') LIMIT 1""").fetchone() is not None
-        identity, maximum, witness, _ = desk.seq_witness(seq)
+        witness_data = _check_room_desk(room.desk_seq_witness(seq), "desk_seq_witness")
+        identity = witness_data.get("store_id")
+        maximum = int(witness_data.get("ruling_seq") or 0)
+        witness = witness_data.get("chain_hash")
         incremental = (
             not getattr(args, "full", False) and not rebuild and not missing_quotes and previous_id == identity
-            and seq <= maximum and (seq == 0 or witness is not None and witness == chain))
+            and seq <= maximum and (seq == 0 or (witness is not None and witness == chain)))
         if not incremental:
-            return _rebuild_rulings(db, desk, cutoff)
+            return _rebuild_rulings(db, room, cutoff)
         counts = dict(mode="incremental", documents=0, unchanged=0, deleted=0, expired_skipped=0)
         chain = "0" * 64 if seq == 0 else chain
         for _ in range(L5_INCREMENTAL_PAGES):
             try:
-                with desk.store.read_snapshot() as snap:
-                    _check_desk_prefix(desk, identity, seq, chain)
-                    rulings, end, end_chain, page_id = desk.changes_since(seq, limit=L5_PAGE_SIZE)
-                    clocks = _desk_clocks(snap, rulings)
-                    if page_id != identity or end_chain is None:
-                        raise _DeskGenerationChanged
+                _check_desk_prefix(room, identity, seq, chain)
+                page = _check_room_desk(
+                    room.desk_changes_since(seq, limit=L5_PAGE_SIZE),
+                    "desk_changes_since",
+                )
+                rulings = page.get("items") or []
+                end = int(page.get("end_seq") or 0)
+                end_chain = page.get("chain_hash")
+                page_id = page.get("store_id")
+                if page_id != identity or end_chain is None:
+                    raise _DeskGenerationChanged
             except _DeskGenerationChanged:
-                return _rebuild_rulings(db, desk, cutoff)
+                return _rebuild_rulings(db, room, cutoff)
             if not rulings and end == seq:
-                break  # A caught-up run performs zero index writes, including watermarks.
+                break
             _begin_page(db)
             try:
-                _admit_rulings(db, rulings, clocks, cutoff, counts)
+                _admit_rulings(db, rulings, cutoff, counts)
                 _desk_watermark(db, identity, end, end_chain)
                 db.commit()
             except BaseException:
@@ -453,4 +459,4 @@ def ingest_rulings(args, cfg, *, desk=None, repo=None):
         return {**counts, "store_id": identity, "seq": seq, "chain_hash": chain}
     finally:
         if owned:
-            desk.close()
+            room.store.close()

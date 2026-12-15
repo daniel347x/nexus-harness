@@ -17,6 +17,12 @@ from engine.store import Store
 def _seed_store():
     store = Store.memory()
     schema.ensure(store)
+    from engine.login import schema as login_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
     binding = hashlib.sha256(b"secret-1").hexdigest()
     with store.write("state") as tx:
         tx.execute(
@@ -73,29 +79,32 @@ class _FakeHost:
 
     def call(self, method: str, **params):
         self.calls.append((method, params))
-        if method == "fork_base":
+        if method in ("fork", "launch") or (method == "antigravity" and params.get("operation") in ("fork", "launch")):
             sid = "new_claude_fork_id"
+            eng = "antigravity" if method == "antigravity" else "claude"
             if self.store is not None:
                 with self.store.write("state") as tx:
                     tx.execute(
                         """INSERT INTO sessions (
                             id, engine, program, socket, parent, role, model, requested_model,
-                            generation, boot_id, run_dir, program_kind, close_on_done, holds_seat, covered_seq, started_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'boot-1', '/tmp/r', ?, 0, 0, 0, 105.0)""",
+                            generation, boot_id, run_dir, cwd, effort, program_kind, close_on_done, holds_seat, covered_seq, started_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'boot-1', '/tmp/r', ?, ?, ?, 0, 0, 0, 105.0)""",
                         (
                             sid,
-                            params.get("engine", "claude"),
+                            eng,
                             params.get("program"),
-                            params.get("socket"),
+                            params.get("socket_handle"),
                             params.get("parent"),
                             params.get("role", "worker"),
                             params.get("model"),
-                            params.get("requested_model"),
+                            params.get("model"),
+                            params.get("cwd") or "/tmp/cwd",
+                            params.get("effort") or "high",
                             "program" if params.get("program") else "freestanding",
                         ),
                     )
             return {"session": sid}
-        if method == "resume_session":
+        if method == "resume" or (method == "antigravity" and params.get("operation") == "resume"):
             return {"generation": 2}
         if method == "last_output":
             return {"text": "final claude reply"}
@@ -141,9 +150,10 @@ def test_fork_routes_on_the_rows_engine(monkeypatch):
             env=env,
         )
         assert rc == 0
-        assert host.calls[0][0] == "fork_base"
-        assert host.calls[0][1]["engine"] == "claude"
-        assert host.calls[0][1]["base"] == "ses_actually_claude_row"
+        assert host.calls[0][0] == "fork"
+        assert host.calls[0][1]["source_execution_id"] == "ses_actually_claude_row"
+        assert host.calls[0][1]["model"] == "anthropic/claude-opus-5-5"
+        assert host.calls[0][1]["effort"] == "high"
     finally:
         store.close()
 
@@ -196,8 +206,9 @@ def test_info_resume_cancel_read_the_rows_engine(monkeypatch, capsys):
             catalog={"models": {"anthropic/claude-opus-5-5": {"family": "claude"}}, "rules": {}},
             env=env,
         ) == 0
-        assert host.calls[-1][0] == "resume_session"
-        assert host.calls[-1][1]["engine"] == "claude"
+        assert host.calls[-1][0] == "resume"
+        assert host.calls[-1][1]["execution_id"] == "ses_actually_claude_row"
+        assert host.calls[-1][1]["effort"] == "high"
 
         # cancel on 'cc-actually-opencode-row' uses oc_client.oc_interrupt (engine='opencode'), never host!
         assert oc_seat.cmd_cancel(

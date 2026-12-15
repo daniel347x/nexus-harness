@@ -1,6 +1,7 @@
-"""nexus-data's export (oc_export, oc_export_layout, oc_export_git) against the contract, plan.html §4 of [ap:EU5RD2].
+"""nexus-data's export (oc_export, oc_export_layout, oc_export_git, oc_export_manifest) against Destination 2 U9-P4.
 
-A fake daemon (records, renders, ancestors) and a real Git repository in a temporary folder; no Workflowy, no tab.
+A fake daemon (records, renders, ancestors), contract Room stand-in, and a real Git repository in a temporary folder;
+no live Workflowy, no live nexus-data, no live engine.sqlite3.
 """
 from __future__ import annotations
 
@@ -9,18 +10,17 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import subprocess
 from types import SimpleNamespace
 
 import pytest
 
 import oc_export as E
 import oc_export_layout as L
+import oc_export_manifest as M
 from oc_export_git import Repo
+from test_oc_export_no_record_kind_or_journal import FakeRoom
 
 T0 = 1795904842.0           # 2026-11-28 22:27:22 UTC (17:27 Eastern)
-POLICY_QUICK = "```yaml\npolicy:\n  profile: quick\nquick_state:\n  state: running\n```"
-POLICY_FULL = "```yaml\npolicy:\n  profile: full\nquick_history:\n  state: promoted\n```"
 
 
 # ----------------------------------------------------------------------------- a fake daemon
@@ -46,8 +46,16 @@ class FakeSource:
         return out
 
     async def records(self, handle):
-        if handle.startswith("[ap:"):   # the daemon resolves an AP-ID handle to its node
-            handle = next(n["id"] for n in self.nodes.values() if L.ap_of(n["name"]) == handle[4:-1])
+        if handle.startswith("[ap:"):
+            target = handle[4:-1].upper()
+            match = next((n["id"] for n in self.nodes.values() if L.ap_of(n["name"]) == target), None)
+            if match is None:
+                raise E.ExportFailed(f"node.export {handle}: Node not found", code="not_found",
+                                     error={"code": "not_found", "message": "Node not found"})
+            handle = match
+        if handle not in self.nodes:
+            raise E.ExportFailed(f"node.export {handle}: Node not found", code="not_found",
+                                 error={"code": "not_found", "message": "Node not found"})
         return [dict(n) for n in self.subtree(handle)]
 
     def md(self, nid, depth=1):
@@ -67,18 +75,14 @@ class FakeSource:
         return self.md(node_id)
 
     async def ancestors(self, handle):
+        if handle.startswith("[ap:"):
+            target = handle[4:-1].upper()
+            handle = next((n["id"] for n in self.nodes.values() if L.ap_of(n["name"]) == target), "")
         chain, nid = [], handle
         while nid in self.nodes:
             chain.append({"id": nid, "name": self.nodes[nid]["name"]})
             nid = self.nodes[nid]["parent_id"]
         return list(reversed(chain))
-
-    async def read_root(self, handle):
-        core = handle.strip("[]").split(":")[-1]
-        for n in self.nodes.values():
-            if L.ap_of(n["name"]) == core:
-                return {"id": n["id"], "name": n["name"], "note": n["note"], "archived": False, "error": None}
-        return {"error": "unreadable", "archived": None}
 
 
 def uid(n):
@@ -90,24 +94,31 @@ def world(tmp_path):
     repo = Repo(tmp_path / "nexus-data")
     repo.init()
     src = FakeSource()
+    room = FakeRoom(
+        cards={
+            "EU5RD2": {
+                "program": "[ap:EU5RD2]",
+                "purpose_text": "A Git history.",
+                "owed": {"items": []},
+                "reports": [],
+            }
+        }
+    )
+    room.add_program("EU5RD2", kind="quick", export_opt_out=False)
     settings = E.Settings(repository=repo.path, cap=4000, configured=True)
     clock = {"now": T0 + 10_000}
-    journal_dir = tmp_path / "state"
-    journal_dir.mkdir()
-    exporter = E.Exporter(repo, src, settings, journal=E.Journal(journal_dir), clock=lambda: clock["now"],
-                          log=lambda *a: None)
-    return {"repo": repo, "src": src, "ex": exporter, "clock": clock, "journal": journal_dir}
+    cut_ledger = tmp_path / "cuts.jsonl"
+    exporter = E.Exporter(repo, src, settings, room=room, clock=lambda: clock["now"],
+                          log=lambda *a: None, cut_ledger_path=cut_ledger)
+    return {"repo": repo, "src": src, "ex": exporter, "clock": clock, "room": room, "cut_ledger": cut_ledger}
 
 
-def program(src, core="EU5RD2", quick=True, created=T0, title="QUICK PROGRAM · Program data on disk: a policy"):
-    root = src.add(uid(1), f"[ap:{core}] ⚡ {title} #wfy-ns--local #prog-root", parent=uid(0),
-                   note=POLICY_QUICK if quick else POLICY_FULL, created=created)
+def program(src, core="EU5RD2", created=T0, title="QUICK PROGRAM · Program data on disk: a policy"):
     src.add(uid(0), "Manager-Session-336 #wfy-ns--local")
     src.nodes[uid(0)]["parent_id"] = None
-    src.add(uid(2), "📇 Card · Program data on disk", parent=root,
-            note="**Purpose** · 2026-11-28 12:28 · launcher\n\nA Git history.\n\n" + L.CARD_FOOTER)
-    src.nodes[uid(2)]["name"] = "📇 Card · Program data on disk #prog-card"
-    src.add(uid(3), "[ap:QC9R2T] ⚡ QUICK · the job #prog-result", parent=root, note="the contract", created=T0 + 60)
+    root = src.add(uid(1), f"[ap:{core}] ⚡ {title} #wfy-ns--local", parent=uid(0), note="program root note", created=created)
+    src.add(uid(2), "[ap:CRD001] 📇 Card · Program data on disk", parent=root, note="Workflowy card note", created=created + 30)
+    src.add(uid(3), "[ap:QC9R2T] ⚡ QUICK · the job", parent=root, note="the contract", created=created + 60)
     return root
 
 
@@ -120,16 +131,15 @@ def commits(repo):
 
 
 def export(world, **kw):
-    unit = E.Unit("program", uid(1))
-    return run(world["ex"].export_unit(unit, reason=kw.pop("reason", "test"), journal_through=kw.pop("through", None),
-                                      **kw))
+    unit = E.Unit("program", uid(1), "EU5RD2")
+    return run(world["ex"].export_unit(unit, reason=kw.pop("reason", "test"), **kw))
 
 
 # ----------------------------------------------------------------------------- the layout and the date rule
 
 def test_program_folder_uses_the_roots_creation_day_in_eastern_time():
     late = 1795923000.0  # 2026-11-29 03:30 UTC = 2026-11-28 22:30 Eastern
-    assert L.program_folder(late, "EU5RD2", "[ap:EU5RD2] ⚡ QUICK PROGRAM · Program data on disk: x #prog-root",
+    assert L.program_folder(late, "EU5RD2", "[ap:EU5RD2] ⚡ QUICK PROGRAM · Program data on disk: x",
                             quick=True) == "programs/2026/11/quick/28--EU5RD2--program-data-on-disk"
     assert L.program_folder(late, "RT86BM", "PROGRAM · Claude host architecture — redesign", quick=False) \
         == "programs/2026/11/28--RT86BM--claude-host-architecture"
@@ -137,11 +147,11 @@ def test_program_folder_uses_the_roots_creation_day_in_eastern_time():
 
 
 def test_folder_is_found_by_ap_id_never_by_todays_title(world):
-    src, repo = world["src"], world["repo"]
+    src = world["src"]
     program(src)
     first = export(world)
     assert first.folder == "programs/2026/11/quick/28--EU5RD2--program-data-on-disk"
-    src.nodes[uid(1)]["name"] = "[ap:EU5RD2] ⚡ QUICK PROGRAM · Renamed entirely #wfy-ns--local #prog-root"
+    src.nodes[uid(1)]["name"] = "[ap:EU5RD2] ⚡ QUICK PROGRAM · Renamed entirely #wfy-ns--local"
     again = export(world)
     assert again.folder == first.folder
 
@@ -149,7 +159,7 @@ def test_folder_is_found_by_ap_id_never_by_todays_title(world):
 def test_slug_titles_and_idents():
     assert L.slug("Ünïcode — Stuff & things!", 32) == "unicode-stuff-things"
     assert len(L.slug("a" * 50, L.TITLE_CUT)) == 32
-    assert L.ident(uid(9), "📇 Card #prog-card") == "00000009"
+    assert L.ident(uid(9), "📇 Card") == "00000009"
     assert L.ident(uid(9), "[ap:qc9r2t] x") == "QC9R2T"
     assert L.ident_in("20261128-0840--DLGX8Z--the-job.md") == "DLGX8Z"
     assert L.ident_in("working-notes--GUBBSL") == "GUBBSL"
@@ -160,7 +170,7 @@ def test_slug_titles_and_idents():
 
 # ----------------------------------------------------------------------------- book or chapters
 
-def test_small_program_is_a_book_with_card_and_header(world):
+def test_small_program_is_a_book_with_card_from_room_and_header(world):
     src, repo = world["src"], world["repo"]
     program(src)
     out = export(world)
@@ -173,24 +183,24 @@ def test_small_program_is_a_book_with_card_and_header(world):
     card = (repo.path / out.folder / "CARD.md").read_text(encoding="utf-8")
     assert card.startswith("---\nprogram: EU5RD2\ntitle: ⚡ QUICK PROGRAM · Program data on disk: a policy\nkind: quick\n"
                            "created: 2026-11-28\nnode: " + uid(1) + "\n---\n")
-    assert "**Purpose**" in card and L.CARD_FOOTER not in card
+    assert "Purpose: A Git history." in card and L.CARD_FOOTER not in card
     assert not (repo.path / out.folder / "README.md").exists()
 
 
 def test_past_the_cap_a_book_becomes_chapters_in_one_commit_and_never_goes_back(world):
     src, repo = world["src"], world["repo"]
     program(src)
-    book = export(world)
+    export(world)
     before = commits(repo)
     for n in range(10, 16):
-        src.add(uid(n), f"[ap:R{n}AAA] ⚖️ RESULT · leg {n} #prog-result", parent=uid(1), note="x" * 700,
+        src.add(uid(n), f"[ap:R{n}AAA] ⚖️ RESULT · leg {n}", parent=uid(1), note="x" * 700,
                 created=T0 + n * 60)
     out = export(world)
     assert commits(repo) == before + 1
     files = repo.ls_files(out.folder)
     assert f"{out.folder}/PROGRAM.md" not in files and f"{out.folder}/README.md" in files
     records = [f for f in files if f.rsplit("/", 1)[1][:8].isdigit()]
-    assert len(records) == 7   # the job + six results; the card is CARD.md, not a record file
+    assert len(records) == 8   # every visible direct child renders normally; CARD.md comes from Room.card(P)
     for n in range(10, 16):
         src.nodes.pop(uid(n))
     small = export(world)
@@ -220,8 +230,8 @@ def test_a_record_keeps_its_birth_name_when_retitled(world):
     out = export(world)
     job = [f for f in repo.ls_files(out.folder) if "--QC9R2T--" in f]
     assert len(job) == 1 and job[0].endswith("--QC9R2T--quick-the-job.md")
-    src.nodes[uid(3)]["name"] = "[ap:QC9R2T] ⚖️ RESULT · the job, now a result #prog-result"
-    export(world, paths=[[uid(0), uid(1), uid(3)]])   # the journal names the retitled record
+    src.nodes[uid(3)]["name"] = "[ap:QC9R2T] ⚖️ RESULT · the job, now a result"
+    export(world)
     assert [f for f in repo.ls_files(out.folder) if "--QC9R2T--" in f] == job
     text = (repo.path / job[0]).read_text(encoding="utf-8")
     assert "now a result" in text
@@ -235,7 +245,7 @@ def test_the_path_length_cut_at_250():
     assert len(full) <= 250 and name.startswith("20261128-1727--ABCDEF")
 
 
-# ----------------------------------------------------------------------------- commits
+# ----------------------------------------------------------------------------- commits & housekeeping
 
 def test_a_run_that_changed_nothing_makes_no_commit(world):
     src, repo = world["src"], world["repo"]
@@ -269,13 +279,14 @@ def test_a_killed_run_repeats_cleanly(world, monkeypatch):
     assert not list(repo.path.rglob("*.nexus-tmp"))
 
 
-def test_the_commit_message_has_reason_and_journal_lines(world):
+def test_the_commit_message_has_reason_and_no_journal_through(world):
     src, repo = world["src"], world["repo"]
     program(src)
-    export(world, reason="now: first look", through="activity-2026-11.jsonl:42")
+    export(world, reason="now: first look")
     message = repo.head_message()
     assert message.startswith("EU5RD2 · Program data on disk · ")
-    assert "Reason: now: first look" in message and "Journal-Through: activity-2026-11.jsonl:42" in message
+    assert "Reason: now: first look" in message
+    assert "Journal-Through:" not in message
 
 
 def test_housekeeping_runs_idle_priority_with_ref_lock_timeouts_and_no_writer_lock(tmp_path, monkeypatch):
@@ -293,14 +304,12 @@ def test_housekeeping_runs_idle_priority_with_ref_lock_timeouts_and_no_writer_lo
     cmd, kwargs = seen[0]
     assert "gc" in cmd and "--auto" in cmd and "--quiet" in cmd
     assert "core.filesRefLockTimeout=10000" in cmd and "core.packedRefsTimeout=10000" in cmd
-    assert kwargs["timeout"] == 3600
+    assert "timeout" not in kwargs
     assert repo._lock is None and repo._run_lock is None
 
 
 def test_housekeeping_returns_with_a_pack_in_a_small_fixture(world):
     repo = world["repo"]
-    # Git estimates the loose count from fanout 17. Thirty-two reachable blobs there exceed
-    # gc.auto 6700's sample threshold without thousands of fixture objects or a forced gc.
     blobs = []
     candidate = 0
     while len(blobs) < 32:
@@ -317,7 +326,6 @@ def test_housekeeping_returns_with_a_pack_in_a_small_fixture(world):
     repo.git("update-ref", "HEAD", commit)
     before = repo.git("count-objects", "-v")
     assert "\npacks: 0\n" in before
-    # S10.1: housekeeping runs with neither writer.lock nor run.lock held.
     repo.housekeeping()
     after = dict(line.split(": ", 1) for line in repo.git("count-objects", "-v").splitlines())
     assert int(after["packs"]) > 0 and int(after["in-pack"]) >= len(blobs)
@@ -333,8 +341,8 @@ def test_a_promotion_makes_one_commit_of_renames_only(world):
     first = export(world)
     assert "/quick/" in first.folder
     head = repo.head()
-    src.nodes[uid(1)]["note"] = POLICY_FULL
-    src.nodes[uid(1)]["name"] = "[ap:EU5RD2] PROGRAM · Program data on disk: a policy #wfy-ns--local #prog-root"
+    world["room"].add_program("EU5RD2", kind="full", export_opt_out=False)
+    src.nodes[uid(1)]["name"] = "[ap:EU5RD2] PROGRAM · Program data on disk: a policy #wfy-ns--local"
     out = export(world)
     assert out.commits == 2 and "/quick/" not in out.folder
     move = repo.git("log", "--format=%H", f"{head}..HEAD").split()[-1]
@@ -344,14 +352,13 @@ def test_a_promotion_makes_one_commit_of_renames_only(world):
     assert "Moved-From: " + first.folder in repo.git("log", "-1", "--format=%B", move)
 
 
-def test_a_promotion_keeps_carried_over_records_and_docks_in_the_manifest(world):
-    """WO-2: promote() commits the remapped manifest, so publish_manifests must carry it forward — never forget
-    the non-live records and docks that are still tracked in Git after they left Workflowy."""
-    src, repo, ex = world["src"], world["repo"], world["ex"]
+def test_a_promotion_keeps_frozen_records_and_docks_in_the_manifest(world):
+    """promote() commits the remapped manifest, and publish_manifests keeps carried-over frozen records & docks."""
+    src, repo = world["src"], world["repo"]
     program(src)
-    world["ex"].settings.cap = 10                        # chaptered: per-record files and a dock folder
+    world["ex"].settings.cap = 10
     src.add(uid(20), "📁 Working notes #wfy-ns--local", parent=uid(1), note="where the work lives")
-    src.add(uid(21), "[ap:HELPER] ⚡ HELPER · H1 · the composer", parent=uid(20), note="found", created=T0 + 300)
+    src.add(uid(21), "[ap:HELPER] ⚡ HELPER · H1 · the composer #frozen", parent=uid(20), note="found", created=T0 + 300)
     src.add(uid(31), "[ap:FROZ01] 📨 Steer · finished #frozen", parent=uid(1), created=T0 + 500)
     first = export(world)
     assert first.error is None and "/quick/" in first.folder
@@ -359,11 +366,11 @@ def test_a_promotion_keeps_carried_over_records_and_docks_in_the_manifest(world)
     frozen = next(record for record in quick["records"] if record["ap_id"] == "[ap:FROZ01]")
     helper = next(record for record in quick["records"] if record["ap_id"] == "[ap:HELPER]")
     dock = next(entry for entry in quick["docks"] if entry["path"].endswith("/working-notes--00000014"))
-    for node_id in (uid(31), uid(20), uid(21)):          # gone from Workflowy: carried over in Git and the manifest
+    for node_id in (uid(31), uid(20), uid(21)):
         src.nodes.pop(node_id)
     before = repo.head()
-    src.nodes[uid(1)]["note"] = POLICY_FULL
-    src.nodes[uid(1)]["name"] = "[ap:EU5RD2] PROGRAM · Program data on disk: a policy #wfy-ns--local #prog-root"
+    world["room"].add_program("EU5RD2", kind="full", export_opt_out=False)
+    src.nodes[uid(1)]["name"] = "[ap:EU5RD2] PROGRAM · Program data on disk: a policy #wfy-ns--local"
     out = export(world)
     assert out.error is None and out.commits == 2 and "/quick/" not in out.folder
     made = repo.git("log", "--format=%H", f"{before}..HEAD").split()
@@ -380,117 +387,40 @@ def test_a_promotion_keeps_carried_over_records_and_docks_in_the_manifest(world)
             path = remap(old["path"])
             assert path in by_path and "/quick/" not in path
             assert by_path[path]["export_state"] == old["export_state"]
-            assert by_path[path]["record_kind"] == old["record_kind"]
             assert by_path[path]["node_uuid"] == old["node_uuid"]
         assert [entry["path"] for entry in unit["docks"]] == [remap(dock["path"])]
         assert unit["folder"] == out.folder and unit["program_profile"] == "full"
     files = repo.ls_files(out.folder)
-    assert remap(frozen["path"]) in files and remap(helper["path"]) in files   # the files themselves stay
+    assert remap(frozen["path"]) in files and remap(helper["path"]) in files
     assert not repo.ls_files(first.folder)
 
 
-# ----------------------------------------------------------------------------- policy
+# ----------------------------------------------------------------------------- policy & removals
 
-def test_git_none_skips_a_program(world):
+def test_export_opt_out_skips_a_program(world):
     src, repo = world["src"], world["repo"]
     program(src)
-    src.nodes[uid(1)]["name"] += " #git--none"
+    world["room"].add_program("EU5RD2", kind="quick", export_opt_out=True)
     before = commits(repo)
     out = export(world)
-    assert out.skipped == "#git--none" and commits(repo) == before
+    assert out.skipped == "export_opt_out" and commits(repo) == before
 
 
-# ----------------------------------------------------------------------------- removals
-
-def journal_line(target, ancestors, kind="edit", tags=(), t="2026-11-30T09:00:00.000Z", **extra):
-    return {"v": 1, "t": t, "verb": f"node.{kind}", "seam": f"node.{kind}", "kind": kind, "outcome": "accepted",
-            "target": target, "parent": None, "ancestors": ancestors, "tags": list(tags), "caller": None, **extra}
-
-
-def test_a_file_is_removed_only_for_a_journaled_delete_of_an_unfrozen_page(world):
+def test_absent_unfrozen_unarchived_record_is_removed_while_frozen_stays(world):
     src, repo = world["src"], world["repo"]
     program(src)
     world["ex"].settings.cap = 10
     src.add(uid(30), "[ap:GONE01] 💬 Q&A · garbage", parent=uid(1), created=T0 + 400)
     src.add(uid(31), "[ap:FROZ01] 📨 Steer · finished #frozen", parent=uid(1), created=T0 + 500)
-    src.add(uid(32), "[ap:MOVED1] ⚖️ RESULT · cut away", parent=uid(1), created=T0 + 600)
     out = export(world)
-    names = lambda: repo.ls_files(out.folder)
-    for nid in (uid(30), uid(31), uid(32)):
-        src.nodes.pop(nid)
-    path = [uid(0), uid(1)]
-    export(world, deletes={uid(30), uid(31)}, paths=[path + [uid(30)], path + [uid(31)]])
-    files = names()
-    assert not any("--GONE01--" in f for f in files)     # journaled delete, unfrozen: removed
-    assert any("--FROZ01--" in f for f in files)         # frozen: kept
-    assert any("--MOVED1--" in f for f in files)         # no journal delete (a move out, an archive): kept
+    src.nodes.pop(uid(30))
+    src.nodes.pop(uid(31))
+    export(world)
+    files = repo.ls_files(out.folder)
+    assert not any("--GONE01--" in f for f in files)
+    assert any("--FROZ01--" in f for f in files)
     readme = (repo.path / out.folder / "README.md").read_text(encoding="utf-8")
-    assert "No longer in Workflowy here" in readme and "MOVED1" in readme
-
-
-# ----------------------------------------------------------------------------- the cursor and the quiet window
-
-def write_journal(folder, lines, name="activity-2026-11.jsonl"):
-    with open(folder / name, "a", encoding="utf-8") as stream:
-        for line in lines:
-            stream.write(json.dumps(line) + "\n")
-
-
-def test_the_cursor_and_the_quiet_window(world):
-    src, repo, ex, clock, jdir = world["src"], world["repo"], world["ex"], world["clock"], world["journal"]
-    program(src)
-    write_journal(jdir, [])
-    assert run(ex.tick()) == []                           # first tick: starts at the journal's end
-    start = ex.cursor()
-    ex.remember(E.Unit("program", uid(1), "EU5RD2"))
-    t = E.parse_time("2026-11-30T09:00:00Z")
-    write_journal(jdir, [journal_line(uid(3), [uid(0), uid(1), uid(3)], t="2026-11-30T09:00:00.000Z")])
-    clock["now"] = t + 30                                 # 30 s later: not quiet yet
-    assert run(ex.tick()) == [] and ex.cursor() == start  # the cursor waits at the pending line
-    before = commits(repo)
-    clock["now"] = t + 130                                # quiet two minutes
-    outcomes = run(ex.tick())
-    assert [o.unit for o in outcomes] == ["EU5RD2"] and commits(repo) == before + 1
-    through = E.parse_trailer(repo.head_message(), "Journal-Through")
-    assert through == ex.journal.end() and ex.cursor() == through
-    assert "Reason: journal: 1 write, quiet two minutes" in repo.head_message()
-
-
-def test_a_busy_program_is_committed_after_fifteen_minutes(world):
-    src, repo, ex, clock, jdir = world["src"], world["repo"], world["ex"], world["clock"], world["journal"]
-    program(src)
-    write_journal(jdir, [])
-    run(ex.tick())
-    ex.remember(E.Unit("program", uid(1), "EU5RD2"))
-    t = E.parse_time("2026-11-30T09:00:00Z")
-    write_journal(jdir, [journal_line(uid(3), [uid(0), uid(1), uid(3)], t="2026-11-30T09:00:00.000Z"),
-                         journal_line(uid(3), [uid(0), uid(1), uid(3)], t="2026-11-30T09:14:50.000Z")])
-    clock["now"] = t + 901
-    outcomes = run(ex.tick())
-    assert outcomes and "fifteen minutes waiting" in repo.head_message()
-
-
-def test_a_new_program_root_in_the_journal_joins_at_once(world):
-    src, repo, ex, clock, jdir = world["src"], world["repo"], world["ex"], world["clock"], world["journal"]
-    program(src)
-    write_journal(jdir, [])
-    run(ex.tick())
-    t = E.parse_time("2026-11-30T09:00:00Z")
-    write_journal(jdir, [journal_line(uid(1), [uid(0), uid(1)], kind="create", tags=["wfy-ns--local", "prog-root"],
-                                      t="2026-11-30T09:00:00.000Z")])
-    clock["now"] = t + 200
-    outcomes = run(ex.tick())
-    assert [o.unit for o in outcomes] == ["EU5RD2"] and outcomes[0].commits == 1
-
-
-def test_lines_outside_every_known_program_are_ignored_and_the_cursor_moves(world):
-    src, repo, ex, clock, jdir = world["src"], world["repo"], world["ex"], world["clock"], world["journal"]
-    write_journal(jdir, [])
-    run(ex.tick())
-    write_journal(jdir, [journal_line(uid(77), [uid(0), uid(77)])])
-    clock["now"] = E.parse_time("2026-11-30T10:00:00Z")
-    before = commits(repo)
-    assert run(ex.tick()) == [] and commits(repo) == before and ex.cursor() == ex.journal.end()
+    assert "No longer in Workflowy here" in readme and "FROZ01" in readme
 
 
 @pytest.mark.parametrize(("code", "message", "final"), [
@@ -500,69 +430,63 @@ def test_lines_outside_every_known_program_are_ignored_and_the_cursor_moves(worl
     ("temporarily_unavailable", "The source cannot be exported", False),
     ("frozen_target", "The source cannot be exported", False),
 ])
-def test_tick_forgets_archived_programs_but_keeps_other_failures_pending(world, monkeypatch, code, message, final):
-    src, repo, ex, clock, jdir = world["src"], world["repo"], world["ex"], world["clock"], world["journal"]
+def test_cmd_run_forgets_archived_programs_but_reports_other_failures(world, tmp_path, monkeypatch, code, message, final):
+    src, repo, ex = world["src"], world["repo"], world["ex"]
     program(src)
-    write_journal(jdir, [])
-    run(ex.tick())
-    # The archive checkpoint already committed this program before it left Workflowy.
     run(ex.now(uid(1), "before the archive deletes it", leaving=True, archive="program-EU5RD2.json"))
-    head, cursor = repo.head(), ex.cursor()
+    head = repo.head()
     files = {path: repo.show(path) for path in repo.ls_files("programs")}
     renders = src.renders
-    calls = []
 
     class Reply:
         async def call(self, family, verb, params):
-            calls.append((family, verb, params))
-            assert (family, verb, params) == ("node", "export", {"node_handle": uid(1)})
             return json.dumps({"success": False, "error": {"code": code, "message": message}})
 
     source = E.Source(Reply(), repo.state_dir() / "render")
     monkeypatch.setattr(src, "records", source.records)
-    monkeypatch.setattr(E, "load_settings", lambda: ex.settings)
-    monkeypatch.setattr(E, "open_repo", lambda settings, *, create: repo)
+    settings_file = tmp_path / "export.json"
+    status_file = tmp_path / "status.json"
+    E.save_settings(ex.settings, settings_file)
     monkeypatch.setattr(ex, "sweep_due", lambda: False)
 
-    async def with_source(repo, settings, body):
+    async def fake_with_source(repo_arg, settings_arg, body, **_kw):
         return await body(ex)
 
-    monkeypatch.setattr(E, "with_source", with_source)
-    write_journal(jdir, [journal_line(uid(3), [uid(0), uid(1), uid(3)])])
-    clock["now"] = E.parse_time("2026-11-30T09:03:00Z")
-    assert E.cmd_run(SimpleNamespace(sweep=False)) == (0 if final else 1)
+    monkeypatch.setattr(E, "with_source", fake_with_source)
+    rc = E.cmd_run(
+        SimpleNamespace(sweep=False),
+        settings_file=settings_file,
+        status_file=status_file,
+        memory_state_dir=tmp_path / "mem",
+        send_notice=lambda **kw: ({"id": 1}, True),
+    )
+    assert rc == (0 if final else 1)
     assert (uid(1) not in ex.units()) is final
-    assert ex.cursor() == (ex.journal.end() if final else cursor)
     assert repo.head() == head and src.renders == renders and not repo.staged()
     assert {path: repo.show(path) for path in repo.ls_files("programs")} == files
-    if final:
-        assert run(ex.tick()) == [] and len(calls) == 1
 
 
-def test_sweep_forgets_an_archived_unit_without_holding_the_cursor(world, monkeypatch):
-    src, repo, ex, clock, jdir = world["src"], world["repo"], world["ex"], world["clock"], world["journal"]
+def test_sweep_forgets_an_archived_unit_and_keeps_files(world, monkeypatch):
+    src, repo, ex = world["src"], world["repo"], world["ex"]
     program(src)
-    write_journal(jdir, [])
-    run(ex.tick())
     first = export(world)
     head = repo.head()
     unit = ex.units()[uid(1)]
 
     async def archived(handle):
-        raise E.ExportFailed('node.export: archived', code='archived_node_read_only',
-                             error={'code': 'archived_node_read_only', 'message': 'archived'})
+        raise E.ExportFailed("node.export: archived", code="archived_node_read_only",
+                             error={"code": "archived_node_read_only", "message": "archived"})
 
     async def discover():
         return [unit]
 
     monkeypatch.setattr(src, "records", archived)
     monkeypatch.setattr(ex, "discover", discover)
-    monkeypatch.setattr(ex, "write_starred", lambda through: E.Outcome("STARRED.md"))
+    monkeypatch.setattr(ex, "write_starred", lambda: E.Outcome("STARRED.md"))
     monkeypatch.setattr(repo, "housekeeping", lambda: None)
-    write_journal(jdir, [journal_line(uid(3), [uid(0), uid(1), uid(3)])])
     outcomes = run(ex.sweep())
     assert all(out.error is None for out in outcomes) and outcomes[0].skipped
-    assert uid(1) not in ex.units() and ex.cursor() == ex.journal.end()
+    assert uid(1) not in ex.units()
     assert repo.head() == head and repo.ls_files(first.folder)
 
 
@@ -584,10 +508,8 @@ def test_dir_outside_any_program_is_a_reports_folder_of_its_own(world):
     src.add(uid(0), "Manager-Session-336 #wfy-ns--local")
     src.add(uid(50), "[ap:TODO01] a to-do", parent=uid(0))
     path = run(world["ex"].folder_for(uid(50)))
-    assert path == repo.path / "reports/2026/11/TODO01" and path.is_dir()   # the clock: 2026-11-28 20:14 Eastern
+    assert path == repo.path / "reports/2026/11/TODO01" and path.is_dir()
 
-
-# ----------------------------------------------------------------------------- a report's folder, by its name
 
 @pytest.mark.parametrize("with_manifest", [False, True], ids=["pre-manifest", "unexported-units"])
 def test_artifact_dir_finds_a_folder_by_its_name_under_each_kind_of_unit(tmp_path, with_manifest):
@@ -600,17 +522,15 @@ def test_artifact_dir_finds_a_folder_by_its_name_under_each_kind_of_unit(tmp_pat
     for rel in made.values():
         (repo / rel).mkdir(parents=True)
     if with_manifest:
-        import oc_export_manifest as M
         (repo / "manifest.json").write_bytes(M.dump_manifest(M.empty_index_manifest("2026-12-12T00:00:00Z")))
     (repo / "programs/2026/11/28--RT86BM--claude-host/working-notes--GUBBSL/artifacts/NESTED").mkdir(parents=True)
     for ident, rel in made.items():
         assert E.artifact_dir(repo, ident) == repo / rel
     assert E.artifact_dir(repo, "ZZZZZZ") is None
-    assert E.artifact_dir(repo, "NESTED") is None          # only a unit's own artifacts/ folder, never deeper
+    assert E.artifact_dir(repo, "NESTED") is None
     for bad in ("../x", "abc123", "ABCDEFG", "[ap:FULL01]", "", "FULL0/", None):
         with pytest.raises(ValueError):
             E.artifact_dir(repo, bad)
-    # A stale copy beside a promoted folder: the promoted one first.
     (repo / "programs/2026/11/quick/28--RT86BM--claude-host/artifacts/FULL01").mkdir(parents=True)
     assert E.artifact_dir(repo, "FULL01") == repo / made["FULL01"]
 
@@ -620,8 +540,7 @@ def test_dir_with_a_token_names_the_folder_and_finds_it_again_wherever_the_page_
     program(src)
     path = run(ex.folder_for(uid(3), token="RPT001"))
     assert path == repo.path / "programs/2026/11/quick/28--EU5RD2--program-data-on-disk/artifacts/RPT001"
-    # The report's own page, outside its program (under the session, say): its folder is found, not recomputed.
-    src.add(uid(40), "[ap:RPT001] 🖼️ HTML report · the design #prog-html", parent=uid(0))
+    src.add(uid(40), "[ap:RPT001] 🖼️ HTML report · the design", parent=uid(0))
     assert run(ex.folder_for(uid(40))) == path
     assert run(ex.folder_for("[ap:RPT001]", token="RPT001")) == path
 
@@ -642,7 +561,7 @@ def test_the_folder_is_found_not_recomputed_after_a_promotion(world, monkeypatch
     with repo.foreground():
         ex.commit_artifact(path, title="A landed report", reason="Before promotion")
     export(world)
-    src.nodes[uid(1)]["note"] = POLICY_FULL
+    world["room"].add_program("EU5RD2", kind="full", export_opt_out=False)
     out = export(world)
     assert "/quick/" not in out.folder and not path.exists()
 
@@ -653,11 +572,10 @@ def test_the_folder_is_found_not_recomputed_after_a_promotion(world, monkeypatch
     assert again == repo.path / out.folder / "artifacts/RPT001" and (again / "index.html").is_file()
 
 
-def test_commit_artifact_commits_one_folder_and_carries_the_cursor(world, monkeypatch):
+def test_commit_artifact_commits_one_folder_only(world, monkeypatch):
     src, repo, ex = world["src"], world["repo"], world["ex"]
     program(src)
-    export(world, through="activity-2026-11.jsonl:42")
-    cursor = ex.cursor()
+    export(world)
     path = run(ex.folder_for(uid(3), token="RPT001"))
     (path / "index.html").write_text("<title>The design</title> [ap:RPT001]", encoding="utf-8")
     (path / "pictures").mkdir()
@@ -667,7 +585,7 @@ def test_commit_artifact_commits_one_folder_and_carries_the_cursor(world, monkey
     monkeypatch.setattr(L, "ARTIFACT_LIMIT", 100)
     other = repo.path / "programs/2026/11/quick/28--EU5RD2--program-data-on-disk/unrelated.md"
     other.write_text("not this commit's", encoding="utf-8")
-    repo.add([str(other.relative_to(repo.path))])         # something staged before: never in the report's commit
+    repo.add([str(other.relative_to(repo.path))])
     before = commits(repo)
     sha = ex.commit_artifact(path, title="The design:\n edge cases", reason="oc.sh html land")
     assert sha == repo.head() and commits(repo) == before + 1
@@ -678,8 +596,8 @@ def test_commit_artifact_commits_one_folder_and_carries_the_cursor(world, monkey
     message = repo.head_message()
     assert message.startswith("RPT001 · HTML report · The design: edge cases\n\n")
     assert f"a  {rel}/index.html" in message and "Reason: oc.sh html land" in message
-    assert "Journal-Through: activity-2026-11.jsonl:42" in message
-    assert ex.cursor() == cursor and not repo.staged()
+    assert "Journal-Through:" not in message
+    assert not repo.staged()
     assert ex.commit_artifact(path, title="The design", reason="again") is None and commits(repo) == before + 1
 
 
@@ -696,7 +614,6 @@ def test_commit_artifact_records_removals_only_inside_its_own_folder(world):
     own_rel, other_rel = (folder.relative_to(repo.path).as_posix() for folder in (own, other))
     (own / "lead.json").unlink()
     (other / "lead.json").unlink()
-    # An already staged unrelated deletion is also reset by the existing seam.
     repo.remove([f"{other_rel}/lead.json"])
     before = commits(repo)
     with repo.lock():
@@ -714,7 +631,7 @@ def test_commit_artifact_for_a_page_in_no_program_and_a_program_gone_from_workfl
     src, repo, ex = world["src"], world["repo"], world["ex"]
     program(src)
     out = export(world)
-    loose = src.add(uid(50), "[ap:LOOSE1] 🖼️ HTML report · a loose page #prog-html", parent=uid(0))
+    loose = src.add(uid(50), "[ap:LOOSE1] 🖼️ HTML report · a loose page", parent=uid(0))
     nowhere = run(ex.folder_for(loose))
     (nowhere / "index.html").write_text("<title>x</title> [ap:LOOSE1]", encoding="utf-8")
     assert ex.commit_artifact(nowhere, title="a loose page", reason="land") == repo.head()
@@ -744,153 +661,86 @@ def test_commit_artifact_takes_only_an_artifact_folder_inside_the_repository(wor
 # ----------------------------------------------------------------------------- manifests fail closed
 
 def test_a_pre_manifest_repository_with_export_content_is_refused_not_read_as_empty(world):
-    import oc_export_manifest as M
-    src, repo, ex = world["src"], world["repo"], world["ex"]
-    # A genuinely empty repository is the one that still bootstraps.
+    repo, ex = world["repo"], world["ex"]
     assert ex._load_index() == M.empty_index_manifest(ex._load_index()["updated_at"])
     with repo.bulk():
         legacy = "programs/2026/11/28--OLD001--legacy/README.md"
         repo.write(legacy, b"# [ap:OLD001] A pre-manifest program\n")
         repo.add([legacy])
         repo.commit("Pre-manifest export content\n")
-    with pytest.raises(M.ManifestMissingError, match="manifest-backfill"):
+    with pytest.raises(M.ManifestMissingError) as exc_info:
         ex._load_index()
-    # No unit is exported as if the repository were empty: the root manifest would shadow the old units.
-    program(src)
-    out = export(world)
-    assert out.error and "ManifestMissingError" in out.error and "manifest-backfill" in out.error
-    assert not (repo.path / "manifest.json").exists()
+    assert "manifest-backfill" not in str(exc_info.value)
 
 
-def test_a_missing_advertised_unit_manifest_is_a_named_migration_error(world):
-    import oc_export_manifest as M
+def test_a_missing_advertised_unit_manifest_raises_manifest_missing_error(world):
     src, repo, ex = world["src"], world["repo"], world["ex"]
     program(src)
-    first = export(world)
-    assert first.error is None, first.error
+    out = export(world)
     with repo.bulk():
-        repo.remove([first.folder + "/manifest.json"])
-        repo.commit("Lose an advertised unit manifest\n")
-    again = export(world)
-    assert again.error and "ManifestMissingError" in again.error and "manifest-backfill" in again.error
-    assert not repo.staged()
-    folder = repo.path / first.folder / "artifacts/RPT001"
-    folder.mkdir(parents=True)
-    (folder / "index.html").write_text("<title>A report</title>", encoding="utf-8")
-    with pytest.raises(M.ManifestMissingError, match="manifest-backfill"):
-        ex.commit_artifact(folder, title="A report", reason="artifact")
-    assert not repo.staged() and "artifacts/RPT001/index.html" not in repo.ls_files(first.folder)
+        repo.remove([f"{out.folder}/manifest.json"])
+        repo.commit("drop unit manifest\n")
+    with pytest.raises(M.ManifestMissingError) as exc_info:
+        M.load_unit_manifest(repo, out.folder)
+    assert "manifest-backfill" not in str(exc_info.value)
 
 
-def test_manifest_backfill_takes_record_kind_from_the_raw_heading_tags(world):
-    import oc_export_manifest as M
-    repo = world["repo"]
-    folder = "programs/2026/12/11--KIND11--historical-records"
-    header = ("---\nnode: 11111111-2222-4333-8444-555555555555\nap: KIND11\nprogram: KIND11\n"
-              "created: 2026-12-11T12:00:00Z\nstate: live\n---\n\n")
-    files = {
-        f"{folder}/README.md": header + "# [ap:KIND11] Historical records #prog-root\n\nThe index.\n",
-        f"{folder}/spec.md": header + "# [ap:SPEC11] Specification #prog-spec\n\nA durable spec.\n",
-        f"{folder}/decision.md": header + "# [ap:DEC111] Decision #prog-decision\n\nA durable decision.\n",
-        f"{folder}/human.md": header + "# [ap:HUMA11] 🗣️ For the human · the result #prog-human\n\nReadable.\n",
-        f"{folder}/recon.md": header + "# [ap:RECO11] Recon #prog-recon\n\nA socket's recon note.\n",
-        f"{folder}/plain.md": header + "# A plain chapter with no tags\n\nUntagged prose.\n",
-    }
-    with repo.bulk():
-        for path, text in files.items():
-            repo.write(path, text.encode())
-        repo.add(sorted(files))
-        repo.commit("Pre-manifest historical records\n")
-    M.backfill_from_git(repo)
-    unit = M.load_unit_manifest(repo.path, folder)
-    kinds = {record["path"].rsplit("/", 1)[-1]: record["record_kind"] for record in unit["records"]}
-    assert kinds == {"spec.md": "spec", "decision.md": "decision", "human.md": "human",
-                     "recon.md": "socket", "plain.md": "page"}
-    # The human-readable title still drops the AP-ID and the trailing tags.
-    assert unit["title"] == "Historical records"
+# ----------------------------------------------------------------------------- opted-in Docks & nested boundaries
 
-
-# ----------------------------------------------------------------------------- phase 3: Docks by tag
-
-def tagged_dock(src, dock=uid(60), name="[ap:DOCKAA] 📚 Research Notes Demo docs #wfy-ns #git--nexus"):
+def opted_in_dock(world, dock=uid(60), core="DOCKAA", name="[ap:DOCKAA] 📚 Research Notes Demo docs #wfy-ns"):
+    src, ex = world["src"], world["ex"]
     src.add(uid(0), "Workflowy Root")
     src.add(dock, name, parent=uid(0), note="the Dock's description", created=T0)
     src.add(uid(61), "[ap:PAGEAA] The method", parent=dock, note="how it works", created=T0 + 100)
+    ex.settings.docks = [d for d in ex.settings.docks if d["root_id"] != dock] + [{"core": core, "root_id": dock}]
     return dock
 
 
-def test_the_dock_tag_is_inert_to_the_slice_postfix_grammar():
-    # NEXUS f8_slice_policy.slice_tag_variant_match: 'nexus' and 'none' are not postfix words (expand, suppress,
-    # deprecated; Docks: local, fav), and 'git' is no Dock family, so #git--nexus never makes or hides a Dock.
-    assert not L.is_dock("x #git--nexus") and not L.is_dock("x #git--none")
-    assert L.is_dock("x #wfy-ns #git--nexus") and L.has_tag("x #wfy-ns #git--nexus", "git--nexus")
-
-
-def test_a_tagged_dock_is_kept_under_docks_by_the_same_file_rule(world):
+def test_opted_in_dock_is_kept_under_docks_and_unopted_dock_is_never_exported(world):
     src, repo, ex = world["src"], world["repo"], world["ex"]
-    dock = tagged_dock(src)
-    outcomes = run(ex.now(dock, "the first now"))
+    dock = opted_in_dock(world)
+    outcomes = run(ex.now(dock, "explicit export"))
     assert [o.folder for o in outcomes] == ["docks/DOCKAA--research-notes-demo"]
     files = repo.ls_files("docks")
     assert files == ["docks/DOCKAA--research-notes-demo/PROGRAM.md", "docks/DOCKAA--research-notes-demo/manifest.json"]
     assert L.parse_header((repo.path / files[0]).read_text(encoding="utf-8"))["program"] == "DOCKAA"
-    assert ex.units()[dock].kind == "dock"
+
+    unopted = src.add(uid(62), "[ap:DOCKBB] 📚 Notes #wfy-ns", parent=uid(0))
+    assert run(ex.now(unopted, "not opted in")) == []
 
 
-def test_an_untagged_dock_is_never_exported(world):
-    src, ex = world["src"], world["ex"]
-    dock = tagged_dock(src, name="[ap:DOCKBB] 📚 Notes #wfy-ns")
-    assert run(ex.now(dock, "no tag")) == []
-
-
-def test_a_tagged_dock_is_watched_after_its_first_now(world):
-    src, repo, ex, clock, jdir = world["src"], world["repo"], world["ex"], world["clock"], world["journal"]
-    dock = tagged_dock(src)
-    write_journal(jdir, [])
-    run(ex.tick())
-    run(ex.now(dock, "the first now"))
-    src.nodes[uid(61)]["note"] = "how it works, revised"
-    t = E.parse_time("2026-11-30T09:00:00Z")
-    write_journal(jdir, [journal_line(uid(61), [uid(0), dock, uid(61)], t="2026-11-30T09:00:00.000Z")])
-    clock["now"] = t + 130
-    outcomes = run(ex.tick())
-    assert [o.unit for o in outcomes] == ["DOCKAA"] and outcomes[0].commits == 1
-    assert "revised" in (repo.path / "docks/DOCKAA--research-notes-demo/PROGRAM.md").read_text(encoding="utf-8")
-
-
-def test_a_program_inside_a_tagged_dock_stays_its_own_folder(world):
+def test_a_program_inside_an_opted_in_dock_and_vice_versa_stay_separate(world):
     src, repo, ex = world["src"], world["repo"], world["ex"]
-    dock = tagged_dock(src)
+    dock = opted_in_dock(world)
     program(src)
-    src.nodes[uid(1)]["parent_id"] = dock                       # the program sits inside the tagged Dock
-    out = run(ex.export_unit(E.Unit("dock", dock), reason="test", journal_through=None, full=True))
+    src.nodes[uid(1)]["parent_id"] = dock
+    out = run(ex.export_unit(E.Unit("dock", dock, "DOCKAA"), reason="test"))
     files = repo.ls_files(out.folder)
-    assert f"{out.folder}/README.md" in files and f"{out.folder}/PROGRAM.md" not in files   # never a book
+    assert f"{out.folder}/README.md" in files and f"{out.folder}/PROGRAM.md" not in files
     assert not any("EU5RD2" in f or "QC9R2T" in f for f in files)
-    assert run(ex.units_for(uid(3)))[0].kind == "program"       # a write in it belongs to the program
+    assert run(ex.units_for(uid(3)))[0].kind == "program"
 
-
-def test_a_tagged_dock_inside_a_program_stays_out_of_the_program(world):
-    src, repo, ex = world["src"], world["repo"], world["ex"]
-    program(src)
-    src.add(uid(70), "[ap:SCRTCH] 🧪 scratch #wfy-ns--local #git--nexus", parent=uid(1))
+    # Opted-in Dock inside a program stays out of the program
+    src.nodes[uid(1)]["parent_id"] = uid(0)
+    src.add(uid(70), "[ap:SCRTCH] 🧪 scratch #wfy-ns--local", parent=uid(1))
     src.add(uid(71), "[ap:INSIDE] a page in it", parent=uid(70))
-    out = export(world)
-    files = repo.ls_files(out.folder)
-    assert f"{out.folder}/README.md" in files and not any("SCRTCH" in f or "INSIDE" in f for f in files)
+    ex.settings.docks.append({"core": "SCRTCH", "root_id": uid(70)})
+    p_out = export(world)
+    p_files = repo.ls_files(p_out.folder)
+    assert f"{p_out.folder}/README.md" in p_files and not any("SCRTCH" in f or "INSIDE" in f for f in p_files)
     assert run(ex.units_for(uid(71)))[0].kind == "dock"
 
 
 def test_a_unit_gone_from_workflowy_is_forgotten_and_keeps_its_files(world, monkeypatch):
     src, repo, ex = world["src"], world["repo"], world["ex"]
-    dock = tagged_dock(src)
-    run(ex.now(dock, "the first now"))
+    dock = opted_in_dock(world)
+    run(ex.now(dock, "first"))
 
     async def gone(handle):
         raise E.ExportFailed(f"node.export {handle}: Node not found", code="not_found",
                              error={"code": "not_found", "message": "Node not found"})
     monkeypatch.setattr(src, "records", gone)
-    out = run(ex.export_unit(E.Unit("dock", dock, "DOCKAA"), reason="journal", journal_through=None))
+    out = run(ex.export_unit(E.Unit("dock", dock, "DOCKAA"), reason="sync"))
     assert out.skipped.startswith("gone from Workflowy") and out.error is None
     assert dock not in ex.units() and repo.ls_files("docks")
 
@@ -900,27 +750,27 @@ def test_export_earlier_commits_pages_alone_only_on_typed_not_found(world, monke
     program(src)
     first = export(world)
     dock_id = uid(80)
-    src.add(dock_id, "earlier record, cut at -003 #wfy-ns--local", parent=uid(0),
-            note="Moved out of [ap:EU5RD2]")
+    src.add(dock_id, "earlier record, cut at -003 #wfy-ns--local", parent=uid(0))
     src.add(uid(81), "[ap:PAGE81] Frozen page #frozen", parent=dock_id, note="archived body", created=T0 + 500)
-    unit = E.Unit("earlier", dock_id, "EU5RD2", program_root=uid(1), archive="earlier-003.json")
+    unit = E.Unit("earlier", dock_id, "EU5RD2", program_root=uid(1), archive="earlier-003.json",
+                  cut_name="earlier record, cut at -003")
 
     async def prose_only_fail(*args, **kwargs):
         return E.Outcome(unit="EU5RD2", folder=first.folder, error="ExportFailed: Node not found",
                          error_code="operation_failed")
     monkeypatch.setattr(ex, "export_unit", prose_only_fail)
-    failed = run(ex.export_earlier(unit, reason="checkpoint", journal_through=None))
+    failed = run(ex.export_earlier(unit, reason="checkpoint"))
     assert failed.error is not None and failed.commits == 0
 
     async def typed_not_found(*args, **kwargs):
         return E.Outcome(unit="EU5RD2", folder=first.folder, error="ExportFailed: missing", error_code="not_found")
     monkeypatch.setattr(ex, "export_unit", typed_not_found)
-    saved = run(ex.export_earlier(unit, reason="checkpoint", journal_through=None))
+    saved = run(ex.export_earlier(unit, reason="checkpoint"))
     assert saved.error is None and saved.commits == 1
     assert any("PAGE81" in f for f in repo.ls_files(first.folder))
 
 
-# ----------------------------------------------------------------------------- the systemd pair
+# ----------------------------------------------------------------------------- the systemd pair & scratch
 
 def test_render_units_names_the_canonical_stable_entry_and_never_the_snapshot(tmp_path, monkeypatch):
     canonical = E.stable_entry("scripts/oc.sh", origin=E.__file__)
@@ -945,31 +795,20 @@ def test_render_units_names_the_canonical_stable_entry_and_never_the_snapshot(tm
             assert f'ExecStart=/bin/bash "{checkout}/scripts/oc.sh"' in text
 
 
-# ----------------------------------------------------------------------------- Windows-visible Source scratch (S10.5)
-
 def test_render_scratch_dir_selects_windows_visible_path_on_wsl(tmp_path, monkeypatch):
-    monkeypatch.delenv("OC_EXPORT_RENDER_DIR", raising=False)
     monkeypatch.setattr(E, "_is_wsl_drive_mount", lambda mount_point=E.WSL_C_DRIVE: True)
-
     linux_repo = Repo(Path("/home/daniel347x/nexus-data"))
     assert E.render_scratch_dir(linux_repo) == Path("/mnt/c/tmp/oc-export-render")
-
     tmp_repo = Repo(tmp_path / "nexus-data")
     assert E.render_scratch_dir(tmp_repo) == Path("/mnt/c/tmp/oc-export-render")
-
     win_repo = Repo(Path("/mnt/e/__daniel347x/__Dan_Root/__repos/nexus-data"))
     assert E.render_scratch_dir(win_repo) == win_repo.git_dir / "nexus-export" / "render"
 
-    # Non-WSL environment falls back to <repo>/.git/nexus-export/render.
     monkeypatch.setattr(E, "_is_wsl_drive_mount", lambda mount_point=E.WSL_C_DRIVE: False)
     assert E.render_scratch_dir(tmp_repo) == tmp_repo.git_dir / "nexus-export" / "render"
 
-    # Explicit OC_EXPORT_RENDER_DIR override wins for both Linux and Windows-mounted repos.
     custom = tmp_path / "custom-render"
-    monkeypatch.setenv("OC_EXPORT_RENDER_DIR", str(custom))
-    monkeypatch.setattr(E, "_is_wsl_drive_mount", lambda mount_point=E.WSL_C_DRIVE: True)
-    assert E.render_scratch_dir(linux_repo) == custom
-    assert E.render_scratch_dir(win_repo) == custom
+    assert E.render_scratch_dir(linux_repo, scratch_dir=custom) == custom
 
 
 def test_source_records_uses_per_pid_file_and_cleans_up_on_success_and_error(tmp_path):
@@ -1051,87 +890,17 @@ def test_source_render_cleans_up_temp_file_on_success_and_error(tmp_path):
     assert list(scratch.iterdir()) == []
 
 
-def test_checkpoint_and_with_source_wire_render_scratch_dir(tmp_path, monkeypatch):
-    repo = Repo(tmp_path / "nexus-data")
-    repo.init()
-    settings = E.Settings(repository=repo.path, configured=True)
-    settings_file = tmp_path / "export.json"
-    E.save_settings(settings, settings_file)
-    custom_scratch = tmp_path / "win-scratch"
-    monkeypatch.setenv("OC_EXPORT_SETTINGS", str(settings_file))
-    monkeypatch.setenv("OC_EXPORT_RENDER_DIR", str(custom_scratch))
-
-    seen_scratches: list[Path] = []
-
-    class DummyWF:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            return False
-
-    import oc_view
-    monkeypatch.setattr(oc_view, "Workflowy", DummyWF)
-
-    async def capture_body(exporter):
-        seen_scratches.append(exporter.source.scratch)
-        return []
-
-    run(E.with_source(repo, settings, capture_body, journal=False))
-    assert seen_scratches == [custom_scratch]
-
-    captured_ckpt: list[Path] = []
-
-    async def fake_now(self, handle, reason, *, leaving=False, archive=None):
-        captured_ckpt.append(self.source.scratch)
-        return []
-
-    monkeypatch.setattr(E.Exporter, "now", fake_now)
-    monkeypatch.setattr(E, "journal_folder", lambda: tmp_path / "journal")
-    run(E.checkpoint(DummyWF(), uid(1)))
-    assert captured_ckpt == [custom_scratch]
-
-
 # ----------------------------------------------------------------------------- Room's program inventory
 
-def room_over(monkeypatch, cores):
-    """A real Room whose indexed inventory is these cores (the nightly sweep's program discovery)."""
-    from engine.meta import Meta
-    from engine.room import Room
-    from fixtures.w1_fixtures import T0 as FIXTURE_T0, make_meta_store
-
-    def build():
-        store = make_meta_store(programs=[
-            {"handle": f"[ap:{core}]", "kind": "quick", "status": "running", "records": {}} for core in cores])
-        return Room.over(store, meta=Meta(store, None, feeds={}, clock=lambda: FIXTURE_T0),
-                         clock=lambda: FIXTURE_T0)
-    monkeypatch.setattr(Room, "open", classmethod(lambda cls: build()))
-
-
-def test_discover_reads_room_programs_and_skips_git_none(world, monkeypatch):
-    src = world["src"]
-    src.add(uid(0), "Manager-Session-336 #wfy-ns--local")
-    src.add(uid(1), "[ap:EU5RD2] ⚡ QUICK PROGRAM · live #prog-root", parent=uid(0), note=POLICY_QUICK)
-    src.add(uid(3), "[ap:RT86BM] PROGRAM · opted out #prog-root #git--none", parent=uid(0), note=POLICY_FULL)
-    room_over(monkeypatch, ["EU5RD2", "RT86BM"])
-    assert [unit.core for unit in run(world["ex"].discover())] == ["EU5RD2"]
+def test_discover_reads_room_programs_and_skips_export_opt_out(world):
+    world["room"].add_program("RT86BM", kind="full", export_opt_out=True)
+    world["room"].add_program("SEAL01", kind="full", export_opt_out=False, lifecycle="sealed")
+    assert [unit.core for unit in run(world["ex"].discover())] == ["EU5RD2", "SEAL01"]
 
 
 def test_discover_refuses_an_unreadable_room_inventory(world, monkeypatch):
-    from engine.room import Room
-
-    def refuse(cls):
-        raise RuntimeError("the fixture Room store is unreadable")
-    monkeypatch.setattr(Room, "open", classmethod(refuse))
-    with pytest.raises(RuntimeError, match="unreadable"):
+    def refuse(**_kw):
+        return {"ok": False, "code": "unknown_coverage", "message": "store unreadable"}
+    monkeypatch.setattr(world["room"], "programs", refuse)
+    with pytest.raises(E.ExportFailed, match="unknown_coverage"):
         run(world["ex"].discover())
-
-
-def test_discover_needs_no_known_cores(world, monkeypatch):
-    """W1-F2 residual: the deleted oc_seal_status.known_cores() is not revived; the sweep's program inventory (sealed
-    included, so a sealed root not yet archived still exports) is Room's paginated read."""
-    import asyncio
-    import oc_seal_status
-    room_over(monkeypatch, ["EU5RD2"])
-    assert hasattr(oc_seal_status, 'known_cores') is False
-    assert asyncio.run(oc_seal_status.program_cores(include_sealed=True)) == {"EU5RD2"}

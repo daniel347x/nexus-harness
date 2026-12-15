@@ -77,6 +77,14 @@ class _WatchableRoom:
 def _setup_store() -> tuple[Store, Room]:
     store = Store.memory()
     schema.ensure(store)
+    from engine.alloc.store import Allocator
+    from engine.login import schema as login_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
+    Allocator(store)
     with store.write("state") as tx:
         tx.execute(
             """INSERT INTO sessions (id, engine, role, program_kind, close_on_done, seat, seat_number, holds_seat, covered_seq, started_at)
@@ -311,5 +319,112 @@ def test_run_quick_full_and_quick_single_tx_birth_and_delivery_watch(tmp_path, m
         assert prog["kind"] == "quick"
         assert prog["excluded_families"] == ["rule:no_chinese"]
         assert len(written_notes) == 1
+    finally:
+        store.close()
+
+
+def test_run_quick_fresh_route_uses_one_chooser_and_pins_ladder_rung(tmp_path, monkeypatch):
+    """C5 + D-2: _run_quick route='fresh' calls oc_seat_posture.choose_seat with neon_allowed and forwards ladder/rung."""
+    import allocator_providers
+    import oc_seat_posture
+    from engine.alloc.store import Allocator
+
+    job_file = tmp_path / "job_fresh.md"
+    job_file.write_text("# Job\nFresh worker job.\n", encoding="utf-8")
+
+    store, room = _setup_store()
+    Allocator(store)
+    try:
+        alloc = Allocator(store)
+        alloc.create_ladder(
+            row={
+                "ladder_id": "global-workers-quick",
+                "scope_kind": "global",
+                "scope_key": "*",
+                "ladder_name": "workers",
+                "roles_json": ["worker"],
+                "enabled": 1,
+                "pinned": 0,
+            },
+            rungs=[
+                {"tier": "preferred", "ordinal": 0, "agent": "quick-ds41go-flash"},
+                {"tier": "acceptable", "ordinal": 0, "agent": "quick-haiku55-high", "effort": "high"},
+            ],
+            caller="ses_mgr",
+            env={},
+        )
+
+        choose_calls: list[dict[str, Any]] = []
+        orig_choose = oc_seat_posture.choose_seat
+
+        def spy_choose(*args, **kwargs):
+            choose_calls.append({"args": args, "kwargs": kwargs})
+            return orig_choose(*args, **kwargs)
+
+        dispatch_calls: list[dict[str, Any]] = []
+
+        def fake_dispatch_two_tx(**kwargs):
+            dispatch_calls.append(kwargs)
+            return {"session": "cc-fresh-w1", "message_id": 77}
+
+        monkeypatch.setattr(oc_seat_posture, "choose_seat", spy_choose)
+        monkeypatch.setattr(oc_seat, "dispatch_two_tx", fake_dispatch_two_tx)
+        monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **kw: {"ok": True})
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_qcond_fresh"})
+
+        async def fake_check_handles(_a):
+            return {"parent": {"uuid": "parent-uuid"}, "maps": ["[ap:MAP001]"], "skyview": "[ap:SKY001]"}
+
+        async def fake_create_home(_a, _job_text):
+            return "[ap:QPRG02]", "root-uuid-2", "[ap:QJOB02]"
+
+        async def fake_write_root(root, note):
+            return None
+
+        monkeypatch.setattr(oc_quick, "check_handles", fake_check_handles)
+        monkeypatch.setattr(oc_quick, "create_home", fake_create_home)
+        monkeypatch.setattr(oc_quick, "write_root", fake_write_root)
+
+        real_catalog = allocator_providers.load_provider_data()
+        ap = oc_quick.build_parser()
+        args = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]",
+                "--title", "Fresh Quick",
+                "--job", str(job_file),
+                "--exclusions", "no-chinese",
+                "--route", "fresh",
+                "--worker", "quick-ds41go-flash",
+                "--row", "IMPL.primary",
+                "--authority", "[ap:AUTH01]",
+                "--model", "openai/gpt-6.1-sol",
+                "--variant", "high",
+                "--no-wait",
+            ]
+        )
+        rc, payload = oc_quick._run_quick(
+            ap,
+            args,
+            store=store,
+            room=room,
+            catalog=real_catalog,
+            env={"OPENCODE_SESSION_ID": "ses_mgr"},
+        )
+        assert rc == 0
+        assert payload["worker"]["session"] == "cc-fresh-w1"
+        assert len(choose_calls) == 1
+        # neon_allowed=True for foreground row IMPL.primary + launcher oc_quick.worker
+        assert choose_calls[0]["args"][0] == "worker"
+        assert choose_calls[0]["args"][1] == "[ap:QPRG02]"
+        assert choose_calls[0]["args"][5] is True
+        # Chinese worker swapped by choose_seat onto non-Chinese rung; engine rerouted to claude!
+        assert len(dispatch_calls) == 1
+        dcall = dispatch_calls[0]
+        assert dcall["engine"] == "claude"
+        assert dcall["agent"] == "quick-haiku55-high"
+        assert dcall["model"] == "anthropic/claude-haiku-5-5"
+        assert dcall["requested_model"] == "anthropic/claude-haiku-5-5"
+        assert dcall["requested_ladder"] == "global-workers-quick"
+        assert dcall["requested_rung"] == "acceptable:0"
     finally:
         store.close()

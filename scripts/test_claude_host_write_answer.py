@@ -38,6 +38,12 @@ def _bind_f1_x1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "_t
 def _open_engine(tmp_path: Path) -> EngineStore:
     store = EngineStore.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
+    from engine.login import schema as login_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
     return store
 
 
@@ -133,7 +139,14 @@ def test_written_only_when_every_frame_byte_is_in_the_pipe(tmp_path, monkeypatch
 
     async def scenario():
         uid = str(uuid.uuid4())
-        res = await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+        res = await h.launch(
+            native_uuid=uid,
+            cwd=str(tmp_path),
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
+            auto_initialize=False,
+        )
         exec_id = res["execution_id"]
         sess = h.sessions[uid]
         sess.ready = True
@@ -200,7 +213,14 @@ def test_engine_gone_mid_frame_answered_stdin_ended_mid_frame(tmp_path, monkeypa
 
     async def scenario():
         uid = str(uuid.uuid4())
-        res = await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+        res = await h.launch(
+            native_uuid=uid,
+            cwd=str(tmp_path),
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
+            auto_initialize=False,
+        )
         exec_id = res["execution_id"]
         sess = h.sessions[uid]
         sess.ready = True
@@ -235,7 +255,14 @@ def test_refused_when_row_not_marked_by_witness(tmp_path, monkeypatch):
 
     async def scenario():
         uid = str(uuid.uuid4())
-        res = await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+        res = await h.launch(
+            native_uuid=uid,
+            cwd=str(tmp_path),
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
+            auto_initialize=False,
+        )
         exec_id = res["execution_id"]
         sess = h.sessions[uid]
         sess.ready = True
@@ -275,7 +302,14 @@ def test_no_receipt_kept(tmp_path, monkeypatch):
 
     async def scenario():
         uid = str(uuid.uuid4())
-        res = await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+        res = await h.launch(
+            native_uuid=uid,
+            cwd=str(tmp_path),
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
+            auto_initialize=False,
+        )
         exec_id = res["execution_id"]
         sess = h.sessions[uid]
         sess.ready = True
@@ -338,7 +372,14 @@ def test_i12_delivery_queue_writes_priority_later_without_turn_or_card_check(tmp
 
     async def scenario():
         uid = str(uuid.uuid4())
-        res = await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+        res = await h.launch(
+            native_uuid=uid,
+            cwd=str(tmp_path),
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
+            auto_initialize=False,
+        )
         exec_id = res["execution_id"]
         sess = h.sessions[uid]
         sess.ready = True
@@ -391,7 +432,14 @@ def test_i12_delivery_steer_omits_priority_and_never_writes_now(tmp_path, monkey
 
     async def scenario():
         uid = str(uuid.uuid4())
-        res = await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+        res = await h.launch(
+            native_uuid=uid,
+            cwd=str(tmp_path),
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
+            auto_initialize=False,
+        )
         exec_id = res["execution_id"]
         sess = h.sessions[uid]
         sess.ready = True
@@ -434,7 +482,14 @@ def test_i12_missing_or_invalid_delivery_refused_before_write(tmp_path, monkeypa
 
     async def scenario():
         uid = str(uuid.uuid4())
-        res = await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+        res = await h.launch(
+            native_uuid=uid,
+            cwd=str(tmp_path),
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
+            auto_initialize=False,
+        )
         exec_id = res["execution_id"]
         sess = h.sessions[uid]
         sess.ready = True

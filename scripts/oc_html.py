@@ -214,8 +214,8 @@ async def _replace_head(wf, report_ap, new_head):
         raise Refused(str(error))
 
 
-async def _refresh_cards(wf, programs, caller, *, cards_sync=None):
-    sync = ProgramCards().sync if cards_sync is None else cards_sync
+async def _refresh_cards(wf, programs, caller, *, cards_sync=None, store=None):
+    sync = ProgramCards(store=store).sync if cards_sync is None else cards_sync
     warnings = []
     for program in dict.fromkeys(programs):
         try:
@@ -292,7 +292,7 @@ async def open_report(wf, *, about, name, trigger, brief, program=None, words=()
     except Exception as error:
         warnings.append(f"⚠️ report_page_write_failed: {report_ap}: {getattr(error, 'cls', '')}: {error}")
     programs = ([] if program is None else [_ap(program)]) + also_pages
-    warnings += await _refresh_cards(wf, programs, caller, cards_sync=cards_sync)
+    warnings += await _refresh_cards(wf, programs, caller, cards_sync=cards_sync, store=store)
     seat_sh, oc_sh = stable_entry("scripts/oc_seat.sh", origin=__file__), stable_entry("scripts/oc.sh", origin=__file__)
     start = ["bash", str(seat_sh), "quick", "--agent", WRITER_AGENT, "--socket", report_ap,
              "--kind", "seat" if program is not None else "desk_report"]
@@ -624,7 +624,7 @@ async def land_report(wf, ident, *, name=None, human=(), also=(), no_commit=Fals
     except Exception as error:
         out.append(f"⚠️ report_page_write_failed: {report_ap}: {getattr(error, 'cls', '')}: {error}")
     out += await _refresh_cards(wf, ([] if home is None else [report["home_program"]]) + also_pages,
-                                caller, cards_sync=cards_sync)
+                                caller, cards_sync=cards_sync, store=store)
     for page in humans:
         try:
             out.append(await _project_human_link(wf, page, line, ident))

@@ -39,6 +39,12 @@ def _bind_f1_x1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "_t
 def _open_engine(tmp_path: Path) -> EngineStore:
     store = EngineStore.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
+    from engine.login import schema as login_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
     return store
 
 
@@ -104,7 +110,9 @@ def test_spawn_writes_session_row_with_model(tmp_path, monkeypatch):
             res = await h.launch(
                 native_uuid=uid,
                 cwd=str(tmp_path),
-                model="claude-opus-4-6",
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="",
                 role="worker",
                 auto_initialize=True,
             )
@@ -112,14 +120,16 @@ def test_spawn_writes_session_row_with_model(tmp_path, monkeypatch):
 
             def _confirmed() -> bool:
                 rows = eng.read("SELECT model, pid, pid_start, spool, read_offset FROM sessions WHERE id = ?", (exec_id,))
-                return bool(rows and rows[0]["model"] == "claude-opus-4-6")
+                return bool(rows and rows[0]["model"] == "anthropic/claude-opus-4-6")
 
             await _wait_until(_confirmed)
             row = eng.read("SELECT * FROM sessions WHERE id = ?", (exec_id,))[0]
             assert row["engine"] == "claude"
             assert row["generation"] == 1
-            assert row["model"] == "claude-opus-4-6"
-            assert row["requested_model"] == "claude-opus-4-6"
+            assert row["model"] == "anthropic/claude-opus-4-6"
+            assert row["requested_model"] == "anthropic/claude-opus-4-6"
+            assert row["cwd"] == str(tmp_path)
+            assert row["effort"] == "high"
             assert row["pid"] == res["pid"]
             assert isinstance(row["pid_start"], int) and row["pid_start"] > 0
             assert row["spool"] == res["spool"]
@@ -176,7 +186,9 @@ def test_generation_before_pid_with_carries(tmp_path, monkeypatch):
             res1 = await h.launch(
                 native_uuid=uid,
                 cwd=str(tmp_path),
-                model="claude-opus-4-6",
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="",
                 auto_initialize=False,
             )
             exec_id = res1["execution_id"]
@@ -222,7 +234,7 @@ def test_generation_before_pid_with_carries(tmp_path, monkeypatch):
                     "UPDATE messages SET state = 'passed', passed_to = ?, generation = 1, passed_seq = 1 WHERE id = ?",
                     (exec_id, msg["id"]),
                 )
-                session_writers.confirm_model(tx, session=exec_id, generation=1, model="claude-opus-4-6")
+                session_writers.confirm_model(tx, session=exec_id, generation=1, model="anthropic/claude-opus-4-6")
 
             # Stop and drain generation 1 cleanly, then resume into generation 2.
             await h.stop_session(exec_id, 1, stop_grace_s=1.0, kill_grace_s=1.0)
@@ -231,8 +243,7 @@ def test_generation_before_pid_with_carries(tmp_path, monkeypatch):
             res2 = await h.resume(
                 execution_id=exec_id,
                 expect_generation=1,
-                cwd=str(tmp_path),
-                model="claude-opus-4-6",
+                model="anthropic/claude-opus-4-6",
                 auto_initialize=False,
             )
             assert res2["generation"] == 2
@@ -278,7 +289,7 @@ def test_r32_1_active_and_pre_spawn_drain_output_commit_fence(tmp_path, monkeypa
                     "parent": None,
                     "role": "worker",
                     "model": None,
-                    "requested_model": "claude-opus-4-6",
+                    "requested_model": "anthropic/claude-opus-4-6",
                     "generation": 1,
                     "pid": None,
                     "pid_start": None,
@@ -291,6 +302,8 @@ def test_r32_1_active_and_pre_spawn_drain_output_commit_fence(tmp_path, monkeypa
                     "covered_seq": 0,
                     "program_kind": "freestanding",
                     "run_dir": str(tmp_path),
+                    "cwd": str(tmp_path),
+                    "effort": "high",
                     "close_on_done": 0,
                 },
             )
@@ -322,7 +335,7 @@ def test_r32_1_active_and_pre_spawn_drain_output_commit_fence(tmp_path, monkeypa
                 expected_generation=1,
                 boot_id="boot-a",
                 binding_sha256="c" * 64,
-                requested_model="claude-opus-4-6",
+                requested_model="anthropic/claude-opus-4-6",
                 live_replacement=True,
                 current_boot_id="boot-a",
             )
@@ -373,7 +386,14 @@ def test_spawn_writes_new_spool_and_atomic_read_offset_zero(tmp_path, monkeypatc
         tail_task = asyncio.create_task(host_mod.channels.tail_tick(h))
         try:
             uid = str(uuid.uuid4())
-            res1 = await h.launch(native_uuid=uid, cwd=str(tmp_path), model="claude-opus-4-6", auto_initialize=False)
+            res1 = await h.launch(
+                native_uuid=uid,
+                cwd=str(tmp_path),
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="",
+                auto_initialize=False,
+            )
             exec_id = res1["execution_id"]
             g1_spool = res1["spool"]
             with eng.write("state") as tx:
@@ -391,8 +411,7 @@ def test_spawn_writes_new_spool_and_atomic_read_offset_zero(tmp_path, monkeypatc
             res2 = await h.resume(
                 execution_id=exec_id,
                 expect_generation=1,
-                cwd=str(tmp_path),
-                model="claude-opus-4-6",
+                model="anthropic/claude-opus-4-6",
                 auto_initialize=False,
             )
             row = eng.read("SELECT generation, spool, read_offset FROM sessions WHERE id = ?", (exec_id,))[0]
@@ -433,7 +452,7 @@ def test_late_callback_for_old_generation_writes_nothing(tmp_path, monkeypatch):
                     "parent": None,
                     "role": "worker",
                     "model": None,
-                    "requested_model": "claude-opus-4-6",
+                    "requested_model": "anthropic/claude-opus-4-6",
                     "generation": 1,
                     "pid": None,
                     "pid_start": None,
@@ -446,6 +465,8 @@ def test_late_callback_for_old_generation_writes_nothing(tmp_path, monkeypatch):
                     "covered_seq": 0,
                     "program_kind": "freestanding",
                     "run_dir": str(tmp_path),
+                    "cwd": str(tmp_path),
+                    "effort": "high",
                     "close_on_done": 0,
                 },
             )
@@ -457,7 +478,7 @@ def test_late_callback_for_old_generation_writes_nothing(tmp_path, monkeypatch):
                 expected_generation=1,
                 boot_id="boot-1",
                 binding_sha256="b" * 64,
-                requested_model="claude-opus-4-6",
+                requested_model="anthropic/claude-opus-4-6",
                 current_boot_id="boot-1",
             )
             session_writers.record_process(tx, session="cc-late", generation=2, pid=222, pid_start=22, spool=g2_spool)
@@ -496,7 +517,7 @@ def test_neon_post_drain_run_scope_clear_preserves_scope_on_close(tmp_path):
                     "parent": None,
                     "role": "worker",
                     "model": None,
-                    "requested_model": "gemini-4-neon",
+                    "requested_model": "antigravity/gemini-4-neon",
                     "generation": 1,
                     "pid": None,
                     "pid_start": None,
@@ -509,6 +530,8 @@ def test_neon_post_drain_run_scope_clear_preserves_scope_on_close(tmp_path):
                     "covered_seq": 0,
                     "program_kind": "freestanding",
                     "run_dir": str(tmp_path),
+                    "cwd": str(tmp_path),
+                    "effort": "xhigh",
                     "close_on_done": 0,
                 },
             )
@@ -528,7 +551,7 @@ def test_neon_post_drain_run_scope_clear_preserves_scope_on_close(tmp_path):
                 expected_generation=1,
                 boot_id="boot-1",
                 binding_sha256="b" * 64,
-                requested_model="gemini-4-neon",
+                requested_model="antigravity/gemini-4-neon",
                 live_replacement=True,
                 current_boot_id="boot-1",
             )
@@ -735,7 +758,9 @@ def test_pid_recorded_for_closed_session_ends_it(tmp_path, monkeypatch):
         res = await h.launch(
             native_uuid=uid,
             cwd=str(tmp_path),
-            model="claude-opus-4-6",
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
             auto_initialize=False,
         )
         assert res["close_requested"] is True
@@ -777,7 +802,9 @@ def test_unreadable_witness_records_none(tmp_path, monkeypatch):
         res = await h.launch(
             native_uuid=uid,
             cwd=str(tmp_path),
-            model="claude-opus-4-6",
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
             auto_initialize=False,
         )
         assert res["pid"] is None

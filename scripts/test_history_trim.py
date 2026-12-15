@@ -1,4 +1,4 @@
-"""The collapsed concrete trim surface, without the deleted adapter machinery."""
+"""F2 concrete trim surface: retired trim_pending_design_rev, CLI doors, and I-3 attestation."""
 from pathlib import Path
 
 import history_trim as trim
@@ -6,28 +6,75 @@ import oc_history
 import oc_history_settings
 
 
+def _f2_store_with_session(tmp_path):
+    from engine.mark import schema as mark_schema
+    from engine.purge import ensure as ensure_purge
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    store = Store.open()
+    state_schema.ensure(store)
+    mark_schema.ensure(store)
+    ensure_purge(store)
+    with store.write('state') as tx:
+        tx.execute(
+            "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, started_at, close_on_done) "
+            "VALUES ('ses_caller_open', 'opencode', 'worker', 1, 0, 0, 100.0, 0)"
+        )
+    return store
+
+
 def test_no_adapter_or_legacy_policy_surface_remains():
     assert all(not hasattr(trim, name) for name in (
         '_TrimAdapter', 'ClaudeTrim', 'OpenCodeTrim', 'NeonTrim', '_trim_adapters',
         '_freestanding_keeps', '_program_trim_state', '_active_session_references',
-        '_escalation_state', '_write_originals'))
+        '_escalation_state', '_write_originals', 'TRIM_PENDING_CODE', 'TRIM_PENDING_REASON',
+        'UNNAMED_QUIET_DAYS', 'restore_native', 'forget_native'))
 
 
-def test_live_trim_refuses_before_creating_an_archive_or_original(tmp_path):
-    settings = oc_history_settings.load()
-    result = trim.run(settings=settings, dry_run=False)
-    assert result['deleted'] == []
-    assert result['failures'][0]['code'] == 'trim_pending_design_rev'
-    assert not Path(settings.archive_path).exists()
-    assert not Path(settings.originals_dir).exists()
+def test_live_sweep_with_empty_purges_leaves_no_originals(tmp_path):
+    store = _f2_store_with_session(tmp_path)
+    try:
+        settings = oc_history_settings.load()
+        result = trim.run(settings=settings, dry_run=False, store=store)
+        assert result['deleted'] == []
+        assert result['failures'] == []
+        assert result['originals'] == []
+        assert not Path(settings.originals_dir).exists()
+    finally:
+        store.close()
 
 
-def test_live_delete_doors_refuse_without_reading_configuration(monkeypatch, capsys):
-    def unexpected():
-        raise AssertionError('a live deletion refusal does not need configuration')
+def test_cli_purge_list_replan_and_i3_caller_attestation(tmp_path, monkeypatch, capsys):
+    store = _f2_store_with_session(tmp_path)
+    try:
+        with store.write(('purge', 'state')) as tx:
+            tx.execute(
+                "INSERT INTO sessions ("
+                "id, engine, role, generation, holds_seat, covered_seq, started_at, "
+                "close_requested_at, program_kind, close_on_done"
+                ") VALUES ('ses_ret', 'opencode', 'worker', 1, 0, 0, 100.0, 200.0, 'freestanding', 0)"
+            )
+            tx.execute(
+                "INSERT INTO purges (target, engine, engine_session_id, state, plan_count, why) "
+                "VALUES ('ses_ret', 'opencode', 'ses_ret', 'plan_returned', 1, 'plan_notice_returned:dropped')"
+            )
+    finally:
+        store.close()
 
-    monkeypatch.setattr(oc_history_settings, 'load', unexpected)
-    assert trim.run(dry_run=False)['failures'][0]['code'] == 'trim_pending_design_rev'
-    assert oc_history.main(['prune']) == 1
+    # --list is pure read-only and needs no caller identity.
+    assert oc_history.main(['purge', '--list']) == 0
+    listed = capsys.readouterr().out
+    assert 'ses_ret' in listed and 'plan_returned' in listed
+
+    # --replan and --apply require an I-3 attested session caller.
+    assert oc_history.main(['purge', '--key', 'ses_ret', '--replan']) == 1
+    assert 'no_identity' in capsys.readouterr().err
     assert oc_history.main(['purge', '--key', 'opencode:ses_named', '--apply']) == 1
-    assert 'trim_pending_design_rev' in capsys.readouterr().out
+    assert 'no_identity' in capsys.readouterr().err
+
+    # With an attested open caller, --replan resets plan_returned -> pending cleanly.
+    monkeypatch.setenv('OPENCODE_SESSION_ID', 'ses_caller_open')
+    assert oc_history.main(['purge', '--key', 'ses_ret', '--replan']) == 0
+    out = capsys.readouterr().out
+    assert '"state":"pending"' in out

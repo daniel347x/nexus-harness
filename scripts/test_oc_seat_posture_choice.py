@@ -1273,3 +1273,145 @@ def test_after_refusal_passes_refused_pool_over_and_records_it(tmp_path: Path, m
         )
     finally:
         store.close()
+
+
+def test_explicit_ladder_argument_prefers_program_over_global_and_refuses_unknown(tmp_path: Path):
+    """C5: explicit ladder= selects by ladder_id or ladder_name (R14 program scope before global) and refuses unknown_ladder."""
+    store, room, alloc, actor = _make_store(tmp_path)
+    try:
+        _seed_program(store, "[ap:PR5020]", excluded_families=[])
+        glob_lid = _seed_ladder(
+            alloc,
+            actor,
+            scope_kind="global",
+            scope_key="*",
+            ladder_name="custom_team",
+            roles=["reviewer"],
+            rungs=[{"tier": "preferred", "ordinal": 0, "agent": "quick-sol61-high"}],
+        )
+        prog_lid = _seed_ladder(
+            alloc,
+            actor,
+            scope_kind="program",
+            scope_key="[ap:PR5020]",
+            ladder_name="custom_team",
+            roles=["reviewer"],
+            rungs=[{"tier": "preferred", "ordinal": 0, "agent": "quick-haiku55-high"}],
+        )
+
+        # Named ladder prefers R14 program scope when program is passed, else global scope.
+        prog_choice = posture.choose_seat("worker", "[ap:PR5020]", None, None, None, True, ladder="custom_team", room=room)
+        assert prog_choice.ladder == prog_lid
+        assert prog_choice.rung == "preferred:0"
+        assert prog_choice.agent == "quick-haiku55-high"
+
+        glob_choice = posture.choose_seat("worker", None, None, None, None, True, ladder=glob_lid, room=room)
+        assert glob_choice.ladder == glob_lid
+        assert glob_choice.agent == "quick-sol61-high"
+
+        with pytest.raises(posture.SeatChoiceError) as err:
+            posture.choose_seat("worker", None, "quick-haiku55-high", None, None, True, ladder="no_such_ladder", room=room)
+        assert err.value.code == "unknown_ladder"
+    finally:
+        store.close()
+
+
+def test_freestanding_exclusions_apply_without_program_and_refuse_with_program(tmp_path: Path):
+    """C5 + R4: freestanding exclusions filter rungs when program is None and refuse invalid_argument if combined with program."""
+    store, room, alloc, actor = _make_store(tmp_path)
+    try:
+        _seed_program(store, "[ap:PR5021]", excluded_families=[])
+        helpers_lid = _seed_ladder(
+            alloc,
+            actor,
+            scope_kind="global",
+            scope_key="*",
+            ladder_name="helpers",
+            roles=["helper"],
+            rungs=[
+                {"tier": "preferred", "ordinal": 0, "agent": "quick-ds41go-flash"},
+                {"tier": "acceptable", "ordinal": 0, "agent": "quick-haiku55-high"},
+            ],
+        )
+
+        # Combining program + exclusions refuses loudly.
+        with pytest.raises(posture.SeatChoiceError) as err:
+            posture.choose_seat(
+                "helper",
+                "[ap:PR5021]",
+                None,
+                None,
+                None,
+                True,
+                exclusions=["rule:no_chinese"],
+                room=room,
+            )
+        assert err.value.code == "invalid_argument"
+
+        # Programless with freestanding exclusions skips Chinese rung and pins allowed rung.
+        choice = posture.choose_seat(
+            "helper",
+            None,
+            None,
+            None,
+            None,
+            True,
+            exclusions=["rule:no_chinese"],
+            room=room,
+        )
+        assert choice.agent == "quick-haiku55-high"
+        assert choice.model == "anthropic/claude-haiku-5-5"
+        assert choice.ladder == helpers_lid
+        assert choice.rung == "acceptable:0"
+        assert any(p["agent"] == "quick-ds41go-flash" and p["reason"] == "excluded_family" for p in choice.passed_over)
+
+        # Explicit excluded --model with freestanding exclusions refuses not_proved.
+        with pytest.raises(posture.SeatChoiceError) as err2:
+            posture.choose_seat(
+                "helper",
+                None,
+                None,
+                "opencode-go/deepseek-v4.1-flash",
+                None,
+                True,
+                exclusions=["rule:no_chinese"],
+                room=room,
+            )
+        assert err2.value.code == "not_proved"
+    finally:
+        store.close()
+
+
+def test_explicit_agent_admitted_directly_when_no_ladder_maps_role(tmp_path: Path):
+    """C5: explicit --agent on an unmapped role (e.g. role='base') evaluates directly with ladder=None, rung=None."""
+    store, room, alloc, actor = _make_store(tmp_path)
+    try:
+        _seed_program(store, "[ap:PR5022]", excluded_families=["rule:no_chinese"])
+        _seed_policy(store, "[ap:PR5022]", closed_families=["chatgpt"])
+
+        # Allowed explicit agent succeeds with ladder=None, rung=None even with zero ladders seeded.
+        ok_choice = posture.choose_seat("base", "[ap:PR5022]", "quick-haiku55-high", None, None, True, room=room)
+        assert ok_choice.agent == "quick-haiku55-high"
+        assert ok_choice.model == "anthropic/claude-haiku-5-5"
+        assert ok_choice.ladder is None
+        assert ok_choice.rung is None
+
+        # Without agent (and without model), unmapped role still refuses unmapped_role.
+        with pytest.raises(posture.SeatChoiceError) as err_unmapped:
+            posture.choose_seat("base", "[ap:PR5022]", None, None, None, True, room=room)
+        assert err_unmapped.value.code == "unmapped_role"
+
+        # Disallowed explicit agents refuse by their real refusal code (not unmapped_role).
+        with pytest.raises(posture.SeatChoiceError) as err_excl:
+            posture.choose_seat("base", "[ap:PR5022]", "quick-ds41go-flash", None, None, True, room=room)
+        assert err_excl.value.code == "not_proved"
+
+        with pytest.raises(posture.SeatChoiceError) as err_closed:
+            posture.choose_seat("base", "[ap:PR5022]", "quick-sol61-high", None, None, True, room=room)
+        assert err_closed.value.code == "pool_closed"
+
+        with pytest.raises(posture.SeatChoiceError) as err_neon:
+            posture.choose_seat("base", "[ap:PR5022]", "quick-neon-xhigh", None, None, False, room=room)
+        assert err_neon.value.code == "neon_forbidden_for_background"
+    finally:
+        store.close()

@@ -29,6 +29,12 @@ CATALOG = {
 def _make_store_and_room(tmp_path: Path) -> tuple[Store, Room]:
     store = Store.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
+    from engine.login import schema as login_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
     return store, Room.over(store)
 
 
@@ -102,15 +108,16 @@ class _RecordingHost:
 
     def call(self, method: str, **params):
         self.calls.append((method, params))
-        if method == "resume_session":
-            return {"session": params["session"], "generation": (params.get("expected_generation") or 1) + 1}
-        if method == "start_session":
+        if method == "resume" or (method == "antigravity" and params.get("operation") == "resume"):
+            return {"session": params["execution_id"], "generation": (params.get("expect_generation") or 1) + 1}
+        if method == "launch" or (method == "antigravity" and params.get("operation") == "launch"):
             sid = "cc-progless-001"
+            eng = "antigravity" if method == "antigravity" else "claude"
             if self.store is not None:
                 _seed_session(
                     self.store,
                     sid=sid,
-                    engine=params.get("engine", "claude"),
+                    engine=eng,
                     role=params.get("role", "worker"),
                     program=params.get("program"),
                     model=params.get("model"),
@@ -207,8 +214,8 @@ def test_resume_needs_hold_and_admission(tmp_path):
         )
         assert rc == 0
         assert len(host.calls) == 1
-        assert host.calls[0][0] == "resume_session"
-        assert host.calls[0][1]["session"] == "cc-worker-1"
+        assert host.calls[0][0] == "resume"
+        assert host.calls[0][1]["execution_id"] == "cc-worker-1"
     finally:
         store.close()
 
@@ -251,10 +258,13 @@ def test_resume_sends_no_input(tmp_path):
         assert rc == 0
         assert len(host.calls) == 1
         method, params = host.calls[0]
-        assert method == "resume_session"
-        assert params["session"] == "cc-target-1"
+        assert method == "resume"
+        assert params["execution_id"] == "cc-target-1"
         assert params["follow_up"] is True
-        assert params["expected_generation"] == 2
+        assert params["expect_generation"] == 2
+        assert params["effort"] == "xhigh"
+        assert "cwd" not in params
+        assert "system_prompt" not in params
         assert "body" not in params
         assert "input" not in params
         assert "socket" not in params

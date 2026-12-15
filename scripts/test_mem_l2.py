@@ -1,6 +1,9 @@
+"""L2 Manager pages and L6 curated Docks: Room seat selection, program exclusion, digest archives."""
 from types import SimpleNamespace
 import asyncio
+import hashlib
 import json
+import os
 
 import pytest
 
@@ -25,7 +28,13 @@ class FakeWF:
         assert family == "node" and verb in {"children", "export"}
         handle = params.get("root_handle") or params.get("node_handle")
         handle = self.aliases.get(handle, handle)
-        root = next(row for row in self.rows if row["id"] == handle)
+        root = next((row for row in self.rows if row["id"] == handle), None)
+        if root is None:
+            # A selected cache root that is no longer in the export: the reader reports a
+            # missing root, it never falls back to another read.
+            self.replies.append("")
+            raise ExportFailed(f"node.export {handle}: root is not in the cache",
+                               code="root_not_in_cache")
         if verb == "children":
             assert set(params) == {"root_handle"}
             children = []
@@ -53,13 +62,61 @@ class FakeWF:
         return text
 
 
+def seat_row(number, created="2026-12-11T00:00:00Z", handle=None, label=None):
+    return {"dock_handle": handle or f"dock-{number:03d}",
+            "label": label or f"Manager-Session-{number:03d}",
+            "seat_number": number, "created_at": created}
+
+
+class FakeRoom:
+    """The only Room facts L2/L3 select on: programs(include_sealed=True) and Manager seat Docks."""
+
+    def __init__(self, seats=None, programs=(), seat_failure=None, program_pages=None,
+                 seat_missing=()):
+        self.seats = dict(seats or {})
+        self.program_items = list(programs)
+        self.program_pages = (None if program_pages is None
+                              else [list(page) for page in program_pages])
+        self.seat_failure = seat_failure
+        self.seat_missing = set(seat_missing)
+        self.calls = []
+
+    def programs(self, *, include_sealed=False, limit=100, cursor=None, live=True):
+        self.calls.append(("programs", include_sealed, cursor, live))
+        assert include_sealed is True and live is False and limit == 100
+        if self.program_pages is None:
+            return {"ok": True, "items": self.program_items, "has_more": False,
+                    "next_cursor": None, "data": None, "error": None}
+        index = int(cursor or 0)
+        more = index + 1 < len(self.program_pages)
+        return {"ok": True, "items": self.program_pages[index], "has_more": more,
+                "next_cursor": str(index + 1) if more else None, "data": None, "error": None}
+
+    def seat(self, seat):
+        self.calls.append(("seat", seat))
+        if self.seat_failure is not None:
+            return self.seat_failure
+        numbers = sorted(number for number in self.seats if number not in self.seat_missing)
+        number = numbers[-1] if numbers else 0
+        return {"ok": True, "data": {"seat": seat, "status": "held" if number else "no_holder",
+                                     "seat_number": number,
+                                     "holder": "ses_primary" if number else None},
+                "error": None}
+
+    def seat_by_number(self, seat, number):
+        self.calls.append(("seat_by_number", seat, number))
+        if number in self.seat_missing or number not in self.seats:
+            return {"ok": False, "error": {"code": "not_found", "message": f"seat {number} absent"}}
+        return {"ok": True, "data": dict(self.seats[number]), "error": None}
+
+
 def args(db, **kw):
     return SimpleNamespace(**{"store": db, "levels": [2], "since": None, "full": False,
                               "archives": False, "l6_dock": [], **kw})
 
 
 def cfg():
-    return {"manager_sessions_root": "sessions", "l6_docks": []}
+    return {"l6_docks": []}
 
 
 def seed_l1(db, text="Just bring the whole thing live."):
@@ -69,13 +126,16 @@ def seed_l1(db, text="Just bring the whole thing live."):
     db.commit()
 
 
-def test_render_page_outline_completed_and_program_cut():
+def test_render_page_outline_completed_and_room_program_exclusion():
     rows = [node("page", "[ap:MPDSOD] Merge notes #topic", note="The root note."),
             node("child", "A child", "page", "Kept note.", completed=True),
-            node("prog", "PROGRAM · not a Manager page #prog-root", "page", "Excluded."),
+            node("prog", "[ap:PRGM01] PROGRAM · not a Manager page", "page", "Excluded."),
             node("secret", "Nested record", "prog", "Not level two."),
+            node("uuid-prog", "An older programme row", "page", "Excluded by UUID."),
             node("after", "After the program", "page", "Kept afterwards.")]
-    title, markdown, meta = l2.render_page(rows, "page")
+    title, markdown, meta = l2.render_page(
+        rows, "page", program_cores=frozenset({"PRGM01"}),
+        program_uuids=frozenset({"uuid-prog"}))
     assert title == "Merge notes" and meta["ap"] == "MPDSOD" and meta["tags"] == ["#topic"]
     assert markdown.startswith("# Merge notes\n\nThe root note.")
     assert "## A child (completed)" in markdown and "Kept afterwards." in markdown
@@ -85,18 +145,17 @@ def test_render_page_outline_completed_and_program_cut():
 def test_ingest_sub_session_quotes_stamps_and_incremental(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
     seed_l1(db)
-    rows = [node("sessions", "Manager sessions"),
-            node("dock", "Manager-Session-351", "sessions"),
-            node("page", "[ap:MPDSOD] Merge notes", "dock",
+    rows = [node("dock-351", "Manager-Session-351"),
+            node("page", "[ap:MPDSOD] Merge notes", "dock-351",
                  'He said “Just bring the whole thing live.”\n\n'
                  '"An invented quotation that never verifies."\n\n'
                  "[desk:DR-20261202-001] Not the Manager's words. [/desk:DR-20261202-001]"),
-            node("program", "A program #prog-root", "dock"),
-            node("sub", "Manager-Session-351-a", "dock"),
-            node("sub-page", "[ap:SUBPAG] A sub-session page", "sub", "A retained sub-session note.")]
+            node("program", "[ap:PRGM01] A program", "dock-351"),
+            node("sub-page", "[ap:SUBPAG] A sub-session page", "dock-351", "A retained sub-session note.")]
     wf = FakeWF(rows)
-    first = l2.ingest(args(db), cfg(), wf=wf)
-    assert first["documents"] == 2 and first["programs_skipped"] == 1
+    room = FakeRoom({351: seat_row(351)}, programs=[{"id": "[ap:PRGM01]"}])
+    first = l2.ingest(args(db), cfg(), wf=wf, room=room)
+    assert first["documents"] == 2 and first["programs_skipped"] == 1 and first["docks"] == 1
     doc = db.execute("SELECT * FROM docs WHERE key='wf:page'").fetchone()
     assert doc["level"] == 2 and doc["author"] == "manager"
     assert json.loads(doc["meta_json"])["quotes"] == {"spans": 2, "verified": 1}
@@ -106,26 +165,26 @@ def test_ingest_sub_session_quotes_stamps_and_incremental(tmp_path):
     assert quoted["how"] == "verified"
     assert db.execute("SELECT dst FROM edges WHERE rel='appears_in'").fetchone()[0] == "wf:page"
     sub = db.execute("SELECT kind,session FROM docs WHERE key='wf:sub-page'").fetchone()
-    assert tuple(sub) == ("sub-session", "Manager-Session-351-a")
+    assert tuple(sub) == ("anchor-point", "Manager-Session-351")
     calls, changes = len(wf.calls), db.total_changes
-    second = l2.ingest(args(db), cfg(), wf=wf)
+    second = l2.ingest(args(db), cfg(), wf=wf, room=room)
     assert second["documents"] == 0 and second["unchanged"] == 2
     assert [(verb, params) for _, verb, params in wf.calls[calls:]] == [
-        ("children", {"root_handle": "sessions"}),
-        ("export", {"node_handle": "dock"})]
+        ("export", {"node_handle": "dock-351"})]
     assert db.total_changes == changes + 1  # Scan watermark only; no document writes.
     db.close()
 
 
 def test_full_rechecks_after_level_one_arrives(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
-    rows = [node("sessions", "Manager sessions"), node("dock", "Manager-Session-351", "sessions"),
-            node("page", "Quoted page", "dock", '"Just bring the whole thing live."')]
+    rows = [node("dock-351", "Manager-Session-351"),
+            node("page", "Quoted page", "dock-351", '"Just bring the whole thing live."')]
     wf = FakeWF(rows)
-    l2.ingest(args(db), cfg(), wf=wf)
+    room = FakeRoom({351: seat_row(351)})
+    l2.ingest(args(db), cfg(), wf=wf, room=room)
     assert db.execute("SELECT count(*) FROM edges WHERE rel='quotes'").fetchone()[0] == 0
     seed_l1(db)
-    assert l2.ingest(args(db, full=True), cfg(), wf=wf)["documents"] == 1
+    assert l2.ingest(args(db, full=True), cfg(), wf=wf, room=room)["documents"] == 1
     assert db.execute("SELECT count(*) FROM edges WHERE rel='quotes'").fetchone()[0] == 1
     db.close()
 
@@ -133,13 +192,16 @@ def test_full_rechecks_after_level_one_arrives(tmp_path):
 def test_level_six_fake_dock(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
     wf = FakeWF([node("dock", "Dan's named Dock"), node("page", "A curated page", "dock", "Kept words.")])
-    result = l2.ingest(args(db, levels=[6], l6_dock=["dock"]), cfg(), wf=wf)
+    room = FakeRoom()
+    result = l2.ingest(args(db, levels=[6], l6_dock=["dock"]), cfg(), wf=wf, room=room)
     assert result["documents"] == 1
     doc = db.execute("SELECT level,author,kind FROM docs").fetchone()
     assert tuple(doc) == (6, "human-curated", "dock-page")
     assert db.chunk_by_ref("wf:page¶1")["class"] == "curated"
     assert db.chunk_by_ref("wf:page¶0")["retrievable"] == 0
     assert wf.calls == [("node", "export", {"node_handle": "dock"})]
+    # A curated Dock still excludes Room programs, and never selects a Manager seat.
+    assert [call[0] for call in room.calls] == ["programs"]
     db.close()
 
 
@@ -156,31 +218,33 @@ def test_whole_long_quotation_is_checked_before_chunking(tmp_path):
 
 def test_cache_snapshot_is_complete_orders_priorities_and_tracks_descendant_changes(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
-    rows = [node("sessions", "Manager sessions"),
-            node("dock", "Manager-Session-351", "sessions", completed=True),
-            node("page", "A page", "dock", "The root note."),
+    rows = [node("dock-351", "Manager-Session-351", completed=True),
+            node("page", "A page", "dock-351", "The root note."),
             node("later", "Later child", "page", "Later.", priority=2),
             node("earlier", "Earlier child", "page", "Earlier.", priority=1)]
     wf = FakeWF(rows)
-    assert l2.ingest(args(db), cfg(), wf=wf)["documents"] == 1
+    room = FakeRoom({351: seat_row(351)})
+    assert l2.ingest(args(db), cfg(), wf=wf, room=room)["documents"] == 1
     text = db.doc_text("wf:page")
     assert text.index("Earlier.") < text.index("Later.")
     rows[-1]["modifiedAt"] += 20
     rows[-1]["note"] = "The descendant changed without its parent changing."
-    assert l2.ingest(args(db), cfg(), wf=wf)["documents"] == 1
+    assert l2.ingest(args(db), cfg(), wf=wf, room=room)["documents"] == 1
     assert "descendant changed" in db.doc_text("wf:page")
-    rows[-1]["name"] = "Earlier child #prog-root"
+    # A Room program row is excluded by its canonical AP core, not by a title or tag regex.
+    rows[-1]["name"] = "[ap:PRGM01] Earlier child"
     rows[-1]["modifiedAt"] += 20
-    assert l2.ingest(args(db), cfg(), wf=wf)["documents"] == 1
+    room.program_items.append({"id": "[ap:PRGM01]"})
+    assert l2.ingest(args(db), cfg(), wf=wf, room=room)["documents"] == 1
     assert "descendant changed" not in db.doc_text("wf:page")
-    rows[2]["name"] = "The page is now a program #prog-root"
-    rows[2]["modifiedAt"] += 40
-    assert l2.ingest(args(db), cfg(), wf=wf)["deleted"] == 1
+    rows[1]["name"] = "[ap:PRGM01] The page is now a program"
+    rows[1]["modifiedAt"] += 40
+    assert l2.ingest(args(db), cfg(), wf=wf, room=room)["deleted"] == 1
     assert db.execute("SELECT count(*) FROM docs WHERE key='wf:page'").fetchone()[0] == 0
     db.close()
 
 
-def test_archive_fixture_and_full_reverification(tmp_path):
+def test_archive_fixture_and_sha256_content_digest_watermark(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
     archive = tmp_path / "manager-sessions-001-099.json"
     rows = [node("old-dock", "Manager-Session-099"),
@@ -188,19 +252,37 @@ def test_archive_fixture_and_full_reverification(tmp_path):
                  '"Just bring the whole thing live."'),
             node("child", "A completed child", "old-page", "Archived child text.", completed=True)]
     archive.write_text(json.dumps({"archive": {"name": "A fake archive"}, "nodes": rows}))
-    wf = FakeWF([node("sessions", "Manager sessions")])
-    first = l2.ingest(args(db, archives=True), cfg(), wf=wf, archive_paths=[archive])
-    assert first["documents"] == 1 and first["archive_files"] == 1
+    wf = FakeWF([node("dock-402", "Manager-Session-402")])
+    room = FakeRoom({1: seat_row(1, "2026-12-01T00:00:00Z", handle="old-dock",
+                                 label="Manager-Session-099"),
+                     402: seat_row(402, "2026-12-11T00:00:00Z", handle="dock-402")})
+    first = l2.ingest(args(db, archives=True, since="2026-12-10T00:00:00Z"), cfg(), wf=wf,
+                      room=room, archive_paths=[archive])
+    assert first["documents"] == 1 and first["archive_files"] == 1 and first["missing_roots"] == 0
     doc = db.execute("SELECT * FROM docs").fetchone()
     assert doc["session"] == "Manager-Session-099"
     assert json.loads(doc["meta_json"])["archive"] == str(archive)
     assert "Archived child text." in db.doc_text("wf:old-page")
     assert "(completed)" in db.chunk_by_ref("wf:old-page¶2")["heading"]
-    second = l2.ingest(args(db, archives=True), cfg(), wf=wf, archive_paths=[archive])
+    # The archive watermark is the file's SHA-256 content digest, never its modification time.
+    marked = store.get_source_watermark(db, "l2_archive", str(archive))
+    assert marked["signature"] == hashlib.sha256(archive.read_bytes()).hexdigest()
+    os.utime(archive, (0, 0))
+    second = l2.ingest(args(db, archives=True, since="2026-12-10T00:00:00Z"), cfg(), wf=wf,
+                       room=room, archive_paths=[archive])
     assert second["documents"] == 0 and second["archive_files_unchanged"] == 1
+    rows[1]["note"] = '"Just bring the whole thing live."\n\nA changed archived note.'
+    rows[1]["modifiedAt"] = 1796300000
+    archive.write_text(json.dumps({"archive": {"name": "A fake archive"}, "nodes": rows}))
+    third = l2.ingest(args(db, archives=True, since="2026-12-10T00:00:00Z"), cfg(), wf=wf,
+                      room=room, archive_paths=[archive])
+    assert third["archive_files"] == 1 and "A changed archived note." in db.doc_text("wf:old-page")
+    # A full rebuild re-verifies the quotation once level one exists; the selected live Dock is
+    # still absent from the cache, which is reported rather than read another way.
     seed_l1(db)
-    third = l2.ingest(args(db, archives=True, full=True), cfg(), wf=wf, archive_paths=[archive])
-    assert third["documents"] == 1
+    fourth = l2.ingest(args(db, archives=True, full=True), cfg(), wf=wf, room=room,
+                       archive_paths=[archive])
+    assert fourth["documents"] == 1 and fourth["missing_roots"] == 1
     assert db.execute("SELECT count(*) FROM edges WHERE rel='quotes'").fetchone()[0] == 1
     db.close()
 
@@ -216,110 +298,101 @@ def test_stamp_in_title_is_not_copied_to_keyword_index(tmp_path):
 
 
 @pytest.mark.parametrize(("since", "full", "selected"), [
-    (None, False, ["dock-402", "dock-403", "dock-404"]),
-    ("2026-12-10T00:00:00Z", False, ["dock-099", "dock-402", "dock-403"]),
+    (None, False, ["dock-003", "dock-004", "dock-005"]),
+    ("2026-12-10T00:00:00Z", False, ["dock-002", "dock-004", "dock-005"]),
     ("2026-12-12T00:00:00Z", False, []),
-    ("2d", False, ["dock-099", "dock-403"]),
-    (None, True, ["dock-099", "dock-401", "dock-402", "dock-403", "dock-404"]),
+    ("2d", False, ["dock-002", "dock-005"]),
+    (None, True, ["dock-001", "dock-002", "dock-003", "dock-004", "dock-005"]),
     ("2026-12-12T00:00:00Z", True,
-     ["dock-099", "dock-401", "dock-402", "dock-403", "dock-404"]),
+     ["dock-001", "dock-002", "dock-003", "dock-004", "dock-005"]),
 ])
-def test_direct_children_preserve_completed_default_since_and_full_selection(
+def test_seat_selection_preserves_completed_default_since_and_full_selection(
         tmp_path, since, full, selected):
     db = store.open_index(tmp_path / "index.sqlite3")
-    rows = [node("sessions", "Manager sessions"),
-            node("other", "Not a session", "sessions")]
-    for number, created in [
-            ("099", "2026-12-11T00:00:00Z"),
-            ("401", "2026-12-09T00:00:00Z"),
-            ("402", "2026-12-10T00:00:00Z"),
-            ("403", "2026-12-11T00:00:00Z"),
-            ("404", None)]:
-        created_at = l2.timestamp(created) // 1000 if created else None
+    created = {1: "2026-12-05T00:00:00Z", 2: "2026-12-11T00:00:00Z",
+               3: "2026-12-09T00:00:00Z", 4: "2026-12-10T06:00:00Z",
+               5: "2026-12-11T18:00:00Z"}
+    rows, seats = [], {}
+    for number, when in created.items():
+        seats[number] = seat_row(number, when)
         rows.extend([
-            node(f"dock-{number}", f"<b>Manager-Session-{number}</b> #session", "sessions",
-                 created=created_at, completed=number in {"402", "404"}),
-            node(f"page-{number}", "A retained page", f"dock-{number}", "Retained words.")])
-    # A nested newer name must not change the direct-child newest-session selector.
-    rows.append(node("nested", "Manager-Session-999", "other"))
-    wf = FakeWF(rows, {"[ap:CORE]": "sessions"})
+            node(f"dock-{number:03d}", f"<b>Manager-Session-{number:03d}</b> #session",
+                 completed=number in {2, 4}),
+            node(f"page-{number:03d}", "A retained page", f"dock-{number:03d}", "Retained words.")])
+    # A nested newer title must not change the seat-number selection at all.
+    rows.append(node("nested", "Manager-Session-999"))
+    wf, room = FakeWF(rows), FakeRoom(seats)
     result = l2.ingest(args(db, since=since, full=full,
                             now_ms=l2.timestamp("2026-12-12T12:00:00Z")),
-                       {**cfg(), "manager_sessions_root": "[ap:CORE]"}, wf=wf)
-    assert wf.calls == [("node", "children", {"root_handle": "[ap:CORE]"})] + [
-        ("node", "export", {"node_handle": ident}) for ident in selected]
+                       cfg(), wf=wf, room=room)
+    assert wf.calls == [("node", "export", {"node_handle": ident}) for ident in selected]
     assert result["documents"] == len(selected)
     assert {row["key"] for row in db.execute("SELECT key FROM docs")} == {
         "wf:page-" + ident.removeprefix("dock-") for ident in selected}
-    assert db.execute("PRAGMA user_version").fetchone()[0] == 3
-    metadata = json.loads(wf.replies[0])
-    completed = next(row for row in metadata["children"] if row["id"] == "dock-402")
-    assert completed["completed"] is True and completed["completedAt"] is None
-    assert completed["createdAt"] == l2.timestamp("2026-12-10T00:00:00Z") // 1000
+    kinds = [call[0] for call in room.calls]
+    assert kinds[:2] == ["programs", "seat"]
+    assert set(kinds[2:]) <= {"seat_by_number"} and kinds[2:]
+    assert all(call[1] == "role:primary" for call in room.calls[2:])
+    assert len(room.calls) == 2 + (5 if (since is not None or full) else 3)
     db.close()
 
 
-def test_discovery_payload_does_not_grow_with_unselected_descendant_bodies(tmp_path):
-    rows = [node("sessions", "Manager sessions", note="Root body must not be read." * 1000),
-            node("old", "Manager-Session-099", "sessions"),
-            node("archives", "ARCHIVES", "sessions"),
-            node("recent", "Manager-Session-403", "sessions", completed=True, completedAt=0),
-            node("page", "Current page", "recent", "Small selected body.")]
-    small = FakeWF(rows.copy())
-    large_rows = rows.copy()
-    for index in range(256):
-        large_rows.append(node(f"deep-{index}", "Never selected",
-                               "old" if index == 0 else f"deep-{index - 1}",
-                               "Unselected descendant body. " * 1024))
-    large = FakeWF(large_rows)
-    for name, wf in [("small", small), ("large", large)]:
-        db = store.open_index(tmp_path / f"{name}.sqlite3")
-        result = l2.ingest(args(db), cfg(), wf=wf)
-        assert result["documents"] == 1 and result["source_bytes"] < 2000
-        assert wf.calls == [("node", "children", {"root_handle": "sessions"}),
-                            ("node", "export", {"node_handle": "recent"})]
-        assert db.doc_text("wf:page").endswith("Small selected body.")
-        db.close()
-    assert small.replies[0] == large.replies[0]
-    metadata = json.loads(large.replies[0])
-    assert set(metadata) == {"success", "cache_backed", "root", "child_count", "children"}
-    assert set(metadata["root"]) == {"id", "name"}
-    assert metadata["child_count"] == 3
-    assert metadata["children"][-1]["completed"] is True
-    assert metadata["children"][-1]["completedAt"] == 0
-    assert all(set(row) <= {"id", "name", "completed", "completedAt", "createdAt",
-                            "modifiedAt", "priority"} for row in metadata["children"])
-    assert "preview_tree" not in large.replies[0]
-    assert "Unselected descendant body." not in "".join(large.replies)
-
-
-@pytest.mark.parametrize("code", [
-    "root_not_in_cache", "ambiguous_handle", "invalid_parameter_combination",
-    "refresh_required", "missing_parameter", "invalid_parameter_type",
-    "forbidden_parameter", "malformed_params", "operation_failed",
-])
-def test_children_errors_fail_closed_without_export_or_render_fallback(tmp_path, code):
+def test_dock_selection_reads_only_the_named_seat_docks(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
-    calls = []
-
-    async def call(family, verb, params):
-        calls.append((family, verb, params))
-        assert (family, verb, params) == ("node", "children", {"root_handle": "sessions"})
-        return json.dumps({"success": False, "error": {"code": code, "message": "Fixture failure."}})
-
-    changes = db.total_changes
-    if code == "root_not_in_cache":
-        assert l2.ingest(args(db, archives=True), cfg(), wf=SimpleNamespace(call=call),
-                         archive_paths=[])["missing_roots"] == 1
-    else:
-        with pytest.raises(ExportFailed) as raised:
-            l2.ingest(args(db), cfg(), wf=SimpleNamespace(call=call))
-        assert raised.value.code == code
-    assert len(calls) == 1 and db.total_changes == changes
+    rows, seats = [], {}
+    for number in range(1, 6):
+        seats[number] = seat_row(number)
+        rows.extend([node(f"dock-{number:03d}", f"Manager-Session-{number:03d}"),
+                     node(f"page-{number:03d}", "A page", f"dock-{number:03d}",
+                          "Selected body. " * 40)])
+    # An unselected seat's descendant bodies never travel: only the three newest are exported.
+    for index in range(256):
+        rows.append(node(f"deep-{index}", "Never selected",
+                         "dock-001" if index == 0 else f"deep-{index - 1}",
+                         "Unselected descendant body. " * 1024))
+    wf = FakeWF(rows)
+    result = l2.ingest(args(db), cfg(), wf=wf, room=FakeRoom(seats))
+    assert result["documents"] == 3 and result["source_bytes"] < 5000
+    assert wf.calls == [("node", "export", {"node_handle": f"dock-{n:03d}"}) for n in (3, 4, 5)]
+    assert "Unselected descendant body." not in "".join(wf.replies)
     db.close()
 
 
-def test_children_transport_error_is_not_an_export_fallback(tmp_path):
+def test_seat_failure_fails_closed_before_any_export_or_write(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    wf = FakeWF([])
+    room = FakeRoom(seat_failure={"ok": False,
+                                  "error": {"code": "operation_failed", "message": "Fixture failure."}})
+    before = db.total_changes
+    with pytest.raises(RuntimeError, match="room_seat_primary_failed"):
+        l2.ingest(args(db), cfg(), wf=wf, room=room)
+    assert wf.calls == [] and db.total_changes == before
+    db.close()
+
+
+def test_selected_dock_missing_from_cache_is_reported_without_fallback(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    wf = FakeWF([node("other", "Manager-Session-401")])
+    room = FakeRoom({403: seat_row(403, handle="dock-missing")})
+    result = l2.ingest(args(db), cfg(), wf=wf, room=room)
+    assert result["missing_roots"] == 1 and result["documents"] == 0
+    assert wf.calls == [("node", "export", {"node_handle": "dock-missing"})]
+    db.close()
+
+
+def test_a_refused_seat_number_is_skipped_without_export(tmp_path):
+    db = store.open_index(tmp_path / "index.sqlite3")
+    rows = [node("dock-404", "Manager-Session-404"), node("page", "A page", "dock-404", "Kept.")]
+    wf = FakeWF(rows)
+    room = FakeRoom({404: seat_row(404)}, seat_missing={402, 403})
+    result = l2.ingest(args(db), cfg(), wf=wf, room=room)
+    assert result["documents"] == 1
+    assert wf.calls == [("node", "export", {"node_handle": "dock-404"})]
+    assert ("seat_by_number", "role:primary", 403) in room.calls
+    db.close()
+
+
+def test_export_transport_error_is_not_a_fallback(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
     calls = []
 
@@ -328,39 +401,40 @@ def test_children_transport_error_is_not_an_export_fallback(tmp_path):
         raise TimeoutError("Fixture transport failure.")
 
     with pytest.raises(TimeoutError, match="Fixture transport failure"):
-        l2.ingest(args(db), cfg(), wf=SimpleNamespace(call=call))
-    assert calls == [("node", "children", {"root_handle": "sessions"})]
+        l2.ingest(args(db), cfg(), wf=SimpleNamespace(call=call),
+                  room=FakeRoom({403: seat_row(403)}))
+    assert calls == [("node", "export", {"node_handle": "dock-403"})]
     db.close()
 
 
-def test_empty_direct_child_inventory_is_not_a_full_export_fallback(tmp_path):
+def test_no_manager_seat_means_no_docks_and_no_export(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
-    wf = FakeWF([node("sessions", "Manager sessions")])
-    result = l2.ingest(args(db, full=True), cfg(), wf=wf)
+    wf = FakeWF([])
+    result = l2.ingest(args(db, full=True), cfg(), wf=wf, room=FakeRoom())
     assert result["docks"] == 0 and result["documents"] == 0
     assert result["missing_roots"] == 0
-    assert wf.calls == [("node", "children", {"root_handle": "sessions"})]
+    assert wf.calls == []
     db.close()
 
 
-def test_selected_dock_missing_after_discovery_is_reported_without_fallback(tmp_path):
-    db = store.open_index(tmp_path / "index.sqlite3")
-    metadata = FakeWF([node("sessions", "Manager sessions"),
-                       node("dock", "Manager-Session-403", "sessions")])
-    calls = []
+def test_room_programs_paginates_and_collects_cores_and_uuids():
+    room = FakeRoom(program_pages=[[{"id": "[ap:PRGA01]"},
+                                    {"handle": "[ap:PRGB02]",
+                                     "root_uuid": "00000001-0000-4000-8000-000000000000"}],
+                                   [{"ap": "PRGC03"}]])
+    cores, uuids = l2.room_program_roots(room)
+    assert cores == frozenset({"PRGA01", "PRGB02", "PRGC03"})
+    assert uuids == frozenset({"00000001-0000-4000-8000-000000000000"})
+    assert [(call[0], call[2]) for call in room.calls] == [
+        ("programs", None), ("programs", "1")]
 
-    async def call(family, verb, params):
-        calls.append((family, verb, params))
-        if verb == "children":
-            return await metadata.call(family, verb, params)
-        assert (family, verb, params) == ("node", "export", {"node_handle": "dock"})
-        return json.dumps({"success": False, "error": {"code": "root_not_in_cache"}})
+    class Stalled(FakeRoom):
+        def programs(self, **kwargs):
+            self.calls.append(("programs",))
+            return {"ok": True, "items": [], "has_more": True, "next_cursor": "same"}
 
-    result = l2.ingest(args(db), cfg(), wf=SimpleNamespace(call=call))
-    assert result["missing_roots"] == 1 and result["documents"] == 0
-    assert calls == [("node", "children", {"root_handle": "sessions"}),
-                     ("node", "export", {"node_handle": "dock"})]
-    db.close()
+    with pytest.raises(RuntimeError, match="room_programs_cursor_stalled"):
+        l2.room_program_roots(Stalled())
 
 
 @pytest.mark.parametrize("bytes_written", [None, 0, 12345])
@@ -398,34 +472,29 @@ def test_memory_source_keeps_shared_json_error_handling(text):
     assert source.calls == 1 and source.bytes_read == 0
 
 
-def test_archives_dedup_against_discovery_and_selected_snapshot_union(tmp_path):
+def test_archives_dedup_against_the_selected_live_snapshot_union(tmp_path):
     db = store.open_index(tmp_path / "index.sqlite3")
     archive = tmp_path / "manager-sessions-001-099.json"
     archived = [node("old", "Manager-Session-099"),
-                node("sessions", "Former root identity", "old", "Root overlap."),
-                node("other", "Former direct page", "old", "Direct-child overlap."),
                 node("page", "Old page", "old", "Stale archived words."),
-                node("unselected-page", "Old page still live elsewhere", "old",
-                     "Archived words outside the dedup union."),
+                node("other", "Former direct page", "old", "Archived copy of a live row."),
                 node("archive-only", "Archived page", "old", "Archive-only words.")]
     archive.write_text(json.dumps({"nodes": archived}))
-    wf = FakeWF([node("sessions", "Manager sessions"),
-                 node("other", "Not a session", "sessions"),
-                 node("unselected", "Manager-Session-100", "sessions"),
-                 node("unselected-page", "An unselected live page", "unselected", "Live old words."),
-                 node("recent", "Manager-Session-403", "sessions"),
-                 node("page", "Live page", "recent", "Current live words.")])
-    result = l2.ingest(args(db, archives=True), cfg(), wf=wf, archive_paths=[archive])
+    wf = FakeWF([node("dock-403", "Manager-Session-403"),
+                 node("page", "Live page", "dock-403", "Current live words."),
+                 node("other", "A shared row id", "dock-403", "Live copy of the shared row.")])
+    room = FakeRoom({1: seat_row(1, "2026-12-01T00:00:00Z", handle="old"),
+                     403: seat_row(403, "2026-12-11T00:00:00Z", handle="dock-403")})
+    result = l2.ingest(args(db, archives=True, since="2026-12-10T00:00:00Z"), cfg(), wf=wf,
+                       room=room, archive_paths=[archive])
     assert result["documents"] == 3
-    assert not db.execute("SELECT key FROM docs WHERE key IN ('wf:sessions', 'wf:other')").fetchall()
     assert "Current live words." in db.doc_text("wf:page")
     assert "Stale archived words." not in db.doc_text("wf:page")
     assert "Archive-only words." in db.doc_text("wf:archive-only")
-    # The Conductor's explicit two-file boundary is not full-root overlap parity:
-    # unselected descendants are not discovered or exported for archive dedup.
-    assert "Archived words outside the dedup union." in db.doc_text("wf:unselected-page")
+    # The archived copy of a row the selected live export still holds is never re-indexed.
+    assert "Live copy of the shared row." in db.doc_text("wf:other")
+    assert "Archived copy of a live row." not in db.doc_text("wf:other")
     assert "archive" not in json.loads(
         db.execute("SELECT meta_json FROM docs WHERE key='wf:page'").fetchone()[0])
-    assert wf.calls == [("node", "children", {"root_handle": "sessions"}),
-                        ("node", "export", {"node_handle": "recent"})]
+    assert wf.calls == [("node", "export", {"node_handle": "dock-403"})]
     db.close()

@@ -490,7 +490,7 @@ def parser() -> argparse.ArgumentParser:
 #   id=oc-card@run,
 #   slice_labels=opc-basic,opc-cards-reports,
 #   kind=ast,
-#   comment=Card prose and typed Owed executor: enforces strict --why (steered|discovery|backfill, default None), explicit --done/--halted on --result, Room-only --show, I-3 caller and hold check, --sync and --card-page via ProgramCards, loud --pin through oc_freeze.pin_node returning EXIT_PIN_FAILED=7 after card commit, and zero freezing on --done.,
+#   comment=Card prose and typed Owed executor: enforces strict --why (steered|discovery|backfill, default None), explicit --done/--halted on --result, unifies --show and post---sync/--card-page --show onto ProgramCards(store=active_store).load, checks I-3 caller and hold, forwards selected store into ProgramCards(store=active_store), loud --pin through oc_freeze.pin_node returning EXIT_PIN_FAILED=7 after card commit, and zero freezing on --done.,
 # ]
 async def run(
     args: argparse.Namespace,
@@ -552,21 +552,21 @@ async def run(
     owned = store is None
 
     if not writing and not syncing and not setting_page:
+        from program_cards import ProgramCards, render_note
+
         active_store = Store.reader(target_db) if owned else store
         try:
-            ans = Room.over(active_store).card(prog_id)
+            cards = cards_factory() if cards_factory is not None else ProgramCards(store=active_store)
+            card = cards.load(prog_id)
         finally:
             if owned:
                 active_store.close()
-        if not ans.get("ok"):
-            print(f"card: {ans.get('code')}: {ans.get('message')}", file=sys.stderr)
+        if card is None:
+            print(f"card: not_found: No card for {prog_id}", file=sys.stderr)
             return 1
-        card = ans["data"]
         if args.json:
             print(json.dumps(card, ensure_ascii=False, indent=2))
         else:
-            from program_cards import render_note
-
             label = card.get("title") or card.get("program") or prog_id
             print(f"📇 Card · {label} · {prog_id}\n\n{render_note(card)}")
         return 0
@@ -580,97 +580,118 @@ async def run(
             env,
             program=prog_id if (writing or setting_page) else None,
         )
+
+        if cards_factory is not None:
+            cards = cards_factory()
+        else:
+            from program_cards import ProgramCards
+
+            cards = ProgramCards(store=active_store)
+
+        async def _execute(active_wf: Any) -> tuple[Any, list[tuple[str, str]]]:
+            card_out: Any = None
+            pin_failures: list[tuple[str, str]] = []
+            if setting_page:
+                res = cards.set_card_page(prog_id, card_page, caller=caller)
+                if inspect.isawaitable(res):
+                    res = await res
+                card_out = res
+            if writing:
+                card_out = await cards.write(
+                    active_wf,
+                    prog_id,
+                    by=caller,
+                    purpose=args.purpose,
+                    progress=args.progress,
+                    result=args.result,
+                    owed=owed,
+                    owed_close=owed_close,
+                    state=args.state,
+                    why=why,
+                    report=args.report,
+                    no_report=args.no_report,
+                    seal_request=args.seal_request,
+                )
+                if args.pin:
+                    active_pin = oc_freeze.pin_node if pin_fn is None else pin_fn
+                    for handle in args.pin:
+                        try:
+                            await active_pin(
+                                active_wf,
+                                handle,
+                                actor=caller,
+                                reason="halted: written when the program resumes",
+                            )
+                        except (oc_freeze.FreezeRefused, oc_freeze.FreezeUnavailable, OSError, RuntimeError, ValueError) as err:
+                            pin_failures.append((handle, str(err)))
+            elif syncing:
+                card_out = await cards.sync(active_wf, prog_id, caller=caller)
+            return card_out, pin_failures
+
+        if wf is not None or (setting_page and not writing and not syncing):
+            card, pin_failures = await _execute(wf)
+        else:
+            from oc_common import WorkflowyHTTP
+
+            async with WorkflowyHTTP() as live_wf:
+                card, pin_failures = await _execute(live_wf)
+
+        if pin_failures:
+            failed_summary = "; ".join(f"{h}: {msg}" for h, msg in pin_failures)
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "card": card,
+                            "pin_failed": [{"handle": h, "error": msg} for h, msg in pin_failures],
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(f"card: pin failed ({failed_summary}); committed card stands", file=sys.stderr)
+            return EXIT_PIN_FAILED
+
+        if card is None:
+            print(f"No card for {prog_id}; write --purpose to create it.", file=sys.stderr)
+            return 1
+
+        if isinstance(card, str):
+            page_handle = card
+            if args.show:
+                display = cards.load(prog_id)
+                if display is None:
+                    print(f"card: not_found: No card for {prog_id}", file=sys.stderr)
+                    return 1
+                if args.json:
+                    print(json.dumps(display, ensure_ascii=False, indent=2))
+                else:
+                    from program_cards import render_note
+
+                    label = display.get("title") or display.get("program") or prog_id
+                    print(f"📇 Card · {label} · {prog_id}\n\n{render_note(display)}")
+            elif args.json:
+                print(json.dumps({"program": prog_id, "card_ap": page_handle}, ensure_ascii=False, indent=2))
+            else:
+                verb = "synced" if syncing else "page recorded"
+                print(f"📇 Card {verb} · {prog_id} · {page_handle}")
+            return 0
+
+        if args.json:
+            print(json.dumps(card, ensure_ascii=False, indent=2))
+        elif args.show:
+            from program_cards import render_note
+
+            label = (card.get("title") if isinstance(card, Mapping) else None) or prog_id
+            print(f"📇 Card · {label} · {prog_id}\n\n{render_note(card)}")
+        else:
+            label = (card.get("title") if isinstance(card, Mapping) else None) or prog_id
+            print(f"📇 Card updated · {prog_id} · {label}")
+        return 0
     finally:
         if owned:
             active_store.close()
-
-    if cards_factory is not None:
-        cards = cards_factory()
-    else:
-        from program_cards import ProgramCards
-
-        cards = ProgramCards()
-
-    async def _execute(active_wf: Any) -> tuple[Any, list[tuple[str, str]]]:
-        card_out: Any = None
-        pin_failures: list[tuple[str, str]] = []
-        if setting_page:
-            res = cards.set_card_page(prog_id, card_page, caller=caller)
-            if inspect.isawaitable(res):
-                res = await res
-            card_out = res
-        if writing:
-            card_out = await cards.write(
-                active_wf,
-                prog_id,
-                by=caller,
-                purpose=args.purpose,
-                progress=args.progress,
-                result=args.result,
-                owed=owed,
-                owed_close=owed_close,
-                state=args.state,
-                why=why,
-                report=args.report,
-                no_report=args.no_report,
-                seal_request=args.seal_request,
-            )
-            if args.pin:
-                active_pin = oc_freeze.pin_node if pin_fn is None else pin_fn
-                for handle in args.pin:
-                    try:
-                        await active_pin(
-                            active_wf,
-                            handle,
-                            actor=caller,
-                            reason="halted: written when the program resumes",
-                        )
-                    except (oc_freeze.FreezeRefused, oc_freeze.FreezeUnavailable, OSError, RuntimeError, ValueError) as err:
-                        pin_failures.append((handle, str(err)))
-        elif syncing:
-            card_out = await cards.sync(active_wf, prog_id, caller=caller)
-        return card_out, pin_failures
-
-    if wf is not None:
-        card, pin_failures = await _execute(wf)
-    else:
-        from oc_common import WorkflowyHTTP
-
-        async with WorkflowyHTTP() as live_wf:
-            card, pin_failures = await _execute(live_wf)
-
-    if pin_failures:
-        failed_summary = "; ".join(f"{h}: {msg}" for h, msg in pin_failures)
-        if args.json:
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "card": card,
-                        "pin_failed": [{"handle": h, "error": msg} for h, msg in pin_failures],
-                    },
-                    ensure_ascii=False,
-                )
-            )
-        else:
-            print(f"card: pin failed ({failed_summary}); committed card stands", file=sys.stderr)
-        return EXIT_PIN_FAILED
-
-    if card is None:
-        print(f"No card for {prog_id}; write --purpose to create it.", file=sys.stderr)
-        return 1
-
-    if args.json:
-        print(json.dumps(card, ensure_ascii=False, indent=2))
-    elif args.show:
-        from program_cards import render_note
-
-        label = (card.get("title") if isinstance(card, Mapping) else None) or prog_id
-        print(f"📇 Card · {label} · {prog_id}\n\n{render_note(card)}")
-    else:
-        label = (card.get("title") if isinstance(card, Mapping) else None) or prog_id
-        print(f"📇 Card updated · {prog_id} · {label}")
-    return 0
 
 
 def _is_stop_invocation(argv: Sequence[str]) -> bool:

@@ -821,15 +821,6 @@ def resolve_readback(session, readback, *, request_id=None, source='readback'):
     # complete get_settings effective snapshot, distinct from the two applied choices.
     session.update(native_effective_settings=readback.get('effective'),
                    native_effective_settings_generation=session.generation)
-    # P5 §5.2 site 9: an effective-settings key the inventory lacks, recorded once as it is stored, driving nothing.
-    effective_snapshot = readback.get('effective')
-    if isinstance(effective_snapshot, dict):
-        register = getattr(session.host, 'native_register', None)
-        if register is not None:
-            for key in effective_snapshot:
-                if not (isinstance(key, str) and native_surface.known('claude', 'readback_key', key)):
-                    register.observe('claude', 'readback_key', key, effect='recorded', session=session.sid,
-                                     version=session.record.get('native_cli_version'))
     effective = _merge_effective(session, readback, request_id, source)
     session.update(controls_effective=effective)
     pending_id = _pending_setting_id(session)

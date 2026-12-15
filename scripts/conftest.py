@@ -289,26 +289,6 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.exclusive)
 
 
-def _inert_card_done(program):
-    return None
-
-
-# @beacon[
-#   id=oc-conftest@_no_live_card_queue_child,
-#   slice_labels=opc-stores,
-#   kind=ast,
-#   comment=Autouse detached-spawn guard: registers _guard_module_on_import("oc_allocator_queue", ...) to replace card_done with _inert_card_done on import or reload so quick-card writes never spawn detached oc.sh allocator_queue remove children without eagerly importing oc_allocator_queue.,
-# ]
-@pytest.fixture(autouse=True)
-def _no_live_card_queue_child(monkeypatch):
-    """A done card must never start the real detached queue writer from an offline test."""
-    with _guard_module_on_import(
-        "oc_allocator_queue",
-        lambda mod: monkeypatch.setattr(mod, "card_done", _inert_card_done),
-    ):
-        yield
-
-
 @pytest.fixture(autouse=True)
 def _private_stream_native_root(tmp_path, monkeypatch):
     """Keep native facts private per test, including runs with an explicit native-root override."""
@@ -504,13 +484,24 @@ def _private_first_input_records(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _private_archive_cut_ledger(tmp_path, monkeypatch):
     """No test may append a cut to the live cut ledger: archive_daily would try to archive it."""
-    monkeypatch.setenv("OC_ARCHIVE_LEDGER", str(tmp_path / "archive" / "cuts.jsonl"))
+    with _guard_module_on_import(
+        "oc_archive_cut",
+        lambda mod: monkeypatch.setattr(mod, "DEFAULT_LEDGER_PATH", tmp_path / "archive" / "cuts.jsonl"),
+    ):
+        yield
 
 
 @pytest.fixture(autouse=True)
 def _private_export_settings(tmp_path, monkeypatch):
     """No test may reach the live nexus-data: the export is not set up unless a test points this at its own file."""
-    monkeypatch.setenv("OC_EXPORT_SETTINGS", str(tmp_path / "no-export" / "export.json"))
+    no_export = tmp_path / "no-export"
+
+    def _redirect(mod):
+        monkeypatch.setattr(mod, "DEFAULT_SETTINGS_PATH", no_export / "export.json")
+        monkeypatch.setattr(mod, "DEFAULT_STATUS_PATH", no_export / "status.json")
+
+    with _guard_module_on_import("oc_export", _redirect):
+        yield
 
 
 
@@ -525,15 +516,19 @@ def _workflowy_fixture_url():
 #   id=oc-conftest@_no_live_workflowy_daemon,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Autouse Workflowy daemon guard: registers _guard_module_on_import on both "oc_view" and "oc_common" (because oc_common binds _mcp_url directly from oc_view) to patch _mcp_url to _workflowy_fixture_url, requiring WORKFLOWY_MCP_URL or raising RuntimeError immediately before dialing the live daemon without eagerly importing either module.,
+#   comment=Autouse Workflowy daemon guard: registers _guard_module_on_import on "workflowy_endpoint" (pointing DEFAULT_OPENCODE_CONFIG at an isolated non-existent tmp_path config so tests never read ~/.config/opencode/opencode.json or dial the live daemon) and keeps legacy "oc_common" _mcp_url guard until Unit 2 finishes migrating it.,
 # ]
 @pytest.fixture(autouse=True)
-def _no_live_workflowy_daemon(monkeypatch):
-    """The default Workflowy clients find the LIVE daemon by themselves (the broker token file, OpenCode's MCP config);
-    the host's stdlib publisher can now use them. A test reaches only the daemon it names in WORKFLOWY_MCP_URL (or by
-    patching _mcp_url); anything else fails at once, before a connection: never a live read or write, never a hang."""
+def _no_live_workflowy_daemon(tmp_path, monkeypatch):
+    """The default Workflowy clients find the LIVE daemon by themselves (OpenCode's MCP config and the broker token file).
+    A test reaches only the daemon it declares via an explicit fixture config_path (or, for unmigrated oc_common
+    callers, WORKFLOWY_MCP_URL / patching _mcp_url); anything else fails at once, before any connection."""
+    isolated_config = tmp_path / "no-workflowy" / "opencode.json"
     with (
-        _guard_module_on_import("oc_view", lambda mod: monkeypatch.setattr(mod, "_mcp_url", _workflowy_fixture_url)),
+        _guard_module_on_import(
+            "workflowy_endpoint",
+            lambda mod: monkeypatch.setattr(mod, "DEFAULT_OPENCODE_CONFIG", isolated_config),
+        ),
         _guard_module_on_import("oc_common", lambda mod: monkeypatch.setattr(mod, "_mcp_url", _workflowy_fixture_url)),
     ):
         yield

@@ -1,5 +1,6 @@
 {
   "schema": "transport-routes/1",
+  "opencode_base": "http://127.0.0.1:4096",
   "proxy_origin": "http://127.0.0.1:4097",
   "proxy_hosts": ["127.0.0.1", "localhost"],
   "proxy_port": 4097,

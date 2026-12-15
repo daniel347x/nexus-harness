@@ -14,8 +14,6 @@ import uuid
 
 import pytest
 
-import oc_common
-import oc_view
 import workflowy_invocation as I
 
 
@@ -174,6 +172,8 @@ def serving(peer):
 
 @pytest.fixture(params=['http', 'fastmcp', 'sdk'])
 def adapter(request, monkeypatch):
+    import oc_common
+    import oc_view
     if request.param != 'http':
         pytest.importorskip('fastmcp')
     monkeypatch.setattr(oc_view, '_token', lambda: 'synthetic-only-no-credentials')
@@ -368,6 +368,7 @@ def test_structured_session_rejection_reopens_actual_adapter_with_same_key(adapt
     assert len({item['invocation_id'] for item in sent}) == 1
     assert [item['intent'] for item in sent] == (['invoke', 'invoke'] if fault == '404' else
                                                ['invoke', 'recover', 'recover'])
+    import oc_common
     rejection = failures[-1]
     if isinstance(wf, oc_common.WorkflowyHTTP):
         assert rejection['type'] == 'workflowy_invocation.TransportFailure' and rejection['not_sent']
@@ -423,6 +424,8 @@ def test_initial_refused_tcp_connect_reopens_before_delivering_work(adapter, mon
         def next_url():
             lookups.append(True)
             return unavailable if len(lookups) == 1 else url
+        import oc_common
+        import oc_view
         monkeypatch.setattr(oc_view, '_mcp_url', next_url)
         monkeypatch.setattr(oc_common, '_mcp_url', next_url)
         async def run():
@@ -480,6 +483,8 @@ def test_reply_over_one_mib_reads_whole(adapter):
 
 @pytest.mark.parametrize('verb', ['read', 'append_note'])
 def test_reply_over_the_limit_fails_at_once_and_the_session_stays_usable(adapter, monkeypatch, verb):
+    import oc_common
+    import oc_view
     monkeypatch.setattr(oc_view, 'SSE_EVENT_LIMIT', 64 * 1024)
     peer = Peer(sse=True)
     peer.reader = big_reader(100 * 1024, 10)
@@ -502,6 +507,8 @@ def test_reply_over_the_limit_fails_at_once_and_the_session_stays_usable(adapter
 def test_seal_client_reads_a_reply_above_the_sse_limit(monkeypatch):
     """The concrete client the repaired bookkeeping adapters build reads whole what the SDK rejects:
     the same controlled peer and patched limit as the transport proof above, on SealClient itself."""
+    import oc_common
+    import oc_view
     monkeypatch.setattr(oc_view, '_token', lambda: 'synthetic-only-no-credentials')
     monkeypatch.setattr(oc_view, 'SSE_EVENT_LIMIT', 64 * 1024)
     peer = Peer(sse=True)
@@ -521,6 +528,8 @@ def test_seal_client_reads_a_reply_above_the_sse_limit(monkeypatch):
 
 def test_sdk_without_the_lift_stops_after_repeated_stream_ends(adapter, monkeypatch):
     """The original trap: the SDK's own 1 MiB parser reports a lost reply on every attempt; the cap ends it."""
+    import oc_common
+    import oc_view
     peer = Peer(sse=True)
     peer.reader = big_reader(600 * 1024)
     with serving(peer) as url:
@@ -600,15 +609,35 @@ def test_a_lost_reply_reaches_the_observer_and_the_retry_is_unchanged(monkeypatc
         waits.append(delay)
     monkeypatch.setattr(I.asyncio, 'sleep', sleep)
     script[:] = ['lost', 'refused', 'lost', 'ok']
-    asyncio.run(I.call_with_recovery(Client(), 'node', 'scry', {'root_handle': '2e98e700', 'size_limit': 0}))
+    ans = asyncio.run(I.call_with_recovery(Client(), 'node', 'scry', {'root_handle': '2e98e700', 'size_limit': 0}))
     assert script == [] and len(sent) == 4 and waits == [1, 2, 4]
     assert [(event['call'], event['handle'], event['attempt']) for event in events] == [
         ('node scry', '2e98e700', 1), ('node scry', '2e98e700', 3)]
     assert all(event['sentAt'] <= event['lostAt'] and event['error'] == 'timed out' for event in events)
+    if broken_observer:
+        assert 'lost_reply_unrecorded' in ans
+        assert ans['lost_reply_unrecorded'].startswith('lost_reply_unrecorded: OSError: receipt not writable')
+    else:
+        assert 'lost_reply_unrecorded' not in ans
+
+
+def test_pass_deadline_symbols_deleted_from_workflowy_invocation():
+    for deleted in (
+        'PassDeadline', 'pass_deadline', 'current_pass_deadline', 'CANCEL_GRACE',
+        'CLAUDE_HOST_CALL', 'pass_mark', 'pass_host_mark', 'missed_since',
+        'host_missed_since', 'finish', 'ClaudeHostUnreachable',
+    ):
+        assert not hasattr(I, deleted)
+    # ObservationBudget* stays solely for non-L7 callers (oc_seat, oc_socket_wait, oc_map_refresh).
+    for kept in ('ObservationBudget', 'ObservationBudgetExpired', 'observer_recovery_budget',
+                 'current_observation_budget', 'check_observation_budget',
+                 'call_with_recovery', 'connect_with_retry', 'tool_error'):
+        assert hasattr(I, kept)
 
 
 @pytest.mark.parametrize('lightweight', [False, True])
 def test_sdk_keeps_parallel_calls_parallel(monkeypatch, lightweight):
+    import oc_view
     monkeypatch.setattr(oc_view, '_token', lambda: 'synthetic-only')
     async def run():
         wf = oc_view.Workflowy(lightweight=lightweight)

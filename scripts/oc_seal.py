@@ -150,6 +150,11 @@ def write_class(error: Any, lost: bool = False) -> str:
     return "uncertain" if lost else "transient"
 
 
+def _record_write(writes: list[str] | None, what: str) -> None:
+    if writes is not None and what not in writes:
+        writes.append(what)
+
+
 def unexpected(error: Exception, reply: Reply) -> Refusal:
     """Turn an unexpected error into a refusal naming landed writes and stating outcome is not known."""
     detail = f"{type(error).__name__}: {str(error)[:160]}"
@@ -208,11 +213,16 @@ def client():
     return cls()
 
 
+def unframe_note_read(text: str) -> str:
+    """Drop at most one leading presentation newline kept by split_node_read / Workflowy.read_note."""
+    return text[1:] if text.startswith("\n") else text
+
+
 # @beacon[
 #   id=oc_seal@read_note,
 #   slice_labels=opc-basic,opc-cards-reports,
 #   kind=ast,
-#   comment=Stateless single node.read returning exact note bytes for content-preserving writes (board row, report head, human line); raises Refusal by declared NEXUS code or Refusal('uncertain') on lost/unreadable reply with zero swallows.,
+#   comment=Stateless single node.read returning exact note bytes for content-preserving writes (board row, report head, human line), dropping at most one leading presentation newline via unframe_note_read; raises Refusal by declared NEXUS code or Refusal('uncertain') on lost/unreadable reply with zero swallows.,
 # ]
 async def read_note(wf: Any, handle: str) -> str:
     """Read one node's exact note text via node.read; raises Refusal by declared code or uncertain."""
@@ -235,7 +245,7 @@ async def read_note(wf: Any, handle: str) -> str:
         msg = err.get("message") if isinstance(err, dict) and err.get("message") else json.dumps(err or j.get("error"), ensure_ascii=False)[:240]
         raise Refusal(code, f"node.read refused for {handle} ({code}): {msg}")
     _archived, _name, note = split_node_read(txt)
-    return note
+    return unframe_note_read(note)
 
 
 # @beacon[
@@ -519,7 +529,7 @@ def compose_seal(
 #   id=oc_seal@finish,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Single post-commit executor for every seal door (oc.sh seal, App Seal press, oc.sh room seal, quick-lead --done): stops non-caller closed pairs via I-8, performs one-way seal account capture plus optional board strip and MarkStore clear_star recording failures as named warnings, and stops caller's own pair last.,
+#   comment=Single post-commit executor for every seal door (oc.sh seal, App Seal press, oc.sh room seal, quick-lead --done): stops non-caller closed pairs via I-8, performs one-way seal account capture plus optional board strip and MarkStore clear_star recording each landed write into landed_writes before step 3 and failures as named warnings, and stops caller's own pair last.,
 # ]
 async def finish(
     answer: Mapping[str, Any],
@@ -538,6 +548,7 @@ async def finish(
     engine_stop: Callable[[str, int | None], Any] | None = None,
     mark_store: Any = None,
     out_meta: dict[str, Any] | None = None,
+    landed_writes: list[str] | None = None,
 ) -> list[str]:
     """Post-commit seal sequence: non-caller stops, one-way writes (warnings only), caller's own stop last."""
     prog_id, core = _parse_program(program)
@@ -593,8 +604,10 @@ async def finish(
             handle, cap_err = await capture(active_wf, prog_id, f"{SEAL_NAME} · {title} ({prog_id})", note)
             if cap_err:
                 warnings.append(f"seal account capture refused ({cap_err}); committed seal stands")
-            elif out_meta is not None:
-                out_meta["seal_ap"] = handle
+            else:
+                _record_write(landed_writes, "capture")
+                if out_meta is not None:
+                    out_meta["seal_ap"] = handle
         except (Refusal, OSError, RuntimeError, StoreError) as err:
             warnings.append(f"seal account capture failed ({type(err).__name__}: {err}); committed seal stands")
 
@@ -602,6 +615,8 @@ async def finish(
         if board:
             try:
                 note_msg = await strip_board_row(active_wf, board, core)
+                if note_msg.startswith("row removed"):
+                    _record_write(landed_writes, "board")
                 if out_meta is not None:
                     out_meta["board_note"] = note_msg
             except (Refusal, OSError, RuntimeError) as err:
@@ -626,14 +641,16 @@ async def finish(
 
                 ms = MarkStore(store)
             removed = ms.clear_mark(f"program:{prog_id}", "star")
-            if removed is not None and out_meta is not None:
-                out_meta["star"] = {
-                    "subject": removed.subject,
-                    "kind": removed.kind,
-                    "value": removed.value,
-                    "meta": dict(removed.meta),
-                    "version": removed.version,
-                }
+            if removed is not None:
+                _record_write(landed_writes, "star")
+                if out_meta is not None:
+                    out_meta["star"] = {
+                        "subject": removed.subject,
+                        "kind": removed.kind,
+                        "value": removed.value,
+                        "meta": dict(removed.meta),
+                        "version": removed.version,
+                    }
         except (StoreError, ValueError, RuntimeError, OSError) as err:
             warnings.append(f"clear_star {prog_id}: {type(err).__name__}: {err}; committed seal stands")
 
@@ -648,7 +665,7 @@ async def finish(
 #   id=oc_seal@seal,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Single seal door for CLI, Manager App, and oc.sh room seal: --dry-run reads Room.program and Room.open_sessions only; commits programs.seal inside Store.write(seal_write_modules()) (CH-W); refuses already_sealed listing Room.sessions(program=P, close_requested=True) not-gone rows; and invokes oc_seal.finish once after commit.,
+#   comment=Single seal door for CLI, Manager App, and oc.sh room seal: --dry-run reads Room.program and Room.open_sessions only; commits programs.seal inside Store.write(seal_write_modules()) (CH-W); refuses already_sealed listing Room.sessions(program=P, close_requested=True) not-gone rows; records landed writes immediately after commit before invoking oc_seal.finish once.,
 # ]
 async def seal(
     *,
@@ -669,6 +686,7 @@ async def seal(
     wf: Any = None,
     engine_stop: Callable[[str, int | None], Any] | None = None,
     mark_store: Any = None,
+    landed_writes: list[str] | None = None,
 ) -> dict[str, Any]:
     """Execute the one program seal act (I-11 programs.seal + CH-W seal_write_modules + oc_seal.finish)."""
     prog_id, _core = _parse_program(program)
@@ -746,6 +764,8 @@ async def seal(
                 details={"program": prog_id, "closed_sessions_not_gone": not_gone},
             )
 
+        _record_write(landed_writes, "programs.seal")
+
         actor = resolved_caller
         if actor is None:
             prog_after = active_room.program(prog_id, live=False)
@@ -768,6 +788,7 @@ async def seal(
             engine_stop=engine_stop,
             mark_store=mark_store,
             out_meta=meta,
+            landed_writes=landed_writes,
         )
         return {
             "program": prog_id,
@@ -853,6 +874,7 @@ async def run(
                 wf=wf,
                 engine_stop=engine_stop,
                 mark_store=mark_store,
+                landed_writes=reply.data["writes"],
             )
             if res.get("dry_run"):
                 reply.data["dry_run"] = res
@@ -860,16 +882,17 @@ async def run(
                     "dry_run",
                     f"DRY RUN · {prog_id} · {len(res['open_sessions'])} open session(s); nothing written.",
                 )
-            reply.wrote("programs.seal")
+            _record_write(reply.data["writes"], "programs.seal")
             if res.get("seal_ap"):
                 reply.data["seal"] = res["seal_ap"]
-                reply.wrote("capture")
+                _record_write(reply.data["writes"], "capture")
             if res.get("board_note"):
                 reply.note(res["board_note"])
-                reply.wrote("board")
+                if str(res["board_note"]).startswith("row removed"):
+                    _record_write(reply.data["writes"], "board")
             if res.get("star") is not None:
                 reply.data["star"] = res["star"]
-                reply.wrote("star")
+                _record_write(reply.data["writes"], "star")
             for warn in res.get("warnings") or ():
                 reply.warn(warn)
             reply.data["seal_answer"] = {

@@ -100,11 +100,8 @@ def test_generation_value_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         def __init__(self, env: dict[str, str]) -> None:
             self.env = dict(env)
 
-    async def _fake_exec(*_argv, **kwargs):
+    def _fake_spawn(*_argv, **kwargs):
         raise _CapturedSpawnEnv(kwargs["env"])
-
-    async def _fake_auth():
-        return {"authMethod": "claude.ai", "cli_version": "2.1.346"}
 
     def _custom_builder(rdir: Path, **kw) -> dict:
         rdir.mkdir(parents=True, exist_ok=True)
@@ -126,18 +123,21 @@ def test_generation_value_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             "profile": {"env": {}},
         }
 
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
     host_root = tmp_path / "host-root"
     sock = tmp_path / "host.sock"
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
-    monkeypatch.setattr("claude_headless.accounts.selected_account", lambda: dict(account))
+    eng_store = Store.open(tmp_path / "engine.sqlite3")
+    state_schema.ensure(eng_store)
+    monkeypatch.setattr("claude_headless.channels.spawn", _fake_spawn)
     monkeypatch.setattr("claude_headless.accounts.account_environment", lambda env, acct: dict(env))
 
     h = host_mod.Host(
         root=host_root,
         socket_path=sock,
         launch_builder=_custom_builder,
-        auth_check=_fake_auth,
-        stdio_proof={"ok": False, "reason": "test"},
+        engine_store=eng_store,
     )
     try:
         spawn_sid = str(uuid.uuid4())
@@ -148,8 +148,10 @@ def test_generation_value_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
                     cwd=str(cwd_dir),
                     model=_valid_model(),
                     effort=_valid_effort(),
+                    role="manager",
                     system_prompt="host launch test",
                     workflowy_url="http://127.0.0.1:8766/mcp",
+                    account=dict(account),
                 )
             )
         spawn_env = captured.value.env
@@ -161,6 +163,7 @@ def test_generation_value_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         if getattr(h, "host_lock", None) is not None:
             os.close(h.host_lock)
         h.store.db.close()
+        eng_store.close()
 
 
 def test_other_identities_stripped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -240,13 +243,11 @@ def test_other_identities_stripped(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
     neon_eid = f"agy-{uuid.uuid4()}"
     neon_spec = antigravity.build_launch(
-        {
-            "execution_id": neon_eid,
-            "generation": 4,
-            "host_socket": str(tmp_path / "host.sock"),
-            "run_dir": str(neon_run),
-        },
-        "neon-binding-token",
+        execution_id=neon_eid,
+        generation=4,
+        run_dir=neon_run,
+        host_socket=tmp_path / "host.sock",
+        binding="neon-binding-token",
     )
     neon_env = neon_spec["env"]
     assert neon_env["AGY_CONTEXT_EXECUTION_ID"] == neon_eid

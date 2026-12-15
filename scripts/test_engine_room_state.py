@@ -20,7 +20,7 @@ PROGRAMS_21 = frozenset({
     "id", "kind", "title", "started_at", "started_by", "excluded_families",
     "paused_until", "stance", "stance_note", "stance_until", "stance_at", "stance_by",
     "lifecycle", "sealed_at", "sealed_by", "pause_why", "pause_ref",
-    "notes_ap", "skyview", "brief", "project_map",
+    "notes_ap", "skyview", "brief", "project_map", "export_opt_out",
 })
 
 SESSIONS_47 = frozenset({
@@ -31,18 +31,19 @@ SESSIONS_47 = frozenset({
     "covered_seq", "stop_kind", "stopped_at",
     "context_tokens", "context_window", "context_at",
     "started_at", "started_by_job", "close_requested_at", "close_requested_by",
-    "engine_session_id", "program_kind", "transcript_path", "run_dir", "run_scope",
+    "engine_session_id", "program_kind", "transcript_path", "run_dir", "cwd", "effort", "run_scope",
     "drained_generation", "close_on_done", "label", "excluded_families", "prompt_source",
     "row", "context_target", "login", "login_dir", "login_scope", "pool", "pool_read",
 })
 
-MESSAGES_31 = frozenset({
+MESSAGES_35 = frozenset({
     "id", "key", "kind", "sender", "to", "body", "record", "reply_to",
     "supersedes", "carry_of", "wake", "delivery", "created_at", "state",
     "passed_to", "native_id", "generation", "claim_pid", "claim_start", "claim_boot",
     "claims", "rang_on", "marked_at", "passed_at", "passed_seq",
     "replied_at", "reply_error", "refused_at", "refused_why",
     "returned_why", "body_dropped_at",
+    "door", "original_text", "reply_segments_json", "author_kind",
 })
 
 
@@ -76,6 +77,14 @@ def _write_claude_status(sessions_dir: Path, pid: int, payload: dict[str, Any] |
 def _make_state_store() -> Store:
     store = Store.memory()
     ensure_state(store)
+    from engine.app import schema as app_schema
+    from engine.login import schema as login_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    app_schema.ensure(store)
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
     return store
 
 
@@ -710,7 +719,7 @@ def test_message_projects_31_core_fields_incl_delivery_and_body_dropped_at():
 
         m1 = room.message(mid1)
         assert m1["ok"] is True
-        assert set(m1["data"].keys()) == MESSAGES_31
+        assert set(m1["data"].keys()) == MESSAGES_35
         assert m1["data"]["delivery"] == "steer"
         assert m1["data"]["body"] == ""
         assert m1["data"]["body_dropped_at"] is None
@@ -721,7 +730,7 @@ def test_message_projects_31_core_fields_incl_delivery_and_body_dropped_at():
         assert room.message_by_key("msg-steer-1")["data"] == m1["data"]
 
         m2 = room.message(mid2)["data"]
-        assert set(m2.keys()) == MESSAGES_31
+        assert set(m2.keys()) == MESSAGES_35
         assert m2["delivery"] == "queue"
         assert m2["body"] is None
         assert m2["body_dropped_at"] == 250.5
@@ -1464,6 +1473,10 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
             started_at=60.0,
         )
         _insert_session(
+            store, "oc-closed", engine="opencode", role="worker", program="[ap:IDX001]",
+            started_at=65.0, close_requested_at=75.0, close_requested_by="c-1",
+        )
+        _insert_session(
             store, "n-1", engine="antigravity", role="worker", generation=1, started_at=70.0,
         )
         with store.write("state") as tx:
@@ -1493,8 +1506,12 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
             p_res = room.programs(limit=1, live=False)
             room.programs(limit=1, cursor=p_res["next_cursor"], live=False)
             room.seat("program:[ap:IDX001]")
+            room.seat_by_number("program:[ap:IDX001]", 1)
             room.seat_holders()
             room.seat_holders(prefix="program:")
+            room.app_pairing("pair-idx-1")
+            room.app_pairing_by_credential("cred-idx-1")
+            room.app_pairings()
             room.open_sessions(live=False)
             room.open_sessions(engine="claude", live=False)
             room.open_sessions(role="worker", live=False)
@@ -1503,10 +1520,15 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
             room.open_sessions(socket="[ap:SOC901]", live=False)
             room.open_sessions(program="[ap:IDX001]", live=False)
             room.open_sessions(prompt_source="dispatch", live=False)
+            room.sessions(program="[ap:IDX001]", close_requested=True, live=False)
+            room.sessions(program="[ap:IDX001]", close_requested=False, live=False)
             room.session_by_prefix("c-")
             room.session_by_label("lbl-idx")
             sb1 = room.sessions_born(0.0, 100.0, limit=1)
             room.sessions_born(0.0, 100.0, limit=1, cursor=sb1["next_cursor"])
+            so1 = room.sessions_overlapping(55.0, 80.0, limit=1)
+            room.sessions_overlapping(55.0, 80.0, limit=1, cursor=so1["next_cursor"])
+            room.sessions_overlapping(55.0, 80.0, engine="opencode", role="worker", program="[ap:IDX001]")
             room.sessions_by_engine_session_id("eng-idx-1")
             room.session_chain(["miss", "c-1"])
             room.cutover()
@@ -1551,7 +1573,7 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
             s
             for s in traced
             if s.lstrip().upper().startswith("SELECT")
-            and any(tbl in s for tbl in ("sessions", "messages", "programs", "cutover"))
+            and any(tbl in s for tbl in ("sessions", "messages", "programs", "cutover", "app_pairings"))
             and "engine_schema" not in s
         ]
         assert len(core_selects) >= 35
@@ -1562,6 +1584,7 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
                 assert "SCAN messages" not in plan, f"table scan on messages for: {sql} -> {plans}"
                 assert "SCAN programs" not in plan, f"table scan on programs for: {sql} -> {plans}"
                 assert "SCAN cutover" not in plan, f"table scan on cutover for: {sql} -> {plans}"
+                assert "SCAN app_pairings" not in plan, f"table scan on app_pairings for: {sql} -> {plans}"
     finally:
         store.close()
 
@@ -1633,7 +1656,7 @@ def test_deleted_room_methods_close_mail_health_turns_and_dropped_alloc_gone():
         "allocator_report", "allocator_loop_state", "allocator_actuations",
         "allocator_notices", "allocator_price_runs", "allocator_artifacts", "_allocator_extended",
         "me", "resolve", "holder", "tenures", "tenure",
-        "sessions", "sessions_by_id", "program_reach", "socket",
+        "sessions_by_id", "program_reach", "socket",
         "session_evidence", "active_conductor_blocker",
         "holds", "hold", "release_hold", "closes",
         "policy", "program_sensitivity", "leg",
@@ -1644,6 +1667,14 @@ def test_deleted_room_methods_close_mail_health_turns_and_dropped_alloc_gone():
     )
     for attr in deleted_attrs:
         assert not hasattr(Room, attr), f"retired Room.{attr} must be deleted"
+
+    # Unit 5 B7 Room.sessions is strictly program-bounded (unbounded call must fail).
+    store = _make_state_store()
+    try:
+        with pytest.raises(TypeError):
+            Room.over(store).sessions()  # type: ignore[call-arg]
+    finally:
+        store.close()
 
     assert ROOM_ERROR_CODES == (
         "invalid_argument",

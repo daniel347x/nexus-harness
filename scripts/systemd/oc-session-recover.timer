@@ -1,0 +1,11 @@
+[Unit]
+Description=Crashed-session continuation pass every minute (opencode-companion oc.sh session_recover run)
+
+[Timer]
+# Runs one minute after boot and one minute after each completion; non-persistent so missed ticks never pile up.
+OnBootSec=60s
+OnUnitActiveSec=60s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

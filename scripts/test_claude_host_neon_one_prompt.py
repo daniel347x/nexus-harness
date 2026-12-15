@@ -24,6 +24,12 @@ from engine.store import Store as EngineStore
 def _open_engine(tmp_path: Path) -> EngineStore:
     store = EngineStore.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
+    from engine.login import schema as login_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
     return store
 
 
@@ -145,7 +151,13 @@ def test_reply_recorded_on_row_by_native_id_and_generation(tmp_path):
         tail_task = asyncio.create_task(channels.tail_tick(h))
         try:
             uid = str(uuid.uuid4())
-            res = await h.antigravity.launch(native_uuid=uid, cwd=str(tmp_path), model="gemini-4-neon", auto_setup=False)
+            res = await h.antigravity.launch(
+                native_uuid=uid,
+                cwd=str(tmp_path),
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
+                auto_setup=False,
+            )
             exec_id = res["execution_id"]
             sess = h.antigravity.sessions[uid]
             sess.engine_session_id = "conv-r1"
@@ -213,7 +225,13 @@ def test_error_reply_sends_one_notice(tmp_path):
         tail_task = asyncio.create_task(channels.tail_tick(h))
         try:
             uid = str(uuid.uuid4())
-            res = await h.antigravity.launch(native_uuid=uid, cwd=str(tmp_path), model="gemini-4-neon", auto_setup=False)
+            res = await h.antigravity.launch(
+                native_uuid=uid,
+                cwd=str(tmp_path),
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
+                auto_setup=False,
+            )
             exec_id = res["execution_id"]
             sess = h.antigravity.sessions[uid]
             sess.engine_session_id = "conv-err"
@@ -261,7 +279,13 @@ def test_no_second_prompt_while_one_open(tmp_path):
 
     async def scenario():
         uid = str(uuid.uuid4())
-        res = await h.antigravity.launch(native_uuid=uid, cwd=str(tmp_path), model="gemini-4-neon", auto_setup=False)
+        res = await h.antigravity.launch(
+            native_uuid=uid,
+            cwd=str(tmp_path),
+            model="antigravity/gemini-4-neon",
+            effort="xhigh",
+            auto_setup=False,
+        )
         exec_id = res["execution_id"]
         sess = h.antigravity.sessions[uid]
         sess.engine_session_id = "conv-one"
@@ -366,7 +390,13 @@ def test_next_message_held_until_prompt_reply_replied_at(tmp_path):
         tail_task = asyncio.create_task(channels.tail_tick(h))
         try:
             uid = str(uuid.uuid4())
-            res = await h.antigravity.launch(native_uuid=uid, cwd=str(tmp_path), model="gemini-4-neon", auto_setup=False)
+            res = await h.antigravity.launch(
+                native_uuid=uid,
+                cwd=str(tmp_path),
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
+                auto_setup=False,
+            )
             exec_id = res["execution_id"]
             sess = h.antigravity.sessions[uid]
             sess.engine_session_id = "conv-hold"

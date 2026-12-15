@@ -194,49 +194,43 @@ def test_digest_cli_writes_its_folder(tmp_path: Path, monkeypatch):
 # ------------------------------------------------------------------------------ seat choice & start_seat
 
 
-@pytest.fixture
-def agents(tmp_path: Path) -> Path:
-    d = tmp_path / "agents"
-    d.mkdir()
-    for name, model in (
-        ("quick-sol61-xhigh", "openai/gpt-6.1#xhigh"),
-        ("quick-sol61-max", "openai/gpt-6.1#max"),
-        ("quick-opus55-xhigh", "anthropic/claude-opus-5-5#xhigh"),
-        ("quick-opus55-max", "anthropic/claude-opus-5-5#max"),
-        ("quick-neon-xhigh", "antigravity/gemini-4-neon#xhigh"),
-    ):
-        (d / f"{name}.md").write_text(f"---\nmodel: {model}\n---\n", encoding="utf-8")
-    return d
+def _seed_optimizer_ladders(tx) -> None:
+    tx.execute(
+        """INSERT INTO alloc_ladders
+           (ladder_id, scope_kind, scope_key, ladder_name, roles_json, enabled, pinned, version, updated_at, updated_by)
+           VALUES
+           ('global:*:wallclock_optimizers', 'global', '*', 'wallclock_optimizers', '["wallclock_optimizers"]', 1, 0, 1, 100.0, 'test'),
+           ('global:*:side_channel_veto', 'global', '*', 'side_channel_veto', '["side_channel_veto"]', 1, 0, 1, 100.0, 'test')"""
+    )
+    tx.execute(
+        """INSERT INTO alloc_ladder_rungs
+           (ladder_id, tier, ordinal, agent, model, effort, account, route_pool, banned)
+           VALUES
+           ('global:*:wallclock_optimizers', 'preferred', 0, 'quick-opus55-xhigh', 'anthropic/claude-opus-5-5', 'xhigh', '', 'claude', 0),
+           ('global:*:wallclock_optimizers', 'preferred', 1, 'quick-sol61-xhigh', 'openai/gpt-6.1', 'xhigh', '', 'chatgpt', 0),
+           ('global:*:wallclock_optimizers', 'last_resort', 0, 'quick-neon-xhigh', 'antigravity/gemini-4-neon', 'xhigh', '', 'neon', 0),
+           ('global:*:side_channel_veto', 'preferred', 0, 'quick-neon-xhigh', 'antigravity/gemini-4-neon', 'xhigh', '', 'neon', 0),
+           ('global:*:side_channel_veto', 'acceptable', 0, 'quick-opus55-xhigh', 'anthropic/claude-opus-5-5', 'xhigh', '', 'claude', 0)"""
+    )
 
 
-def test_seat_by_room_sol_on_a_tie(agents: Path):
-    pick, passed = O.choose_seat(LADDERS, {"chatgpt": "cold", "claude": "cold"}, set(), FAMILIES, agents=agents)
-    assert pick["agent"] == "quick-sol61-xhigh" and pick["tier"] == "preferred"
-    assert passed == ["opus55-xhigh (claude cold)"]
-    pick, _ = O.choose_seat(LADDERS, {"chatgpt": "hot", "claude": "on line"}, set(), FAMILIES, agents=agents)
-    assert pick["agent"] == "quick-opus55-xhigh"
+def test_legacy_choose_seat_removed_and_posture_chooser_used(tmp_path: Path):
+    from engine.room import Room
 
-
-def test_seat_skips_closed_and_wall_and_neon_gate(agents: Path, monkeypatch):
-    import oc_seat_posture as posture
-
-    monkeypatch.setattr(posture, "neon_gate_closed", lambda: None)
-    pick, passed = O.choose_seat(LADDERS, {"chatgpt": "cold", "claude": "cold"}, {"chatgpt"}, FAMILIES, agents=agents)
-    assert pick["agent"] == "quick-opus55-xhigh"
-    assert "sol61-xhigh (chatgpt closed by the program's allocator line)" in passed
-
-    pick, passed = O.choose_seat(LADDERS, {"chatgpt": "wall", "claude": "wall", "neon": "cold"}, set(), FAMILIES, agents=agents)
-    assert pick["agent"] == "quick-neon-xhigh" and pick["tier"] == "last_resort"
-
-    monkeypatch.setattr(posture, "neon_gate_closed", lambda: "Neon start gate closed (drain)")
-    pick, passed = O.choose_seat(LADDERS, {"chatgpt": "wall", "claude": "wall", "neon": "cold"}, set(), FAMILIES, agents=agents)
-    assert pick is None and any("Neon start gate closed (drain)" in reason for reason in passed)
-
-
-def test_seat_uses_the_default_ladder_when_none_stored(agents: Path):
-    assert O.ladder_rungs({"helpers": {}})[1] is False
-    pick, _ = O.choose_seat({"helpers": {}}, {"chatgpt": "hot", "claude": "cold"}, set(), FAMILIES, agents=agents)
-    assert pick["agent"] == "quick-opus55-xhigh"
+    assert not hasattr(O, "choose_seat")
+    assert not hasattr(O, "BAND_RANK")
+    with Store.open(tmp_path / "seat.sqlite3") as st:
+        ensure_state(st)
+        ensure_optimizer(st)
+        ensure_alloc(st)
+        with st.write("alloc") as tx:
+            _seed_optimizer_ladders(tx)
+        # Background once-over skips Neon when neon_allowed=False and picks first allowed rung.
+        seat, passed, err = O._once_over_seat(room=Room.over(st))
+        assert err is None and seat is not None
+        assert seat["agent"] == "quick-opus55-xhigh"
+        assert seat["ladder"] == "global:*:wallclock_optimizers"
+        assert passed == []
 
 
 def test_start_seat_reads_contract_c_receipt_without_timeout(monkeypatch):
@@ -312,15 +306,7 @@ def test_clock_tower_and_veto_prompt_wording():
     assert "oc.sh optimizer done" not in veto_prompt
 
 
-def test_tower_and_veto_starts_leave_optimizer_passes_untouched(tmp_path: Path, agents: Path, monkeypatch, capsys):
-    import oc_seat_posture as posture
-
-    monkeypatch.setattr(posture, "AGENTS", agents)
-    monkeypatch.setattr(posture, "read_ladders", lambda: (LADDERS, "engine.sqlite3"))
-    monkeypatch.setattr(posture, "read_bands", lambda: ({"chatgpt": "hot", "claude": "cold", "neon": "cold"}, "12:00 UTC", None))
-    monkeypatch.setattr(posture, "call_families", lambda: dict(FAMILIES))
-    monkeypatch.setattr(posture, "neon_gate_closed", lambda: None)
-
+def test_tower_and_veto_starts_leave_optimizer_passes_untouched(tmp_path: Path, monkeypatch, capsys):
     seen: dict = {}
     monkeypatch.setattr(O, "write_socket", lambda parent, name, content, tags=("prog-recon",): seen.update(parent=parent, name=name, content=content) or "[ap:SOCK99]")
     monkeypatch.setattr(O, "start_seat", lambda agent, socket, program, *, row=O.ROW: (seen.update(agent=agent, row=row) or "ses_started1111111", "ok", 0))
@@ -329,6 +315,8 @@ def test_tower_and_veto_starts_leave_optimizer_passes_untouched(tmp_path: Path, 
         ensure_state(st)
         ensure_optimizer(st)
         ensure_alloc(st)
+        with st.write("alloc") as tx:
+            _seed_optimizer_ladders(tx)
         with st.write("state") as tx:
             tx.execute(
                 "INSERT INTO programs (id, kind, title, lifecycle, notes_ap, excluded_families) VALUES (?, 'full', 'Demo', 'open', ?, '[]')",

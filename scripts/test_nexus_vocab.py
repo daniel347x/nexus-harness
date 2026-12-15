@@ -154,7 +154,9 @@ def test_at06_stat_key_reloads_configured_snapshot(tmp_path, changed_key):
     path = tmp_path / "nexus_vocab.toml"
     path.write_text(_toml_text(document), encoding="utf-8")
     first = api.load_dock_vocabulary(path=path)
-    assert api.load_dock_vocabulary(path=path) is first
+    reread = api.load_dock_vocabulary(path=path)
+    assert reread == first
+    assert reread is not first
     before = path.stat()
     if changed_key == "mtime":
         document["dock"]["anchor_dock_tags"][0] = "#custom"

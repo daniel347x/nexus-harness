@@ -64,9 +64,9 @@ def test_three_tables_and_their_indexes():
     store = Store.memory()
     try:
         assert SCHEMA_NAME == "state"
-        assert len(STATE_SCHEMA) == 2
-        assert ensure(store) == 2
-        assert ensure(store) == 2  # idempotent
+        assert len(STATE_SCHEMA) == 5
+        assert ensure(store) == 5
+        assert ensure(store) == 5  # idempotent
 
         schema_row = store.read(
             "SELECT name, version, updated_at, min_writer_version, min_reader_version "
@@ -78,7 +78,7 @@ def test_three_tables_and_their_indexes():
             schema_row[0]["version"],
             schema_row[0]["min_writer_version"],
             schema_row[0]["min_reader_version"],
-        ) == ("state", 2, 2, 2)
+        ) == ("state", 5, 5, 5)
         assert schema_row[0]["updated_at"] > 0
 
         created_tables = set(store.tables()) - {"engine_schema"}
@@ -94,7 +94,7 @@ def test_three_tables_and_their_indexes():
                 "id", "kind", "title", "started_at", "started_by", "excluded_families",
                 "paused_until", "stance", "stance_note", "stance_until", "stance_at",
                 "stance_by", "lifecycle", "sealed_at", "sealed_by", "pause_why",
-                "pause_ref", "notes_ap", "skyview", "brief", "project_map",
+                "pause_ref", "notes_ap", "skyview", "brief", "project_map", "export_opt_out",
             ],
             "sessions": [
                 "id", "engine", "program", "socket", "parent", "role", "model",
@@ -107,6 +107,7 @@ def test_three_tables_and_their_indexes():
                 "transcript_path", "run_dir", "run_scope", "drained_generation",
                 "close_on_done", "label", "excluded_families", "prompt_source",
                 "row", "context_target", "login", "login_dir", "login_scope", "pool", "pool_read",
+                "cwd", "effort",
             ],
             "messages": [
                 "id", "key", "kind", "sender", "to", "body", "record", "reply_to",
@@ -115,11 +116,12 @@ def test_three_tables_and_their_indexes():
                 "claim_boot", "claims", "rang_on", "marked_at", "passed_at",
                 "passed_seq", "replied_at", "reply_error", "refused_at", "refused_why",
                 "returned_why", "body_dropped_at",
+                "door", "original_text", "reply_segments_json", "author_kind",
             ],
             "cutover": ["id", "boot_id", "recorded_at"],
         }
         assert (len(expected_columns["programs"]), len(expected_columns["sessions"]),
-                len(expected_columns["messages"]), len(expected_columns["cutover"])) == (21, 48, 31, 3)
+                len(expected_columns["messages"]), len(expected_columns["cutover"])) == (22, 50, 35, 3)
 
         for table, want_cols in expected_columns.items():
             info = store.read(f"PRAGMA table_info({table})")
@@ -158,7 +160,8 @@ def test_three_tables_and_their_indexes():
         ):
             assert forbidden_col not in expected_columns["sessions"]
         assert "sealed_door" not in expected_columns["programs"]
-        assert "door" not in expected_columns["messages"]
+        for f4_col in ("door", "original_text", "reply_segments_json", "author_kind"):
+            assert f4_col in expected_columns["messages"]
 
         # Exact named indexes on messages (9, zero sqlite_autoindex_*) and sessions (9).
         msg_idx_rows = store.read("PRAGMA index_list(messages)")
@@ -194,7 +197,7 @@ def test_three_tables_and_their_indexes():
             )
             for r in sess_idx_rows
         }
-        assert len(sess_indexes) == 11
+        assert len(sess_indexes) == 14
         assert sess_indexes == {
             "idx_sessions_seat_held": (1, 1, ["seat"]),
             "idx_sessions_seat_seat_number": (0, 1, ["seat", "seat_number"]),
@@ -207,6 +210,9 @@ def test_three_tables_and_their_indexes():
             "idx_sessions_open_label": (1, 1, ["label"]),
             "sessions_open_login_idx": (0, 1, ["login"]),
             "sessions_open_pool_idx": (0, 1, ["engine", "pool"]),
+            "idx_sessions_program_close_requested": (0, 1, ["program"]),
+            "idx_sessions_open_started_at": (0, 1, ["started_at"]),
+            "idx_sessions_close_requested_at": (0, 1, ["close_requested_at", "started_at"]),
         }
         assert [r for r in store.read("PRAGMA index_list(programs)") if r["origin"] == "c"] == []
         assert store.read("PRAGMA index_list(cutover)") == []
@@ -226,10 +232,13 @@ def test_three_tables_and_their_indexes():
                 tx.execute("INSERT INTO programs(id, stance) VALUES (?, ?)", (f"[ap:PS000{idx}]", stance))
             for idx, lc in enumerate((None, "open", "sealed")):
                 tx.execute("INSERT INTO programs(id, lifecycle) VALUES (?, ?)", (f"[ap:PL000{idx}]", lc))
+            for idx, opt in enumerate((None, 0, 1)):
+                tx.execute("INSERT INTO programs(id, export_opt_out) VALUES (?, ?)", (f"[ap:PO000{idx}]", opt))
         for sql, args in (
             ("INSERT INTO programs(id, kind) VALUES ('[ap:BADK01]', 'other')", ()),
             ("INSERT INTO programs(id, stance) VALUES ('[ap:BADS01]', 'running')", ()),
             ("INSERT INTO programs(id, lifecycle) VALUES ('[ap:BADL01]', 'closed')", ()),
+            ("INSERT INTO programs(id, export_opt_out) VALUES ('[ap:BADO01]', 2)", ()),
         ):
             with pytest.raises(sqlite3.IntegrityError):
                 with store.write("state") as tx:
@@ -409,6 +418,7 @@ def test_only_state_writes_the_three_tables():
         assert other_modules == [
             "engine", "seats", "desk", "alloc", "mark", "prog", "relay", "warm",
             "optimizer", "purge", "supervision", "operations", "dev_roots", "snapshots",
+            "login", "app",
         ]
         refused_writes = (
             "INSERT INTO programs(id) VALUES ('[ap:P99999]')",
@@ -460,7 +470,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
     try:
         raw = sqlite3.connect(path_a)
         raw.execute(
-            "UPDATE engine_schema SET version=3, min_writer_version=3, min_reader_version=3 WHERE name='state'"
+            "UPDATE engine_schema SET version=6, min_writer_version=6, min_reader_version=6 WHERE name='state'"
         )
         raw.commit()
         raw.close()
@@ -468,7 +478,7 @@ def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyP
         with pytest.raises(StaleBuildError) as open_exc:
             Store.open(path_a)
         assert open_exc.value.schema_name == "state"
-        assert open_exc.value.disk_floor == 3 and open_exc.value.code_version == 2
+        assert open_exc.value.disk_floor == 6 and open_exc.value.code_version == 5
 
         with pytest.raises(StaleBuildError) as reader_exc:
             Store.reader(path_a, raise_on_stale=True)
@@ -730,17 +740,19 @@ def test_field_rows_name_each_column_once():
     with DEFAULT_OWNERSHIP_CONFIG.open("rb") as fh:
         data = tomllib.load(fh)
 
-    # P1's 9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch + Unit 7 7i-a's 4 F2 jobs + Unit 4 4c-f5's phone-links (17 landed actors).
+    # P1's 9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch + Unit 7 7i-a's 4 F2 jobs
+    # + Unit 4 4c-f5's phone-links + Unit 3 3l's login-watch + Unit 3 3k's session-recover
+    # + Unit 2 F4's mem-ingest & mem-claims notice act (20 landed actors; oc-tripwire carries interrupt_all).
     expected_actors = {
         "oc-boom.service": ("job:oc-boom", ["own_failure", "notice"]),
         "oc-allocator-loop.service": ("job:oc-allocator-loop", ["own_failure"]),
         "oc-memory-cap-watch.service": ("job:oc-memory-cap-watch", ["own_failure", "notice"]),
-        "oc-tripwire.service": ("job:oc-tripwire", ["own_failure", "notice"]),
+        "oc-tripwire.service": ("job:oc-tripwire", ["own_failure", "notice", "interrupt_all"]),
         "usage-db-build.service": ("job:usage-db-build", ["own_failure", "notice"]),
         "oc-upgrade-watch.service": ("job:oc-upgrade-watch", ["own_failure", "notice"]),
         "oc-base-warm.service": ("job:oc-base-warm", ["own_failure", "warm_prompt"]),
         "oc-engine-daily.service": ("job:oc-engine-daily", ["own_failure", "scheduled_start", "close"]),
-        "oc-mem-claims.service": ("job:oc-mem-claims", ["own_failure", "scheduled_start", "close"]),
+        "oc-mem-claims.service": ("job:oc-mem-claims", ["own_failure", "notice", "scheduled_start", "close"]),
         "oc-optimizer.service": ("job:oc-optimizer", ["own_failure", "notice", "scheduled_start", "close"]),
         "oc-engine-alert.service": ("job:oc-engine-alert", ["own_failure", "notice"]),
         "oc-infra-watch.service": ("job:oc-infra-watch", ["own_failure", "notice"]),
@@ -749,11 +761,14 @@ def test_field_rows_name_each_column_once():
         "oc-engine-retention.service": ("job:oc-engine-retention", ["own_failure", "drop_body"]),
         "oc-archive-daily.service": ("job:oc-archive-daily", ["own_failure", "notice", "dev_artifacts_clean"]),
         "oc-phone-links.service": ("job:oc-phone-links", ["own_failure"]),
+        "oc-login-watch.service": ("job:oc-login-watch", ["own_failure", "notice", "login_resume", "use_account"]),
+        "oc-session-recover.service": ("job:oc-session-recover", ["own_failure", "notice", "session_recover"]),
+        "oc-mem-ingest.service": ("job:oc-mem-ingest", ["own_failure"]),
     }
     raw_actors = data.get("non_session_actors")
-    assert isinstance(raw_actors, list) and len(raw_actors) == 17
+    assert isinstance(raw_actors, list) and len(raw_actors) == 20
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
-    assert len(loaded_actors) == 17
+    assert len(loaded_actors) == 20
     assert {u: (row["id"], row["acts"]) for u, row in loaded_actors.items()} == expected_actors
     assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
         "oc-engine-daily.service", "oc-mem-claims.service", "oc-optimizer.service",
@@ -762,7 +777,7 @@ def test_field_rows_name_each_column_once():
     fields = data.get("fields")
     assert isinstance(fields, list), "config/field_ownership.toml must define [[fields]] rows"
     fields = [row for row in fields if row["block"].startswith("engine.state.")]
-    assert len(fields) == 102
+    assert len(fields) == 109
 
     required_keys = ("block", "field", "plane", "table", "column", "owner_script", "moment")
     seen: list[tuple[str, str]] = []
@@ -781,12 +796,14 @@ def test_field_rows_name_each_column_once():
         by_table[row["table"]] = by_table.get(row["table"], 0) + 1
         by_pair[pair] = row
 
-    assert by_table == {"programs": 21, "sessions": 48, "messages": 31, "cutover": 2}
+    assert by_table == {"programs": 22, "sessions": 50, "messages": 35, "cutover": 2}
     assert len(seen) == len(set(seen)), "duplicate (table, column) entries in [[fields]]"
     seen_set = set(seen)
     assert ("cutover", "id") not in seen_set
     assert ("sessions", "started_by_job") in seen_set
     assert ("messages", "delivery") in seen_set
+    for f4_col in ("door", "original_text", "reply_segments_json", "author_kind"):
+        assert ("messages", f4_col) in seen_set
 
     run_scope_row = by_pair[("sessions", "run_scope")]
     assert "MOVING" not in run_scope_row["moment"] and "MOVING" not in run_scope_row["owner_script"]

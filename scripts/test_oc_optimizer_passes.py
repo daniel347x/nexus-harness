@@ -61,12 +61,34 @@ def _seed_session(tx: Any, sid: str, **cols: Any) -> None:
     )
 
 
+def _seed_ladders(tx: Any) -> None:
+    tx.execute(
+        """INSERT INTO alloc_ladders
+           (ladder_id, scope_kind, scope_key, ladder_name, roles_json, enabled, pinned, version, updated_at, updated_by)
+           VALUES
+           ('global:*:wallclock_optimizers', 'global', '*', 'wallclock_optimizers', '["wallclock_optimizers"]', 1, 0, 1, 100.0, 'test'),
+           ('global:*:side_channel_veto', 'global', '*', 'side_channel_veto', '["side_channel_veto"]', 1, 0, 1, 100.0, 'test')"""
+    )
+    tx.execute(
+        """INSERT INTO alloc_ladder_rungs
+           (ladder_id, tier, ordinal, agent, model, effort, account, route_pool, banned)
+           VALUES
+           ('global:*:wallclock_optimizers', 'preferred', 0, 'quick-sol61-xhigh', 'openai/gpt-6.1', 'xhigh', '', 'chatgpt', 0),
+           ('global:*:wallclock_optimizers', 'preferred', 1, 'quick-opus55-xhigh', 'anthropic/claude-opus-5-5', 'xhigh', '', 'claude', 0),
+           ('global:*:wallclock_optimizers', 'last_resort', 0, 'quick-neon-xhigh', 'antigravity/gemini-4-neon', 'xhigh', '', 'neon', 0),
+           ('global:*:side_channel_veto', 'preferred', 0, 'quick-neon-xhigh', 'antigravity/gemini-4-neon', 'xhigh', '', 'neon', 0),
+           ('global:*:side_channel_veto', 'acceptable', 0, 'quick-opus55-xhigh', 'anthropic/claude-opus-5-5', 'xhigh', '', 'claude', 0)"""
+    )
+
+
 @pytest.fixture
 def store(tmp_path: Path):
     with Store.open(tmp_path / "optimizer-cli.sqlite3") as st:
         ensure_state(st)
         ensure_optimizer(st)
         ensure_alloc(st)
+        with st.write("alloc") as tx:
+            _seed_ladders(tx)
         with st.write("state") as tx:
             tx.execute(
                 """INSERT INTO programs (id, kind, title, lifecycle, notes_ap, skyview, brief, project_map, excluded_families)
@@ -87,30 +109,8 @@ def store(tmp_path: Path):
 
 
 @pytest.fixture
-def agents_dir(tmp_path: Path) -> Path:
-    d = tmp_path / "agents"
-    d.mkdir()
-    for name, model in (
-        ("quick-sol61-xhigh", "openai/gpt-6.1#xhigh"),
-        ("quick-sol61-max", "openai/gpt-6.1#max"),
-        ("quick-opus55-xhigh", "anthropic/claude-opus-5-5#xhigh"),
-        ("quick-opus55-max", "anthropic/claude-opus-5-5#max"),
-        ("quick-neon-xhigh", "antigravity/gemini-4-neon#xhigh"),
-    ):
-        (d / f"{name}.md").write_text(f"---\nmodel: {model}\n---\n", encoding="utf-8")
-    return d
-
-
-@pytest.fixture
-def start_seams(tmp_path: Path, agents_dir: Path, monkeypatch):
-    import oc_seat_posture as posture
-
+def start_seams(tmp_path: Path, monkeypatch):
     seen: dict[str, Any] = {}
-    monkeypatch.setattr(posture, "AGENTS", agents_dir)
-    monkeypatch.setattr(posture, "read_ladders", lambda: (LADDERS, "engine.sqlite3"))
-    monkeypatch.setattr(posture, "read_bands", lambda: ({"chatgpt": "hot", "claude": "cold", "neon": "cold"}, "12:00 UTC", None))
-    monkeypatch.setattr(posture, "call_families", lambda: dict(FAMILIES))
-    monkeypatch.setattr(posture, "neon_gate_closed", lambda: None)
 
     def fake_digest(program, since=None, until=None, out=None, use_cache=True, *, room=None):
         seen["digest_since"] = since
@@ -343,7 +343,7 @@ def _attest_unit(tmp_path: Path, monkeypatch, *, unit: str) -> None:
         monkeypatch.delenv(var, raising=False)
 
 
-def test_once_over_under_one_hour_exits_zero(store: Store, agents_dir: Path, capsys):
+def test_once_over_under_one_hour_exits_zero(store: Store, capsys):
     """Branch 1: an open once-over session under 1 hour exits 0 without closing or starting another."""
     with store.write("state") as tx:
         _seed_session(
@@ -359,13 +359,9 @@ def test_once_over_under_one_hour_exits_zero(store: Store, agents_dir: Path, cap
     rc = O.cmd_once_over(
         store=store,
         now=NOW,
-        ladders=LADDERS,
-        bands={"chatgpt": "cold", "claude": "cold", "neon": "cold"},
-        families=FAMILIES,
-        agents=agents_dir,
         write=lambda *a: called.append("write") or SOCK_AP,
         quick_start=lambda *a, **kw: called.append("start") or 0,
-        close_engine=lambda *a: called.append("close"),
+        close_engine=lambda *a, **kw: called.append("close"),
     )
     assert rc == 0
     assert called == []
@@ -388,15 +384,15 @@ def test_once_over_past_one_hour_closes_and_sends_act2_notice(
             close_on_done=1,
             started_at=NOW - 3700.0,
         )
-    closed: list[tuple[str, str]] = []
+    closed: list[tuple[str, str, int | None]] = []
     rc = O.cmd_once_over(
         store=store,
         now=NOW,
         env={},
-        close_engine=lambda _st, sid, eng: closed.append((sid, eng)),
+        close_engine=lambda _st, sid, eng, *, generation: closed.append((sid, eng, generation)),
     )
     assert rc == 0
-    assert closed == [("ses_onceover222222", "opencode")]
+    assert closed == [("ses_onceover222222", "opencode", None)]
     out = capsys.readouterr().out
     assert "optimizer-timed-out:ses_onceover222222" in out
 
@@ -432,7 +428,7 @@ def test_once_over_refused_close_exits_nonzero_without_notice(
         store=store,
         now=NOW,
         env={},
-        close_engine=lambda _st, sid, _eng: closed.append(sid),
+        close_engine=lambda _st, sid, _eng, **_kw: closed.append(sid),
     )
     assert rc != 0
     assert "act_not_listed" in capsys.readouterr().out
@@ -440,7 +436,64 @@ def test_once_over_refused_close_exits_nonzero_without_notice(
     assert Room.over(store).messages(to="role:primary", state="waiting")["items"] == []
 
 
-def test_once_over_skips_fewer_than_two_open_programs(store: Store, agents_dir: Path, capsys):
+@pytest.mark.parametrize(
+    "engine,sid,generation,expected_call",
+    [
+        (
+            "claude",
+            "cc-11111111-2222-4333-8444-555555555555",
+            7,
+            ("close_session", {"session_id": "cc-11111111-2222-4333-8444-555555555555", "generation": 7}),
+        ),
+        (
+            "antigravity",
+            "agy-11111111-2222-4333-8444-555555555555",
+            11,
+            ("antigravity", {"operation": "close", "session_id": "agy-11111111-2222-4333-8444-555555555555", "generation": 11}),
+        ),
+    ],
+)
+def test_once_over_overdue_claude_and_antigravity_close_with_exact_generation(
+    store: Store, tmp_path: Path, monkeypatch, capsys, engine, sid, generation, expected_call
+):
+    """Wave-15 close-verb contract ([ap:A38GSN]): close_session for claude and antigravity(operation='close')
+    for antigravity, each receiving the exact non-1 generation read inside the request_close write tx."""
+    _attest_unit(tmp_path, monkeypatch, unit="oc-optimizer.service")
+    with store.write("state") as tx:
+        _seed_session(
+            tx,
+            sid,
+            engine=engine,
+            generation=generation,
+            program=None,
+            row=O.ROW,
+            started_by_job=O.ONCE_OVER_JOB,
+            close_on_done=1,
+            started_at=NOW - 3700.0,
+        )
+    host_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class FakeHost:
+        def call(self, method: str, **params: Any):
+            host_calls.append((method, params))
+            return {"ok": True}
+
+    rc = O.cmd_once_over(store=store, now=NOW, env={}, host=FakeHost())
+    assert rc == 0
+    assert host_calls == [expected_call]
+    capsys.readouterr()
+
+
+def test_stop_closed_session_refuses_unknown_engine_and_missing_generation(store: Store):
+    with pytest.raises(ValueError, match="unsupported_engine"):
+        O._stop_closed_session(store, "ses_clock111111111", "bogus", generation=2)
+    with pytest.raises(ValueError, match="generation_not_recorded"):
+        O._stop_closed_session(store, "ses_clock111111111", "claude", generation=None)
+    with pytest.raises(ValueError, match="generation_not_recorded"):
+        O._stop_closed_session(store, "ses_clock111111111", "antigravity", generation=None)
+
+
+def test_once_over_skips_fewer_than_two_open_programs(store: Store, capsys):
     """Branch 3 guard: fewer than 2 open programs in Room skips without writing or starting."""
     with store.write("state") as tx:
         tx.execute("UPDATE programs SET lifecycle = 'sealed' WHERE id = ?", (OTHER,))
@@ -448,10 +501,6 @@ def test_once_over_skips_fewer_than_two_open_programs(store: Store, agents_dir: 
     rc = O.cmd_once_over(
         store=store,
         now=NOW,
-        ladders=LADDERS,
-        bands={"chatgpt": "cold", "claude": "cold", "neon": "cold"},
-        families=FAMILIES,
-        agents=agents_dir,
         write=lambda *a: called.append("write") or SOCK_AP,
         quick_start=lambda *a, **kw: called.append("start") or 0,
     )
@@ -460,7 +509,7 @@ def test_once_over_skips_fewer_than_two_open_programs(store: Store, agents_dir: 
     assert "1 open program(s)" in capsys.readouterr().out
 
 
-def test_once_over_refuses_when_primary_socket_not_recorded(store: Store, agents_dir: Path, capsys):
+def test_once_over_refuses_when_primary_socket_not_recorded(store: Store, capsys):
     """Missing role:primary holder or null recorded socket refuses primary_socket_not_recorded."""
     with store.write("state") as tx:
         tx.execute("UPDATE sessions SET socket = NULL WHERE id = 'ses_mgr11111111111'")
@@ -468,10 +517,6 @@ def test_once_over_refuses_when_primary_socket_not_recorded(store: Store, agents
     rc = O.cmd_once_over(
         store=store,
         now=NOW,
-        ladders=LADDERS,
-        bands={"chatgpt": "cold", "claude": "cold", "neon": "cold"},
-        families=FAMILIES,
-        agents=agents_dir,
         write=lambda *a: called.append("write") or SOCK_AP,
         quick_start=lambda *a, **kw: called.append("start") or 0,
     )
@@ -485,10 +530,6 @@ def test_once_over_refuses_when_primary_socket_not_recorded(store: Store, agents
     rc2 = O.cmd_once_over(
         store=store,
         now=NOW,
-        ladders=LADDERS,
-        bands={"chatgpt": "cold", "claude": "cold", "neon": "cold"},
-        families=FAMILIES,
-        agents=agents_dir,
         write=lambda *a: called.append("write") or SOCK_AP,
         quick_start=lambda *a, **kw: called.append("start") or 0,
     )
@@ -498,15 +539,13 @@ def test_once_over_refuses_when_primary_socket_not_recorded(store: Store, agents
 
 
 def test_once_over_starts_in_process_via_attested_cmd_quick(
-    store: Store, agents_dir: Path, tmp_path: Path, monkeypatch, capsys
+    store: Store, tmp_path: Path, monkeypatch, capsys
 ):
     """Branch 3 start: captures socket beneath role:primary's socket and launches in-process via attested cmd_quick."""
     import oc_client
     import oc_seat
-    import oc_seat_posture as posture
 
     _attest_unit(tmp_path, monkeypatch, unit="oc-optimizer.service")
-    monkeypatch.setattr(posture, "neon_gate_closed", lambda: None)
 
     captured: dict[str, Any] = {}
 
@@ -529,7 +568,11 @@ def test_once_over_starts_in_process_via_attested_cmd_quick(
     )
     monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_newonceover111"})
     catalog = {
-        "models": {"openai/gpt-6.1": {"family": "chatgpt"}},
+        "models": {
+            "openai/gpt-6.1": {"family": "chatgpt"},
+            "anthropic/claude-opus-5-5": {"family": "claude"},
+            "antigravity/gemini-4-neon": {"family": "neon"},
+        },
         "ladders": {},
         "rules": {},
     }
@@ -538,10 +581,6 @@ def test_once_over_starts_in_process_via_attested_cmd_quick(
         store=store,
         now=NOW,
         env={},
-        ladders=LADDERS,
-        bands={"chatgpt": "cold", "claude": "hot", "neon": "hot"},
-        families=FAMILIES,
-        agents=agents_dir,
         write=fake_write,
         catalog=catalog,
     )

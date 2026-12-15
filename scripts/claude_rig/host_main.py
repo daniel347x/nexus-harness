@@ -25,10 +25,10 @@ LIVE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 
 def isolate(scratch, socket_path, scripts):
     """Everything live cut off before any host or oc_* module runs (mirrors scripts/conftest.py)."""
-    os.environ.update({'OC_CLAUDE_HOST_SOCKET': str(socket_path), 'OC_DOORBELL_DIR': str(scratch / 'doorbells'),
-                       'OC_STREAM_NATIVE_ROOT': str(scratch / 'stream-native'), 'OC_SEAT_POSTURE': 'off',
-                       'OC_ARCHIVE_LEDGER': str(scratch / 'archive' / 'cuts.jsonl'),
-                       'OPENCODE_BASE': 'http://127.0.0.1:9'})
+    _ = socket_path
+    os.environ.update({'OC_DOORBELL_DIR': str(scratch / 'doorbells'),
+                       'OC_SEAT_POSTURE': 'off',
+                       'OC_ARCHIVE_LEDGER': str(scratch / 'archive' / 'cuts.jsonl')})
     history = scratch / 'history-settings.json'
     history.write_text(json.dumps({key: str(scratch / value) for key, value in (
         ('library_dir', 'library'), ('lock_dir', 'locks'), ('archive_path', 'history/archive.sqlite3'),
@@ -45,7 +45,9 @@ def isolate(scratch, socket_path, scripts):
     import oc_inbox_agent
     import oc_usage_wake
     import oc_view
-    from claude_headless import observer_recovery
+    import transport_routes
+
+    transport_routes.opencode_base = lambda **_kw: 'http://127.0.0.1:9'
 
     def no_daemon():
         raise RuntimeError('the rig never reaches the live Workflowy daemon')
@@ -53,16 +55,12 @@ def isolate(scratch, socket_path, scripts):
     def no_prompt(*args, **kwargs):
         raise RuntimeError('the rig never prompts OpenCode')
 
-    async def no_conductor(program):
-        raise RuntimeError('the rig never resolves a live Conductor')
     oc_common._mcp_url = oc_view._mcp_url = no_daemon
     oc_client.oc_prompt = no_prompt
-    observer_recovery.resolve_current_conductor = no_conductor
     oc_allocator_agent.STATE_DIR = scratch / 'allocator-agent'
     oc_inbox_agent.STATE_DIR = scratch / 'inbox-agent'
     oc_usage_wake.WAKE_DIR = scratch / 'meter-wake'
     oc_usage_wake._SPAWN = lambda *args, **kwargs: None
-    oc_backend.selected_account = lambda: dict(oc_backend.DEFAULT_ACCOUNT)
     oc_backend._quota_usage = lambda account, now: {'ok': False}
 
 
@@ -551,52 +549,26 @@ def main(argv=None):
     if split is not None:
         split.install()  # before the store's connection exists
     if args.sync:
-        # R2.2: a scratch host's sync mode, through syncer.start_override and the environment form.
-        os.environ['CLAUDE_HOST_SYNC'] = args.sync
-        import importlib.util
-        if importlib.util.find_spec('claude_headless.syncer') is not None:
-            from claude_headless import syncer
-            syncer.start_override(args.sync)
-            if args.boot_id and hasattr(syncer, '_boot_id'):
-                syncer._boot_id = lambda: args.boot_id  # this process only: the imitated power cut is a new boot
-            print(json.dumps({'rig_host': 'sync', 'mode': args.sync, 'boot_id': args.boot_id}), flush=True)
-        else:
-            print(json.dumps({'rig_host': 'sync', 'mode': None, 'why': 'this tree has no syncer'}), flush=True)
-    from claude_headless import reader
+        print(json.dumps({'rig_host': 'sync', 'mode': None, 'why': 'syncer is retired in Destination 2'}), flush=True)
     from claude_headless.host import Host
     from claude_headless.store import Store, private_file
     if split is not None:
         split.instrument_store(Store)
-
-    async def auth():
-        return {'loggedIn': True, 'authMethod': 'claude.ai', 'apiProvider': 'firstParty', 'subscriptionType': 'max'}
 
     agent_env = {key: value for key, value in os.environ.items() if key in ('PATH', 'LANG', 'LC_ALL', 'TMPDIR', 'HOME')}
     agent_env.update(RIG_REPORT_DIR=args.reports, RIG_FRAME_RATE=args.frame_rate, RIG_HOOK_EVERY=args.hook_every,
                      RIG_PERMISSION_EVERY=args.permission_every)
 
     def builder(run_dir, **kwargs):
-        write = kwargs.get('write') or private_file  # R2 leg 9 ([ap:BQKQDF] 139): the host's writer under group sync
+        write = kwargs.get('write') or private_file
         for name in ('settings.json', 'mcp.json', 'prompt.md'):
             write(run_dir / name, b'rig')
         return {'argv': [sys.executable, '-I', '-S', str(HERE / 'agent.py'), '--run-dir', str(run_dir)],
                 'env': dict(agent_env), 'safe': {'rig': True}}
 
-    # Line B's Reader ([ap:BQKQDF] item 36): its fork parent is forked here, before Host(...), exactly as
-    # scripts/claude_host.py serve does, and with it R1's Projector, a second child of the same fork parent
-    # (R1.4, R1.10); a tree without it (K0, today's host) runs with neither.
-    if getattr(reader, 'fork_parent', None) is not None:
-        if args.profile_reader:  # before the fork parent: only the Reader child it forks runs the profile
-            ReaderProfile(args.profile_reader).arm(reader)
-        try:
-            print(json.dumps({'rig_host': 'fork_parent', 'mode': args.reader,
-                              'pid': reader.fork_parent(host_lock_fd=None, mode=args.reader)}), flush=True)
-        except (OSError, RuntimeError) as error:
-            print(json.dumps({'rig_host': 'no_reader', 'error': f'{type(error).__name__}: {error}'}), flush=True)
-    pauses = GcPauses().install()  # after the fork parent: the core's own collections, not its children's
+    pauses = GcPauses().install()
     started = time.monotonic()
-    host = Host(root, socket_path, launch_builder=builder, auth_check=auth,
-                stdio_proof={'ok': True, 'reason': 'rig stand-in agents'})
+    host = Host(root, socket_path, launch_builder=builder)
     if getattr(host, 'health_parts', None) is not None:  # K0's hook; a tree before K0 reports no rig_gc
         host.health_parts.append(lambda: {'rig_gc': pauses.view()})
     if split is not None:

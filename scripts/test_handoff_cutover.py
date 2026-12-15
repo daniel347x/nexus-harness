@@ -4,7 +4,7 @@ Private temporary / in-memory SQLite stores only; zero live-store touches.
 
 Honestly pending integration legs (recorded, never stubbed green):
 - Live `Store.write` post-COMMIT `state.wake` inotify wakeup via `Room.open_state_watch()` (owned by `2c-hooks`).
-- Live Claude/Neon host `start_session` + `I-12` first-generation confirmation & route readback + `stop_session` (owned by Unit 3 `U3-P1`; unit-tested here with injected host replies over real Core `sessions.seat` + `x11_prove_protected_seating`).
+- Live Claude/Neon host `start_session` + `I-12` first-generation confirmation & route readback + `close_session`/`antigravity(operation='close')` (owned by Unit 3 `U3-P1`; unit-tested here with injected host replies over real Core `sessions.seat` + `x11_prove_protected_seating`).
 - Live first-input gate enforcement by the pass loop (owned by Unit 4 `U4-P3`).
 """
 from __future__ import annotations
@@ -95,6 +95,12 @@ def _seed_program_and_conductor(
 ) -> tuple[Store, Room, dict[str, str]]:
     store = Store.memory()
     schema.ensure(store)
+    from engine.login import schema as login_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
     binding_sha = hashlib.sha256(outgoing_binding.encode("utf-8")).hexdigest() if outgoing_binding else None
     gen = 1 if outgoing_engine != "opencode" else None
     boot_id = "boot-out" if outgoing_engine != "opencode" else None
@@ -158,7 +164,7 @@ def _seed_program_and_conductor(
 
 
 class _FakeHost:
-    """In-memory host stub simulating U3-P1 start_session (with I-12 confirmation) and stop_session."""
+    """In-memory host stub simulating U3-P1 launch/close (with I-12 confirmation)."""
 
     def __init__(
         self,
@@ -184,18 +190,18 @@ class _FakeHost:
 
     def call(self, method: str, **params):
         self.calls.append((method, dict(params)))
-        if method == "start_session":
+        if method == "launch" or (method == "antigravity" and params.get("operation") == "launch"):
             pid, pid_start, boot_id = _live_witness() if self.alive else (999999999, 1, "dead-boot-xyz")
             with self.store.write("state") as tx:
                 tx.execute(
                     """INSERT INTO sessions (
                         id, engine, program, parent, role,
                         model, requested_model, generation, pid, pid_start, boot_id, binding_sha256,
-                        seat, holds_seat, covered_seq, started_at, program_kind, run_dir, close_on_done
+                        seat, holds_seat, covered_seq, started_at, program_kind, run_dir, cwd, effort, close_on_done
                     ) VALUES (
                         ?, ?, ?, ?, 'conductor',
                         ?, ?, ?, ?, ?, ?, 'sha-succ',
-                        ?, 0, 0, 200.0, 'program', '/tmp/run-succ', 0
+                        ?, 0, 0, 200.0, 'program', '/tmp/run-succ', ?, ?, 0
                     )""",
                     (
                         self.succ_id,
@@ -203,12 +209,14 @@ class _FakeHost:
                         params["program"],
                         params["parent"],
                         self.confirmed_model,
-                        params["requested_model"],
+                        params["model"],
                         self.generation,
                         pid,
                         pid_start,
                         boot_id,
                         params["seat"],
+                        params.get("cwd") or "/tmp/run-succ/workspace",
+                        params["effort"],
                     ),
                 )
             if self.after_insert is not None:
@@ -218,8 +226,10 @@ class _FakeHost:
                 "generation": self.generation,
                 "route_supported": self.route_supported,
             }
-        if method == "stop_session":
-            return {"stopped": True, "session": params.get("session")}
+        if method == "close_session":
+            return {"stopped": True, "session_id": params.get("session_id"), "generation": params.get("generation")}
+        if method == "antigravity" and params.get("operation") == "close":
+            return {"stopped": True, "session_id": params.get("session_id"), "generation": params.get("generation")}
         raise AssertionError(f"unexpected host method {method!r}")
 
 
@@ -667,8 +677,52 @@ def test_exclusions_turning_not_empty_between_steps_3_and_4_refuses():
         assert exc.value.code == "not_proved"
         assert room.seat("program:[ap:HND001]")["data"]["holder"] == "ses_out_1"
         assert room.session("cc-fliprace", live=False)["data"]["close_requested_at"] is not None
+        assert ("close_session", {"session_id": "cc-fliprace", "generation": 1}) in host.calls
     finally:
         store.close()
+
+
+def test_handoff_close_routes_claude_and_neon_with_closed_generation(monkeypatch):
+    """[ap:A38GSN]: Claude close calls close_session(session_id, generation); Neon calls antigravity(operation='close')."""
+    store_cc, room_cc, env_cc = _seed_program_and_conductor(
+        outgoing_id="cc-out-gen3", outgoing_engine="claude", outgoing_binding="tok-1", exclusions_json="[]",
+    )
+    try:
+        with store_cc.write("state") as tx:
+            tx.execute("UPDATE sessions SET generation = 3 WHERE id = 'cc-out-gen3'")
+        env_cc["CC_CONTEXT_GENERATION"] = "3"
+        host_cc = _FakeHost(store_cc, succ_id="cc-succ-1", engine="claude", confirmed_model="anthropic/claude-opus-5-5")
+        res_cc = oc_handoff.execute_handoff(
+            program="[ap:HND001]", covers="M-10", model="anthropic/claude-opus-5-5", variant="high",
+            no_wait=True, store=store_cc, room=room_cc, host=host_cc, catalog=_CATALOG, env=env_cc,
+        )
+        assert res_cc["ok"] is True
+        assert ("close_session", {"session_id": "cc-out-gen3", "generation": 3}) in host_cc.calls
+    finally:
+        store_cc.close()
+
+    store_ag, room_ag, env_ag = _seed_program_and_conductor(
+        outgoing_id="agy-out-gen4", outgoing_engine="antigravity", outgoing_binding="tok-1", exclusions_json="[]",
+    )
+    try:
+        with store_ag.write("state") as tx:
+            tx.execute("UPDATE sessions SET generation = 4 WHERE id = 'agy-out-gen4'")
+        env_ag["AGY_CONTEXT_GENERATION"] = "4"
+        host_ag = _FakeHost(
+            store_ag, succ_id="agy-succ-1", engine="antigravity",
+            confirmed_model="antigravity/gemini-4-neon", generation=2,
+        )
+        res_ag = oc_handoff.execute_handoff(
+            program="[ap:HND001]", covers="M-10", model="antigravity/gemini-4-neon", variant="xhigh",
+            no_wait=True, store=store_ag, room=room_ag, host=host_ag, catalog=_CATALOG, env=env_ag,
+        )
+        assert res_ag["ok"] is True
+        assert (
+            "antigravity",
+            {"operation": "close", "session_id": "agy-out-gen4", "generation": 4},
+        ) in host_ag.calls
+    finally:
+        store_ag.close()
 
 
 def test_handoff_m1_delivery_watch_reports_passed_without_timer(monkeypatch):

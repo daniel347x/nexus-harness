@@ -1156,8 +1156,10 @@ def build_launch(
     child_env, removed_env_names = sanitize_environment(base_environ)
     if generation is not None:
         child_env["CC_CONTEXT_GENERATION"] = str(generation)
-    from .accounts import selected_account, account_environment
-    account = selected_account() if account is None else dict(account)
+    from .accounts import account_environment
+    if account is None:
+        raise ValueError("build_launch requires an explicit admitted account mapping")
+    account = dict(account)
 
     source = Path(snapshot_source) if snapshot_source is not None else None
     if source is not None and not resume and fork_from is None:

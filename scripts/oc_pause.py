@@ -243,14 +243,15 @@ def check_args(args: argparse.Namespace) -> None:
         args.ref = ref.strip()
 
 
-async def _default_cards_sync(wf: Any, prog_id: str, *, caller: str) -> Any:
-    """Post-commit card-page sync through ProgramCards.sync (lazy import per [ap:4YELP4])."""
+async def _default_cards_sync(wf: Any, prog_id: str, *, caller: str, store: Any = None) -> Any:
+    """Post-commit card-page sync through ProgramCards(store=store).sync (lazy import per [ap:4YELP4])."""
     from program_cards import ProgramCards
 
+    cards = ProgramCards(store=store)
     if wf is None:
         async with oc_seal.client() as live_wf:
-            return await ProgramCards().sync(live_wf, prog_id, caller=caller)
-    return await ProgramCards().sync(wf, prog_id, caller=caller)
+            return await cards.sync(live_wf, prog_id, caller=caller)
+    return await cards.sync(wf, prog_id, caller=caller)
 
 
 # @beacon[
@@ -299,7 +300,7 @@ def show_status(
 #   id=oc_pause@act,
 #   slice_labels=opc-basic,opc-program-core,
 #   kind=ast,
-#   comment=Commit programs(paused_until, pause_why, pause_ref) solely via engine.state.programs.set_pause (I-3 session or attested app:<unit>; row existence is the sole precondition), then refresh the program card page via ProgramCards.sync outside the transaction as a non-fatal named warning with zero root-note reads or writes.,
+#   comment=Commit programs(paused_until, pause_why, pause_ref) solely via engine.state.programs.set_pause (I-3 session or attested app:<unit>; row existence is the sole precondition), then refresh the program card page via ProgramCards(store=active_store).sync outside the transaction as a non-fatal named warning with zero root-note reads or writes.,
 # ]
 async def act(
     args: argparse.Namespace,
@@ -378,18 +379,20 @@ async def act(
             )
         proj = _pause_projection(after["data"])
         reply.data["pause"] = proj
+
+        # Post-commit one-way card-page refresh, strictly outside the store transaction.
+        try:
+            if cards_sync is None:
+                await _default_cards_sync(wf, prog_id, caller=actor_id, store=active_store)
+            else:
+                outcome = cards_sync(wf, prog_id, caller=actor_id)
+                if inspect.isawaitable(outcome):
+                    await outcome
+        except (OSError, RuntimeError, StoreError, Refusal) as err:
+            reply.warn(f"card page sync failed ({type(err).__name__}: {err}); committed pause stands")
     finally:
         if owned:
             active_store.close()
-
-    # Post-commit one-way card-page refresh, strictly outside the store transaction.
-    sync_fn = _default_cards_sync if cards_sync is None else cards_sync
-    try:
-        outcome = sync_fn(wf, prog_id, caller=actor_id)
-        if inspect.isawaitable(outcome):
-            await outcome
-    except (OSError, RuntimeError, StoreError, Refusal) as err:
-        reply.warn(f"card page sync failed ({type(err).__name__}: {err}); committed pause stands")
 
     if clearing:
         return reply.done("cleared", f"Cleared pause on {prog_id} · shows {proj['shows']}")

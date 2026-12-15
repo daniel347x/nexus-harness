@@ -35,10 +35,20 @@ DEFAULT_RETENTION_DAYS: dict[int, int | None] = {
     5: 730,
     6: None,
 }
-TERMINAL_DESK_RUN_STATES = frozenset(("finished", "failed", "withdrawn", "none accepted",
-                                      "abandoned", "imported_orphan"))
+TERMINAL_DESK_RUN_STATES = frozenset(("finished", "superseded"))
 DESK_RUN_SCRATCH_DAYS = 30
 EARLIER_CUT = re.compile(r"·\s*earlier record,\s*cut at -\d+\b", re.I)
+
+
+def _to_ms(value) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+        if num <= 0:
+            return None
+        return int(num) if num >= 100_000_000_000 else int(num * 1000)
+    return None
 
 
 def windows(cfg: dict | None = None) -> dict[int, int | None]:
@@ -133,16 +143,12 @@ def _refresh_level_caches(db, cfg: dict | None, levels: list[int]) -> list[int]:
 #   id=opc-memory@prune_expired,
 #   slice_labels=opc-memory,opc-memory-time,opc-desk-rulings,opc-stores,
 #   kind=ast,
-#   comment=Deletes whole aged-out documents above level 1 across docs, chunks, vec, external FTS5, edges and embedding_docs under the configured per-level retention_days windows (default L2 730d, L3 180d, L5 730d), bumps vec_generation and refreshes pruned levels' vectors/ caches so aged-out rows leave the search cache too. With trim_runs and a configured state_dir it also trims aged terminal Desk run scratch folders (trim_desk_runs) and attaches its counts as desk_runs.,
+#   comment=Deletes whole aged-out documents at levels 2, 3, and 5 (never L1, L4, L6, or claims), bumps vec_generation, refreshes pruned levels' vectors/ caches, and runs PRAGMA incremental_vacuum after a non-empty prune. With trim_runs and a configured state_dir it trims aged terminal Desk run scratch folders through Room.desk_run.,
 # ]
 def prune(db, cfg: dict | None = None, *, now_ms: int | None = None,
           levels: list[int] | None = None, refresh_vectors: bool = True,
-          dry_run: bool = False, desk=None, trim_runs: bool = False) -> dict:
-    """Delete whole aged-out documents above L1 and synchronize pruned vectors/ caches.
-
-    trim_runs also trims aged terminal Desk run scratch folders after the exact
-    live-Desk gate and attaches trim_desk_runs' counts as desk_runs.
-    """
+          dry_run: bool = False, room=None, trim_runs: bool = False) -> dict:
+    """Delete whole aged-out documents above L1 (L2/L3/L5), vacuum non-empty prunes, and sync vectors/."""
     started = time.monotonic()
     now = int(time.time() * 1000) if now_ms is None else int(now_ms)
     table = windows(cfg)
@@ -187,6 +193,7 @@ def prune(db, cfg: dict | None = None, *, now_ms: int | None = None,
         if total_vectors:
             store.bump_vec_generation(db)
         db.commit()
+        db.execute("PRAGMA incremental_vacuum").fetchall()
         if refresh_vectors:
             refreshed = _refresh_level_caches(db, cfg, pruned_levels)
     result = {
@@ -201,7 +208,7 @@ def prune(db, cfg: dict | None = None, *, now_ms: int | None = None,
         "seconds": round(time.monotonic() - started, 3),
     }
     if trim_runs and cfg and cfg.get("state_dir"):
-        result["desk_runs"] = trim_desk_runs(cfg, desk=desk, now_ms=now, dry_run=dry_run)
+        result["desk_runs"] = trim_desk_runs(cfg, room=room, now_ms=now, dry_run=dry_run)
     return result
 
 
@@ -209,21 +216,16 @@ def prune(db, cfg: dict | None = None, *, now_ms: int | None = None,
 #   id=opc-memory@trim_desk_runs,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Removes aged terminal Desk run scratch folders under state_dir/desk/runs after the exact live-Desk gate: one 200-run-id indexed read per short snapshot, then rmtree outside it, using finished_at_ms when set and started_at_ms otherwise (default 30 days, cfg desk_run_scratch_days). Starting, running, recent and unknown folders stay; run.json and receipts_synced are never read, and a dry run removes nothing.,
+#   comment=Removes aged terminal Desk run scratch folders under state_dir/desk/runs using Room.desk_run (Desk v4 finished/superseded states and finished_at/started_at timestamps; zero direct Desk reader). Active, recent, and unknown folders stay.,
 # ]
-def trim_desk_runs(cfg: dict, *, desk=None, now_ms: int | None = None,
+def trim_desk_runs(cfg: dict, *, room=None, now_ms: int | None = None,
                    keep_days: int | None = None, dry_run: bool = False) -> dict:
-    """Delete only aged terminal Desk run scratch folders; every other folder stays.
-
-    The live-Desk gate runs first, so a pre-flip or importing store removes nothing.
-    A caller-injected ``desk`` is never closed here; an owned reader always is.
-    """
+    """Delete only aged terminal Desk run scratch folders via Room.desk_run; every other folder stays."""
     owned = None
-    if desk is None:
-        from engine.desk import Desk
-        desk = owned = Desk.reader(cfg.get("engine_store_path"))
+    if room is None:
+        from engine.room import Room
+        room = owned = Room.open(cfg.get("engine_store_path") if isinstance(cfg, dict) else None)
     try:
-        desk.require_live()
         now = int(time.time() * 1000) if now_ms is None else int(now_ms)
         days = int(cfg.get("desk_run_scratch_days", DESK_RUN_SCRATCH_DAYS) if keep_days is None else keep_days)
         cutoff = now - days * DAY_MS
@@ -232,20 +234,19 @@ def trim_desk_runs(cfg: dict, *, desk=None, now_ms: int | None = None,
                       if runs.is_dir() else [])
         removed: list[str] = []
         kept_active = kept_recent = kept_unknown = 0
-        for start in range(0, len(candidates), 200):
-            page = candidates[start:start + 200]
-            with desk.store.read_snapshot() as snap:
-                marks = ",".join("?" for _ in page)
-                rows = {row["run_id"]: row for row in snap.read(
-                    "SELECT run_id,state,started_at_ms,finished_at_ms FROM desk_runs"
-                    f" WHERE run_id IN ({marks})", [path.name for path in page])}
-            for path in page:
-                row = rows.get(path.name)
-                if row is None:
-                    kept_unknown += 1
-                elif row["state"] not in TERMINAL_DESK_RUN_STATES:
-                    kept_active += 1
-                elif int(row["finished_at_ms"] or row["started_at_ms"]) >= cutoff:
+        for path in candidates:
+            ans = room.desk_run(path.name)
+            if not isinstance(ans, dict) or ans.get("ok") is False or ans.get("error"):
+                err = ans.get("error") if isinstance(ans, dict) else ans
+                raise RuntimeError(f"room_desk_run_failed: {path.name}: {err}")
+            row = ans.get("data")
+            if row is None:
+                kept_unknown += 1
+            elif row.get("state") not in TERMINAL_DESK_RUN_STATES:
+                kept_active += 1
+            else:
+                ts_ms = _to_ms(row.get("finished_at")) or _to_ms(row.get("started_at"))
+                if ts_ms is None or ts_ms >= cutoff:
                     kept_recent += 1
                 else:
                     if not dry_run:
@@ -256,7 +257,151 @@ def trim_desk_runs(cfg: dict, *, desk=None, now_ms: int | None = None,
                 "dry_run": dry_run, "keep_days": days}
     finally:
         if owned is not None:
-            owned.close()
+            owned.store.close()
+
+
+def prune_note_records(cfg: dict | None, *, now_ms: int | None = None,
+                       dry_run: bool = False) -> dict:
+    """Prune note classification/verification JSON records and calls.jsonl strictly by recorded created_at.
+
+    Zero code default: if note_record_retention_days is None or missing, drops nothing.
+    Records lacking a valid created_at timestamp inside their JSON are listed and never deleted.
+    """
+    keep_days = cfg.get("note_record_retention_days") if isinstance(cfg, dict) else None
+    if keep_days is None:
+        return {
+            "dropped": 0,
+            "dropped_files": [],
+            "dropped_call_rows": 0,
+            "unrecorded_time": [],
+            "unrecorded_call_rows": 0,
+            "dry_run": dry_run,
+            "why": "note_record_retention_days not configured",
+        }
+    if isinstance(keep_days, bool) or not isinstance(keep_days, (int, float)) or keep_days <= 0:
+        raise ValueError(
+            f"note_record_retention_days must be a positive number or null, got {keep_days!r}"
+        )
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    cutoff = now - int(keep_days * DAY_MS)
+    state_dir = Path(cfg["state_dir"]).expanduser() if cfg and cfg.get("state_dir") else None
+    dropped_files: list[str] = []
+    unrecorded_time: list[str] = []
+    dropped_call_rows = 0
+    unrecorded_call_rows = 0
+    if state_dir is not None:
+        for folder_name in ("app-note-parts", "app-note-verification"):
+            folder = state_dir / folder_name
+            if not folder.is_dir():
+                continue
+            for path in sorted(folder.iterdir()):
+                if not path.is_file():
+                    continue
+                if path.suffix == ".json":
+                    try:
+                        payload = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError) as exc:
+                        raise RuntimeError(f"note_record_unreadable: {path}: {exc}") from exc
+                    ts_ms = _to_ms(payload.get("created_at")) if isinstance(payload, dict) else None
+                    if ts_ms is None:
+                        unrecorded_time.append(str(path))
+                        continue
+                    if ts_ms < cutoff:
+                        dropped_files.append(str(path))
+                        if not dry_run:
+                            path.unlink()
+                elif path.name == "calls.jsonl":
+                    raw_lines = path.read_text(encoding="utf-8").splitlines()
+                    kept_lines: list[str] = []
+                    file_dropped = 0
+                    for lineno, line in enumerate(raw_lines, start=1):
+                        if not line.strip():
+                            continue
+                        try:
+                            row = json.loads(line)
+                        except ValueError as exc:
+                            raise RuntimeError(f"note_record_unreadable: {path}:{lineno}: {exc}") from exc
+                        ts_ms = _to_ms(row.get("created_at")) if isinstance(row, dict) else None
+                        if ts_ms is None:
+                            unrecorded_call_rows += 1
+                            kept_lines.append(line)
+                            continue
+                        if ts_ms < cutoff:
+                            file_dropped += 1
+                            dropped_call_rows += 1
+                        else:
+                            kept_lines.append(line)
+                    if file_dropped and not dry_run:
+                        tmp = path.with_suffix(".jsonl.tmp")
+                        content = ("\n".join(kept_lines) + "\n") if kept_lines else ""
+                        tmp.write_text(content, encoding="utf-8")
+                        tmp.replace(path)
+    return {
+        "dropped": len(dropped_files) + dropped_call_rows,
+        "dropped_files": dropped_files,
+        "dropped_call_rows": dropped_call_rows,
+        "unrecorded_time": unrecorded_time,
+        "unrecorded_call_rows": unrecorded_call_rows,
+        "dry_run": dry_run,
+        "keep_days": keep_days,
+    }
+
+
+# @beacon[
+#   id=opc-memory@prune_all,
+#   slice_labels=opc-memory,opc-stores,
+#   kind=ast,
+#   comment=Runs unified memory retention for oc.sh mem prune: index retention (L2/L3/L5 only, keeping L1/L4/L6/claims forever), ClaimsStore.prune_runs under claims/run.lock when claims_run_retention_days is set, note classification record pruning by JSON created_at when note_record_retention_days is set, and PRAGMA incremental_vacuum.,
+# ]
+def prune_all(db, cfg: dict, *, room=None, now_ms: int | None = None,
+              dry_run: bool = False) -> dict:
+    """Unified oc.sh mem prune: index (L2/L3/L5), mem_claim_runs under run.lock, and note records."""
+    from memory.claims_store import ClaimsStore
+
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    index_result = prune(db, cfg, now_ms=now, dry_run=dry_run, room=room)
+
+    claims_path_raw = cfg.get("claims_db_path") if isinstance(cfg, dict) else None
+    if claims_path_raw:
+        claims_path = Path(claims_path_raw).expanduser()
+    elif isinstance(cfg, dict) and cfg.get("state_dir"):
+        claims_path = Path(cfg["state_dir"]).expanduser() / "claims.sqlite3"
+    else:
+        claims_path = None
+
+    if claims_path is not None and claims_path.is_file():
+        lock_dir = (
+            Path(cfg["state_dir"]).expanduser() / "claims"
+            if isinstance(cfg, dict) and cfg.get("state_dir")
+            else claims_path.parent / "claims"
+        )
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        with (lock_dir / "run.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with ClaimsStore(claims_path) as cs:
+                claims_result = cs.prune_runs(
+                    keep_days=cfg.get("claims_run_retention_days") if isinstance(cfg, dict) else None,
+                    now_ms=now,
+                    room=room,
+                    dry_run=dry_run,
+                )
+    else:
+        claims_result = {
+            "dropped": 0,
+            "run_ids": [],
+            "kept": 0,
+            "dry_run": dry_run,
+            "why": "claims database absent",
+        }
+
+    note_result = prune_note_records(cfg, now_ms=now, dry_run=dry_run)
+    return {
+        "dry_run": dry_run,
+        "now_ms": now,
+        "index": index_result,
+        "claims_runs": claims_result,
+        "note_records": note_result,
+    }
 
 
 def _find_misfiled_l2(db) -> list[dict]:

@@ -27,9 +27,25 @@ factory = "engine.supervision.hooks:build_f5_fillers"
 interfaces = ["X1", "X2", "X3", "X5", "X6", "X13", "X19", "X20"]
 store_modules = ["supervision"]
 
+[[extension_fillers]]
+piece = "F1"
+factory = "engine.login.fillers:build_fillers"
+interfaces = ["X1", "X3", "X4", "X13", "X15"]
+store_modules = []
+
+[[extension_fillers]]
+piece = "F4"
+factory = "engine.app.fillers:build_f4_fillers"
+interfaces = ["X14"]
+store_modules = []
+
 [[message_key_families]]
 piece = "F5"
 prefixes = ["deadline:", "base-gone:"]
+
+[[message_key_families]]
+piece = "F1"
+prefixes = ["login-expiring:", "signin-age:", "login-config-missing:", "login-recover:", "claude-refusal:"]
 
 [[non_session_actors]]
 id = "job:oc-boom"
@@ -53,7 +69,7 @@ acts = ["own_failure", "notice"]
 id = "job:oc-tripwire"
 kind = "job"
 unit = "oc-tripwire.service"
-acts = ["own_failure", "notice"]
+acts = ["own_failure", "notice", "interrupt_all"]
 
 [[non_session_actors]]
 id = "job:usage-db-build"
@@ -83,7 +99,7 @@ acts = ["own_failure", "scheduled_start", "close"]
 id = "job:oc-mem-claims"
 kind = "job"
 unit = "oc-mem-claims.service"
-acts = ["own_failure", "scheduled_start", "close"]
+acts = ["own_failure", "notice", "scheduled_start", "close"]
 
 # Optimizer declarations and ownership: F4 LOCK [ap:Q3ACVR], §3.14.5 and §3.14.9.
 [[non_session_actors]]
@@ -135,6 +151,24 @@ kind = "job"
 unit = "oc-phone-links.service"
 acts = ["own_failure"]
 
+[[non_session_actors]]
+id = "job:oc-login-watch"
+kind = "job"
+unit = "oc-login-watch.service"
+acts = ["own_failure", "notice", "login_resume", "use_account"]
+
+[[non_session_actors]]
+id = "job:oc-session-recover"
+kind = "job"
+unit = "oc-session-recover.service"
+acts = ["own_failure", "notice", "session_recover"]
+
+[[non_session_actors]]
+id = "job:oc-mem-ingest"
+kind = "job"
+unit = "oc-mem-ingest.service"
+acts = ["own_failure"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
@@ -148,6 +182,44 @@ unit = "oc-phone-links.service"
 owner_unit = "unit9"
 manager = "system"
 class = "continuous_service"
+
+[[units]]
+unit = "oc-login-watch.service"
+owner_unit = "unit3"
+manager = "system"
+class = "timer_job"
+timer = "oc-login-watch.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-upgrade-watch.service"
+owner_unit = "unit3"
+manager = "system"
+class = "timer_job"
+timer = "oc-upgrade-watch.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-base-warm.service"
+owner_unit = "unit3"
+manager = "system"
+class = "timer_job"
+timer = "oc-base-warm.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-payload-proxy.service"
+owner_unit = "unit3"
+manager = "system"
+class = "continuous_service"
+
+[[units]]
+unit = "oc-session-recover.service"
+owner_unit = "unit3"
+manager = "system"
+class = "timer_job"
+timer = "oc-session-recover.timer"
+halt_class = "pause"
 
 [[fields]]
 block = "engine.optimizer.optimizer_passes"
@@ -1085,6 +1157,42 @@ table = "messages"
 column = "body_dropped_at"
 owner_script = "Mail.drop_body (called by job:oc-engine-retention)"
 moment = "in Mail.drop_body BEGIN IMMEDIATE CAS when setting body null on eligible passed/returned row"
+
+[[fields]]
+block = "engine.state.messages"
+field = "door"
+plane = "managed"
+table = "messages"
+column = "door"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: verified App door ('cloudflare_access:*', 'paired:*', or 'loopback') for non-carry app: sends; NULL for non-app senders and carry rows"
+
+[[fields]]
+block = "engine.state.messages"
+field = "original_text"
+plane = "managed"
+table = "messages"
+column = "original_text"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: Dan's original dictation/text exclusively for verified Dan-door non-notice app: sends; NULL otherwise"
+
+[[fields]]
+block = "engine.state.messages"
+field = "reply_segments_json"
+plane = "managed"
+table = "messages"
+column = "reply_segments_json"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: validated JSON array of quote/dan segments exclusively for verified Dan-door non-notice app: sends; NULL otherwise"
+
+[[fields]]
+block = "engine.state.messages"
+field = "author_kind"
+plane = "managed"
+table = "messages"
+column = "author_kind"
+owner_script = "engine.app.fillers.x14_record_door_and_provenance"
+moment = "on X14 phase='record' inside Mail.send: derived strictly from attested (sender, kind, door) ('dan_app', 'app_notice', 'agent', 'job', 'author_not_recorded'); NULL on carry rows"
 
 # --- cutover (2 rows; structural key cutover.id excluded) ---
 
@@ -2559,3 +2667,335 @@ table = "unit_notices"
 column = "observed_at"
 owner_script = "engine.supervision.notices.UnitNotices"
 moment = "recorded as the observing act's epoch timestamp at publication"
+
+# --- sessions D-3 additive core columns (2 rows, STATE_SCHEMA step 3, packet-d2d3-e / [ap:VU743F]) ---
+
+[[fields]]
+block = "engine.state.sessions"
+field = "cwd"
+plane = "managed"
+table = "sessions"
+column = "cwd"
+owner_script = "claude_headless.host; claude_headless.antigravity; C7 transfer"
+moment = "at Claude/Neon session birth inside sessions.start from start act cwd (absolute path; inherited on fork unless overridden; immutable; null on OpenCode; copied 1:1 from host record at C7)"
+
+[[fields]]
+block = "engine.state.sessions"
+field = "effort"
+plane = "managed"
+table = "sessions"
+column = "effort"
+owner_script = "claude_headless.host; claude_headless.antigravity; engine.state.sessions.next_generation; C7 transfer"
+moment = "at Claude/Neon session birth inside sessions.start from validated canonical effort (inherited on fork unless overridden; updated only by explicit operator resume in next_generation; null on OpenCode; copied 1:1 from host record at C7)"
+
+# --- programs F4 additive column (1 row, STATE_SCHEMA step 4, F4 LOCK [ap:Q3ACVR] §3.14.6) ---
+
+[[fields]]
+block = "engine.state.programs"
+field = "export_opt_out"
+plane = "managed"
+table = "programs"
+column = "export_opt_out"
+owner_script = "engine.state.programs.set_export_opt_out; oc_room._program_meta_set"
+moment = "explicitly declared by role:primary or program:[ap:CORE] holder inside Store.write('state') (NULL/0 exportable, 1 excluded from oc.sh export; NULL at birth and C7)"
+
+# --- F1 login module single-owner tables (Design §3.8, Store.write("login")) ---
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "engine"
+plane = "managed"
+table = "login_selection"
+column = "engine"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "singleton primary key ('claude') written inside Store.write('login') on selection commit"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "label"
+plane = "managed"
+table = "login_selection"
+column = "label"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "enrolled Claude login label committed inside Store.write('login')"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "config_dir"
+plane = "managed"
+table = "login_selection"
+column = "config_dir"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "enrolled login directory path or 'default' verified at the selection act"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "identity"
+plane = "managed"
+table = "login_selection"
+column = "identity"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "SHA-256 of casefolded engine-reported email recorded at the selection act"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "scope"
+plane = "managed"
+table = "login_selection"
+column = "scope"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "provider profile account.uuid/organization.uuid scope verified at the selection act"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "version"
+plane = "managed"
+table = "login_selection"
+column = "version"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "monotonic CAS version incremented only on selection change"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "selected_at"
+plane = "managed"
+table = "login_selection"
+column = "selected_at"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "ISO-8601 UTC timestamp of the selection commit"
+
+[[fields]]
+block = "engine.login.login_selection"
+field = "selected_by"
+plane = "managed"
+table = "login_selection"
+column = "selected_by"
+owner_script = "claude_headless.accounts.commit_selection"
+moment = "attested caller identity (role:primary/role:allocator session or job:oc-login-watch or activation/restart)"
+
+[[fields]]
+block = "engine.login.login_signins"
+field = "label"
+plane = "managed"
+table = "login_signins"
+column = "label"
+owner_script = "claude_headless.accounts.record_signin"
+moment = "enrolled Claude login label written at oc.sh claude_accounts login"
+
+[[fields]]
+block = "engine.login.login_signins"
+field = "signed_in_at"
+plane = "managed"
+table = "login_signins"
+column = "signed_in_at"
+owner_script = "claude_headless.accounts.record_signin"
+moment = "ISO-8601 UTC timestamp recorded immediately after interactive browser sign-in succeeds"
+
+[[fields]]
+block = "engine.login.login_signins"
+field = "signed_in_by"
+plane = "managed"
+table = "login_signins"
+column = "signed_in_by"
+owner_script = "claude_headless.accounts.record_signin"
+moment = "actor identity recorded at the interactive login act"
+
+[[fields]]
+block = "engine.login.login_watch_registry"
+field = "id"
+plane = "managed"
+table = "login_watch_registry"
+column = "id"
+owner_script = "oc_login_watch.run_once"
+moment = "singleton primary key (1) written inside Store.write('login') at each login-watch check"
+
+[[fields]]
+block = "engine.login.login_watch_registry"
+field = "status"
+plane = "managed"
+table = "login_watch_registry"
+column = "status"
+owner_script = "oc_login_watch.run_once"
+moment = "'ready' on clean enrollment registry read or 'unknown' with atomic DELETE FROM login_watch_health on read/parse error"
+
+[[fields]]
+block = "engine.login.login_watch_registry"
+field = "checked_at"
+plane = "managed"
+table = "login_watch_registry"
+column = "checked_at"
+owner_script = "oc_login_watch.run_once"
+moment = "ISO-8601 UTC timestamp of the login-watch check"
+
+[[fields]]
+block = "engine.login.login_watch_registry"
+field = "detail"
+plane = "managed"
+table = "login_watch_registry"
+column = "detail"
+owner_script = "oc_login_watch.run_once"
+moment = "error text on status='unknown' or NULL on status='ready'"
+
+[[fields]]
+block = "engine.login.login_watch_health"
+field = "label"
+plane = "managed"
+table = "login_watch_health"
+column = "label"
+owner_script = "oc_login_watch.run_once"
+moment = "enrolled Claude login label written inside Store.write('login') at each clean registry check"
+
+[[fields]]
+block = "engine.login.login_watch_health"
+field = "status"
+plane = "managed"
+table = "login_watch_health"
+column = "status"
+owner_script = "oc_login_watch.run_once"
+moment = "4-state observed check outcome ('ready', 'signed_out', 'expired', 'unknown'); zero problem_started_at"
+
+[[fields]]
+block = "engine.login.login_watch_health"
+field = "checked_at"
+plane = "managed"
+table = "login_watch_health"
+column = "checked_at"
+owner_script = "oc_login_watch.run_once"
+moment = "ISO-8601 UTC timestamp of the per-login check"
+
+[[fields]]
+block = "engine.login.login_watch_health"
+field = "login_expires_at"
+plane = "managed"
+table = "login_watch_health"
+column = "login_expires_at"
+owner_script = "oc_login_watch.run_once"
+moment = "verbatim ISO-8601 loginExpiresAt from claude auth status --json or NULL when absent/unparsable"
+
+[[fields]]
+block = "engine.login.login_watch_health"
+field = "detail"
+plane = "managed"
+table = "login_watch_health"
+column = "detail"
+owner_script = "oc_login_watch.run_once"
+moment = "optional error or summary detail for this per-login watch check"
+
+# --- F4 app_pairings (13 rows; Store module 'app', Design §3.14.2) ---
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "id"
+plane = "managed"
+table = "app_pairings"
+column = "id"
+owner_script = "engine.app.pairings.request_pairing"
+moment = "random pairing identifier generated inside Store.write('app') at pairing request"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "device_label"
+plane = "managed"
+table = "app_pairings"
+column = "device_label"
+owner_script = "engine.app.pairings.request_pairing"
+moment = "non-empty trimmed device label recorded inside Store.write('app') at pairing request"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "state"
+plane = "managed"
+table = "app_pairings"
+column = "state"
+owner_script = "engine.app.pairings.request_pairing; engine.app.pairings.approve_pairing; engine.app.pairings.finish_pairing; engine.app.pairings.revoke_pairing"
+moment = "pairing lifecycle state ('requested', 'approved', 'issued', 'revoked') updated via CAS inside Store.write('app')"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "code_sha256"
+plane = "managed"
+table = "app_pairings"
+column = "code_sha256"
+owner_script = "engine.app.pairings.request_pairing"
+moment = "lowercase 64-hex SHA-256 digest of the one-time pairing code written at request; never returned by Room"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "credential_id"
+plane = "managed"
+table = "app_pairings"
+column = "credential_id"
+owner_script = "engine.app.pairings.finish_pairing"
+moment = "minted credential identifier recorded inside Store.write('app') on approved -> issued CAS"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "credential_sha256"
+plane = "managed"
+table = "app_pairings"
+column = "credential_sha256"
+owner_script = "engine.app.pairings.finish_pairing"
+moment = "lowercase 64-hex SHA-256 digest of the 256-bit device credential secret written on approved -> issued CAS; returned solely by Room.app_pairing_by_credential"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "requested_at"
+plane = "managed"
+table = "app_pairings"
+column = "requested_at"
+owner_script = "engine.app.pairings.request_pairing"
+moment = "epoch timestamp recorded inside Store.write('app') at pairing request"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "requested_door"
+plane = "managed"
+table = "app_pairings"
+column = "requested_door"
+owner_script = "engine.app.pairings.request_pairing"
+moment = "declared App door ('cloudflare_access:*', 'paired:*', or 'loopback') verified at pairing request"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "approved_at"
+plane = "managed"
+table = "app_pairings"
+column = "approved_at"
+owner_script = "engine.app.pairings.approve_pairing"
+moment = "epoch timestamp recorded inside Store.write('app') on Cloudflare-authenticated approval"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "approved_by"
+plane = "managed"
+table = "app_pairings"
+column = "approved_by"
+owner_script = "engine.app.pairings.approve_pairing"
+moment = "verified Cloudflare Access door 1 ('cloudflare_access:<email>') recorded on requested -> approved CAS"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "issued_at"
+plane = "managed"
+table = "app_pairings"
+column = "issued_at"
+owner_script = "engine.app.pairings.finish_pairing"
+moment = "epoch timestamp recorded inside Store.write('app') on approved -> issued CAS"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "revoked_at"
+plane = "managed"
+table = "app_pairings"
+column = "revoked_at"
+owner_script = "engine.app.pairings.revoke_pairing"
+moment = "epoch timestamp recorded inside Store.write('app') on Dan-door revocation"
+
+[[fields]]
+block = "engine.app.app_pairings"
+field = "revoked_by"
+plane = "managed"
+table = "app_pairings"
+column = "revoked_by"
+owner_script = "engine.app.pairings.revoke_pairing"
+moment = "verified Dan door 1 or 2 ('cloudflare_access:*' or 'paired:*') recorded on revocation"

@@ -5,7 +5,7 @@
 every read. A mutation commits in SQLite first and a one-way post-commit mirror publishes the queue page
 (`--page` selects that page), so a mirror failure never rolls a commit back. Run through oc.sh.
 Only --words, --care, --note and --why carry supplied words; every prose flag also takes a
---X-file PATH, or - for stdin, read literally. Automatic lifecycle calls print facts.
+--X-file PATH, or - for stdin, read literally.
 """
 from __future__ import annotations
 
@@ -14,15 +14,13 @@ import asyncio
 import json
 import math
 import re
-import subprocess
 import sys
 import time
-from datetime import datetime, timezone
-from pathlib import Path
+from typing import Any
 
 import yaml
 
-from oc_allocator_compile import care_value, prose_flag
+from oc_allocator_compile import LANGUAGE, care_value, prose_flag
 from oc_posture import QUEUE_PAGE, iso, parse_moment
 
 WorkflowyHTTP = None
@@ -560,108 +558,48 @@ def queue_flags(parser, *, keep=False):
         parser.add_argument("--keep-hold", action="store_true", help="keep the allocator hold across this resume")
 
 
-async def event(program, args=None, **kwargs):
-    """Use a separate client so an overlay failure never invalidates its caller's client.
+def validate_queue_args(args) -> dict[str, Any]:
+    """Validate explicit `--queue-*` / `--keep-hold` flags BEFORE an owning act's first write (R12).
 
-    The typed overlay commits whether or not a client can be opened: the page is a one-way mirror, never the
-    authority, so an unreachable Workflowy costs the mirror and never the queue row.
+    Refuses invalid class (including retired `'ordinary'`), invalid care, empty note/hold, or
+    non-boolean `keep_hold` by ValueError naming the flag and value; synthesizes zero defaults.
     """
-    try:
-        client, wf = None, None
-        try:
-            client = _workflowy_http_cls()()
-            wf = await client.__aenter__()
-        except Exception as error:  # noqa: BLE001 - the mirror is optional; the typed write is not
-            warn(f"{program}: the page mirror is unavailable ({error}); the typed overlay still commits")
-        try:
-            await lifecycle(wf, program, args, **kwargs)
-        finally:
-            if wf is not None:
-                await client.__aexit__(None, None, None)
-    except Exception as error:
-        warn(f"{program}: {error}; lifecycle continues")
+    validated: dict[str, Any] = {}
 
+    raw_class = getattr(args, "queue_class", None)
+    if raw_class is not None:
+        if not isinstance(raw_class, str) or raw_class.strip().lower() not in LANGUAGE["classes"]:
+            allowed = ", ".join(LANGUAGE["classes"])
+            raise ValueError(
+                f"invalid --queue-class {raw_class!r}: must be one of {allowed} ('ordinary' is refused)"
+            )
+        validated["class"] = raw_class.strip().lower()
 
-async def steer_event(program, args, text, *, resumed=False, fact=None):
-    """Explicit queue words or a witnessed resume event; never infer intent from prose."""
-    flags = any(getattr(args, f"queue_{field}", None) is not None for field in ("class", "care", "note", "hold"))
-    if flags or resumed:
-        await event(program, args, resume=resumed, fact=fact)
+    raw_care = getattr(args, "queue_care", None)
+    if raw_care is not None:
+        if not isinstance(raw_care, str) or raw_care.strip().lower() not in LANGUAGE["care"]:
+            allowed = ", ".join(LANGUAGE["care"])
+            raise ValueError(f"invalid --queue-care {raw_care!r}: must be one of {allowed}")
+        validated["care"] = raw_care.strip().lower()
 
+    raw_note = getattr(args, "queue_note", None)
+    if raw_note is not None:
+        if not isinstance(raw_note, str) or not raw_note.strip():
+            raise ValueError(f"invalid --queue-note {raw_note!r}: must be non-empty text")
+        validated["note"] = raw_note.strip()
 
-def card_done(program):
-    """Start the one writer without waiting on it; a card acknowledgement never waits for the overlay."""
-    try:
-        subprocess.Popen(["bash", str(Path(__file__).with_name("oc.sh")), "allocator_queue", "remove", program],
-                         stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr, start_new_session=True)
-        print(f"🎛️ {program}: queued removal, card done, {iso(time.time())}", file=sys.stderr)
-    except Exception as error:
-        warn(f"{program}: card done queue removal was not started: {error}")
+    raw_hold = getattr(args, "queue_hold", None)
+    if raw_hold is not None:
+        if not isinstance(raw_hold, str) or not raw_hold.strip():
+            raise ValueError(f"invalid --queue-hold {raw_hold!r}: must be non-empty text")
+        validated["hold"] = raw_hold.strip()
 
+    keep_hold = getattr(args, "keep_hold", False)
+    if type(keep_hold) is not bool:
+        raise ValueError(f"invalid --keep-hold {keep_hold!r}: must be true or false")
+    validated["keep_hold"] = keep_hold
 
-def _read_entry(program) -> tuple[dict | None, dict | None]:
-    """(the committed entry, its one active hold); a missing or unreadable store is simply an absent overlay."""
-    try:
-        room = _open_room()
-    except Exception:  # noqa: BLE001 - a program that was never queued has no store yet; the writer creates it
-        return None, None
-    try:
-        return _entry_and_hold(room, program)
-    except Exception:  # noqa: BLE001 - an odd overlay never changes a successful lifecycle event
-        return None, None
-    finally:
-        room.store.close()
-
-
-# @beacon[
-#   id=oc-allocator-queue@lifecycle,
-#   slice_labels=opc-allocator-agent,opc-allocator,
-#   kind=ast,
-#   comment=Best-effort lifecycle overlay updates against engine.sqlite3: never auto-creates a queue row when no explicit queue flags were supplied, applies explicit queue flags carrying supplied words, lifts only resume releases on resume (re-dating held_at on keep-hold), and removes entries on seal or quick done. The current entry and its one active hold are read from Room, never a Workflowy note.,
-# ]
-async def lifecycle(wf, program, args=None, *, words=None, ensure=False, resume=False, remove=False,
-                    fact=None, page=QUEUE_PAGE, show_rules=False):
-    """A missing or odd overlay never changes a successful lifecycle event."""
-    try:
-        entry, hold = _read_entry(program)
-        changes = {field: getattr(args, f"queue_{field}", None) for field in ("class", "care", "note", "hold")}
-        changes = {k: v for k, v in changes.items() if v is not None}
-        if remove:
-            changed = await edit(wf, program, page=page, remove=True)
-        else:
-            if changes:
-                if not entry and words:
-                    changes.setdefault("words", words)
-                if "hold" in changes:
-                    changes.update(release="resume", held_at=iso(time.time()))
-                await edit(wf, program, changes, page=page)
-            held_resume = (resume and hold is not None
-                           and hold.get("release_kind") == "resume"
-                           and "hold" not in changes)
-            if held_resume and not getattr(args, "keep_hold", False):
-                if await edit(wf, program, {"hold": False}, page=page, resume_only=True):
-                    print(f"🎛️ {program}: lifted on resume, {iso(time.time())}" + (f", {fact}" if fact else ""))
-            elif held_resume:
-                # Kept: date the hold after the card's resume stamp, so posture's backstop sees no later resume.
-                stamp = datetime.fromtimestamp(time.time(), timezone.utc).isoformat().replace("+00:00", "Z")
-                if await edit(wf, program, {"held_at": stamp}, page=page, resume_only=True):
-                    print(f"🎛️ {program}: kept on resume: held_at re-dated {stamp}" + (f", {fact}" if fact else ""))
-                else:
-                    warn(f"{program}: kept on resume, but held_at was not re-dated; posture may report this hold "
-                         "released")
-            if show_rules and entry:
-                shown = {**entry, "held": hold is not None,
-                         "release": (hold or {}).get("release_kind"),
-                         "hold": (hold or {}).get("reason_text")}
-                print(f"🎛️ {program}: {json.dumps(shown, ensure_ascii=False, default=str)}")
-                command = "lift" if hold is not None else "set"
-                option = "--why-file -" if hold is not None else "--note-file -"
-                print(f'  Change it: oc.sh allocator_queue {command} "{program}" {option} <<\'EOF\'   '
-                      "# the literal words, then EOF alone on its own line")
-        if remove and fact and changed:
-            print(f"🎛️ {program}: {fact}, {iso(time.time())}")
-    except Exception as error:
-        warn(f"{program}: {error}; lifecycle continues")
+    return validated
 
 
 # ----------------------------------------------------------------------------- output

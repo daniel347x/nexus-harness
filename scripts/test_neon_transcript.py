@@ -1,5 +1,9 @@
 """Disjoint unit tests for scripts/agy_records.py using tmp_path fixtures only.
 
+Verifies packet-u3u9-seam ([ap:I2S0OX] + veto note 2): live retained tool bodies are read
+exclusively through Unit 3's agy_result_codec.retained_body(run_dir, tool_call_id) keyed
+strictly by the row's typed tool_call_id (never a regex on [result-...]).
+
 Note: usage_db_neon ledger tests (::test_usage_db_neon_counts_from_planner_and_checkpoint_rows
 and ::test_no_host_db_or_scalar_cache) belong to checkpoint 9d once usage_db_neon rewires
 onto agy_records.
@@ -114,19 +118,22 @@ def _make_btrd_v1_frames(
     return frames
 
 
-def _write_retained(root: Path, rid: str, raw: bytes, *, manifest_override: dict | None = None) -> Path:
-    folder = root / "results" / rid
-    folder.mkdir(parents=True, exist_ok=True)
-    manifest = {
-        "result_id": rid,
-        "source_bytes": len(raw),
-        "source_sha256": hashlib.sha256(raw).hexdigest(),
-    }
-    if manifest_override is not None:
-        manifest.update(manifest_override)
-    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    (folder / "original.bin").write_bytes(raw)
-    return folder
+def _stub_retained_body(monkeypatch, mapping: dict[tuple[Path, str], bytes | Exception | None]):
+    """Bind a test double onto the real claude_headless.agy_result_codec module (no fake sys.modules)."""
+    from claude_headless import agy_result_codec
+
+    calls: list[tuple[Path, str]] = []
+
+    def _retained_body(run_dir: Path | str, tool_call_id: str) -> bytes | None:
+        key = (Path(run_dir), tool_call_id)
+        calls.append(key)
+        val = mapping.get(key)
+        if isinstance(val, Exception):
+            raise val
+        return val
+
+    monkeypatch.setattr(agy_result_codec, "retained_body", _retained_body, raising=False)
+    return calls
 
 
 def test_neon_conversation_from_reported_transcript_full(tmp_path: Path) -> None:
@@ -276,6 +283,7 @@ def test_agy_records_exact_path_no_glob_no_env_no_room(tmp_path: Path) -> None:
 
     stdlib = sys.stdlib_module_names
     imported_roots: set[str] = set()
+    imported_from: list[tuple[str, tuple[str, ...]]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -283,6 +291,7 @@ def test_agy_records_exact_path_no_glob_no_env_no_room(tmp_path: Path) -> None:
         elif isinstance(node, ast.ImportFrom):
             assert node.level == 0 and node.module
             imported_roots.add(node.module.split(".")[0])
+            imported_from.append((node.module, tuple(alias.name for alias in node.names)))
         elif isinstance(node, ast.ExceptHandler):
             assert node.type is not None, "bare except is forbidden"
             if isinstance(node.type, ast.Name):
@@ -293,7 +302,9 @@ def test_agy_records_exact_path_no_glob_no_env_no_room(tmp_path: Path) -> None:
             for kw in node.keywords:
                 assert kw.arg != "timeout"
 
-    assert imported_roots <= stdlib
+    assert imported_roots <= (stdlib | {"claude_headless"})
+    non_stdlib_from = [(mod, names) for mod, names in imported_from if mod.split(".")[0] not in stdlib]
+    assert non_stdlib_from == [("claude_headless", ("agy_result_codec",))]
     assert "sqlite3" not in imported_roots
     for forbidden in (
         "Room",
@@ -306,6 +317,11 @@ def test_agy_records_exact_path_no_glob_no_env_no_room(tmp_path: Path) -> None:
         "native-acp",
         "read_synthetic_steps",
         "record" + "_kind",
+        "manifest.json",
+        "original.bin",
+        "queue.json",
+        "_parse_manifest",
+        "_read_retained_manifest",
     ):
         assert forbidden not in source
 
@@ -501,15 +517,23 @@ def test_neon_precutover_chunked_result_completes_earlier_item(tmp_path: Path) -
     assert err_dup.code == "integrity_mismatch"
 
 
-def test_retained_original_through_unit3_interface(tmp_path: Path) -> None:
-    """Verify locked packet-u9n:108 results/<rid>/{manifest.json, original.bin} contract.
-
-    Note: Unit 3 packet-u3i:127's post-rewrite run_dir/retained/ display interface
-    awaits Conductor reconciliation and is never guessed here.
-    """
+def test_retained_original_through_unit3_interface(tmp_path: Path, monkeypatch) -> None:
+    """Verify seam LOCK [ap:I2S0OX] + veto note 2: Unit 3's agy_result_codec.retained_body(run_dir, tool_call_id)."""
     rid = "result-aaaaaaaa-1111-2222-3333-444444444444"
     original_text = "Full retained tool output with unicode ✓\nLine 2.\n"
     original_bytes = original_text.encode("utf-8")
+    run_ok = tmp_path / "run_ok"
+    run_bad_utf8 = tmp_path / "run_bad_utf8"
+    run_err = tmp_path / "run_err"
+
+    calls = _stub_retained_body(
+        monkeypatch,
+        {
+            (run_ok, "call-ret"): original_bytes,
+            (run_bad_utf8, "call-ret"): b"\xff\xfe\xfd",
+            (run_err, "call-ret"): PermissionError("denied"),
+        },
+    )
 
     path = _write_jsonl(
         tmp_path / "retained_only.jsonl",
@@ -525,115 +549,92 @@ def test_retained_original_through_unit3_interface(tmp_path: Path) -> None:
         ],
     )
 
-    retained_ok = tmp_path / "run_ok"
-    _write_retained(retained_ok, rid, original_bytes)
     conv = ar.read_conversation(
         path,
         engine_session_id=NATIVE_UUID,
         host_session_id=HOST_SID,
-        retained=retained_ok,
+        retained=run_ok,
     )
     body = conv["rows"][0]["_tool_bodies"][0]
     assert body["output"] == original_text
     assert body["outputSource"] == "retained-original"
+    assert conv["rows"][0]["calls"][0]["outputBytes"] == len(original_bytes)
     assert body["preview"] is None
+    assert calls == [(run_ok, "call-ret")]
 
-    # 1. Manifest result_id mismatch -> AgyIntegrityError.
-    retained_bad_id = tmp_path / "run_bad_id"
-    _write_retained(retained_bad_id, rid, original_bytes, manifest_override={"result_id": "result-other"})
-    err_id = _expect_error(
-        ar.AgyIntegrityError,
-        ar.read_conversation,
-        path,
-        engine_session_id=NATIVE_UUID,
-        host_session_id=HOST_SID,
-        retained=retained_bad_id,
-    )
-    assert err_id.code == "integrity_mismatch"
-
-    # 2. Byte-length mismatch -> AgyIntegrityError.
-    retained_bad_len = tmp_path / "run_bad_len"
-    _write_retained(retained_bad_len, rid, original_bytes, manifest_override={"source_bytes": len(original_bytes) + 1})
-    _expect_error(
-        ar.AgyIntegrityError,
-        ar.read_conversation,
-        path,
-        engine_session_id=NATIVE_UUID,
-        host_session_id=HOST_SID,
-        retained=retained_bad_len,
-    )
-
-    # 3. SHA-256 mismatch -> AgyIntegrityError.
-    retained_bad_sha = tmp_path / "run_bad_sha"
-    _write_retained(retained_bad_sha, rid, original_bytes, manifest_override={"source_sha256": "0" * 64})
-    _expect_error(
-        ar.AgyIntegrityError,
-        ar.read_conversation,
-        path,
-        engine_session_id=NATIVE_UUID,
-        host_session_id=HOST_SID,
-        retained=retained_bad_sha,
-    )
-
-    # 4. Invalid UTF-8 original.bin -> AgyIntegrityError.
-    retained_bad_utf8 = tmp_path / "run_bad_utf8"
-    _write_retained(retained_bad_utf8, rid, b"\xff\xfe\xfd")
-    _expect_error(
-        ar.AgyIntegrityError,
-        ar.read_conversation,
-        path,
-        engine_session_id=NATIVE_UUID,
-        host_session_id=HOST_SID,
-        retained=retained_bad_utf8,
-    )
-
-    # 5. Half-missing retained entry (manifest without original.bin) -> AgyIntegrityError.
-    retained_half = tmp_path / "run_half"
-    folder_half = retained_half / "results" / rid
-    folder_half.mkdir(parents=True)
-    (folder_half / "manifest.json").write_text(
-        json.dumps({"result_id": rid, "source_bytes": 1, "source_sha256": "a" * 64}),
-        encoding="utf-8",
-    )
-    _expect_error(
-        ar.AgyIntegrityError,
-        ar.read_conversation,
-        path,
-        engine_session_id=NATIVE_UUID,
-        host_session_id=HOST_SID,
-        retained=retained_half,
-    )
-
-    # 6. Complete transcript chunks disagreeing with retained manifest -> AgyIntegrityError.
-    frames = _make_btrd_v2_frames(
-        native=NATIVE_UUID,
-        call_id="call-ret",
-        result_id=rid,
-        tool_name="mcp_workflowy_node",
-        chunks=["Different chunk text\n"],
-    )
-    chunk_vs_manifest = _write_jsonl(
-        tmp_path / "chunk_vs_manifest.jsonl",
+    # Pure u3i row (no [result-...] pointer text at all): still resolved by typed tool_call_id.
+    no_ptr_path = _write_jsonl(
+        tmp_path / "retained_no_ptr.jsonl",
         [
-            {"step_index": 0, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": f"[{rid}] preview"},
-            {"step_index": 1, "type": "USER_INPUT", "source": "SYSTEM_SDK", "status": "DONE", "content": frames[0]},
+            {
+                "step_index": 0,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_call_id": "call-ret",
+                "content": "trimmed preview without pointer",
+            }
         ],
     )
-    _expect_error(
-        ar.AgyIntegrityError,
-        ar.read_conversation,
-        chunk_vs_manifest,
+    conv_no_ptr = ar.read_conversation(
+        no_ptr_path,
         engine_session_id=NATIVE_UUID,
         host_session_id=HOST_SID,
-        retained=retained_ok,
+        retained=run_ok,
+    )
+    assert conv_no_ptr["rows"][0]["_tool_bodies"][0]["output"] == original_text
+    assert conv_no_ptr["rows"][0]["_tool_bodies"][0]["outputSource"] == "retained-original"
+
+    # Invalid UTF-8 bytes returned by retained_body -> AgyIntegrityError.
+    err_utf8 = _expect_error(
+        ar.AgyIntegrityError,
+        ar.read_conversation,
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=run_bad_utf8,
+    )
+    assert err_utf8.code == "integrity_mismatch"
+
+    # Any non-missing error from retained_body propagates visibly by name (never swallowed).
+    _expect_error(
+        PermissionError,
+        ar.read_conversation,
+        path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=run_err,
     )
 
+    # Veto note 2: a row with [result-...] text and NO typed tool_call_id NEVER calls retained_body.
+    calls.clear()
+    untyped_path = _write_jsonl(
+        tmp_path / "untyped_pointer.jsonl",
+        [
+            {
+                "step_index": 0,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "content": f"[{rid}] retained preview without typed call id",
+            }
+        ],
+    )
+    conv_untyped = ar.read_conversation(
+        untyped_path,
+        engine_session_id=NATIVE_UUID,
+        host_session_id=HOST_SID,
+        retained=run_ok,
+    )
+    assert calls == []
+    assert conv_untyped["rows"][0]["_tool_bodies"][0]["output"] == "tool output not known"
+    assert conv_untyped["rows"][0]["_tool_bodies"][0]["previewLabel"] == "preview"
 
-def test_tool_output_not_known_only_when_absent_everywhere(tmp_path: Path) -> None:
+
+def test_tool_output_not_known_only_when_absent_everywhere(tmp_path: Path, monkeypatch) -> None:
     rid = "result-bbbbbbbb-1111-2222-3333-444444444444"
     preview_text = f"[{rid}] truncated preview from native step"
 
-    # Absent from both transcript chunks and retained -> 'tool output not known' beside labelled 'preview'.
     absent_path = _write_jsonl(
         tmp_path / "absent.jsonl",
         [
@@ -663,7 +664,6 @@ def test_tool_output_not_known_only_when_absent_everywhere(tmp_path: Path) -> No
     assert row["calls"][0]["preview"] == preview_text
     assert row["calls"][0]["previewLabel"] == "preview"
 
-    # Partial chunks (1 of 2) with no retained original also read 'tool output not known' beside 'preview'.
     frames = _make_btrd_v2_frames(
         native=NATIVE_UUID,
         call_id="call-abs",
@@ -674,28 +674,42 @@ def test_tool_output_not_known_only_when_absent_everywhere(tmp_path: Path) -> No
     partial_path = _write_jsonl(
         tmp_path / "partial_chunks.jsonl",
         [
-            {"step_index": 0, "type": "GENERIC", "source": "MODEL", "status": "DONE", "content": preview_text},
+            {
+                "step_index": 0,
+                "type": "GENERIC",
+                "source": "MODEL",
+                "status": "DONE",
+                "tool_call_id": "call-abs",
+                "content": preview_text,
+            },
             {"step_index": 1, "type": "USER_INPUT", "source": "SYSTEM_SDK", "status": "DONE", "content": frames[0]},
         ],
     )
+    empty_retained = tmp_path / "empty_retained"
+    has_retained = tmp_path / "has_retained"
+    _stub_retained_body(
+        monkeypatch,
+        {
+            (empty_retained, "call-abs"): None,
+            (has_retained, "call-abs"): b"part-1part-2",
+        },
+    )
+
     conv_partial = ar.read_conversation(
         partial_path,
         engine_session_id=NATIVE_UUID,
         host_session_id=HOST_SID,
-        retained=tmp_path / "empty_retained",
+        retained=empty_retained,
     )
     assert conv_partial["rows"][0]["_tool_bodies"][0]["output"] == "tool output not known"
     assert conv_partial["rows"][0]["_tool_bodies"][0]["preview"] == preview_text
     assert conv_partial["rows"][0]["_tool_bodies"][0]["previewLabel"] == "preview"
 
-    # Once retained original is supplied, it returns the verified text instead of 'tool output not known'.
-    retained_dir = tmp_path / "has_retained"
-    _write_retained(retained_dir, rid, b"part-1part-2")
     conv_present = ar.read_conversation(
         partial_path,
         engine_session_id=NATIVE_UUID,
         host_session_id=HOST_SID,
-        retained=retained_dir,
+        retained=has_retained,
     )
     assert conv_present["rows"][0]["_tool_bodies"][0]["output"] == "part-1part-2"
     assert conv_present["rows"][0]["_tool_bodies"][0]["outputSource"] == "retained-original"

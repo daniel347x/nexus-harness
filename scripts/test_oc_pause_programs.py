@@ -445,6 +445,63 @@ def test_why_and_ref_stored_and_cleared(tmp_path: Path) -> None:
         store.close()
 
 
+def test_pause_explicit_db_syncs_only_selected_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """WO-2: default cards_sync=None forwards explicit --db store into ProgramCards(store=active_store), leaving default untouched."""
+    from engine.prog import cards as cards_schema, reports as reports_schema
+
+    default_dir = tmp_path / "default_engine"
+    explicit_dir = tmp_path / "explicit_engine"
+    default_dir.mkdir()
+    explicit_dir.mkdir()
+    monkeypatch.setenv("OC_ENGINE_DIR", str(default_dir))
+
+    db_a = explicit_dir / "engine.sqlite3"
+    db_b = default_dir / "engine.sqlite3"
+
+    for db_file, card_ap, purpose in (
+        (db_a, "[ap:PAGEA1]", "Explicit store A card"),
+        (db_b, "[ap:PAGEB1]", "Default store B card"),
+    ):
+        st = Store.open(db_file)
+        try:
+            state_schema.ensure(st)
+            cards_schema.ensure(st)
+            reports_schema.ensure(st)
+            _seed_program(st, PROG)
+            env = _seed_session(st, "ses_pause_db")
+            cards_schema.CardsStore(st).upsert_card(PROG, card_ap=card_ap, purpose_text=purpose)
+        finally:
+            st.close()
+
+    wf = _RecordingWorkflowy()
+    buf = io.StringIO()
+    rc = asyncio.run(
+        oc_pause.run(
+            _ns(forever=True, why="pause in store A only", ref=REF, db=str(db_a)),
+            env=env,
+            wf=wf,
+            out=buf,
+        )
+    )
+    data = json.loads(buf.getvalue())
+    assert rc == 0
+    assert data["ok"] is True
+    assert data["warnings"] == []
+
+    edit_calls = [params for _f, verb, params in wf.calls if verb == "edit"]
+    assert len(edit_calls) == 1
+    assert edit_calls[0]["node_handle"] == "[ap:PAGEA1]"
+    assert "Explicit store A card" in edit_calls[0]["note"]
+    assert "pause in store A only" in edit_calls[0]["note"]
+    assert "Default store B card" not in edit_calls[0]["note"]
+
+    with Store.reader(db_a) as reader_a, Store.reader(db_b) as reader_b:
+        row_a = reader_a.read("SELECT paused_until, pause_why FROM programs WHERE id = ?", (PROG,))[0]
+        row_b = reader_b.read("SELECT paused_until, pause_why FROM programs WHERE id = ?", (PROG,))[0]
+    assert (row_a["paused_until"], row_a["pause_why"]) == ("forever", "pause in store A only")
+    assert (row_b["paused_until"], row_b["pause_why"]) == (None, None)
+
+
 def test_by_via_undo_refused_as_usage() -> None:
     """Real parser() rejects retired --by, --via, --undo — named expected-red owned by Unit 9 (oc_common -> oc_claude_view -> engine.meta)."""
     ap = oc_pause.parser()

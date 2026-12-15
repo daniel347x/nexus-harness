@@ -183,19 +183,17 @@ def test_levels_kinds_limit_newest_first(db, cfg, monkeypatch):
     assert db.execute("SELECT count(*) FROM vec").fetchone()[0] == 3
 
 
-def http_client(opener, delays=None):
+def http_client(opener):
     return embed.HostedClient({}, key_getter=lambda integration: (
-        SENTINEL, {"binding": "OpenCode active credential · fixture"}), opener=opener,
-        sleep=(delays.append if delays is not None else lambda _: None))
+        SENTINEL, {"binding": "OpenCode active credential · fixture"}), opener=opener)
 
 
 def test_hosted_request_key_and_usage():
     captured = []
     @contextmanager
-    def opener(req, timeout):
+    def opener(req):
         captured.append(json.loads(req.data))
         assert req.get_header("Authorization") == "Bearer " + SENTINEL
-        assert timeout == 60
         yield io.BytesIO(json.dumps({"data": [{"embedding": deterministic("a")}],
                                     "usage": {"prompt_tokens": 37, "cost": 0.0012}}).encode())
     matrix, usage = http_client(opener).embed([["a"]])
@@ -204,17 +202,18 @@ def test_hosted_request_key_and_usage():
     assert not usage["tokens_estimated"] and not usage["dollars_estimated"]
 
 
-def test_retries_then_pending_and_no_key_anywhere(db, cfg, monkeypatch, capsys):
+def test_http_429_fails_once_and_leaves_the_request_pending(db, cfg, monkeypatch, capsys):
     add(db)
-    delays = []
-    def fail(req, timeout):
+    attempts = []
+    def fail(req):
+        attempts.append(req)
         raise HTTPError(embed.URL, 429, SENTINEL, {}, io.BytesIO(SENTINEL.encode()))
-    client = http_client(fail, delays)
+    client = http_client(fail)
     with pytest.raises(embed.EmbeddingError) as caught:
         client.embed([["a"]])
     assert str(caught.value) == "429" and SENTINEL not in str(caught.value)
-    assert delays == [5, 20, 60]
-    # Let the synthetic probe through, then exhaust the real request retries.
+    assert len(attempts) == 1  # no sleep-retry loop: the scheduled ingest tick retries
+    # Let the synthetic probe through, then fail the single real request.
     fake = FakeClient()
     call_original = client.embed
     class ProbeThenFail(FakeClient):
@@ -234,19 +233,20 @@ def test_retries_then_pending_and_no_key_anywhere(db, cfg, monkeypatch, capsys):
 
 @pytest.mark.parametrize("status", [400, 500, 503])
 def test_http_errors_are_sanitized_and_input_400_detected(status):
-    delays = []
-    def fail(req, timeout):
+    attempts = []
+    def fail(req):
+        attempts.append(req)
         raise HTTPError(embed.URL, status, SENTINEL, {}, io.BytesIO(
             json.dumps({"error": {"code": "invalid_input", "param": "input", "message": SENTINEL}}).encode()))
     with pytest.raises(embed.EmbeddingError) as caught:
-        http_client(fail, delays).embed([["a"]])
+        http_client(fail).embed([["a"]])
     assert str(caught.value) == str(status)
     assert caught.value.input_rejected == (status == 400)
-    assert delays == ([] if status == 400 else [5, 20, 60])
+    assert len(attempts) == 1
 
 
 def test_token_limit_error_is_classified_without_exposing_provider_body():
-    def fail(req, timeout):
+    def fail(req):
         raise HTTPError(embed.URL, 400, SENTINEL, {}, io.BytesIO(
             json.dumps({"error": {"code": "context_length_exceeded", "message": SENTINEL}}).encode()))
     with pytest.raises(embed.EmbeddingError) as caught:
@@ -254,7 +254,7 @@ def test_token_limit_error_is_classified_without_exposing_provider_body():
     assert caught.value.request_too_large and not caught.value.input_rejected
     assert str(caught.value) == "400" and SENTINEL not in str(caught.value)
     # Prose alone without a structured error.code/param never sets input_rejected or request_too_large.
-    def prose_only(req, timeout):
+    def prose_only(req):
         raise HTTPError(embed.URL, 400, SENTINEL, {}, io.BytesIO(
             json.dumps({"error": {"message": "maximum input token count exceeded"}}).encode()))
     with pytest.raises(embed.EmbeddingError) as plain:
@@ -396,13 +396,11 @@ def test_missing_numpy_and_empty_vectors_never_call_provider(db, cfg, monkeypatc
 def test_query_failure_keyword_only_footer_contains_no_key(db, cfg, monkeypatch, capsys, status):
     rows = add(db)
     put(db, rows[1]["chunk_id"])
-    def fail(req, timeout):
+    def fail(req):
         if status:
             raise HTTPError(embed.URL, status, SENTINEL, {}, io.BytesIO(SENTINEL.encode()))
         raise RuntimeError(SENTINEL)
     client = http_client(fail)
-    delays = []
-    client.sleep = delays.append
     original = embed.make_client
     monkeypatch.setattr(embed, "make_client", lambda cfg, provider=None: (
         client if provider != "local" else original(cfg, "local")))
@@ -412,7 +410,6 @@ def test_query_failure_keyword_only_footer_contains_no_key(db, cfg, monkeypatch,
     assert str(status or "RuntimeError") in answer["footer"]["meaning_reason"]
     assert SENTINEL not in text + wire + str(list(db.execute("SELECT * FROM index_manifest")))
     assert SENTINEL not in capsys.readouterr().out
-    assert delays == []  # One hosted query call, not document-fill retry delays.
 
 
 def test_no_key_search_survives(db, cfg, monkeypatch):

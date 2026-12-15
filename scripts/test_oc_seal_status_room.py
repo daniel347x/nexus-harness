@@ -1,4 +1,4 @@
-"""Unit 7 checkpoint 7c+7d tests for U7-P7 Room-only oc_seal_status and CH-P-16 archive provenance."""
+"""Unit 7 tests for U7-P7 Room-only oc_seal_status and cache-only read_root."""
 from __future__ import annotations
 
 import asyncio
@@ -186,6 +186,7 @@ def test_no_session_star_counts_or_root_cache() -> None:
         "status_word",
         "marked_quick",
         "_typed_pause_probe",
+        "_extract_archive_provenance",
         "oc_seal_ledger",
     )
     for name in deleted_names:
@@ -197,9 +198,16 @@ def test_no_session_star_counts_or_root_cache() -> None:
     assert "root_cache" not in sig.parameters
 
 
-def test_read_root_preserves_ch_p_16_archive_provenance_and_fails_closed() -> None:
+def test_read_root_reports_archived_flag_without_ch_p_16_provenance() -> None:
+    removed_keys = (
+        "archive_file",
+        "archive_root",
+        "archive_handle",
+        "archive_uuid",
+        "archive_verification_error",
+    )
     wf = FakeWorkflowy({
-        # Standalone archived root (uuid == archive_root).
+        # Standalone archived disclosure.
         "[ap:ARCH01]": {
             "success": True,
             "root": {"id": "uuid-arch-1", "name": "Standalone", "note": "", "parent_id": "p0"},
@@ -212,29 +220,10 @@ def test_read_root_preserves_ch_p_16_archive_provenance_and_fails_closed() -> No
                 }
             ],
         },
-        # Nested archived root (uuid != archive_root).
-        "[ap:NEST01]": {
+        # Archived disclosure flagged via archive_warning alone (no CH-P-16 archive_verification_error).
+        "[ap:ARCH02]": {
             "success": True,
-            "root": {"id": "uuid-nest-1", "name": "Nested", "note": "", "parent_id": "uuid-block-1"},
-            "archived": [
-                {
-                    "handle": "[ap:NEST01]",
-                    "uuid": "uuid-nest-1",
-                    "archive_file": "E:\\Library\\workflowy\\block.json",
-                    "archive_root": "uuid-block-1",
-                }
-            ],
-        },
-        # Flagged archived without non-empty archive_file -> fail closed!
-        "[ap:BAD001]": {
-            "success": True,
-            "root": {"id": "uuid-bad-1", "name": "Bad", "note": "", "parent_id": None},
-            "archived": [{"handle": "[ap:BAD001]", "uuid": "uuid-bad-1", "archive_file": ""}],
-        },
-        # Flagged archive_warning only with no archived disclosure entry -> fail closed!
-        "[ap:BAD002]": {
-            "success": True,
-            "root": {"id": "uuid-bad-2", "name": "Bad2", "note": "", "parent_id": None},
+            "root": {"id": "uuid-arch-2", "name": "WarnOnly", "note": "", "parent_id": None},
             "archive_warning": "archived read-only",
         },
         # Live root.
@@ -242,33 +231,41 @@ def test_read_root_preserves_ch_p_16_archive_provenance_and_fails_closed() -> No
             "success": True,
             "root": {"id": "uuid-live-1", "name": "Live", "note": "hi", "parent_id": "p0"},
         },
+        # Transient error.
+        "[ap:TRAN01]": {
+            "success": False,
+            "error": {"code": "operation_failed", "message": "temporary daemon error"},
+        },
     })
 
     standalone = run(S.read_root(wf, "[ap:ARCH01]"))
     assert standalone["error"] is None
     assert standalone["archived"] is True
-    assert standalone["archive_file"] == "E:\\Library\\workflowy\\standalone.json"
-    assert standalone["archive_root"] == "uuid-arch-1"
-    assert standalone["archive_handle"] == "[ap:ARCH01]"
-    assert standalone["archive_uuid"] == "uuid-arch-1"
+    assert standalone["id"] == "uuid-arch-1"
+    for key in removed_keys:
+        assert key not in standalone
 
-    nested = run(S.read_root(wf, "[ap:NEST01]"))
-    assert nested["error"] is None
-    assert nested["archived"] is True
-    assert nested["archive_file"] == "E:\\Library\\workflowy\\block.json"
-    assert nested["archive_root"] == "uuid-block-1"
-    assert nested["archive_handle"] == "[ap:NEST01]"
-    assert nested["archive_uuid"] == "uuid-nest-1"
-
-    bad1 = run(S.read_root(wf, "[ap:BAD001]"))
-    assert bad1["error"] == "archive_verification_error"
-    assert bad1["archived"] is None
-
-    bad2 = run(S.read_root(wf, "[ap:BAD002]"))
-    assert bad2["error"] == "archive_verification_error"
-    assert bad2["archived"] is None
+    warn_only = run(S.read_root(wf, "[ap:ARCH02]"))
+    assert warn_only["error"] is None
+    assert warn_only["archived"] is True
+    assert warn_only["id"] == "uuid-arch-2"
+    for key in removed_keys:
+        assert key not in warn_only
 
     live = run(S.read_root(wf, "[ap:LIVE01]"))
     assert live["error"] is None
     assert live["archived"] is False
-    assert live["archive_file"] is None
+    for key in removed_keys:
+        assert key not in live
+
+    missing = run(S.read_root(wf, "[ap:MISS01]"))
+    assert missing["error"] == "unreadable"
+    assert missing["archived"] is None
+    for key in removed_keys:
+        assert key not in missing
+
+    transient = run(S.read_root(wf, "[ap:TRAN01]"))
+    assert transient["error"] == "transient"
+    assert transient["archived"] is None
+    for key in removed_keys:
+        assert key not in transient

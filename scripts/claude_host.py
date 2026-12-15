@@ -18,11 +18,12 @@ from claude_headless.client import Client
 from claude_headless.errors import coded
 from claude_headless.host import Host, SOCKET_PATH, STATE_ROOT
 
-# Packet line 103 operator allowlist (excluding interrupt_all [3l] and quota [F1, not built]).
+# Packet line 103 operator allowlist (includes peer-attested interrupt_all; quota stays absent per F1 §3.7).
 ALLOWED_CALL_METHODS: frozenset[str] = frozenset(
     {
         "health",
         "interrupt",
+        "interrupt_all",
         "apply_effort",
         "apply_flag_settings",
         "get_settings",
@@ -47,7 +48,7 @@ ALLOWED_NEON_CALL_OPERATIONS: frozenset[str] = frozenset(
 #   id=opc@cmd_call,
 #   slice_labels=opc-host-core,
 #   kind=ast,
-#   comment=Route-coverage allowlist for claude_host.py call: forwards packet-L103 operator verbs (excluding interrupt_all and quota) and refuses launch, resume, send, close_session, sync_switch, and Neon launch/fork/resume/load/send/close by name with direct_route_refused.,
+#   comment=Route-coverage allowlist for claude_host.py call: forwards packet-L103 operator verbs (including peer-attested interrupt_all, excluding cut quota) and refuses launch, resume, send, close_session, sync_switch, and Neon launch/fork/resume/load/send/close by name with direct_route_refused.,
 # ]
 def cmd_call(
     method: str,

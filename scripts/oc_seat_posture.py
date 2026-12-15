@@ -525,6 +525,53 @@ def _select_ladder_row(
     raise SeatChoiceError(f"unmapped_role: no enabled ladder maps role {role!r}", code="unmapped_role")
 
 
+def _select_named_ladder_row(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    ladder: str,
+    program: str | None,
+) -> Mapping[str, Any]:
+    """Select one enabled ladder by exact ladder_id or normalized ladder_name (R14 program scope before global)."""
+    from oc_allocator_compile import _role
+
+    if not isinstance(ladder, str) or not ladder.strip():
+        raise SeatChoiceError(f"unknown_ladder: ladder is empty ({ladder!r})", code="unknown_ladder")
+
+    ladder_raw = ladder.strip()
+    ladder_norm = _role(ladder_raw)
+    ladder_folded = " ".join(ladder_norm.replace("-", " ").split())
+    enabled = [row for row in items if isinstance(row, Mapping) and row.get("enabled")]
+
+    def match_in(scope_rows: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+        for row in scope_rows:
+            if str(row.get("ladder_id") or "") == ladder_raw:
+                return row
+        for row in scope_rows:
+            lname = _role(row.get("ladder_name") or "")
+            if lname in (ladder_norm, ladder_folded) or " ".join(lname.replace("-", " ").split()) == ladder_folded:
+                return row
+        return None
+
+    if program is not None:
+        prog_rows = [
+            row for row in enabled if row.get("scope_kind") == "program" and row.get("scope_key") == program
+        ]
+        found = match_in(prog_rows)
+        if found is not None:
+            return found
+
+    global_rows = [row for row in enabled if row.get("scope_kind") == "global" and row.get("scope_key") == "*"]
+    found = match_in(global_rows)
+    if found is not None:
+        return found
+
+    for row in enabled:
+        if str(row.get("ladder_id") or "") == ladder_raw:
+            return row
+
+    raise SeatChoiceError(f"unknown_ladder: no enabled ladder matches {ladder!r}", code="unknown_ladder")
+
+
 def _resolve_rung_candidate(
     rung: Mapping[str, Any],
     *,
@@ -1074,7 +1121,7 @@ def _evaluate_pooled_group(
 #   id=oc-seat-posture@choose_seat,
 #   slice_labels=opc-basic,opc-allocator,opc-pool-choice,
 #   kind=ast,
-#   comment=The one seat chooser on declared facts only (U6-P4, R5, R10, R14): reads Room.program exclusions (expanded via engine.state.sessions), Room.allocator pool closures (programless reads none), and Room.allocator_ladders (program-scoped R14 before global); evaluates R5 consecutive same-model same-effort DeepSeek pooled groups by one uncached oc_usage_api.read_provider per candidate pool failing closed (Open Design bound to OpenCode's key only) and picking largest min-remaining fraction with ladder-order ties; passes over excluded, unknown-while-excluded, closed-pool, cash, background-Neon (static RB-3 backend_for) and refused rungs, refuses explicit cash/excluded/closed/Neon models without swapping, and never uses bands or posture switches.,
+#   comment=The one seat chooser on declared facts only (U6-P4, C5, D-2, R4, R5, R10, R14): reads Room.program exclusions or mutually-exclusive freestanding exclusions (expanded via engine.state.sessions), Room.allocator pool closures (programless reads none), and Room.allocator_ladders (explicit ladder= or R14 program-scoped role before global; evaluates explicit --agent directly with ladder=None/rung=None when no ladder maps role); evaluates R5 consecutive same-model same-effort DeepSeek pooled groups by one uncached oc_usage_api.read_provider per candidate pool failing closed (Open Design bound to OpenCode's key only) and picking largest min-remaining fraction with ladder-order ties; passes over excluded, unknown-while-excluded, closed-pool, cash, background-Neon (static RB-3 backend_for) and refused rungs, refuses explicit cash/excluded/closed/Neon models without swapping, and never uses bands or posture switches.,
 # ]
 def choose_seat(
     role: str | None,
@@ -1085,11 +1132,19 @@ def choose_seat(
     neon_allowed: bool,
     refused: Sequence[Any] = (),
     *,
+    ladder: str | None = None,
+    exclusions: Sequence[str] | None = None,
     room: Any = None,
     catalog: Mapping[str, Any] | None = None,
 ) -> SeatChoice:
     """Choose one launchable seat from declared facts only; refuse by name when unreadable or exhausted."""
     from engine.state import sessions as state_sessions
+
+    if program is not None and exclusions is not None:
+        raise SeatChoiceError(
+            "invalid_argument: exclusions cannot be combined with program",
+            code="invalid_argument",
+        )
 
     eff_catalog = _load_catalog(catalog)
     refused_entries = _normalize_refused(refused)
@@ -1097,7 +1152,7 @@ def choose_seat(
     owned_room = False
     active_room = room
     try:
-        exclusions: list[str] = []
+        eff_exclusions: list[str] = []
         closed_pools: frozenset[str] = frozenset()
 
         if program is not None:
@@ -1126,7 +1181,7 @@ def choose_seat(
                     f"{excl_err['code']}: {excl_err['reason']}",
                     code=str(excl_err["code"]),
                 )
-            exclusions = list(raw_excl)
+            eff_exclusions = list(raw_excl)
 
             alloc_ans = active_room.allocator(program)
             if not isinstance(alloc_ans, Mapping):
@@ -1152,6 +1207,14 @@ def choose_seat(
                     raise SeatChoiceError(
                         "allocator_unreadable: malformed closed_families", code="allocator_unreadable"
                     )
+        elif exclusions is not None:
+            _, excl_err = state_sessions._expand_exclusions(exclusions, eff_catalog)
+            if excl_err is not None:
+                raise SeatChoiceError(
+                    f"{excl_err['code']}: {excl_err['reason']}",
+                    code=str(excl_err["code"]),
+                )
+            eff_exclusions = list(exclusions)
 
         # Explicit --model: never swapped; admitted as asked or refused loudly by name.
         if model is not None:
@@ -1166,7 +1229,7 @@ def choose_seat(
                     f"cash_route_closed: explicit model {bare_model!r} uses OpenRouter cash route",
                     code="cash_route_closed",
                 )
-            admit = state_sessions.x11_admit_request(exclusions, requested_model=bare_model, catalog=eff_catalog)
+            admit = state_sessions.x11_admit_request(eff_exclusions, requested_model=bare_model, catalog=eff_catalog)
             if not admit["proved"]:
                 raise SeatChoiceError(
                     f"{admit['code']}: {admit['reason']}",
@@ -1201,7 +1264,7 @@ def choose_seat(
                         code="cash_route_closed",
                     )
 
-        # Ladder walk: read all ladders once in a snapshot, R14 program-scoped before global.
+        # Ladder walk: read all ladders once in a snapshot, explicit ladder= or R14 program-scoped before global.
         if active_room is None:
             from engine.room import Room
 
@@ -1211,7 +1274,52 @@ def choose_seat(
         items = ladders_ans.get("items")
         if not isinstance(items, list):
             raise SeatChoiceError("ladder_unreadable: Room returned no ladders items", code="ladder_unreadable")
-        ladder_row = _select_ladder_row(items, role=role, program=program)
+        if ladder is not None:
+            ladder_row = _select_named_ladder_row(items, ladder=ladder, program=program)
+        else:
+            try:
+                ladder_row = _select_ladder_row(items, role=role, program=program)
+            except SeatChoiceError as exc:
+                if exc.code != "unmapped_role" or agent is None:
+                    raise
+                req_bare: str | None = None
+                req_var: str | None = variant
+                if requested_ref is not None:
+                    req_bare, req_var = _parse_model_spec(requested_ref, variant)
+                req_cand = {
+                    "rung_id": None,
+                    "raw_agent": agent,
+                    "agent": agent,
+                    "model": req_bare,
+                    "variant": req_var,
+                    "pool": _model_pool(req_bare, eff_catalog),
+                }
+                fail = _evaluate_candidate_rules(
+                    req_cand,
+                    exclusions=eff_exclusions,
+                    closed_pools=closed_pools,
+                    neon_allowed=neon_allowed,
+                    refused_entries=refused_entries,
+                    catalog=eff_catalog,
+                )
+                if fail is None:
+                    return SeatChoice(
+                        agent=req_cand["agent"],
+                        model=req_cand["model"],
+                        variant=req_cand["variant"],
+                        pool=req_cand["pool"],
+                        pool_read=None,
+                        passed_over=(),
+                        ladder=None,
+                        rung=None,
+                    )
+                reason = str(fail.get("reason") or "not_proved")
+                err_code = "not_proved" if reason in ("excluded_family", "unknown_catalog_model") else reason
+                raise SeatChoiceError(
+                    f"{err_code}: {fail.get('detail') or reason}",
+                    code=err_code,
+                    passed_over=(fail,),
+                ) from None
         chosen_ladder_id = str(ladder_row["ladder_id"])
 
         raw_rungs = [
@@ -1248,7 +1356,7 @@ def choose_seat(
                 winner, pool_read = _evaluate_pooled_group(
                     group,
                     candidates,
-                    exclusions=exclusions,
+                    exclusions=eff_exclusions,
                     closed_pools=closed_pools,
                     neon_allowed=neon_allowed,
                     refused_entries=refused_entries,
@@ -1273,7 +1381,7 @@ def choose_seat(
             cand = candidates[group[0]]
             fail = _evaluate_candidate_rules(
                 cand,
-                exclusions=exclusions,
+                exclusions=eff_exclusions,
                 closed_pools=closed_pools,
                 neon_allowed=neon_allowed,
                 refused_entries=refused_entries,
@@ -1339,7 +1447,7 @@ def choose_seat(
                 }
                 fail = _evaluate_candidate_rules(
                     req_cand,
-                    exclusions=exclusions,
+                    exclusions=eff_exclusions,
                     closed_pools=closed_pools,
                     neon_allowed=neon_allowed,
                     refused_entries=refused_entries,

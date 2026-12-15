@@ -64,6 +64,8 @@ _CORE_SESSION_COLUMNS: frozenset[str] = frozenset({
     "program_kind",
     "transcript_path",
     "run_dir",
+    "cwd",
+    "effort",
     "run_scope",
     "drained_generation",
     "close_on_done",
@@ -334,33 +336,11 @@ def _check_catalog_model(
     return {"proved": True, "code": None, "reason": None}
 
 
-def _check_catalog_ladder(
-    ladder_id: Any,
-    expanded_exclusions: frozenset[str],
-    catalog: Mapping[str, Any] | None,
-) -> tuple[dict[str, Any], tuple[str, ...]]:
-    if not isinstance(ladder_id, str) or not ladder_id.strip():
-        return {"proved": False, "code": "not_proved", "reason": "ladder is absent"}, ()
-    if not isinstance(catalog, Mapping):
-        return {"proved": False, "code": "not_proved", "reason": "model catalog is absent"}, ()
-    ladders = catalog.get("ladders")
-    if not isinstance(ladders, Mapping) or ladder_id not in ladders:
-        return {"proved": False, "code": "not_proved", "reason": f"ladder {ladder_id!r} not in catalog"}, ()
-    rungs = ladders[ladder_id]
-    if not isinstance(rungs, (list, tuple)) or not rungs:
-        return {"proved": False, "code": "not_proved", "reason": f"ladder {ladder_id!r} is empty"}, ()
-    for rung in rungs:
-        res = _check_catalog_model(rung, expanded_exclusions, catalog)
-        if not res["proved"]:
-            return res, ()
-    return {"proved": True, "code": None, "reason": None}, tuple(rungs)
-
-
 # @beacon[
 #   id=engine.state.sessions@x11_admit_request,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core X11 request admission proof against program family exclusions: exact catalog lookup for requested_model or every rung of requested_ladder; fails closed on missing catalog, model, rule, or ladder with zero substring fallback.,
+#   comment=Core X11 request admission proof against program family exclusions (D-2): exact catalog models lookup for requested_model only (retaining requested_ladder signature for compatibility); fails closed not_proved on missing catalog, null/unknown requested_model, or excluded rule with zero ladder-only or substring fallback.,
 # ]
 def x11_admit_request(
     exclusions: Sequence[str] | None,
@@ -369,7 +349,8 @@ def x11_admit_request(
     requested_ladder: str | None = None,
     catalog: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Pure core X11 admission check over exact catalog entries; fails closed on any absence."""
+    """Pure core X11 admission check over exact catalog model entries (D-2); fails closed on any absence."""
+    _ = requested_ladder
     expanded, err = _expand_exclusions(exclusions, catalog)
     if err is not None:
         return err
@@ -378,13 +359,10 @@ def x11_admit_request(
         return {"proved": True, "code": None, "reason": None}
     if requested_model is not None:
         return _check_catalog_model(requested_model, expanded, catalog)
-    if requested_ladder is not None:
-        res, _rungs = _check_catalog_ladder(requested_ladder, expanded, catalog)
-        return res
     return {
         "proved": False,
         "code": "not_proved",
-        "reason": "neither requested_model nor requested_ladder is recorded",
+        "reason": "requested_model is not recorded",
     }
 
 
@@ -397,7 +375,7 @@ def x11_prove_claim(
     requested_ladder: str | None = None,
     catalog: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Pure core X11 claim proof per engine (Claude confirmed model; Neon request + receipt; OpenCode request)."""
+    """Pure core X11 claim proof per engine (D-2: Claude confirmed model; Neon requested_model == receipt; OpenCode requested_model)."""
     expanded, err = _expand_exclusions(exclusions, catalog)
     if err is not None:
         return err
@@ -418,20 +396,11 @@ def x11_prove_claim(
             return req_res
         if not isinstance(model, str) or not model.strip():
             return {"proved": False, "code": "not_proved", "reason": "Neon setup receipt model is not recorded"}
-        if requested_model is not None:
-            if model != requested_model:
-                return {
-                    "proved": False,
-                    "code": "not_proved",
-                    "reason": f"Neon setup receipt {model!r} does not match requested_model {requested_model!r}",
-                }
-            return {"proved": True, "code": None, "reason": None}
-        _l_res, rungs = _check_catalog_ladder(requested_ladder, expanded, catalog)
-        if model not in rungs:
+        if model != requested_model:
             return {
                 "proved": False,
                 "code": "not_proved",
-                "reason": f"Neon setup receipt {model!r} is not an admitted rung of ladder {requested_ladder!r}",
+                "reason": f"Neon setup receipt {model!r} does not match requested_model {requested_model!r}",
             }
         return {"proved": True, "code": None, "reason": None}
     if engine == "opencode":
@@ -452,7 +421,7 @@ def x11_prove_protected_seating(
     proof_facts: Mapping[str, Any] | None,
     catalog: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    """Per-engine CAS proof at protected program seating (Design §10.2 step 4); raises StateRefused on failure."""
+    """Per-engine CAS proof at protected program seating (Design §10.2 step 4, D-2); raises StateRefused on failure."""
     expanded, err = _expand_exclusions(exclusions, catalog)
     if err is not None:
         raise StateRefused(err["code"], err["reason"])
@@ -461,7 +430,7 @@ def x11_prove_protected_seating(
         return {"proved": True, "code": None, "reason": None}
 
     row = tx.execute(
-        """SELECT engine, generation, model, requested_model, requested_ladder, close_requested_at
+        """SELECT engine, generation, model, requested_model, close_requested_at
            FROM sessions WHERE id = ?""",
         (session_id,),
     ).fetchone()
@@ -494,43 +463,23 @@ def x11_prove_protected_seating(
             raise StateRefused("not_proved", "Neon generation moved since step 3 confirmation")
         if not isinstance(pf_model, str) or row["model"] != pf_model:
             raise StateRefused("not_proved", "Neon setup receipt model changed or is null since step 3")
-        if row["requested_model"] is not None:
-            if row["requested_model"] != pf_model:
-                raise StateRefused("not_proved", "Neon requested_model does not equal confirmed setup receipt")
-            res = _check_catalog_model(pf_model, expanded, catalog)
-            if not res["proved"]:
-                raise StateRefused(res["code"], res["reason"])
-            return res
-        pf_ladder = proof_facts.get("requested_ladder")
-        if not isinstance(pf_ladder, str) or row["requested_ladder"] != pf_ladder:
-            raise StateRefused("not_proved", "Neon requested_ladder missing or changed since step 3")
-        res, rungs = _check_catalog_ladder(pf_ladder, expanded, catalog)
+        if row["requested_model"] is None:
+            raise StateRefused("not_proved", "Neon requested_model is not recorded")
+        if row["requested_model"] != pf_model:
+            raise StateRefused("not_proved", "Neon requested_model does not equal confirmed setup receipt")
+        res = _check_catalog_model(pf_model, expanded, catalog)
         if not res["proved"]:
             raise StateRefused(res["code"], res["reason"])
-        if pf_model not in rungs:
-            raise StateRefused("not_proved", f"Neon model {pf_model!r} not in ladder {pf_ladder!r}")
         return res
 
     if engine == "opencode":
         pf_req_model = proof_facts.get("requested_model")
-        if pf_req_model is not None:
-            if not isinstance(pf_req_model, str) or row["requested_model"] != pf_req_model:
-                raise StateRefused("not_proved", "OpenCode requested_model missing or changed since step 3")
-            res = _check_catalog_model(pf_req_model, expanded, catalog)
-            if not res["proved"]:
-                raise StateRefused(res["code"], res["reason"])
-            return res
-        pf_ladder = proof_facts.get("requested_ladder")
-        if (
-            row["requested_model"] is None
-            and isinstance(pf_ladder, str)
-            and row["requested_ladder"] == pf_ladder
-        ):
-            res, _rungs = _check_catalog_ladder(pf_ladder, expanded, catalog)
-            if not res["proved"]:
-                raise StateRefused(res["code"], res["reason"])
-            return res
-        raise StateRefused("not_proved", "OpenCode protected seating proof_facts missing requested_model/ladder")
+        if not isinstance(pf_req_model, str) or row["requested_model"] != pf_req_model:
+            raise StateRefused("not_proved", "OpenCode requested_model missing or changed since step 3")
+        res = _check_catalog_model(pf_req_model, expanded, catalog)
+        if not res["proved"]:
+            raise StateRefused(res["code"], res["reason"])
+        return res
 
     raise StateRefused("not_proved", f"unknown engine {engine!r}")
 
@@ -614,7 +563,7 @@ def pre_effect_start(
 #   id=engine.state.sessions@start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core sessions.start writer (41 core cols only; rejects 7 F1/F3 piece cols in core_row): validates row, attests caller_check or started_by_job, checks X1/X12/X6 tx.modules, requires F1 X1 on Claude/manager_fork, runs core X11 plus bound X12/X1 gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12.,
+#   comment=Core sessions.start writer (43 core cols incl. D-3 cwd/effort; rejects 7 F1/F3 piece cols in core_row): validates Claude/Neon absolute cwd + canonical effort (both null on OpenCode), attests caller_check or started_by_job, checks X1/X12/X6 tx.modules, requires F1 X1 on Claude/manager_fork, runs D-2 X11 plus bound X12(generation)/X1(start_key) gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12(start_key).,
 # ]
 def start(
     tx: Any,
@@ -624,6 +573,7 @@ def start(
     preflight: Mapping[str, Any] | None = None,
     start_args: Mapping[str, Any] | None = None,
     native_source: str | None = None,
+    start_key: str | None = None,
     post_create_refusal_mode: bool = False,
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
@@ -702,6 +652,8 @@ def start(
     boot_id = core_row.get("boot_id")
     binding_sha256 = core_row.get("binding_sha256")
     run_dir = core_row.get("run_dir")
+    cwd = core_row.get("cwd")
+    effort = core_row.get("effort")
     if core_row.get("pid") is not None or core_row.get("pid_start") is not None:
         raise StateRefused("invalid_argument", "pid and pid_start must be None at start")
     if engine in ("claude", "antigravity"):
@@ -710,11 +662,21 @@ def start(
         for req_name, req_val in (("boot_id", boot_id), ("binding_sha256", binding_sha256), ("run_dir", run_dir)):
             if not isinstance(req_val, str) or not req_val.strip():
                 raise StateRefused("invalid_argument", f"{engine} start requires non-empty {req_name}")
-    else:
-        if any(v is not None for v in (generation, boot_id, binding_sha256, run_dir)):
+        if not isinstance(cwd, str) or not cwd.strip() or cwd != cwd.strip() or not os.path.isabs(cwd):
+            raise StateRefused("invalid_argument", f"{engine} start requires non-empty absolute cwd, got {cwd!r}")
+        import model_catalog
+
+        efforts = model_catalog.canonical_efforts()
+        if not isinstance(effort, str) or effort not in efforts:
             raise StateRefused(
                 "invalid_argument",
-                "OpenCode start requires generation, boot_id, binding_sha256, and run_dir to be None",
+                f"{engine} start requires canonical effort in {efforts}, got {effort!r}",
+            )
+    else:
+        if any(v is not None for v in (generation, boot_id, binding_sha256, run_dir, cwd, effort)):
+            raise StateRefused(
+                "invalid_argument",
+                "OpenCode start requires generation, boot_id, binding_sha256, run_dir, cwd, and effort to be None",
             )
 
     seat_val = core_row.get("seat")
@@ -836,9 +798,10 @@ def start(
                     tx,
                     phase="start",
                     session=sid,
+                    generation=generation,
                     program=program,
                     source=native_source,
-                    start_key=None,
+                    start_key=start_key,
                     engine=engine,
                     outcome=None,
                     now=ts,
@@ -864,7 +827,7 @@ def start(
                 start_args=start_args,
                 native_source=native_source,
                 preflight=preflight,
-                start_key=None,
+                start_key=start_key,
                 now=ts,
             )
 
@@ -879,7 +842,7 @@ def start(
                     covered_seq, stop_kind, stopped_at,
                     context_tokens, context_window, context_at,
                     started_at, started_by_job, close_requested_at, close_requested_by,
-                    engine_session_id, program_kind, transcript_path, run_dir, run_scope,
+                    engine_session_id, program_kind, transcript_path, run_dir, cwd, effort, run_scope,
                     drained_generation, close_on_done, label, excluded_families, prompt_source
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
@@ -889,7 +852,7 @@ def start(
                     0, NULL, NULL,
                     NULL, NULL, NULL,
                     ?, ?, ?, ?,
-                    NULL, ?, NULL, ?, NULL,
+                    NULL, ?, NULL, ?, ?, ?, NULL,
                     NULL, ?, ?, ?, ?
                 )""",
                 (
@@ -912,6 +875,8 @@ def start(
                     close_by,
                     program_kind,
                     run_dir,
+                    cwd,
+                    effort,
                     close_on_done,
                     label,
                     stored_exclusions_json,
@@ -946,7 +911,7 @@ def start(
                         session=sid,
                         program=program,
                         source=native_source,
-                        start_key=None,
+                        start_key=start_key,
                         engine=engine,
                         outcome=f"refused:{exc.code}",
                         now=ts,
@@ -984,7 +949,7 @@ def start(
             start_args=start_args,
             native_source=native_source,
             preflight=preflight,
-            start_key=None,
+            start_key=start_key,
             now=ts,
         )
 
@@ -996,7 +961,7 @@ def start(
                 session=sid,
                 program=program,
                 source=native_source,
-                start_key=None,
+                start_key=start_key,
                 engine=engine,
                 outcome="created",
                 now=ts,
@@ -1135,16 +1100,40 @@ def _close_session_attested(
 #   id=engine.state.sessions@close_failed_start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Claude-host close of its own failed new start: writes close_requested_by='claude-host' once plus bound X6 (without mutating messages) and returns close_requested_at float.,
+#   comment=Claude-host close of its own failed new start (U1): fail-closed before_process_ran=False writes close_requested_by='claude-host' once + bound X6 with zero X12 release (never inspecting pid IS NULL); only explicit before_process_ran=True checks X6/X12 tx.modules and emits X12(outcome='failed_start') when changed.,
 # ]
 def close_failed_start(
     tx: Any,
     *,
     session: str,
+    before_process_ran: bool = False,
     now: float | None = None,
 ) -> float:
-    """Close a failed new start as `'claude-host'` once, invoking bound X6; return `close_requested_at`."""
-    res = _close_session_attested(tx, session=session, actor="claude-host", door=None, now=now)
+    """Close a failed new start as `'claude-host'` once; emit X12 `failed_start` ONLY when `before_process_ran is True`."""
+    if not isinstance(before_process_ran, bool):
+        raise StateRefused(
+            "invalid_argument",
+            f"before_process_ran must be a bool, got {before_process_ran!r}",
+        )
+    if not before_process_ran:
+        res = _close_session_attested(tx, session=session, actor="claude-host", door=None, now=now)
+        return float(res["close_requested_at"])
+    exts = identity.load_extension_fillers()
+    check_tx_modules(tx, exts, ("X6", "X12"))
+    res = _close_session_attested(tx, session=session, actor="claude-host", door=None, now=now, exts=exts)
+    if res["changed"]:
+        for _piece, hook in exts.hooks_for("X12"):
+            hook(
+                tx,
+                phase="outcome",
+                session=session,
+                program=None,
+                source=None,
+                start_key=None,
+                engine=None,
+                outcome="failed_start",
+                now=res["close_requested_at"],
+            )
     return float(res["close_requested_at"])
 
 
@@ -1393,6 +1382,9 @@ def seat(
         carry_of=None,
         wake=first_input.get("wake"),
         door=first_input.get("door"),
+        original_text=first_input.get("original_text"),
+        reply_segments_json=first_input.get("reply_segments_json"),
+        author_kind=first_input.get("author_kind"),
         now=ts,
         exts=exts,
     )
@@ -1482,7 +1474,7 @@ def seat(
 #   id=engine.state.sessions@stop,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core stop verb: no-timeout level wait while covers is passing, Store.write(stop_write_modules(kind=kind, close=close)) (CH-W), already-covered total no-op first, covered_seq CAS (pinned to generation on Claude/Neon), program set_stance, quick-lead auto-seal (X7 before X5) checking Room(tx.store).marks(kind='keep', tx=tx) before own close or close_on_done (X6), and owes_work -> X5.,
+#   comment=Core stop verb returning locked {covered_seq, changed, closes, seal}: no-timeout level wait while covers is passing, Store.write(stop_write_modules) (CH-W), already-covered total no-op first, check_caller + held_program once before cover CAS, program set_stance + --done role:inbox notice, quick-lead auto-seal strictly when lifecycle=='open', unpaused, and zero keep marks (X6+X7 before X5 per F5 R35b-2 & F8 CH-W), own close/close_on_done (X6), owes_work -> X5, and single-consumer closed pairs.,
 # ]
 def stop(
     store: Any,
@@ -1498,8 +1490,8 @@ def stop(
     now: float | None = None,
     poll_interval: float = 0.02,
 ) -> dict[str, Any]:
-    """Record a session stop covering `covers` inside one transaction (Design §3.1:41-52)."""
-    from . import programs
+    """Record a session stop covering `covers` inside one transaction (Design §3.1:41-52, Unit 5 B8, F5 R35b-2, F8 CH-W)."""
+    from . import messages, programs
 
     if not isinstance(kind, str) or kind not in _VALID_STOP_KINDS:
         raise StateRefused("invalid_argument", f"invalid stop kind: {kind!r}")
@@ -1522,6 +1514,7 @@ def stop(
     ts = time.time() if now is None else float(now)
 
     with store.write(write_modules) as tx:
+        # 1. check_caller and held_program once first, already-covered no-op, then cover CAS.
         caller_row = check_caller(tx, caller, env)
         msg = tx.execute(
             "SELECT id, state, passed_to, passed_seq FROM messages WHERE id = ?",
@@ -1538,7 +1531,21 @@ def stop(
 
         # Already-covered TOTAL NO-OP FIRST (Design §3.1:45, T2BC-3): zero writes, zero hook calls.
         if caller_row["covered_seq"] >= msg["passed_seq"]:
-            return {"covered_seq": caller_row["covered_seq"], "changed": False}
+            return {
+                "covered_seq": caller_row["covered_seq"],
+                "changed": False,
+                "closes": [],
+                "seal": None,
+            }
+
+        caller_seat = caller_row["seat"]
+        held_program = (
+            caller_seat[len("program:") :]
+            if isinstance(caller_seat, str)
+            and caller_seat.startswith("program:")
+            and holds(tx, caller, caller_seat)
+            else None
+        )
 
         if caller_row["engine"] in ("claude", "antigravity"):
             cur = tx.execute(
@@ -1556,21 +1563,19 @@ def stop(
             )
         if cur.rowcount == 0:
             latest = tx.execute("SELECT covered_seq FROM sessions WHERE id = ?", (caller,)).fetchone()
-            return {"covered_seq": latest["covered_seq"], "changed": False}
+            return {
+                "covered_seq": latest["covered_seq"],
+                "changed": False,
+                "closes": [],
+                "seal": None,
+            }
 
         exts = identity.load_extension_fillers()
         closing_self = bool(close or (kind == "done" and caller_row["close_on_done"] == 1))
         stop_ifaces = ("X5", "X6", "X7") if kind == "done" else (("X5", "X6") if closing_self else ("X5",))
         check_tx_modules(tx, exts, stop_ifaces)
-        caller_seat = caller_row["seat"]
-        held_program = (
-            caller_seat[len("program:") :]
-            if isinstance(caller_seat, str)
-            and caller_seat.startswith("program:")
-            and holds(tx, caller, caller_seat)
-            else None
-        )
 
+        # 2. Lead stance + --done finish notice to role:inbox (Design §5.4, Unit 5 B8).
         if held_program is not None:
             programs.set_stance(
                 tx,
@@ -1582,16 +1587,33 @@ def stop(
                 env=env,
                 now=ts,
             )
+            if kind == "done":
+                messages.insert_message(
+                    tx,
+                    key=f"stop-done:{held_program}:{caller}:{msg['passed_seq']}",
+                    kind="notice",
+                    sender=caller,
+                    to="role:inbox",
+                    body=f"Program {held_program} lead {caller} declared --done (covers M-{covers})",
+                    delivery="queue",
+                    now=ts,
+                )
 
-        # Quick-lead --done seal BEFORE own close/close_on_done (Design §3.1:52, §2.1:27).
+        # 3. Quick-lead --done seal BEFORE own close and X5 (Design §3.1:52, F5 R35b-2, F8 CH-W, Unit 5 B8/D1).
+        seal_answer: dict[str, Any] | None = None
         if kind == "done" and held_program is not None:
             prog = tx.execute(
-                "SELECT kind, lifecycle FROM programs WHERE id = ?",
+                "SELECT kind, lifecycle, paused_until FROM programs WHERE id = ?",
                 (held_program,),
             ).fetchone()
-            if prog is not None and prog["kind"] == "quick" and prog["lifecycle"] in ("open", None):
-                from ..room import Room
+            from ..room import Room, _is_paused
 
+            if (
+                prog is not None
+                and prog["kind"] == "quick"
+                and prog["lifecycle"] == "open"
+                and not _is_paused(prog["paused_until"], ts)
+            ):
                 marks_res = Room(tx.store).marks(kind="keep", subject=f"program:{held_program}", tx=tx)
                 if not isinstance(marks_res, Mapping) or not marks_res.get("ok"):
                     code = marks_res.get("code", "unknown_coverage") if isinstance(marks_res, Mapping) else "unknown_coverage"
@@ -1605,7 +1627,7 @@ def stop(
                 if keep_items is None:
                     keep_items = marks_res.get("data") or []
                 if not keep_items:
-                    programs._seal_attested(
+                    seal_answer = programs._seal_attested(
                         tx,
                         id=held_program,
                         actor=caller,
@@ -1614,9 +1636,12 @@ def stop(
                         exts=exts,
                     )
 
+        # 4. Own close (--close or close_on_done=1 at --done); no-op if quick-lead seal already closed caller.
+        own_close: dict[str, Any] | None = None
         if closing_self:
-            _close_session_attested(tx, session=caller, actor=caller, door=None, now=ts, exts=exts)
+            own_close = _close_session_attested(tx, session=caller, actor=caller, door=None, now=ts, exts=exts)
 
+        # 5. X5 last so F5 R35b-2 sees close_requested_at and F8 CH-W sees holds_seat == 0 on sealing stops.
         still_owes = owes_work(tx, caller)
         for _piece, hook in exts.hooks_for("X5"):
             hook(
@@ -1629,7 +1654,24 @@ def stop(
                 now=ts,
             )
 
-        return {"covered_seq": msg["passed_seq"], "changed": True}
+        # 6. Single-consumer closed pairs (HNG-U5C-3): closes vs seal["closed"] are strictly disjoint.
+        if seal_answer is not None and seal_answer["sealed"]:
+            closes: list[tuple[str, int | None]] = []
+            seal_out: dict[str, Any] | None = seal_answer
+        else:
+            seal_out = None
+            closes = (
+                [(caller, caller_row["generation"])]
+                if (closing_self and own_close is not None and own_close["changed"])
+                else []
+            )
+
+        return {
+            "covered_seq": msg["passed_seq"],
+            "changed": True,
+            "closes": closes,
+            "seal": seal_out,
+        }
 
 
 # @beacon[
@@ -1878,7 +1920,7 @@ def recovery_work(
 #   id=engine.state.sessions@next_generation,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host generation-advance CAS (leaves program and socket unchanged): enforces X1/X20 tx.modules, drain/boot proof, sessions.model default, core X11, passes caller=attested_peer into X1(phase='gate'|'record'), and when attested_peer=='job:oc-session-recover' forces live_replacement=False, excludes standing seats/non-open programs/no_recovery_work, and runs read-only required F5 X20 before UPDATE sessions (X1 record writes recovered_generations after UPDATE; manual resume skips X20).,
+#   comment=Core host generation-advance CAS (D-2 & D-3): enforces X1/X20 tx.modules, drain/boot proof, sessions.model default, D-2 requested_model-only X11, non-null absolute cwd (cwd_not_recorded) and effective canonical effort (effort_not_recorded; forbids model/effort overrides on job:oc-session-recover) before UPDATE sessions, updates effort only when explicitly supplied, and returns {session, generation, carries, requested_model, cwd, effort, run_dir}.,
 # ]
 def next_generation(
     tx: Any,
@@ -1890,6 +1932,7 @@ def next_generation(
     requested_model: str | None = None,
     requested_ladder: str | None = None,
     requested_rung: str | None = None,
+    effort: str | None = None,
     prompt_source: str | None = None,
     live_replacement: bool = False,
     current_boot_id: str | None = None,
@@ -1928,6 +1971,11 @@ def next_generation(
 
     is_recovery = attested_peer == "job:oc-session-recover"
     if is_recovery:
+        if any(v is not None for v in (requested_model, requested_ladder, requested_rung, effort)):
+            raise StateRefused(
+                "invalid_argument",
+                "recovery next_generation forbids requested_model, requested_ladder, requested_rung, and effort overrides",
+            )
         live_replacement = False
 
     # Drain / unobserved-end kernel boot_id proof (Design §3.1:28, 37).
@@ -1983,11 +2031,11 @@ def next_generation(
 
     check_tx_modules(tx, exts, ("X1", "X20"))
 
-    # M3 (Design §3.1:10): resume without --model reads sessions.model (never requested_model).
+    # M3 (Design §3.1:10, D-2): resume without --model reads sessions.model (never requested_model).
     eff_req_model = requested_model
     eff_req_ladder = requested_ladder
     eff_req_rung = requested_rung
-    if eff_req_model is None and eff_req_ladder is None:
+    if eff_req_model is None:
         if row["model"] is None:
             raise StateRefused(
                 "model_not_known",
@@ -2005,6 +2053,31 @@ def next_generation(
         )
         if not admit["proved"]:
             raise StateRefused(admit["code"], admit["reason"])
+
+    # D-3: validate recorded cwd and effective effort BEFORE advancing generation (zero defaults).
+    row_cwd = row["cwd"]
+    if not isinstance(row_cwd, str) or not row_cwd.strip() or row_cwd != row_cwd.strip() or not os.path.isabs(row_cwd):
+        raise StateRefused(
+            "cwd_not_recorded",
+            f"session {session!r} has no recorded absolute cwd; cannot advance generation",
+        )
+    if effort is not None:
+        import model_catalog
+
+        efforts = model_catalog.canonical_efforts()
+        if not isinstance(effort, str) or effort not in efforts:
+            raise StateRefused(
+                "invalid_argument",
+                f"effort override must be in {efforts}, got {effort!r}",
+            )
+        eff_effort: str | None = effort
+    else:
+        eff_effort = row["effort"]
+    if eff_effort is None:
+        raise StateRefused(
+            "effort_not_recorded",
+            f"session {session!r} has no recorded effort; pass explicit --variant/effort to resume",
+        )
 
     new_gen = expected_generation + 1
 
@@ -2065,6 +2138,9 @@ def next_generation(
         boot_id,
         binding_sha256,
     ]
+    if effort is not None:
+        set_clauses.append("effort = ?")
+        params.append(effort)
     if prompt_source is not None:
         set_clauses.append("prompt_source = ?")
         params.append(prompt_source)
@@ -2117,7 +2193,15 @@ def next_generation(
             now=ts,
         )
 
-    return {"session": session, "generation": new_gen, "carries": carry_rows}
+    return {
+        "session": session,
+        "generation": new_gen,
+        "carries": carry_rows,
+        "requested_model": eff_req_model,
+        "cwd": row_cwd,
+        "effort": eff_effort,
+        "run_dir": row["run_dir"],
+    }
 
 
 # @beacon[
@@ -2379,15 +2463,39 @@ def record_transcript_path(
     return cur.rowcount == 1
 
 
-def record_drained(tx: Any, *, session: str, generation: int) -> bool:
-    """Monotonically advance `sessions.drained_generation` to `generation`."""
+def record_drained(
+    tx: Any,
+    *,
+    session: str,
+    generation: int,
+    now: float | None = None,
+) -> bool:
+    """Monotonically advance `sessions.drained_generation` to `generation` and release bound X12 holds."""
+    exts = identity.load_extension_fillers()
+    check_tx_modules(tx, exts, ("X12",))
     cur = tx.execute(
         """UPDATE sessions
            SET drained_generation = ?
            WHERE id = ? AND (drained_generation IS NULL OR drained_generation < ?)""",
         (generation, session, generation),
     )
-    return cur.rowcount == 1
+    if cur.rowcount != 1:
+        return False
+    ts = time.time() if now is None else float(now)
+    for _piece, hook in exts.hooks_for("X12"):
+        hook(
+            tx,
+            phase="outcome",
+            session=session,
+            program=None,
+            source=None,
+            start_key=None,
+            engine=None,
+            outcome="drained",
+            generation=generation,
+            now=ts,
+        )
+    return True
 
 
 # @beacon[

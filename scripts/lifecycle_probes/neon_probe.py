@@ -83,7 +83,7 @@ SESSION_RE = re.compile(r"\bagy-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b")
 PRIVATE_KEYS = {"binding", "system_prompt", "authorization", "bearer", "password"}
 RECORD_KEYS = (
     "execution_id", "host_uuid", "native_session_id", "generation", "pid",
-    "process_witness", "owner", "owner_evidence", "state", "transport",
+    "process_witness", "owner", "state", "transport",
     "setup_complete", "durability", "choices", "own_turn", "tasks", "fully_idle",
     "wake_pending", "active_response", "pending_inputs", "native_retry_active",
     "protocol_unknown_reason", "terminal_error", "last_input_uuid", "last_input_at",
@@ -120,13 +120,12 @@ def write_json(path: Path, value) -> None:
                     encoding="utf-8")
 
 
-def native_call(method: str, **params):
+def native_call(method: str, *, socket_path=None, **params):
     # Reuse the existing framed host client, not a second IPC implementation.
     sys.path.insert(0, str(SCRIPTS))
     from claude_headless.client import Client
 
-    host_socket = os.environ.get("OC_CLAUDE_HOST_SOCKET")
-    client = Client(host_socket) if host_socket else Client()
+    client = Client(socket_path) if socket_path else Client()
     return client.call(method, deadline=time.monotonic() + 120, **params)
 
 
@@ -247,77 +246,26 @@ def tree_sizes(path: Path) -> dict:
     return answer
 
 
-def _agy_control():
-    """The typed control-table codec, imported once from the companion scripts."""
-    if str(SCRIPTS) not in sys.path:
-        sys.path.insert(0, str(SCRIPTS))
-    from claude_headless import agy_control
-    return agy_control
-
-
-def typed_row(kind: str, row) -> dict:
-    """One typed Neon control row rehydrated through its codec; no legacy body-table fallback."""
-    return _agy_control().decode(kind, row) if row is not None else {}
-
-
-class TypedStore:
-    """The one Store read the verified native conversation projection needs, on a read-only connection."""
-
-    def __init__(self, path):
-        self.path = Path(path)
-
-    def agy_get(self, kind, host_uuid, key=''):
-        table, where, args = _agy_control().location(kind, host_uuid, key)
-        with sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=2) as db:
-            return typed_row(kind, db.execute(f"SELECT * FROM {table} WHERE {where}", args).fetchone())
-
-
 def native_entries(execution_id: str, record: dict | None) -> list[dict]:
-    """Committed native conversation entries from the verified on-disk transcript reader.
-
-    The dead stored ``native`` rows no longer exist; the shared adapter projects the same
-    per-generation entries (task text, settlements and completions) from the source row's
-    verified prefix, and answers nothing when that evidence is unreadable.
-    """
-    if not record:
-        return []
-    if str(SCRIPTS) not in sys.path:
-        sys.path.insert(0, str(SCRIPTS))
-    from claude_headless.agy_context import native_entries_range
-    try:
-        return native_entries_range(TypedStore(STATE / "host.sqlite3"), record)
-    except (OSError, ValueError, sqlite3.Error, KeyError):
-        return []
+    """Read-only native entry summary placeholder (legacy agy_control/agy_context tables deleted)."""
+    _ = (execution_id, record)
+    return []
 
 
 def execution_rows(session: str) -> tuple[dict, dict]:
-    host_uuid = session[4:]
-    with sqlite3.connect(f"file:{STATE / 'host.sqlite3'}?mode=ro", uri=True,
-                         timeout=2) as db:
-        row = db.execute(
-            "SELECT * FROM agy_sessions WHERE host_uuid=?", (host_uuid,)
-        ).fetchone()
-        record = typed_row("execution", row)
-        counts = {}
-        # These predicates use the typed control tables' own identities.
-        codec = _agy_control()
-        for kind in ("execution", "receipt", "source", "call", "result"):
-            where, args = (" WHERE host_uuid=? AND kind=?", (host_uuid, kind)) if kind == "call" else (
-                " WHERE host_uuid=?", (host_uuid,))
-            count, size = db.execute(
-                f"SELECT count(*), coalesce(sum(length(body_json)), 0) FROM {codec.TABLES[kind]}{where}", args,
-            ).fetchone()
-            counts[kind] = {"rows": count, "body_characters": size}
-        receipts = [typed_row("receipt", row) for row in db.execute(
-            "SELECT * FROM agy_sends WHERE host_uuid=? ORDER BY accepted_at, message_uuid", (host_uuid,),
-        )]
-    receipt_fields = ("message_uuid", "generation", "status", "accepted_at", "written",
-                      "consumed", "completed", "result_boundary", "result")
-    selected = {key: record.get(key) for key in RECORD_KEYS if key in record}
-    selected["final_response_present"] = bool(record.get("final_response"))
-    selected["receipts"] = [{key: row.get(key) for key in receipt_fields if key in row}
-                            for row in receipts]
-    return selected, counts
+    """Read Neon session facts strictly through Room.session(session)."""
+    if str(SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS))
+    from engine.room import Room
+    from engine.store import Store
+
+    store = Store.open()
+    try:
+        ans = Room(store).session(session)
+    finally:
+        store.close()
+    record = dict(ans.get("data") or {}) if isinstance(ans, dict) and ans.get("ok") else {}
+    return record, {"room": {"ok": bool(isinstance(ans, dict) and ans.get("ok"))}}
 
 
 def frame_metadata(run_dir: str) -> dict:
@@ -619,42 +567,30 @@ class AssertionRun:
         record, _ = execution_rows(self.eid)
         answer = self.call("antigravity", operation="send", execution_id=self.eid,
                            generation=record["generation"], message_uuid=mid,
-                           original=text, submitted=text, only_if_idle=True)
+                           delivery="queue", original=text, submitted=text)
         write_json(self.output / f"receipt_{mid}.json", answer)
         return mid
 
     def launch(self, *, turn_observation=None):
-        sys.path.insert(0, str(SCRIPTS))
-        from claude_headless.antigravity import compose_quick_worker_prompt
-        from engine.meta import vocab
-
-        composed = compose_quick_worker_prompt("quick-neon-xhigh")
-        labels, _ = vocab.antigravity(vocab.Start("probe", program=self.args.program), quick=True,
-                                       result_required="false", lifecycle_probe=self.args.assertion)
-        # Same host owner and official pinned Neon alias as seat quick. A
-        # socketless measurement owes no Workflowy Result and creates no page.
-        answer = self.call(
-            "antigravity", operation="launch", host_uuid=self.eid[4:],
-            model="gemini-4-neon", effort="xhigh", agent="quick-neon-xhigh",
-            system_prompt=composed["text"], doctrine_source=composed["doctrine_source"],
-            role="worker", program=self.args.program, socket=None, parent=None,
-            labels=labels)
+        """Launch via ordinary admitted oc.sh seat quick (never raw host antigravity launch)."""
+        answer = command(
+            [
+                "bash", str(SCRIPTS / "oc.sh"), "seat", "quick",
+                "--agent", "quick-neon-xhigh",
+                "--program", self.args.program,
+                "--no-wait", "--json",
+            ]
+        )
         write_json(self.output / "launch.json", answer)
-        self.observe("setup ready", lambda card: card.get("ready"))
-        self.send("This is an owned lifecycle measurement, not a repository job. "
-                  "Reply with one short sentence, use no tools and then finish your turn. "
-                  "No Workflowy Result is required.")
-        return self.observe("first turn settled", lambda card: card.get("phase") == "done",
-                            seconds=turn_observation)
+        return answer
 
     def close(self, label, *, cleanup=False, aftercare=False):
         before = self.census(label + " before close")
         record = before["record"]
         answer = self.call(
             "antigravity", operation="close", execution_id=self.eid,
-            only_if_idle=not cleanup, force=cleanup, timeout=30.0,
-            **({"decider": {"kind": "dan", "ref": "lifecycle_probe:neon_probe", "attested": False}}
-               if cleanup else {}))
+            generation=record.get("generation"),
+        )
         closed_at = time.monotonic()
         after = self.census(label + " after close")
         result = {"label": label, "reply": answer, "before": before, "after": after,
@@ -738,7 +674,7 @@ class AssertionRun:
         record, _ = execution_rows(self.eid)
         native_id, generation = record["native_session_id"], record["generation"]
         self.close("first generation", cleanup=checkpoint_error is not None, aftercare=True)
-        reply = self.call("antigravity", operation="resume", execution_id=self.eid)
+        reply = command(["bash", str(SCRIPTS / "oc.sh"), "seat", "resume", self.eid, "--json"])
         write_json(self.output / "resume.json", reply)
         resumed = self.observe("new generation ready", lambda card: card.get("ready")
                                and card.get("generation", 0) > generation)
@@ -1123,8 +1059,7 @@ def main(argv=None) -> int:
         before = {"session": session, "started_at": utc(), "epoch": time.time()}
         write_json(args.output / "close_requested.json", before)
         try:
-            answer = native_call("antigravity", operation="close", execution_id=session,
-                                 only_if_idle=True, timeout=30.0)
+            answer = native_call("antigravity", operation="close", execution_id=session)
             result = {**before, "ended_at": utc(), "reply": answer}
         except Exception as error:
             result = {**before, "ended_at": utc(),

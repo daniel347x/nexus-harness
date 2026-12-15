@@ -16,15 +16,15 @@ from datetime import datetime, timezone
 #   id=opc-stream@read_status,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One short authoritative proxy status read with explicit unavailable coverage; shared formatting attributes failed local and draining observers by epoch type location and clock without histories or work control.,
+#   comment=Authoritative proxy status read at http://127.0.0.1:4097/_proxy/status (no environment override, no timeout deadline) with explicit unavailable coverage; shared formatting attributes failed local and draining observers by epoch type location and clock.,
 # ]
-def read_status(session=None, *, timeout=3):
-    """One request, honoring OC_PROXY_URL for private probes; unavailable is not an empty/healthy inventory."""
-    url = os.environ.get("OC_PROXY_URL", "http://127.0.0.1:4097").rstrip("/") + "/_proxy/status"
+def read_status(session=None, *, base_url: str = "http://127.0.0.1:4097"):
+    """One request against the fixed local proxy status endpoint; unavailable is not an empty/healthy inventory."""
+    url = base_url.rstrip("/") + "/_proxy/status"
     if session is not None:
         url += "?" + urllib.parse.urlencode({"session": session})
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
+        with urllib.request.urlopen(url) as response:
             payload = json.loads(response.read())
         if not isinstance(payload, dict):
             raise ValueError("status shape")

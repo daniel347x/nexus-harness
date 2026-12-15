@@ -33,6 +33,7 @@ Standard-library Python only, apart from the repository's own shared prose-flag 
 from __future__ import annotations
 
 import argparse
+import asyncio
 from dataclasses import dataclass
 import datetime as dt
 import hashlib
@@ -44,8 +45,26 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from typing import Any
 
-from oc_common import prose_flag
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+
+def _add_note_flag(parser: argparse.ArgumentParser, *, help_text: str) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--note", default=None, help=help_text)
+    group.add_argument("--note-file", default=None, help="read --note from a UTF-8 file (or '-' for stdin)")
+
+
+def _resolve_note(args: argparse.Namespace) -> str | None:
+    note_file = getattr(args, "note_file", None)
+    if note_file is not None:
+        if note_file == "-":
+            return sys.stdin.read()
+        return Path(note_file).read_text(encoding="utf-8")
+    return getattr(args, "note", None)
 
 SCRIPT = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_version.sh"
 RESTART = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_restart.sh"
@@ -68,10 +87,6 @@ class Paths:
     @property
     def versions(self) -> Path:
         return self.home / ".local/share/claude/versions"
-
-    @property
-    def locks(self) -> Path:
-        return self.home / ".local/state/claude/locks"
 
     @property
     def settings(self) -> Path:
@@ -133,24 +148,80 @@ def current_version(paths: Paths) -> str | None:
     return name if VERSION_RE.match(name) else None
 
 
-def running_versions(paths: Paths) -> dict[str, int]:
-    """Versions a live process holds an installer lock on: {version: pid}."""
-    held = {}
+def running_versions(
+    paths: Paths,
+    *,
+    room: Any = None,
+    proc_root: Path = Path("/proc"),
+    boot_id_path: Path = Path("/proc/sys/kernel/random/boot_id"),
+) -> dict[str, Any]:
+    """Read running Claude Code versions from Room.open_sessions(engine='claude') + I-9 + /proc/<pid>/exe.
+
+    Display only; never reads ~/.local/state/claude/locks or os.kill(pid, 0). Unreadable /proc or
+    witness entries are reported visibly as 'not known'.
+    """
+    from engine.room import Room
+    from engine.state.process import read_process
+    from engine.store import Store
+
+    own_store = None
+    active_room = room
+    if active_room is None:
+        own_store = Store.open()
+        active_room = Room(own_store)
     try:
-        names = os.listdir(paths.locks)
-    except FileNotFoundError:
-        return held
-    for name in names:
-        if not name.endswith(".lock"):
+        answer = active_room.open_sessions(engine="claude", live=False)
+    finally:
+        if own_store is not None:
+            own_store.close()
+    if not answer.get("ok"):
+        raise Refused(f"Room.open_sessions failed: {answer.get('error')}")
+    rows = answer.get("items") or []
+
+    by_version: dict[str, list[int]] = {}
+    unknown: list[dict[str, Any]] = []
+    for row in rows:
+        sid = row.get("id")
+        pid = row.get("pid")
+        pid_start = row.get("pid_start")
+        boot_id = row.get("boot_id")
+        proc_state = read_process(
+            pid,
+            pid_start,
+            boot_id,
+            proc=proc_root,
+            boot_id_path=boot_id_path,
+        )
+        if proc_state == "gone":
+            continue
+        if proc_state != "alive" or not isinstance(pid, int):
+            unknown.append({"session_id": sid, "pid": pid, "version": "not known", "reason": "process_not_known"})
             continue
         try:
-            data = json.loads((paths.locks / name).read_text())
-            pid = int(data["pid"])
-            os.kill(pid, 0)
-        except (OSError, ValueError, KeyError, TypeError):
+            exe_target = os.readlink(proc_root / str(pid) / "exe")
+        except OSError as exc:
+            unknown.append(
+                {
+                    "session_id": sid,
+                    "pid": pid,
+                    "version": "not known",
+                    "reason": f"exe_unreadable:{type(exc).__name__}",
+                }
+            )
             continue
-        held[name[:-5]] = pid
-    return held
+        name = Path(exe_target).name
+        if VERSION_RE.match(name):
+            by_version.setdefault(name, []).append(pid)
+        else:
+            unknown.append(
+                {
+                    "session_id": sid,
+                    "pid": pid,
+                    "version": "not known",
+                    "reason": f"unrecognized_exe:{name}",
+                }
+            )
+    return {"by_version": by_version, "unknown": unknown}
 
 
 def read_json(path: Path, default=None):
@@ -202,10 +273,7 @@ def update_state(paths: Paths, environ=None) -> dict:
     environ = os.environ if environ is None else environ
     settings = read_json(paths.settings, default={}) or {}
     env_block = settings.get("env") or {}
-    try:  # ~/.claude.json is rewritten by every running claude; a torn read only loses a note
-        config = read_json(paths.global_config, default={}) or {}
-    except Refused:
-        config = {}
+    config = read_json(paths.global_config, default={}) or {}
     reasons = []
     for name in ("DISABLE_UPDATES", "DISABLE_AUTOUPDATER", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"):
         if truthy(env_block.get(name)):
@@ -234,14 +302,23 @@ def update_state(paths: Paths, environ=None) -> dict:
 #   id=opc@claude_version.cmd_status,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=claude_version status: launcher target, versions on disk (running/kept/known-good), the known-good record and who governs automatic updates.,
+#   comment=claude_version status: launcher target, on-disk versions, running versions from Room.open_sessions + I-9 + /proc/<pid>/exe (display only, reporting not known visibly), known-good record, rollback default (never swallowing Refused), and update state.,
 # ]
-def cmd_status(paths: Paths, out=print) -> int:
+def cmd_status(
+    paths: Paths,
+    out=print,
+    *,
+    room: Any = None,
+    proc_root: Path = Path("/proc"),
+    boot_id_path: Path = Path("/proc/sys/kernel/random/boot_id"),
+) -> int:
     current = current_version(paths)
     record = load_record(paths)
     good = good_versions(record)
     on_disk = versions_on_disk(paths)
-    running = running_versions(paths)
+    running_info = running_versions(paths, room=room, proc_root=proc_root, boot_id_path=boot_id_path)
+    running = running_info["by_version"]
+    running_unknown = running_info["unknown"]
     copies = {entry["version"] for entry in record["good"]
               if entry.get("kept_copy") and Path(entry["kept_copy"]).is_file()}
     target = os.readlink(paths.launcher) if paths.launcher.is_symlink() else None
@@ -258,17 +335,20 @@ def cmd_status(paths: Paths, out=print) -> int:
         if version in good:
             tags.append("known-good")
         if version in running:
-            tags.append(f"running (pid {running[version]})")
+            pids_text = ", ".join(str(p) for p in running[version])
+            tags.append(f"running (pid {pids_text})")
         stamp = dt.datetime.fromtimestamp((paths.versions / version).stat().st_mtime).strftime("%Y-%m-%d %H:%M")
         out(f"  {version:<10} installed {stamp}  {' · '.join(tags)}")
+    for item in running_unknown:
+        out(f"  running version:   not known (session={item['session_id']} pid={item['pid']} reason={item['reason']})")
     if good:
         out("known-good:        " + ", ".join(good) + f"   (record: {paths.record})")
         missing = [v for v in good if v not in on_disk]
         for version in missing:
-            how = "kept copy present" if version in copies else "would be re-downloaded (claude install)"
+            how = "kept copy present" if version in copies else "no kept copy"
             out(f"  {version} is no longer in versions/: {how}")
     else:
-        out(f"known-good:        none recorded yet (mark one: claude_version.sh mark-good)")
+        out("known-good:        none recorded yet (mark one: claude_version.sh mark-good)")
     state = update_state(paths)
     if state["frozen_by_us"]:
         out(f"auto-update:       FROZEN (settings.json env {FREEZE_KEY}=1); undo with: claude_version.sh unfreeze")
@@ -284,13 +364,13 @@ def cmd_status(paths: Paths, out=print) -> int:
     if state["legacy_autoupdates_false_ignored"]:
         out("  note: ~/.claude.json autoUpdates=false is the installer's own npm-updater switch; "
             "ignored on this native install (autoUpdatesProtectedForNative=true)")
-    default = None
     try:
         default = choose_target(paths, None)
-    except Refused:
-        pass
-    if default and default != current:
-        out(f"rollback default:  {default}")
+    except Refused as exc:
+        out(f"rollback default:  none ({exc})")
+    else:
+        if default != current:
+            out(f"rollback default:  {default}")
     return 0
 
 
@@ -312,27 +392,83 @@ def keep_copy(paths: Paths, version: str, *, dry_run: bool) -> Path:
 
 
 def last_verdict(paths: Paths, version: str, *, state_root: str | None = None) -> str | None:
-    """The state of the newest verdict for this exact binary (its sha12), or None when there is none."""
+    """The state of the newest advisory verdict for this binary's sha12, or None only when absent."""
     binary = paths.versions / version
     if not binary.is_file():
         return None
     import native_check
+
     root = Path(state_root) if state_root else native_check.state_dir()
+    verdict_path = root / f"check-claude-{sha256(binary)[:12]}.json"
     try:
-        data = json.loads((root / f"check-claude-{sha256(binary)[:12]}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = verdict_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return None
-    return data.get("state") if isinstance(data, dict) else None
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise Refused(f"corrupt_verdict: {verdict_path} is not valid JSON ({exc})") from exc
+    if not isinstance(data, dict):
+        raise Refused(f"corrupt_verdict: {verdict_path} must be a JSON object")
+    return data.get("state")
+
+
+def run_author_note_33_live(binary: Path) -> dict[str, Any]:
+    """Run Author note 33 checks (route variables, reply four fields, effort sources) live on `binary`."""
+    import oc_upgrade_checks
+
+    return oc_upgrade_checks.check_claude_author_note_33(binary)
+
+
+def run_stdio_probe_live(binary: Path) -> dict[str, Any]:
+    """Run `stdio_probe`'s FIFO stdio check live on `binary`."""
+    from claude_headless import stdio_probe
+
+    return asyncio.run(stdio_probe.probe(str(binary)))
+
+
+def _require_live_mark_good_checks(
+    binary: Path,
+    *,
+    author_note_33_checker: Any = None,
+    stdio_checker: Any = None,
+) -> dict[str, Any]:
+    an33_fn = run_author_note_33_live if author_note_33_checker is None else author_note_33_checker
+    stdio_fn = run_stdio_probe_live if stdio_checker is None else stdio_checker
+    try:
+        an33 = an33_fn(binary)
+    except Exception as exc:
+        raise Refused(f"author_note_33_check_failed: {type(exc).__name__}: {exc}") from exc
+    if not isinstance(an33, dict) or an33.get("ok") is not True:
+        reason = an33.get("reason") if isinstance(an33, dict) else f"unreadable result {an33!r}"
+        raise Refused(f"author_note_33_check_failed: {reason or 'unknown result'}")
+    try:
+        stdio = stdio_fn(binary)
+    except Exception as exc:
+        raise Refused(f"stdio_probe_failed: {type(exc).__name__}: {exc}") from exc
+    if not isinstance(stdio, dict) or stdio.get("ok") is not True:
+        reason = stdio.get("reason") if isinstance(stdio, dict) else f"unreadable result {stdio!r}"
+        raise Refused(f"stdio_probe_failed: {reason or 'unknown result'}")
+    return {"author_note_33": an33, "stdio_probe": stdio}
 
 
 # @beacon[
 #   id=opc@claude_version.cmd_mark_good,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Records a version as known-good, keeps a hard link of its binary so the installer's pruning cannot take it away, and prints the last static check's verdict for those bytes (or none).,
+#   comment=Runs Author note 33 checks and stdio_probe FIFO stdio check live before recording a version as known-good (refusing visibly on failure or unknown result), keeps up to 2 atomic binary copies, and writes claude-code-known-good.json.,
 # ]
-def cmd_mark_good(paths: Paths, version: str | None, note: str | None, *, dry_run=False, out=print,
-                  state_root: str | None = None) -> int:
+def cmd_mark_good(
+    paths: Paths,
+    version: str | None,
+    note: str | None,
+    *,
+    dry_run=False,
+    out=print,
+    state_root: str | None = None,
+    author_note_33_checker: Any = None,
+    stdio_checker: Any = None,
+) -> int:
     version = version or current_version(paths)
     if not version:
         raise Refused("no version given and the launcher's current version is unknown")
@@ -341,6 +477,11 @@ def cmd_mark_good(paths: Paths, version: str | None, note: str | None, *, dry_ru
     binary = paths.versions / version
     if not binary.is_file():
         raise Refused(f"{version} is not on disk ({binary}); mark-good needs its binary to keep")
+    _require_live_mark_good_checks(
+        binary,
+        author_note_33_checker=author_note_33_checker,
+        stdio_checker=stdio_checker,
+    )
     record = load_record(paths)
     record["good"] = [entry for entry in record["good"] if entry["version"] != version]
     entry = {"version": version, "marked_at": now_iso(), "note": note or "",
@@ -384,8 +525,7 @@ def cmd_unmark(paths: Paths, version: str, *, dry_run=False, out=print) -> int:
 
 
 def choose_target(paths: Paths, requested: str | None) -> str:
-    """The explicit version, else the newest known-good one that is not current, else the newest
-    older version on disk."""
+    """Return explicit requested version, else strictly the newest recorded known-good version (never unmarked on-disk binaries)."""
     if requested:
         if not VERSION_RE.match(requested):
             raise Refused(f"{requested!r} is not a version number like 2.1.299")
@@ -395,11 +535,10 @@ def choose_target(paths: Paths, requested: str | None) -> str:
     if good:
         older = [v for v in good if current is None or vkey(v) < vkey(current)]
         return (older or good)[-1]
-    older = [v for v in versions_on_disk(paths) if current and vkey(v) < vkey(current)]
-    if older:
-        return older[-1]
-    raise Refused("no known-good version is recorded and no older version is on disk; "
-                  "name one: claude_version.sh rollback 2.1.299")
+    raise Refused(
+        "no known-good version is recorded (unmarked on-disk binaries are never selected automatically); "
+        "name one explicitly: claude_version.sh rollback 2.1.299"
+    )
 
 
 def set_freeze(paths: Paths, frozen: bool, *, dry_run=False, out=print) -> bool:
@@ -510,8 +649,8 @@ def stage_candidate(paths: Paths, version: str, *, out=print) -> tuple[Path | No
     stage_env["HOME"] = str(scratch)
     try:
         done = subprocess.run([installer, "install", version], stdin=subprocess.DEVNULL,
-                              env=stage_env, cwd=str(scratch), timeout=900)
-    except (OSError, subprocess.TimeoutExpired) as error:
+                              env=stage_env, cwd=str(scratch))
+    except OSError as error:
         out(f"check: staging {version} under a scratch HOME failed: {error}")
         return None, scratch
     if done.returncode != 0:
@@ -528,19 +667,36 @@ def stage_candidate(paths: Paths, version: str, *, out=print) -> tuple[Path | No
     return resolved, scratch
 
 
-def cmd_check(paths: Paths, target: str | None, *, state_root: str | None = None, out=print) -> int:
-    """`check [TARGET]`: a file, a version on disk, a version staged under a scratch HOME, or the launcher's target.
-
-    Exit 0 whenever a verdict was written (even `items` or `inconclusive`); 1 only when resolution or staging failed
-    or the run aborted with nothing written. It never executes the checked artifact.
-    """
+def cmd_check(
+    paths: Paths,
+    target: str | None,
+    *,
+    state_root: str | None = None,
+    out=print,
+    author_note_33_checker: Any = None,
+    stdio_checker: Any = None,
+) -> int:
+    """`check [TARGET]`: runs native_check, Author note 33 checks, and stdio_probe FIFO check (advisory display)."""
     import native_check
+
     real_state_root = Path(state_root) if state_root else native_check.state_dir()
+
+    def _run_all(binary: Path, version: str) -> int:
+        verdict = run_check(binary, version=version, state_root=real_state_root, out=out)
+        if not verdict:
+            return 1
+        an33_fn = run_author_note_33_live if author_note_33_checker is None else author_note_33_checker
+        stdio_fn = run_stdio_probe_live if stdio_checker is None else stdio_checker
+        an33 = an33_fn(binary)
+        stdio = stdio_fn(binary)
+        out(f"author-note-33:    {'ok' if isinstance(an33, dict) and an33.get('ok') else 'fail'} ({an33})")
+        out(f"stdio-probe:       {'ok' if isinstance(stdio, dict) and stdio.get('ok') else 'fail'} ({stdio})")
+        return 0 if (isinstance(an33, dict) and an33.get("ok") and isinstance(stdio, dict) and stdio.get("ok")) else 1
+
     if target is not None and Path(target).is_file():
         name = Path(target).name
         version = name if VERSION_RE.match(name) else "unknown"
-        return 0 if run_check(Path(target).resolve(), version=version, state_root=real_state_root,
-                              out=out) else 1
+        return _run_all(Path(target).resolve(), version)
     if target is None:
         if not paths.launcher.is_file():
             out(f"check: no launcher at {paths.launcher}")
@@ -549,11 +705,9 @@ def cmd_check(paths: Paths, target: str | None, *, state_root: str | None = None
         if not resolved.is_file():
             out(f"check: the launcher target {resolved} does not exist")
             return 1
-        return 0 if run_check(resolved, version=current_version(paths) or "unknown",
-                              state_root=real_state_root, out=out) else 1
+        return _run_all(resolved, current_version(paths) or "unknown")
     if VERSION_RE.match(target) and (paths.versions / target).is_file():
-        return 0 if run_check(paths.versions / target, version=target, state_root=real_state_root,
-                              out=out) else 1
+        return _run_all(paths.versions / target, target)
     if not VERSION_RE.match(target):
         out(f"check: {target!r} is neither an existing file nor a version number like 2.1.300")
         return 1
@@ -561,7 +715,7 @@ def cmd_check(paths: Paths, target: str | None, *, state_root: str | None = None
     try:
         if staged is None:
             return 1
-        return 0 if run_check(staged, version=target, state_root=real_state_root, out=out) else 1
+        return _run_all(staged, target)
     finally:
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
@@ -571,11 +725,7 @@ def install_now(installer: str, version: str | None, *, out=print) -> int:
     """Run `[installer, install, VERSION?]` under the real HOME; → the installer's exact exit code."""
     command = [installer, "install"] + ([version] if version else [])
     out(f"installing{' ' + version if version else ' the newest release'} under the real HOME ({installer})")
-    try:
-        done = subprocess.run(command, stdin=subprocess.DEVNULL, timeout=1800)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        out(f"install failed: {error}")
-        return 1
+    done = subprocess.run(command, stdin=subprocess.DEVNULL)
     return done.returncode
 
 
@@ -626,21 +776,23 @@ def cmd_update(paths: Paths, target: str | None, *, state_root: str | None = Non
 
 
 def restore_binary(paths: Paths, version: str, *, dry_run: bool, out) -> str:
-    """Make sure versions/<version> exists: already there, a kept copy, or `claude install`.
-    Returns how ('on-disk', 'kept-copy' or 'installed')."""
+    """Ensure versions/<version> exists from on-disk binary or SHA-256-verified kept copy (zero fallthrough)."""
     dest = paths.versions / version
     if dest.is_file() and dest.stat().st_size > 0:
         return "on-disk"
     record = load_record(paths)
     for entry in record["good"]:
-        copy = Path(entry["kept_copy"]) if entry["version"] == version and entry.get("kept_copy") else None
+        if entry["version"] != version:
+            continue
+        copy = Path(entry["kept_copy"]) if entry.get("kept_copy") else None
         if copy and copy.is_file():
+            if entry.get("sha256") and sha256(copy) != entry["sha256"]:
+                raise Refused(
+                    f"corrupt_kept_copy: kept copy of {version} at {copy} fails its sha256 check"
+                )
             if dry_run:
                 out(f"DRY RUN: would restore {version} from the kept copy {copy}")
                 return "kept-copy"
-            if entry.get("sha256") and sha256(copy) != entry["sha256"]:
-                out(f"kept copy of {version} fails its sha256 check; ignoring it")
-                break
             tmp = dest.with_name(f"{version}.tmp.{os.getpid()}.0")
             try:
                 os.link(copy, tmp)
@@ -650,26 +802,9 @@ def restore_binary(paths: Paths, version: str, *, dry_run: bool, out) -> str:
             os.replace(tmp, dest)
             out(f"restored {version} into {paths.versions} from the kept copy")
             return "kept-copy"
-    # Not on disk at all: the official installer downloads any published version and repoints
-    # the launcher itself. Try the current launcher first, then any other binary on disk.
-    installers = [str(paths.launcher)] + [str(paths.versions / v) for v in reversed(versions_on_disk(paths))]
-    if dry_run:
-        out(f"DRY RUN: would download {version} with `claude install {version}`")
-        return "installed"
-    for exe in installers:
-        if not os.access(exe, os.X_OK):
-            continue
-        out(f"downloading {version}: {exe} install {version}")
-        try:
-            result = subprocess.run([exe, "install", version], stdin=subprocess.DEVNULL, timeout=900)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            out(f"  failed: {exc}")
-            continue
-        if result.returncode == 0 and dest.is_file():
-            return "installed"
-        out(f"  exit {result.returncode}; trying the next binary")
-    raise Refused(f"could not get {version}: not on disk, no kept copy, and `claude install {version}` failed. "
-                  f"Last resort (needs no working claude): curl -fsSL https://claude.ai/install.sh | bash -s {version}")
+    raise Refused(
+        f"no_kept_copy: {version} is not on disk ({dest}) and has no valid kept copy in {paths.record}"
+    )
 
 
 def repoint(paths: Paths, version: str) -> None:
@@ -681,11 +816,17 @@ def repoint(paths: Paths, version: str) -> None:
 
 
 def launcher_reports(paths: Paths) -> str | None:
-    try:
-        result = subprocess.run([str(paths.launcher), "--version"], stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=120)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    result = subprocess.run(
+        [str(paths.launcher), "--version"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise Refused(
+            f"launcher_version_failed: {paths.launcher} --version exited {result.returncode}: "
+            f"{(result.stderr or result.stdout).strip()}"
+        )
     return result.stdout.strip() or None
 
 
@@ -693,7 +834,7 @@ def launcher_reports(paths: Paths) -> str | None:
 #   id=opc@claude_version.cmd_rollback,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=rollback: freeze, then point ~/.local/bin/claude at the known-good (or named) version, restoring it from the kept copy or claude install when pruned; prints the restart step.,
+#   comment=rollback: freeze, then point ~/.local/bin/claude strictly at the chosen known-good (or explicit) version from on-disk or SHA-256-verified kept copy (refusing corrupt_kept_copy visibly with no fallthrough).,
 # ]
 def cmd_rollback(paths: Paths, requested: str | None, *, freeze=True, dry_run=False, out=print) -> int:
     if paths.launcher.exists() and not paths.launcher.is_symlink():
@@ -721,9 +862,8 @@ def cmd_rollback(paths: Paths, requested: str | None, *, freeze=True, dry_run=Fa
         out("WARNING: the launcher does not report the target version")
         return 1
     out("")
-    out("Next, at a settled moment (no Manager turn running): restart the Claude host so every process")
-    out("runs this version (processes already running keep the binary they started with):")
-    out(f'  wsl bash -lc "bash {RESTART} --close-idle --launch-manager --model claude-opus-5-5 --effort high"')
+    out("Next: restart the Claude host so new generations run this version:")
+    out(f'  wsl bash -lc "bash {RESTART}"')
     out("then reload the pane (http://127.0.0.1:9911). Updates stay frozen until:")
     out(f'  wsl bash -lc "bash {SCRIPT} unfreeze"')
     return 0
@@ -739,14 +879,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="current version, versions on disk, known-good, update state")
     check = sub.add_parser("check", help="static checks on a version or a binary file; writes its verdict")
     check.add_argument("target", nargs="?", help="a version (staged under a scratch HOME when absent), or a file path")
-    check.add_argument("--state-root", help="where verdicts and names files live (default: XDG_STATE_HOME)")
+    check.add_argument("--state-root", help="where verdicts and names files live (default: ~/.local/state/opencode-companion/native-surface)")
     upd = sub.add_parser("update", help="check the candidate, then install it (a check never refuses an install)")
     upd.add_argument("version", nargs="?", help="the version to install (default: the newest release)")
-    upd.add_argument("--state-root", help="where verdicts and names files live (default: XDG_STATE_HOME)")
+    upd.add_argument("--state-root", help="where verdicts and names files live (default: ~/.local/state/opencode-companion/native-surface)")
     mark = sub.add_parser("mark-good", help="record a version (default: current) as known-good")
     mark.add_argument("version", nargs="?")
-    mark.add_argument("--state-root", help="where to read the last verdict (default: XDG_STATE_HOME)")
-    prose_flag(mark, "--note", help="why it is good (stored in the record)")
+    mark.add_argument("--state-root", help="where to read the last verdict (default: ~/.local/state/opencode-companion/native-surface)")
+    _add_note_flag(mark, help_text="why it is good (stored in the record)")
     mark.add_argument("--dry-run", action="store_true")
     unmark = sub.add_parser("unmark", help="remove a version from the known-good record")
     unmark.add_argument("version")
@@ -778,7 +918,7 @@ def main(argv=None) -> int:
         if args.command == "update":
             return cmd_update(paths, args.version, state_root=args.state_root)
         if args.command == "mark-good":
-            return cmd_mark_good(paths, args.version, args.note, dry_run=args.dry_run,
+            return cmd_mark_good(paths, args.version, _resolve_note(args), dry_run=args.dry_run,
                                  state_root=args.state_root)
         if args.command == "unmark":
             return cmd_unmark(paths, args.version, dry_run=args.dry_run)

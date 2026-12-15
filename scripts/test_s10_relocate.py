@@ -115,10 +115,10 @@ def _setup_scratch(tmp_path: Path, monkeypatch) -> dict:
     mem_state = tmp_path / "memory-state"
     mem_state.mkdir()
 
-    monkeypatch.setenv("OC_EXPORT_SETTINGS", str(settings_file))
-    monkeypatch.setenv("OC_EXPORT_STATUS", str(status_file))
-    monkeypatch.setenv("OC_EXPORT_RELOCATE_LOCK", str(relocate_lock))
-    monkeypatch.setenv("OC_MEMORY_STATE_DIR", str(mem_state))
+    monkeypatch.setattr(E, "DEFAULT_SETTINGS_PATH", settings_file)
+    monkeypatch.setattr(E, "DEFAULT_STATUS_PATH", status_file)
+    monkeypatch.setattr(R, "relocate_lock_path", lambda: relocate_lock)
+    monkeypatch.setattr(E, "_memory_state_for_repo", lambda repo, **_kw: mem_state)
 
     from engine.state import schema as state_schema
     from engine.store import Store, default_path as engine_default_path
@@ -178,11 +178,11 @@ def _write_pending_request(mem_state: Path, req_id: str, rel: str, body: str) ->
     return path
 
 
-def _drain_pending_request(repo_path: Path, mem_state: Path, req_path: Path, *, wait_s: float = 5.0) -> str:
+def _drain_pending_request(repo_path: Path, mem_state: Path, req_path: Path) -> str:
     """Minimal S10.2-faithful request drain using Repo.foreground() and atomic move to requests/done/."""
     req = json.loads(req_path.read_text(encoding="utf-8"))
     r = Repo(repo_path)
-    with r.foreground(wait_s=wait_s):
+    with r.foreground():
         r.write(req["payload"]["rel"], req["payload"]["body"].encode("utf-8"))
         r.add([req["payload"]["rel"]])
         sha = r.commit(f"memory · {req['id']}\n\nRequest: {req['id']}\n")
@@ -337,7 +337,6 @@ def test_s10_5_dirty_clone_stops_ff_export_status_names_it_and_nexus_view_raises
         # Write status record & verify `oc.sh export status` names README.md (text & --json).
         E.write_status(Repo(l_path), ok=True, run_s=0.1, view_status=vs_blk2)
         monkeypatch.setattr(E, "timer_state", lambda: {"installed": True, "enabled": "enabled", "active": "active"})
-        monkeypatch.setattr(E, "journal_folder", lambda: tmp_path / "no-journal")
         capsys.readouterr()
         assert E.cmd_status(SimpleNamespace(json=False)) == 0
         txt = capsys.readouterr().out
@@ -379,15 +378,42 @@ def test_s10_5_report_landed_in_linux_served_at_once_by_phone_links_and_memory_c
     cfg_mem = mem_config.load(user_path=user_mem)
     assert Path(cfg_mem["nexus_data"]).resolve() == l_path.resolve()
 
-    # Land HTML report directly into Linux copy via Exporter.commit_artifact.
+    # Land HTML report directly into Linux copy via Exporter.commit_artifact (with valid root & unit manifests).
+    import oc_export_manifest as M
+
     settings = E.load_settings()
     assert settings.repository == l_path
-    report_dir = l_path / "programs/2026/12/07--AAA111--demo/artifacts/RPT901"
+    repo_l = Repo(l_path)
+    unit_folder = "programs/2026/12/07--AAA111--demo"
+    unit_manifest = {
+        "schema": M.UNIT_SCHEMA,
+        "unit_kind": "program",
+        "program_profile": "full",
+        "layout_mode": "chapters",
+        "folder": unit_folder,
+        "unit_core": "AAA111",
+        "unit_id": "[ap:AAA111]",
+        "node_uuid": "00000001-0000-4000-8000-000000000001",
+        "card_path": f"{unit_folder}/CARD.md",
+        "title": "demo",
+        "created_day_ny": "2026-12-07",
+        "updated_at": "2026-12-07T00:00:00Z",
+        "records": [],
+        "docks": [],
+        "artifacts": [],
+    }
+    index_manifest = M.upsert_index_entry(M.empty_index_manifest("2026-12-07T00:00:00Z"), unit_manifest)
+    with repo_l.foreground():
+        M.atomic_write_manifest(repo_l, f"{unit_folder}/manifest.json", unit_manifest)
+        M.atomic_write_manifest(repo_l, "manifest.json", index_manifest)
+        repo_l.add([f"{unit_folder}/manifest.json", "manifest.json"])
+        repo_l.commit("AAA111 · seed manifests\n")
+
+    report_dir = l_path / f"{unit_folder}/artifacts/RPT901"
     report_dir.mkdir(parents=True)
     html_body = "<!doctype html><title>Linux Report</title><p>[ap:RPT901]</p>"
     (report_dir / "index.html").write_text(html_body, encoding="utf-8")
-    repo_l = Repo(l_path)
-    ex = E.Exporter(repo_l, None, settings, journal=None, log=lambda *a: None)
+    ex = E.Exporter(repo_l, None, settings, log=lambda *a: None)
     with repo_l.foreground():
         sha = ex.commit_artifact(report_dir, title="Linux Report", reason="oc.sh html land")
     assert sha is not None
@@ -588,7 +614,7 @@ from pathlib import Path
 from oc_export_git import Repo
 r = Repo(Path({str(e_path)!r}))
 print('STARTING', flush=True)
-with r.foreground(wait_s=15.0):
+with r.foreground():
     r.write('memory/redirected.md', b'landed on E after abort\\n')
     r.add(['memory/redirected.md'])
     sha = r.commit('memory · after abort\\n\\nRequest: req-abort-1\\n')
@@ -715,7 +741,7 @@ def test_s10_5_crash_mid_abort_proofs_i_ii_iii(tmp_path, monkeypatch, phase):
         if phase == "i_after_4a_fence":
             assert R.is_fenced(l_path) is True and not R._is_regular_file(l_path / ".git" / "nexus-export")
             with pytest.raises(GitError):
-                _drain_pending_request(l_path, mem_state, req_path, wait_s=2.0)
+                _drain_pending_request(l_path, mem_state, req_path)
             assert R.is_fenced(e_path) is True
             code_e, _, _ = R._git(e_path, "commit", "--allow-empty", "-m", "e blocked", check=False)
             assert code_e != 0
@@ -726,12 +752,12 @@ def test_s10_5_crash_mid_abort_proofs_i_ii_iii(tmp_path, monkeypatch, phase):
                 with Repo(e_path).bulk():
                     pass
             with pytest.raises(Busy, match="double-RETIRED"):
-                _drain_pending_request(e_path, mem_state, req_path, wait_s=2.0)
+                _drain_pending_request(e_path, mem_state, req_path)
         else:
             assert (e_path / ".git" / "nexus-export").is_dir() and R.is_fenced(e_path) is True
             assert R._read_retired(l_path / ".git" / "nexus-export") == e_path
             with pytest.raises(GitError):
-                _drain_pending_request(l_path, mem_state, req_path, wait_s=2.0)
+                _drain_pending_request(l_path, mem_state, req_path)
 
         assert R.read_head(l_path) == head_before
         assert R.read_head(e_path) == head_before
@@ -745,7 +771,7 @@ def test_s10_5_crash_mid_abort_proofs_i_ii_iii(tmp_path, monkeypatch, phase):
         assert R.is_fenced(l_path) is True and R._read_retired(l_path / ".git" / "nexus-export") == e_path
         assert E.load_settings().repository == e_path
 
-        sha = _drain_pending_request(l_path, mem_state, req_path, wait_s=5.0)
+        sha = _drain_pending_request(l_path, mem_state, req_path)
         assert R.read_head(e_path) == sha and R.read_head(l_path) == head_before
         assert Repo(e_path).show(f"memory/{phase}.md") == f"body {phase}\n"
         assert not req_path.exists()
@@ -784,7 +810,7 @@ def test_s10_5_class1_crash_preserves_c_linux_and_unsets_stray_gpg_program(tmp_p
             assert R.local_gpg_program(l_path) == "/bin/false"
             assert R.is_fenced(l_path) is False
 
-        c_linux = _drain_pending_request(e_path, mem_state, req_path, wait_s=5.0)
+        c_linux = _drain_pending_request(e_path, mem_state, req_path)
         assert R.read_head(l_path) == c_linux
         assert (mem_state / "requests" / "done" / req_path.name).is_file()
 
@@ -964,7 +990,7 @@ from pathlib import Path
 from oc_export_git import Repo
 r = Repo(Path({str(e_path)!r}))
 print('STARTING', flush=True)
-with r.foreground(wait_s=15.0):
+with r.foreground():
     r.write('memory/fg-during-move.md', b'committed on linux after step 5\\n')
     r.add(['memory/fg-during-move.md'])
     sha = r.commit('memory · fg during move\\n\\nRequest: req-fg-move\\n')
@@ -1074,10 +1100,10 @@ def _setup_drvfs_scratch(tmp_path: Path, monkeypatch) -> tuple[Path, dict]:
     mem_state = tmp_path / "memory-state"
     mem_state.mkdir(parents=True, exist_ok=True)
 
-    monkeypatch.setenv("OC_EXPORT_SETTINGS", str(settings_file))
-    monkeypatch.setenv("OC_EXPORT_STATUS", str(status_file))
-    monkeypatch.setenv("OC_EXPORT_RELOCATE_LOCK", str(relocate_lock))
-    monkeypatch.setenv("OC_MEMORY_STATE_DIR", str(mem_state))
+    monkeypatch.setattr(E, "DEFAULT_SETTINGS_PATH", settings_file)
+    monkeypatch.setattr(E, "DEFAULT_STATUS_PATH", status_file)
+    monkeypatch.setattr(R, "relocate_lock_path", lambda: relocate_lock)
+    monkeypatch.setattr(E, "_memory_state_for_repo", lambda repo, **_kw: mem_state)
 
     from engine.state import schema as state_schema
     from engine.store import Store, default_path as engine_default_path
@@ -1140,13 +1166,13 @@ def test_s10_5_real_drvfs_class3_apply_and_publish_view(tmp_path, monkeypatch):
 
         # S10.2 writers targeting E: (foreground, bulk, run_lock) follow RETIRED to Linux cleanly.
         redirected = Repo(e_path)
-        with redirected.foreground(wait_s=5.0):
+        with redirected.foreground():
             assert redirected.path == l_path
             redirected.write("programs/2026/12/07--AAA111--demo/CARD.md", b"drvfs card v2\n")
             redirected.add(["programs/2026/12/07--AAA111--demo/CARD.md"])
             c2 = redirected.commit("AAA111 · update via redirect\n\nRequest: req-drvfs-1\n")
         redirected_bulk = Repo(e_path)
-        with redirected_bulk.bulk(wait_s=5.0):
+        with redirected_bulk.bulk():
             assert redirected_bulk.path == l_path
         redirected_run = Repo(e_path)
         with redirected_run.run_lock(wait=False):
@@ -1398,3 +1424,47 @@ def test_relocate_nonblocking_flock_sync_service_stop_and_loud_mail_errors(tmp_p
     assert not (tmp_path / "linux/.git/nexus-export/view-state.json").exists()
 
 
+
+
+def test_s10_5_relocate_and_view_pause_preserve_settings_docks(tmp_path, monkeypatch):
+    """Conductor -046 3-site Settings grant: relocate and pause/unpause view preserve Settings.docks."""
+    _setup_attested_export_actor(tmp_path, monkeypatch)
+    env = _setup_scratch(tmp_path, monkeypatch)
+    docks = [{"core": "DKKEEP", "root_id": "11111111-2222-4333-8444-555555555555"}]
+    E.save_settings(E.Settings(repository=env["e_path"], configured=True, docks=docks), env["settings_file"])
+    mail_store = Store.open(tmp_path / "engine.sqlite3")
+    from engine.state import schema as state_schema
+    state_schema.ensure(mail_store)
+    try:
+        R.relocate(to_path=env["l_path"], apply=True, systemd=env["systemd"], store=mail_store)
+        assert E.load_settings(env["settings_file"]).docks == docks
+        R.set_view_paused(True, settings_file=env["settings_file"], status_file=env["status_file"], store=mail_store)
+        assert E.load_settings(env["settings_file"]).docks == docks
+        R.set_view_paused(False, settings_file=env["settings_file"], status_file=env["status_file"], store=mail_store)
+        assert E.load_settings(env["settings_file"]).docks == docks
+    finally:
+        mail_store.close()
+
+
+def test_s10_5_relocate_recognises_live_wait_mark_via_single_oc_export_git_reader(tmp_path):
+    """Conductor -046 grant [ap:DJZSFC]: live waiter written by _acquire_wait_mark is recognised by relocate's reader."""
+    import oc_export_git as G
+
+    waiting_dir = tmp_path / "waiting"
+    pid = os.getpid()
+    start_s = G.proc_start_time(pid)
+    assert start_s is not None
+
+    mark = G._acquire_wait_mark(waiting_dir)
+    try:
+        assert "~" in mark.name
+        assert R._read_verified_waiters([waiting_dir]) == {(pid, start_s)}
+    finally:
+        G._release_wait_mark(mark)
+
+    # No compatibility branch for bootless legacy marks or wrong boot_id.
+    legacy = waiting_dir / f"{pid}-{start_s}"
+    legacy.write_text(f"{pid} {start_s}\n", encoding="ascii")
+    wrong_boot = waiting_dir / f"{pid}-{start_s}~wrong-boot-id"
+    wrong_boot.write_text(f"{pid} {start_s} wrong-boot-id\n", encoding="ascii")
+    assert R._read_verified_waiters([waiting_dir]) == set()

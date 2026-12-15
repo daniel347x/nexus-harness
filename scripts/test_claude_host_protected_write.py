@@ -23,8 +23,8 @@ from engine.store import Store as EngineStore
 
 TEST_CATALOG = {
     "models": {
-        "claude-opus-4-6": {"family": "claude"},
-        "deepseek-v4": {"family": "deepseek"},
+        "anthropic/claude-opus-4-6": {"family": "claude"},
+        "deepseek/deepseek-v4": {"family": "deepseek"},
     },
     "rules": {
         "no_chinese": ["deepseek", "glm"],
@@ -149,7 +149,9 @@ def test_protected_write_readback_failures_clear_model_and_refuse(tmp_path, monk
         res = await h.launch(
             native_uuid=uid,
             cwd=str(tmp_path),
-            model="claude-opus-4-6",
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
             program="[ap:P90001]",
             auto_initialize=False,
         )
@@ -157,7 +159,7 @@ def test_protected_write_readback_failures_clear_model_and_refuse(tmp_path, monk
         sess = h.sessions[uid]
         sess.ready = True
         with eng.write("state") as tx:
-            session_writers.confirm_model(tx, session=exec_id, generation=1, model="claude-opus-4-6")
+            session_writers.confirm_model(tx, session=exec_id, generation=1, model="anthropic/claude-opus-4-6")
 
         sess._readback_override = lambda: readback
         w = {"pid": os.getpid(), "pid_start": 1, "boot_id": "boot-pr"}
@@ -218,7 +220,9 @@ def test_protected_write_succeeds_and_catches_race_between_readback_and_writer_g
         res = await h.launch(
             native_uuid=uid,
             cwd=str(tmp_path),
-            model="claude-opus-4-6",
+            model="anthropic/claude-opus-4-6",
+            effort="high",
+            system_prompt="",
             program="[ap:P90001]",
             auto_initialize=False,
         )
@@ -226,7 +230,7 @@ def test_protected_write_succeeds_and_catches_race_between_readback_and_writer_g
         sess = h.sessions[uid]
         sess.ready = True
         with eng.write("state") as tx:
-            session_writers.confirm_model(tx, session=exec_id, generation=1, model="claude-opus-4-6")
+            session_writers.confirm_model(tx, session=exec_id, generation=1, model="anthropic/claude-opus-4-6")
 
         sess._readback_override = lambda: good_readback
         w = {"pid": os.getpid(), "pid_start": 1, "boot_id": "boot-pr2"}
@@ -246,7 +250,7 @@ def test_protected_write_succeeds_and_catches_race_between_readback_and_writer_g
         # Case 2: Re-confirm model and clear race hook -> clean protected write succeeds!
         sess._before_protected_write_hook = None
         with eng.write("state") as tx:
-            session_writers.confirm_model(tx, session=exec_id, generation=1, model="claude-opus-4-6")
+            session_writers.confirm_model(tx, session=exec_id, generation=1, model="anthropic/claude-opus-4-6")
         ans_ok = await sess.send(generation=1, message_id=m_race, native_id="nid-race", witness=w, text="allowed-protected", delivery="steer")
         assert ans_ok["status"] == "written"
 

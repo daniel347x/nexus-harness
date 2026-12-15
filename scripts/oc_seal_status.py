@@ -1,14 +1,13 @@
-"""Room-only program status, fail-closed ancestry, and cache-only root reads (U7-P7 + CH-P-16).
+"""Room-only program status, fail-closed ancestry, and cache-only root reads (U7-P7).
 
 Every program inventory, lifecycle, kind, pause, and stance question is answered strictly by
 Room (engine.sqlite3). Workflowy ``node.scry(depth=0)`` is used solely as a cache-only
-display/handle read (preserving NEXUS's direct ``j["archived"]`` provenance disclosure per
-CH-P-16 for both standalone and nested archived roots, and failing closed when ``archived``
-is flagged without a valid matching provenance entry carrying a non-empty ``archive_file``).
+display/handle read returning positive ``archived: True | False | None`` and typed
+``unreadable`` / ``transient`` error classification.
 
 Zero History/SQLite copy reads, zero local root cache, zero Workflowy YAML control-plane
-parsing, zero silent ancestry truncation, and zero fail-open ``--under`` / ``seals_dock``
-coercion.
+parsing, zero CH-P-16 archive provenance extraction, zero silent ancestry truncation, and
+zero fail-open ``--under`` / ``seals_dock`` coercion.
 """
 from __future__ import annotations
 
@@ -79,77 +78,17 @@ def classify_error(error: Any) -> str:
     return "unreadable" if tool_error_code(error) == "not_found" else "transient"
 
 
-def _extract_archive_provenance(
-    reply: dict[str, Any],
-    root_id: str | None,
-    requested_handle: str,
-) -> tuple[dict[str, Any] | None, str | None]:
-    """Match NEXUS's direct j['archived'] disclosure entry for root_id (CH-P-16).
-
-    Supports both standalone (uuid == archive_root) and nested (uuid != archive_root)
-    archived roots. Fails closed with an error reason if archived is signalled without a
-    valid matching provenance entry carrying a non-empty archive_file.
-    """
-    raw = reply.get("archived")
-    entries: list[dict[str, Any]] = []
-    if isinstance(raw, dict):
-        entries = [raw]
-    elif isinstance(raw, list):
-        entries = [item for item in raw if isinstance(item, dict)]
-
-    if not entries:
-        return None, "archived disclosure missing valid provenance entries"
-    if not isinstance(root_id, str) or not root_id.strip():
-        return None, "archived root missing resolved id"
-
-    matched: dict[str, Any] | None = None
-    for entry in entries:
-        entry_uuid = entry.get("uuid") if isinstance(entry.get("uuid"), str) else entry.get("id")
-        if isinstance(entry_uuid, str) and entry_uuid == root_id:
-            matched = entry
-            break
-    if matched is None:
-        return None, f"no archived disclosure entry matches root id {root_id}"
-
-    archive_file = matched.get("archive_file")
-    if not isinstance(archive_file, str) or not archive_file.strip():
-        return None, f"archived disclosure entry for {root_id} missing non-empty archive_file"
-
-    archive_root = matched.get("archive_root")
-    if archive_root is not None and (not isinstance(archive_root, str) or not archive_root.strip()):
-        return None, f"archived disclosure entry for {root_id} has invalid archive_root"
-
-    entry_handle = matched.get("handle")
-    archive_handle = (
-        entry_handle.strip()
-        if isinstance(entry_handle, str) and entry_handle.strip()
-        else requested_handle
-    )
-    entry_uuid = matched.get("uuid") if isinstance(matched.get("uuid"), str) else matched.get("id")
-    archive_uuid = entry_uuid.strip() if isinstance(entry_uuid, str) and entry_uuid.strip() else root_id
-
-    return (
-        {
-            "archive_file": archive_file.strip(),
-            "archive_root": archive_root.strip() if isinstance(archive_root, str) else None,
-            "archive_handle": archive_handle,
-            "archive_uuid": archive_uuid,
-        },
-        None,
-    )
-
-
 # @beacon[
 #   id=opc-history@oc_seal_status.read_root,
 #   slice_labels=opc-history,opc-archive,
 #   kind=ast,
-#   comment=Cache-only node.scry(depth=0, size_limit=1, allow_anchor_dock=True) display/handle read with typed unreadable/transient/archive_verification_error classification and positive archived True/False/None; preserves NEXUS direct j['archived'] disclosure (archive_file, archive_root, archive_handle, archive_uuid) for standalone and nested archived roots per CH-P-16 and fails closed if archived lacks valid non-empty archive_file provenance.,
+#   comment=Cache-only node.scry(depth=0, size_limit=1, allow_anchor_dock=True) display/handle read with typed unreadable/transient error classification and positive archived True/False/None (zero CH-P-16 provenance extraction and zero control-plane state reads).,
 # ]
 async def read_root(wf: Any, handle: str) -> dict[str, Any]:
     """Read one node from cache/archive without control-plane state parsing.
 
     Returns dict with keys: name, note, parent_id, id, archived (True|False|None),
-    archive_file, archive_root, archive_handle, archive_uuid, error, detail.
+    error ('unreadable'|'transient'|None), detail.
     """
     try:
         txt = await wf.call(
@@ -164,10 +103,6 @@ async def read_root(wf: Any, handle: str) -> dict[str, Any]:
             "parent_id": None,
             "id": None,
             "archived": None,
-            "archive_file": None,
-            "archive_root": None,
-            "archive_handle": handle,
-            "archive_uuid": None,
             "error": classify_error(error),
             "detail": str(error)[:300],
         }
@@ -185,56 +120,17 @@ async def read_root(wf: Any, handle: str) -> dict[str, Any]:
             "parent_id": None,
             "id": None,
             "archived": None,
-            "archive_file": None,
-            "archive_root": None,
-            "archive_handle": handle,
-            "archive_uuid": None,
             "error": classify_error(j if isinstance(j, dict) else txt),
             "detail": detail[:300],
         }
 
-    root_id = root.get("id")
     is_archived = bool(j.get("archived") or j.get("archive_warning"))
-    if is_archived:
-        prov, prov_error = _extract_archive_provenance(j, root_id, handle)
-        if prov is None:
-            return {
-                "name": "",
-                "note": "",
-                "parent_id": None,
-                "id": root_id,
-                "archived": None,
-                "archive_file": None,
-                "archive_root": None,
-                "archive_handle": handle,
-                "archive_uuid": None,
-                "error": "archive_verification_error",
-                "detail": prov_error or "invalid archived provenance disclosure",
-            }
-        return {
-            "name": root.get("name") or "",
-            "note": root.get("note") or "",
-            "parent_id": root.get("parent_id"),
-            "id": root_id,
-            "archived": True,
-            "archive_file": prov["archive_file"],
-            "archive_root": prov["archive_root"],
-            "archive_handle": prov["archive_handle"],
-            "archive_uuid": prov["archive_uuid"],
-            "error": None,
-            "detail": None,
-        }
-
     return {
         "name": root.get("name") or "",
         "note": root.get("note") or "",
         "parent_id": root.get("parent_id"),
-        "id": root_id,
-        "archived": False,
-        "archive_file": None,
-        "archive_root": None,
-        "archive_handle": None,
-        "archive_uuid": None,
+        "id": root.get("id"),
+        "archived": is_archived,
         "error": None,
         "detail": None,
     }
@@ -244,7 +140,7 @@ async def read_root(wf: Any, handle: str) -> dict[str, Any]:
 #   id=opc-history@oc_seal_status.ancestors_of,
 #   slice_labels=opc-history,opc-archive,
 #   kind=ast,
-#   comment=Fail-closed parent chain walk via memoized cache-only read_root calls: raises AncestorReadError on any unreadable/transient/verification error, AncestorCycleError on parent cycles, and AncestorDepthLimitError on depth overflow instead of silently truncating.,
+#   comment=Fail-closed parent chain walk via memoized cache-only read_root calls: raises AncestorReadError on any unreadable/transient error, AncestorCycleError on parent cycles, and AncestorDepthLimitError on depth overflow instead of silently truncating.,
 # ]
 async def ancestors_of(
     wf: Any,
@@ -432,9 +328,15 @@ def _display_title(room_row: dict[str, Any], root: dict[str, Any] | None, core: 
     if isinstance(room_row.get("title"), str) and room_row["title"].strip():
         return room_row["title"].strip()
     if root and not root.get("error") and root.get("name"):
-        from oc_common import program_short_name
-
-        return program_short_name(root["name"], f"[ap:{core}]")
+        text = re.sub(r"^\[name: not editable\]\s*", "", str(root["name"]))
+        text = re.sub(r"\[ap:[A-Za-z0-9]{3,}\]", "", text).strip()
+        text = re.sub(r"\s#[\w-]+", "", text).strip()
+        text = re.sub(r"^[^\w\[]+", "", text)
+        match = re.search(r"PROGRAM\s*:\s*(.+)", text)
+        if match:
+            text = match.group(1)
+        text = re.split(r"\s+[—–-]{1,2}\s+", text, maxsplit=1)[0].strip()
+        return text or core
     return core
 
 
@@ -476,8 +378,6 @@ async def scan(
             "lead": room_row.get("lead"),
             "sealed_at": room_row.get("sealed_at"),
             "archived": root.get("archived") if root else None,
-            "archive_file": root.get("archive_file") if root else None,
-            "archive_root": root.get("archive_root") if root else None,
             "parent_id": root.get("parent_id") if root else None,
             "error": root.get("error") if root else None,
             "detail": root.get("detail") if root else None,

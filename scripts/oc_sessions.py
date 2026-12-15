@@ -9,12 +9,14 @@
 
 All program membership, roles, seats, sockets, lifecycles, sealed timestamps, and recorded
 human-report links come strictly from Room (`Room.session`, `Room.session_chain`,
-`Room.open_sessions`, `Room.program`, `Room.programs`, `Room.seat`, `Room.reports`).
+`Room.open_sessions`, `Room.program`, `Room.programs`, `Room.seat`, `Room.reports`,
+`Room.dev_roots`, `Room.snapshots`, `Room.snapshot`).
 OpenCode `metadata` and `agent` fields are never read, Workflowy replies fail closed via
 `_require_wf_ok`, shelf peeks fail closed via `_shelf_rows`, git checks carry no local wait
-cap and never swallow errors, and both snapshot writers are etch-only until Design F2's
-`snapshots` table locks recorded-handle replacement. Explicit single-session deletion lives
-solely in `oc.sh history purge --key` (design §3.9.11).
+cap and never swallow errors, and both snapshot writers are strictly etch-only over Store
+module `snapshots` (`§3.9.10`: mint unique `[ap:CORE]`, commit row before capture, etch
+without deleting anything). Explicit single-session deletion lives solely in
+`oc.sh history purge --key` (design §3.9.11).
 """
 from __future__ import annotations
 
@@ -26,8 +28,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -215,7 +219,7 @@ def split_handles(values: Sequence[str] | None) -> list[str]:
 #   id=oc_sessions@_require_wf_ok,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Strict fail-closed gate for every Workflowy reply in oc_sessions (node.etch, glimpse.run, anchor.point.promote): requires a decoded JSON dict with success is True and no truthy error, raising WorkflowyReplyError on None, malformed JSON, non-dict, missing/false success, or error.,
+#   comment=Strict fail-closed gate for every Workflowy reply in oc_sessions (anchor.point.capture, glimpse.run, anchor.point.promote): requires a decoded JSON dict with success is True and no truthy error, raising WorkflowyReplyError on None, malformed JSON, non-dict, missing/false success, or error.,
 # ]
 def _require_wf_ok(reply: Any, op: str) -> dict[str, Any]:
     """Require a Workflowy reply to decode to a dict with `success is True` and no error."""
@@ -1129,15 +1133,16 @@ def _format_recorded_owner(dev_root: Mapping[str, Any] | None) -> str:
 
 # @beacon[
 #   id=oc_sessions@worktree_rows,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Advisory git-worktree inventory over WORKTREE_REPOS: runs read-only git commands with zero local wait cap and loud GitCommandError propagation, and reads ownership strictly from recorded dev_roots rows (showing 'not recorded' when absent, zero CWD guessing).,
+#   comment=Advisory git-worktree inventory over WORKTREE_REPOS: runs read-only git commands with zero local wait cap and loud GitCommandError propagation, and reads ownership strictly from Room.dev_roots(root_path=..., state='active') or injected dev_roots rows (showing 'not recorded' when absent, failing closed on Room errors, zero CWD guessing).,
 # ]
 def worktree_rows(
     repos: Sequence[str] = WORKTREE_REPOS,
     root: str = REPOS_ROOT,
     *,
     dev_roots: Mapping[str, Mapping[str, Any]] | None = None,
+    room: Any = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> list[dict[str, Any]]:
     """Return one advisory row per linked worktree across `repos`; raises GitCommandError on git failure."""
@@ -1150,11 +1155,31 @@ def worktree_rows(
             raise GitCommandError(f"{name}: git worktree list failed: {detail}")
         jobs.extend((name, primary, w) for w in parse_worktree_list(r.stdout)[1:])
 
-    owners_map = dev_roots or {}
+    owners_map: dict[str, Mapping[str, Any]] = {}
+    if dev_roots is not None:
+        for raw_key, row in dev_roots.items():
+            owners_map[str(raw_key)] = row
+            owners_map[os.path.realpath(str(raw_key))] = row
+    elif room is not None and jobs:
+        for _name, _primary, w in jobs:
+            wt_path = str(w["worktree"])
+            canon = os.path.realpath(wt_path)
+            if canon in owners_map:
+                continue
+            ans = room.dev_roots(root_path=canon, state="active")
+            if not isinstance(ans, dict) or ans.get("ok") is not True or ans.get("error"):
+                err = ans.get("error") if isinstance(ans, dict) else ans
+                code = ans.get("code") if isinstance(ans, dict) else "room_unavailable"
+                raise SessionsReadError(f"Room.dev_roots({canon!r}) failed ({code}): {err}")
+            items = ans.get("items") or ()
+            if items:
+                owners_map[canon] = items[0]
+                owners_map[wt_path] = items[0]
 
     def one(job: tuple[str, str, dict[str, Any]]) -> dict[str, Any]:
         name, primary, w = job
         path = str(w["worktree"])
+        canon = os.path.realpath(path)
         head = str(w.get("HEAD") or "")
         landed, in_main = landed_state(primary, head, runner=runner) if head else ("? (no HEAD)", False)
         if "prunable" in w:
@@ -1162,6 +1187,7 @@ def worktree_rows(
         else:
             dirty, clean = dirty_state(path, runner=runner)
         removable = in_main and clean
+        owner_row = owners_map.get(canon) or owners_map.get(path)
         return {
             "repo": name,
             "primary": primary,
@@ -1173,7 +1199,7 @@ def worktree_rows(
             "dirty": dirty,
             "clean": clean,
             "locked": "locked" in w,
-            "owner": _format_recorded_owner(owners_map.get(path)),
+            "owner": _format_recorded_owner(owner_row),
             "command": f'git -C "{primary}" worktree remove "{path}"' if removable else None,
         }
 
@@ -1214,14 +1240,140 @@ def worktrees_tree(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
     }
 
 
-# ----------------------------------------------------------------------------- Dock snapshot writes (etch-only)
+# ----------------------------------------------------------------------------- Dock snapshot writes (etch-only, Store module snapshots)
+
+_BASE36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+class _SnapshotCursor:
+    """Minimal read-only cursor adapting ReadSnapshot.read for check_caller."""
+
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = rows
+
+    def fetchone(self) -> Any:
+        return self._rows[0] if self._rows else None
+
+
+class _SnapshotTx:
+    """Minimal read-only Tx adapter over Store.read_snapshot() for check_caller."""
+
+    def __init__(self, snap: Any) -> None:
+        self._snap = snap
+
+    def execute(self, sql: str, args: Sequence[Any] = ()) -> _SnapshotCursor:
+        return _SnapshotCursor(list(self._snap.read(sql, args)))
+
+
+def _utc_iso(now_fn: Callable[[], datetime] | None = None) -> str:
+    dt = datetime.now(timezone.utc) if now_fn is None else now_fn()
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _canonical_scope_key(
+    mode: str,
+    *,
+    scope_key: str | None = None,
+    programs: Sequence[str] | None = None,
+) -> str:
+    if mode in ("program", "shelves"):
+        return ""
+    if mode != "scoped":
+        raise ValueError(f"unsupported snapshot mode: {mode!r}")
+    if programs:
+        return ",".join(sorted({canonical_program(p) for p in programs}))
+    if scope_key and scope_key.strip():
+        parts = [p.strip() for p in scope_key.split(",") if p.strip()]
+        return ",".join(sorted({canonical_program(p) for p in parts}))
+    raise ValueError("scoped snapshot requires at least one program handle")
+
+
+def _attest_snapshot_caller(store: Any, *, env: Mapping[str, Any] | None = None) -> str:
+    """Attest an open session caller strictly via aligned I-3 before writing a snapshot."""
+    from engine.identity import IdentityRefused, session_identity
+    from engine.state import StateRefused
+    from engine.state.sessions import check_caller
+
+    try:
+        sid = session_identity(env)
+    except IdentityRefused as error:
+        raise SessionsReadError(f"{error.code}: {error.message}") from None
+    with store.read_snapshot() as snap:
+        try:
+            check_caller(_SnapshotTx(snap), sid, env=env)
+        except StateRefused as error:
+            raise SessionsReadError(f"{error.code}: {error.message}") from None
+    return sid
+
+
+def _mint_and_insert_snapshot(
+    store: Any,
+    *,
+    dock: str,
+    mode: str,
+    scope_key: str,
+    created_by: str,
+    created_at: str,
+    handle_fn: Callable[[], str] | None = None,
+) -> str:
+    """Mint a fresh unique 6-char base36 [ap:CORE] checked against Room.snapshot and commit before NEXUS capture."""
+    from engine.room import Room
+    from engine.snapshots import schema as snapshots_schema
+
+    snapshots_schema.ensure(store)
+    room = Room.over(store)
+    with store.write("snapshots") as tx:
+        for _ in range(128):
+            if handle_fn is not None:
+                candidate = canonical_program(handle_fn())
+            else:
+                core = "".join(secrets.choice(_BASE36) for _ in range(6))
+                candidate = f"[ap:{core}]"
+            ans = room.snapshot(candidate, tx=tx)
+            if isinstance(ans, dict) and ans.get("code") == "not_found":
+                tx.execute(
+                    """INSERT INTO snapshots (
+                           handle, dock, mode, scope_key, root_uuid,
+                           created_at, created_by, etched_at
+                       ) VALUES (?, ?, ?, ?, NULL, ?, ?, NULL)""",
+                    (candidate, dock, mode, scope_key, created_at, created_by),
+                )
+                return candidate
+            if isinstance(ans, dict) and ans.get("ok") is True:
+                continue
+            raise SessionsReadError(f"Room.snapshot({candidate}) failed during minting: {ans}")
+    raise SessionsReadError("could not allocate a unique snapshot [ap:CORE] handle")
+
+
+def _extract_captured_uuid(reply_dict: Mapping[str, Any]) -> str | None:
+    """Extract the created root UUID from an anchor.point.capture acknowledgement."""
+    detail = reply_dict.get("detail")
+    if isinstance(detail, Mapping):
+        for key in ("uuid", "node_id"):
+            val = detail.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        ids = detail.get("root_node_ids")
+        if isinstance(ids, list) and ids and isinstance(ids[0], str) and ids[0].strip():
+            return ids[0].strip()
+    top_uuid = reply_dict.get("uuid")
+    if isinstance(top_uuid, str) and top_uuid.strip():
+        return top_uuid.strip()
+    ids = find_yaml_key(reply_dict, "root_node_ids")
+    if isinstance(ids, list) and ids and isinstance(ids[0], str) and ids[0].strip():
+        return ids[0].strip()
+    return None
 
 
 # @beacon[
 #   id=oc_sessions@write_snapshot,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Etch one program-monitoring snapshot under the target Dock validating node.etch and optional glimpse.run strictly via _require_wf_ok: etch-only with zero title-prefix child scanning and zero node.delete until Design F2 snapshots table locks recorded-handle replacement.,
+#   comment=Etch-only program/scoped snapshot writer over Store module snapshots (Design §3.9.10): attests I-3 caller, mints a unique [ap:CORE] handle checked via Room.snapshot, commits the snapshots row before calling anchor.point.capture(nodes=[root], ap_id=handle), updates root_uuid and etched_at on acknowledgement, and deletes nothing.,
 # ]
 async def write_snapshot(
     root: dict[str, Any],
@@ -1230,41 +1382,75 @@ async def write_snapshot(
     mode: str = "program",
     modal_tab: str | None = None,
     *,
+    scope_key: str = "",
+    programs: Sequence[str] | None = None,
     wf: Any = None,
+    store: Any = None,
+    env: Mapping[str, Any] | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    handle_fn: Callable[[], str] | None = None,
 ) -> int:
-    """Etch the snapshot root strictly with `_require_wf_ok`; zero title-prefix deletion."""
-    del mode
+    """Mint and record one `snapshots` row, then etch via `anchor.point.capture`; delete nothing."""
+    from engine.store import Store
+
+    if mode not in ("program", "scoped"):
+        raise ValueError(f"write_snapshot mode must be 'program' or 'scoped', got {mode!r}")
+    canon_scope = _canonical_scope_key(mode, scope_key=scope_key, programs=programs)
     n_nodes = _count_nodes(root)
     if dry_run:
         print(
-            f"DRY RUN — would etch 1 snapshot ({n_nodes} nodes) under {dock[:8]} "
-            "(etch-only: old-snapshot replacement awaits Design F2 snapshots table; zero deletes)"
+            f"DRY RUN — would etch 1 snapshot ({n_nodes} nodes, mode={mode}) under {dock[:8]} "
+            "(etch-only via snapshots table; zero deletes)"
         )
         return 0
-    async with _workflowy_client(wf) as client:
-        t0 = time.time()
-        reply = await client.call("node", "etch", {"parent_handle": dock, "nodes": [root]})
-        j = _require_wf_ok(reply, "node.etch")
-        new_ids = find_yaml_key(j, "root_node_ids")
-        new_id = (
-            new_ids[0].strip()
-            if isinstance(new_ids, list) and new_ids and isinstance(new_ids[0], str) and new_ids[0].strip()
-            else None
+
+    opened_store = Store.open() if store is None else None
+    active_store = opened_store if opened_store is not None else store
+    try:
+        caller = _attest_snapshot_caller(active_store, env=env)
+        created_at = _utc_iso(now_fn)
+        handle = _mint_and_insert_snapshot(
+            active_store,
+            dock=dock,
+            mode=mode,
+            scope_key=canon_scope,
+            created_by=caller,
+            created_at=created_at,
+            handle_fn=handle_fn,
         )
-        if not new_id:
-            raise WorkflowyReplyError(
-                f"node.etch: confirmed success=True but root_node_ids was missing or empty: {str(reply)[:240]}"
+
+        async with _workflowy_client(wf) as client:
+            t0 = time.time()
+            reply = await client.call(
+                "anchor",
+                "point.capture",
+                {"parent_handle": dock, "nodes": [root], "ap_id": handle},
             )
-        print(f"📸 wrote snapshot · {n_nodes} nodes · {time.time() - t0:.0f}s · {new_id}")
-        if modal_tab:
-            modal_reply = await client.call(
-                "glimpse",
-                "run",
-                {"root_handle": new_id, "sort_by": "none", "push_to_modal": True, "target_tab": modal_tab},
-            )
-            _require_wf_ok(modal_reply, "glimpse.run")
-            print(f"   modal ← snapshot {new_id[:8]} → tab '{modal_tab}'")
-        return 0
+            j = _require_wf_ok(reply, "anchor.point.capture")
+            new_id = _extract_captured_uuid(j)
+            if not new_id:
+                raise WorkflowyReplyError(
+                    f"anchor.point.capture: confirmed success=True but uuid/root_node_ids was missing: {str(reply)[:240]}"
+                )
+            etched_at = _utc_iso(now_fn)
+            with active_store.write("snapshots") as tx:
+                tx.execute(
+                    "UPDATE snapshots SET root_uuid = ?, etched_at = ? WHERE handle = ?",
+                    (new_id, etched_at, handle),
+                )
+            print(f"📸 wrote snapshot {handle} · {n_nodes} nodes · {time.time() - t0:.0f}s · {new_id}")
+            if modal_tab:
+                modal_reply = await client.call(
+                    "glimpse",
+                    "run",
+                    {"root_handle": new_id, "sort_by": "none", "push_to_modal": True, "target_tab": modal_tab},
+                )
+                _require_wf_ok(modal_reply, "glimpse.run")
+                print(f"   modal ← snapshot {new_id[:8]} → tab '{modal_tab}'")
+            return 0
+    finally:
+        if opened_store is not None:
+            opened_store.close()
 
 
 # ----------------------------------------------------------------------------- shelf snapshots (mode 'shelves')
@@ -1354,9 +1540,9 @@ def _extract_single_promoted_uuid(reply_dict: Mapping[str, Any]) -> str | None:
 
 # @beacon[
 #   id=oc_sessions@write_shelves_snapshot,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Etch one shelf snapshot root and promote derivative shelf/subshelf/item copies validating every reply strictly via _require_wf_ok and _shelf_rows: refuses empty or short promote results with zero section_id=root_id fallback, zero title-prefix scanning, and zero node.delete until Design F2 snapshots table locks.,
+#   comment=Etch-only shelf snapshot writer over Store module snapshots (Design §3.9.10): attests I-3 caller, mints a unique [ap:CORE] handle checked via Room.snapshot, commits the snapshots row before calling anchor.point.capture(name+content+ap_id), updates root_uuid on acknowledgement, promotes derivative shelf/subshelf/item copies fail-closed, records etched_at on clean completion, and deletes nothing.,
 # ]
 async def write_shelves_snapshot(
     args: argparse.Namespace,
@@ -1365,8 +1551,14 @@ async def write_shelves_snapshot(
     shelves: Sequence[tuple[str, str, str]] | None = None,
     subshelves: Mapping[str, Sequence[tuple[str, str, str]]] | None = None,
     clean_name_fn: Callable[[str], str] | None = None,
+    store: Any = None,
+    env: Mapping[str, Any] | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    handle_fn: Callable[[], str] | None = None,
 ) -> int:
-    """Etch the shelf snapshot root and promote derivative copies strictly fail-closed; zero deletes."""
+    """Mint and record one `snapshots` row, capture root via `anchor.point.capture`, and promote derivative copies."""
+    from engine.store import Store
+
     if clean_name_fn is None or subshelves is None:
         from oc_shelves import SUBSHELVES as _DEFAULT_SUBSHELVES, clean_name as _default_clean_name
 
@@ -1382,12 +1574,12 @@ async def write_shelves_snapshot(
         "name": f"📸 Shelf Snapshot · {datetime.now():%Y-%m-%d %H:%M} · {len(selected)} shelves · {limit_txt} · derivative copies",
         "note": (
             "Generated by `scripts/oc_sessions.py --to-dock --mode shelves` (opencode-companion). "
-            "Etch-only until Design F2's `snapshots` table locks recorded-handle replacement."
+            "Etch-only snapshot recorded in Store module `snapshots` (§3.9.10); deletes nothing."
         ),
     }
 
-    async with _workflowy_client(wf) as client:
-        if args.dry_run:
+    if args.dry_run:
+        async with _workflowy_client(wf) as client:
             print(
                 f"DRY RUN — would etch the shelf snapshot root under {args.dock[:8]} and promote "
                 f"{len(selected)} shelf root note(s) (etch-only; zero deletes):"
@@ -1402,101 +1594,135 @@ async def write_shelves_snapshot(
                         print(f"      ⧉ {clean_name_fn(str(r.get('name', '')))[:110]}")
             return 0
 
-        t0 = time.time()
-        etch_raw = await client.call("node", "etch", {"parent_handle": args.dock, "nodes": [root]})
-        etch_dict = _require_wf_ok(etch_raw, "node.etch")
-        ids = find_yaml_key(etch_dict, "root_node_ids")
-        root_id = ids[0].strip() if isinstance(ids, list) and ids and isinstance(ids[0], str) and ids[0].strip() else None
-        if not root_id:
-            raise WorkflowyReplyError(
-                f"node.etch: confirmed success=True but root_node_ids was missing or empty: {str(etch_raw)[:240]}"
+    opened_store = Store.open() if store is None else None
+    active_store = opened_store if opened_store is not None else store
+    try:
+        caller = _attest_snapshot_caller(active_store, env=env)
+        created_at = _utc_iso(now_fn)
+        snap_handle = _mint_and_insert_snapshot(
+            active_store,
+            dock=args.dock,
+            mode="shelves",
+            scope_key="",
+            created_by=caller,
+            created_at=created_at,
+            handle_fn=handle_fn,
+        )
+
+        async with _workflowy_client(wf) as client:
+            t0 = time.time()
+            capture_raw = await client.call(
+                "anchor",
+                "point.capture",
+                {"parent_handle": args.dock, "name": root["name"], "content": root["note"], "ap_id": snap_handle},
             )
-        print(f"📸 wrote snapshot root · {time.time() - t0:.0f}s · {root_id}")
-
-        landed = 0
-        failed = 0
-        for key, label, handle in selected:
-            rows = await _shelf_rows(client, handle)
-            print(f"   {label}")
-            try:
-                pr_raw = await client.call(
-                    "anchor",
-                    "point.promote",
-                    {"items": [{"handle": handle, "destination": root_id, "mode": "derivative", "children": False}]},
+            capture_dict = _require_wf_ok(capture_raw, "anchor.point.capture")
+            root_id = _extract_captured_uuid(capture_dict)
+            if not root_id:
+                raise WorkflowyReplyError(
+                    f"anchor.point.capture: confirmed success=True but uuid/root_node_ids was missing: {str(capture_raw)[:240]}"
                 )
-                pr = _require_wf_ok(pr_raw, f"anchor.point.promote({handle})")
-            except WorkflowyReplyError as error:
-                failed += 1
-                print(f"      ⚠️ shelf-root copy failed (aborting this shelf, zero root fallback): {error}")
-                continue
-
-            section_id = _extract_single_promoted_uuid(pr)
-            if section_id is None:
-                failed += 1
-                print(
-                    f"      ⚠️ shelf-root promote did not return 1 promoted copy.uuid for {handle}; "
-                    "aborting subshelves and items for this shelf"
+            with active_store.write("snapshots") as tx:
+                tx.execute(
+                    "UPDATE snapshots SET root_uuid = ? WHERE handle = ?",
+                    (root_id, snap_handle),
                 )
-                continue
+            print(f"📸 wrote snapshot root {snap_handle} · {time.time() - t0:.0f}s · {root_id}")
 
-            landed += 1
-            print("      ⧉ derived · shelf root note")
-
-            for _skey, slabel, shandle in subshelves.get(key, ()):
+            landed = 0
+            failed = 0
+            for key, label, handle in selected:
+                rows = await _shelf_rows(client, handle)
+                print(f"   {label}")
                 try:
-                    prs_raw = await client.call(
+                    pr_raw = await client.call(
                         "anchor",
                         "point.promote",
-                        {"items": [{"handle": shandle, "destination": section_id, "mode": "derivative", "children": False}]},
+                        {"items": [{"handle": handle, "destination": root_id, "mode": "derivative", "children": False}]},
                     )
-                    prs = _require_wf_ok(prs_raw, f"anchor.point.promote({shandle})")
+                    pr = _require_wf_ok(pr_raw, f"anchor.point.promote({handle})")
                 except WorkflowyReplyError as error:
                     failed += 1
-                    print(f"      ⚠️ subshelf copy failed · {slabel}: {error}")
+                    print(f"      ⚠️ shelf-root copy failed (aborting this shelf, zero root fallback): {error}")
                     continue
-                if _extract_single_promoted_uuid(prs) is None:
-                    failed += 1
-                    print(f"      ⚠️ subshelf promote returned no promoted copy.uuid · {slabel}")
-                else:
-                    landed += 1
-                    print(f"      ⧉ derived · subshelf {slabel}")
 
-            items = [
-                {"handle": str(r["uuid"]), "destination": section_id, "mode": "derivative"}
-                for r in (rows[:recent_n] if recent_n else [])
-                if r.get("uuid")
-            ]
-            if items:
-                try:
-                    pr2_raw = await client.call("anchor", "point.promote", {"items": items})
-                    pr2 = _require_wf_ok(pr2_raw, f"anchor.point.promote({handle}:items)")
-                except WorkflowyReplyError as error:
-                    failed += len(items)
-                    print(f"      ⚠️ batch item promote failed · {label}: {error}")
-                    continue
-                detail = pr2.get("detail") if isinstance(pr2.get("detail"), Mapping) else {}
-                results = detail.get("results")
-                if not isinstance(results, list) or len(results) != len(items):
-                    got_len = len(results) if isinstance(results, list) else 0
-                    failed += max(1, len(items) - got_len)
+                section_id = _extract_single_promoted_uuid(pr)
+                if section_id is None:
+                    failed += 1
                     print(
-                        f"      ⚠️ batch item promote returned {got_len} result(s) for {len(items)} item(s); "
-                        "refusing silent partial success"
+                        f"      ⚠️ shelf-root promote did not return 1 promoted copy.uuid for {handle}; "
+                        "aborting subshelves and items for this shelf"
                     )
                     continue
-                for res in results:
-                    if isinstance(res, Mapping) and res.get("status") == "promoted":
-                        landed += 1
-                        what = clean_name_fn(str((res.get("from") or {}).get("title", "")))[:100] or str(res.get("handle"))
-                        print(f"      ⧉ derived · {what}")
-                    else:
-                        failed += 1
-                        status = res.get("status") if isinstance(res, Mapping) else "malformed"
-                        reason = res.get("reason") if isinstance(res, Mapping) else repr(res)
-                        print(f"      ⚠️ {status} · {str(reason)[:160]}")
 
-        print(f"📸 shelf snapshot complete · {landed} derivative cop{'y' if landed == 1 else 'ies'} · {time.time() - t0:.0f}s")
-        return 1 if failed else 0
+                landed += 1
+                print("      ⧉ derived · shelf root note")
+
+                for _skey, slabel, shandle in subshelves.get(key, ()):
+                    try:
+                        prs_raw = await client.call(
+                            "anchor",
+                            "point.promote",
+                            {"items": [{"handle": shandle, "destination": section_id, "mode": "derivative", "children": False}]},
+                        )
+                        prs = _require_wf_ok(prs_raw, f"anchor.point.promote({shandle})")
+                    except WorkflowyReplyError as error:
+                        failed += 1
+                        print(f"      ⚠️ subshelf copy failed · {slabel}: {error}")
+                        continue
+                    if _extract_single_promoted_uuid(prs) is None:
+                        failed += 1
+                        print(f"      ⚠️ subshelf promote returned no promoted copy.uuid · {slabel}")
+                    else:
+                        landed += 1
+                        print(f"      ⧉ derived · subshelf {slabel}")
+
+                items = [
+                    {"handle": str(r["uuid"]), "destination": section_id, "mode": "derivative"}
+                    for r in (rows[:recent_n] if recent_n else [])
+                    if r.get("uuid")
+                ]
+                if items:
+                    try:
+                        pr2_raw = await client.call("anchor", "point.promote", {"items": items})
+                        pr2 = _require_wf_ok(pr2_raw, f"anchor.point.promote({handle}:items)")
+                    except WorkflowyReplyError as error:
+                        failed += len(items)
+                        print(f"      ⚠️ batch item promote failed · {label}: {error}")
+                        continue
+                    detail = pr2.get("detail") if isinstance(pr2.get("detail"), Mapping) else {}
+                    results = detail.get("results")
+                    if not isinstance(results, list) or len(results) != len(items):
+                        got_len = len(results) if isinstance(results, list) else 0
+                        failed += max(1, len(items) - got_len)
+                        print(
+                            f"      ⚠️ batch item promote returned {got_len} result(s) for {len(items)} item(s); "
+                            "refusing silent partial success"
+                        )
+                        continue
+                    for res in results:
+                        if isinstance(res, Mapping) and res.get("status") == "promoted":
+                            landed += 1
+                            what = clean_name_fn(str((res.get("from") or {}).get("title", "")))[:100] or str(res.get("handle"))
+                            print(f"      ⧉ derived · {what}")
+                        else:
+                            failed += 1
+                            status = res.get("status") if isinstance(res, Mapping) else "malformed"
+                            reason = res.get("reason") if isinstance(res, Mapping) else repr(res)
+                            print(f"      ⚠️ {status} · {str(reason)[:160]}")
+
+            if failed == 0:
+                etched_at = _utc_iso(now_fn)
+                with active_store.write("snapshots") as tx:
+                    tx.execute(
+                        "UPDATE snapshots SET etched_at = ? WHERE handle = ?",
+                        (etched_at, snap_handle),
+                    )
+            print(f"📸 shelf snapshot complete {snap_handle} · {landed} derivative cop{'y' if landed == 1 else 'ies'} · {time.time() - t0:.0f}s")
+            return 1 if failed else 0
+    finally:
+        if opened_store is not None:
+            opened_store.close()
 
 
 # ----------------------------------------------------------------------------- prune delegation
@@ -1506,7 +1732,7 @@ async def write_shelves_snapshot(
 #   id=oc_sessions@run_prune,
 #   slice_labels=opc-basic,opc-history,opc-trim,
 #   kind=ast,
-#   comment=Delegates --prune directly to history_trim.run (read-only dry-run plan, or failing loudly with trim_pending_design_rev until Design F2 locks first-class per-engine GC); zero local delete door or age override.,
+#   comment=Delegates --prune directly to history_trim.run (first-class per-engine GC and dry-run plan); zero local delete door or age override.,
 # ]
 def run_prune(
     dry_run: bool = False,
@@ -1549,9 +1775,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 # @beacon[
 #   id=oc_sessions@main,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=CLI entrypoint for oc.sh sessions: Room-backed program monitoring and Workflowy-only shelf snapshots, etch-only Dock writes with strict _require_wf_ok, fail-closed _shelf_rows, no-timeout loud git worktree facts, --prune delegated to history_trim.run, and zero --delete or persist flags.,
+#   comment=CLI entrypoint for oc.sh sessions: Room-backed program monitoring and Workflowy-only shelf snapshots, etch-only Dock writes recorded in Store module snapshots with strict _require_wf_ok, fail-closed _shelf_rows, no-timeout loud git worktree facts wired to Room.dev_roots, --prune delegated to history_trim.run, and zero --delete or persist flags.,
 # ]
 def main(argv: Sequence[str] | None = None) -> int:
     ap = build_parser()
@@ -1583,8 +1809,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     t0 = time.time()
     room = Room.open()
+    wt = None
     try:
         progs, rest, states, _room_rows = load_programs_from_room(room, sessions, args.program, live=True)
+        if not (args.program or args.no_worktrees):
+            wt = worktrees_tree(worktree_rows(room=room))
     except SessionsReadError as error:
         raise SystemExit(f"❌ Room could not be read ({error}): nothing shown or written") from error
     finally:
@@ -1606,10 +1835,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         show_sids=show_sids,
         recent_live=recent_live,
     )
-    if not (args.program or args.no_worktrees):
-        wt = worktrees_tree(worktree_rows())
-        if wt is not None:
-            trees.append(wt)
+    if wt is not None:
+        trees.append(wt)
     print(f"(read in {time.time() - t0:.1f}s)")
 
     if not (args.to_dock and args.quiet):
@@ -1629,12 +1856,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
         "note": (
             "Generated by `scripts/oc_sessions.py --to-dock` (opencode-companion). "
-            "Room-backed view; etch-only until Design F2's `snapshots` table locks recorded-handle replacement."
+            "Room-backed etch-only snapshot recorded in Store module `snapshots` (§3.9.10); deletes nothing."
         ),
         "children": [etchable(t) for t in trees],
     }
     return asyncio.run(
-        write_snapshot(root, args.dock, bool(args.dry_run), mode="scoped" if args.program else "program", modal_tab=args.modal)
+        write_snapshot(
+            root,
+            args.dock,
+            bool(args.dry_run),
+            mode="scoped" if args.program else "program",
+            programs=args.program,
+            modal_tab=args.modal,
+        )
     )
 
 

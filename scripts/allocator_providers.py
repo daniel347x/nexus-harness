@@ -1,16 +1,17 @@
 """Provider policy as data: one versioned file, ``config/allocator-providers.json`` (``allocator-providers/2``).
 
 The payload proxy, seat allocator, usage readers and usage database read every provider-policy value from this one
-file — maker families, display names, model variants and twins, Claude subscription plan tokens, company-facing rules,
-standing seat caps, peak-billing clocks, allocator defaults, usage conversions and the unified provider refusal table
+file — maker families, the exact ``models`` catalog (maker family + declared integer ``window``), declared
+``background_work`` tables, display names, model variants and twins, Claude subscription plan tokens, company-facing
+rules, peak-billing clocks and the unified provider refusal table
 (codes first, headers first, provider words only where a provider gives no code). None of those values is a constant in
 a script: change policy by changing the file, and every reader follows on its next run.
 
 Version 2 adds the provider and billing catalog beside that policy: ``subscription_families`` (one row per billing
 family: display names, its primary window, peak bump, DeepSeek pool and rate meter), ``providers`` (one row per built-in
-meter: the OpenCode call provider it reads, its subscription family, account mode, default account,
+meter: the OpenCode call provider it reads, its subscription family, account mode,
 transport route, source label, allowed provider data, switch reason, credential kind, settings keys and static
-capabilities), ``models`` (exact ``<provider>/<model>`` to maker-family catalog), and ``account_display_order``. A route's own facts moved to ``config/transport_routes.json``, so
+capabilities), ``models`` (exact ``<provider>/<model>`` to maker-family and declared ``window`` catalog), ``background_work`` (exact declared standing_roles, rows and launchers tables), and ``account_display_order``. A route's own facts moved to ``config/transport_routes.json``, so
 ``refusals.route_providers`` is retired and this module delegates it to :mod:`transport_routes`.
 
 This module uses only the Python standard library so both ``proxy/oc_payload_proxy.py`` and ``scripts/`` import it
@@ -31,11 +32,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 DATA_PATH = Path(__file__).resolve().parent.parent / "config" / "allocator-providers.json"
 SCHEMA = "allocator-providers/2"
-_METADATA = ("basis", "source")   # a conversion row's keys that are not conversions
 _REQUIRED = (
-    "schema", "seat_caps", "rules", "families", "models", "family_display", "model_variants",
-    "model_twins", "claude_subscription", "peak_clocks", "go_peak_models",
-    "defaults", "conversions", "refusals",
+    "schema", "rules", "families", "models", "background_work", "family_display", "model_variants",
+    "model_twins", "claude_subscription", "peak_clocks", "go_peak_models", "refusals",
 )
 _REQUIRED_V2 = ("subscription_families", "providers", "account_display_order")
 _ACCOUNT_MODES = ("multi_login", "single_account", "single_or_cred", "credential_key", "ledger_estimate")
@@ -133,6 +132,30 @@ def _validate(data, source: Path) -> None:
         fam = entry.get("family")
         if not isinstance(fam, str) or fam not in names:
             fail(f"{where}.family", f"{fam!r} is not a family in families")
+        if "window" in entry:
+            win = entry["window"]
+            if type(win) is not int or win < 1:
+                fail(f"{where}.window", f"must be a positive whole number, not {win!r}")
+
+    bw = data["background_work"]
+    if not isinstance(bw, dict) or set(bw.keys()) != {"standing_roles", "rows", "launchers"}:
+        fail("background_work", "must be an object with exact keys standing_roles, rows and launchers")
+    for section in ("standing_roles", "rows", "launchers"):
+        table = bw[section]
+        if not isinstance(table, dict) or not table:
+            fail(f"background_work.{section}", "must be a non-empty object of identifier to true/false")
+        for key, flag in table.items():
+            if not isinstance(key, str) or not key or key != key.strip():
+                fail(f"background_work.{section}.{key}", "identifier must be a non-empty trimmed string")
+            if type(flag) is not bool:
+                fail(f"background_work.{section}.{key}", "must be true or false")
+    required_standing = {"role:primary", "role:inbox", "role:desk", "role:allocator"}
+    standing_keys = set(bw["standing_roles"])
+    if not all(k.startswith("role:") for k in standing_keys):
+        fail("background_work.standing_roles", "every standing_role key must start with 'role:'")
+    if not required_standing.issubset(standing_keys):
+        missing = sorted(required_standing - standing_keys)
+        fail("background_work.standing_roles", f"missing required standing roles: {missing!r}")
 
     family_display = data["family_display"]
     if not isinstance(family_display, dict) or not family_display:
@@ -174,10 +197,6 @@ def _validate(data, source: Path) -> None:
         if unknown:
             fail(f"rules.{name}", f"{unknown[0]!r} is not a family in families")
 
-    caps = data["seat_caps"]
-    if not isinstance(caps, dict) or not all(type(value) is int and value >= 0 for value in caps.values()):
-        fail("seat_caps", "must be an object of pool group to a whole number of seats")
-
     clocks = data["peak_clocks"]
     if not isinstance(clocks, dict):
         fail("peak_clocks", "must be an object of provider to its clock")
@@ -206,30 +225,6 @@ def _validate(data, source: Path) -> None:
     models = data["go_peak_models"]
     if not isinstance(models, list) or not all(isinstance(model, str) and model for model in models):
         fail("go_peak_models", "must be a list of model ids")
-
-    defaults_block = data["defaults"]
-    if not isinstance(defaults_block, dict) or not defaults_block:
-        fail("defaults", "must be an object of name to number")
-    for name, value in defaults_block.items():
-        if not _number(value):
-            fail(f"defaults.{name}", "must be a number")
-
-    conversions = data["conversions"]
-    if not isinstance(conversions, dict):
-        fail("conversions", "must be an object of maker to its named conversions")
-    for maker, row in conversions.items():
-        where = f"conversions.{maker}"
-        if not isinstance(row, dict):
-            fail(where, "must be an object")
-        values = {name: value for name, value in row.items() if name not in _METADATA}
-        if not values:
-            fail(where, "names no conversion (a name mapped to a number)")
-        for name, value in values.items():
-            if value is not None and not _number(value):
-                fail(f"{where}.{name}", "must be a number, or null for an unfitted conversion")
-        for key in _METADATA:
-            if not isinstance(row.get(key), str) or not row[key]:
-                fail(where, f"needs a {key} line: a conversion says what it rests on")
 
     refusals = data["refusals"]
     if not isinstance(refusals, dict):
@@ -337,7 +332,7 @@ def _validate_providers(providers, families, fail) -> None:
             fail(f"{where}.subscription_family", "must be null or a family in subscription_families")
         if row.get("account_mode") not in _ACCOUNT_MODES:
             fail(f"{where}.account_mode", f"must be one of {', '.join(_ACCOUNT_MODES)}")
-        for key in ("default_account", "transport_route", "switch_unsupported_reason", "refusal_default_account"):
+        for key in ("transport_route", "switch_unsupported_reason"):
             if row.get(key) is not None and not isinstance(row[key], str):
                 fail(f"{where}.{key}", "must be a string or null")
         if not isinstance(row.get("source_label"), str) or not row["source_label"]:
@@ -382,7 +377,7 @@ def _validate_providers(providers, families, fail) -> None:
 #   id=allocator-providers@load_provider_data,
 #   slice_labels=opc-allocator,opc-runtime-code,opc-provider-billing,
 #   kind=ast,
-#   comment=Reads and shape-checks the one provider-policy data file (config/allocator-providers.json, cached per process via lru_cache): maker families, the exact models catalog, display names, model variants and twins, Claude subscription tokens, rules, seat caps, peak clocks, defaults, conversions, the unified provider refusal table, and the v2 subscription_families, providers (including optional capabilities.start_gate) and account_display_order catalog behind every billing, account and route reader.,
+#   comment=Reads and shape-checks the one provider-policy data file (config/allocator-providers.json, cached per process via lru_cache): maker families, the exact models catalog (maker family and optional declared integer window), background_work ({standing_roles, rows, launchers}), display names, model variants and twins, Claude subscription tokens, rules, peak clocks, the unified provider refusal table, and the v2 subscription_families, providers (including optional capabilities.start_gate) and account_display_order catalog behind every billing, account and route reader.,
 # ]
 @lru_cache(maxsize=8)
 def load_provider_data(path: str | Path | None = None) -> dict:
@@ -400,17 +395,9 @@ def load_provider_data(path: str | Path | None = None) -> dict:
     return data
 
 
-def defaults() -> dict:
-    """The allocator's data-owned defaults: daily reserves, the landing aim and the hard cap."""
-    return dict(load_provider_data()["defaults"])
-
-
-def conversion(maker: str, name: str) -> dict | None:
-    """One documented usage conversion, with what it rests on: ``{"value", "basis", "source"}``, or None."""
-    row = load_provider_data()["conversions"].get(maker) or {}
-    if row.get(name) is None:
-        return None
-    return {"value": row[name], "basis": row["basis"], "source": row["source"]}
+def background_work(*, path: str | Path | None = None) -> dict[str, dict[str, bool]]:
+    """Return a fresh copy of the declared ``background_work`` table (``standing_roles``, ``rows``, ``launchers``)."""
+    return copy.deepcopy(load_provider_data(path)["background_work"])
 
 
 # ---------------------------------------------------------------------------- subscription & billing catalog
@@ -466,21 +453,6 @@ def pool_start_gate(pool: str, *, path: str | Path | None = None) -> int | None:
                 )
             return limit
     return None
-
-
-def single_account_map(*, include_refusal_defaults: bool = False,
-                       path: str | Path | None = None) -> dict[str, str]:
-    """{call provider: the account label it always bills to}, plus the refusal defaults when asked."""
-    result: dict[str, str] = {}
-    for row in load_provider_data(path)["providers"].values():
-        call_provider = row.get("call_provider")
-        if not call_provider:
-            continue
-        if row["account_mode"] == "single_account" and row.get("default_account"):
-            result[call_provider] = row["default_account"]
-        if include_refusal_defaults and row.get("refusal_default_account"):
-            result[call_provider] = row["refusal_default_account"]
-    return result
 
 
 def meter_families(*, path: str | Path | None = None) -> dict[str, str]:
@@ -565,7 +537,7 @@ def rate_meters(*, path: str | Path | None = None) -> dict[str, tuple[str, str]]
 #   id=allocator-providers@normalize_billing_account,
 #   slice_labels=opc-allocator,opc-provider-billing,opc-usage-store,
 #   kind=ast,
-#   comment=The one billing-account normaliser: resolves the provider by meter id or OpenCode call provider, strips a redundant own-prefix from the label, defaults a single-account plan to the account it always bills to, and classifies the result (env_key, credential_key, multi_login, single_account, unattributed, legacy_raw) from config/allocator-providers.json rather than a caller's guess.,
+#   comment=The one billing-account normaliser: resolves the provider by meter id or OpenCode call provider, strips a redundant own-prefix from the label, returns (billing_provider, None, 'not_recorded') with zero single-account default on an absent account, and classifies explicit labels (env_key, credential_key, multi_login, single_account, legacy_raw) from config/allocator-providers.json.,
 # ]
 def normalize_billing_account(provider: str | None, raw_account: str | None, *,
                               path: str | Path | None = None) -> tuple[str | None, str | None, str]:
@@ -583,9 +555,7 @@ def normalize_billing_account(provider: str | None, raw_account: str | None, *,
                 break
 
     if label is None:
-        if spec is not None and spec["account_mode"] == "single_account" and spec.get("default_account"):
-            return billing_provider, spec["default_account"], "single_account"
-        return billing_provider, None, "unattributed"
+        return billing_provider, None, "not_recorded"
     return billing_provider, label, _billing_account_kind(label, spec)
 
 
@@ -1180,7 +1150,7 @@ def is_auth_error_code(provider: str, code: str | None) -> bool:
 #   id=allocator-providers@model_entry,
 #   slice_labels=opc-basic,opc-allocator,opc-provider-billing,
 #   kind=ast,
-#   comment=Exact lookup of one declared model entry in config/allocator-providers.json's models table by exact <provider>/<model> id, returning a copy or None for an unknown id; decides nothing and performs zero substring or prefix matching.,
+#   comment=Exact lookup of one declared model entry in config/allocator-providers.json's models table by exact <provider>/<model> id, returning a copy carrying its maker family and declared integer window (when declared; never synthesized) or None for an unknown id; decides nothing and performs zero substring or prefix matching.,
 # ]
 def model_entry(model_id: str | None, *, path: str | Path | None = None) -> dict[str, Any] | None:
     """Return a copy of the declared catalog entry for exact `model_id`, or None when unknown."""
@@ -1432,26 +1402,6 @@ def is_opus_scoped_window(window: dict) -> bool:
                 return True
     meta = normalize_window_identity("claude", window)
     return "opus" in re.split(r"[^a-z0-9]+", meta.get("scope_key") or "")
-
-
-def window_conversion_spec(provider: str, raw: dict, data: dict | None = None) -> tuple[str, dict, float] | None:
-    """Return (parent_kind, conversion_row, ratio) for a converted quota window, or None."""
-    table = load_provider_data() if data is None else data
-    conversions = table.get("conversions") or {}
-    meta = normalize_window_identity(provider, raw)
-    if provider == "kimi" and meta["kind"] == "rolling_5h":
-        spec = conversions.get("kimi") or {}
-        ratio = spec.get("five_hour_to_monthly")
-        parent_kind = "monthly"
-    elif provider == "claude" and meta["scope"] == "model" and meta.get("scope_key"):
-        spec = conversions.get("claude") or {}
-        ratio = spec.get(f"{meta['scope_key']}_to_weekly")
-        parent_kind = "weekly"
-    else:
-        return None
-    if not _number(ratio) or float(ratio) <= 0:
-        return None
-    return parent_kind, spec, float(ratio)
 
 
 # ---------------------------------------------------------------------------- unified Claude subscription reader

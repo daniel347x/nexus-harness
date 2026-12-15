@@ -457,7 +457,14 @@ def _seal_attested(
     if row is None:
         raise StateRefused("not_found", f"{prog_id} has no program row")
     if row["lifecycle"] == "sealed":
-        return {"id": prog_id, "sealed": False, "closed_sessions": [], "returned_waiting": 0}
+        return {
+            "id": prog_id,
+            "sealed": False,
+            "already_sealed": True,
+            "returned": [],
+            "closed": [],
+            "tenures_ended": [],
+        }
 
     ts = time.time() if now is None else float(now)
     cur = tx.execute(
@@ -467,20 +474,30 @@ def _seal_attested(
         (ts, actor, prog_id),
     )
     if cur.rowcount == 0:
-        return {"id": prog_id, "sealed": False, "closed_sessions": [], "returned_waiting": 0}
+        return {
+            "id": prog_id,
+            "sealed": False,
+            "already_sealed": True,
+            "returned": [],
+            "closed": [],
+            "tenures_ended": [],
+        }
 
     seat = f"program:{prog_id}"
-    returned_waiting = 0
+    tenures_ended: list[str] = []
+    returned_ids: set[int] = set()
     holder = tx.execute(
         "SELECT id, covered_seq FROM sessions WHERE seat = ? AND holds_seat = 1",
         (seat,),
     ).fetchone()
     if holder is not None:
         holder_id = holder["id"]
-        tx.execute(
+        tenure_cur = tx.execute(
             "UPDATE sessions SET holds_seat = 0 WHERE id = ? AND seat = ? AND holds_seat = 1",
             (holder_id, seat),
         )
+        if tenure_cur.rowcount == 1:
+            tenures_ended.append(seat)
         uncovered_rows = tx.execute(
             """SELECT id FROM messages
                WHERE passed_to = ? AND state = 'passed' AND "to" = ? AND passed_seq > ?
@@ -489,31 +506,53 @@ def _seal_attested(
         ).fetchall()
         for msg_row in uncovered_rows:
             messages._carry_impl(tx, msg_row["id"], now=ts, exts=loaded_exts)
-        gone_cur = tx.execute(
-            "UPDATE messages SET state = 'returned', returned_why = 'sealed' WHERE key = ? AND state = 'waiting'",
-            (f"gone:{seat}:{holder_id}",),
-        )
-        returned_waiting += gone_cur.rowcount
+        gone_key = f"gone:{seat}:{holder_id}"
+        gone_rows = tx.execute(
+            "SELECT id FROM messages WHERE key = ? AND state = 'waiting' ORDER BY id",
+            (gone_key,),
+        ).fetchall()
+        if gone_rows:
+            returned_ids.update(int(r["id"]) for r in gone_rows)
+            tx.execute(
+                "UPDATE messages SET state = 'returned', returned_why = 'sealed' WHERE key = ? AND state = 'waiting'",
+                (gone_key,),
+            )
 
-    returned_waiting += tx.execute(
-        """UPDATE messages SET state = 'returned', returned_why = 'sealed'
-           WHERE "to" = ? AND state = 'waiting'""",
+    seat_waiting = tx.execute(
+        """SELECT id FROM messages
+           WHERE "to" = ? AND state = 'waiting'
+           ORDER BY id""",
         (seat,),
-    ).rowcount
+    ).fetchall()
+    if seat_waiting:
+        returned_ids.update(int(r["id"]) for r in seat_waiting)
+        tx.execute(
+            """UPDATE messages SET state = 'returned', returned_why = 'sealed'
+               WHERE "to" = ? AND state = 'waiting'""",
+            (seat,),
+        )
 
     sess_rows = tx.execute(
-        "SELECT id, close_requested_at FROM sessions WHERE program = ? ORDER BY id",
+        "SELECT id, generation, close_requested_at FROM sessions WHERE program = ? ORDER BY id",
         (prog_id,),
     ).fetchall()
     for sr in sess_rows:
-        returned_waiting += tx.execute(
-            """UPDATE messages SET state = 'returned', returned_why = 'sealed'
-               WHERE "to" = ? AND state = 'waiting'""",
+        sess_waiting = tx.execute(
+            """SELECT id FROM messages
+               WHERE "to" = ? AND state = 'waiting'
+               ORDER BY id""",
             (sr["id"],),
-        ).rowcount
+        ).fetchall()
+        if sess_waiting:
+            returned_ids.update(int(r["id"]) for r in sess_waiting)
+            tx.execute(
+                """UPDATE messages SET state = 'returned', returned_why = 'sealed'
+                   WHERE "to" = ? AND state = 'waiting'""",
+                (sr["id"],),
+            )
 
     app_door = door if actor.startswith("app:") else None
-    closed_sessions: list[str] = []
+    closed_pairs: list[tuple[str, int | None]] = []
     for sr in sess_rows:
         if sr["close_requested_at"] is None:
             close_res = sessions._close_session_attested(
@@ -525,7 +564,7 @@ def _seal_attested(
                 exts=loaded_exts,
             )
             if close_res["changed"]:
-                closed_sessions.append(sr["id"])
+                closed_pairs.append((sr["id"], sr["generation"]))
 
     for _piece, hook in loaded_exts.hooks_for("X7"):
         hook(tx, program=prog_id, caller=actor, door=app_door, now=ts)
@@ -533,8 +572,10 @@ def _seal_attested(
     return {
         "id": prog_id,
         "sealed": True,
-        "closed_sessions": closed_sessions,
-        "returned_waiting": returned_waiting,
+        "already_sealed": False,
+        "returned": [f"M-{mid}" for mid in sorted(returned_ids)],
+        "closed": closed_pairs,
+        "tenures_ended": tenures_ended,
     }
 
 
@@ -542,7 +583,7 @@ def _seal_attested(
 #   id=engine.state.programs@seal,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Seals a program in one transaction: attests caller once, verifies generalized X6/X7 tx.modules (CH-W) and Rule 7 F8 X7 when operations kept, ends tenures with sealed carries and O(1) gone: returns, returns waiting messages, closes open sessions via X6, and runs bound X7.,
+#   comment=Seals a program in one transaction returning locked SealAnswer ({id, sealed, already_sealed, returned, closed, tenures_ended}): attests caller once, verifies generalized X6/X7 tx.modules (CH-W) and Rule 7 F8 X7 when operations kept, ends tenures with sealed carries and O(1) gone: returns, returns waiting messages, closes open sessions via X6, and runs bound X7.,
 # ]
 def seal(
     tx: Any,
@@ -630,3 +671,39 @@ def reopen(
         (prog_id,),
     )
     return {"id": prog_id, "reopened": cur.rowcount == 1}
+
+
+# @beacon[
+#   id=engine.state.programs@set_export_opt_out,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Sets programs.export_opt_out (0 or 1) inside Store.write('state') after attesting caller holds role:primary or program:<id> and verifying program row existence (F4 LOCK §3.14.6).,
+# ]
+def set_export_opt_out(
+    tx: Any,
+    *,
+    id: str,
+    opt_out: bool,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Set `programs.export_opt_out` (0 or 1) as `role:primary` or `program:<id>` holder (F4 §3.14.6)."""
+    from . import sessions
+
+    prog_id = _validate_ap_id(id, field="id")
+    if type(opt_out) is not bool:
+        raise StateRefused("invalid_argument", f"opt_out must be bool, got {opt_out!r}")
+    caller_row = sessions.check_caller(tx, caller, env)
+    if not (
+        sessions.holds(tx, caller_row["id"], "role:primary")
+        or sessions.holds(tx, caller_row["id"], f"program:{prog_id}")
+    ):
+        raise StateRefused(
+            "no_authority",
+            f"caller {caller_row['id']} holds neither role:primary nor program:{prog_id}",
+        )
+    if tx.execute("SELECT 1 FROM programs WHERE id = ?", (prog_id,)).fetchone() is None:
+        raise StateRefused("not_found", f"{prog_id} has no program row")
+    val = 1 if opt_out else 0
+    tx.execute("UPDATE programs SET export_opt_out = ? WHERE id = ?", (val, prog_id))
+    return {"id": prog_id, "export_opt_out": val}

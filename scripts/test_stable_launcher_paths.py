@@ -629,7 +629,7 @@ def test_static_inventory_of_15_writers_oc_ask_and_subprocess_allowlist():
     unexpected: list[str] = []
     for path in sorted(SCRIPTS_DIR.rglob("*.py")):
         rel = path.relative_to(SCRIPTS_DIR).as_posix()
-        if path.name.startswith("test_") or "/test_" in rel or rel.startswith("preload_rewrite/") or rel in skip_files:
+        if path.name.startswith("test_") or "/test_" in rel or rel in skip_files:
             continue
         src = path.read_text(encoding="utf-8", errors="replace")
         tree = ast.parse(src, filename=rel)

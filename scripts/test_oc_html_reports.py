@@ -35,7 +35,7 @@ class ReportPages:
             return json.dumps(dict(success=True, detail=dict(ap_id=R)))
         page = params["node_handle"]
         if verb == "read":
-            return "[name: not editable] Test page\n" + self.notes[page]
+            return "[name: not editable] Test page\n\n" + self.notes[page]
         if verb == "edit":
             if "note" in params:
                 self.notes[page] = params["note"]
@@ -206,7 +206,8 @@ def test_words_read_by_named_handle_only(world):
     _, _, wf = world
     wf.notes["[ap:WORDS1]"] = "Dan's supplied words."
     opened(world, words=["[ap:WORDS1]"])
-    assert "Dan's supplied words." in wf.notes[R]
+    assert "### [ap:WORDS1]\n\nDan's supplied words." in wf.notes[R]
+    assert "### [ap:WORDS1]\n\n\n" not in wf.notes[R]
     assert [p["node_handle"] for _, v, p in wf.calls if v == "read"] == ["[ap:WORDS1]"]
     assert not hasattr(H, "gather_words")
 
@@ -224,12 +225,41 @@ def test_land_no_read_landing_probe_or_git_none_tag(world):
 
 
 def test_opted_out_program_not_committed(world):
-    """Named expected-red: Unit 2 F4 must supply programs.export_opt_out through Room.program."""
+    """Named expected-red: Unit 2 F4 must supply programs.export_opt_out (O27)."""
+    store, repo, wf = world
     opened(world, program=P)
-    _, repo, _ = world
-    html_file(repo)
-    # This reaches the exact locked field through a real Room/store, with no placeholder or shim.
-    landed(world)
+    folder = html_file(repo)
+    with store.write("state") as tx:
+        tx.execute("UPDATE programs SET export_opt_out = 1 WHERE id = ?", (P,))
+    before_revs = subprocess.run(
+        ["git", "-C", str(repo.path), "rev-list", "--all"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    out = asyncio.run(
+        H.land_report(
+            wf,
+            R,
+            by=S,
+            store=store,
+            repo=repo,
+            no_commit=False,
+            cards_sync=no_card_write,
+        )
+    )
+    after_revs = subprocess.run(
+        ["git", "-C", str(repo.path), "rev-list", "--all"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "commit   none" in out
+    assert after_revs == before_revs
+    lead_path = folder / "lead.json"
+    assert lead_path.is_file()
+    lead_data = json.loads(lead_path.read_text(encoding="utf-8"))
+    assert lead_data["markdown"] == "The lead."
 
 
 def test_reports_mutators_check_caller_in_transaction(world, monkeypatch):
@@ -265,3 +295,104 @@ def test_reports_mutators_check_caller_in_transaction(world, monkeypatch):
 def test_reports_schema_has_no_report_kind(world):
     store, _, _ = world
     assert "report_kind" not in {r["name"] for r in store.read("PRAGMA table_info(prog_reports)")}
+
+
+def test_open_and_land_default_cards_sync_uses_explicit_store(world, tmp_path, monkeypatch):
+    """WO-2: open_report and land_report forward store= into _refresh_cards when cards_sync=None, leaving OC_ENGINE_DIR untouched."""
+    store_a, repo, wf = world
+    default_dir = tmp_path / "default_engine"
+    default_dir.mkdir()
+    monkeypatch.setenv("OC_ENGINE_DIR", str(default_dir))
+
+    with Store.open(default_dir / "engine.sqlite3") as store_b:
+        schema.ensure(store_b)
+        CardsStore(store_b)
+        ReportsStore(store_b)
+        with store_b.write("state") as tx:
+            tx.execute(
+                "INSERT INTO programs(id, kind, title, started_at, lifecycle) "
+                "VALUES (?, 'full', 'Default B program', 1700000000.0, 'open')",
+                (P,),
+            )
+            tx.execute(
+                "INSERT INTO sessions(id, engine, role, holds_seat, covered_seq, close_on_done) "
+                "VALUES (?, 'opencode', 'worker', 0, 0, 0)",
+                (S,),
+            )
+        CardsStore(store_b).upsert_card(P, card_ap="[ap:CARDB1]", purpose_text="Default store B purpose")
+
+    CardsStore(store_a).upsert_card(P, card_ap="[ap:CARDA1]", purpose_text="Explicit store A purpose")
+
+    # 1. open_report with home program=P and default cards_sync=None refreshes only store A's card page.
+    out_open = asyncio.run(
+        H.open_report(
+            wf,
+            about="[ap:ABOUT1]",
+            name="Store A report",
+            trigger="stop",
+            brief="The brief",
+            program=P,
+            by=S,
+            store=store_a,
+            repo=repo,
+        )
+    )
+    assert not any("card_sync_failed" in line for line in out_open)
+    card_edits = [p for _, v, p in wf.calls if v == "edit" and p["node_handle"] in ("[ap:CARDA1]", "[ap:CARDB1]")]
+    assert len(card_edits) == 1
+    assert card_edits[0]["node_handle"] == "[ap:CARDA1]"
+    assert "Explicit store A purpose" in card_edits[0]["note"]
+    assert "Store A report" in card_edits[0]["note"]
+
+    # 2. open_report + land_report via --also [P] with default cards_sync=None refreshes only store A's card page.
+    R2 = "[ap:REPT02]"
+    orig_call = wf.call
+
+    async def capture_r2(family, verb, params):
+        if verb == "point.capture":
+            wf.calls.append((family, verb, dict(params)))
+            wf.notes[R2] = params["content"]
+            return json.dumps(dict(success=True, detail=dict(ap_id=R2)))
+        return await orig_call(family, verb, params)
+
+    wf.calls.clear()
+    wf.call = capture_r2
+    out_open2 = asyncio.run(
+        H.open_report(
+            wf,
+            about="[ap:ABOUT1]",
+            name="Also report",
+            trigger="stop",
+            brief="Also brief",
+            also=[P],
+            by=S,
+            store=store_a,
+            repo=repo,
+        )
+    )
+    assert not any("card_sync_failed" in line for line in out_open2)
+    folder2 = H.oc_export.artifact_dir(repo.path, "REPT02")
+    (folder2 / "index.html").write_text('<title>Also</title><h1>[ap:REPT02]</h1><section id="lead">Also lead.</section>')
+    wf.calls.clear()
+    out_land2 = asyncio.run(
+        H.land_report(
+            wf,
+            R2,
+            by=S,
+            store=store_a,
+            repo=repo,
+            no_commit=True,
+        )
+    )
+    assert not any("card_sync_failed" in line for line in out_land2)
+    land_card_edits = [p for _, v, p in wf.calls if v == "edit" and p["node_handle"] in ("[ap:CARDA1]", "[ap:CARDB1]")]
+    assert len(land_card_edits) == 1
+    assert land_card_edits[0]["node_handle"] == "[ap:CARDA1]"
+    assert "Explicit store A purpose" in land_card_edits[0]["note"]
+    assert "Also report" in land_card_edits[0]["note"]
+
+    from engine.room import Room
+
+    with Store.reader(default_dir / "engine.sqlite3") as reader_b:
+        assert CardsStore.get_card(reader_b, P)["card_ap"] == "[ap:CARDB1]"
+        assert Room.over(reader_b).reports(program=P, include_also=True)["items"] == []

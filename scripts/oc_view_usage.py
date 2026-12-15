@@ -1,4 +1,4 @@
-"""The boom's deterministic burn view over the usage ledger."""
+"""The boom's deterministic burn view over the usage ledger (Destination 2, U9-P1)."""
 from __future__ import annotations
 
 import argparse
@@ -10,15 +10,12 @@ import json
 import math
 from pathlib import Path
 import sqlite3
-import sys
 import time
 
-import oc_posture as posture
-from allocator_providers import primary_windows, subscription_family_display
+from allocator_providers import call_families, subscription_family_display
 from oc_running import program_handle
-from engine.meta.rules import program_of_row
-from usage_db_sources import (birth_lane_owner, lane_display_name, normalize_lane_key,
-                              standing_row_lanes, unique_default_row_lanes)
+from usage_db_quota import default_db
+from usage_db_sources import birth_lane_owner, lane_display_name, normalize_lane_key
 
 DEFAULT_WINDOW = "6h"
 # Frozen historical pre-cutover standing-seat sockets (before birth-stamped accounting_owner).
@@ -34,13 +31,16 @@ def _iso(at):
     return None if at is None else datetime.fromtimestamp(at, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _table_exists(conn, table):
-    return conn.execute("SELECT 1 FROM sqlite_master WHERE name=? AND type='table'", (table,)).fetchone() is not None
+def _spend_family(provider, *, split_other: bool = False) -> str:
+    return call_families().get(provider) or (f"provider:{provider}" if split_other and provider else "other")
 
 
-def _program(root, stamp, kind):
-    key = program_of_row(stamp, root, kind)
-    return program_handle(key) or (key if key and kind == "program" and key == root else None)
+def _program(root, stamp):
+    for candidate in (root, stamp):
+        handle = program_handle(candidate)
+        if handle:
+            return handle
+    return None
 
 
 def _lane(call):
@@ -54,115 +54,152 @@ def _lane(call):
         owner = birth_lane_owner(root.removeprefix("lane:"))
     if owner:
         return normalize_lane_key(owner)
-    # Pre-cutover legacy fallbacks only when no birth-stamped accounting_owner is present.
     if root.startswith("job:manager-label:"):
         socket = root.split(":", 3)[-1]
         if socket in STANDING_ROOTS:
             return STANDING_ROOTS[socket]
-    code = (call["row_code"] or "").upper()
-    standing = standing_row_lanes()
-    if code in standing:
-        return standing[code]
-    default_rows = unique_default_row_lanes()
-    if code in default_rows:
-        return default_rows[code]
-    launcher = call["stamp_launcher"] or ""
+    launcher = call.get("stamp_launcher") or ""
     if launcher.startswith(("oc_view.", "oc_view_find.")):
         return "boom"
     return "unattributed"
 
 
 def _fork_id(root):
-    # The lane key also groups any helpers whose cost belongs to the fork.
-    return root.split(":", 3)[-1] if posture.outside_lane(root) == "forks" else None
+    text = str(root or "").strip()
+    return text.split(":", 3)[-1] if text.startswith("job:manager:") else None
+
+
+def _read_spend(conn: sqlite3.Connection, start: float, end: float) -> list[dict]:
+    """Read per-session spend rollups in [start, end) directly from the declared usage ledger schema."""
+    sql = (
+        "SELECT c.session_id, c.timestamp, c.provider, c.billing_account, c.api_proxy_usd, "
+        "c.glm_credits, c.calls, c.unpriced_calls, "
+        "s.program_root, s.stamp_program, s.seat_role, s.stamp_launcher, s.accounting_owner "
+        "FROM ("
+        "  SELECT session_id, provider, billing_account, max(timestamp) AS timestamp, "
+        "         sum(api_proxy_usd) AS api_proxy_usd, sum(glm_credits) AS glm_credits, "
+        "         count(*) AS calls, "
+        "         count(CASE WHEN api_proxy_usd IS NULL AND glm_credits IS NULL THEN 1 END) AS unpriced_calls "
+        "  FROM calls WHERE timestamp>=? AND timestamp<? "
+        "  GROUP BY session_id, provider, billing_account"
+        ") c "
+        "LEFT JOIN sessions s ON s.id=c.session_id "
+        "ORDER BY c.session_id, c.provider, c.billing_account"
+    )
+    cur = conn.execute(sql, (start, end))
+    cols = [col[0] for col in cur.description]
+    return [dict(zip(cols, row)) for row in cur.fetchall()]
 
 
 def forklift_programs(conn, forks):
-    """Exact joining evidence: a first Conductor's launcher metadata or its stamped launch sender."""
+    """Exact joining evidence: a first Conductor's recorded launched_by or stamped launch sender."""
     if not forks:
         return {}
-    turns = _table_exists(conn, "turns")
     rows = conn.execute(
-        "SELECT s.program_root, s.stamp_program, p.kind, "
-        "s.launched_by, "
-        + ("t.sender " if turns else "NULL ")
-        + "FROM sessions s LEFT JOIN programs p ON p.id=s.program_root "
-        + ("LEFT JOIN turns t ON t.session_id=s.id AND t.kind='launch' AND t.kind_source='stamp' "
-           "AND t.sender_kind='fork' " if turns else "")
-        + "WHERE s.seat_role='Conductor' AND s.first_call IS NOT NULL "
-          "AND (s.conductor_number=1 OR s.stamp_launcher IN ('oc_quick','oc_launch')) "
-          "AND coalesce(s.stamp_launcher,'') NOT IN ('oc_launch.resume','oc_launch.self_resume')")
+        "SELECT s.program_root, s.stamp_program, s.launched_by, t.sender "
+        "FROM sessions s "
+        "LEFT JOIN turns t ON t.session_id=s.id AND t.kind='launch' AND t.kind_source='stamp' "
+        "AND t.sender_kind='fork' "
+        "WHERE s.seat_role='Conductor' AND s.first_call IS NOT NULL "
+        "AND (s.conductor_number=1 OR s.stamp_launcher IN ('oc_quick','oc_launch')) "
+        "AND coalesce(s.stamp_launcher,'') NOT IN ('oc_launch.resume','oc_launch.self_resume')"
+    )
     targets, conflicts = defaultdict(set), set()
-    for root, stamp, kind, launcher, sender in rows:
+    for root, stamp, launcher, sender in rows:
         if launcher and sender and launcher != sender:
             conflicts.update((launcher, sender))
             continue
         fork = launcher or sender
-        if fork in forks and (program := _program(root, stamp, kind)):
+        if fork in forks and (program := _program(root, stamp)):
             targets[fork].add(program)
     return {fork: next(iter(programs)) for fork, programs in targets.items()
             if len(programs) == 1 and fork not in conflicts}
 
 
-def program_names(conn, handles):
-    """Use the boom's saved title index, with the ledger's own names as a fallback."""
-    from oc_view_find import program_index
-    from oc_view_now import history_sources
-    from program_cards import ProgramCards, core_of, program_title
+def _clean_title(title: str | None, handle: str) -> str:
+    text = " ".join(str(title or "").split()).strip()
+    if (not text
+            or text.casefold() in {"(untitled)", "untitled", "name unavailable", "title unavailable"}
+            or program_handle(text) == handle
+            or text.startswith(("job:", "session:", "manager:"))):
+        return ""
+    return text
 
-    def words(title, handle):
-        name = program_title(str(title or ""))
-        if (name.casefold() in {"(untitled)", "untitled", "name unavailable", "title unavailable"}
-                or program_handle(name) == handle or name.startswith(("job:", "session:", "manager:"))):
-            return ""
-        return " ".join(name.split())
 
-    names = {key: words(name, key) for raw, name in conn.execute("SELECT id, name FROM programs")
-             if (key := program_handle(raw) or raw) in handles}
-    cores = {}
-    for handle in handles:
+def _room_error(answer) -> str:
+    err = answer.get("error") if isinstance(answer, dict) else answer
+    if isinstance(err, dict):
+        code = err.get("code") or "room_error"
+        msg = err.get("message") or ""
+        return f"{code}: {msg}".strip(": ")
+    return str(err or "unknown_room_error")
+
+
+def _room_error_code(answer) -> str | None:
+    err = answer.get("error") if isinstance(answer, dict) else None
+    return err.get("code") if isinstance(err, dict) else None
+
+
+def program_names(conn, handles, *, room=None):
+    """Resolve program titles strictly from Room.program(P) with the ledger's own programs table for historical rows."""
+    names: dict[str, str] = {}
+    for raw, name in conn.execute("SELECT id, name FROM programs"):
+        key = program_handle(raw) or raw
+        if key in handles:
+            cleaned = _clean_title(name, key)
+            if cleaned:
+                names[key] = cleaned
+
+    if handles:
+        owned = room is None
+        if owned:
+            from engine.room import Room
+            room = Room.open()
         try:
-            cores[core_of(handle)] = handle
-        except ValueError:
-            continue
-    if cores:
-        history, roots, _ = history_sources()
-        cards = ProgramCards().all(sorted(cores))
-        entries = program_index(
-            {core: history[core] for core in cores if core in history}, cards, {},
-            {core: roots[core] for core in cores if core in roots}, roots_known=False)
-        for entry in entries:
-            handle = entry["handle"]
-            if name := words(entry["title"], handle):
-                names[handle] = name
+            for handle in sorted(handles):
+                ans = room.program(handle, live=False)
+                if not isinstance(ans, dict):
+                    raise RuntimeError(f"Room.program({handle}) unreadable: no answer")
+                if ans.get("error") or ans.get("ok") is False:
+                    if _room_error_code(ans) == "not_found":
+                        continue
+                    raise RuntimeError(f"Room.program({handle}) unreadable: {_room_error(ans)}")
+                data = ans.get("data") if isinstance(ans.get("data"), dict) else {}
+                cleaned = _clean_title(data.get("title") or data.get("name"), handle)
+                if cleaned:
+                    names[handle] = cleaned
+        finally:
+            if owned:
+                room.store.close()
     return {handle: names.get(handle) or "Title unavailable" for handle in handles}
 
 
-def point_rates(conn, end, families):
-    """Use Posture's six-hour calibration at the end; do not scale dollar-only ledger estimates."""
-    if not families or not _table_exists(conn, "quota_readings"):
+def _resolve_session_roles(session_ids: set[str], *, room=None) -> dict[str, str]:
+    """Read recorded session roles from Room.session(sid, live=False); absent rows return 'not recorded'."""
+    if not session_ids:
         return {}
-    logins, _ = posture.read_logins(conn, end, end, posture.AIM, read_only=True)
-    points = posture.primary_family_points(login for login in logins if login["provider"] != "ledger")
-    dollars = defaultdict(float)
-    for provider, usd in conn.execute(
-        "SELECT provider, sum(api_proxy_usd) FROM calls WHERE timestamp>=? AND timestamp<? GROUP BY provider",
-        (end - posture.SPEND_WINDOW, end),
-    ):
-        dollars[posture.spend_family(provider, split_other=True)] += usd or 0.0
-    rates = {f: {"basis": "api_proxy_usd", "points_per_unit": rate}
-             for f, rate in posture.api_point_rates(dollars, points).items() if f in families and rate is not None}
-    if "glm" in families:
-        # The GLM plan ledger carries native credits, not API dollars. Use the same weekly
-        # meter's units-to-percent conversion as read_logins, without changing Posture's USD weighting.
-        row = conn.execute(
-            "SELECT unit, limit_value FROM quota_readings WHERE provider='zai' AND account='main' "
-            "AND window=? AND observed_at<=? AND unit='credits' AND limit_value>0 "
-            "ORDER BY observed_at DESC, sampled_at DESC, id LIMIT 1", (primary_windows()["glm"], end),
-        ).fetchone()
-        if row:
-            rates["glm"] = {"basis": "glm_credits", "points_per_unit": posture.meter_point_scale(*row)}
-    return rates
+    owned = room is None
+    if owned:
+        from engine.room import Room
+        room = Room.open()
+    resolved: dict[str, str] = {}
+    try:
+        for sid in sorted(session_ids):
+            ans = room.session(sid, live=False)
+            if not isinstance(ans, dict):
+                raise RuntimeError(f"Room.session({sid}) unreadable: no answer")
+            if ans.get("error") or ans.get("ok") is False:
+                if _room_error_code(ans) == "not_found":
+                    resolved[sid] = "not recorded"
+                    continue
+                raise RuntimeError(f"Room.session({sid}) unreadable: {_room_error(ans)}")
+            data = ans.get("data") if isinstance(ans.get("data"), dict) else {}
+            role = str(data.get("role") or "").strip()
+            resolved[sid] = role or "not recorded"
+    finally:
+        if owned:
+            room.store.close()
+    return resolved
 
 
 @dataclass
@@ -180,15 +217,17 @@ class Spend:
         if row["glm_credits"] is not None:
             self.glm_credits = (self.glm_credits or 0.0) + row["glm_credits"]
 
-    def project(self, rate):
-        value = getattr(self, rate["basis"]) if rate else None
-        points = None if value is None else value * rate["points_per_unit"]
-        return {**vars(self), "points": points, "usd_without_points": self.api_proxy_usd if points is None else None,
-                "credits_without_points": self.glm_credits if points is None else None}
+    def project(self):
+        return {
+            **vars(self),
+            "points": None,
+            "usd_without_points": self.api_proxy_usd,
+            "credits_without_points": self.glm_credits,
+        }
 
 
-def _project(buckets, rates):
-    families = {f: buckets[f].project(rates.get(f)) for f in sorted(buckets)}
+def _project(buckets):
+    families = {f: buckets[f].project() for f in sorted(buckets)}
     items = families.values()
     total = {key: sum(row[key] for row in items) for key in ("calls", "unpriced_calls")}
     for key in ("points", "api_proxy_usd", "glm_credits", "usd_without_points", "credits_without_points"):
@@ -197,21 +236,24 @@ def _project(buckets, rates):
     return {"families": families, "total": total}
 
 
-def build_usage(conn, start, end, program=None):
-    """Project one SQLite snapshot. Filtering does not change family rates or window totals."""
-    calls = posture.read_spend(conn, start, end, by_session=True)
+def build_usage(conn, start, end, program=None, *, room=None):
+    """Project one read-only usage ledger snapshot using Room.program and recorded ledger figures."""
+    calls = _read_spend(conn, start, end)
     forks = {_fork_id(row["program_root"]) for row in calls} - {None}
     links = forklift_programs(conn, forks)
     window = defaultdict(Spend)
     rows = defaultdict(lambda: defaultdict(Spend))
-    groups = {group: defaultdict(Spend) for group in posture.GROUPS} if program else {}
+    groups = defaultdict(lambda: defaultdict(Spend))
     attached = defaultdict(Spend)
     attached_sessions = set()
     shown = defaultdict(Spend)
+    program_sids: set[str] = set()
+    matched_calls: list[tuple[dict, str]] = []
+
     for call in calls:
-        family = posture.spend_family(call["provider"], split_other=True)
+        family = _spend_family(call["provider"], split_other=True)
         window[family].add(call)
-        target = _program(call["program_root"], call["stamp_program"], call["program_kind"])
+        target = _program(call["program_root"], call["stamp_program"])
         if not target and (fork := _fork_id(call["program_root"])) in links:
             target = links[fork]
             attached_sessions.add(fork)
@@ -221,36 +263,45 @@ def build_usage(conn, start, end, program=None):
         shown[family].add(call)
         kind, key = ("program", target) if target else ("lane", _lane(call))
         rows[kind, key][family].add(call)
-        if groups:
-            group = posture.role_group(call["row_code"], call["seat_role"], call["agent"], call["title"])
-            groups[group][family].add(call)
+        if program:
+            matched_calls.append((call, family))
+            sid = call.get("session_id")
+            if isinstance(sid, str) and sid:
+                program_sids.add(sid)
 
     handles = {key for kind, key in rows if kind == "program"} | ({program} if program else set())
-    names = program_names(conn, handles) if handles else {}
-    rates = point_rates(conn, end, window)
+    names = program_names(conn, handles, room=room) if handles else {}
+    if program and matched_calls:
+        roles = _resolve_session_roles(program_sids, room=room)
+        for call, family in matched_calls:
+            sid = call.get("session_id")
+            role = roles.get(sid) if isinstance(sid, str) and sid else None
+            if not role or role == "not recorded":
+                recorded = str(call.get("seat_role") or "").strip()
+                role = recorded or "not recorded"
+            groups[role][family].add(call)
+
     entries = [
         {"kind": kind, "program": key if kind == "program" else None, "lane": key if kind == "lane" else None,
-         "title": names[key] if kind == "program" else lane_title(key), **_project(costs, rates)}
+         "title": names[key] if kind == "program" else lane_title(key), **_project(costs)}
         for (kind, key), costs in rows.items()
     ]
-    entries.sort(key=lambda row: (-(row["total"]["points"] or 0.0), -(row["total"]["usd_without_points"] or 0.0),
+    entries.sort(key=lambda row: (-(row["total"]["api_proxy_usd"] or 0.0), -(row["total"]["glm_credits"] or 0.0),
                                   row["title"].casefold(), row["program"] or row["lane"]))
-    window_total = _project(window, rates)
-    shown_total = _project(shown, rates)
-    frontier = (conn.execute("SELECT max(until) FROM builds WHERE completed_at IS NOT NULL").fetchone()[0]
-                if _table_exists(conn, "builds") else None)
+    window_total = _project(window)
+    shown_total = _project(shown)
+    frontier = conn.execute("SELECT max(until) FROM builds WHERE completed_at IS NOT NULL").fetchone()[0]
     return {
         "schema": "oc-view-usage/1",
         "window": {"since": _iso(start), "until_exclusive": _iso(end)},
         "ledger": {"newest_call": _iso(conn.execute("SELECT max(timestamp) FROM calls").fetchone()[0]),
                    "newest_call_in_window": _iso(max((row["timestamp"] for row in calls), default=None)),
                    "build_through": _iso(frontier), "build_interval_minutes": 15},
-        "calibration": {"since": _iso(end - posture.SPEND_WINDOW), "until_exclusive": _iso(end), "rates": rates},
         "selection": {"program": program, "title": names.get(program),
                       "filtered_calls": window_total["total"]["calls"] - shown_total["total"]["calls"]},
         "rows": entries,
-        "role_groups": {group: _project(costs, rates) for group, costs in groups.items()},
-        "forklift_attribution": {"forks": len(attached_sessions), **_project(attached, rates)},
+        "role_groups": {group: _project(costs) for group, costs in sorted(groups.items())},
+        "forklift_attribution": {"forks": len(attached_sessions), **_project(attached)},
         "shown": shown_total,
         "window_total": window_total,
     }
@@ -272,7 +323,7 @@ def _cell(cost):
 
 def render(report):
     window, ledger = report["window"], report["ledger"]
-    calibration, selection = report["calibration"], report["selection"]
+    selection = report["selection"]
     totals = report["window_total"]
     family_names = {k: v["display_name"] for k, v in subscription_family_display().items()}
     family_names["other"] = "Unknown provider"
@@ -285,8 +336,7 @@ def render(report):
         f"Newest call in window: {ledger['newest_call_in_window'] or 'none'} · "
         f"ledger newest: {ledger['newest_call'] or 'none'} · "
         f"built through: {ledger['build_through'] or 'not recorded'} (timer: every 15 min).",
-        "Estimated points use Posture's six-hour rate at the end of the window; GLM uses weekly credits. "
-        "Dollar amounts are API value where no points are available. Points across families are not interchangeable.",
+        "Figures are recorded API value and GLM credits from the usage ledger.",
     ]
     if selection["program"]:
         lines.append(f"Selected: {selection['title']} {selection['program']} · "
@@ -314,7 +364,7 @@ def render(report):
         line("**Selected total**", report["shown"])
     line("**Window total**", totals)
     if report["role_groups"]:
-        table("Role group")
+        table("Role")
         for group, spend in report["role_groups"].items():
             line(group, spend)
     cost = totals["total"]
@@ -332,7 +382,7 @@ def render(report):
 #   id=oc-view-usage@run_usage,
 #   slice_labels=opc-basic,opc-boom,opc-data-map,opc-provider-billing,opc-usage-store,
 #   kind=ast,
-#   comment=Read one local ledger snapshot for a named time window, with Posture's points, recorded forklift links, program titles, birth-stamped non-program lanes (with standing_roles.toml and session_kinds.toml display/fallback names, never re-attributing past rows), freshness and totals. A program filter adds the role split. Text and JSON use the same report; no model, agent or rebuild.,
+#   comment=Read one local usage-ledger snapshot for a named time window with Room.program titles, Room.session roles on a program filter, recorded forklift links, birth-stamped non-program lanes, freshness, and ledger totals.,
 # ]
 def run_usage(argv) -> int:
     """Route the usage view without starting or reading live sessions."""
@@ -342,8 +392,8 @@ def run_usage(argv) -> int:
     ap.add_argument("--usage", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--since", default=DEFAULT_WINDOW, help="duration back from --until or inclusive ISO time with zone (default: 6h)")
     ap.add_argument("--until", help="exclusive ISO time with zone (default: now)")
-    ap.add_argument("--program", metavar="HANDLE", help="one program, with its role-group split")
-    ap.add_argument("--db", type=Path, default=posture.quota.default_db(), help="ledger path (default: OC_USAGE_DB or the state directory)")
+    ap.add_argument("--program", metavar="HANDLE", help="one program, with its Room role split")
+    ap.add_argument("--db", type=Path, default=default_db(), help="ledger path (default: the state directory)")
     ap.add_argument("--json", action="store_true", help="print the structured report")
     args = ap.parse_args(argv)
     try:
@@ -352,9 +402,8 @@ def run_usage(argv) -> int:
         start = stamp(args.since, end)
         if not (math.isfinite(start) and math.isfinite(end) and start < end):
             raise ValueError("--since must precede --until")
-        # Validate the output clocks before reading, including relative spans outside datetime's range.
         _iso(start)
-        _iso(end - posture.SPEND_WINDOW)
+        _iso(end)
         program = program_handle(args.program)
         if args.program is not None and program is None:
             raise ValueError("--program expects a program handle, for example '[ap:6MU3WV]'")
@@ -365,7 +414,7 @@ def run_usage(argv) -> int:
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
             conn.execute("BEGIN")
             report = build_usage(conn, start, end, program)
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, RuntimeError) as exc:
         ap.exit(2, f"{ap.prog}: cannot read usage ledger at {path}: {exc}\n")
     print(json.dumps(report, ensure_ascii=False, separators=(",", ":")) if args.json else render(report))
     return 0

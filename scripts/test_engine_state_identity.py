@@ -78,18 +78,20 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
     )
 
     # 2. Production config lists the 9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch
-    #    + Unit 7 7i-a's 4 F2 jobs + Unit 4 4c-f5's phone-links (17 landed actors; app stays excluded per CQ-1=(a)).
+    #    + Unit 7 7i-a's 4 F2 jobs + Unit 4 4c-f5's phone-links + Unit 3 3l's login-watch
+    #    + Unit 3 3k's session-recover + Unit 2 F4's mem-ingest & mem-claims notice act (20 landed actors;
+    #    oc-tripwire carries interrupt_all; app stays excluded per CQ-1=(a)).
     raw_prod = tomllib.load(DEFAULT_OWNERSHIP_CONFIG.open("rb"))
     expected_jobs = {
         "oc-boom": ["own_failure", "notice"],
         "oc-allocator-loop": ["own_failure"],
         "oc-memory-cap-watch": ["own_failure", "notice"],
-        "oc-tripwire": ["own_failure", "notice"],
+        "oc-tripwire": ["own_failure", "notice", "interrupt_all"],
         "usage-db-build": ["own_failure", "notice"],
         "oc-upgrade-watch": ["own_failure", "notice"],
         "oc-base-warm": ["own_failure", "warm_prompt"],
         "oc-engine-daily": ["own_failure", "scheduled_start", "close"],
-        "oc-mem-claims": ["own_failure", "scheduled_start", "close"],
+        "oc-mem-claims": ["own_failure", "notice", "scheduled_start", "close"],
         "oc-optimizer": ["own_failure", "notice", "scheduled_start", "close"],
         "oc-engine-alert": ["own_failure", "notice"],
         "oc-infra-watch": ["own_failure", "notice"],
@@ -98,9 +100,12 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "oc-engine-retention": ["own_failure", "drop_body"],
         "oc-archive-daily": ["own_failure", "notice", "dev_artifacts_clean"],
         "oc-phone-links": ["own_failure"],
+        "oc-login-watch": ["own_failure", "notice", "login_resume", "use_account"],
+        "oc-session-recover": ["own_failure", "notice", "session_recover"],
+        "oc-mem-ingest": ["own_failure"],
     }
     actors = load_non_session_actors()
-    assert len(raw_prod["non_session_actors"]) == 17
+    assert len(raw_prod["non_session_actors"]) == 20
     assert set(actors.keys()) == {f"{u}.service" for u in expected_jobs}
     for bare, acts in expected_jobs.items():
         cg = _make_cgroup(tmp_path, f"0::/system.slice/{bare}.service\n", name=f"cg_{bare}")
@@ -246,27 +251,31 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
     assert not ({"piece", "config_path", "extensions"} & rw_params)
 
     # Production config/field_ownership.toml registers F6 (desk: X8/X14/X18), F2 (purge: X6/X12),
-    # and F5 (supervision: X1/X2/X3/X5/X6/X13/X19/X20).
+    # F5 (supervision: X1/X2/X3/X5/X6/X13/X19/X20), F1 (login: X1/X3/X4/X13/X15), and F4 (app: X14).
     prod_exts = load_extension_fillers()
     assert isinstance(prod_exts, CoreExtensions)
-    assert prod_exts.pieces == frozenset({"F2", "F5", "F6"})
-    assert {p for p, _ in prod_exts.hooks_for("X1")} == {"F5"}
+    assert prod_exts.pieces == frozenset({"F1", "F2", "F4", "F5", "F6"})
+    assert {p for p, _ in prod_exts.hooks_for("X1")} == {"F1", "F5"}
     assert {p for p, _ in prod_exts.hooks_for("X2")} == {"F5"}
-    assert {p for p, _ in prod_exts.hooks_for("X3")} == {"F5"}
+    assert {p for p, _ in prod_exts.hooks_for("X3")} == {"F1", "F5"}
+    assert {p for p, _ in prod_exts.hooks_for("X4")} == {"F1"}
     assert {p for p, _ in prod_exts.hooks_for("X5")} == {"F5"}
     assert {p for p, _ in prod_exts.hooks_for("X6")} == {"F2", "F5"}
     assert {p for p, _ in prod_exts.hooks_for("X8")} == {"F6"}
     assert {p for p, _ in prod_exts.hooks_for("X12")} == {"F2"}
-    assert {p for p, _ in prod_exts.hooks_for("X13")} == {"F5"}
-    assert {p for p, _ in prod_exts.hooks_for("X14")} == {"F6"}
+    assert {p for p, _ in prod_exts.hooks_for("X13")} == {"F1", "F5"}
+    assert {p for p, _ in prod_exts.hooks_for("X14")} == {"F4", "F6"}
+    assert {p for p, _ in prod_exts.hooks_for("X15")} == {"F1"}
     assert {p for p, _ in prod_exts.hooks_for("X18")} == {"F6"}
     assert {p for p, _ in prod_exts.hooks_for("X19")} == {"F5"}
     assert {p for p, _ in prod_exts.hooks_for("X20")} == {"F5"}
     assert prod_exts.hooks_for("X7") == ()
     assert seal_write_modules() == ("purge", "state", "supervision")
+    assert callable(require_executable_filler("F1", "X1"))
+    assert callable(require_executable_filler("F4", "X14"))
     with pytest.raises(StateRefused) as exc_info:
-        require_executable_filler("F1", "X1")
-    assert exc_info.value.code == "required_piece_missing:F1"
+        require_executable_filler("F3", "X7")
+    assert exc_info.value.code == "required_piece_missing:F3"
 
     # Dynamic module providing test filler factories.
     mod_name = "_test_2c_filler_mod_unit"

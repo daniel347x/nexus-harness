@@ -94,13 +94,34 @@ def _require_model_in_catalog(model: str, catalog: Mapping[str, Any] | None) -> 
         )
 
 
-def _stop_engine_process(session_id: str, engine: str, *, host: Any = None) -> None:
+def _stop_engine_process(
+    session_id: str,
+    engine: str,
+    *,
+    generation: int | None = None,
+    host: Any = None,
+) -> None:
     """Ask the recorded engine to stop `session_id` (Core I-8 engine step)."""
     if engine == "opencode":
         oc_client.oc_interrupt(session_id)
+        return
+    if engine not in ("claude", "antigravity"):
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: unsupported engine for close stop: {engine!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if isinstance(generation, bool) or generation is None:
+        raise oc_backend.SeatError(
+            f"❌ generation_not_recorded: {engine} session {session_id!r} has no closed generation to stop",
+            oc_backend.EXIT_ERROR,
+            code="generation_not_recorded",
+        )
+    conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
+    if engine == "claude":
+        conn.call("close_session", session_id=session_id, generation=generation)
     else:
-        conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-        conn.call("stop_session", session=session_id, engine=engine)
+        conn.call("antigravity", operation="close", session_id=session_id, generation=generation)
 
 
 def _close_successor_on_failure(
@@ -115,15 +136,20 @@ def _close_successor_on_failure(
     """Close an unseated/unconfirmed/losing successor via Core I-8 without spoofing any actor."""
     closed_row = False
     close_error: str | None = None
+    closed_generation: int | None = None
     try:
+        room = Room.over(store)
         with store.write("state") as tx:
             state_sessions.request_close(tx, session=successor_id, by=caller_id, env=env)
+            closed_ans = room.session(successor_id, tx=tx, live=False)
+            if isinstance(closed_ans, dict) and closed_ans.get("ok") is True:
+                closed_generation = closed_ans["data"]["generation"]
         closed_row = True
         state_sessions.wait_for_no_passing(store, session=successor_id)
     except (StateRefused, StoreError) as exc:
         close_error = f"{getattr(exc, 'code', type(exc).__name__)}: {exc}"
     try:
-        _stop_engine_process(successor_id, successor_engine, host=host)
+        _stop_engine_process(successor_id, successor_engine, generation=closed_generation, host=host)
     except Exception:  # noqa: BLE001 — best-effort engine stop after refusal
         pass
     return {"closed_row": closed_row, "close_error": close_error}
@@ -385,6 +411,7 @@ def execute_handoff(
 
         # ---- Step 4: ONE sessions.seat(case 1, handoff_close_outgoing=True, M1, protected_proof) transaction
         m1_key = f"handoff:{succ_id}"
+        outgoing_closed_generation: int | None = None
         try:
             with target_store.write("state") as tx:
                 prior_row = tx.execute(
@@ -412,6 +439,9 @@ def execute_handoff(
                     catalog=eff_catalog,
                     now=now,
                 )
+                closed_out_ans = target_room.session(caller_id, tx=tx, live=False)
+                if isinstance(closed_out_ans, dict) and closed_out_ans.get("ok") is True:
+                    outgoing_closed_generation = closed_out_ans["data"]["generation"]
         except StateRefused as exc:
             _close_successor_on_failure(
                 target_store,
@@ -432,7 +462,12 @@ def execute_handoff(
 
         # ---- Step 6: Stop outgoing engine via Core I-8 (wait_for_no_passing + recorded engine stop)
         state_sessions.wait_for_no_passing(target_store, session=caller_id)
-        _stop_engine_process(caller_id, outgoing_engine, host=host)
+        _stop_engine_process(
+            caller_id,
+            outgoing_engine,
+            generation=outgoing_closed_generation,
+            host=host,
+        )
 
         return {
             "ok": True,

@@ -1,0 +1,17 @@
+[Unit]
+Description=Weekly OpenCode and Claude Code upgrade watch (opencode-companion oc.sh upgrade_watch)
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PATH=@PATH@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" upgrade_watch
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+Nice=10
+ProtectSystem=full
