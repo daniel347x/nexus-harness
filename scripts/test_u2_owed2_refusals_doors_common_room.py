@@ -63,13 +63,13 @@ _CATALOG = {
 
 
 def _setup_cgroup_attestation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unit_base: str) -> None:
+    ns_link = tmp_path / f"cgroup-ns-{unit_base}"
+    if not ns_link.exists() and not ns_link.is_symlink():
+        ns_link.symlink_to(identity.INIT_CGROUP_NS)
     cgroup_file = tmp_path / f"cgroup-{unit_base}"
     cgroup_file.write_text(f"0::/system.slice/{unit_base}.service\n", encoding="utf-8")
-    ns_link = tmp_path / f"cgroup-ns-{unit_base}"
-    ns_link.write_text("cgroup:[4026531835]\n", encoding="utf-8")
-    monkeypatch.setattr(identity, "_CGROUP_PATH", cgroup_file)
-    monkeypatch.setattr(identity, "_SELF_CGROUP_NS", ns_link)
-    monkeypatch.setattr(identity, "_INIT_CGROUP_NS", ns_link)
+    monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns_link)
+    monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", cgroup_file)
 
 
 def _open_state_and_refusals() -> tuple[Store, Room]:
@@ -340,7 +340,7 @@ def test_c1_oc_seat_records_post_rollback_refusals_across_acts(tmp_path: Path, m
                     id, engine, role, model, generation, boot_id, binding_sha256, run_dir, cwd, effort,
                     seat, seat_number, holds_seat, covered_seq, program_kind, close_on_done, started_at
                 ) VALUES
-                    ('cc-mgr-live', 'claude', 'manager', 'anthropic/claude-opus-5-5', 1, 'b', 'sha', '/tmp/r', '/tmp/cwd', 'high',
+                    ('ses_mgr_live', 'opencode', 'manager', 'anthropic/claude-opus-5-5', 1, 'b', 'sha', '/tmp/r', '/tmp/cwd', 'high',
                      'role:primary', 1, 1, 0, 'freestanding', 0, 100.0),
                     ('agy-w-ref', 'antigravity', 'worker', 'antigravity/gemini-4-neon', 2, 'b', 'sha', '/tmp/r', '/tmp/cwd', 'xhigh',
                      NULL, NULL, 0, 0, 'freestanding', 1, 100.0)"""
@@ -358,7 +358,7 @@ def test_c1_oc_seat_records_post_rollback_refusals_across_acts(tmp_path: Path, m
                 body="hi",
                 m1_key="k-ref-1",
                 requested_model="anthropic/claude-opus-5-5",
-                env={"OC_CALLER_SESSION": "cc-mgr-live"},
+                env={"OPENCODE_SESSION_ID": "ses_mgr_live"},
                 catalog=_CATALOG,
             )
         assert exc_disp.value.code == "program_not_open"
@@ -628,10 +628,15 @@ def test_c4_oc_room_main_clean_ast_and_surviving_verbs(tmp_path: Path, capsys: p
     ]
     assert len(cutover_handlers) == 1
 
-    # Run surviving verbs through oc_room.main() against a private tmp_path store.
+    # Run surviving verbs through oc_room.main() against a private tmp_path store (zero ImportError).
+    from engine.prog import reports as prog_reports
+    from engine.relay import schema as relay_schema
+
     db_path = tmp_path / "room_c4.sqlite3"
     with Store.open(db_path) as store:
         ensure_state(store)
+        relay_schema.ensure(store)
+        prog_reports.ensure(store)
         with store.write("state") as tx:
             tx.execute(
                 "INSERT INTO programs (id, kind, title, lifecycle, excluded_families, started_at, started_by) "
@@ -647,17 +652,18 @@ def test_c4_oc_room_main_clean_ast_and_surviving_verbs(tmp_path: Path, capsys: p
                 )"""
             )
 
-    rc_progs = oc_room.main(["programs", "--db", str(db_path), "--json"])
-    assert rc_progs == 0
-    progs_out = json.loads(capsys.readouterr().out)
-    assert progs_out["ok"] is True
-    assert [p["id"] for p in progs_out["items"]] == ["[ap:RM0001]"]
+    # Exercises the cleaned main() import block (:3638-3695) -> Room.open() -> dispatch() directly.
+    rc_series = oc_room.main(["relay", "series", "--db", str(db_path), "--json"])
+    assert rc_series == 0
+    series_out = json.loads(capsys.readouterr().out)
+    assert series_out["ok"] is True
+    assert series_out["items"] == []
 
-    rc_prog = oc_room.main(["program", "[ap:RM0001]", "--db", str(db_path), "--json"])
-    assert rc_prog == 0
-    prog_out = json.loads(capsys.readouterr().out)
-    assert prog_out["ok"] is True
-    assert prog_out["data"]["id"] == "[ap:RM0001]"
+    rc_reports = oc_room.main(["reports", "list", "--db", str(db_path), "--json"])
+    assert rc_reports == 0
+    reports_out = json.loads(capsys.readouterr().out)
+    assert reports_out["ok"] is True
+    assert reports_out["items"] == []
 
     rc_sess = oc_room.main(["session", "cc-rm-1", "--db", str(db_path), "--json"])
     assert rc_sess == 0
