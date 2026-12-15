@@ -348,7 +348,7 @@ def _update_row(tx, table, key, data, expected_version=UNSET):
 #   id=engine-alloc@Allocator,
 #   slice_labels=opc-allocator,opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Sole writer of the allocator's step-4 SQLite tables: fences all 12 queue/hold/spike/ladder mutators inside Store.write('alloc') via I-3 check_caller and holds with R6 (b) sealed checks and R14 program-ladder role uniqueness, provides R6 (a) Allocator.on_program_sealed(tx, program, caller) for ('alloc', 'state') seals, owns directive commit on ('alloc', 'state'), and runs bounded keep-job passes reconcile_step(limit=50) and prune_step(limit=50).,
+#   comment=Sole writer of the allocator's step-4 SQLite tables: fences all 12 queue/hold/spike/ladder mutators inside Store.write('alloc') via I-3 check_caller and holds with R6 (b) sealed checks, R14 program-ladder role uniqueness, and create_hold queue-row program stamping/mismatch refusal, provides R6 (a) Allocator.on_program_sealed(tx, program, caller) and R12 Allocator.release_on_resume(tx, program, caller) for ('alloc', 'state') acts, owns directive commit on ('alloc', 'state'), and runs bounded keep-job passes reconcile_step(limit=50) and prune_step(limit=50).,
 # ]
 class Allocator:
     """The sole writer of the allocator's step-4 SQLite tables."""
@@ -770,6 +770,68 @@ class Allocator:
             "released_holds": released_holds,
         }
 
+    # ------------------------------------------------------------------ R12 resume hook
+
+    # @beacon[
+    #   id=engine-alloc@release_on_resume,
+    #   slice_labels=opc-allocator,opc-engine,opc-program-core,
+    #   kind=ast,
+    #   comment=R12 resume-transaction act run inside a caller's Store.write(('alloc', 'state')): releases every active resume hold for program on the single alloc_holds.program path (state='released', released_at, released_by=caller, updated_at, updated_by=caller, version=version+1); never lifts manual/sealed/at holds and refuses missing_store_module outside ('alloc', 'state').,
+    # ]
+    @staticmethod
+    def release_on_resume(tx, program: str, caller: str, *, now=None) -> dict:
+        """Release active `resume` holds for `program` inside the owning resume act's `('alloc', 'state')` transaction."""
+        from ..state import StateRefused
+
+        tx_mods = getattr(tx, "modules", frozenset())
+        if not ({"alloc", "state"} <= set(tx_mods)):
+            raise StateRefused(
+                "missing_store_module",
+                f"Allocator.release_on_resume requires ('alloc', 'state') transaction, got {sorted(tx_mods)!r}",
+            )
+        prog = canonical_program(program)
+        if not isinstance(caller, str) or not caller.strip():
+            raise ValueError("release_on_resume requires caller session id")
+        actor = caller.strip()
+        at = _at(now)
+
+        hold_rows = tx.execute(
+            """
+            SELECT hold_id
+            FROM alloc_holds
+            WHERE program = ?
+              AND state = 'active'
+              AND release_kind = 'resume'
+            ORDER BY hold_id ASC
+            """,
+            (prog,),
+        ).fetchall()
+
+        released_holds: list[str] = []
+        for hrow in hold_rows:
+            hold_id = hrow["hold_id"]
+            updated = tx.execute(
+                """
+                UPDATE alloc_holds
+                SET state = 'released',
+                    released_at = ?,
+                    released_by = ?,
+                    version = version + 1,
+                    updated_at = ?,
+                    updated_by = ?
+                WHERE hold_id = ? AND state = 'active'
+                """,
+                (at, actor, at, actor, hold_id),
+            ).rowcount
+            if updated == 1:
+                released_holds.append(hold_id)
+
+        return {
+            "program": prog,
+            "released_holds": released_holds,
+            "changed": bool(released_holds),
+        }
+
     # ------------------------------------------------------------------ fenced per-table CRUD/CAS mutators (U6-P3, R6 (b), R14)
 
     def create_queue_entry(self, *, row=None, now=None, caller=None, env=None, **fields):
@@ -913,19 +975,25 @@ class Allocator:
         data.setdefault("version", 1)
 
         with self.store.write("alloc") as tx:
+            qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (data["queue_key"],)).fetchone()
+            queue_prog = qrow["program"] if qrow is not None else None
             eff_prog = prog
             if eff_prog is None:
-                qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (data["queue_key"],)).fetchone()
-                if qrow is not None and qrow["program"] is not None:
-                    eff_prog = qrow["program"]
-                else:
-                    eff_prog = _try_ap_program(data["queue_key"])
+                eff_prog = queue_prog if queue_prog is not None else _try_ap_program(data["queue_key"])
             allowed = (
                 ("role:primary", "role:allocator", f"program:{eff_prog}")
                 if eff_prog
                 else ("role:primary", "role:allocator")
             )
             actor_sid, owner_seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+            if queue_prog is not None:
+                if prog is None:
+                    data["program"] = queue_prog
+                elif prog != queue_prog:
+                    raise StateRefused(
+                        "program_mismatch",
+                        f"hold program {prog} contradicts queue entry {data['queue_key']!r} program {queue_prog}",
+                    )
             if eff_prog is not None:
                 _check_program_not_sealed(self.store, tx, eff_prog)
             if release_kind == "sealed" and data["state"] == "active":

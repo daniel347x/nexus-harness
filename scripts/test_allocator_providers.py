@@ -28,15 +28,27 @@ MON_0730 = datetime(2026, 11, 16, 7, 30, tzinfo=timezone.utc).timestamp()   # a 
 def test_the_file_carries_the_contract_shape():
     data = providers.load_provider_data()
     assert data["schema"] == "allocator-providers/2"
-    assert data["seat_caps"] == {"kimi": 4}
+    assert "seat_caps" not in data
+    assert "defaults" not in data
+    assert "conversions" not in data
     assert isinstance(data["rules"]["no_chinese"], list)
     assert data["families"] and all(set(row) == {"family", "keys"} and row["keys"] for row in data["families"])
     assert isinstance(data["models"], dict) and data["models"]
+    assert set(data["background_work"]) == {"standing_roles", "rows", "launchers"}
+    assert data["background_work"]["standing_roles"] == {
+        "role:primary": False,
+        "role:inbox": True,
+        "role:desk": True,
+        "role:allocator": True,
+    }
     assert set(data["peak_clocks"]) == {"zai", "opencode-go"}
     assert data["go_peak_models"] == ["deepseek-v4.1-flash", "deepseek-v4-pro"]
-    assert data["defaults"]["claude_reserve_points_a_day"] == 10
     assert data["providers"]["kimi"]["capabilities"]["start_gate"] == "unclosed_sessions"
     assert data["providers"]["kimi"]["capabilities"]["concurrency_limit"] == 4
+    for meter_id, row in data["providers"].items():
+        assert "default_account" not in row, meter_id
+        assert "refusal_default_account" not in row, meter_id
+        assert "billing_identity" not in row, meter_id
     # the load is plain JSON, exactly as the file says (the loader adds nothing and converts nothing)
     assert data == json.loads(DATA.read_text(encoding="utf-8"))
     assert providers.load_provider_data() is providers.load_provider_data()
@@ -47,29 +59,39 @@ def test_the_allocator_reads_its_policy_from_the_file():
     assert al.RULES == {name: frozenset(families) for name, families in data["rules"].items()}
 
 
-def test_legacy_allocator_and_usage_defaults_follow_the_data_aim():
-    import usage_db_quota
-    data = providers.defaults()
-    assert usage_db_quota.PACE_AIM_DEFAULT == 100 * data["landing_aim"]
-    assert usage_db_quota.attach_pace.__kwdefaults__["aim"] == 100 * data["landing_aim"]
-    assert usage_db_quota.pace_report.__defaults__[0] == 100 * data["landing_aim"]
+def test_no_defaults_or_conversions_block():
+    """6i (U6-P15): defaults, conversions, seat_caps, single_account_map, and window_conversion_spec are gone."""
+    raw = json.loads(DATA.read_text(encoding="utf-8"))
+    for removed in ("defaults", "conversions", "seat_caps"):
+        assert removed not in raw
+    for meter_id, row in raw["providers"].items():
+        assert "default_account" not in row, meter_id
+        assert "refusal_default_account" not in row, meter_id
+    for removed_fn in ("defaults", "conversion", "window_conversion_spec", "single_account_map"):
+        assert not hasattr(providers, removed_fn), removed_fn
 
 
-def test_legacy_defaults_follow_changed_provider_data_without_an_import_cycle():
-    code = f"""
-import sys
-sys.path.insert(0, {str(HERE)!r})
-import allocator_providers
-data = allocator_providers.load_provider_data()
-data["defaults"].update(landing_aim=0.91, hard_cap=0.99)
-allocator_providers.load_provider_data = lambda: data
-import usage_db_quota
-assert usage_db_quota.PACE_AIM_DEFAULT == 91.0
-assert usage_db_quota.attach_pace.__kwdefaults__["aim"] == 91.0
-assert usage_db_quota.pace_report.__defaults__[0] == 91.0
-"""
-    run = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
-    assert run.returncode == 0, run.stderr
+def test_absent_account_not_recorded_no_main_default():
+    """6i (U6-P15): absent raw account returns (billing_provider, None, 'not_recorded'), never synthesizing 'main'."""
+    for prov, expected_bp in (
+        ("zai-coding-plan", "zai-coding-plan"),
+        ("kimi-code-plan-global", "kimi-code-plan-global"),
+        ("ollama-cloud", "ollama-cloud"),
+        ("commandcode", "commandcode"),
+        ("opendesign", "opendesign"),
+        ("opencode-go", "opencode-go"),
+        ("claude", "anthropic"),
+        ("chatgpt", "openai"),
+    ):
+        assert providers.normalize_billing_account(prov, None) == (expected_bp, None, "not_recorded")
+        assert providers.normalize_billing_account(prov, "   ") == (expected_bp, None, "not_recorded")
+    # Explicit labels still preserve their own kind.
+    assert providers.normalize_billing_account("zai-coding-plan", "zai-coding-plan:work") == (
+        "zai-coding-plan", "work", "single_account"
+    )
+    assert providers.normalize_billing_account("opencode-go", "cred_abc123") == (
+        "opencode-go", "cred_abc123", "credential_key"
+    )
 
 
 def test_the_usage_database_reads_the_same_peak_table():
@@ -105,22 +127,22 @@ def test_every_agent_model_resolves_to_a_maker_family_in_the_file():
     assert native_unknown == {}
 
 
-@pytest.mark.parametrize("model,family", [
-    ("kimi-code-plan-global/k3.1-pro", "kimi"),
-    ("openrouter/moonshotai/kimi-k3", "kimi"),
-    ("openrouter/anthropic/claude-opus-5.5", "claude"),
-    ("anthropic/claude-opus-5-5", "claude"),
-    ("openai/gpt-6.1-sol", "gpt"),
-    ("opencode-go/deepseek-v4.1-flash", "deepseek"),
-    ("commandcode/deepseek/deepseek-v4.1-flash", "deepseek"),
-    ("zai-coding-plan/glm-5.3-flash", "glm"),
-    ("openrouter/qwen/qwen3.8-max-0902", "qwen"),
-    ("xai/grok-4.7", "grok"),
-    ("google/gemini-3.8-flash", "gemini"),
-    ("antigravity/gemini-4-neon", "gemini"),
+@pytest.mark.parametrize("model,family,window", [
+    ("kimi-code-plan-global/k3.1-pro", "kimi", 1048576),
+    ("openrouter/moonshotai/kimi-k3", "kimi", 1048576),
+    ("openrouter/anthropic/claude-opus-5.5", "claude", 1000000),
+    ("anthropic/claude-opus-5-5", "claude", 1000000),
+    ("openai/gpt-6.1-sol", "gpt", 872000),
+    ("opencode-go/deepseek-v4.1-flash", "deepseek", 1000000),
+    ("commandcode/deepseek/deepseek-v4.1-flash", "deepseek", 1000000),
+    ("zai-coding-plan/glm-5.3-flash", "glm", 1000000),
+    ("openrouter/qwen/qwen3.8-max-0902", "qwen", 1000000),
+    ("xai/grok-4.7", "grok", 500000),
+    ("google/gemini-3.8-flash", "gemini", 1048576),
+    ("antigravity/gemini-4-neon", "gemini", 1048576),
 ])
-def test_real_model_spellings_map_to_their_maker(model, family):
-    assert providers.model_entry(model) == {"family": family}
+def test_real_model_spellings_map_to_their_maker(model, family, window):
+    assert providers.model_entry(model) == {"family": family, "window": window}
 
 
 def test_no_chinese_is_complete_over_the_makers_now_in_the_table():
@@ -131,18 +153,31 @@ def test_no_chinese_is_complete_over_the_makers_now_in_the_table():
     assert providers.model_entry("anthropic/claude-opus-5-5")["family"] not in al.RULES["no_chinese"]
 
 
-def test_defaults_and_conversions_carry_what_they_rest_on():
-    assert providers.defaults() == {"claude_reserve_points_a_day": 10, "landing_aim": 0.95, "hard_cap": 1.0}
-    kimi = providers.conversion("kimi", "five_hour_to_monthly")
-    assert kimi["value"] == 16.3 and kimi["basis"] == "estimate" and "[ap:Q5YBZZ]" in kimi["source"]
-    fable = providers.conversion("claude", "fable_to_weekly")
-    assert fable["value"] == 2 and fable["basis"] == "representation" and "[ap:4HG4VE]" in fable["source"]
-    assert providers.conversion("kimi", "no_such_conversion") is None
-    assert providers.conversion("no_such_maker", "five_hour_to_monthly") is None
+def test_model_entry_returns_declared_window_and_never_synthesizes_when_absent(tmp_path):
+    """CQ-9b-1: every declared integer window is returned as-is; an entry omitting window keeps window absent."""
+    data = json.loads(DATA.read_text(encoding="utf-8"))
+    for mid, entry in data["models"].items():
+        assert type(entry["window"]) is int and entry["window"] > 0, mid
+        assert providers.model_entry(mid) == entry
+
+    custom = json.loads(DATA.read_text(encoding="utf-8"))
+    custom["models"]["openai/gpt-unsourced"] = {"family": "gpt"}
+    p = tmp_path / "unsourced.json"
+    p.write_text(json.dumps(custom), encoding="utf-8")
+    assert providers.model_entry("openai/gpt-unsourced", path=p) == {"family": "gpt"}
+    assert "window" not in providers.model_entry("openai/gpt-unsourced", path=p)
+
+
+def test_background_work_returns_defensive_copy():
+    bw = providers.background_work()
+    assert bw["standing_roles"]["role:allocator"] is True
+    assert bw["standing_roles"]["role:primary"] is False
+    bw["standing_roles"]["role:allocator"] = False
+    assert providers.background_work()["standing_roles"]["role:allocator"] is True
 
 
 def test_policy_values_live_only_in_the_data_file():
-    """No script keeps a second copy: the makers added by this migration and the conversion appear only in the data."""
+    """No script keeps a second copy: the makers added by this migration appear only in the data."""
     for name in ("oc_allocator.py", "usage_db_prices.py"):
         text = (HERE / name).read_text(encoding="utf-8")
         assert [word for word in ("mimo", "minimax", "stepfun", "hunyuan", "16.3", "no_chinese") if word in text] == []
@@ -151,15 +186,22 @@ def test_policy_values_live_only_in_the_data_file():
 @pytest.mark.parametrize("mutation,where", [
     (lambda data: data.pop("families"), "families"),
     (lambda data: data.pop("models"), "models"),
+    (lambda data: data.pop("background_work"), "background_work"),
     (lambda data: data["models"].update({"bare-no-slash": {"family": "claude"}}), "models.bare-no-slash"),
     (lambda data: data["models"].update({"openai/gpt-6.1-sol#high": {"family": "gpt"}}), "models.openai/gpt-6.1-sol#high"),
     (lambda data: data["models"].update({"openai/gpt-6.1-sol": {"family": "nonesuch"}}), "models.openai/gpt-6.1-sol.family"),
+    (lambda data: data["models"]["openai/gpt-6.1-sol"].update(window=0), "models.openai/gpt-6.1-sol.window"),
+    (lambda data: data["models"]["openai/gpt-6.1-sol"].update(window=True), "models.openai/gpt-6.1-sol.window"),
+    (lambda data: data["models"]["openai/gpt-6.1-sol"].update(window=872000.5), "models.openai/gpt-6.1-sol.window"),
+    (lambda data: data["models"]["openai/gpt-6.1-sol"].update(window="872000"), "models.openai/gpt-6.1-sol.window"),
+    (lambda data: data["background_work"].pop("launchers"), "background_work"),
+    (lambda data: data["background_work"]["standing_roles"].update({"inbox": True}), "background_work.standing_roles"),
+    (lambda data: data["background_work"]["standing_roles"].pop("role:desk"), "background_work.standing_roles"),
+    (lambda data: data["background_work"]["rows"].update({"MGR_TOOL.finder": "yes"}), "background_work.rows.MGR_TOOL.finder"),
     (lambda data: data.update(schema="allocator-providers/99"), "schema"),
     (lambda data: data["families"][0].update(keys=[]), "families[0].keys"),
     (lambda data: data["rules"].update(no_chinese=["nonesuch"]), "rules.no_chinese"),
     (lambda data: data["peak_clocks"]["zai"].update(tz="Mars/Olympus"), "peak_clocks.zai.tz"),
-    (lambda data: data["seat_caps"].update(kimi=4.5), "seat_caps"),
-    (lambda data: data["conversions"]["kimi"].pop("source"), "conversions.kimi"),
     (lambda data: data["providers"]["kimi"]["capabilities"].update(start_gate="invalid"), "providers.kimi.capabilities.start_gate"),
     (lambda data: data["providers"]["kimi"]["capabilities"].update(concurrency_limit=None), "providers.kimi.capabilities.concurrency_limit"),
 ])
@@ -180,14 +222,6 @@ def test_a_missing_or_unreadable_file_fails_loudly(tmp_path):
     bad.write_text("{not json", encoding="utf-8")
     with pytest.raises(providers.ProviderDataError, match="not JSON"):
         providers.load_provider_data(bad)
-
-
-def test_an_unfitted_conversion_can_be_null_in_the_data_file(tmp_path):
-    data = json.loads(DATA.read_text(encoding="utf-8"))
-    data["conversions"]["kimi"]["five_hour_to_monthly"] = None
-    path = tmp_path / "unfitted.json"
-    path.write_text(json.dumps(data), encoding="utf-8")
-    assert providers.load_provider_data(path)["conversions"]["kimi"]["five_hour_to_monthly"] is None
 
 
 def test_peak_days_come_from_the_same_data_row(monkeypatch):
@@ -226,7 +260,7 @@ def test_unified_refusal_table_covers_every_provider_kind_and_xai_spending_limit
 
 
 def test_unified_model_window_and_subscription_readers():
-    assert providers.model_entry("anthropic/claude-opus-5-5") == {"family": "claude"}
+    assert providers.model_entry("anthropic/claude-opus-5-5") == {"family": "claude", "window": 1000000}
     assert providers.model_entry("<synthetic>") is None
     assert not hasattr(providers, "model_family_known")
     assert not hasattr(providers, "model_family")

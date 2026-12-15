@@ -26,12 +26,14 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import background_seat_policy  # noqa: E402
 import gpt62_launch_guard  # noqa: E402
 import oc_backend  # noqa: E402
 import oc_client  # noqa: E402
 import oc_launch  # noqa: E402
 import oc_receipt  # noqa: E402
 import oc_seat  # noqa: E402
+import oc_seat_posture  # noqa: E402
 from conductor_fence import require_conductor_hold  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.store import Store  # noqa: E402
@@ -769,30 +771,43 @@ def _run_quick(
                     before=a.before,
                 )
             else:
-                assert worker_backend is not None
-                choice = oc_seat.choose_seat(
-                    role="worker",
-                    program=root,
-                    agent=a.worker,
+                try:
+                    neon_allowed = background_seat_policy.neon_allowed(
+                        own=background_seat_policy.Classification(row=a.row, launcher="oc_quick.worker"),
+                    )
+                except background_seat_policy.BackgroundSeatError as exc:
+                    raise oc_backend.SeatError(
+                        f"❌ {exc}",
+                        oc_backend.EXIT_ERROR,
+                        code=exc.code,
+                    ) from exc
+                choice = oc_seat_posture.choose_seat(
+                    "worker",
+                    root,
+                    a.worker,
+                    None,
+                    None,
+                    neon_allowed,
                     room=target_room,
                     catalog=catalog,
                 )
+                chosen_engine = oc_seat._route_once(choice.agent, choice.model)
                 validated = oc_seat._validate_engine_launch_choice(
-                    worker_backend,
-                    agent=choice["agent"],
-                    model=choice["model"],
-                    variant=choice["variant"],
+                    chosen_engine,
+                    agent=choice.agent,
+                    model=choice.model,
+                    variant=choice.variant,
                 )
-                eff_model = validated["canonical_model"] if worker_backend in ("claude", "antigravity") else choice["model"]
-                eff_req_model = eff_model if worker_backend in ("claude", "antigravity") else choice["requested_model"]
-                eff_effort = validated["effort"] if worker_backend in ("claude", "antigravity") else choice["variant"]
-                eff_agent = validated.get("agent") or choice["agent"]
-                eff_cwd = str(oc_seat.QUICK_DIR) if worker_backend == "claude" else None
-                eff_prompt = oc_seat._compose_system_prompt(worker_backend, mode="quick", agent=eff_agent)
+                eff_model = validated["canonical_model"] if chosen_engine in ("claude", "antigravity") else choice.model
+                eff_req_model = validated["canonical_model"]
+                eff_effort = validated["effort"] if chosen_engine in ("claude", "antigravity") else choice.variant
+                eff_agent = validated.get("agent") or choice.agent
+                eff_cwd = str(oc_seat.QUICK_DIR) if chosen_engine == "claude" else None
+                eff_prompt = oc_seat._compose_system_prompt(chosen_engine, mode="quick", agent=eff_agent)
                 worker_res = oc_seat.dispatch_two_tx(
                     store=target_store,
                     room=target_room,
-                    engine=worker_backend,
+                    engine=chosen_engine,
                     role="worker",
                     program=root,
                     socket=job,
@@ -801,6 +816,8 @@ def _run_quick(
                     agent=eff_agent,
                     model=eff_model,
                     requested_model=eff_req_model,
+                    requested_ladder=choice.ladder,
+                    requested_rung=choice.rung,
                     variant=eff_effort,
                     title=a.title,
                     row=a.row,

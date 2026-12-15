@@ -235,23 +235,33 @@ def test_retired_conductor_is_refused_with_exit_five(mirror, monkeypatch, capsys
     assert rows("alloc_queue", "WHERE program=?", (P,))[0]["note"] == ""
 
 
-def test_resume_lifts_only_resume_releases_and_keep_hold_wins(mirror):
-    seed(P)
-    assert run("hold", P, "--why", "waiting", "--release", "resume") == 0
-    finish(queue.lifecycle(mirror, P, SimpleNamespace(keep_hold=True), resume=True, page="[ap:SCRTCH]"))
-    assert rows("alloc_holds", "WHERE program=?", (P,))[0]["state"] == "active"
+def test_r12_deleted_overlay_helpers_and_prewrite_queue_flag_validation():
+    """R12 (6i): detached/swallowed overlay helpers are gone; validate_queue_args refuses bad flags before any write."""
+    for deleted in ("event", "steer_event", "card_done", "_read_entry", "lifecycle"):
+        assert not hasattr(queue, deleted), deleted
 
-    finish(queue.lifecycle(mirror, P, resume=True, page="[ap:SCRTCH]"))
-    assert rows("alloc_holds", "WHERE program=?", (P,))[0]["state"] == "lifted"
+    import argparse
 
+    ap = argparse.ArgumentParser()
+    queue.queue_flags(ap, keep=True)
 
-def test_manual_hold_is_not_lifted_on_resume(mirror):
-    seed(P)
-    assert run("hold", P, "--why", "dan hold", "--release", "manual") == 0
-    finish(queue.lifecycle(mirror, P, resume=True, page="[ap:SCRTCH]"))
-    assert rows("alloc_holds", "WHERE program=?", (P,))[0]["state"] == "active"
+    # Valid explicit flags return normalized keys without synthesizing omitted defaults.
+    parsed = ap.parse_args(["--queue-class", "critical", "--queue-care", "strict", "--queue-hold", "waiting", "--keep-hold"])
+    assert queue.validate_queue_args(parsed) == {
+        "class": "critical",
+        "care": "strict",
+        "hold": "waiting",
+        "keep_hold": True,
+    }
+    assert queue.validate_queue_args(ap.parse_args([])) == {"keep_hold": False}
 
-
-def test_absent_quick_entry_stays_absent_without_explicit_flags(mirror):
-    finish(queue.lifecycle(mirror, P, SimpleNamespace(), page="[ap:SCRTCH]"))
-    assert rows("alloc_queue") == []
+    # Invalid class (including retired 'ordinary'), care, note, or hold refuses loudly by name.
+    for bad_argv, flag_name in (
+        (["--queue-class", "ordinary"], "--queue-class"),
+        (["--queue-class", "bogus"], "--queue-class"),
+        (["--queue-care", "medium"], "--queue-care"),
+        (["--queue-note", "   "], "--queue-note"),
+        (["--queue-hold", "   "], "--queue-hold"),
+    ):
+        with pytest.raises(ValueError, match=flag_name):
+            queue.validate_queue_args(ap.parse_args(bad_argv))

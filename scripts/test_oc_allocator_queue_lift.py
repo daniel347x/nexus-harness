@@ -461,3 +461,178 @@ def test_seal_retry_finds_lift_committed():
         )
     finally:
         store.close()
+
+
+def test_resume_releases_resume_holds_unless_keep_hold():
+    """R12: Allocator.release_on_resume releases active resume holds inside ('alloc', 'state'); --keep-hold keeps them and manual/sealed/at holds stay untouched."""
+    store = _setup_store()
+    try:
+        alloc = Allocator(store)
+        env = {"OPENCODE_SESSION_ID": "ses_primary"}
+        for pid in ("[ap:PROG01]", "[ap:BLK001]", "[ap:BLK002]"):
+            alloc.create_queue_entry(
+                row={"queue_key": pid, "program": pid, "class": "important", "care": "strict"},
+                env=env,
+            )
+
+        # Resume hold on PROG01; manual hold on BLK001; sealed hold on BLK002.
+        alloc.create_hold(
+            row={
+                "hold_id": "h-resume-p1",
+                "queue_key": "[ap:PROG01]",
+                "program": "[ap:PROG01]",
+                "release_kind": "resume",
+                "reason_text": "paused until resumed",
+            },
+            env=env,
+        )
+        alloc.create_hold(
+            row={
+                "hold_id": "h-manual-b1",
+                "queue_key": "[ap:BLK001]",
+                "program": "[ap:BLK001]",
+                "release_kind": "manual",
+                "reason_text": "dan manual hold",
+            },
+            env=env,
+        )
+        alloc.create_hold(
+            row={
+                "hold_id": "h-sealed-b2",
+                "queue_key": "[ap:BLK002]",
+                "program": "[ap:BLK002]",
+                "release_kind": "sealed",
+                "reason_text": "waiting on PROG01",
+            },
+            blockers=["[ap:PROG01]"],
+            env=env,
+        )
+
+        # Requires ('alloc', 'state') transaction and non-empty caller.
+        with pytest.raises(StateRefused) as err:
+            with store.write("alloc") as tx:
+                Allocator.release_on_resume(tx, "[ap:PROG01]", "ses_primary")
+        assert err.value.code == "missing_store_module"
+
+        with pytest.raises(ValueError, match="caller"):
+            with store.write(("alloc", "state")) as tx:
+                Allocator.release_on_resume(tx, "[ap:PROG01]", "   ")
+
+        # --keep-hold skips calling release_on_resume -> resume hold stays active.
+        import argparse
+        import oc_allocator_queue as queue
+
+        ap = argparse.ArgumentParser()
+        queue.queue_flags(ap, keep=True)
+        keep_flags = queue.validate_queue_args(ap.parse_args(["--keep-hold"]))
+        assert keep_flags["keep_hold"] is True
+        with store.write(("alloc", "state")) as tx:
+            if not keep_flags["keep_hold"]:
+                Allocator.release_on_resume(tx, "[ap:PROG01]", "ses_primary", now=1000.0)
+        assert store.read("SELECT state FROM alloc_holds WHERE hold_id='h-resume-p1'")[0]["state"] == "active"
+
+        # Without --keep-hold: releases PROG01's active resume hold atomically.
+        normal_flags = queue.validate_queue_args(ap.parse_args([]))
+        assert normal_flags["keep_hold"] is False
+        with store.write(("alloc", "state")) as tx:
+            res = Allocator.release_on_resume(tx, "[ap:PROG01]", "ses_cond_p1", now=1500.0)
+        assert res == {"program": "[ap:PROG01]", "released_holds": ["h-resume-p1"], "changed": True}
+        row = dict(store.read(
+            "SELECT state, released_at, released_by, version, updated_at, updated_by FROM alloc_holds WHERE hold_id='h-resume-p1'"
+        )[0])
+        assert row == {
+            "state": "released",
+            "released_at": 1500.0,
+            "released_by": "ses_cond_p1",
+            "version": 2,
+            "updated_at": 1500.0,
+            "updated_by": "ses_cond_p1",
+        }
+
+        # Second call is an idempotent no-op.
+        with store.write(("alloc", "state")) as tx:
+            again = Allocator.release_on_resume(tx, "[ap:PROG01]", "ses_cond_p1", now=1600.0)
+        assert again == {"program": "[ap:PROG01]", "released_holds": [], "changed": False}
+
+        # Manual and sealed holds are NEVER released by release_on_resume.
+        with store.write(("alloc", "state")) as tx:
+            res_man = Allocator.release_on_resume(tx, "[ap:BLK001]", "ses_cond_b1", now=1700.0)
+            res_seal = Allocator.release_on_resume(tx, "[ap:BLK002]", "ses_cond_b2", now=1700.0)
+        assert res_man == {"program": "[ap:BLK001]", "released_holds": [], "changed": False}
+        assert res_seal == {"program": "[ap:BLK002]", "released_holds": [], "changed": False}
+        assert store.read("SELECT state FROM alloc_holds WHERE hold_id='h-manual-b1'")[0]["state"] == "active"
+        assert store.read("SELECT state FROM alloc_holds WHERE hold_id='h-sealed-b2'")[0]["state"] == "active"
+    finally:
+        store.close()
+
+
+def test_create_hold_stamps_program_from_queue_row_and_refuses_mismatch():
+    """Conductor -046 [ap:NX30FW]: create_hold stamps absent program from alloc_queue.program, refuses program_mismatch, keeps equal, and leaves NULL when queue row has NULL."""
+    store = _setup_store()
+    try:
+        alloc = Allocator(store)
+        env = {"OPENCODE_SESSION_ID": "ses_primary"}
+        alloc.create_queue_entry(
+            row={"queue_key": "q-prog1", "program": "[ap:PROG01]", "class": "important", "care": "strict"},
+            env=env,
+        )
+        # Insert a queue row whose own program column is NULL even though queue_key looks like an AP handle.
+        with store.write("alloc") as tx:
+            tx.execute(
+                """
+                INSERT INTO alloc_queue (
+                    queue_key, program, words, note, class, care, state, unlined,
+                    audit_final, start_cmd_json, sort_order, version, updated_at, updated_by
+                ) VALUES ('[ap:BLK001]', NULL, '', '', 'important', 'strict', 'active', 0, 0, '[]', 1, 1, 100.0, 'ses_primary')
+                """
+            )
+
+        # Case 1: absent program is stamped from alloc_queue.program (not queue_key parsing) and released on resume.
+        h1 = alloc.create_hold(
+            row={"hold_id": "h-stamp", "queue_key": "q-prog1", "release_kind": "resume", "reason_text": "omitted program"},
+            env=env,
+        )
+        assert h1["program"] == "[ap:PROG01]"
+        assert store.read("SELECT program FROM alloc_holds WHERE hold_id='h-stamp'")[0]["program"] == "[ap:PROG01]"
+        with store.write(("alloc", "state")) as tx:
+            res = Allocator.release_on_resume(tx, "[ap:PROG01]", "ses_primary", now=1200.0)
+        assert res == {"program": "[ap:PROG01]", "released_holds": ["h-stamp"], "changed": True}
+
+        # Case 2: contradicting program refuses program_mismatch and writes nothing.
+        with pytest.raises(StateRefused) as err:
+            alloc.create_hold(
+                row={
+                    "hold_id": "h-bad-prog",
+                    "queue_key": "q-prog1",
+                    "program": "[ap:BLK001]",
+                    "release_kind": "manual",
+                    "reason_text": "wrong program",
+                },
+                env=env,
+            )
+        assert err.value.code == "program_mismatch"
+        assert store.read("SELECT * FROM alloc_holds WHERE hold_id='h-bad-prog'") == []
+
+        # Case 3: present and equal program is kept.
+        h3 = alloc.create_hold(
+            row={
+                "hold_id": "h-equal",
+                "queue_key": "q-prog1",
+                "program": "[ap:PROG01]",
+                "release_kind": "manual",
+                "reason_text": "matching program",
+            },
+            env=env,
+        )
+        assert h3["program"] == "[ap:PROG01]"
+        assert store.read("SELECT program FROM alloc_holds WHERE hold_id='h-equal'")[0]["program"] == "[ap:PROG01]"
+
+        # Case 4: queue row with program=NULL leaves hold.program NULL even when queue_key looks like an AP handle.
+        h4 = alloc.create_hold(
+            row={"hold_id": "h-null-prog", "queue_key": "[ap:BLK001]", "release_kind": "manual", "reason_text": "non-program row"},
+            env=env,
+        )
+        assert h4.get("program") is None
+        assert store.read("SELECT program FROM alloc_holds WHERE hold_id='h-null-prog'")[0]["program"] is None
+    finally:
+        store.close()
