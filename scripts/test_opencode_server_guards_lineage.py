@@ -766,3 +766,91 @@ console.log("runon-no-global-cache-ok")
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "runon-no-global-cache-ok" in proc.stdout
 
+
+# --------------------------------------------------------------------------- C5: mcp-fetch-timeout.ts
+
+def test_mcp_fetch_timeout_no_fetch_wrapper_native_bounds_checked(tmp_path: Path) -> None:
+    """mcp-fetch-timeout.ts drops fetch wrapper/text-match/caches, uses deterministic SHA-256 keys and typed-only retry, and checks native 1 h MCP bounds."""
+    source = (WORKTREE_REPO / "plugins" / "mcp-fetch-timeout.ts").read_text(encoding="utf-8")
+    for forbidden in (
+        "STATE_KEY",
+        "globalThis",
+        "workflowyFetch",
+        "getCapturedFetchSource",
+        "NOT_SENT_MESSAGE",
+        "unknownReply",
+        "execute.after",
+        "mcp.transform",
+        "isNotSentError",
+    ):
+        assert forbidden not in source, f"forbidden token {forbidden!r} found in plugins/mcp-fetch-timeout.ts"
+    assert "Desk D-485" in source
+
+    # Native OpenCode MCP execution and catalog bounds stay at 3,600,000 ms (1 hour).
+    oc_cfg = json.loads((WORKTREE_REPO / "config" / "opencode.json").read_text(encoding="utf-8"))
+    assert oc_cfg["mcp"]["timeout"]["execution"] == 3_600_000
+    assert oc_cfg["mcp"]["timeout"]["catalog"] == 3_600_000
+
+    view = _stage_bound_view(tmp_path, write_manifest=True)
+    script = f"""
+import assert from "node:assert/strict"
+const mod = await import({json.dumps(str(view / "plugins" / "mcp-fetch-timeout.ts"))})
+const {{ default: Plugin, invocationKey, refusedConnection, NOT_SENT_DELAYS_S }} = mod
+
+// 1. Deterministic SHA-256 key, UUID v4 bits, same on re-run, new on new call id.
+const k1 = invocationKey("ses_x", "msg_1", "call_1")
+const k2 = invocationKey("ses_x", "msg_1", "call_1")
+const k3 = invocationKey("ses_x", "msg_1", "call_2")
+assert.match(k1, /^nxi1-[0-9a-f]{{8}}-[0-9a-f]{{4}}-4[0-9a-f]{{3}}-[89ab][0-9a-f]{{3}}-[0-9a-f]{{12}}$/)
+assert.equal(k1, k2)
+assert.notEqual(k1, k3)
+
+// 2. Missing ctx.tool.transform refuses plugin load by name.
+await assert.rejects(() => Plugin.setup({{ tool: {{ hook: async () => {{}} }} }}), /ctx\\.tool\\.transform is required/)
+
+// 3. Typed-only refusedConnection; text-only ECONNREFUSED message is NOT retried.
+const textOnly = Object.assign(new Error('MCP tool "node" on server "workflowy" failed: ECONNREFUSED: Unable to connect. Is the computer able to access the url?'), {{ _tag: "Tool.Error" }})
+assert.equal(refusedConnection(textOnly), false)
+const typed = Object.assign(new Error("connect failed"), {{ code: "ECONNREFUSED" }})
+assert.equal(refusedConnection(typed), true)
+
+// 4. Full hook + transform check with zero global fetch mutation.
+const fetchBefore = globalThis.fetch
+let beforeHook, transformCb
+await Plugin.setup({{
+  tool: {{
+    hook: async (_n, cb) => {{ beforeHook = cb }},
+    transform: async (cb) => {{ transformCb = cb }},
+  }},
+}})
+assert.equal(globalThis.fetch, fetchBefore, "globalThis.fetch must never be wrapped")
+
+NOT_SENT_DELAYS_S.splice(0, Infinity, 0, 0)
+let attempts = 0
+const tool = {{
+  id: "workflowy_node",
+  execute: async (input) => {{
+    attempts++
+    if (attempts === 1) throw typed
+    return {{ ok: true, key: input.params._nexus.invocation_id }}
+  }},
+}}
+transformCb({{
+  list: () => [tool],
+  update: (_id, fn) => fn(tool),
+}})
+const ev = {{ tool: "workflowy_node", sessionID: "ses_x", messageID: "msg_1", id: "call_1", input: {{ verb: "append_note", params: {{ text: "ok" }} }} }}
+beforeHook(ev)
+const res = await tool.execute(ev.input, {{ signal: new AbortController().signal }})
+assert.deepEqual(res, {{ ok: true, key: k1 }})
+assert.equal(attempts, 2)
+
+// Editor errors propagate visibly (never caught).
+assert.throws(() => transformCb({{ list: () => {{ throw new Error("transform failed") }}, update: () => {{}} }}), /transform failed/)
+console.log("mcp-fetch-timeout-ok")
+"""
+    proc = _run_node(script)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "mcp-fetch-timeout-ok" in proc.stdout
+
+
