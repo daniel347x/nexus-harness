@@ -13,3 +13,6 @@ icon = "📥"
 name = "Inbox"
 dock_name = "📥 INBOX"
 history = "what came in, what it settled, batched and relayed"
+
+[nexus]
+state_dir = "/mnt/c/Users/userx/AppData/Local/workflowy-mcp"

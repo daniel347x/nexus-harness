@@ -2,7 +2,7 @@
 #   id=oc-census@service,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Daily store census: pack bookkeeping (1800 s ignored) and prune runtime-source + Linux worktrees (600 s ignored) first, then measure; Sunday's step prunes E: worktrees, measures backup-only Neon tables, and walks slow 9P outside-root folders separately after the daily report.,
+#   comment=Daily store census system unit: prunes runtime-source (source prune --apply --json) and runs census under the one hung-run limit with no shell timeout wrapper or ignored failure; Sunday's step runs 0-arg census --tables over surviving backup-grouped SQLite stores and census --weekly, propagating failures to ExecStopPost= engine stopped.,
 # ]
 [Unit]
 Description=The daily store census (P4 [ap:4DPUFC] section 4)
@@ -14,12 +14,17 @@ User=@USER@
 Group=@USER@
 Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=-/usr/bin/timeout 1800 /bin/bash "@OC_SH@" step --pack
-ExecStart=-/usr/bin/timeout 600 /bin/bash "@OC_SH@" source prune --worktrees
+ExecStart=/bin/bash "@OC_SH@" source prune --apply --json
 ExecStart=/bin/bash "@OC_SH@" census
 # systemd consumes %% and $$; the shell receives %u, $(date ...) and $1.
-ExecStart=/bin/sh -c 'if [ "$$(/bin/date -u +%%u)" = 7 ]; then rc=0; /usr/bin/timeout 1800 /bin/bash "$$1" source prune --e-worktrees || true; /bin/bash "$$1" census --tables store:host:neon || rc=$$?; /bin/bash "$$1" census --weekly || rc=$$?; exit $$rc; fi' census "@OC_SH@"
-TimeoutStartSec=0
+ExecStart=/bin/sh -c 'if [ "$$(/bin/date -u +%%u)" = 7 ]; then rc=0; /bin/bash "$$1" census --tables || rc=$$?; /bin/bash "$$1" census --weekly || rc=$$?; exit $$rc; fi' census "@OC_SH@"
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# Hung-run limit: measured 2026-12-15 from systemd system journal 2026-12-11T00:58:17Z..2026-12-15T11:09:42Z
+# (4 healthy runs 2026-12-11T19:30:00Z..2026-12-14T19:30:28Z, longest 6737.456 s Sunday weekly walk
+# at 2026-12-13T19:30:01Z inv 392f89d8ded5; max(3600, ceil(2 * 6737.456)) = 13475 s).
+# Approval: Dan [ap:ERSQ0A]; Manager-Session-417 M-6065/M-6069; Desk D-460/D-481/D-504.
+TimeoutStartSec=13475
+TimeoutStopSec=13475
 Nice=10
 IOSchedulingClass=idle
 ProtectSystem=full

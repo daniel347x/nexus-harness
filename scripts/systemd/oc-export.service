@@ -12,6 +12,12 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 # (the first tick after 03:00 Eastern) the full sweep. A oneshot unit never overlaps itself: while a sweep runs, the
 # timer's next ticks find the unit active and start nothing.
 ExecStart=/bin/bash "@OC_SH@" export run
-RuntimeMaxSec=6h
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# Hung-run limit: measured 2026-12-15 from systemd system journal 2026-12-11T00:58:17Z..2026-12-15T11:09:42Z
+# (5899 healthy runs 2026-12-11T00:59:00Z..2026-12-15T11:09:04Z, longest 718.828 s at 2026-12-13T15:22:00Z
+# inv 36092eab37ac; existing longer 6 h limit 21600 s retained).
+# Approval: Dan [ap:ERSQ0A]; Manager-Session-417 M-6065/M-6069; Desk D-460/D-481/D-504.
+TimeoutStartSec=21600
+TimeoutStopSec=21600
 Nice=10
 ProtectSystem=full

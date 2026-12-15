@@ -9,7 +9,13 @@ Group=@USER@
 Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/bin/bash "@OC_SH@" mem claims run --no-wait
-TimeoutStartSec=600
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# Hung-run limit: measured 2026-12-15 from systemd system journal 2026-12-11T00:58:17Z..2026-12-15T11:09:42Z
+# (14 healthy runs 2026-12-11T12:30:00Z..2026-12-15T10:30:01Z, longest 97.428 s at 2026-12-14T22:38:12Z
+# inv 92ff5fdb4673; max(3600, ceil(2 * 97.428)) = 3600 s).
+# Approval: Dan [ap:ERSQ0A]; Manager-Session-417 M-6065/M-6069; Desk D-460/D-481/D-504.
+TimeoutStartSec=3600
+TimeoutStopSec=3600
 Nice=10
 IOSchedulingClass=idle
 ProtectSystem=full
