@@ -72,9 +72,9 @@ def room_program_roots(room) -> tuple[frozenset[str], frozenset[str]]:
                 val = item.get(field)
                 if isinstance(val, str) and val.strip():
                     uuids.add(val.strip())
-        if not page.get("more"):
+        if not page.get("has_more"):
             break
-        nxt = page.get("cursor")
+        nxt = page.get("next_cursor")
         if not nxt or nxt == cursor:
             raise RuntimeError("room_programs_cursor_stalled")
         cursor = nxt

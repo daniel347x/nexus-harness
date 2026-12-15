@@ -714,9 +714,9 @@ def _page_room_messages(room, **query) -> list[dict[str, Any]]:
         page = _check_room_answer(room.messages(**params), "messages")
         items = page.get("items") or []
         collected.extend(items)
-        if not page.get("more"):
+        if not page.get("has_more"):
             break
-        nxt = page.get("cursor")
+        nxt = page.get("next_cursor")
         if not nxt or nxt == cursor:
             raise RuntimeError("room_messages_cursor_stalled")
         cursor = nxt
@@ -789,9 +789,9 @@ def _room_manager_sessions(
             for row in ans.get("items") or ():
                 if isinstance(row, dict) and row.get("id"):
                     by_id[row["id"]] = row
-            if not ans.get("more"):
+            if not ans.get("has_more"):
                 break
-            nxt = ans.get("cursor")
+            nxt = ans.get("next_cursor")
             if not nxt or nxt == cursor:
                 raise RuntimeError("room_sessions_overlapping_cursor_stalled")
             cursor = nxt

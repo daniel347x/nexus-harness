@@ -94,9 +94,9 @@ def load_modes(cfg_or_room=None, *, room=None) -> dict:
                     modes["default"] = entry
                 else:
                     modes["programs"][row["scope"]] = entry
-            if not page.get("more"):
+            if not page.get("has_more"):
                 break
-            nxt = page.get("cursor")
+            nxt = page.get("next_cursor")
             if not nxt or nxt == cursor:
                 raise DeskModesUnreadable("desk_modes_unreadable: cursor did not advance")
             cursor = nxt

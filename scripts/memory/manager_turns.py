@@ -187,9 +187,9 @@ def _discover_room_managers(
                 if item.get("engine") not in ("claude", "antigravity"):
                     continue
                 by_id[item["id"]] = item
-            if not ans.get("more"):
+            if not ans.get("has_more"):
                 break
-            nxt = ans.get("cursor")
+            nxt = ans.get("next_cursor")
             if not nxt or nxt == cursor:
                 raise RuntimeError("room_manager_sessions_cursor_stalled")
             cursor = nxt
@@ -427,9 +427,9 @@ def session_messages_by_native_id(room, session_id: str) -> dict[str, dict[str, 
                 nid = msg.get("native_id")
                 if isinstance(nid, str) and nid and msg.get("carry_of") is None:
                     by_native[nid] = msg
-            if not page.get("more"):
+            if not page.get("has_more"):
                 break
-            nxt = page.get("cursor")
+            nxt = page.get("next_cursor")
             if not nxt or nxt == cursor:
                 raise RuntimeError("room_messages_native_id_cursor_stalled")
             cursor = nxt
