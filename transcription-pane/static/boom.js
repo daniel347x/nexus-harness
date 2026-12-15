@@ -39,7 +39,11 @@ const opcBoom = (() => {
   }
   // A Conductor as the CLI names it: C-003, else "Conductor"; a job's lead by its short session id.
   const conductorName = number => (Number.isSafeInteger(number) ? 'C-' + String(number).padStart(3, '0') : 'Conductor');
-  const shortSid = sid => (String(sid || '').startsWith('cc-') ? String(sid).slice(0, 11) : String(sid || '').slice(0, 12));
+  // Syntax only, never an engine decision: a session id may open with a three-letter engine prefix ("cc-", "agy-",
+  // "ses_"), and the short form keeps that prefix plus the first eight characters after it.
+  const ID_PREFIX = /^(?:cc|agy|ses)[-_]/;
+  const shortSid = sid => { const s = String(sid || ''), prefix = ID_PREFIX.exec(s);
+    return prefix ? prefix[0] + s.slice(prefix[0].length, prefix[0].length + 8) : s.slice(0, 12); };
   const usable = data => !!data && data.schemaVersion === SCHEMA && (data.status === 'ok' || data.status === 'partial') && Array.isArray(data.entries);
   // Sources that were not observed: their sessions' states are unknown, never idle.
   const missingSources = data => Object.entries(data?.sourceStatus || {}).filter(([, v]) => v !== 'ok').map(([k]) => SOURCES[k] || k);

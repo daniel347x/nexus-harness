@@ -19,13 +19,13 @@
   //   id=opc-pane@refineBoomQuestion,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Register program-only Refine final structure and Answer ports on the one composer. Captured words and cast live with the core pill; the retained send id reaches the existing Boom callback. Provider results never publish into a separate buffer or parked store.,
+  //   comment=Register program-only Refine structure and Answer on the one composer. Claude cleanup uses Max without a browser key; routers retain keys. Captured program context words cast and retained send id stay with their existing owners; no separate inference path buffer or parked store.,
   // ]
   function register(r, submit) {
     const c = composer(), E = engine(), core = globalThis.opcRefineCore;
     async function request(context, structure = false) {
       const settings = E.refineSettings(), region = context.job.region;
-      if (!settings.apiKey) throw new Error('Enter your Refine key in the App’s Refine settings; the question is unchanged.');
+      if (settings.provider !== 'anthropic' && !settings.apiKey) throw new Error('Enter your Refine key in the App’s Refine settings; the question is unchanged.');
       if (!structure && !region.transcription.trim()) throw new Error('The selected passage is empty; the question is unchanged.');
       let program = null;
       try {
@@ -48,7 +48,7 @@
         const result = await core.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey,
           thinking: settings.thinking, ...(Number.isInteger(settings.outputTokens) ? { outputTokens: settings.outputTokens } : {}),
           system: built.system, user: built.user, anthropicUser: built.anthropicUser, routerCache: true,
-          cacheKey: (structure ? 'structure:' : '') + 'boom:' + r.handle, signal: context.signal });
+          signal: context.signal });
         const paid = E.spent(result);
         if (context.signal.aborted) throw new Error('Refine cancelled; your words are kept.');
         if (structure) {

@@ -10,7 +10,7 @@
   //   id=opc-pane@createPhoneComposerAdapter,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=The phone composer's Refine and final-structure ports use existing settings context pin and provider owners. The core job's signal carries Cancel through context pins and inference; launch jobs carry their captured context Manager separately from launch settings. Structure delegates before parsing operations. No words store DOM write selection or Send owner.,
+  //   comment=The phone composer delegates exact Refine prompts and structure to the existing shared inference owner, without obsolete browser cache-memo keys. Captured context pins launch Manager identity and job cancellation stay unchanged; structure parses only the completed reply. No words store DOM write selection or Send owner.,
   // ]
   function createPhoneComposerAdapter(host, { refine = root.opcRefineCore, structure = root.opcStructure } = {}) {
     const call = host.call || (options => refine.callWithRetry(options));
@@ -27,10 +27,7 @@
       const payload = host.refineRequest(context.job.region, history?.text || '', host.boundaries(history), parts, doubt);
       const result = await call({ provider: settings.provider, model: settings.model, apiKey: key,
         thinking: settings.thinking, outputTokens: settings.outputTokens, system: payload.system,
-        user: payload.user, anthropicUser: payload.anthropicUser, routerCache: true,
-        cacheKey: omit ? 'no-context' : target?.backend === 'opencode'
-          ? 'opencode:' + target.sessionId
-          : (target?.backend === 'antigravity' ? 'antigravity:' : 'claude:') + (target?.executionId || target?.uuid), signal: context.signal });
+        user: payload.user, anthropicUser: payload.anthropicUser, routerCache: true, signal: context.signal });
       if (context.signal?.aborted) throw new Error('Refine cancelled');
       if (!omit && native) await host.validatePin(target, history, context);
       host.completed?.(result, settings, 'refine');

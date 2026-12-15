@@ -1,9 +1,10 @@
 /* Shared Claude account reader: account names ONLY change the quota view;
  * the green ring follows the new-work default, never a historical restart receipt.
  * Quota caches are account-labelled; the server gives the active label and its named view one reading.
- * Use posts once then reads status; full restart and Cancel retain durable operation IDs.
- * Lost replies are read-only recovery, never automatic reposts.
- * Both headers receive the same ordered login status, separate from quota and selection.
+ * A press is one synchronous POST whose own reply is shown; a lost reply reads "not known" and is never
+ * replayed or polled. The display refreshes every 60 s while the page is visible (and on visibilitychange),
+ * and every read failure is shown by name. Both headers receive the same ordered login status, separate from
+ * quota and selection.
  */
 'use strict';
 
@@ -11,11 +12,7 @@
   const TERMINAL = ['active', 'restored', 'recovery_required', 'refused', 'failed', 'cancelled'];
   const STATUS_URL = '/api/claude/accounts';
   const SWITCH_URL = '/api/claude/account-switch';
-  const STORE_KEY = 'pane_claude_account_switch_v1';
-  const POLL_MS = 2000;
   const IDLE_MS = 60000;
-  const ANNUAL_SOURCE = 'native rate-limit frame · Claude Code annual OAuth';
-  const ANNUAL_MAX_AGE = 120; // The shared meter's frame lifetime, not the monthly display's stale threshold.
   const NAMES = { personal: 'Personal', work: 'Work' };
   const mounted = new WeakSet();
   const instances = new WeakMap();
@@ -62,27 +59,11 @@
     return { ok: response.ok, status: response.status, body: body };
   }
 
-  function annualQuotaMatches(reading, label, status) {
-    const binding = reading.credential_binding;
-    if (reading.account?.label !== label || binding?.label !== label || binding?.mode !== 'annual_oauth' ||
-        !/^[0-9a-f]{32}$/.test(binding.revision || '')) return false;
-    const meta = status?.available && status.accounts?.find(row => row.label === label)?.annual_enrollment;
-    if (meta?.phase === 'not_enrolled') return false;
-    // A later ordered status read can invalidate a response that was already on the wire.
-    return !meta?.revision || meta.revision === binding.revision;
-  }
-
-  function annualQuotaCurrent(reading, now, age) {
-    const at = reading?.observed_at;
-    return !reading?.stale && !reading?.native_quota?.stale && Number.isFinite(at) && at > 0 &&
-      now >= at && now - at < ANNUAL_MAX_AGE && Number.isFinite(age) && age < ANNUAL_MAX_AGE;
-  }
-
   // @beacon[
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,opc-neon-usage,
   //   kind=ast,
-  //   comment=One ordered status reader feeds account controls and each viewed Claude login's banked resets plus the read-only Neon block from existing usage responses. Keep the existing pending-read cadence without another poll owner or account action.,
+  //   comment=One ordered status reader feeds account controls and each viewed Claude login's banked resets plus the read-only Neon block from existing usage responses. The display refreshes every 60 s while the page is visible and on visibilitychange; a press is one synchronous POST shown from its own reply, a lost reply reads not known and is never replayed or polled, and a failed status read shows its own visible error.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -107,22 +88,13 @@
     const buttons = Array.prototype.slice.call(root.querySelectorAll('button[data-account]'));
     const buttonHost = buttons.length && buttons[0].parentNode ? buttons[0].parentNode : null;
     const accountButtons = buttons.slice();
-    const view = { status: null, labels: [], operation: null, pendingId: null, error: null, timer: null, idle: null,
-      looping: false, shown: null, lastSelected: null, submitting: false, using: false, defaultError: null, cancelling: false, opRevision: 0, statusRead: 0, polling: false,
-      quotas: new Map(), quotaBusy: new Set(), quotaErrors: new Map(), quotaTimers: new Map(),
-      quotaRenewing: new Set(), quotaRenewPending: new Set() };
-    const renewal = window.OCClaudeRenewal?.mount(root, { readJson, newId, freshnessMs: IDLE_MS,
+    const view = { status: null, labels: [], error: null, statusError: null, press: null, lastId: null,
+      idle: null, shown: null, lastSelected: null, submitting: false, using: false, defaultError: null,
+      cancelling: false, statusRead: 0,
+      quotas: new Map(), quotaBusy: new Set(), quotaErrors: new Map() };
+    const renewal = window.OCClaudeRenewal?.mount(root, { readJson, newId,
       caption: label => accountCaption(label, view.status?.accounts?.find(row => row?.label === label)?.identity?.email),
       refresh: () => refreshStatus(true) });
-
-    function remember(id) {
-      try { sessionStorage.setItem(STORE_KEY, JSON.stringify({ id: id })); } catch (error) { /* private mode */ }
-    }
-
-    function forget() {
-      view.pendingId = null;
-      try { sessionStorage.removeItem(STORE_KEY); } catch (error) { /* private mode */ }
-    }
 
     function ensureAccountButtons(labels) {
       const template = accountButtons[0] || null;
@@ -144,6 +116,17 @@
       });
     }
 
+    function pressText() {
+      const op = view.press;
+      if (!op) return '';
+      const who = say(op.account || op.accountTarget || '');
+      return 'Last switch press · ' + (who || 'account not recorded') + ' · ' + (op.phase || 'not known') +
+        (op.detail ? ': ' + op.detail : '') +
+        (op.phase === 'confirmed' && op.account && op.account !== (view.status?.selected?.label || null) ?
+          ' · this receipt is historical; the current default is read below' : '') +
+        ' · not current default or migration evidence';
+    }
+
     function paint() {
       const status = view.status || {};
       const accounts = Array.isArray(status.accounts) ? status.accounts : [];
@@ -153,16 +136,15 @@
       const selected = (status.selected && status.selected.label) || null;
       const identity = (status.selected && status.selected.identity) || {};
       const viewed = accountCaption(say(view.shown), byLabel[view.shown]?.identity?.email);
-      const op = view.operation;
-      const busy = view.submitting || Boolean(view.pendingId) || Boolean(op && !done(op.phase));
+      const busy = view.submitting;
       const available = status.available === true;
-      if (busy && details) details.open = true; // A reload must not hide the waiting switch's Cancel.
+      if (busy && details) details.open = true; // A reload must not hide the waiting switch's outcome.
 
       if (current) {
         current.textContent = selected ? say(selected) : '—';
         current.title = selected
           ? [say(selected), 'default for new work', identity.email, identity.plan].filter(Boolean).join(' · ')
-          : (view.error || 'Claude account unknown');
+          : (view.statusError || view.error || 'Claude account unknown');
       }
       if (identityEl) identityEl.textContent = selected ? [identity.email, identity.plan].filter(Boolean).join(' · ') : '';
       accountButtons.forEach((button) => {
@@ -190,12 +172,12 @@
       if (view.defaultError) runningEl.textContent += ' · ' + view.defaultError;
       if (switchButton) {
         const row = byLabel[view.shown];
-        switchButton.textContent = 'Move everything now (restart) · ' + viewed;
+        switchButton.textContent = busy ? 'Switching…' : 'Move everything now (restart) · ' + viewed;
         switchButton.disabled = busy || !available || !view.shown || !row || row.enrolled === false;
         switchButton.title = 'Restart the Claude host when running Claude work is quiet, then resume the Manager on ' + say(view.shown);
       }
       if (cancelButton) {
-        cancelButton.hidden = !(op && !done(op.phase) && op.canCancel === true);
+        cancelButton.hidden = !(view.lastId && (view.submitting || (view.press && !done(view.press.phase))));
         cancelButton.disabled = view.cancelling;
         cancelButton.textContent = view.cancelling ? 'Cancelling…' : 'Cancel switch';
       }
@@ -205,25 +187,19 @@
       if (view.status === null) {
         phase = 'loading';
         text = 'reading the Claude account…';
+      } else if (view.statusError) {
+        phase = 'unavailable';
+        text = 'Claude account status could not be read: ' + view.statusError;
       } else if (busy) {
-        phase = op?.phase || 'waiting';
-        const messages = {
-          switching: 'Switching to ' + say(op?.account) + ': stopping admission won; host exit and replacement readiness are not yet proved. Too late to cancel.',
-          starting: 'Replacement starting; not ready yet. ' + (op?.detail || ''),
-          recovering: 'Recovering the same operation. ' + (op?.detail || ''),
-          unknown: 'Operation evidence pending/unknown; checking this same ID only. ' + (op?.detail || '')
-        };
-        text = messages[op?.phase] || (op && done(op.phase) ? op.detail : null) ||
-          'Waiting for running Claude work to finish before switching to ' + say(op?.account || view.shown) +
-          '. Running sessions keep their original login; Manager readiness will be reported separately.';
-      } else if (op) {
-        phase = op.phase;
-        text = 'Historical restart: ' + (op.alreadyActive ? say(op.account) + ' already selected then; service not checked' :
-          (op.detail || say(op.account) + ' ' + op.phase)) + ' · not current default or migration evidence';
-        if (op.phase === 'recovery_required' && op.recoverCommand) text += ' · ' + op.recoverCommand;
+        phase = 'switching';
+        text = 'Switching to ' + say(view.shown) + ': the reply decides the outcome, and the App does not poll. ' +
+          'Running sessions keep their original login; Manager readiness is reported separately.';
+      } else if (view.press) {
+        phase = view.press.phase || 'not known';
+        text = pressText();
       } else if (!available) {
         phase = 'unavailable';
-        text = view.error || status.error || 'account switching is not available in this checkout';
+        text = status.error || 'account switching is not available in this checkout';
       } else if (!view.labels.some((label) => label !== selected && byLabel[label] && byLabel[label].enrolled !== false)) {
         phase = 'unconfigured';
         text = 'no other Claude account is enrolled yet — run oc.sh claude_accounts enroll ‹label› --email ‹email›';
@@ -232,7 +208,7 @@
       if (statusEl) statusEl.textContent = text;
       root.setAttribute('data-phase', phase || (available ? 'ready' : 'unavailable'));
       root.setAttribute('data-busy', busy ? 'true' : 'false');
-      renewal?.show(view.shown, byLabel[view.shown]?.annual_enrollment);
+      renewal?.show(view.shown);
       paintQuota();
       paintNeon();
       fitAccountSheets();
@@ -294,7 +270,7 @@
     //   id=opc-pane@paintBankedResets,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Show the viewed Claude login's banked count and next expiry from either monthly meter path. Preserve the banked observation and hourly freshness or backoff; painting never reads the provider.,
+    //   comment=Show the viewed Claude login's banked count and next expiry from the monthly meter path, dated by the reading's own observed time; a server-declared stale reading or a passed retry keeps the count marked stale. Painting never reads the provider.,
     // ]
     function paintBankedResets(reading, now, add) {
       const credits = reading?.reset_credits, observed = reading?.reset_credits_observed_at;
@@ -309,54 +285,13 @@
       }
       const live = credits.filter(c => !Number.isFinite(c.expires_at) || c.expires_at > now);
       const total = live.reduce((n, c) => n + c.count, 0);
-      const stale = Boolean(reading.reset_credits_stale) || waiting || age === null || age >= 3600;
+      const stale = Boolean(reading.reset_credits_stale) || waiting || age === null;
       const expiry = live.length && live.every(c => Number.isFinite(c.expires_at)) ?
         Math.min(...live.map(c => c.expires_at)) : null;
       const next = !total ? '' : ' · next expiry ' + (expiry === null ? 'unknown' : new Date(expiry * 1000).toLocaleString([],
         { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }));
       add('Banked resets: ' + total + (stale ? ' at last reading · stale' : '') + ' · ' + asOf(observed) + next + retryNote,
         'account-quota-note' + (stale ? ' account-quota-stale-inline' : ''));
-    }
-    // @beacon[
-    //   id=opc-pane@paintAnnualQuota,
-    //   slice_labels=opc-pane,
-    //   kind=ast,
-    //   comment=Show current native quota windows and separately dated monthly history. Render the viewed login's banked count and next expiry on its own observation clock; native overage is not dollar spend.,
-    // ]
-    function paintAnnualQuota(reading, now, age, exact, rows, add) {
-      const monthly = exact ? reading.monthly : null;
-      const fresh = exact && reading.ok && annualQuotaCurrent(reading, now, age);
-      const windows = exact && Array.isArray(reading.windows) ? reading.windows : [];
-      add('Annual fallback · Claude Code rate-limit frame · ' + (exact ? asOf(reading.observed_at) : 'revision changed'));
-      if (!fresh) add('No current annual quota reading.');
-      if (exact && (reading.needs_login || ['signed_out', 'expired'].includes(reading.login?.state)))
-        add(say(reading.account.label) + ' needs monthly sign-in for full meter detail.');
-      for (const [kind, name] of [['seven_day', 'Weekly'], ['five_hour', 'Five-hour']]) {
-        const w = windows.find(row => row.kind === kind);
-        if (!w && kind === 'five_hour') continue; // No old short window comes back on fallback.
-        const reset = w?.resets_at;
-        const usable = fresh && Number.isFinite(reset) && reset > now;
-        quotaRow(name, usable ? w : {resets_at: Number.isFinite(reset) && reset <= now ? reset : null}, now, rows);
-      }
-      const o = exact ? reading.native_overage : null;
-      const state = Number.isFinite(o?.observed_at) && o.observed_at > 0 && now >= o.observed_at &&
-        now - o.observed_at < ANNUAL_MAX_AGE && Number.isFinite(o.age_seconds) && o.age_seconds < ANNUAL_MAX_AGE &&
-        !o.stale && !o.reset_passed && !(Number.isFinite(o.overageResetsAt) && o.overageResetsAt <= now) &&
-        ['allowed', 'rejected'].includes(o.state) ? o.state : 'unknown';
-      add('Native overage: ' + state + (state === 'unknown' ? '' : ' · ' + asOf(o.observed_at) + ' · provider state, not spend'));
-
-      const historical = monthly?.status === 'stale' && monthly.stale === true;
-      add(historical ? 'Monthly details stale · ' + asOf(monthly.observed_at) : 'Monthly details unknown.',
-        historical ? 'account-quota-note account-quota-stale' : 'account-quota-note');
-      const fable = historical && monthly.windows?.find(row => row.kind === 'weekly_scoped');
-      quotaRow('Fable weekly', fable || {}, now, rows, Boolean(fable));
-      paintBankedResets(monthly, now, add);
-      const extra = historical && monthly.extra_usage;
-      const amount = value => Number.isFinite(value) && extra?.currency && Number.isInteger(extra.decimal_places) ?
-        extra.currency + ' ' + (value / (10 ** extra.decimal_places)).toFixed(extra.decimal_places) +
-          ' at last reading · stale · ' + asOf(monthly.observed_at) : 'unknown';
-      add('Monthly spend: ' + amount(extra?.used_credits));
-      add('Monthly cap: ' + amount(extra?.monthly_limit));
     }
     function paintQuota() {
       if (!quotaEl) return;
@@ -366,15 +301,11 @@
       const now = Number.isFinite(data?.now) ? data.now + Math.max(0, (Date.now() - data.receivedAt) / 1000) : Date.now() / 1000;
       const rows = [], add = (text, cls = 'account-quota-note') => { const n = document.createElement('div'); n.className = cls; n.textContent = text; rows.push(n); };
       const failed = data?.error || view.quotaErrors.get(label);
-      const annual = reading?.source === ANNUAL_SOURCE;
-      const exact = annual && annualQuotaMatches(reading, label, view.status);
-      const stale = (annual ? exact && age !== null && !annualQuotaCurrent(reading, now, age) : age !== null && age > 300) ||
-        Boolean(reading?.stale) || Boolean(reading && failed);
+      const stale = Boolean(reading?.stale) || Boolean(reading && failed);
       const known = view.status?.accounts?.find(row => row.label === label);
       if (!label) add('Choose an account to view its quota.');
       else if (view.status?.available && (!known || known.enrolled === false) && !reading) add(say(label) + ' needs login.');
       else if (!reading) add(view.quotaErrors.get(label) ? 'Quota unavailable: ' + view.quotaErrors.get(label) : 'Reading ' + say(label) + ' quota…');
-      else if (annual) paintAnnualQuota(reading, now, age, exact, rows, add);
       else if (!reading.ok && !reading.stale) add('Quota unavailable: ' + (reading.note || reading.error || data.error || 'no reading') +
         (retryAt ? ' · next read in ' + untilText(retryAt - Date.now()) : ''));
       else {
@@ -407,52 +338,34 @@
         if (retryAt) add('Rate limited: next read in ' + untilText(retryAt - Date.now()) +
           (reading.note ? ' · ' + reading.note : ''));
       }
-      if (reading && !annual) paintBankedResets(reading, now, add);
+      if (reading) paintBankedResets(reading, now, add);
       const key = rows.map(n => n.outerHTML).join('');
       if (quotaEl.renderKey !== key) { quotaEl.replaceChildren(...rows); quotaEl.renderKey = key; }
       quotaEl.setAttribute('data-stale', stale ? 'true' : 'false');
       if (quotaStatus) quotaStatus.textContent = label ? say(label) + ' quota · ' +
-        (age === null || (annual && !exact) ? 'not read yet' : 'read ' + agoText(age)) +
+        (age === null ? 'not read yet' : 'read ' + agoText(age)) +
         (reading?.plan ? ' · ' + String(reading.plan).replace(/^max_(\d+)x$/i, 'Max $1×') : '') +
-        (stale ? ' · stale' : '') + (view.quotaBusy.has(label) || data?.refreshing ? ' · updating…' : '') +
+        (stale ? ' · stale' : '') + (view.quotaBusy.has(label) ? ' · updating…' : '') +
         (retryAt ? ' · rate limited · next read in ' + untilText(retryAt - Date.now()) : '') +
         (failed ? ' · last refresh failed: ' + failed : '') : '';
       if (refreshButton) refreshButton.textContent = retryAt ? 'Waiting · ' + untilText(retryAt - Date.now()) : 'Refresh quota';
     }
 
-    async function readQuota(label, force = false, renew = false) {
-      if (!quotaEl || !view.labels.includes(label)) return;
-      if (renew) force = true;
-      if (view.quotaBusy.has(label)) {
-        // A deliberate Refresh must survive a passive read already in flight: queue one renewing
-        // read, never a second while this label is already renewing. Polls and follow-ups never set it.
-        if (renew && !view.quotaRenewing.has(label)) view.quotaRenewPending.add(label);
-        return;
-      }
+    async function readQuota(label, force = false) {
+      if (!quotaEl || !view.labels.includes(label) || view.quotaBusy.has(label)) return;
       view.quotaBusy.add(label);
-      if (renew) view.quotaRenewing.add(label);
       paintQuota();
       try {
-        const result = await readJson('/api/usage?account=' + encodeURIComponent(label) + (force ? '&refresh=1' : '') + (renew ? '&renew=1' : ''));
+        const result = await readJson('/api/usage?account=' + encodeURIComponent(label) + (force ? '&refresh=1' : ''));
         const data = result.body;
         if (!result.ok || data?.schemaVersion !== 1 || data.backend !== 'usage') throw new Error(data?.error || 'HTTP ' + result.status);
         if (data.claude && data.claude.account?.label !== label) throw new Error('account label mismatch; quota not shown');
-        if (data.claude?.source === ANNUAL_SOURCE && !annualQuotaMatches(data.claude, label, view.status))
-          throw new Error('annual revision mismatch; quota not shown');
         view.quotas.set(label, { ...data, receivedAt: Date.now() }); view.quotaErrors.delete(label);
-        clearTimeout(view.quotaTimers.get(label));
-        const retry = quotaRetryAt(label);
-        if (data.refreshing || data.neon?.refreshing) view.quotaTimers.set(label, setTimeout(() => readQuota(label), POLL_MS));
-        // A provider backoff is a schedule, not a failure: read again when its gate ends, never before.
-        else if (retry) view.quotaTimers.set(label, setTimeout(() => readQuota(label), Math.max(1000, retry - Date.now())));
       } catch (error) { view.quotaErrors.set(label, error.message); }
       finally {
         view.quotaBusy.delete(label);
-        view.quotaRenewing.delete(label);
-        const queuedRenew = view.quotaRenewPending.delete(label);
         paintQuota();
         paintNeon();
-        if (queuedRenew) void readQuota(label, true, true);
       }
     }
 
@@ -464,113 +377,50 @@
       void readQuota(label, false); // viewing is read-only: the cached reading is enough, never a provider read
     }
 
-    function announce() {
-      const op = view.operation;
+    function announce(op = view.press) {
       if (!op || typeof CustomEvent !== 'function') return;
       document.dispatchEvent(new CustomEvent('oc-account-switch', { detail: { phase: op.phase, account: op.account } }));
     }
 
-    function schedule(ms) {
-      clearTimeout(view.timer);
-      view.timer = setTimeout(poll, ms);
-    }
-
-    function beginLoop() {
-      if (view.looping) return;
-      view.looping = true;
-      schedule(POLL_MS);
-    }
-
-    function endLoop() {
-      view.looping = false;
-      clearTimeout(view.timer);
-      view.timer = null;
-    }
-
-    async function poll() {
-      if (!view.pendingId) return;
-      if (view.polling) return schedule(POLL_MS);
-      const revision = view.opRevision;
-      view.polling = true;
-      let result;
-      try {
-        result = await readJson(SWITCH_URL + '?operationId=' + encodeURIComponent(view.pendingId));
-      } catch (error) {
-        if (revision !== view.opRevision) return;
-        view.error = 'switch status unreachable: ' + error.message;
-        paint();
-        return schedule(POLL_MS);
-      } finally {
-        view.polling = false;
-      }
-      if (revision !== view.opRevision) return; // A late pre-Cancel read cannot resurrect a waiting operation.
-      if (result.status === 404) {
-        forget();
-        return refreshStatus(false);
-      }
-      if (!result.ok || !result.body || !result.body.operation) {
-        view.error = (result.body && result.body.error) || 'switch status failed (' + result.status + ')';
-        paint();
-        return schedule(POLL_MS);
-      }
-      view.operation = result.body.operation;
-      view.error = null;
-      paint();
-      if (!done(view.operation.phase)) return schedule(POLL_MS);
-      endLoop();
-      forget();
-      announce();
-      return refreshStatus(true);
-    }
-
     async function refreshStatus(force) {
       const read = ++view.statusRead;
-      const startedAt = Date.now();
       try {
         const result = await readJson(STATUS_URL + (force ? '?refresh=1' : ''));
         if (read !== view.statusRead) return;
         if (result.ok && result.body) {
           view.status = result.body;
           view.labels = labelsOf(result.body);
-          view.error = null;
+          view.statusError = null;
           const selected = result.body.selected?.label;
           // Unknown status is not a default change. A comparison survives ordinary polls,
           // but the next known changed default (CLI, Manager or app) moves the view with it.
           if (selected && selected !== view.lastSelected || !view.labels.includes(view.shown)) view.shown = selected || view.labels[0] || null;
           if (selected) view.lastSelected = selected;
-          if (!view.pendingId) {
-            view.operation = result.body.operation || view.operation;
-            if (view.operation && !done(view.operation.phase)) view.pendingId = view.operation.id;
-          }
         } else {
           view.status = { available: false, accounts: [], selected: null };
           const reported = labelsOf(result.body);
           if (reported.length) view.labels = reported;
-          view.error = (result.body && result.body.error) || 'account status failed (' + result.status + ')';
+          view.statusError = (result.body && result.body.error) || 'account status failed (' + result.status + ')';
         }
       } catch (error) {
         if (read !== view.statusRead) return;
         view.status = { available: false, accounts: [], selected: null };
-        view.error = 'account status unreachable: ' + error.message;
+        view.statusError = 'account status unreachable: ' + error.message;
       }
-      renewal?.observe(view.status, view.labels, startedAt);
+      renewal?.observe(view.status, view.statusError);
       paint();
-      if (view.pendingId) beginLoop();
       if (quotaEl) for (const row of view.status?.accounts || []) {
-        if (view.labels.includes(row.label) && (row.enrolled !== false || row.annual_enrollment?.revision)) void readQuota(row.label);
+        if (view.labels.includes(row.label) && row.enrolled !== false) void readQuota(row.label);
       }
     }
 
     async function start(label) {
-      if (!view.labels.includes(label)) return;
-      if (view.pendingId || view.submitting || view.operation && !done(view.operation.phase)) return;
+      if (!view.labels.includes(label) || view.submitting) return;
       const id = newId();
-      view.opRevision++;
-      view.pendingId = id;
       view.submitting = true;
-      view.operation = { id, account: label, phase: 'waiting', canCancel: false };
+      view.lastId = id;
+      view.press = null;
       view.error = null;
-      remember(id);
       paint();
       let result;
       try {
@@ -580,51 +430,44 @@
           body: JSON.stringify({ schemaVersion: 1, backend: 'claude', account: label, operationId: id }),
         });
       } catch (error) {
-        // The request may have reached the pane: poll this id rather than post a second switch.
-        view.error = 'the switch request did not answer: ' + error.message;
         view.submitting = false;
+        view.error = 'the switch reply was lost: its outcome is not known and nothing was replayed. Read the accounts below before trying again.';
+        view.press = { account: label, phase: 'not known', detail: error.message };
         paint();
-        return poll();
+        return refreshStatus(false);
       }
       view.submitting = false;
       if (result.ok || result.status === 202) {
-        view.operation = (result.body && result.body.operation) || null;
-        if (!view.operation || !done(view.operation.phase)) { paint(); return beginLoop(); }
-        forget();
-        paint();
+        view.press = (result.body && result.body.operation) ||
+          { id, account: label, phase: 'not known', detail: 'the reply carried no operation record' };
         announce();
+        paint();
         return refreshStatus(false);
       }
+      view.press = null;
+      view.lastId = null;
       if (result.status === 409) {
-        forget();
         view.error = (result.body && result.body.error) || 'another switch is already in progress';
-        await refreshStatus(false);
-        if (view.pendingId) beginLoop();
-        return;
+        return refreshStatus(false);
       }
-      forget();
-      view.operation = null;
       view.error = (result.body && result.body.error) || 'switch refused (' + result.status + ')';
       paint();
     }
 
     async function cancel() {
-      const op = view.operation;
-      if (!op || op.canCancel !== true || done(op.phase) || view.cancelling) return;
-      view.opRevision++;
+      const id = view.lastId;
+      if (!id || view.cancelling) return;
       view.cancelling = true; paint();
       try {
         const result = await readJson(SWITCH_URL + '/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ schemaVersion: 1, backend: 'claude', operationId: op.id }) });
-        if (result.body?.operation) view.operation = result.body.operation;
-        if (!result.ok) view.error = result.body?.error || 'Cancel refused: the switch may have started; checking its status.';
+          body: JSON.stringify({ schemaVersion: 1, backend: 'claude', operationId: id }) });
+        if (result.body?.operation) view.press = result.body.operation;
+        if (!result.ok) view.error = result.body?.error || 'Cancel refused (' + result.status + ')';
         else view.error = null;
-      } catch (error) { view.error = 'Cancel reply lost; checking the same switch: ' + error.message; }
-      finally { view.cancelling = false; }
-      if (view.operation && done(view.operation.phase)) {
-        endLoop(); forget(); paint(); announce(); return refreshStatus(true);
-      }
-      paint(); return poll();
+      } catch (error) { view.error = 'Cancel reply lost; the switch outcome is not known: ' + error.message; }
+      finally { view.cancelling = false; view.lastId = null; }
+      paint();
+      await refreshStatus(false);
     }
 
     async function use(label) {
@@ -643,23 +486,25 @@
 
     function idleRefresh() {
       clearTimeout(view.idle);
-      view.idle = setTimeout(() => { refreshStatus(false).then(idleRefresh); }, IDLE_MS);
+      view.idle = setTimeout(() => {
+        if (document.hidden) { idleRefresh(); return; }
+        refreshStatus(false).then(idleRefresh);
+      }, IDLE_MS);
     }
 
-    let saved = null;
-    try { saved = JSON.parse(sessionStorage.getItem(STORE_KEY) || 'null'); } catch (error) { saved = null; }
-    if (saved && typeof saved.id === 'string') view.pendingId = saved.id;
     buttons.forEach((button) => {
       button.addEventListener('click', () => show(button.getAttribute('data-account')));
     });
     if (switchButton) switchButton.addEventListener('click', () => start(view.shown));
     useButton.addEventListener('click', () => use(view.shown));
     if (cancelButton) cancelButton.addEventListener('click', cancel);
-    if (refreshButton) refreshButton.addEventListener('click', () => readQuota(view.shown, true, true));
+    if (refreshButton) refreshButton.addEventListener('click', () => readQuota(view.shown, true));
     paint();
     // Account discovery supplies the labels; refreshStatus then warms every enrolled read-only cache.
-    refreshStatus(false).then(() => {
-      if (view.pendingId) poll();
+    refreshStatus(false).then(idleRefresh);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      void refreshStatus(false);
       idleRefresh();
     });
     const api = { root, refresh: (force = true) => { void readQuota(view.shown, force); return refreshStatus(force); }, paintQuota, select: show, use, switch: start, cancel, state: view };
@@ -724,8 +569,7 @@
     const accounts = Array.isArray(neon.accounts) ? neon.accounts : [];
     if (neon.error) note('Neon read failed: ' + neon.error, 'account-quota-stale-inline');
     if (!accounts.length) {
-      note(neon.refreshing ? 'Reading Neon room left…' :
-        'Neon room unknown: no Neon account reading yet' + (neon.error ? '.' : ' (none enrolled or readable).'));
+      note('Neon room unknown: no Neon account reading yet' + (neon.error ? '.' : ' (none enrolled or readable).'));
     }
     for (const reading of accounts) {
       const data = reading && typeof reading === 'object' ? reading : {};
@@ -841,8 +685,7 @@
     rows.push(node);
   }
 
-  window.OCAccounts = { mount, get: root => instances.get(root), labelsOf, caption: accountCaption, fitAccountSheets,
-    ANNUAL_SOURCE, annualQuotaMatches, annualQuotaCurrent, neonRows };
+  window.OCAccounts = { mount, get: root => instances.get(root), labelsOf, caption: accountCaption, fitAccountSheets, neonRows };
   document.addEventListener('toggle', event => {
     if (event.target.matches?.('.account-details')) fitAccountSheets();
   }, true);

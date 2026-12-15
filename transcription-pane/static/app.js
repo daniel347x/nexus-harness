@@ -1622,6 +1622,7 @@ function refineRequest(full, a, b, usingSel, ctx, doubt = '') {
     draftBefore, draftAfter, ...(doubt ? { between: [{ text: doubt }] } : {}) });
 }
 function ensureKey(p) {
+  if (p === 'anthropic') return '';
   let key = ls.get(K.key[p]);
   if (!key) {
     key = (prompt('Enter your ' + providerLabel(p) + ' API key (stored in this browser only):') || '').trim();
@@ -1629,10 +1630,6 @@ function ensureKey(p) {
   }
   return key || null;
 }
-function estimateAnthropicCost(model, usage) {
-  return opcRefineCore.estimateAnthropicCost(model, usage);
-}
-
 function incompleteResponse(reason) {
   return opcRefineCore.incompleteResponse(reason);
 }
@@ -1640,30 +1637,18 @@ function responseText(p, j) {
   return opcRefineCore.responseText(p, j);
 }
 
-async function readAnthropicStream(resp, ctrl) {
-  return opcRefineCore.readAnthropicStream(resp, ctrl);
-}
-
-function refineCallOptions(p, model, apiKey, system, user, ctrl, anthropicUser, cacheKey) {
-  return { provider: p, model, apiKey, system, user, controller: ctrl, anthropicUser, cacheKey, routerCache: true,
+function refineCallOptions(p, model, apiKey, system, user, ctrl, anthropicUser) {
+  return { provider: p, model, apiKey, system, user, controller: ctrl, anthropicUser, routerCache: true,
     // Preserve the PC's settings read on each existing retry, without page reads inside the core.
     get thinking() { return getThink(); }, get outputTokens() { return getOutputTokens(p, model); },
     deadline: () => ctrl?.end ?? state.refineTimeoutEnd };  // a draft's Refine keeps its own deadline (+30s included)
 }
-async function callOnce(p, model, apiKey, system, user, ctrl, anthropicUser, cacheKey) {
-  return opcRefineCore.callOnce(refineCallOptions(p, model, apiKey, system, user, ctrl, anthropicUser, cacheKey));
+async function callOnce(p, model, apiKey, system, user, ctrl, anthropicUser) {
+  return opcRefineCore.callOnce(refineCallOptions(p, model, apiKey, system, user, ctrl, anthropicUser));
 }
 
-async function callWithRetry(p, model, apiKey, system, user, ctrl, anthropicUser, cacheKey) {
-  return opcRefineCore.callWithRetry(refineCallOptions(p, model, apiKey, system, user, ctrl, anthropicUser, cacheKey));
-}
-// A stable key per logical Refine target (never targetRef or host generation), so an Anthropic prompt cache
-// survives a generation resume; a deliberate no-context Refine has its own key.
-function refineCacheKey(frozen) {
-  if (frozen.noContext) return 'no-context';
-  if (frozen.target?.backend === 'opencode') return 'opencode:'+frozen.target.sessionId;
-  if (frozen.backend === 'claude') { const t = frozen.target; return t ? hostBackendOf(t) + ':' + (t.executionId || t.uuid) : 'no-context'; }
-  return frozen.target?.id ? 'opencode:' + frozen.target.id : 'no-context';
+async function callWithRetry(p, model, apiKey, system, user, ctrl, anthropicUser) {
+  return opcRefineCore.callWithRetry(refineCallOptions(p, model, apiKey, system, user, ctrl, anthropicUser));
 }
 
 // @beacon[
@@ -1716,7 +1701,7 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop per-draft Refine waits for the shared model descriptor before resolving saved or catalog settings, then keeps the existing Manager-bound apply-or-park sequence. Optional forDraft names a captured dictated draft and exact region; only its Scribe doubt and echoed markers are processed. Exact-passage matching composition caret Undo deadlines target checks RA&S and the no-drafts fallback retain their owners. Dictated regions use the same jobs recovery and structure lane; missing metadata never blocks unrelated controls.,
+//   comment=Desktop per-draft Refine keeps the shared settings prompts context and Manager-bound apply-or-park sequence, using Claude Max without a browser key or the unchanged keyed router. Optional forDraft carries its dictated region and doubts. Composition caret Undo deadlines frozen target checks RA&S and text recovery retain their owners; a subscription failure keeps the original and is not a rejected API key.,
 // ]
 async function refine(mode, passage, chainFocus, forDraft = null) {
   // RA&S passes 'send' and its passage (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
@@ -1742,7 +1727,7 @@ async function refine(mode, passage, chainFocus, forDraft = null) {
   const p = getProvider(), model = getModel(p);
   if (!model) return status('Refine unavailable: no model is saved for ' + providerLabel(p) + ' and the model catalog (/api/app/metadata) has not answered · Retry the catalog in Refine settings, or type a model there; text kept' + unsent, 'err');
   const apiKey = ensureKey(p);
-  if (!apiKey) return;
+  if (p !== 'anthropic' && !apiKey) return;
   if (!retainOriginal(full, 'Refine')) return;
   const ctrl = new AbortController(), id = frozen.draftId ?? null;
   // A draft's own clipboard copies and notes: none while the box shows another draft (Dan is working there).
@@ -1787,7 +1772,7 @@ async function refine(mode, passage, chainFocus, forDraft = null) {
         + (frozen.noContext ? ' · conversation context omitted by explicit choice' : '') :
         (ctx ? ' · context ' + kb(ctx.bytes) : frozen.backend === 'claude' ? ' · conversation context omitted by explicit choice' : ' · no context'))
       + (substitutions ? ' · ' + substitutions : ''), 'info', null, true);
-    const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser, refineCacheKey(frozen)), think = getThink();
+    const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser), think = getThink();
     const edited = () => !draftUnchanged(frozen) || draftText(id) !== full;
     const cleaned = opcRefineCore.unmarkDoubted((res.text || '').replace(/\s+$/, ''), doubt, target);
     if (!cleaned.trim()) throw incompleteResponse('empty text');
@@ -1859,7 +1844,7 @@ async function refine(mode, passage, chainFocus, forDraft = null) {
     const lost = err.userCanceled ? null : refineTargetLost(frozen, err);
     if (err.userCanceled) { status(who() + 'refine canceled' + unsent, 'info'); doneLabel = '✓ Canceled'; outcome = 'cancelled'; }
     else if (lost) { status(who() + 'Refine stopped: ' + lost + ' · reconnecting to it now · Refine again in a moment · text retained' + unsent, 'err'); doneLabel = '⟳ Reconnecting'; }
-    else if (!err.claudeRead && (err.status === 401 || err.status === 403)) { ls.del(K.key[p]); status('API key rejected (' + err.status + '): cleared, refine again to re-enter it' + unsent, 'err'); }
+    else if (p !== 'anthropic' && !err.claudeRead && (err.status === 401 || err.status === 403)) { ls.del(K.key[p]); status('API key rejected (' + err.status + '): cleared, refine again to re-enter it' + unsent, 'err'); }
     else { status(who() + 'refine failed: ' + err.message + unsent, 'err'); doneLabel = '✗ Failed'; }
     if (drafts && outcome !== 'cancelled') drafts.mark(id, 'failed', 'Refine stopped: ' + (lost ? lost + '; Refine again in a moment' : err.message));
   } finally {
@@ -1922,7 +1907,7 @@ async function structureRequest(id, text, signal) {
   await globalThis.opcModelDescriptors?.ready?.();
   const p = getProvider(), model = getModel(p), apiKey = ls.get(K.key[p]) || '';
   if (!model) throw new Error('Structure pass unavailable: no model is saved and the model catalog (/api/app/metadata) has not answered · Retry the catalog in Refine settings');
-  if (!apiKey) throw new Error('no Refine key in this browser');
+  if (p !== 'anthropic' && !apiKey) throw new Error('no Refine key in this browser');
   const frozen = freezeRefineTarget(id, true);
   // A failed context read still runs the pass without it, as before; a dead Manager handle also starts recovery.
   const ctx = frozen.backend === 'claude' ? (frozen.noContext || !frozen.target ? null : await buildContext(frozen, signal).catch(e => { refineTargetLost(frozen, e); return null; }))
@@ -1931,7 +1916,7 @@ async function structureRequest(id, text, signal) {
     history: ctx && ctx.text.trim() ? ctx.text : '', historyBoundaries: ctx && Array.isArray(ctx.historyBoundaries) ? ctx.historyBoundaries : [] });
   const ctrl = new AbortController(); ctrl.end = Date.now() + refineDeadlineMs();
   if (signal.aborted) ctrl.abort(); else signal.addEventListener('abort', () => ctrl.abort(), { once: true });
-  const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser, 'structure:' + refineCacheKey(frozen));
+  const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser);
   globalThis.opcRefineTotal?.add(res?.cost);
   return res;
 }
@@ -2908,7 +2893,7 @@ function addedFlow(which) {
 //   id=opc-pane@refineAdded,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Session-start Refine for a sub-session reason or New Manager paragraphs waits for model descriptors before resolving a live or saved selection; missing defaults refuse on the form's own line. Existing shared passage rules frozen origin-bound target context revalidation deadlines cost accounting and second-press Cancel remain. Complete results apply only to unchanged words with Undo and Originals, else park for Use Refine result. Chained RA&S says nothing started on a stop. Dictated regions carry only their Scribe doubts and keep the caret; structure mode uses the same target through its own addedStructureLane and returns the provider result without editing the box. The first message main draft jobs and Send remain untouched.,
+//   comment=Session-start Refine and structure use the shared Claude subscription route without a browser key, or the existing keyed routers. Model selection prompts origin-bound context checks deadlines Undo Originals apply-or-park and second-press Cancel remain unchanged. Subscription failures keep the words without API-key handling; chained RA&S starts nothing on a stop. Dictated regions keep their doubts and caret; first messages and the main draft stay untouched.,
 // ]
 async function refineAdded(which, mode = 'refine', chained = false, region = null, doubted = null, signal = null) {
   const host = ADDED[which], box = addedNode(which, 'added'); if (!host || !box) return 'refused';
@@ -2939,7 +2924,7 @@ async function refineAdded(which, mode = 'refine', chained = false, region = nul
   const apiKey = structureMode ? (ls.get(K.key[p]) || '') : ensureKey(p);
   const substitutions = opcRefineResolver.substitutionNote(refineResolved());
   const stated = text => substitutions ? text + ' · ' + substitutions : text;
-  if (!apiKey) return stop('Refine needs its key (⚙ Refine settings under the main box) · your words are kept.');
+  if (p !== 'anthropic' && !apiKey) return stop('Refine needs its key (⚙ Refine settings under the main box) · your words are kept.');
   if (!structureMode && !retainOriginal(full, 'Refine of ' + host.what)) return stop('Your words could not be kept in ↩ Originals (browser storage), so Refine did not run · they stay in the box.');
   const ctrl = new AbortController(), lead = chained ? 'Refine & ' + host.start + ' · ' : '', stopped = chained ? 'Refine & ' + host.start + ' stopped · ' : '';
   ctrl.end = Date.now() + refineDeadlineMs();
@@ -2960,7 +2945,7 @@ async function refineAdded(which, mode = 'refine', chained = false, region = nul
       // the lane's (it applies the edits and owns Undo), so the box and ⋯ are untouched here.
       const request = opcStructure.request({parts: Object.fromEntries(PARTS.map((x) => [x.id, getPart(x)])), draft: full,
         history: ctx && ctx.text.trim() ? ctx.text : '', historyBoundaries: ctx && Array.isArray(ctx.historyBoundaries) ? ctx.historyBoundaries : []});
-      const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser, 'structure:' + refineCacheKey(frozen));
+      const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser);
       if (ctrl.signal.aborted) throw Object.assign(new Error('Structure pass canceled.'), {userCanceled: true});
       addedSpent(res);
       return res;
@@ -2968,7 +2953,7 @@ async function refineAdded(which, mode = 'refine', chained = false, region = nul
     const request = addedRequest(full, a, b, usingSel, ctx, doubt);
     newManagerStatus(lead + 'Refining ' + what + ' via ' + providerLabel(p) + ' · ' + model +
       (ctx ? ' · with ' + (frozen.target?.title ? frozen.target.title + '’s' : 'its') + ' conversation, ' + kb(ctx.bytes) : ' · without conversation context'));
-    const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser, refineCacheKey(frozen)), think = getThink();
+    const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser), think = getThink();
     if (ctrl.signal.aborted) throw Object.assign(new Error('Refine canceled.'), {userCanceled: true});
     await revalidateRefineTarget(frozen, ctrl.signal, ctx, false);
     const cleaned = opcRefineCore.unmarkDoubted((res.text || '').replace(/\s+$/, ''), doubt, target);
@@ -2998,7 +2983,7 @@ async function refineAdded(which, mode = 'refine', chained = false, region = nul
     const lost = err.userCanceled || ctrl.signal.aborted ? null : refineTargetLost(frozen, err);
     if (err.userCanceled || ctrl.signal.aborted) { newManagerStatus(lead + 'Refine cancelled · your words are kept' + (chained ? '. Nothing started.' : '.')); outcome = 'cancelled'; }
     else if (lost) newManagerStatus(stopped + 'Refine stopped: ' + lost + ' · reconnecting to it now · Refine again in a moment · your words are kept' + (chained ? '. Nothing started.' : '.'), true);
-    else if (!err.claudeRead && (err.status === 401 || err.status === 403)) { ls.del(K.key[p]); newManagerStatus(stopped + 'API key rejected (' + err.status + '): cleared; Refine again to enter it · your words are kept' + (chained ? '. Nothing started.' : '.'), true); }
+    else if (p !== 'anthropic' && !err.claudeRead && (err.status === 401 || err.status === 403)) { ls.del(K.key[p]); newManagerStatus(stopped + 'API key rejected (' + err.status + '): cleared; Refine again to enter it · your words are kept' + (chained ? '. Nothing started.' : '.'), true); }
     else newManagerStatus(stated(stopped + 'Refine failed: ' + err.message + ' · your words are kept' + (chained ? '. Nothing started.' : '.')), true);
   } finally {
     if (!structureMode) { addedRuns.delete(which); renderNewManager(); }
@@ -4349,6 +4334,7 @@ function renderModelSelect() {
   if (Object.keys(providers).length && typeof $('provider-select').replaceChildren === 'function')
     $('provider-select').replaceChildren(...Object.entries(providers).map(([key, row]) => new Option(row.label, key)));
   $('provider-select').value = p;
+  $('key-clear').hidden = p === 'anthropic';
   const sel = $('model-select'); sel.innerHTML = '';
   const models = getModels(p) || [], current = getModel(p);  // [] until the catalog answers: no second default table
   for (const m of models) sel.add(new Option(m, m));
@@ -4717,7 +4703,7 @@ function wireNeonLoginChip() {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The desktop main drafts controls recovery and shortcuts surround shared core Reply. The header keeps plain Neon login copy plus its existing cached quota glow; its unchanged count-button slot reads Neon and Claude concurrently only on click, with independent results in one popover and stale replies rejected. Neon groups live execution ids with unidentified processes separate; raw process count alone decides sign-in. Claude reads the host's open inventory. Failures show unavailable, never zero. Reply keeps its Programs lookup and owns shortcuts while open; Manager delivery uses its retained-id adapter. Only non-Manager OpenCode transfers use the legacy owner; main RA&S and dictation stay unchanged.,
+//   comment=The desktop main drafts controls recovery and shortcuts surround shared core Reply. The legacy store reads actual per-draft Refine jobs so storage sync preserves real work but not an orphaned mark. The header keeps Neon login copy its cached quota glow and independent on-click Neon and Claude counts with stale replies rejected. Reply keeps its Programs lookup and shortcuts while open; Manager delivery uses its retained-id adapter. Only non-Manager OpenCode transfers use the legacy owner; main RA&S and dictation stay unchanged.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -4725,7 +4711,7 @@ function wire() {
   // The drafts: the old single draft becomes the first (yellow) one; the box shows the active draft as it was left.
   if (globalThis.opcDrafts && typeof document.createElement === 'function' && $('drafts')) {
     try {
-      drafts = opcDrafts.create({prefix: 'pane_drafts_v1', page: state.pageEpoch});
+      drafts = opcDrafts.create({prefix: 'pane_drafts_v1', page: state.pageEpoch, isRefining: id => jobs.has(id)});
       const d = drafts.load(box.value); shownDraft = d.id;
       if (box.value !== d.text) { box.value = d.text; draftChanged(); saveDraft(); }
       opcDrafts.mount($('drafts'), drafts, {pick: switchDraft, add: () => switchDraft(null), act: (kind, id) => void draftAction(kind, id)});

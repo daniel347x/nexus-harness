@@ -16,12 +16,12 @@ function memory(map = new Map()) {
   return { map, get length() { return map.size; }, key: i => [...map.keys()][i] ?? null, getItem: k => map.get(k) ?? null,
     setItem: (k, v) => map.set(k, String(v)), removeItem: k => map.delete(k) };
 }
-function store(storage = memory(), page = 'tab-a') {
+function store(storage = memory(), page = 'tab-a', options = {}) {
   const ctx = vm.createContext({ crypto: webcrypto, setTimeout: () => 0 });
   vm.runInContext(recordsSrc, ctx);
   vm.runInContext(src, ctx);
   const timers = [];
-  const s = ctx.opcDrafts.create({ prefix: 'p', storage, page, later: fn => timers.push(fn) });
+  const s = ctx.opcDrafts.create({ prefix: 'p', storage, page, later: fn => timers.push(fn), ...options });
   return { s, storage, timers, api: ctx.opcDrafts };
 }
 
@@ -107,6 +107,96 @@ test('one alternate version per draft: Undo Refine swaps both ways; Delete keeps
   assert.equal(reopened.deleted(), null);
 });
 
+test('an idle tab respects a confirmed deletion instead of republishing its active words', () => {
+  const storage = memory(), a = store(storage, 'tab-a').s;
+  const d = a.load('Words to delete.');
+  a.mark(d.id, 'refining');
+  const b = store(storage, 'tab-b').s; b.load('');
+  b.sync({ key: 'p' });
+  assert.equal(b.get(d.id).mark, 'failed', 'read-only sync repairs the foreign stale mark too');
+  b.remove(d.id);
+  a.sync({ key: 'p' }); b.sync({ key: 'p' });
+  assert.equal(a.get(d.id), null); assert.equal(b.get(d.id), null);
+  assert.equal(a.active().text, '');
+  const reload = store(storage, 'tab-c').s; reload.load('');
+  assert.equal(reload.get(d.id), null);
+  assert.equal(reload.deleted().text, 'Words to delete.');
+});
+
+test('Delete clears exact copies on another owner line, but not independent changed words', () => {
+  const storage = memory(), a = store(storage, 'tab-a').s, d = a.load('Same complete words.');
+  const r = JSON.parse(a.witnessOf(d.id).value);
+  const copy = { ...r, owner: 'tab-b' };
+  storage.setItem('p:' + r.id + '~tab-b~' + r.rev, JSON.stringify(copy));
+  const changed = { ...r, id: 'foreign-edit', owner: 'tab-c', text: 'Independent later words.' };
+  storage.setItem('p:foreign-edit~tab-c~' + r.rev, JSON.stringify(changed));
+  a.remove(d.id);
+  const reload = store(storage, 'tab-d').s; reload.load('');
+  assert.ok(reload.list().some(d => d.text === 'Independent later words.'));
+  assert.ok(!reload.list().some(d => d.text === 'Same complete words.'));
+});
+
+test('reload repairs a stale mark but never guesses draft identity from an old deleted slot', () => {
+  const storage = memory(), id = 'cccccccccccc', alt = { text: 'Full original words.', kind: 'original', at: 100 };
+  storage.setItem('p:' + id, JSON.stringify({ schemaVersion: 1, id, text: 'Deleted complete words.', color: 1,
+    rev: 4, createdAt: 100, updatedAt: 300, mark: 'refining', alt }));
+  storage.setItem('p', JSON.stringify({ schemaVersion: 1, order: [id], active: id,
+    deleted: { text: 'Deleted complete words.', alt, color: 1, at: 200 } }));
+  const s = store(storage).s;
+  s.load('Deleted complete words.');
+  assert.equal(s.get(id).text, 'Deleted complete words.'); assert.equal(s.get(id).mark, 'failed');
+  assert.equal(s.get(id).alt.text, alt.text, 'matching bin words are not proof of a deleted draft id');
+  assert.equal(s.deleted().text, 'Deleted complete words.'); assert.equal(s.deleted().alt.text, alt.text);
+  const reload = store(storage).s; reload.load('');
+  assert.equal(reload.get(id).text, 'Deleted complete words.'); assert.equal(reload.get(id).mark, 'failed');
+  reload.remove(id);
+  const afterDelete = store(storage).s; afterDelete.load('');
+  assert.equal(afterDelete.get(id), null);
+  const restored = afterDelete.restoreDeleted();
+  assert.equal(restored.text, 'Deleted complete words.'); assert.equal(restored.alt.text, alt.text);
+});
+
+test('a stale mark is not deletion evidence: unmatched words and a newer same-colour draft stay', () => {
+  for (const newer of [false, true]) {
+    const storage = memory(), id = 'cccccccccccc';
+    storage.setItem('p:' + id, JSON.stringify({ schemaVersion: 1, id, text: 'Current words.', color: 1,
+      rev: 4, createdAt: newer ? 300 : 100, updatedAt: 400, mark: 'refining', alt: null }));
+    storage.setItem('p', JSON.stringify({ schemaVersion: 1, order: [id], active: id,
+      deleted: { text: newer ? 'Current words.' : 'Different deleted words.', alt: null, color: 1, at: 200 } }));
+    const s = store(storage).s; s.load('');
+    assert.equal(s.get(id).text, 'Current words.'); assert.equal(s.get(id).mark, 'failed');
+    s.sync({ key: 'p' }); assert.equal(s.get(id).mark, 'failed');
+  }
+});
+
+test('sync preserves actual local Refine work on active and background drafts, not the persisted mark alone', () => {
+  const storage = memory(), running = new Set(), a = store(storage, 'tab-a', { isRefining: id => running.has(id) }).s;
+  const active = a.load('Active real Refine words.'), background = a.add('Background real Refine words.');
+  a.switchTo(active.id);
+  for (const d of [active, background]) { running.add(d.id); a.mark(d.id, 'refining'); }
+  const b = store(storage, 'tab-b').s; b.load('');
+  for (const d of [active, background]) b.remove(d.id);
+  a.sync({ key: 'p' });
+  for (const d of [active, background]) {
+    assert.equal(a.get(d.id).text, d.text); assert.equal(a.get(d.id).mark, 'refining');
+    running.delete(d.id); a.mark(d.id, 'refined');
+  }
+  const reload = store(storage, 'tab-c').s; reload.load('');
+  assert.equal(reload.get(active.id).text, active.text); assert.equal(reload.get(background.id).text, background.text);
+});
+
+test('sync keeps a usable empty box when only background work survives a remote deletion', () => {
+  const storage = memory(), running = new Set(), a = store(storage, 'tab-a', { isRefining: id => running.has(id) }).s;
+  const background = a.load('Background work words.');
+  running.add(background.id); a.mark(background.id, 'refining');
+  a.openEmpty();
+  // A remote clear can arrive before the background job publishes its result.
+  for (const key of [...storage.map.keys()]) if (key.startsWith('p:')) storage.removeItem(key);
+  a.sync({ key: null });
+  assert.equal(a.get(background.id).text, 'Background work words.');
+  assert.equal(a.active().text, ''); assert.notEqual(a.activeId(), background.id);
+});
+
 test('one Restore slot for every pill kind: a deleted ↩ reply goes back to its module, or becomes a draft with no module here', () => {
   const { s, storage } = store();
   const main = s.load('main words');
@@ -148,7 +238,7 @@ function desktop() {
   vm.runInContext(src, f.ctx);
   f.box.style.setProperty = (name, value) => { f.box.style[name] = value; };  // the fixture's element has no CSSStyleDeclaration
   f.run = code => vm.runInContext(code, f.ctx);
-  f.run("drafts = opcDrafts.create({prefix:'pane_drafts_v1', page:state.pageEpoch}); shownDraft = drafts.load($('transcript').value).id;");
+  f.run("drafts = opcDrafts.create({prefix:'pane_drafts_v1', page:state.pageEpoch, isRefining:id=>jobs.has(id)}); shownDraft = drafts.load($('transcript').value).id;");
   f.type = text => { f.box.value = text; f.run('draftChanged()'); };
   f.release = text => gates.shift()(text);
   f.provider = async () => { for (let i = 0; i < 50 && !gates.length; i++) await new Promise(r => setImmediate(r)); assert.ok(gates.length, 'provider called'); };
