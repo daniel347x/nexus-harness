@@ -47,6 +47,7 @@ ALLOWED_STATIC = frozenset((
     "v2-marks-client.js",
     "v2-conversation-core.js",
     "v2-rounds-pane.js",
+    "tag-filter.js",
     "v2-programs-pane.js",
     "v2-widgets.css",
 ))
@@ -335,7 +336,7 @@ def inspect_process_fds(engine_db_path: Path | str | None = None) -> dict[str, i
 #   id=opc-v2@V2Handler,
 #   slice_labels=opc-v2,opc-v2-reader,opc-programs,opc-cards-reports,
 #   kind=ast,
-#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, dynamic engine.store.default_path() FD health checks, and loud 500/error reporting serving universal /v2/<asset> direct-mount JS/CSS modules (incl. v2-programs-pane.js) plus /api/v2/{health,programs,programs/<handle>/card,reports,managers,rounds,decisions/<ruling_id>,notes/<kind>/<id>,marks,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through V2Reader, on-demand tool_fetch, fail-closed Room lookups (card, reports, tenures, sessions, turns, decision, note, marks, notes), and MarkStore writes. An uncaught breaking-epoch StaleBuildError answers 503 stale_build.,
+#   comment=HTTP/1.1 handler for Manager App v2 with bounded socket timeout, pipe-safe durable logging, dynamic engine.store.default_path() FD health checks, and loud 500/error reporting serving universal /v2/<asset> direct-mount JS/CSS modules (tag-filter.js alone comes from the same snapshot's shared transcription-pane/static source) plus /api/v2/{health,programs,programs/<handle>/card,reports,managers,rounds,decisions/<ruling_id>,notes/<kind>/<id>,marks,sessions/<id>,sessions/<id>/turns,sessions/<id>/tools/<call_id>} through V2Reader, on-demand tool_fetch, fail-closed Room lookups (card, reports, tenures, sessions, turns, decision, note, marks, notes), and MarkStore writes. An uncaught breaking-epoch StaleBuildError answers 503 stale_build.,
 # ]
 class V2Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -524,7 +525,7 @@ class V2Handler(BaseHTTPRequestHandler):
         if rel == "":
             rel = "index.html"
         if rel in ALLOWED_STATIC:
-            fpath = STATIC_DIR / rel
+            fpath = (HERE.parent / "transcription-pane" / "static" / rel) if rel == "tag-filter.js" else STATIC_DIR / rel
             if fpath.is_file():
                 ctype, _ = mimetypes.guess_type(str(fpath))
                 ctype = ctype or "application/octet-stream"

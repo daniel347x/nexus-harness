@@ -5337,6 +5337,9 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
   `pane_view_tags_v1:<device>`, independent of the ★ list's `pane_stars_tags_v1`; reopening or reloading restores them.
   Rounds keeps its `v2_rounds_tags` array. Existing plain ids, `!<id>` exclusions and each pane's Untagged token load
   unchanged; new `+<id>` requirements remain browser preferences only, never saved-view descriptors or tag assignments.
+  The V2 asset handler serves that same file for `/tag-filter.js` and `/v2/tag-filter.js`, not a second copy.
+  Activation of the shared filter requires the Manager's `bash transcription-pane/start.sh restart --max 1800`
+  and `bash manager-v2/start.sh restart`, then desktop and `/m` reloads: the pane restart does not restart V2.
   Recent roots are not tag-filtered. Assignments use `view:<root key>` in `app-marks/item-tags.json`, independently of
   `view-saved.json`, and survive Unstar, Undo, Save again and note/version edits. An unfiltered tag arrival patches
   only matching chips; an unchanged saved-card projection keeps its existing nodes and notes. No per-row request,
