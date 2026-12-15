@@ -1,137 +1,308 @@
-"""The usage ledger's SQLite schema and shared idempotent writes.
+"""The usage ledger's single declared v7 SQLite schema and shared idempotent writes.
 
 Source stores are never opened writable. All clocks here are UTC epoch seconds;
 token buckets are disjoint except native Claude output, whose thinking split is
 not reported and stays NULL. Missing usage is NULL, never manufactured zero.
+Schema version is stamped in PRAGMA user_version and checked once on every open.
 """
 from __future__ import annotations
 
-from collections import Counter
 import json
-import os
 from pathlib import Path
-import re
 import sqlite3
 import time
 
 from usage_db_login import SCHEMA as CHATGPT_LOGIN_SCHEMA
 
 DEFAULT_DB = Path.home() / ".local/state/opencode-companion/usage.sqlite"
+SCHEMA_VERSION = 7
+SCHEMA_VERSION_KEY = "usage_schema_version"
+
+
+class UsageSchemaMismatchError(sqlite3.DatabaseError):
+    """Raised when an existing usage.sqlite file does not match SCHEMA_VERSION."""
+
+    code = "usage_schema_mismatch"
+
+
 CALL_COLUMNS = {
-    "id": "TEXT PRIMARY KEY", "session_id": "TEXT NOT NULL", "timestamp": "REAL NOT NULL",
-    "step_index": "INTEGER", "provider": "TEXT", "model": "TEXT", "thinking_level": "TEXT",
-    "input_uncached": "INTEGER", "cache_read": "INTEGER", "cache_write": "INTEGER",
-    "output": "INTEGER", "reasoning": "INTEGER", "context_tokens": "INTEGER",
-    "tool_count": "INTEGER", "tool_names": "TEXT", "duration_ms": "REAL",
-    "streamed_duration_ms": "REAL", "first_output_ms": "REAL", "source": "TEXT", "response_id": "TEXT",
-    "service_tier": "TEXT", "billing_account": "TEXT", "billing_epoch": "TEXT",
-    "billing_evidence": "TEXT", "finish": "TEXT", "error_code": "TEXT",
-    "source_cost_usd": "REAL", "usage_known": "INTEGER", "peak": "INTEGER",
-    "glm_credits": "REAL", "glm_peak_credits": "REAL", "glm_offpeak_credits": "REAL",
-    "api_proxy_usd": "REAL", "source_updated_at": "REAL",
-    "phase": "TEXT", "phase_n": "INTEGER", "activity": "TEXT", "segment_id": "TEXT",
-    "model_start": "REAL", "model_end": "REAL",
+    "id": "TEXT PRIMARY KEY",
+    "session_id": "TEXT NOT NULL",
+    "timestamp": "REAL NOT NULL",
+    "step_index": "INTEGER",
+    "provider": "TEXT",
+    "model": "TEXT",
+    "thinking_level": "TEXT",
+    "input_uncached": "INTEGER",
+    "cache_read": "INTEGER",
+    "cache_write": "INTEGER",
+    "output": "INTEGER",
+    "reasoning": "INTEGER",
+    "context_tokens": "INTEGER",
+    "tool_count": "INTEGER",
+    "tool_names": "TEXT",
+    "duration_ms": "REAL",
+    "streamed_duration_ms": "REAL",
+    "first_output_ms": "REAL",
+    "source": "TEXT",
+    "response_id": "TEXT",
+    "service_tier": "TEXT",
+    "billing_account": "TEXT",
+    "billing_epoch": "TEXT",
+    "billing_evidence": "TEXT",
+    "billing_provider": "TEXT",
+    "billing_account_label": "TEXT",
+    "billing_account_kind": (
+        "TEXT CHECK(billing_account_kind IS NULL OR billing_account_kind IN "
+        "('multi_login','single_account','credential_key','env_key','unattributed','legacy_raw'))"
+    ),
+    "finish": "TEXT",
+    "error_code": "TEXT",
+    "source_cost_usd": "REAL",
+    "usage_known": "INTEGER",
+    "peak": "INTEGER",
+    "glm_credits": "REAL",
+    "glm_peak_credits": "REAL",
+    "glm_offpeak_credits": "REAL",
+    "api_proxy_usd": "REAL",
+    "source_updated_at": "REAL",
+    "phase": "TEXT",
+    "phase_n": "INTEGER",
+    "activity": "TEXT",
+    "segment_id": "TEXT",
+    "model_start": "REAL",
+    "model_end": "REAL",
+    "file_path": "TEXT",
+    "message_id": "TEXT",
+    "call_kind": "TEXT",
+    "is_final": "INTEGER NOT NULL DEFAULT 1 CHECK(is_final IN (0, 1))",
+    "order_closed": "INTEGER NOT NULL DEFAULT 1 CHECK(order_closed IN (0, 1))",
+    "final_reason": "TEXT",
 }
+
 SESSION_COLUMNS = {
-    "id": "TEXT PRIMARY KEY", "backend": "TEXT", "program_root": "TEXT",
-    "conductor_number": "INTEGER", "seat_role": "TEXT", "agent": "TEXT", "provider": "TEXT",
-    "model": "TEXT", "thinking_level": "TEXT", "parent_session": "TEXT", "socket": "TEXT",
-    "first_call": "REAL", "last_call": "REAL", "fork_parent": "TEXT", "fork_point": "TEXT",
-    "billing_account": "TEXT", "billing_epoch": "TEXT", "attribution": "TEXT",
-    "title": "TEXT", "metadata": "TEXT", "registry_row": "TEXT", "role_evidence": "TEXT",
-    "loaded_context": "INTEGER", "act_kind": "TEXT", "phase_flag": "TEXT",
-    "stamp_v": "INTEGER", "stamp_row": "TEXT", "stamp_row_by": "TEXT", "stamp_launcher": "TEXT",
-    "stamp_program": "TEXT", "stamp_socket": "TEXT",
-    # The prefix belongs to the fold; source re-ingest owns only the suffix.
-    "folded_through": "REAL", "folded_first_call": "REAL", "folded_last_call": "REAL",
-    "folded_call_count": "INTEGER NOT NULL DEFAULT 0", "call_count": "INTEGER NOT NULL DEFAULT 0",
-}
-REFUSAL_COLUMNS = {
-    "id": "TEXT PRIMARY KEY", "timestamp": "REAL NOT NULL", "provider": "TEXT", "account": "TEXT",
-    "route": "TEXT", "http_status": "INTEGER", "provider_code": "TEXT", "kind": "TEXT",
-    "session_id": "TEXT", "model": "TEXT", "retried": "INTEGER", "retry_attempts": "INTEGER",
-    "retry_wait_s": "REAL", "seat_failed": "INTEGER", "source": "TEXT", "reason": "TEXT",
-    "detail": "TEXT",
-}
-# Schema v6 (PB-P3a): the typed columns added additively by one atomic migrate_v6. A database created today carries
-# them in its CREATE TABLE; a pre-v6 database gets them only from migrate_v6, never from an ordinary connect().
-V6_SESSION_COLUMNS = {
+    "id": "TEXT PRIMARY KEY",
+    "backend": "TEXT",
+    "program_root": "TEXT",
+    "conductor_number": "INTEGER",
+    "seat_role": "TEXT",
+    "agent": "TEXT",
+    "provider": "TEXT",
+    "model": "TEXT",
+    "thinking_level": "TEXT",
+    "parent_session": "TEXT",
+    "socket": "TEXT",
+    "first_call": "REAL",
+    "last_call": "REAL",
+    "fork_parent": "TEXT",
+    "fork_point": "TEXT",
+    "billing_account": "TEXT",
+    "billing_epoch": "TEXT",
+    "attribution": "TEXT",
+    "title": "TEXT",
+    "metadata": "TEXT",
+    "registry_row": "TEXT",
+    "role_evidence": "TEXT",
+    "loaded_context": "INTEGER",
+    "act_kind": "TEXT",
+    "phase_flag": "TEXT",
+    "stamp_v": "INTEGER",
+    "stamp_row": "TEXT",
+    "stamp_row_by": "TEXT",
+    "stamp_launcher": "TEXT",
+    "stamp_program": "TEXT",
+    "stamp_socket": "TEXT",
+    "folded_first_call": "REAL",
+    "folded_last_call": "REAL",
+    "folded_call_count": "INTEGER NOT NULL DEFAULT 0",
+    "call_count": "INTEGER NOT NULL DEFAULT 0",
     "native_id": "TEXT",
     "is_subagent": "INTEGER NOT NULL DEFAULT 0 CHECK(is_subagent IN (0, 1))",
     "agent_id": "TEXT",
     "seat_role_id": "TEXT",
-    "seat_role_source": "TEXT CHECK(seat_role_source IS NULL OR seat_role_source IN "
-                        "('stamp_row','birth_label','legacy_role','backfill_h04'))",
-    "work_kind": "TEXT CHECK(work_kind IS NULL OR work_kind IN "
-                 "('conductor','spec','implementation','audit','remediation','consolidation','authoring',"
-                 "'research','prose','sidecar','experiment','manager','helper','other','unknown'))",
-    "attribution_kind": "TEXT CHECK(attribution_kind IS NULL OR attribution_kind IN "
-                        "('program','lane','manager','job','session','unattributed'))",
-    "attribution_source": "TEXT CHECK(attribution_source IS NULL OR attribution_source IN "
-                          "('stamp_program','birth_accounting_owner','parent_inherited','registry','socket',"
-                          "'legacy_parsed','unattributed'))",
+    "seat_role_source": (
+        "TEXT CHECK(seat_role_source IS NULL OR seat_role_source IN "
+        "('room','stamp_row','birth_label','legacy_role','backfill_h04'))"
+    ),
+    "work_kind": (
+        "TEXT CHECK(work_kind IS NULL OR work_kind IN "
+        "('conductor','spec','implementation','audit','remediation','consolidation','authoring',"
+        "'research','prose','sidecar','experiment','manager','helper','other','unknown'))"
+    ),
+    "attribution_kind": (
+        "TEXT CHECK(attribution_kind IS NULL OR attribution_kind IN "
+        "('program','lane','manager','job','session','unattributed'))"
+    ),
+    "attribution_source": (
+        "TEXT CHECK(attribution_source IS NULL OR attribution_source IN "
+        "('room','stamp_program','birth_accounting_owner','parent_inherited','registry','socket',"
+        "'legacy_parsed','unattributed'))"
+    ),
     "launched_by": "TEXT",
+    "requested_model": "TEXT",
+    "login": "TEXT",
+    "started_at": "REAL",
+    "close_requested_at": "REAL",
 }
-V6_PROGRAM_COLUMNS = {
-    "unit_kind": "TEXT CHECK(unit_kind IS NULL OR unit_kind IN "
-                 "('program','lane','manager','job','session','unattributed'))",
+
+REFUSAL_COLUMNS = {
+    "id": "TEXT PRIMARY KEY",
+    "timestamp": "REAL NOT NULL",
+    "provider": "TEXT",
+    "account": "TEXT",
+    "route": "TEXT",
+    "http_status": "INTEGER",
+    "provider_code": "TEXT",
+    "kind": "TEXT",
+    "session_id": "TEXT",
+    "model": "TEXT",
+    "retried": "INTEGER",
+    "retry_attempts": "INTEGER",
+    "retry_wait_s": "REAL",
+    "seat_failed": "INTEGER",
+    "source": "TEXT",
+    "reason": "TEXT",
+    "detail": "TEXT",
+}
+
+TURN_COLUMNS = {
+    "id": "TEXT PRIMARY KEY",
+    "session_id": "TEXT NOT NULL",
+    "at": "REAL NOT NULL",
+    "input_id": "TEXT",
+    "kind": "TEXT NOT NULL",
+    "kind_source": "TEXT NOT NULL",
+    "sender": "TEXT",
+    "sender_kind": "TEXT",
+    "absorbed": "TEXT NOT NULL",
+    "leg": "INTEGER",
+    "leg_source": "TEXT",
+    "leg_check": "TEXT",
+    "stamp_row": "TEXT",
+    "source": "TEXT",
+    "socket": "TEXT",
+    "line": "TEXT",
+    "file_path": "TEXT",
+    "message_id": "TEXT",
+    "record_uuid": "TEXT",
+    "text": "TEXT",
+    "ended_at": "REAL",
+    "exit_status": "TEXT",
+    "exit_code": "INTEGER",
+    "is_final": "INTEGER NOT NULL DEFAULT 1 CHECK(is_final IN (0, 1))",
+    "order_closed": "INTEGER NOT NULL DEFAULT 1 CHECK(order_closed IN (0, 1))",
+    "final_reason": "TEXT",
+}
+
+TOOL_CALL_COLUMNS = {
+    "id": "TEXT PRIMARY KEY",
+    "session_id": "TEXT NOT NULL",
+    "call_id": "TEXT NOT NULL",
+    "call_row": "TEXT",
+    "tool": "TEXT NOT NULL",
+    "input": "TEXT",
+    "started_at": "REAL",
+    "ended_at": "REAL",
+    "background": "INTEGER",
+    "run_id": "TEXT",
+    "notice_at": "REAL",
+    "class": "TEXT",
+    "class_rules": "TEXT",
+    "edited_paths": "TEXT",
+    "exit_status": "TEXT",
+    "exit_code": "INTEGER",
+    "source": "TEXT",
+    "waits_on_kind": "TEXT",
+    "waits_on": "TEXT",
+    "file_path": "TEXT",
+    "message_id": "TEXT",
+    "is_final": "INTEGER NOT NULL DEFAULT 1 CHECK(is_final IN (0, 1))",
+    "order_closed": "INTEGER NOT NULL DEFAULT 1 CHECK(order_closed IN (0, 1))",
+    "final_reason": "TEXT",
+}
+
+PROGRAM_COLUMNS = {
+    "id": "TEXT PRIMARY KEY",
+    "name": "TEXT",
+    "attribution": "TEXT",
+    "unit_kind": (
+        "TEXT CHECK(unit_kind IS NULL OR unit_kind IN "
+        "('program','lane','manager','job','session','unattributed'))"
+    ),
     "owner_ref": "TEXT",
 }
-V6_CALL_COLUMNS = {
-    "billing_provider": "TEXT",
-    "billing_account_label": "TEXT",
-    "billing_account_kind": "TEXT CHECK(billing_account_kind IS NULL OR billing_account_kind IN "
-                            "('multi_login','single_account','credential_key','env_key','unattributed','legacy_raw'))",
+
+SESSION_LINE_COLUMNS = {
+    "session_id": "TEXT PRIMARY KEY",
+    "program_root": "TEXT",
+    "line": "TEXT",
+    "line_basis": "TEXT",
+    "serves": "TEXT",
+    "kind": "TEXT",
+    "kind_basis": "TEXT",
+    "component": "TEXT",
+    "component_basis": "TEXT",
+    "rules": "TEXT",
+    "labelled_at": "REAL",
+    "leg_number": "INTEGER",
 }
-V6_QUOTA_COLUMNS = {
-    "meter_kind": "TEXT CHECK(meter_kind IS NULL OR meter_kind IN ('window','balance'))",
-    "window_kind": "TEXT",
-    "parent_window": "TEXT",
-    "rollup_kind": "TEXT CHECK(rollup_kind IS NULL OR rollup_kind IN "
-                   "('general','model_scoped','product_alias','balance'))",
-    "window_scope_model": "TEXT",
-    "budget_period_kind": "TEXT CHECK(budget_period_kind IS NULL OR budget_period_kind IN "
-                          "('5h','daily','weekly','monthly','lifetime','unknown'))",
-}
-V6_LINE_COLUMNS = {"leg_number": "INTEGER"}
-V6_TAP_COLUMNS = {"match_kind": "TEXT CHECK(match_kind IS NULL OR match_kind IN ('unmatched','native','supplemental'))"}
-V6_ADDED = {
-    "sessions": V6_SESSION_COLUMNS,
-    "programs": V6_PROGRAM_COLUMNS,
-    "calls": V6_CALL_COLUMNS,
-    "quota_readings": V6_QUOTA_COLUMNS,
-    "session_lines": V6_LINE_COLUMNS,
-    "tap_observations": V6_TAP_COLUMNS,
-}
-CALL_COLUMNS.update(V6_CALL_COLUMNS)
-SESSION_COLUMNS.update(V6_SESSION_COLUMNS)
-SCHEMA_VERSION = 6
-SCHEMA_VERSION_KEY = "usage_schema_version"
+
+INGEST_SESSIONS_SQL = """CREATE TABLE IF NOT EXISTS ingest_sessions (
+    session_id TEXT PRIMARY KEY,
+    engine TEXT NOT NULL CHECK(engine IN ('claude','opencode','antigravity')),
+    discovered_at REAL NOT NULL,
+    settled_at REAL,
+    settlement_reason TEXT,
+    transcript_path TEXT,
+    engine_session_id TEXT,
+    dev INTEGER,
+    ino INTEGER,
+    byte_offset INTEGER NOT NULL DEFAULT 0,
+    last_step_index INTEGER,
+    fork_checked INTEGER NOT NULL DEFAULT 0 CHECK(fork_checked IN (0, 1)),
+    fork_created_at INTEGER,
+    mark_message_id TEXT,
+    mark_cursor_next TEXT,
+    fold_anchor_id TEXT
+)"""
+
+INGEST_FILES_SQL = """CREATE TABLE IF NOT EXISTS ingest_files (
+    session_id TEXT NOT NULL,
+    path TEXT NOT NULL,
+    is_subagent INTEGER NOT NULL DEFAULT 0 CHECK(is_subagent IN (0, 1)),
+    agent_id TEXT,
+    dev INTEGER,
+    ino INTEGER,
+    byte_offset INTEGER NOT NULL DEFAULT 0,
+    last_uuid TEXT,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (session_id, path)
+)"""
+
 TAP_STATE_SQL = """CREATE TABLE IF NOT EXISTS tap_state (
-    path TEXT PRIMARY KEY, offset INTEGER NOT NULL, inode INTEGER NOT NULL, since REAL,
-    schema_v INTEGER NOT NULL, updated_at REAL NOT NULL)"""
-V6_INDEXES = (
-    "CREATE INDEX IF NOT EXISTS idx_sessions_native ON sessions(backend, native_id, is_subagent)",
-    "CREATE INDEX IF NOT EXISTS idx_sessions_seat_role_id ON sessions(seat_role_id)",
-    "CREATE INDEX IF NOT EXISTS idx_sessions_attribution ON sessions(attribution_kind, program_root)",
-    "CREATE INDEX IF NOT EXISTS idx_programs_unit_kind ON programs(unit_kind, owner_ref)",
-    "CREATE INDEX IF NOT EXISTS idx_calls_billing ON calls(billing_provider, billing_account_label, timestamp)",
-    "CREATE INDEX IF NOT EXISTS idx_tap_observations_match_kind ON tap_observations(match_kind, timestamp)",
-    "CREATE INDEX IF NOT EXISTS idx_quota_readings_meter ON quota_readings(provider, account, meter_kind, "
-    "rollup_kind, observed_at)",
-)
+    path TEXT PRIMARY KEY,
+    offset INTEGER NOT NULL,
+    inode INTEGER NOT NULL,
+    since REAL,
+    schema_v INTEGER NOT NULL,
+    updated_at REAL NOT NULL
+)"""
+
 UNIT_KINDS = ("program", "lane", "manager", "job", "session", "unattributed")
-# The taxonomy's reading of past sessions (codebook t3, `session_rows_t3`), imported once by `usage_db import_rows`:
-# each session's READ row beside its launch stamp, never overwriting it. Every source column is kept as t3_<name>.
-READ_COLUMNS = ("backend", "family", "row", "sub_row", "row_code", "sub_code", "area", "rule", "source", "confidence",
-                "correction", "seat_role", "window", "first_call", "program", "program_name", "program_kind", "line",
-                "line_basis", "parent_session", "parent_row_code", "fork_parent", "fork_kind", "quick", "quick_program",
-                "light_worker", "blind", "measurement_helper", "title")
-READ_TABLE_SQL = ("CREATE TABLE IF NOT EXISTS session_rows_read (session_id TEXT PRIMARY KEY, codebook TEXT NOT NULL, "
-                  "code TEXT, code_basis TEXT, " + ", ".join(f"t3_{c}" + (" REAL" if c == "first_call" else "")
-                                                             for c in READ_COLUMNS) +
-                  ", imported_from TEXT, imported_at REAL)")
-# One query for every session's row: the launch stamp's row when there is one, else the taxonomy's read row.
+
+READ_COLUMNS = (
+    "backend", "family", "row", "sub_row", "row_code", "sub_code", "area", "rule", "source", "confidence",
+    "correction", "seat_role", "window", "first_call", "program", "program_name", "program_kind", "line",
+    "line_basis", "parent_session", "parent_row_code", "fork_parent", "fork_kind", "quick", "quick_program",
+    "light_worker", "blind", "measurement_helper", "title",
+)
+READ_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS session_rows_read (session_id TEXT PRIMARY KEY, codebook TEXT NOT NULL, "
+    "code TEXT, code_basis TEXT, "
+    + ", ".join(f"t3_{c}" + (" REAL" if c == "first_call" else "") for c in READ_COLUMNS)
+    + ", imported_from TEXT, imported_at REAL)"
+)
+
 SESSION_ROWS_VIEW = """
     CREATE VIEW session_rows AS
       SELECT s.id AS session_id, s.backend, s.program_root, s.seat_role,
@@ -147,35 +318,7 @@ SESSION_ROWS_VIEW = """
              r.t3_family, r.t3_row, r.t3_sub_row, r.t3_source, r.t3_confidence
       FROM session_rows_read r WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = r.session_id)
 """
-# Per-turn and per-tool-call rows (usage_db_turns): one row per input a session received and per tool call it made.
-TURN_TABLE_SQL = (
-    """CREATE TABLE IF NOT EXISTS turns (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, at REAL NOT NULL,
-        input_id TEXT, kind TEXT NOT NULL, kind_source TEXT NOT NULL, sender TEXT, sender_kind TEXT,
-        absorbed TEXT NOT NULL, leg INTEGER, leg_source TEXT, leg_check TEXT, stamp_row TEXT, source TEXT,
-        socket TEXT, line TEXT)""",
-    "CREATE INDEX IF NOT EXISTS turns_session_time ON turns(session_id, at)",
-    """CREATE TABLE IF NOT EXISTS tool_calls (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, call_id TEXT NOT NULL,
-        call_row TEXT, tool TEXT NOT NULL, input TEXT, started_at REAL, ended_at REAL, background INTEGER,
-        run_id TEXT, notice_at REAL, class TEXT, class_rules TEXT, edited_paths TEXT, exit_status TEXT,
-        exit_code INTEGER, source TEXT, waits_on_kind TEXT, waits_on TEXT)""",
-    "CREATE INDEX IF NOT EXISTS tool_calls_session_time ON tool_calls(session_id, started_at)",
-    """CREATE TABLE IF NOT EXISTS turns_ingest_state (session_id TEXT PRIMARY KEY, source TEXT NOT NULL,
-        signature TEXT, built_at REAL, turns INTEGER, tool_calls INTEGER)""",
-)
-# Every session's program shape, line, kind and component (usage_db_lines): derived from the rows above, relabelled by
-# each build and by `usage_db lines`; each label keeps its basis, and an unplaced line stays NULL.
-LINES_TABLE_SQL = (
-    """CREATE TABLE IF NOT EXISTS session_lines (session_id TEXT PRIMARY KEY, program_root TEXT, program_shape TEXT,
-        launched_quick INTEGER, line TEXT, line_basis TEXT, serves TEXT, kind TEXT, kind_basis TEXT, component TEXT,
-        component_basis TEXT, rules TEXT, labelled_at REAL, leg_number INTEGER)""",
-    "CREATE INDEX IF NOT EXISTS session_lines_program ON session_lines(program_root, line)",
-)
 
-# One aggregate table. The narrow quota witnesses have no call ids, tokens or
-# content: [timestamp, list-price cost, usage_known, optional token total].
-# Token totals are needed only for the existing stale XAI quota estimate.
-# They preserve both the
-# greedy first-use walk and a quota window cutting through a retired UTC day.
 DAILY_KEYS = ("day", "provider", "model", "program_root", "seat_role", "billing_account")
 DAILY_SUMS = (
     "calls", "turns", "tool_calls", "tap_observations", "refusals", "call_tools",
@@ -190,7 +333,8 @@ DAILY_COLUMNS = {
     **{key: "TEXT NOT NULL DEFAULT ''" for key in DAILY_KEYS[1:]},
     **{key: "REAL NOT NULL DEFAULT 0" for key in DAILY_SUMS},
     **{key: "REAL" for key in DAILY_COSTS + DAILY_CLOCKS},
-    "narrow_calls": "TEXT NOT NULL DEFAULT '[]'", "refusal_counts": "TEXT NOT NULL DEFAULT '{}'",
+    "narrow_calls": "TEXT NOT NULL DEFAULT '[]'",
+    "refusal_counts": "TEXT NOT NULL DEFAULT '{}'",
 }
 
 LIVE_TOTAL_METRICS = """
@@ -209,100 +353,125 @@ LIVE_TOTAL_METRICS = """
 """
 LIVE_TOTALS_SQL = f"SELECT c.*, {LIVE_TOTAL_METRICS} FROM calls c"
 
+V7_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS calls_timestamp ON calls(timestamp)",
+    "CREATE INDEX IF NOT EXISTS calls_session_time ON calls(session_id, timestamp)",
+    "CREATE INDEX IF NOT EXISTS calls_session_final ON calls(session_id, is_final, order_closed, timestamp)",
+    "CREATE INDEX IF NOT EXISTS calls_response ON calls(response_id)",
+    "CREATE INDEX IF NOT EXISTS idx_calls_billing ON calls(billing_provider, billing_account_label, timestamp)",
+    "CREATE INDEX IF NOT EXISTS turns_session_time ON turns(session_id, at)",
+    "CREATE INDEX IF NOT EXISTS tool_calls_session_time ON tool_calls(session_id, started_at)",
+    "CREATE INDEX IF NOT EXISTS session_lines_program ON session_lines(program_root, line)",
+    "CREATE INDEX IF NOT EXISTS tap_session_time ON tap_observations(session_id, timestamp)",
+    "CREATE INDEX IF NOT EXISTS idx_tap_observations_match_kind ON tap_observations(match_kind, timestamp)",
+    "CREATE INDEX IF NOT EXISTS sessions_program ON sessions(program_root, seat_role)",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_native ON sessions(backend, native_id, is_subagent)",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_seat_role_id ON sessions(seat_role_id)",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_attribution ON sessions(attribution_kind, program_root)",
+    "CREATE INDEX IF NOT EXISTS idx_programs_unit_kind ON programs(unit_kind, owner_ref)",
+    "CREATE INDEX IF NOT EXISTS quota_window_time ON quota_readings(provider, account, window, observed_at)",
+    "CREATE INDEX IF NOT EXISTS idx_quota_readings_meter ON quota_readings(provider, account, meter_kind, rollup_kind, observed_at)",
+    "CREATE INDEX IF NOT EXISTS quota_samples__sampled_at ON quota_samples(sampled_at)",
+    "CREATE INDEX IF NOT EXISTS refusals_timestamp ON refusals(timestamp)",
+    "CREATE INDEX IF NOT EXISTS refusals_session_time ON refusals(session_id, timestamp)",
+    "CREATE INDEX IF NOT EXISTS refusals_pool_time ON refusals(provider, account, timestamp)",
+    "CREATE INDEX IF NOT EXISTS daily_provider_day ON daily(provider, day)",
+    "CREATE INDEX IF NOT EXISTS idx_ingest_sessions_open ON ingest_sessions(engine, settled_at) WHERE settled_at IS NULL",
+    "CREATE INDEX IF NOT EXISTS idx_ingest_files_session ON ingest_files(session_id)",
+)
 
-def _totals_views(db):
-    """Publish both projections atomically over the actual calls layout, before or after the v6 migration."""
-    call_cols = [row[1] for row in db.execute("PRAGMA table_info(calls)")]
-    daily = {
-        **{key: f"d.{key}" for key in call_cols if key in DAILY_COLUMNS},
-        "id": "'daily:'||json_array(" + ",".join(f"d.{key}" for key in DAILY_KEYS) + ")",
-        "session_id": "'daily:'||json_array(d.program_root,d.seat_role)",
-        "timestamp": "d.day", "tool_count": "d.call_tools", "source": "'daily'",
-        "model_start": "d.day", "model_end": "d.last_at",
-        "usage_known": "d.unknown_usage=0",
-    }
-    selected = ",".join(f"{daily.get(key, 'NULL')} AS {key}" for key in call_cols)
-    selected += """,d.calls AS call_count,d.reasoning_null,d.unknown_usage,d.unpriced_calls,
-        d.context_count,d.no_start,d.long_calls,d.model_seconds,d.first_call,d.last_call,
-        d.first_at,d.last_at,1 AS folded,d.program_root AS folded_program_root,d.seat_role AS folded_seat_role"""
-    db.execute("SAVEPOINT usage_totals_schema")
-    try:
-        db.execute("DROP VIEW IF EXISTS usage_totals")
-        db.execute(f"""CREATE VIEW usage_totals AS
-            {LIVE_TOTALS_SQL} LEFT JOIN sessions s ON s.id=c.session_id
-            WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through
-            UNION ALL SELECT {selected} FROM daily d WHERE d.calls>0""")
-        db.execute("DROP VIEW IF EXISTS usage_ledger_calls")
-        db.execute("""CREATE VIEW usage_ledger_calls AS
-            SELECT c.provider,c.model,c.timestamp,c.api_proxy_usd,c.usage_known,
-                   coalesce(c.input_uncached,0)+coalesce(c.cache_read,0)+coalesce(c.cache_write,0)
-                   +coalesce(c.output,0)+coalesce(c.reasoning,0) AS tokens
-            FROM calls c LEFT JOIN sessions s ON s.id=c.session_id
-            WHERE s.folded_through IS NULL OR c.timestamp>=s.folded_through
-            UNION ALL
-            SELECT d.provider,d.model,json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]'),
-                   json_extract(j.value,'$[2]'),json_extract(j.value,'$[3]')
-            FROM daily d,json_each(d.narrow_calls) j""")
-    except Exception:
-        db.execute("ROLLBACK TO SAVEPOINT usage_totals_schema")
-        db.execute("RELEASE SAVEPOINT usage_totals_schema")
-        raise
-    db.execute("RELEASE SAVEPOINT usage_totals_schema")
-
-
-# @beacon[
-#   id=usage-db-store@totals_source,
-#   slice_labels=opc-basic,opc-stores,opc-usage-store,
-#   kind=ast,
-#   comment=The one totals seam: immutable daily prefixes plus detail at or after each session mark, with additive counts and honesty metrics. The narrow ledger projection preserves exact first-use times and partial-day quota costs.,
-# ]
-def totals_source(db, *, ledger=False):
-    """A SQL source for totals, or the quota's narrow exact accounting projection."""
-    view = "usage_ledger_calls" if ledger else "usage_totals"
-    if db.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name=?", (view,)).fetchone():
-        return view
-    # A resident reader can encounter the pre-migration file until the next
-    # scheduled build. This is the same live source, not another retention path.
-    return "calls" if ledger else f"({LIVE_TOTALS_SQL})"
+_DAILY_SELECT_MAP = {
+    **{key: f"d.{key}" for key in CALL_COLUMNS if key in DAILY_COLUMNS},
+    "id": "'daily:'||json_array(" + ",".join(f"d.{key}" for key in DAILY_KEYS) + ")",
+    "session_id": "'daily:'||json_array(d.program_root,d.seat_role)",
+    "timestamp": "d.day",
+    "tool_count": "d.call_tools",
+    "source": "'daily'",
+    "model_start": "d.day",
+    "model_end": "d.last_at",
+    "usage_known": "d.unknown_usage=0",
+    "is_final": "1",
+    "order_closed": "1",
+}
 
 
-def unmatched_tap_count(db):
-    """All-time unmatched witnesses, on both sides of the detail horizon."""
-    current = db.execute("SELECT count(*) FROM tap_observations WHERE matched_call IS NULL").fetchone()[0]
-    return int(current + db.execute("SELECT coalesce(sum(unmatched_tap_count),0) FROM daily").fetchone()[0])
+def _create_table_sql(name: str, columns: dict[str, str]) -> str:
+    return f"CREATE TABLE IF NOT EXISTS {name} (" + ", ".join(f"{k} {v}" for k, v in columns.items()) + ")"
 
 
-# @beacon[
-#   id=usage-db-store@connect,
-#   slice_labels=opc-basic,opc-stores,opc-usage-store,
-#   kind=ast,
-#   comment=Opens usage.sqlite writable (timeout=60, WAL, synchronous=NORMAL, busy_timeout=60000), ensures every ledger table, legacy column and daily aggregate schema, and refreshes the shared views; a writable open never applies the v6 migration. With readonly=True it opens the file itself ?mode=ro with query_only=ON and busy_timeout=60000, creates nothing and runs no DDL or migration, so a read-only command works on a pre-v6 file.,
-# ]
-def connect(path: Path = DEFAULT_DB, *, readonly: bool = False) -> sqlite3.Connection:
-    path = path.expanduser().resolve()
-    if readonly:
-        # The read-only seam: no mkdir, no WAL switch, no CREATE, no migrate — a chmod 0444 pre-v6 file stays readable.
-        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=60, factory=LedgerConnection)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA query_only=ON")
-        db.execute("PRAGMA busy_timeout=60000")
-        return db
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=60, factory=LedgerConnection)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode=WAL")
-    db.execute("PRAGMA synchronous=NORMAL")
-    db.execute("PRAGMA busy_timeout=60000")
-    for table, columns in (("sessions", SESSION_COLUMNS), ("calls", CALL_COLUMNS), ("refusals", REFUSAL_COLUMNS)):
-        db.execute(f"CREATE TABLE IF NOT EXISTS {table} (" + ",".join(f"{k} {v}" for k, v in columns.items()) + ")")
-    db.executescript("""
-        CREATE TABLE IF NOT EXISTS programs (
-            id TEXT PRIMARY KEY, name TEXT, kind TEXT, attribution TEXT);
-        CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS builds (
+def _totals_views(db: sqlite3.Connection) -> None:
+    """Publish usage_totals and usage_ledger_calls over the declared v7 schema (final rows only)."""
+    selected = ",".join(f"{_DAILY_SELECT_MAP.get(key, 'NULL')} AS {key}" for key in CALL_COLUMNS)
+    selected += (
+        ",d.calls AS call_count,d.reasoning_null,d.unknown_usage,d.unpriced_calls,"
+        "d.context_count,d.no_start,d.long_calls,d.model_seconds,d.first_call,d.last_call,"
+        "d.first_at,d.last_at,1 AS folded,d.program_root AS folded_program_root,d.seat_role AS folded_seat_role"
+    )
+    db.execute("DROP VIEW IF EXISTS usage_totals")
+    db.execute(
+        f"CREATE VIEW usage_totals AS "
+        f"{LIVE_TOTALS_SQL} WHERE c.is_final=1 "
+        f"UNION ALL SELECT {selected} FROM daily d WHERE d.calls>0"
+    )
+    db.execute("DROP VIEW IF EXISTS usage_ledger_calls")
+    db.execute(
+        """CREATE VIEW usage_ledger_calls AS
+           SELECT c.provider,c.model,c.timestamp,c.api_proxy_usd,c.usage_known,
+                  coalesce(c.input_uncached,0)+coalesce(c.cache_read,0)+coalesce(c.cache_write,0)
+                  +coalesce(c.output,0)+coalesce(c.reasoning,0) AS tokens
+           FROM calls c WHERE c.is_final=1
+           UNION ALL
+           SELECT d.provider,d.model,json_extract(j.value,'$[0]'),json_extract(j.value,'$[1]'),
+                  json_extract(j.value,'$[2]'),json_extract(j.value,'$[3]')
+           FROM daily d,json_each(d.narrow_calls) j"""
+    )
+
+
+def _shared_views(db: sqlite3.Connection) -> None:
+    """Publish the shared projection views over the declared v7 tables."""
+    db.execute("DROP VIEW IF EXISTS call_details")
+    db.execute(
+        """CREATE VIEW call_details AS
+           SELECT c.*, s.program_root, p.name AS program_name,
+                  s.seat_role, s.agent, s.conductor_number, s.socket,
+                  s.parent_session, s.fork_parent, s.fork_point, s.attribution,
+                  s.role_evidence, s.first_call AS session_first_call,
+                  s.last_call AS session_last_call, s.title AS session_title
+           FROM calls c LEFT JOIN sessions s ON s.id=c.session_id
+           LEFT JOIN programs p ON p.id=s.program_root"""
+    )
+    db.execute("DROP VIEW IF EXISTS session_rows")
+    db.execute(SESSION_ROWS_VIEW)
+    db.execute("DROP VIEW IF EXISTS refusal_details")
+    db.execute(
+        """CREATE VIEW refusal_details AS
+           SELECT r.*, s.program_root, p.name AS program_name, s.seat_role, s.agent, s.socket,
+                  s.title AS session_title
+           FROM refusals r LEFT JOIN sessions s ON s.id=r.session_id
+           LEFT JOIN programs p ON p.id=s.program_root"""
+    )
+
+
+def _create_v7_schema(db: sqlite3.Connection) -> None:
+    """Create the complete declared v7 schema, indexes, and views inside the active transaction."""
+    for name, columns in (
+        ("sessions", SESSION_COLUMNS),
+        ("calls", CALL_COLUMNS),
+        ("refusals", REFUSAL_COLUMNS),
+        ("turns", TURN_COLUMNS),
+        ("tool_calls", TOOL_CALL_COLUMNS),
+        ("programs", PROGRAM_COLUMNS),
+        ("session_lines", SESSION_LINE_COLUMNS),
+    ):
+        db.execute(_create_table_sql(name, columns))
+    db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS builds (
             id INTEGER PRIMARY KEY, started_at REAL, completed_at REAL, since REAL,
-            until REAL, program TEXT, receipt TEXT);
-        CREATE TABLE IF NOT EXISTS quota_readings (
+            until REAL, program TEXT, receipt TEXT)"""
+    )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS quota_readings (
             id TEXT PRIMARY KEY, sampled_at REAL, observed_at REAL, provider TEXT,
             account TEXT, window TEXT, unit TEXT, used REAL, limit_value REAL,
             remaining REAL, used_percent REAL, resets_at REAL, age_seconds REAL,
@@ -311,148 +480,246 @@ def connect(path: Path = DEFAULT_DB, *, readonly: bool = False) -> sqlite3.Conne
             window_kind TEXT, parent_window TEXT,
             rollup_kind TEXT CHECK(rollup_kind IS NULL OR rollup_kind IN ('general','model_scoped','product_alias','balance')),
             window_scope_model TEXT,
-            budget_period_kind TEXT CHECK(budget_period_kind IS NULL OR budget_period_kind IN ('5h','daily','weekly','monthly','lifetime','unknown')));
-        CREATE TABLE IF NOT EXISTS prices (
+            budget_period_kind TEXT CHECK(budget_period_kind IS NULL OR budget_period_kind IN ('5h','daily','weekly','monthly','lifetime','unknown')))"""
+    )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS quota_samples (
+            reading_id TEXT NOT NULL, sampled_at REAL NOT NULL, source TEXT NOT NULL,
+            PRIMARY KEY (reading_id, sampled_at, source))"""
+    )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS prices (
             provider TEXT, model TEXT, token_class TEXT, period TEXT,
             context_min INTEGER DEFAULT 0, unit TEXT, per_tokens INTEGER,
             rate REAL, source TEXT, observed_at REAL,
-            PRIMARY KEY (provider, model, token_class, period, context_min));
-        CREATE TABLE IF NOT EXISTS tap_observations (
+            PRIMARY KEY (provider, model, token_class, period, context_min))"""
+    )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS tap_observations (
             id TEXT PRIMARY KEY, session_id TEXT, timestamp REAL, response_id TEXT,
             service_tier TEXT, model TEXT, payload TEXT, matched_call TEXT,
-            match_kind TEXT CHECK(match_kind IS NULL OR match_kind IN ('unmatched','native','supplemental')));
-        CREATE INDEX IF NOT EXISTS calls_timestamp ON calls(timestamp);
-        CREATE INDEX IF NOT EXISTS calls_session_time ON calls(session_id, timestamp);
-        CREATE INDEX IF NOT EXISTS calls_response ON calls(response_id);
-        CREATE INDEX IF NOT EXISTS tap_session_time ON tap_observations(session_id,timestamp);
-        CREATE INDEX IF NOT EXISTS sessions_program ON sessions(program_root, seat_role);
-        CREATE INDEX IF NOT EXISTS quota_window_time ON quota_readings(provider,account,window,observed_at);
-        CREATE INDEX IF NOT EXISTS refusals_timestamp ON refusals(timestamp);
-        CREATE INDEX IF NOT EXISTS refusals_session_time ON refusals(session_id, timestamp);
-        CREATE INDEX IF NOT EXISTS refusals_pool_time ON refusals(provider, account, timestamp);
-    """)
-    for statement in TURN_TABLE_SQL + (READ_TABLE_SQL,) + LINES_TABLE_SQL + CHATGPT_LOGIN_SCHEMA:
+            match_kind TEXT CHECK(match_kind IS NULL OR match_kind IN ('unmatched','native','supplemental')))"""
+    )
+    db.execute(TAP_STATE_SQL)
+    db.execute(INGEST_SESSIONS_SQL)
+    db.execute(INGEST_FILES_SQL)
+    db.execute(READ_TABLE_SQL)
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS daily ("
+        + ",".join(f"{key} {decl}" for key, decl in DAILY_COLUMNS.items())
+        + ",PRIMARY KEY (" + ",".join(DAILY_KEYS) + "))"
+    )
+    for statement in CHATGPT_LOGIN_SCHEMA:
         db.execute(statement)
-    ensure_turn_columns(db)
-    _ensure_columns(db)
-    db.execute("CREATE TABLE IF NOT EXISTS daily (" + ",".join(
-        f"{key} {decl}" for key, decl in DAILY_COLUMNS.items()) +
-        ",PRIMARY KEY (" + ",".join(DAILY_KEYS) + "))")
-    db.execute("CREATE INDEX IF NOT EXISTS daily_provider_day ON daily(provider,day)")
+    for statement in V7_INDEXES:
+        db.execute(statement)
     _totals_views(db)
     _shared_views(db)
-    return db
+    state_put(db, SCHEMA_VERSION_KEY, SCHEMA_VERSION)
+    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
-def _shared_views(db):
-    """Publish the three projection views over the current table columns (a v6 refresh widens call_details)."""
-    db.execute("DROP VIEW IF EXISTS call_details")
-    db.execute("""
-        CREATE VIEW call_details AS
-          SELECT c.*, s.program_root, p.name AS program_name, p.kind AS program_kind,
-                 s.seat_role, s.agent, s.conductor_number, s.socket,
-                 s.parent_session, s.fork_parent, s.fork_point, s.attribution,
-                 s.role_evidence, s.first_call AS session_first_call,
-                 s.last_call AS session_last_call, s.title AS session_title
-          FROM calls c LEFT JOIN sessions s ON s.id=c.session_id
-          LEFT JOIN programs p ON p.id=s.program_root
-    """)
-    db.execute("DROP VIEW IF EXISTS session_rows")
-    db.execute(SESSION_ROWS_VIEW)
-    db.execute("DROP VIEW IF EXISTS refusal_details")
-    db.execute("""
-        CREATE VIEW refusal_details AS
-          SELECT r.*, s.program_root, p.name AS program_name, s.seat_role, s.agent, s.socket,
-                 s.title AS session_title
-          FROM refusals r LEFT JOIN sessions s ON s.id=r.session_id
-          LEFT JOIN programs p ON p.id=s.program_root
-    """)
+# @beacon[
+#   id=usage-db-store@totals_source,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,
+#   kind=ast,
+#   comment=The one totals seam over the declared v7 schema: returns usage_ledger_calls or usage_totals directly with zero runtime schema probes or view-absent fallbacks.,
+# ]
+def totals_source(db, *, ledger: bool = False) -> str:
+    """Return the declared totals view name directly (usage_ledger_calls or usage_totals)."""
+    return "usage_ledger_calls" if ledger else "usage_totals"
 
 
-
-# Columns added to the turn tables after them: a tool call's wait (launch-stamp Leg 2), and the socket and line a turn's
-# send stamp names (engine unit 2 M2: a follow-up that resumed its session onto another socket keeps it).
-TURN_ADDED = {"tool_calls": ("waits_on_kind", "waits_on"), "turns": ("socket", "line")}
-
-
-def ensure_turn_columns(db):
-    """Add the turn tables' later columns (TURN_ADDED) to a database created before them. Never drops or rewrites a
-    row."""
-    for table, names in TURN_ADDED.items():
-        have = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
-        for name in names:
-            if name not in have:
-                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} TEXT")
+def unmatched_tap_count(db) -> int:
+    """All-time unmatched witnesses, on both sides of the detail horizon."""
+    current = db.execute("SELECT count(*) FROM tap_observations WHERE matched_call IS NULL").fetchone()[0]
+    return int(current + db.execute("SELECT coalesce(sum(unmatched_tap_count),0) FROM daily").fetchone()[0])
 
 
-def _ensure_columns(db):
-    """Add ledger columns a database created before them does not have. Never drops or rewrites a row. The v6 typed
-    columns are migrate_v6's alone: an ordinary open of a pre-v6 file leaves it pre-v6."""
-    for table, columns in (("sessions", SESSION_COLUMNS), ("calls", CALL_COLUMNS), ("refusals", REFUSAL_COLUMNS)):
-        have = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
-        v6 = V6_ADDED.get(table, {})
-        for name, decl in columns.items():
-            if name not in have and name not in v6:
-                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+class LedgerConnection(sqlite3.Connection):
+    """Connection subclass for usage.sqlite."""
 
 
-def _has_table(db, table) -> bool:
-    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
-
-
-def _table_columns(db, table) -> set:
-    return {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
-
-
-def _json_dict(value) -> dict:
-    if isinstance(value, dict):
-        return value
-    if not isinstance(value, str):
-        return {}
-    try:
-        decoded = json.loads(value)
-    except ValueError:
-        return {}
-    return decoded if isinstance(decoded, dict) else {}
-
-
-def schema_version(db) -> int:
-    """The stored ledger schema version: the state row first, then PRAGMA user_version (0 when neither is set)."""
-    value = state_get(db, SCHEMA_VERSION_KEY)
-    if isinstance(value, int):
-        return value
+def schema_version(db: sqlite3.Connection) -> int:
+    """Read PRAGMA user_version directly without probing tables."""
     return int(db.execute("PRAGMA user_version").fetchone()[0] or 0)
 
 
-def _v6_complete(db) -> bool:
-    """Whether every v6 table, column and the stamp are already present (a second migrate_v6 is a no-op)."""
-    if schema_version(db) < SCHEMA_VERSION or not _has_table(db, "tap_state"):
-        return False
-    for table, columns in V6_ADDED.items():
-        if not _has_table(db, table):
-            return False
-        if not set(columns) <= _table_columns(db, table):
-            return False
-    return True
+# @beacon[
+#   id=usage-db-store@connect,
+#   slice_labels=opc-basic,opc-stores,opc-usage-store,
+#   kind=ast,
+#   comment=Opens usage.sqlite checking PRAGMA user_version == 7 once with zero runtime schema probes: brand-new empty files initialize the complete declared v7 schema atomically, existing mismatched versions raise UsageSchemaMismatchError, and readonly=True opens ?mode=ro with query_only=ON.,
+# ]
+def connect(path: Path | str = DEFAULT_DB, *, readonly: bool = False) -> sqlite3.Connection:
+    """Open usage.sqlite and enforce PRAGMA user_version == 7 once at open."""
+    raw = str(path)
+    in_memory = raw == ":memory:"
+    resolved = None if in_memory else Path(path).expanduser().resolve()
+    if readonly:
+        if in_memory or resolved is None:
+            raise ValueError("readonly connect requires a filesystem path")
+        db = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True, timeout=60, factory=LedgerConnection)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA busy_timeout=60000")
+        found = schema_version(db)
+        if found != SCHEMA_VERSION:
+            db.close()
+            raise UsageSchemaMismatchError(
+                f"usage_schema_mismatch: expected user_version={SCHEMA_VERSION}, found {found}"
+            )
+        return db
+
+    if in_memory:
+        is_new = True
+        db = sqlite3.connect(":memory:", timeout=60, factory=LedgerConnection)
+    else:
+        assert resolved is not None
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        is_new = (not resolved.exists()) or (resolved.stat().st_size == 0)
+        db = sqlite3.connect(resolved, timeout=60, factory=LedgerConnection)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA busy_timeout=60000")
+    found = schema_version(db)
+    if is_new and found == 0:
+        if not in_memory:
+            db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+        old_isolation = db.isolation_level
+        db.isolation_level = None
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                _create_v7_schema(db)
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        finally:
+            db.isolation_level = old_isolation
+        return db
+    if found != SCHEMA_VERSION:
+        db.close()
+        raise UsageSchemaMismatchError(
+            f"usage_schema_mismatch: expected user_version={SCHEMA_VERSION}, found {found}"
+        )
+    if not in_memory:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+    return db
 
 
-def decompose_session_id(session_id, backend=None):
-    """(native_id, is_subagent, agent part) of one ledger session id.
+def _existing_columns(db: sqlite3.Connection, table: str) -> set[str] | None:
+    """Migration-only column inspection via SELECT LIMIT 0 description (never called at runtime)."""
+    try:
+        cur = db.execute(f"SELECT * FROM {table} LIMIT 0")
+    except sqlite3.OperationalError:
+        return None
+    return {col[0] for col in (cur.description or ())}
 
-    Claude's subagent id is ``<parent>/agent-<name>``; the native id drops its backend prefix (``cc-``, ``agy-``)."""
-    sid = str(session_id or "")
-    base, sep, agent_part = sid.partition("/agent-")
-    native_id = base
-    if native_id.startswith("cc-"):
-        native_id = native_id[3:]
-    elif native_id.startswith("agy-"):
-        native_id = native_id[4:]
-    return native_id, (1 if sep else 0), (agent_part or None)
+
+def _rebuild_table_dropping(
+    db: sqlite3.Connection,
+    table: str,
+    target_columns: dict[str, str],
+) -> None:
+    have = _existing_columns(db, table)
+    if have is None:
+        db.execute(_create_table_sql(table, target_columns))
+        return
+    if have == set(target_columns):
+        return
+    temp_name = f"__v7_mig_{table}"
+    db.execute(f"DROP TABLE IF EXISTS {temp_name}")
+    db.execute(_create_table_sql(temp_name, target_columns))
+    common = [c for c in target_columns if c in have]
+    if common:
+        col_list = ", ".join(common)
+        db.execute(f"INSERT INTO {temp_name} ({col_list}) SELECT {col_list} FROM {table}")
+    db.execute(f"DROP TABLE {table}")
+    db.execute(f"ALTER TABLE {temp_name} RENAME TO {table}")
+
+
+# @beacon[
+#   id=usage-db-store@migrate_v7,
+#   slice_labels=opc-stores,opc-usage-store,
+#   kind=ast,
+#   comment=Explicit one-shot breaking migration to declared v7 schema: atomically drops programs.kind and session_lines.program_shape, ensures ingest_sessions/ingest_files and v7 finality/order-closure columns, rebuilds views, and stamps PRAGMA user_version = 7.,
+# ]
+def migrate_v7(target: sqlite3.Connection | Path | str) -> dict:
+    """Explicit one-shot breaking migration to schema v7; idempotent once PRAGMA user_version == 7."""
+    owns_conn = not isinstance(target, sqlite3.Connection)
+    if owns_conn:
+        db = sqlite3.connect(Path(target).expanduser().resolve(), timeout=60, factory=LedgerConnection)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout=60000")
+    else:
+        db = target
+    try:
+        found = schema_version(db)
+        if found == SCHEMA_VERSION:
+            return {"version": SCHEMA_VERSION, "migrated": False}
+        if found > SCHEMA_VERSION:
+            raise UsageSchemaMismatchError(
+                f"usage_schema_mismatch: cannot downgrade user_version={found} to {SCHEMA_VERSION}"
+            )
+        started = time.time()
+        if db.in_transaction:
+            db.commit()
+        old_isolation = db.isolation_level
+        db.isolation_level = None
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                for view in ("usage_totals", "usage_ledger_calls", "call_details", "session_rows", "refusal_details"):
+                    db.execute(f"DROP VIEW IF EXISTS {view}")
+                # Breaking drops: programs.kind, session_lines.program_shape, sessions.folded_through.
+                _rebuild_table_dropping(db, "programs", PROGRAM_COLUMNS)
+                _rebuild_table_dropping(db, "session_lines", SESSION_LINE_COLUMNS)
+                _rebuild_table_dropping(db, "sessions", SESSION_COLUMNS)
+                # Ensure all other v7 tables and additive columns exist cleanly.
+                for table, cols in (
+                    ("calls", CALL_COLUMNS),
+                    ("turns", TURN_COLUMNS),
+                    ("tool_calls", TOOL_CALL_COLUMNS),
+                    ("refusals", REFUSAL_COLUMNS),
+                ):
+                    have = _existing_columns(db, table)
+                    if have is None:
+                        db.execute(_create_table_sql(table, cols))
+                    else:
+                        for name, decl in cols.items():
+                            if name not in have:
+                                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+                _create_v7_schema(db)
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        finally:
+            db.isolation_level = old_isolation
+        return {"version": SCHEMA_VERSION, "migrated": True, "seconds": round(time.time() - started, 2)}
+    finally:
+        if owns_conn:
+            db.close()
+
+
+def state_get(db, key: str, default=None):
+    row = db.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+    return json.loads(row[0]) if row else default
+
+
+def state_put(db, key: str, value) -> None:
+    db.execute(
+        "INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, json.dumps(value, separators=(",", ":"))),
+    )
 
 
 def program_unit_fields(program_id, kind=None):
-    """(unit_kind, owner_ref) of one program id: an AP handle is a program, a ``lane:``/``manager:``/``job:``/
-    ``session:`` prefix types the unit and keeps its rest as the owner; anything else keeps its own kind word."""
+    """(unit_kind, owner_ref) of one program id."""
     text = str(program_id or "")
     fallback = kind if kind in UNIT_KINDS else "unattributed"
     if text.startswith("[ap:"):
@@ -464,7 +731,7 @@ def program_unit_fields(program_id, kind=None):
 
 
 def attribution_kind_of(program_root) -> str:
-    """The v6 attribution kind a session's program root names."""
+    """The attribution kind a session's program root names."""
     text = str(program_root or "")
     if text.startswith("[ap:"):
         return "program"
@@ -478,14 +745,16 @@ def attribution_kind_of(program_root) -> str:
 #   id=usage-db-store@attribution_source_of,
 #   slice_labels=opc-usage-store,
 #   kind=ast,
-#   comment=Derive v6 session attribution_source from stamp_program first, then substring-matching the stored prose attribution string (e.g. 'inherited parent', 'birth-stamped').,
+#   comment=Derive session attribution_source from declared Room or stamp fields without heuristic fallback.,
 # ]
 def attribution_source_of(stamp_program, attribution) -> str:
-    """The v6 attribution source: a launch stamp first, then the stored evidence text's own words."""
+    """Attribution source from declared provenance."""
     text = attribution or ""
     if stamp_program:
         return "stamp_program"
     lowered = text.lower()
+    if lowered == "room":
+        return "room"
     if "inherited parent" in lowered:
         return "parent_inherited"
     if "birth-stamped" in lowered:
@@ -497,46 +766,6 @@ def attribution_source_of(stamp_program, attribution) -> str:
     if "registry" in lowered:
         return "registry"
     return "legacy_parsed" if text else "unattributed"
-
-
-def _snake_role(text) -> str | None:
-    word = re.sub(r"[^a-z0-9]+", "_", str(text or "").strip().lower()).strip("_")
-    return word or None
-
-
-def resolve_session_role_fields(stamp_row, seat_role, *, source: str = "legacy_role"):
-    """(seat_role_id, seat_role_source, work_kind) from the sole config/stamp_rows.json registry.
-
-    The launch-stamp row wins; else the stored seat role through its row, a legacy alias, or the allocator's own seat
-    kind; else a snake-cased role; ``work_kind`` keeps oc_stamp's answer (``unknown`` when nothing names it)."""
-    import oc_stamp
-
-    work_kind, _basis = oc_stamp.work_kind(row_code=stamp_row, seat_role=seat_role)
-    seat_role_id = oc_stamp.seat_role_id(stamp_row) if isinstance(stamp_row, str) and stamp_row.strip() else None
-    if seat_role_id:
-        return seat_role_id, "stamp_row", work_kind
-    if isinstance(seat_role, str) and seat_role.strip():
-        row = oc_stamp.role_row(seat_role)
-        seat_role_id = oc_stamp.seat_role_id(row) if row else None
-        if seat_role_id is None:
-            alias = oc_stamp.resolve_seat_role_alias(seat_role)
-            if alias:
-                for role in oc_stamp.catalog().values():
-                    if role.ledger_seat_role == alias and role.seat_role_id:
-                        seat_role_id = role.seat_role_id
-                        break
-        if seat_role_id is None:
-            seat_kind = oc_stamp.allocator_seat_kind(seat_role=seat_role, row=stamp_row)
-            if seat_kind:
-                for role in oc_stamp.catalog().values():
-                    if role.allocator_seat_kind == seat_kind and role.seat_role_id:
-                        seat_role_id = role.seat_role_id
-                        break
-        if seat_role_id is None:
-            seat_role_id = _snake_role(seat_role)
-        if seat_role_id:
-            return seat_role_id, source, work_kind
-    return None, None, work_kind
 
 
 def _budget_period_kind(kind, seconds, base="") -> str:
@@ -558,273 +787,143 @@ def _budget_period_kind(kind, seconds, base="") -> str:
 #   id=usage-db-store@classify_quota_window,
 #   slice_labels=opc-usage-store,
 #   kind=ast,
-#   comment=Classify a quota_readings row into typed meter_kind/window_kind/parent_window/rollup_kind/window_scope_model/budget_period_kind from raw envelope fields plus string partitioning and 'balance:' prefix/seconds slicing on window text.,
+#   comment=Classify a quota_readings row into typed meter_kind/window_kind/parent_window/rollup_kind/window_scope_model/budget_period_kind from raw envelope fields.,
 # ]
 def classify_quota_window(provider, window, raw) -> dict:
-    """The one typed reading of a quota row's window id and raw envelope: meter, window kind, parent, rollup and the
-    budget period it spends against. A balance is typed from its row_kind/balance envelope, never a string prefix."""
+    """Classify one quota reading's meter, window kind, parent, rollup, and budget period."""
     raw_obj = raw if isinstance(raw, dict) else {}
     text = str(window or "")
     base, sep, suffix = text.partition(":")
     balance = raw_obj.get("balance") if isinstance(raw_obj.get("balance"), dict) else None
     if raw_obj.get("row_kind") == "balance" or balance is not None or text.startswith("balance:"):
         window_kind = str(balance.get("id") or "") if balance else ""
-        return {"meter_kind": "balance", "window_kind": window_kind or suffix or "balance", "parent_window": None,
-                "rollup_kind": "balance", "window_scope_model": None, "budget_period_kind": "lifetime"}
+        return {
+            "meter_kind": "balance",
+            "window_kind": window_kind or suffix or "balance",
+            "parent_window": None,
+            "rollup_kind": "balance",
+            "window_scope_model": None,
+            "budget_period_kind": "lifetime",
+        }
     raw_window = raw_obj.get("window") if isinstance(raw_obj.get("window"), dict) else {}
     kind = str(raw_window.get("kind") or base or "unknown")
     scope = raw_window.get("scope")
     model = raw_window.get("model")
     budget = _budget_period_kind(kind, raw_window.get("seconds"), base)
     if scope == "model" or kind == "weekly_scoped" or (sep and model):
-        return {"meter_kind": "window", "window_kind": kind, "parent_window": base if sep else budget,
-                "rollup_kind": "model_scoped", "window_scope_model": model or (suffix if sep else None),
-                "budget_period_kind": budget}
+        return {
+            "meter_kind": "window",
+            "window_kind": kind,
+            "parent_window": base if sep else budget,
+            "rollup_kind": "model_scoped",
+            "window_scope_model": model or (suffix if sep else None),
+            "budget_period_kind": budget,
+        }
     if scope == "product" or (sep and suffix):
-        return {"meter_kind": "window", "window_kind": kind, "parent_window": base if sep else budget,
-                "rollup_kind": "product_alias", "window_scope_model": None, "budget_period_kind": budget}
-    return {"meter_kind": "window", "window_kind": kind, "parent_window": None, "rollup_kind": "general",
-            "window_scope_model": None, "budget_period_kind": budget}
+        return {
+            "meter_kind": "window",
+            "window_kind": kind,
+            "parent_window": base if sep else budget,
+            "rollup_kind": "product_alias",
+            "window_scope_model": None,
+            "budget_period_kind": budget,
+        }
+    return {
+        "meter_kind": "window",
+        "window_kind": kind,
+        "parent_window": None,
+        "rollup_kind": "general",
+        "window_scope_model": None,
+        "budget_period_kind": budget,
+    }
 
 
-def _backfill_v6(db, provider_table) -> dict:
-    """The migration's one-time backfill: additive typed values only, never one existing column."""
-    counts = Counter()
-    now = time.time()
-    for row in db.execute("SELECT id, provider, billing_account FROM calls WHERE billing_provider IS NULL").fetchall():
-        bp, label, kind = provider_table.normalize_billing_account(row["provider"], row["billing_account"])
-        db.execute("UPDATE calls SET billing_provider=?, billing_account_label=?, billing_account_kind=? WHERE id=?",
-                   (bp, label, kind, row["id"]))
-        counts["calls"] += 1
-    for row in db.execute("SELECT id, kind FROM programs WHERE unit_kind IS NULL").fetchall():
-        unit_kind, owner_ref = program_unit_fields(row["id"], row["kind"])
-        db.execute("UPDATE programs SET unit_kind=?, owner_ref=? WHERE id=?", (unit_kind, owner_ref, row["id"]))
-        counts["programs"] += 1
-    for row in db.execute("SELECT id, backend, program_root, seat_role, metadata, stamp_row, stamp_program, "
-                          "attribution FROM sessions").fetchall():
-        md = _json_dict(row["metadata"])
-        native_id, is_subagent, agent_part = decompose_session_id(row["id"], row["backend"])
-        agent_id = md.get("agent_id") if isinstance(md.get("agent_id"), str) and md.get("agent_id") else agent_part
-        seat_role_id, seat_role_source, work_kind = resolve_session_role_fields(
-            row["stamp_row"], row["seat_role"], source="backfill_h04")
-        launched_by = md.get("launched_by") if isinstance(md.get("launched_by"), str) and md.get("launched_by") else None
-        db.execute("UPDATE sessions SET native_id=?, is_subagent=?, agent_id=?, seat_role_id=?, seat_role_source=?, "
-                   "work_kind=?, attribution_kind=?, attribution_source=?, launched_by=? WHERE id=?",
-                   (native_id, is_subagent, agent_id, seat_role_id, seat_role_source, work_kind,
-                    attribution_kind_of(row["program_root"]), attribution_source_of(row["stamp_program"],
-                                                                                    row["attribution"]),
-                    launched_by, row["id"]))
-        counts["sessions"] += 1
-    for row in db.execute("SELECT id, provider, window, raw FROM quota_readings").fetchall():
-        typed = classify_quota_window(row["provider"], row["window"], _json_dict(row["raw"]))
-        db.execute("UPDATE quota_readings SET meter_kind=?, window_kind=?, parent_window=?, rollup_kind=?, "
-                   "window_scope_model=?, budget_period_kind=? WHERE id=?",
-                   (typed["meter_kind"], typed["window_kind"], typed["parent_window"], typed["rollup_kind"],
-                    typed["window_scope_model"], typed["budget_period_kind"], row["id"]))
-        counts["quota_readings"] += 1
-    counts["tap_observations"] = db.execute(
-        "UPDATE tap_observations SET match_kind = CASE WHEN matched_call IS NULL THEN 'unmatched' "
-        "WHEN substr(matched_call, 1, 4) = 'tap:' THEN 'supplemental' ELSE 'native' END "
-        "WHERE match_kind IS NULL").rowcount
-    # Legacy state tap:* cursors move into tap_state and the legacy rows STAY until retire_tap_files deletes their files.
-    for row in db.execute("SELECT key, value FROM state WHERE substr(key, 1, 4) = 'tap:'").fetchall():
-        data = _json_dict(row["value"])
-        try:
-            offset = int(data.get("offset") or 0)
-            inode = int(data.get("inode") or 0)
-            schema_v = int(data.get("schema_v") or data.get("schema") or 3)
-        except (TypeError, ValueError):
-            continue
-        since = data.get("since")
-        db.execute("INSERT OR IGNORE INTO tap_state(path, offset, inode, since, schema_v, updated_at) "
-                   "VALUES (?,?,?,?,?,?)", (row["key"][4:], offset, inode, since, schema_v, now))
-        counts["tap_state"] += 1
-    return dict(counts)
-
-
-# @beacon[
-#   id=usage-db-store@migrate_v6,
-#   slice_labels=opc-stores,opc-usage-store,
-#   kind=ast,
-#   comment=The one atomic schema-v6 migration: ONE BEGIN IMMEDIATE transaction adds the typed columns and tap_state, builds their indexes, backfills every pre-cutover row (billing split, program unit kind, session identity/seat role/attribution, quota window typing, tap match kind, legacy tap cursors) without rewriting one existing column, refreshes the shared views and stamps usage_schema_version=6; a mid-transaction failure rolls back every DDL and write, and a second run is a no-op.,
-# ]
-def migrate_v6(db: sqlite3.Connection) -> dict:
-    """Apply the additive v6 schema and its one-time backfill atomically; idempotent once stamped."""
-    if _v6_complete(db):
-        return {"version": SCHEMA_VERSION, "migrated": False}
-    import allocator_providers as provider_table
-
-    started = time.time()
-    if db.in_transaction:
-        db.commit()          # our own BEGIN IMMEDIATE cannot start inside an implicit one
-    old_isolation = db.isolation_level
-    db.isolation_level = None
-    try:
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            db.execute("CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            db.execute(TAP_STATE_SQL)
-            for table, columns in V6_ADDED.items():
-                if not _has_table(db, table):
-                    continue
-                have = _table_columns(db, table)
-                for name, decl in columns.items():
-                    if name not in have:
-                        db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
-            for statement in V6_INDEXES:
-                db.execute(statement)
-            counts = _backfill_v6(db, provider_table)
-            _totals_views(db)
-            _shared_views(db)
-            state_put(db, SCHEMA_VERSION_KEY, SCHEMA_VERSION)
-            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            db.execute("COMMIT")
-        except BaseException:
-            db.execute("ROLLBACK")
-            raise
-    finally:
-        db.isolation_level = old_isolation
-    return {"version": SCHEMA_VERSION, "migrated": True, "seconds": round(time.time() - started, 2), **counts}
-
-
-def state_get(db, key, default=None):
-    row = db.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
-    return json.loads(row[0]) if row else default
-
-
-def state_put(db, key, value):
-    db.execute("INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-               (key, json.dumps(value, separators=(",", ":"))))
-
-
-class LedgerConnection(sqlite3.Connection):
-    """In-memory writer skip counts for receipts, not a second retention marker."""
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.folded_skips = Counter()
-
-
-def fold_skip_counts(db):
-    """A snapshot, so one build reports only its own skips on a reused connection."""
-    return Counter(getattr(db, "folded_skips", {}))
-
-
-def count_fold_skip(db, table, count=1):
-    counts = getattr(db, "folded_skips", None)
-    if counts is not None:
-        counts[table] += count
-
-
-def folded_mark(db, session_id):
-    # History's facts writer also supports a turns-only fixture without sessions.
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='sessions' AND type='table'").fetchone():
-        return None
-    session_id = "unattributed:usage" if session_id is None else session_id
-    row = db.execute("SELECT folded_through FROM sessions WHERE id=?", (session_id,)).fetchone()
-    return row[0] if row else None
-
-
-def skip_folded(db, table, row, clock="timestamp"):
-    """Leave both a retired source row and a retired existing identity untouched.
-
-    Claude's call id is global, not session-scoped: a late fork claim or clock
-    correction must not replace a protected row through a different owner.
-    The selected clock is also the fold's selection clock for this table.
-    """
-    mark = folded_mark(db, row.get("session_id"))
-    at = row.get(clock)
-    retired = mark is not None and at is not None and at < mark
-    if not retired:
-        retired = db.execute(
-            f"SELECT 1 FROM {table} r JOIN sessions s ON s.id=r.session_id "
-            f"WHERE r.id=? AND r.{clock}<s.folded_through", (row["id"],)).fetchone() is not None
-    if retired:
-        count_fold_skip(db, table)
-    return retired
-
-
-def _upsert(db, table, row, columns):
-    row = {k: v for k, v in row.items() if k in columns}
-    keys = list(row)
+def _upsert(db, table: str, row: dict, columns: dict[str, str]) -> int:
+    filtered = {k: v for k, v in row.items() if k in columns}
+    keys = list(filtered)
     changed = [k for k in keys if k != "id"]
     if not changed:
-        return db.execute(f"INSERT OR IGNORE INTO {table}(id) VALUES (?)", (row["id"],)).rowcount
-    sql = (f"INSERT INTO {table}({','.join(keys)}) VALUES ({','.join('?' for _ in keys)}) "
-           "ON CONFLICT(id) DO UPDATE SET " + ",".join(f"{k}=excluded.{k}" for k in changed) +
-           " WHERE " + " OR ".join(f"{table}.{k} IS NOT excluded.{k}" for k in changed))
-    return db.execute(sql, [row[k] for k in keys]).rowcount
+        return db.execute(f"INSERT OR IGNORE INTO {table}(id) VALUES (?)", (filtered["id"],)).rowcount
+    sql = (
+        f"INSERT INTO {table}({','.join(keys)}) VALUES ({','.join('?' for _ in keys)}) "
+        "ON CONFLICT(id) DO UPDATE SET "
+        + ",".join(f"{k}=excluded.{k}" for k in changed)
+        + " WHERE "
+        + " OR ".join(f"{table}.{k} IS NOT excluded.{k}" for k in changed)
+    )
+    return db.execute(sql, [filtered[k] for k in keys]).rowcount
 
 
 # @beacon[
 #   id=usage-db-store@upsert_call,
 #   slice_labels=opc-stores,opc-provider-billing,opc-usage-store,
 #   kind=ast,
-#   comment=The shared call-write seam preserves folded rows and normalizes missing v6 billing fields through allocator_providers; a source revisit that omits billing_account fills only the provider and never erases the billing writer's account attribution, while pre-v6 calls tables remain supported.,
+#   comment=Idempotent v7 call write seam: writes finalized/open call rows with zero schema probes and never synthesizes a default billing_account when none was recorded.,
 # ]
-def upsert_call(db, row):
-    """Write mutable call fields, filling v6 billing metadata only where the source supplies its account."""
-    if skip_folded(db, "calls", row):
-        return 0
-    if "billing_provider" in _table_columns(db, "calls"):
-        import allocator_providers
+def upsert_call(db, row: dict) -> int:
+    """Write call row into v7 calls table without synthesizing unrecorded billing accounts."""
+    data = dict(row)
+    raw_acct = data.get("billing_account")
+    if isinstance(raw_acct, str) and raw_acct.strip():
+        acct = raw_acct.strip()
+        if any(k not in data for k in ("billing_provider", "billing_account_label", "billing_account_kind")):
+            import allocator_providers
 
-        row = dict(row)
-        if "billing_account" in row:
-            if any(key not in row for key in V6_CALL_COLUMNS):
-                normalized = allocator_providers.normalize_billing_account(row.get("provider"), row["billing_account"])
-                for key, value in zip(V6_CALL_COLUMNS, normalized):
-                    row.setdefault(key, value)
-            if row["billing_account"] is not None:
-                row["billing_account"] = row["billing_account_label"]
-        elif "provider" in row and "billing_provider" not in row:
-            row["billing_provider"] = allocator_providers.normalize_billing_account(row["provider"], None)[0]
-    return _upsert(db, "calls", row, CALL_COLUMNS)
-
-
-def upsert_session(db, row):
-    row = dict(row)
-    if folded_mark(db, row["id"]) is not None:
-        # Source classifiers may supply whole-life bounds derived only from
-        # surviving source files. The fold's prefix and merged bounds are ours.
-        row = {k: v for k, v in row.items() if k not in (
-            "first_call", "last_call", "call_count", "folded_through",
-            "folded_first_call", "folded_last_call", "folded_call_count")}
-    if "native_id" not in row and row.get("id") is not None:
-        # Every writer gets the typed identity from the id itself, so a later classify pass reads is_subagent
-        # instead of scanning ids.
-        native_id, is_subagent, agent_part = decompose_session_id(row["id"], row.get("backend"))
-        row["native_id"] = native_id
-        row["is_subagent"] = is_subagent
-        if agent_part and not row.get("agent_id"):
-            row["agent_id"] = agent_part
-    return _upsert(db, "sessions", row, SESSION_COLUMNS)
+            bp, label, kind = allocator_providers.normalize_billing_account(data.get("provider"), acct)
+            data.setdefault("billing_provider", bp)
+            data.setdefault("billing_account_label", label)
+            data.setdefault("billing_account_kind", kind)
+        data["billing_account"] = data.get("billing_account_label") or acct
+    elif "billing_account" in data and raw_acct is None:
+        data.setdefault("billing_provider", data.get("provider"))
+        data.setdefault("billing_account_label", None)
+        data.setdefault("billing_account_kind", "unattributed")
+    elif "provider" in data and "billing_provider" not in data:
+        data["billing_provider"] = data["provider"]
+    return _upsert(db, "calls", data, CALL_COLUMNS)
 
 
-def upsert_refusal(db, row):
-    if skip_folded(db, "refusals", row):
-        return 0
-    return _upsert(db, "refusals", row, REFUSAL_COLUMNS)
+def upsert_session(db, row: dict) -> int:
+    """Write session metadata row directly into v7 sessions table."""
+    return _upsert(db, "sessions", dict(row), SESSION_COLUMNS)
 
 
-def update_session_bounds(db, session_id=None):
-    """Merge the fold's durable prefix with live suffix bounds, without accumulating twice."""
+def upsert_refusal(db, row: dict) -> int:
+    """Write refusal event row directly into v7 refusals table."""
+    return _upsert(db, "refusals", dict(row), REFUSAL_COLUMNS)
+
+
+def upsert_turn(db, row: dict) -> int:
+    """Write turn / Claude record-text row directly into v7 turns table."""
+    return _upsert(db, "turns", dict(row), TURN_COLUMNS)
+
+
+def upsert_tool_call(db, row: dict) -> int:
+    """Write tool call row directly into v7 tool_calls table."""
+    return _upsert(db, "tool_calls", dict(row), TOOL_CALL_COLUMNS)
+
+
+def update_session_bounds(db, session_id: str | None = None) -> None:
+    """Merge folded prefix bounds with live finalized calls without any time-mark hack."""
     suffix = " AND c.session_id=?" if session_id is not None else ""
     prefix = " AND id=?" if session_id is not None else ""
-    db.execute("""WITH pieces AS (
-        SELECT c.session_id AS id, min(c.timestamp) AS first_at,
-               max(c.timestamp) AS last_at, count(*) AS n
-        FROM calls c LEFT JOIN sessions s ON s.id=c.session_id
-        WHERE (s.folded_through IS NULL OR c.timestamp>=s.folded_through)""" + suffix + """
-        GROUP BY c.session_id
-        UNION ALL
-        SELECT id,folded_first_call,folded_last_call,folded_call_count
-        FROM sessions WHERE folded_call_count>0""" + prefix + """
-    ), bounds AS (
-        SELECT id,min(first_at) AS first_at,max(last_at) AS last_at,sum(n) AS n
-        FROM pieces GROUP BY id
-    ) UPDATE sessions SET
-        first_call=(SELECT first_at FROM bounds WHERE bounds.id=sessions.id),
-        last_call=(SELECT last_at FROM bounds WHERE bounds.id=sessions.id),
-        call_count=(SELECT n FROM bounds WHERE bounds.id=sessions.id)
-        WHERE id IN (SELECT id FROM bounds)""", (session_id, session_id) if session_id is not None else ())
+    db.execute(
+        """WITH pieces AS (
+            SELECT c.session_id AS id, min(c.timestamp) AS first_at,
+                   max(c.timestamp) AS last_at, count(*) AS n
+            FROM calls c
+            WHERE c.is_final=1""" + suffix + """
+            GROUP BY c.session_id
+            UNION ALL
+            SELECT id, folded_first_call, folded_last_call, folded_call_count
+            FROM sessions WHERE folded_call_count>0""" + prefix + """
+        ), bounds AS (
+            SELECT id, min(first_at) AS first_at, max(last_at) AS last_at, sum(n) AS n
+            FROM pieces GROUP BY id
+        ) UPDATE sessions SET
+            first_call=(SELECT first_at FROM bounds WHERE bounds.id=sessions.id),
+            last_call=(SELECT last_at FROM bounds WHERE bounds.id=sessions.id),
+            call_count=(SELECT n FROM bounds WHERE bounds.id=sessions.id)
+          WHERE id IN (SELECT id FROM bounds)""",
+        (session_id, session_id) if session_id is not None else (),
+    )

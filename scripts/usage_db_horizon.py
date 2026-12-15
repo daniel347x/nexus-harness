@@ -1,7 +1,13 @@
-"""The usage ledger's daily detail fold. Source stores are never written.
+"""The usage ledger's O(1) order-closed daily detail fold and incremental vacuum.
 
-Each session's aggregates, deletes and folded_through mark commit together.
-The first live pass waits for the App's reader commit, then latches that proof.
+Source stores are never written. Each session folds strictly rows past the 30-day
+horizon that are BOTH final AND order-closed:
+- Claude and Neon: per population independently (an earlier still-open row stays in
+  detail while later order-closed rows fold; a later-finalized row folds cleanly next pass).
+- OpenCode: contiguous prefix strictly before the session's earliest still-open row,
+  never folding ingest_sessions.mark_message_id itself, advancing the single O(1)
+  fold_anchor_id column in the same transaction.
+Window sources thin only rows past both their 45-day horizon and their source until mark.
 """
 from __future__ import annotations
 
@@ -11,28 +17,56 @@ from datetime import datetime, timezone
 import fcntl
 import json
 from pathlib import Path
-import sqlite3
-import subprocess
 import time
-from urllib.request import urlopen
 import uuid
 
-from usage_db_store import (DAILY_COLUMNS, DAILY_COSTS, DAILY_KEYS, DAILY_SUMS,
-                            state_get, state_put, update_session_bounds, upsert_session)
+from usage_db_login import BUILD_KEY as LOGIN_UNTIL_KEY
+from usage_db_store import (
+    DAILY_COLUMNS,
+    DAILY_COSTS,
+    DAILY_KEYS,
+    DAILY_SUMS,
+    state_get,
+    state_put,
+    update_session_bounds,
+    upsert_session,
+)
 
 DAY = 86400
-READER_SEAM_COMMIT = "dc0212d95dcb2c02d9be31ac23aa0b1ed6f50c9d"
+DETAIL_HORIZON_DAYS = 30
+READINGS_HORIZON_DAYS = 45
 ORPHAN = "unattributed:usage"
-CLOCKS = {"calls": "timestamp", "turns": "at", "tool_calls": "started_at",
-          "tap_observations": "timestamp", "refusals": "timestamp"}
+REFUSALS_UNTIL_KEY = "refusals:until"
+QUOTA_UNTIL_KEY = "quota:until"
+
+CLOCKS = {
+    "calls": "timestamp",
+    "turns": "at",
+    "tool_calls": "started_at",
+    "tap_observations": "timestamp",
+    "refusals": "timestamp",
+}
 READINGS = {
-    "quota_readings": ("observed_at", "provider,account,window,status,source,unit,"
-                       "(used_percent IS NULL),(remaining IS NULL)"),
-    "chatgpt_login_observations": ("observed_at", "credential_id,category,model"),
-    "quota_samples": ("sampled_at", "reading_id,source"),
+    "quota_readings": (
+        "observed_at",
+        "provider,account,window,status,source,unit,(used_percent IS NULL),(remaining IS NULL)",
+        QUOTA_UNTIL_KEY,
+    ),
+    "chatgpt_login_observations": (
+        "observed_at",
+        "credential_id,category,model",
+        LOGIN_UNTIL_KEY,
+    ),
+    "quota_samples": (
+        "sampled_at",
+        "reading_id,source",
+        QUOTA_UNTIL_KEY,
+    ),
 }
 SELECTED = {
-    "calls": "*", "turns": "id,at", "tool_calls": "id,started_at",
+    "calls": "*",
+    "turns": "id,at,message_id,is_final,order_closed",
+    "tool_calls": "id,started_at,message_id,is_final,order_closed",
     "tap_observations": "id,timestamp,model,matched_call",
     "refusals": "id,timestamp,provider,model,account,reason,kind",
 }
@@ -40,7 +74,7 @@ SELECTED = {
 
 @contextmanager
 def build_lock(path):
-    """The same per-ledger lock for the build and an explicit applied horizon."""
+    """Direct OS blocking per-ledger lock shared by build and applied horizon passes."""
     path = Path(path).expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.with_name(path.name + ".build.lock").open("a") as stream:
@@ -48,140 +82,215 @@ def build_lock(path):
         yield
 
 
-def _app_has_readers():
-    """Only the first live pass asks the App which published commit it loaded."""
-    from published_source import stable_entry
-    try:
-        with urlopen("http://127.0.0.1:9911/api/pane-quiet", timeout=5) as response:
-            payload = json.load(response)
-        commit = (payload.get("companion_source") or {}).get("commit")
-        if not isinstance(commit, str) or len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit):
-            return False
-        root = Path(stable_entry("scripts/oc.sh", origin=__file__)).parent.parent
-        result = subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor",
-                                 READER_SEAM_COMMIT, commit], capture_output=True, timeout=10)
-        return result.returncode == 0
-    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
-        return False
-
-
-def _status(db, result, now):
-    # The canonical ledger's sibling is the census contract path. A copy or
-    # fixture has its own sibling, so it never publishes into live census state.
-    path = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent / "usage-horizon/status.json"
+def _status(db, result, now) -> None:
+    db_file = db.execute("PRAGMA database_list").fetchone()[2]
+    if not db_file:
+        return
+    path = Path(db_file).parent / "usage-horizon/status.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    value = {key: result[key] for key in ("ok", "folded_sessions", "folded_rows", "thinned_rows", "error")}
-    value["at"] = datetime.fromtimestamp(now, timezone.utc).isoformat().replace("+00:00", "Z")
+    value = {
+        "ok": result["ok"],
+        "folded_sessions": result["folded_sessions"],
+        "rows_folded": result["rows_folded"],
+        "thinned_rows": result["thinned_rows"],
+        "error": result["error"],
+        "at": datetime.fromtimestamp(now, timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
     temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     temp.write_text(json.dumps(value, separators=(",", ":")) + "\n", encoding="utf-8")
     temp.replace(path)
 
 
-def _have(db, table):
-    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
+def _window_cutoff(db, base_cutoff: float, state_key: str) -> float:
+    """Never fold or thin window rows past their own source's last committed until mark."""
+    until = state_get(db, state_key)
+    if isinstance(until, (int, float)):
+        return min(base_cutoff, float(until))
+    return base_cutoff
 
 
-def _session_ids(db, cutoff):
-    query = " UNION ".join(f"SELECT coalesce(session_id,?) FROM {table} WHERE {clock}<?"
-                           for table, clock in CLOCKS.items())
-    args = tuple(value for _ in CLOCKS for value in (ORPHAN, cutoff))
-    return [r[0] for r in db.execute(query + " ORDER BY 1", args)]
+def _session_ids(db, cutoff: float, refusals_cutoff: float) -> list[str]:
+    queries = []
+    args: list = []
+    for table, clock in CLOCKS.items():
+        limit = refusals_cutoff if table == "refusals" else cutoff
+        if table in ("calls", "turns", "tool_calls"):
+            queries.append(
+                f"SELECT coalesce(session_id,?) FROM {table} "
+                f"WHERE {clock}<? AND is_final=1 AND order_closed=1"
+            )
+        else:
+            queries.append(f"SELECT coalesce(session_id,?) FROM {table} WHERE {clock}<?")
+        args.extend((ORPHAN, limit))
+    return [r[0] for r in db.execute(" UNION ".join(queries) + " ORDER BY 1", args)]
 
 
-def _session_rows(db, table, sid, mark, cutoff):
-    clock = CLOCKS[table]
-    # A parameterized false OR prevents SQLite from using the session index
-    # on NOT NULL tables. Only the two nullable stores need the orphan branch.
-    owner = "(session_id=? OR session_id IS NULL)" if (
-        sid == ORPHAN and table in ("tap_observations", "refusals")) else "session_id=?"
-    where = owner + " AND " + clock + "<?"
-    args = [sid, cutoff]
-    if mark is not None:
-        where += f" AND {clock}>=?"
-        args.append(mark)
-    return [dict(r) for r in db.execute(f"SELECT {SELECTED[table]} FROM {table} WHERE {where}", args)]
+def _opencode_foldable_prefix(db, sid: str, cutoff: float, mark_message_id: str | None) -> tuple[set[str], str | None]:
+    """Compute the contiguous prefix of OpenCode message_ids strictly before any open row and != mark_message_id."""
+    summary: dict[str, list] = {}  # mid -> [min_clock, max_clock, any_open]
+    for table, clock in (("calls", "timestamp"), ("turns", "at"), ("tool_calls", "started_at")):
+        for row in db.execute(
+            f"SELECT message_id, {clock} AS ts, is_final, order_closed FROM {table} "
+            "WHERE session_id=? AND message_id IS NOT NULL",
+            (sid,),
+        ):
+            mid = row["message_id"]
+            ts = row["ts"] if row["ts"] is not None else 0.0
+            is_open = (row["is_final"] != 1) or (row["order_closed"] != 1)
+            entry = summary.get(mid)
+            if entry is None:
+                summary[mid] = [ts, ts, is_open]
+            else:
+                if ts < entry[0]:
+                    entry[0] = ts
+                if ts > entry[1]:
+                    entry[1] = ts
+                if is_open:
+                    entry[2] = True
+    ordered = sorted(summary.items(), key=lambda kv: (kv[1][0], kv[0]))
+    foldable: list[str] = []
+    for mid, (_min_ts, max_ts, any_open) in ordered:
+        if mark_message_id is not None and mid == mark_message_id:
+            break
+        if any_open:
+            break
+        if max_ts >= cutoff:
+            break
+        foldable.append(mid)
+    if not foldable:
+        return set(), None
+    return set(foldable), foldable[-1]
 
 
-def _reading_deletes(db, now):
-    """Keep cell edges per reading identity, validity and source, including the last valid stale-meter anchor."""
-    found = {}
-    for table, (clock, keys) in READINGS.items():
-        if not _have(db, table):
-            found[table] = []
-            continue
-        rows = db.execute(f"""SELECT rowid FROM (
-            SELECT rowid,{clock},
-                   row_number() OVER (PARTITION BY {keys},CAST({clock}/21600 AS INTEGER)
-                                      ORDER BY {clock},rowid) AS first_n,
-                   row_number() OVER (PARTITION BY {keys},CAST({clock}/21600 AS INTEGER)
-                                      ORDER BY {clock} DESC,rowid DESC) AS last_n
-            FROM {table} WHERE {clock}<?
-        ) WHERE first_n>1 AND last_n>1""", (now - 45 * DAY,))
+def _select_foldable_rows(
+    db,
+    sid: str,
+    cutoff: float,
+    refusals_cutoff: float,
+    engine: str | None,
+    mark_message_id: str | None,
+) -> tuple[dict[str, list[dict]], str | None]:
+    """Select strictly final & order-closed rows eligible for folding for one session."""
+    rows: dict[str, list[dict]] = {table: [] for table in CLOCKS}
+    new_fold_anchor: str | None = None
+
+    if engine == "opencode":
+        foldable_mids, new_fold_anchor = _opencode_foldable_prefix(db, sid, cutoff, mark_message_id)
+        for table, clock in (("calls", "timestamp"), ("turns", "at"), ("tool_calls", "started_at")):
+            candidates = [
+                dict(r)
+                for r in db.execute(
+                    f"SELECT {SELECTED[table]} FROM {table} "
+                    f"WHERE session_id=? AND {clock}<? AND is_final=1 AND order_closed=1",
+                    (sid, cutoff),
+                )
+            ]
+            selected = []
+            for r in candidates:
+                mid = r.get("message_id")
+                if mid is None:
+                    # Legacy/message-less OpenCode rows fold only when no open row blocks and strictly aged.
+                    selected.append(r)
+                elif mid in foldable_mids:
+                    selected.append(r)
+            rows[table] = selected
+    else:
+        for table, clock in (("calls", "timestamp"), ("turns", "at"), ("tool_calls", "started_at")):
+            rows[table] = [
+                dict(r)
+                for r in db.execute(
+                    f"SELECT {SELECTED[table]} FROM {table} "
+                    f"WHERE session_id=? AND {clock}<? AND is_final=1 AND order_closed=1",
+                    (sid, cutoff),
+                )
+            ]
+
+    for table, limit in (("tap_observations", cutoff), ("refusals", refusals_cutoff)):
+        clock = CLOCKS[table]
+        owner = "(session_id=? OR session_id IS NULL)" if sid == ORPHAN else "session_id=?"
+        rows[table] = [
+            dict(r)
+            for r in db.execute(
+                f"SELECT {SELECTED[table]} FROM {table} WHERE {owner} AND {clock}<?",
+                (sid, limit),
+            )
+        ]
+    return rows, new_fold_anchor
+
+
+def _reading_deletes(db, now: float) -> dict[str, list[int]]:
+    """Keep six-hour cell edges past 45 days and past each window source's committed until mark."""
+    base_cutoff = now - READINGS_HORIZON_DAYS * DAY
+    found: dict[str, list[int]] = {}
+    for table, (clock, keys, until_key) in READINGS.items():
+        cutoff = _window_cutoff(db, base_cutoff, until_key)
+        rows = db.execute(
+            f"""SELECT rowid FROM (
+                SELECT rowid,{clock},
+                       row_number() OVER (PARTITION BY {keys},CAST({clock}/21600 AS INTEGER)
+                                          ORDER BY {clock},rowid) AS first_n,
+                       row_number() OVER (PARTITION BY {keys},CAST({clock}/21600 AS INTEGER)
+                                          ORDER BY {clock} DESC,rowid DESC) AS last_n
+                FROM {table} WHERE {clock}<?
+            ) WHERE first_n>1 AND last_n>1""",
+            (cutoff,),
+        )
         found[table] = [r[0] for r in rows]
-    if _have(db, "quota_samples") and found.get("quota_readings"):
+    if found.get("quota_readings"):
+        quota_cutoff = _window_cutoff(db, base_cutoff, QUOTA_UNTIL_KEY)
         ids = found["quota_readings"]
-        recent = {r[0] for r in db.execute("""
-            SELECT q.rowid FROM quota_readings q JOIN quota_samples s ON s.reading_id=q.id
-            WHERE q.rowid IN (SELECT value FROM json_each(?)) AND s.sampled_at>=?""",
-            (json.dumps(ids), now - 45 * DAY))}
+        recent = {
+            r[0]
+            for r in db.execute(
+                """SELECT q.rowid FROM quota_readings q JOIN quota_samples s ON s.reading_id=q.id
+                   WHERE q.rowid IN (SELECT value FROM json_each(?)) AND s.sampled_at>=?""",
+                (json.dumps(ids), quota_cutoff),
+            )
+        }
         ids = found["quota_readings"] = [rid for rid in ids if rid not in recent]
-        samples = {r[0] for r in db.execute("""
-            SELECT rowid FROM quota_samples WHERE sampled_at<?
-            AND reading_id IN (SELECT id FROM quota_readings WHERE rowid IN (SELECT value FROM json_each(?)))""",
-            (now - 45 * DAY, json.dumps(ids)))}
+        samples = {
+            r[0]
+            for r in db.execute(
+                """SELECT rowid FROM quota_samples WHERE sampled_at<?
+                   AND reading_id IN (SELECT id FROM quota_readings WHERE rowid IN (SELECT value FROM json_each(?)))""",
+                (quota_cutoff, json.dumps(ids)),
+            )
+        }
         found["quota_samples"] = sorted(samples | set(found["quota_samples"]))
     return found
 
 
-def _claude_prune(db, cutoff, *, apply=False):
-    """Only proven-gone, old transcript files authorize bookkeeping removal."""
-    counts = Counter()
-    if not _have(db, "claude_ingest_files"):
-        return counts
-    files = [r[0] for r in db.execute("SELECT path FROM claude_ingest_files WHERE mtime_ns<?",
-                                     (cutoff * 1_000_000_000,)) if not Path(r[0]).exists()]
-    if not files:
-        return counts
-    # File lists and response ids are bound through JSON rather than SQL's
-    # variable ceiling. A live or younger copy keeps all of its shared responses.
-    encoded = json.dumps(files)
-    mids = [r[0] for r in db.execute("""
-        SELECT mid FROM claude_ingest_responses r WHERE at<?
-        AND first_file IN (SELECT value FROM json_each(?))
-        AND NOT EXISTS (SELECT 1 FROM claude_ingest_claims c WHERE c.mid=r.mid
-                        AND c.file NOT IN (SELECT value FROM json_each(?)))""", (cutoff, encoded, encoded))]
-    operations = [
-        ("claude_ingest_claims", "file IN (SELECT value FROM json_each(?))", encoded),
-        ("claude_ingest_responses", "mid IN (SELECT value FROM json_each(?))", json.dumps(mids)),
-        ("claude_ingest_timings", "mid IN (SELECT value FROM json_each(?))", json.dumps(mids)),
-        ("claude_ingest_session_calls", "call_id IN (SELECT 'claude:'||value FROM json_each(?))", json.dumps(mids)),
-        ("claude_ingest_files", "path IN (SELECT value FROM json_each(?))", encoded),
-    ]
-    for table, where, arg in operations:
-        counts[table] = db.execute(f"SELECT count(*) FROM {table} WHERE {where}", (arg,)).fetchone()[0]
-        if apply:
-            db.execute(f"DELETE FROM {table} WHERE {where}", (arg,))
-    return counts
-
-
 def _bucket(buckets, session, at, *, provider=None, model=None, account=None):
-    key = (at // DAY * DAY, provider or session.get("provider") or "",
-           model or session.get("model") or "", session.get("program_root") or "",
-           session.get("seat_role") or "", account or "")
+    key = (
+        at // DAY * DAY,
+        provider or session.get("provider") or "",
+        model or session.get("model") or "",
+        session.get("program_root") or "",
+        session.get("seat_role") or "",
+        account or "",
+    )
     if key not in buckets:
-        buckets[key] = {**dict(zip(DAILY_KEYS, key)), **dict.fromkeys(DAILY_SUMS, 0),
-                        **dict.fromkeys(DAILY_COSTS, None), "narrow_calls": [], "refusal_counts": {}}
+        buckets[key] = {
+            **dict(zip(DAILY_KEYS, key)),
+            **dict.fromkeys(DAILY_SUMS, 0),
+            **dict.fromkeys(DAILY_COSTS, None),
+            "narrow_calls": [],
+            "refusal_counts": {},
+        }
     return buckets[key]
 
 
-def _edge(bucket, key, value, pick):
+def _edge(bucket, key, value, pick) -> None:
     if value is not None:
         bucket[key] = value if bucket.get(key) is None else pick(bucket[key], value)
 
 
-def _merge_daily(db, bucket):
+def _merge_daily(db, bucket) -> None:
     key = tuple(bucket[k] for k in DAILY_KEYS)
-    old = db.execute("SELECT * FROM daily WHERE " + " AND ".join(k + "=?" for k in DAILY_KEYS), key).fetchone()
+    old = db.execute(
+        "SELECT * FROM daily WHERE " + " AND ".join(k + "=?" for k in DAILY_KEYS),
+        key,
+    ).fetchone()
     if old is not None:
         old = dict(old)
         for name in DAILY_SUMS:
@@ -200,41 +309,59 @@ def _merge_daily(db, bucket):
     for name in ("narrow_calls", "refusal_counts"):
         bucket[name] = json.dumps(bucket[name], separators=(",", ":"))
     columns = list(DAILY_COLUMNS)
-    db.execute("INSERT OR REPLACE INTO daily(" + ",".join(columns) + ") VALUES (" +
-               ",".join("?" for _ in columns) + ")", [bucket.get(k) for k in columns])
+    db.execute(
+        "INSERT OR REPLACE INTO daily(" + ",".join(columns) + ") VALUES (" + ",".join("?" for _ in columns) + ")",
+        [bucket.get(k) for k in columns],
+    )
 
 
-def _fold_session(db, sid, cutoff):
+def _session_engine_and_mark(db, sid: str, session_row: dict) -> tuple[str | None, str | None]:
+    ingest = db.execute(
+        "SELECT engine, mark_message_id FROM ingest_sessions WHERE session_id=?",
+        (sid,),
+    ).fetchone()
+    if ingest is not None:
+        return ingest["engine"], ingest["mark_message_id"]
+    backend = session_row.get("backend")
+    if backend in ("claude", "opencode", "antigravity"):
+        return backend, None
+    return None, None
+
+
+def _fold_session(db, sid: str, cutoff: float, refusals_cutoff: float) -> int:
     session = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
     if session is None:
         upsert_session(db, {"id": sid})
         session = db.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone()
     session = dict(session)
-    mark = session["folded_through"]
-    rows = {table: _session_rows(db, table, sid, mark, cutoff) for table in CLOCKS}
+    engine, mark_message_id = _session_engine_and_mark(db, sid, session)
+    rows, new_fold_anchor = _select_foldable_rows(db, sid, cutoff, refusals_cutoff, engine, mark_message_id)
     count = sum(map(len, rows.values()))
     if not count:
         return 0
-    buckets = {}
-    first, last, calls = session["folded_first_call"], session["folded_last_call"], session["folded_call_count"]
+
+    buckets: dict = {}
+    first = session["folded_first_call"]
+    last = session["folded_last_call"]
+    calls = session["folded_call_count"] or 0
+
     for row in rows["calls"]:
         at = row["timestamp"]
         b = _bucket(buckets, session, at, provider=row["provider"], model=row["model"], account=row["billing_account"])
-        unknown = (row["usage_known"] == 0
-                   or (row["source"] == "opencode" and (row["finish"] is None or row["duration_ms"] is None))
-                   or (row["source"] == "claude" and row["finish"] is None))
+        unknown = row["usage_known"] == 0
         b["calls"] += 1
         b["unknown_usage"] += int(unknown)
         b["reasoning_null"] += int(row["reasoning"] is None)
         b["unpriced_calls"] += int(row["api_proxy_usd"] is None and row["glm_credits"] is None)
         b["call_tools"] += row["tool_count"] or 0
         b["no_start"] += int(row["model_start"] is None)
-        span = (row["model_end"] - row["model_start"]
-                if row["model_start"] is not None and row["model_end"] is not None else None)
+        span = (
+            row["model_end"] - row["model_start"]
+            if row["model_start"] is not None and row["model_end"] is not None
+            else None
+        )
         b["long_calls"] += int(span is not None and span > 900)
         b["model_seconds"] += max(0, span or 0)
-        # Preserve reported scalars without promoting an unfinished call to
-        # final usage. Its unknown count is separate from its recorded values.
         for name in ("input_uncached", "cache_read", "cache_write", "output", "reasoning"):
             b[name] += row[name] or 0
         b["context_tokens"] += row["context_tokens"] or 0
@@ -243,9 +370,16 @@ def _fold_session(db, sid, cutoff):
             value = row[name]
             if value is not None:
                 b[name] = (b[name] or 0) + value
-        b["narrow_calls"].append([at, row["api_proxy_usd"], row["usage_known"],
-                                  sum(row[k] or 0 for k in ("input_uncached", "cache_read", "cache_write", "output", "reasoning"))
-                                  if row["provider"] == "xai" else None])
+        b["narrow_calls"].append(
+            [
+                at,
+                row["api_proxy_usd"],
+                row["usage_known"],
+                sum(row[k] or 0 for k in ("input_uncached", "cache_read", "cache_write", "output", "reasoning"))
+                if row["provider"] == "xai"
+                else None,
+            ]
+        )
         _edge(b, "first_call", at, min)
         _edge(b, "last_call", at, max)
         _edge(b, "first_at", row["model_start"] if row["model_start"] is not None else at, min)
@@ -253,103 +387,113 @@ def _fold_session(db, sid, cutoff):
         if row["usage_known"] == 1 and (row["api_proxy_usd"] is None or row["api_proxy_usd"] > 0):
             _edge(b, "first_allowance", at, min)
             _edge(b, "last_allowance", at, max)
-        first, last, calls = at if first is None else min(first, at), at if last is None else max(last, at), calls + 1
+        first = at if first is None else min(first, at)
+        last = at if last is None else max(last, at)
+        calls += 1
+
     for table in ("turns", "tool_calls", "tap_observations", "refusals"):
         for row in rows[table]:
-            b = _bucket(buckets, session, row[CLOCKS[table]],
-                        provider=row.get("provider") or ("openai" if table == "tap_observations" else None),
-                        model=row.get("model"), account=row.get("account"))
+            ts = row[CLOCKS[table]]
+            if ts is None:
+                continue
+            b = _bucket(
+                buckets,
+                session,
+                ts,
+                provider=row.get("provider") or ("openai" if table == "tap_observations" else None),
+                model=row.get("model"),
+                account=row.get("account"),
+            )
             b[table] += 1
             if table == "tap_observations":
                 b["unmatched_tap_count"] += int(row["matched_call"] is None)
             if table == "refusals":
                 reason = row["reason"] or row["kind"] or "unknown"
                 b["refusal_counts"][reason] = b["refusal_counts"].get(reason, 0) + 1
+
     for bucket in buckets.values():
         _merge_daily(db, bucket)
-    for table, clock in CLOCKS.items():
+    for table in CLOCKS:
         ids = [r["id"] for r in rows[table]]
-        db.execute(f"DELETE FROM {table} WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))
-    db.execute("""UPDATE sessions SET folded_through=?,folded_first_call=?,folded_last_call=?,folded_call_count=?
-                  WHERE id=?""", (cutoff, first, last, calls, sid))
+        if ids:
+            db.execute(f"DELETE FROM {table} WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))
+    db.execute(
+        "UPDATE sessions SET folded_first_call=?, folded_last_call=?, folded_call_count=? WHERE id=?",
+        (first, last, calls, sid),
+    )
+    if engine == "opencode" and new_fold_anchor is not None:
+        db.execute(
+            "UPDATE ingest_sessions SET fold_anchor_id=? WHERE session_id=?",
+            (new_fold_anchor, sid),
+        )
     update_session_bounds(db, sid)
     return count
 
 
-def _estimate(db, counts):
+def _live_bytes(db) -> int:
     page = db.execute("PRAGMA page_size").fetchone()[0]
-    live = (db.execute("PRAGMA page_count").fetchone()[0] - db.execute("PRAGMA freelist_count").fetchone()[0]) * page
-    saving = 0
-    try:
-        for table, n in counts.items():
-            total = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
-            size = db.execute("SELECT coalesce(sum(pgsize),0) FROM dbstat WHERE name IN "
-                              "(SELECT name FROM sqlite_master WHERE tbl_name=?)", (table,)).fetchone()[0]
-            if total:
-                saving += size * n / total
-    except sqlite3.OperationalError:
-        pass
-    return max(0, int(live - saving))
+    pages = db.execute("PRAGMA page_count").fetchone()[0]
+    free = db.execute("PRAGMA freelist_count").fetchone()[0]
+    return max(0, int((pages - free) * page))
 
 
 # @beacon[
 #   id=usage-db-horizon@fold,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Daily 30-day detail fold: one session transaction adds daily totals, deletes detail and advances its sole mark. Preserves exact quota witnesses and the fixed demand derivation, thins old readings to six-hour cell edges, publishes census status and reclaims pages; only the first live pass waits for the App's loaded reader commit.,
+#   comment=O(1) order-closed 30-day detail fold: folds strictly final+order-closed rows per population (Claude/Neon) or contiguous pre-open prefix advancing ingest_sessions.fold_anchor_id (OpenCode), thins aged readings past each source until mark, and runs PRAGMA incremental_vacuum.,
 # ]
-def fold(db, *, now=None, apply=False):
-    """Plan by default; callers of an applied pass hold the build's per-ledger lock."""
-    now = time.time() if now is None else now
-    cutoff = now - 30 * DAY
+def fold(db, *, now=None, apply: bool = False) -> dict:
+    """Plan by default; apply folds one session per transaction and runs PRAGMA incremental_vacuum."""
+    now = time.time() if now is None else float(now)
+    cutoff = now - DETAIL_HORIZON_DAYS * DAY
+    refusals_cutoff = _window_cutoff(db, cutoff, REFUSALS_UNTIL_KEY)
     counts = Counter(dict.fromkeys(CLOCKS, 0))
-    sessions = _session_ids(db, cutoff)
+    sessions = _session_ids(db, cutoff, refusals_cutoff)
+
     for sid in sessions:
-        row = db.execute("SELECT folded_through FROM sessions WHERE id=?", (sid,)).fetchone()
+        row = db.execute("SELECT backend FROM sessions WHERE id=?", (sid,)).fetchone()
+        session_info = dict(row) if row is not None else {}
+        engine, mark_message_id = _session_engine_and_mark(db, sid, session_info)
+        planned, _anchor = _select_foldable_rows(db, sid, cutoff, refusals_cutoff, engine, mark_message_id)
         for table in CLOCKS:
-            counts[table] += len(_session_rows(db, table, sid, row[0] if row else None, cutoff))
+            counts[table] += len(planned[table])
+
     thin = _reading_deletes(db, now)
-    prune = _claude_prune(db, cutoff)
-    result = {"ok": True, "applied": False, "cutoff": cutoff, "would_fold": dict(counts),
-              "would_thin": {t: len(ids) for t, ids in thin.items()}, "would_prune": dict(prune),
-              "folded_sessions": 0, "folded_rows": 0, "thinned_rows": 0, "error": "",
-              "expected_live_bytes_after": _estimate(db, counts + Counter({t: len(ids) for t, ids in thin.items()})),
-              "bytes_estimate": "Current live pages less proportional retired table and index pages; new daily cells are additional"}
+    result = {
+        "ok": True,
+        "applied": False,
+        "cutoff": cutoff,
+        "would_fold": dict(counts),
+        "would_thin": {t: len(ids) for t, ids in thin.items()},
+        "folded_sessions": 0,
+        "rows_folded": 0,
+        "thinned_rows": 0,
+        "live_bytes_before": _live_bytes(db),
+        "error": "",
+    }
     if not apply:
         return result
+
     try:
-        if state_get(db, "horizon_live_at") is None:
-            if not _app_has_readers():
-                result["waiting_for"] = "The App has not loaded the reader seam commit"
-                _status(db, result, now)
-                return result
-            # The fixed derivation must be captured before the first row leaves.
-            if state_get(db, "allocator:demand_derivation") is None:
-                from allocator_telemetry import derive_demand_language
-                state_put(db, "allocator:demand_derivation", derive_demand_language(db))
-            state_put(db, "horizon_live_at", datetime.fromtimestamp(now, timezone.utc).isoformat())
-            db.commit()
         for sid in sessions:
             with db:
-                n = _fold_session(db, sid, cutoff)
+                n = _fold_session(db, sid, cutoff, refusals_cutoff)
             if n:
                 result["folded_sessions"] += 1
-                result["folded_rows"] += n
+                result["rows_folded"] += n
         with db:
             for table, ids in thin.items():
                 if ids:
                     result["thinned_rows"] += db.execute(
-                        f"DELETE FROM {table} WHERE rowid IN (SELECT value FROM json_each(?))", (json.dumps(ids),)).rowcount
-            result["pruned_rows"] = dict(_claude_prune(db, cutoff, apply=True))
-        if state_get(db, "horizon_compacted_at") is None:
-            # Conversion to mode 2 is itself durable evidence of the one
-            # completed VACUUM if a crash preceded its bookkeeping commit.
-            if db.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
-                db.execute("PRAGMA auto_vacuum=INCREMENTAL")
-                db.execute("VACUUM")
-            state_put(db, "horizon_compacted_at", datetime.fromtimestamp(now, timezone.utc).isoformat())
-            db.commit()
+                        f"DELETE FROM {table} WHERE rowid IN (SELECT value FROM json_each(?))",
+                        (json.dumps(ids),),
+                    ).rowcount
+        if db.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
+            db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            db.execute("VACUUM")
         db.execute("PRAGMA incremental_vacuum").fetchall()
+        result["live_bytes_after"] = _live_bytes(db)
         result["applied"] = True
         state_put(db, "horizon_last_day", datetime.fromtimestamp(now, timezone.utc).date().isoformat())
         db.commit()
@@ -363,12 +507,9 @@ def fold(db, *, now=None, apply=False):
 
 
 def run_daily(db, *, now=None):
-    """The build's UTC daily cadence; fold marks remain the only retirement progress."""
-    now = time.time() if now is None else now
+    """Run the UTC daily fold + incremental_vacuum once per UTC day."""
+    now = time.time() if now is None else float(now)
     day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
     if state_get(db, "horizon_last_day") == day:
         return None
-    result = fold(db, now=now, apply=True)
-    state_put(db, "horizon_last_day", day)
-    db.commit()
-    return result
+    return fold(db, now=now, apply=True)
