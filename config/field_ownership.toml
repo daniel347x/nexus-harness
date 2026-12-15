@@ -8,8 +8,15 @@
 # blocking C7 hold routed to Units 3 and 9 (never a cut) because its current
 # entrypoints spawn claude_host.py serve and claude -p inside its own cgroup.
 
-extension_fillers = []
-message_key_families = []
+[[extension_fillers]]
+piece = "F5"
+factory = "engine.supervision.hooks:build_f5_fillers"
+interfaces = ["X1", "X2", "X3", "X5", "X6", "X13", "X19", "X20"]
+store_modules = ["supervision"]
+
+[[message_key_families]]
+piece = "F5"
+prefixes = ["deadline:", "base-gone:"]
 
 [[non_session_actors]]
 id = "job:oc-boom"
@@ -84,6 +91,12 @@ kind = "job"
 unit = "oc-infra-watch.service"
 acts = ["own_failure", "notice"]
 
+[[non_session_actors]]
+id = "job:oc-phone-links"
+kind = "job"
+unit = "oc-phone-links.service"
+acts = ["own_failure"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
@@ -91,6 +104,12 @@ manager = "system"
 class = "timer_job"
 timer = "oc-optimizer.timer"
 halt_class = "pause"
+
+[[units]]
+unit = "oc-phone-links.service"
+owner_unit = "unit9"
+manager = "system"
+class = "continuous_service"
 
 [[fields]]
 block = "engine.optimizer.optimizer_passes"
@@ -1113,3 +1132,230 @@ table = "sessions"
 column = "pool_read"
 owner_script = "F3 X1(phase='record')"
 moment = "at session start or resume inside sessions.start or next_generation state transaction recording pool-read evidence alongside pool (nullable, zero SQL default)"
+
+# ------------------------------------------------------------------------------
+# F5 supervision managed field ownership rows (Unit 4 4c-f5, Design §3.15).
+# 24 static plane = "managed" rows (6 session_supervision + 3 recovered_generations + 15 unit_notices).
+# ------------------------------------------------------------------------------
+
+# --- session_supervision (6 rows) ---
+
+[[fields]]
+block = "engine.supervision.session_supervision"
+field = "session"
+plane = "managed"
+table = "session_supervision"
+column = "session"
+owner_script = "engine.supervision.hooks; engine.supervision.deadlines"
+moment = "at session birth (X1) or first supervision act inside Store.write(('state', 'supervision'))"
+
+[[fields]]
+block = "engine.supervision.session_supervision"
+field = "deadline_n"
+plane = "managed"
+table = "session_supervision"
+column = "deadline_n"
+owner_script = "engine.supervision.deadlines.Deadlines.issue"
+moment = "0 at row creation; incremented monotonically at every issued work deadline inside Store.write(('state', 'supervision'))"
+
+[[fields]]
+block = "engine.supervision.session_supervision"
+field = "deadline_id"
+plane = "managed"
+table = "session_supervision"
+column = "deadline_id"
+owner_script = "engine.supervision.deadlines.Deadlines.issue"
+moment = "NULL when deadline_n = 0; set to the issued messages.id at every Deadlines.issue inside Store.write(('state', 'supervision'))"
+
+[[fields]]
+block = "engine.supervision.session_supervision"
+field = "base_gone_id"
+plane = "managed"
+table = "session_supervision"
+column = "base_gone_id"
+owner_script = "engine.supervision.deadlines.Deadlines.issue_base_gone"
+moment = "set to the issued base-gone messages.id on Claude role='base' birth or resume inside Store.write(('state', 'supervision'))"
+
+[[fields]]
+block = "engine.supervision.session_supervision"
+field = "auto_resume_on_mail"
+plane = "managed"
+table = "session_supervision"
+column = "auto_resume_on_mail"
+owner_script = "engine.supervision.hooks.x1_start_or_resume"
+moment = "at session birth from explicit start_args or Desk D-711/M-208 default, or on explicit resume flag (NULL means not recorded)"
+
+[[fields]]
+block = "engine.supervision.session_supervision"
+field = "last_checkin_at"
+plane = "managed"
+table = "session_supervision"
+column = "last_checkin_at"
+owner_script = "engine.supervision.deadlines.Deadlines.checkin"
+moment = "solely written by oc.sh checkin in its own deadline renewal transaction; never written by X1/X2/X3/X5/X6"
+
+# --- recovered_generations (3 rows) ---
+
+[[fields]]
+block = "engine.supervision.recovered_generations"
+field = "session"
+plane = "managed"
+table = "recovered_generations"
+column = "session"
+owner_script = "engine.supervision.hooks.x1_start_or_resume"
+moment = "in X1(phase='record') strictly after X20 admission and UPDATE sessions for attested job:oc-session-recover"
+
+[[fields]]
+block = "engine.supervision.recovered_generations"
+field = "generation"
+plane = "managed"
+table = "recovered_generations"
+column = "generation"
+owner_script = "engine.supervision.hooks.x1_start_or_resume"
+moment = "in X1(phase='record') strictly after X20 admission and UPDATE sessions for attested job:oc-session-recover"
+
+[[fields]]
+block = "engine.supervision.recovered_generations"
+field = "source_generation"
+plane = "managed"
+table = "recovered_generations"
+column = "source_generation"
+owner_script = "engine.supervision.hooks.x1_start_or_resume"
+moment = "in X1(phase='record') strictly after X20 admission and UPDATE sessions (generation - 1)"
+
+# --- unit_notices (15 rows) ---
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "manager"
+plane = "managed"
+table = "unit_notices"
+column = "manager"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "at unit outage fault or all-clear publication inside Store.write(('state', 'supervision'))"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "unit"
+plane = "managed"
+table = "unit_notices"
+column = "unit"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "at unit outage fault or all-clear publication inside Store.write(('state', 'supervision'))"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "message_id"
+plane = "managed"
+table = "unit_notices"
+column = "message_id"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "paired atomically with the inserted messages.id for the current outage head"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "meaning"
+plane = "managed"
+table = "unit_notices"
+column = "meaning"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "set to 'fault' or 'all_clear' at publication inside Store.write(('state', 'supervision'))"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "reason"
+plane = "managed"
+table = "unit_notices"
+column = "reason"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "set to the closed-vocabulary fault or all-clear reason at publication"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "source"
+plane = "managed"
+table = "unit_notices"
+column = "source"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "set to 'stop', 'watch', 'completed_run', or 'completed_pass' at publication"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "invocation_id"
+plane = "managed"
+table = "unit_notices"
+column = "invocation_id"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded as evidence from native INVOCATION_ID/InvocationID (nullable; never part of fault identity)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "service_result"
+plane = "managed"
+table = "unit_notices"
+column = "service_result"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded from native SERVICE_RESULT/Result at publication (nullable)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "exit_code"
+plane = "managed"
+table = "unit_notices"
+column = "exit_code"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded from normalized EXIT_CODE/ExecMainCode at publication (nullable)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "exit_status"
+plane = "managed"
+table = "unit_notices"
+column = "exit_status"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded from normalized EXIT_STATUS/ExecMainStatus at publication (nullable)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "active_state"
+plane = "managed"
+table = "unit_notices"
+column = "active_state"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded from native ActiveState at publication (nullable)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "sub_state"
+plane = "managed"
+table = "unit_notices"
+column = "sub_state"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded from native SubState at publication (nullable)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "error_code"
+plane = "managed"
+table = "unit_notices"
+column = "error_code"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded for read_unavailable faults at publication (nullable)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "native_facts_json"
+plane = "managed"
+table = "unit_notices"
+column = "native_facts_json"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded as original typed JSON for infrastructure_failed watch observations (nullable)"
+
+[[fields]]
+block = "engine.supervision.unit_notices"
+field = "observed_at"
+plane = "managed"
+table = "unit_notices"
+column = "observed_at"
+owner_script = "engine.supervision.notices.UnitNotices"
+moment = "recorded as the observing act's epoch timestamp at publication"
