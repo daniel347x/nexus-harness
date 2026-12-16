@@ -8,7 +8,7 @@ import uuid
 
 KIND_ROWS: dict[str, str] = {
     "claim-writer": "MGR_TOOL",
-    "desk": "MGR_TOOL",
+    "desk": "MGR_TOOL.desk",
     "proxy": "MGR_TOOL",
     "engine-daily": "MGR_TOOL",
     "desk_report": "MGR_TOOL.desk_report",
@@ -20,7 +20,7 @@ KIND_ROWS: dict[str, str] = {
 #   id=memory-seats@start_seat,
 #   slice_labels=opc-memory,opc-runtime-code,
 #   kind=ast,
-#   comment=Starts registered memory seats strictly through U2-P5 (oc_seat.dispatch_two_tx) with RB-3 oc_backend.backend_for, explicit declared --row, and background_seat_policy.check_launch(backend=..., own=Classification(row=..., launcher=f'memory.{kind}')), enforcing Dan's Neon background ban with zero direct host calls or first-input files; GPT Desk and proxy seats use the existing OpenCode path during Dan's Claude freeze.,
+#   comment=Starts registered memory seats strictly through U2-P5 (oc_seat.dispatch_two_tx) with RB-3 oc_backend.backend_for, explicit declared --row (MGR_TOOL.desk for desk; MGR_TOOL for claim-writer/proxy/engine-daily), and background_seat_policy.check_launch(backend=..., own=Classification(row=..., launcher=f'memory.{kind}')), enforcing R7 declaratively with zero direct host calls or first-input files.,
 # ]
 def start_seat(
     kind: str,
@@ -49,8 +49,9 @@ def start_seat(
 ) -> dict[str, Any]:
     """Start one memory seat synchronously through U2-P5 and return its execution receipt.
 
-    All settings are explicit arguments; this module never loads memory.config. GPT Desk
-    and proxy seats use the existing OpenCode path during Dan's Claude freeze.
+    All settings are explicit arguments; this module never loads memory.config. Declarative
+    R7 background_seat_policy admits Desk on MGR_TOOL.desk / memory.desk while keeping
+    claim-writer, proxy, engine-daily, desk_report, and finder refused on Neon.
     """
     from oc_backend import SeatError, backend_for
 

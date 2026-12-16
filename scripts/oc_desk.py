@@ -1100,7 +1100,7 @@ def _explain_brief(rid: str, ruling: Mapping[str, Any]) -> tuple[str, str]:
 #   id=opc-memory@desk_explain,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Read-only ruling lookup by default (Room.desk_history + render_ruling_record; zero caller gate, config check, writer start, or DB write; --again alone starts nothing); --write-report / --start / --owed opts in, exhausting Room.desk_explanations_active, capturing one page via NEXUS point.capture when report_ap IS NULL, recording report_ap via Desk.record_report_ap, and starting one role='desk-explain' worker via U2-P5 (never writing pre_c7_report).,
+#   comment=Read-only ruling lookup by default (Room.desk_history + render_ruling_record; zero caller gate, config check, writer start, or DB write; --again alone starts nothing); --write-report / --start / --owed opts in, enforcing background_seat_policy.check_launch (row='MGR_TOOL.desk_report', launcher='oc_desk.explain') before page capture or dispatch, exhausting Room.desk_explanations_active, capturing one page via NEXUS point.capture when report_ap IS NULL, recording report_ap via Desk.record_report_ap, and starting one role='desk-explain' worker via U2-P5 with row='MGR_TOOL.desk_report' (never writing pre_c7_report).,
 # ]
 def cmd_explain(
     args: Any,
@@ -1161,6 +1161,16 @@ def cmd_explain(
     dock = dock.strip()
     selection = list(reports_cfg.get("for") or ())
     seat_spec = _resolve_seat_spec(reports_cfg.get("writer"), engine_override=engine)
+    import background_seat_policy
+    from background_seat_policy import BackgroundSeatError, Classification
+
+    try:
+        background_seat_policy.check_launch(
+            backend=seat_spec["engine"],
+            own=Classification(row="MGR_TOOL.desk_report", launcher="oc_desk.explain"),
+        )
+    except BackgroundSeatError as err:
+        return _emit_refusal(err.code, str(err), args)
     ts = time.time() if now is None else float(now)
 
     results: list[dict[str, Any]] = []
@@ -1226,6 +1236,7 @@ def cmd_explain(
                     "variant": seat_spec["variant"],
                     "title": page_name,
                     "agent": seat_spec["agent"],
+                    "row": "MGR_TOOL.desk_report",
                     "target": seat_spec["target"],
                     "no_wait": True,
                     "env": env,
@@ -1858,7 +1869,7 @@ def _find_grill_rounds(room: Room, run_id: str) -> list[tuple[int, dict[str, Any
 #   id=opc-memory@desk_ask_proxy,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Runs Grill Me rounds strictly on U2-P5 (role='desk-grill' on agents/memory/proxy.md), core Mail ask messages (key='grill:<run_id>:<round>'), covered:<ask_id> rings, and bounded Room.answers_for collection (O26) with zero proxy tables and zero polling.,
+#   comment=Runs Grill Me rounds strictly on U2-P5 (role='desk-grill', row='MGR_TOOL' on agents/memory/proxy.md) enforcing background_seat_policy.check_launch (row='MGR_TOOL', launcher='oc_desk.grill', one-hop parent seat/row from Room.session) before dispatch, core Mail ask messages (key='grill:<run_id>:<round>'), covered:<ask_id> rings, and bounded Room.answers_for collection (O26) with zero proxy tables and zero polling.,
 # ]
 def cmd_ask_proxy(
     args: Any,
@@ -2002,9 +2013,34 @@ def cmd_ask_proxy(
                         proxy_session = m1_grill["data"]["to"]
 
             if not proxy_session:
+                import background_seat_policy
+                from background_seat_policy import BackgroundSeatError, Classification
                 import oc_seat
 
                 seat_spec = _resolve_seat_spec((cfg.get("seats") or {}).get("proxy"), engine_override=engine)
+                parent_res = room.session(caller_id, live=False)
+                if parent_res.get("ok"):
+                    parent_data = parent_res.get("data") or {}
+                    parent_seat = parent_data.get("seat")
+                    parent_row = parent_data.get("row")
+                elif parent_res.get("code") == "not_found":
+                    parent_seat = None
+                    parent_row = None
+                else:
+                    raise StateRefused(
+                        str(parent_res.get("code") or "room_error"),
+                        str(parent_res.get("message") or f"Room.session({caller_id}) failed"),
+                    )
+                try:
+                    background_seat_policy.check_launch(
+                        backend=seat_spec["engine"],
+                        own=Classification(row="MGR_TOOL", launcher="oc_desk.grill"),
+                        parent_seat=parent_seat,
+                        parent_row=parent_row,
+                    )
+                except BackgroundSeatError as err:
+                    raise StateRefused(err.code, str(err)) from None
+
                 m1_body = (
                     f"You are the Grill Me stand-in for Desk run {run_id} ({run_row.get('desk_label')}).\n"
                     f"Follow {PROXY_AGENT_DOC}. Answer each round ask with `oc.sh room answer M-<id> --file F` "
@@ -2025,6 +2061,7 @@ def cmd_ask_proxy(
                     variant=seat_spec["variant"],
                     title=f"Grill Me · {run_id}",
                     agent=seat_spec["agent"],
+                    row="MGR_TOOL",
                     target=seat_spec["target"],
                     no_wait=True,
                     env=env,

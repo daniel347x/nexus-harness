@@ -916,9 +916,19 @@ def test_closed_gate_survives_real_host_sigkill(tmp_path: Path, capsys: pytest.C
 
 
 def test_dan_neon_background_ban_intact() -> None:
-    with pytest.raises(BackgroundSeatError) as exc:
+    for own in (
+        Classification(standing_role="role:inbox", row="MGR_TOOL.inbox", launcher="oc_standing.start"),
+        Classification(standing_role="role:allocator", row="MGR_TOOL.allocator", launcher="oc_standing.start"),
+        Classification(row="MGR_TOOL", launcher="memory.proxy"),
+    ):
+        with pytest.raises(BackgroundSeatError) as exc:
+            background_seat_policy.check_launch(backend="antigravity", own=own)
+        assert exc.value.code == "neon_forbidden_for_background"
+
+    assert (
         background_seat_policy.check_launch(
             backend="antigravity",
-            own=Classification(standing_role="role:desk", launcher="oc_standing.start"),
+            own=Classification(standing_role="role:desk", row="MGR_TOOL.desk", launcher="oc_standing.start"),
         )
-    assert exc.value.code == "neon_forbidden_for_background"
+        == "foreground"
+    )

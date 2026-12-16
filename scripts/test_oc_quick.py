@@ -560,7 +560,7 @@ def test_run_quick_fresh_pooled_birth_persists_pool_and_pool_read_and_emits_mete
             ("ses_qworker_pooled",),
         )[0]
         assert wrow["pool"] == "ollama"
-        assert wrow["requested_model"] == "ollama-cloud/deepseek-v4.1-flash"
+        assert wrow["requested_model"] == "ollama-cloud/deepseek-v4.1-flash:1214"
         assert wrow["requested_ladder"] == "global-workers-pooled"
         assert wrow["requested_rung"] == "preferred:1"
         assert wrow["pool_read"] is not None

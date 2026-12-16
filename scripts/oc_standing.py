@@ -693,13 +693,19 @@ def hand_over(
         eff_ladder = (cfg.ladder or None) if agent is None else None
         eff_choose = choose_seat_fn or oc_seat_posture.choose_seat
         try:
+            standing_neon_allowed = background_seat_policy.neon_allowed(
+                own=Classification(standing_role=seat, row=cfg.row, launcher="oc_standing.start"),
+            )
+        except BackgroundSeatError as err:
+            raise StandingError(err.code, str(err), exit_code=EXIT_REFUSED) from None
+        try:
             choice = eff_choose(
                 chooser_role,
                 None,
                 agent,
                 None,
                 None,
-                neon_allowed=(role == "primary"),
+                neon_allowed=standing_neon_allowed,
                 ladder=eff_ladder,
                 room=target_room,
                 catalog=eff_catalog,
@@ -997,13 +1003,16 @@ def recover(
                 continue
 
             try:
+                standing_neon_allowed = background_seat_policy.neon_allowed(
+                    own=Classification(standing_role=seat, row=cfg.row, launcher="oc_standing.start"),
+                )
                 choice = eff_choose(
                     "standing",
                     None,
                     None,
                     None,
                     None,
-                    neon_allowed=False,
+                    neon_allowed=standing_neon_allowed,
                     ladder=cfg.ladder,
                     room=target_room,
                     catalog=eff_catalog,

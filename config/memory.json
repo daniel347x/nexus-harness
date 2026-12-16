@@ -28,7 +28,7 @@
     "reembed_interval_minutes": 60
   },
   "seats": {
-    "desk": {"agent": "quick-sol61-xhigh", "model": "openai/gpt-6.1-sol", "effort": "xhigh", "context_target": 0.6},
+    "desk": {"agent": "quick-neon-xhigh", "model": "antigravity/gemini-4-neon", "effort": "xhigh", "context_target": 0.6},
     "proxy": {"agent": "quick-sol61-xhigh", "model": "openai/gpt-6.1-sol", "effort": "xhigh", "context_target": 0.6},
     "claim_writer": {"agent": "quick-sol61-xhigh", "model": "openai/gpt-6.1-sol", "effort": "xhigh", "context_target": 0.6},
     "helper_agent": "quick-ds41ollama-flash", "company_helper_agent": "quick-sol61-medium"

@@ -59,16 +59,16 @@ def test_a_memory_seat_launches_through_the_dispatcher_with_its_doctrine_and_dec
     assert "This is a memory seat, not an ordinary quick worker." in call["system_prompt"]
     assert call["engine"] == "opencode" and call["role"] == "worker"
     assert call["program"] is None and call["socket"] is None and call["parent"] is None
-    assert call["row"] == "MGR_TOOL" and call["target"] == 0.65 and call["close_on_done"] == 1
+    assert call["row"] == "MGR_TOOL.desk" and call["target"] == 0.65 and call["close_on_done"] == 1
     assert call["cwd"] == str(tmp_path / "run") and call["title"] == "Memory desk"
     assert call["model"] == "xai/grok-4.7#xhigh" and call["variant"] is None and call["agent"] is None
     assert call["no_wait"] is True and call["attested_job_start"] is False
     assert call["m1_key"].startswith("memory:desk:")
-    assert policies == [{"backend": "opencode", "row": "MGR_TOOL", "launcher": "memory.desk"}]
+    assert policies == [{"backend": "opencode", "row": "MGR_TOOL.desk", "launcher": "memory.desk"}]
 
 
 @pytest.mark.parametrize(("kind", "row"), [
-    ("claim-writer", "MGR_TOOL"), ("desk", "MGR_TOOL"), ("proxy", "MGR_TOOL"), ("engine-daily", "MGR_TOOL"),
+    ("claim-writer", "MGR_TOOL"), ("desk", "MGR_TOOL.desk"), ("proxy", "MGR_TOOL"), ("engine-daily", "MGR_TOOL"),
     ("desk_report", "MGR_TOOL.desk_report"), ("finder", "MGR_TOOL.finder"),
 ])
 def test_every_memory_kind_declares_its_row_and_launcher(tmp_path, kind, row):
@@ -104,13 +104,62 @@ def test_a_policy_refusal_becomes_a_named_seat_error_before_any_dispatch(tmp_pat
     assert dispatch.calls == []
 
 
-@pytest.mark.parametrize("kind", ["desk", "proxy"])
-def test_neon_desk_and_proxy_background_exclusion_precedes_dispatch(tmp_path, kind):
+@pytest.mark.parametrize("kind", ["proxy", "claim-writer", "engine-daily"])
+def test_neon_background_exclusion_precedes_dispatch(tmp_path, kind):
     dispatch = Dispatcher()
     with pytest.raises(oc_backend.SeatError, match="Neon"):
         seats.start_seat(kind, tmp_path, "Do nothing.", agent="quick-neon-xhigh", repo_root=tmp_path,
                          dispatch=dispatch, resolve_backend=lambda ref: "antigravity")
     assert dispatch.calls == []
+
+
+def test_neon_desk_admitted_through_real_background_seat_policy(tmp_path):
+    agent_file(tmp_path, "desk", "The Desk doctrine.")
+    dispatch = Dispatcher({"session": "agy-desk-1", "message_id": "msg_1", "engine": "antigravity"})
+    receipt = seats.start_seat(
+        "desk",
+        tmp_path / "run",
+        "Rule on batch.",
+        agent="quick-neon-xhigh",
+        model="antigravity/gemini-4-neon",
+        effort="xhigh",
+        repo_root=tmp_path,
+        dispatch=dispatch,
+        resolve_backend=lambda ref: "antigravity",
+    )
+    assert receipt["session"] == "agy-desk-1"
+    assert receipt["engine"] == "antigravity"
+    call, = dispatch.calls
+    assert call["engine"] == "antigravity"
+    assert call["row"] == "MGR_TOOL.desk"
+    assert call["agent"] == "quick-neon-xhigh"
+
+
+def test_only_desk_seat_configured_on_neon_in_memory_json():
+    committed = Path(__file__).resolve().parent.parent / "config" / "memory.json"
+    raw = json.loads(committed.read_text(encoding="utf-8"))
+    assert raw["seats"]["desk"] == {
+        "agent": "quick-neon-xhigh",
+        "model": "antigravity/gemini-4-neon",
+        "effort": "xhigh",
+        "context_target": 0.6,
+    }
+    assert raw["seats"]["proxy"] == {
+        "agent": "quick-sol61-xhigh",
+        "model": "openai/gpt-6.1-sol",
+        "effort": "xhigh",
+        "context_target": 0.6,
+    }
+    assert raw["seats"]["claim_writer"] == {
+        "agent": "quick-sol61-xhigh",
+        "model": "openai/gpt-6.1-sol",
+        "effort": "xhigh",
+        "context_target": 0.6,
+    }
+    assert raw["seats"]["company_helper_agent"] == "quick-sol61-medium"
+    assert raw["desk_reports"]["writer"] == "quick-sol61-xhigh"
+    assert raw["claims_run_retention_days"] is None
+    assert raw["note_record_retention_days"] is None
 
 
 @pytest.mark.parametrize("model", ["openai/gpt-6.1-sol", "openai/o4"])
@@ -122,7 +171,8 @@ def test_gpt_desk_and_proxy_launch_through_the_dispatcher(tmp_path, kind, model)
     assert backends == [model]
     call, = dispatch.calls
     assert call["engine"] == "opencode" and call["model"] == model and call["variant"] == "xhigh"
-    assert policies == [{"backend": "opencode", "row": "MGR_TOOL", "launcher": f"memory.{kind}"}]
+    expected_row = "MGR_TOOL.desk" if kind == "desk" else "MGR_TOOL"
+    assert policies == [{"backend": "opencode", "row": expected_row, "launcher": f"memory.{kind}"}]
 
 
 def test_a_non_gpt_desk_model_is_allowed(tmp_path):

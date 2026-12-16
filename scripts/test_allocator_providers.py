@@ -38,9 +38,18 @@ def test_the_file_carries_the_contract_shape():
     assert data["background_work"]["standing_roles"] == {
         "role:primary": False,
         "role:inbox": True,
-        "role:desk": True,
+        "role:desk": False,
         "role:allocator": True,
     }
+    assert data["background_work"]["rows"]["MGR_TOOL.desk"] is False
+    assert data["background_work"]["rows"]["MGR_TOOL"] is True
+    assert data["background_work"]["launchers"]["memory.desk"] is False
+    assert data["background_work"]["launchers"]["oc_desk.run"] is False
+    assert data["background_work"]["launchers"]["oc_standing.start"] is False
+    assert data["background_work"]["launchers"]["oc_standing.adopt"] is False
+    assert data["background_work"]["launchers"]["oc_desk.explain"] is True
+    assert data["background_work"]["launchers"]["oc_desk.grill"] is True
+    assert data["background_work"]["launchers"]["oc_standing.watch"] is True
     assert set(data["peak_clocks"]) == {"zai", "opencode-go"}
     assert data["go_peak_models"] == ["deepseek-v4.1-flash", "deepseek-v4-pro"]
     assert data["providers"]["kimi"]["capabilities"]["start_gate"] == "unclosed_sessions"
@@ -127,22 +136,51 @@ def test_every_agent_model_resolves_to_a_maker_family_in_the_file():
     assert native_unknown == {}
 
 
-@pytest.mark.parametrize("model,family,window", [
-    ("kimi-code-plan-global/k3.1-pro", "kimi", 1048576),
-    ("openrouter/moonshotai/kimi-k3", "kimi", 1048576),
-    ("openrouter/anthropic/claude-opus-5.5", "claude", 1000000),
-    ("anthropic/claude-opus-5-5", "claude", 1000000),
-    ("openai/gpt-6.1-sol", "gpt", 872000),
-    ("opencode-go/deepseek-v4.1-flash", "deepseek", 1000000),
-    ("commandcode/deepseek/deepseek-v4.1-flash", "deepseek", 1000000),
-    ("zai-coding-plan/glm-5.3-flash", "glm", 1000000),
-    ("openrouter/qwen/qwen3.8-max-0902", "qwen", 1000000),
-    ("xai/grok-4.7", "grok", 500000),
-    ("google/gemini-3.8-flash", "gemini", 1048576),
-    ("antigravity/gemini-4-neon", "gemini", 1048576),
+@pytest.mark.parametrize("model,expected", [
+    ("kimi-code-plan-global/k3.1-pro", {"family": "kimi", "window": 1048576}),
+    ("openrouter/moonshotai/kimi-k3", {"family": "kimi", "window": 1048576}),
+    ("openrouter/anthropic/claude-opus-5.5", {"family": "claude", "window": 1000000}),
+    ("anthropic/claude-opus-5-5", {"family": "claude", "window": 1000000}),
+    ("openai/gpt-6.1-sol", {"family": "gpt", "window": 872000}),
+    ("opencode-go/deepseek-v4.1-flash", {"family": "deepseek", "window": 1000000, "pool_model": "deepseek-v4.1-flash"}),
+    ("commandcode/deepseek/deepseek-v4.1-flash", {"family": "deepseek", "window": 1000000, "pool_model": "deepseek-v4.1-flash"}),
+    ("zai-coding-plan/glm-5.3-flash", {"family": "glm", "window": 1000000}),
+    ("openrouter/qwen/qwen3.8-max-0902", {"family": "qwen", "window": 1000000}),
+    ("xai/grok-4.7", {"family": "grok", "window": 500000}),
+    ("google/gemini-3.8-flash", {"family": "gemini", "window": 1048576}),
+    ("antigravity/gemini-4-neon", {"family": "gemini", "window": 1048576}),
 ])
-def test_real_model_spellings_map_to_their_maker(model, family, window):
-    assert providers.model_entry(model) == {"family": family, "window": window}
+def test_real_model_spellings_map_to_their_maker(model, expected):
+    assert providers.model_entry(model) == expected
+
+
+def test_deepseek_1214_catalog_entries_and_declared_pool_model():
+    """packet-r7-pool: exact 6 DeepSeek Flash subscription-pool entries declare pool_model; non-pooled entries omit it."""
+    expected_pooled = {
+        "commandcode/deepseek/deepseek-v4.1-flash": 1000000,
+        "ollama-cloud/deepseek-v4.1-flash": 1048576,
+        "ollama-cloud/deepseek-v4.1-flash:1214": 1048576,
+        "opencode-go/deepseek-v4.1-flash": 1000000,
+        "opendesign/deepseek-v4.1-flash": 1048000,
+        "opendesign/deepseek-v4.1-flash-1214": 1048000,
+    }
+    for model_id, window in expected_pooled.items():
+        assert providers.model_entry(model_id) == {
+            "family": "deepseek",
+            "window": window,
+            "pool_model": "deepseek-v4.1-flash",
+        }, model_id
+
+    assert providers.model_entry("openrouter/deepseek/deepseek-v4.1-flash-1214") == {
+        "family": "deepseek",
+        "window": 1048576,
+    }
+    assert "pool_model" not in (providers.model_entry("openrouter/deepseek/deepseek-v4.1-flash-1214") or {})
+    assert "pool_model" not in (providers.model_entry("opencode-go/deepseek-v4-pro") or {})
+
+    data = providers.load_provider_data()
+    declared_pooled = {mid for mid, entry in data["models"].items() if "pool_model" in entry}
+    assert declared_pooled == set(expected_pooled)
 
 
 def test_no_chinese_is_complete_over_the_makers_now_in_the_table():
@@ -194,6 +232,12 @@ def test_policy_values_live_only_in_the_data_file():
     (lambda data: data["models"]["openai/gpt-6.1-sol"].update(window=True), "models.openai/gpt-6.1-sol.window"),
     (lambda data: data["models"]["openai/gpt-6.1-sol"].update(window=872000.5), "models.openai/gpt-6.1-sol.window"),
     (lambda data: data["models"]["openai/gpt-6.1-sol"].update(window="872000"), "models.openai/gpt-6.1-sol.window"),
+    (lambda data: data["models"]["opencode-go/deepseek-v4.1-flash"].update(pool_model=""), "models.opencode-go/deepseek-v4.1-flash.pool_model"),
+    (lambda data: data["models"]["opencode-go/deepseek-v4.1-flash"].update(pool_model="   "), "models.opencode-go/deepseek-v4.1-flash.pool_model"),
+    (lambda data: data["models"]["opencode-go/deepseek-v4.1-flash"].update(pool_model=" deepseek-v4.1-flash"), "models.opencode-go/deepseek-v4.1-flash.pool_model"),
+    (lambda data: data["models"]["opencode-go/deepseek-v4.1-flash"].update(pool_model=123), "models.opencode-go/deepseek-v4.1-flash.pool_model"),
+    (lambda data: data["models"]["opencode-go/deepseek-v4.1-flash"].update(pool_model=True), "models.opencode-go/deepseek-v4.1-flash.pool_model"),
+    (lambda data: data["models"]["opencode-go/deepseek-v4.1-flash"].update(pool_model=None), "models.opencode-go/deepseek-v4.1-flash.pool_model"),
     (lambda data: data["background_work"].pop("launchers"), "background_work"),
     (lambda data: data["background_work"]["standing_roles"].update({"inbox": True}), "background_work.standing_roles"),
     (lambda data: data["background_work"]["standing_roles"].pop("role:desk"), "background_work.standing_roles"),
