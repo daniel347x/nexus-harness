@@ -366,19 +366,6 @@ def _no_live_doorbell_registry(tmp_path, monkeypatch):
 
 
 # @beacon[
-#   id=oc-conftest@_private_standing_agent_state,
-#   slice_labels=opc-stores,
-#   kind=ast,
-#   comment=Autouse standing-agent state isolation: eagerly imports oc_allocator_agent to redirect its STATE_DIR into tmp_path/allocator-agent; rebuilt oc_inbox_agent holds zero module-level live paths.,
-# ]
-@pytest.fixture(autouse=True)
-def _private_standing_agent_state(tmp_path, monkeypatch):
-    """Steering and status tests read and write only private allocator registrations."""
-    import oc_allocator_agent
-    monkeypatch.setattr(oc_allocator_agent, "STATE_DIR", tmp_path / "allocator-agent")
-
-
-# @beacon[
 #   id=oc-conftest@_private_engine_store,
 #   slice_labels=opc-stores,
 #   kind=ast,

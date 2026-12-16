@@ -21,7 +21,6 @@ from engine import store as stores
 from engine.msg import worker as msg_worker
 from claude_headless import client as claude_client
 from claude_headless import host as claude_host
-import oc_allocator_agent
 import oc_backend
 import oc_usage_neon
 
@@ -230,7 +229,6 @@ def test_real_converted_fixtures_enforce_guards_and_teardown_on_standins(tmp_pat
     with pytest.raises(AttributeError):
         export_cb(types.SimpleNamespace())
 
-    assert oc_allocator_agent.STATE_DIR == tmp_path / "allocator-agent"
     assert os.environ["OC_ENGINE_DIR"] == str(tmp_path / "engine")
     assert "OC_STANDING_ROLES" not in os.environ
     assert os.environ["OC_ENGINE_SENDS"] == "off"
