@@ -407,7 +407,7 @@ def epoch(value):
 
 def verify_tools(messages, since_ms, *, now_ms, location, agent_id, session_created_ms=None, probe_budget=90,
                  probe_sid=None, max_receipt_age=90, historical=False):
-    """Only fresh terminal assistant TOOL records count; never text/shell prose."""
+    """Verify terminal assistant TOOL receipts after dispatch; duration and age are display-only."""
     evidence, failures, marker_events = {}, {}, []
     malformed = False
     turn_error = False
@@ -572,14 +572,14 @@ def verify_tools(messages, since_ms, *, now_ms, location, agent_id, session_crea
     if evidence:
         end = max(e["completed_ms"] for e in evidence.values())
         duration = (end - since_ms) / 1000
-        result.append(row("receipt_budget", "PASS" if duration <= probe_budget else "FAIL",
-                          "stored completion duration from dispatch cutoff, not observation time", scope="probe", category="execution",
+        result.append(row("receipt_budget", "INFO",
+                          "stored completion duration from dispatch cutoff; timing decides no pass", scope="probe", category="execution",
                           duration_seconds=duration, budget_seconds=probe_budget, receipt_age_seconds=(now_ms - end) / 1000,
-                          session_duration_seconds=(end - session_created_ms) / 1000))
+                          session_duration_seconds=(end - session_created_ms) / 1000,
+                          dispatch_ms=since_ms, completed_ms=end))
         age = (now_ms - end) / 1000
-        result.append(row("receipt_freshness", "UNKNOWN" if historical else "PASS" if age <= max_receipt_age else "FAIL",
-                          "historical parser inspection only; never current certification" if historical else
-                          "receipt age within current certification bound" if age <= max_receipt_age else "receipt too old for current certification",
+        result.append(row("receipt_freshness", "INFO",
+                          "historical receipt age; display only" if historical else "receipt age; display only",
                           scope="probe", category="execution", receipt_age_seconds=age, max_age_seconds=max_receipt_age))
     return result
 

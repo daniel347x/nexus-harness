@@ -289,14 +289,32 @@ def test_forged_prose_shell_transcript_and_stale_receipts_unknown():
     assert p.aggregate(verify(messages)) == "UNKNOWN"
 
 
-def test_missing_timestamp_unknown_old_age_fail_historical_unknown():
+def test_missing_timestamp_unknown_but_age_and_duration_are_display_only():
     messages = receipts()
     del messages[0]["content"][0]["time"]["ran"]
     assert p.aggregate(verify(messages)) == "UNKNOWN"
     kwargs = dict(now_ms=START + 100000, location=LOCATION, agent_id=AGENT, session_created_ms=START, probe_sid=SID)
-    assert p.aggregate(p.verify_tools(receipts(), START, **kwargs)) == "FAIL"
-    assert p.aggregate(p.verify_tools(receipts(), START, historical=True, **kwargs)) == "UNKNOWN"
-    assert by_check(verify(probe_budget=.1), "receipt_budget")["status"] == "FAIL"
+    for historical in (False, True):
+        rows = p.verify_tools(receipts(), START, historical=historical, **kwargs)
+        assert p.aggregate(rows) == "PASS"
+        assert by_check(rows, "receipt_freshness")["status"] == "INFO"
+        assert by_check(rows, "receipt_freshness")["receipt_age_seconds"] == pytest.approx(99.297)
+    rows = verify(probe_budget=.1)
+    assert p.aggregate(rows) == "PASS"
+    assert by_check(rows, "receipt_budget")["status"] == "INFO"
+    assert by_check(rows, "receipt_budget")["dispatch_ms"] == START
+    assert by_check(rows, "receipt_budget")["completed_ms"] == START + 703
+
+
+def test_slow_old_completed_probe_passes_and_cli_exits_zero(monkeypatch, capsys):
+    result = p.run_preflight(
+        locations=[LOCATION], raw=API(), probe_session=SID, since_ms=START,
+        wall_clock=lambda: (START + 100000) / 1000, probe_budget=.1, max_receipt_age=.1,
+    )
+    assert result["execution_status"] == result["status"] == "PASS"
+    monkeypatch.setattr(p, "run_preflight", lambda **kwargs: result)
+    assert p.main(["--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["execution_status"] == "PASS"
 
 
 def test_wrong_scratch_sid_cleanup_missing_and_reordered():

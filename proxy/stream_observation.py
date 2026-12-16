@@ -141,7 +141,7 @@ def responses_route(route, path) -> bool:
 #   id=opc-stream@request_metadata,
 #   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Validates private x-oc-observe-* schema-2 request headers against the wire contract's OBSERVE_HEADERS, KINDS, schema version and native_state allowlists.,
+#   comment=Validates private schema-2 observation headers against the wire contract; missing or invalid request metadata leaves kind and attribution unknown instead of fabricating a primary call.,
 # ]
 def request_metadata(headers) -> dict:
     h = {k.lower(): v for k, v in headers.items() if observation_header(k)}
@@ -151,7 +151,7 @@ def request_metadata(headers) -> dict:
     for key in ("call_id", "native_epoch", "plugin_generation", "plugin_hash", "agent", "model"):
         value = h.get("x-oc-observe-" + key.replace("_", "-")) if valid else None
         out[key] = scalar_id(value)
-    out["kind"] = h.get("x-oc-observe-kind") if valid else "primary"
+    out["kind"] = h.get("x-oc-observe-kind") if valid else None
     out["native_state"] = h.get("x-oc-observe-native-state") if h.get("x-oc-observe-native-state") in NATIVE_STATES else NATIVE_STATE_FALLBACK
     return out
 

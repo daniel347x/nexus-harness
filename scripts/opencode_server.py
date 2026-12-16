@@ -88,7 +88,6 @@ HOME = Path.home()
 REPO = Path(__file__).resolve().parents[1]
 BINARY = HOME / '.opencode/bin/opencode'
 CONFIG_HOME = HOME / '.config/opencode'
-HOSTNAME, PORT = '127.0.0.1', 4096
 SERVICE_ENV = {'UV_PROJECT_ENVIRONMENT': '.venv-wsl'}   # keeps WSL uv out of Windows-built .venv dirs ([ap:RQZ6AT])
 PROBE_PORT = 4098
 PROXY_UNIT = 'oc-payload-proxy.service'
@@ -120,6 +119,7 @@ from engine.state.process import capture_witness, read_process  # noqa: E402
 from engine.store import Store as EngineStore  # noqa: E402
 import prompt_composer  # noqa: E402
 import published_source  # noqa: E402
+import transport_routes  # noqa: E402
 from oc_client import OpenCodeError, oc_call, oc_get, oc_info  # noqa: E402
 import service_env as service_env_module  # noqa: E402  — the one builder of a service's environment (P5 §3.4)
 from memory_cap_host import host_argv  # noqa: E402
@@ -730,10 +730,10 @@ def _is_handoff(value) -> bool:
 #   id=oc-server@request_pty_handoff,
 #   slice_labels=opc-basic,opc-opencode-sessions,opc-pty,
 #   kind=ast,
-#   comment=Requests a PTY handoff ticket strictly over OpenCode's HTTP API (GET /api/info pid check + POST /api/experimental/persistent-pty/handoff) with zero service.json fallback.,
+#   comment=Requests a PTY handoff ticket over OpenCode HTTP with an exact pid check and no service registration fallback; its source URL comes from the single transport_routes.opencode_base owner.,
 # ]
 def request_pty_handoff(pid: int, timeout: float = 15) -> tuple[dict | None, str]:
-    """Request a PTY handoff ticket over OpenCode's HTTP API only; never reads service.json."""
+    """Request a PTY ticket over HTTP; source URL is the tracked transport origin, not service.json."""
     try:
         info = oc_info()
     except (OSError, ValueError, RuntimeError) as e:
@@ -755,7 +755,7 @@ def request_pty_handoff(pid: int, timeout: float = 15) -> tuple[dict | None, str
         return None, 'the service runs no process daemon, so no daemon shell is in flight'
     if not _is_handoff(handoff) or handoff['expiresAt'] <= time.time() * 1000:
         return None, 'the PTY handoff ticket is malformed or already expired'
-    url = f'http://{HOSTNAME}:{PORT}'
+    url = transport_routes.opencode_base()
     source = {'pid': pid, 'url': url, **({'id': info['id']} if isinstance(info.get('id'), str) else {})}
     return {'source': source, 'handoff': handoff, 'expiresAt': handoff['expiresAt']}, 'PTY handoff prepared'
 
@@ -908,14 +908,16 @@ def service_env() -> dict[str, str]:
 
 
 def ensure_service_settings() -> None:
-    """Port, hostname and environment of the service, as this machine expects them; set what differs. Runs in
+    """Port and hostname from transport_routes.opencode_base, plus the service environment; set what differs. Runs in
     service_env(), like every service command here (`opencode service set` stops the service)."""
     out = subprocess.run([str(BINARY), 'service', 'get'], capture_output=True, text=True, timeout=30, env=service_env())
     try:
         current = json.loads(out.stdout or '{}')
     except ValueError:
         current = {}
-    wanted = [('hostname', HOSTNAME), ('port', PORT)] + [('env', (k, v)) for k, v in SERVICE_ENV.items()]
+    origin = urlparse(transport_routes.opencode_base())
+    port = origin.port if origin.port is not None else {'http': 80, 'https': 443}[origin.scheme]
+    wanted = [('hostname', origin.hostname), ('port', port)] + [('env', (k, v)) for k, v in SERVICE_ENV.items()]
     for key, value in wanted:
         if key == 'env':
             name, val = value
@@ -1614,18 +1616,10 @@ def _run_service_operation(
             f"plugins={len(rpc_status.get('plugins') or [])} dir={rpc_status.get('plugin_dir')}.",
             flush=True,
         )
-        fetch_src = rpc_status.get('mcp_fetch_wrapper_source')
-        fetch_commit = fetch_src.get('commit') if isinstance(fetch_src, dict) else fetch_src
-        if expected_commit and fetch_commit != expected_commit:
-            print(
-                f"Note: mcp-fetch-timeout's process-wide fetch wrapper stays on {fetch_commit!r} "
-                f"(target {expected_commit[:8]}) until a warm or guarded OpenCode service replacement.",
-                flush=True,
-            )
         print('Plugins and agent files hot-load automatically; agent updates reach running sessions at their next turn. '
               '~/AGENTS.md reaches new sessions; existing sessions keep instructions they already read.', flush=True)
-        print('No OpenCode restart; proxy untouched. Still requires a real OpenCode restart: binary upgrades, service '
-              'environment changes, and the process-wide mcp-fetch-timeout fetch wrapper. Proxy code needs only a '
+        print('No OpenCode restart; proxy untouched. Still requires a real OpenCode restart: binary upgrades and service '
+              'environment changes. Proxy code needs only a '
               'proxy reload.', flush=True)
         if want_json or receipt_file:
             _receipt_mod().emit_receipt('ok', receipt_file=receipt_file)

@@ -168,9 +168,7 @@ PY
 
   reload_rc=0
   reload_detail=""
-  if ! reload_detail="$("$ctl" reload "$UNIT" 2>&1)"; then
-    reload_rc=$?
-  fi
+  reload_detail="$("$ctl" reload "$UNIT" 2>&1)" || reload_rc=$?
   s1="$(_read_invocation_id "$ctl")"
 
   python3 "$PROXY_PY" report-reload \
