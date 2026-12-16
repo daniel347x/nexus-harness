@@ -272,7 +272,7 @@ def _check_claude_gate(
         raise StateRefused("annual_login_refused", "an annual credential admits no Claude start")
 
     # Dan's own Manager launch is outside the seat cap and D5 quota refusal (§3.7).
-    if role == "manager":
+    if role in ("manager", "Manager"):
         if pre.get("account_mismatch"):
             raise StateRefused("account_mismatch", str(pre.get("account_mismatch")))
         if pre.get("scope_mismatch"):

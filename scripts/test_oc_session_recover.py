@@ -23,9 +23,10 @@ if _SCRIPTS not in sys.path:
 
 import oc_seat
 import oc_session_recover
-from claude_headless import channels, client as host_client, host as host_mod
+from claude_headless import accounts, channels, client as host_client, host as host_mod
 from engine import identity
 from engine.identity import INIT_CGROUP_NS
+from engine.login import schema as login_schema
 from engine.room import Room
 from engine.state import StateRefused, messages, schema as state_schema, sessions as session_writers
 from engine.store import Store as EngineStore
@@ -595,6 +596,43 @@ def test_end_to_end_three_field_host_resume_with_f5_x20_double(
 ) -> None:
     """End-to-end act 8 pass against real Host.connection (SO_PEERPIDFD 77) + temporary field_ownership.toml F5 X20 double."""
     eng = _open_engine(tmp_path)
+    login_schema.ensure(eng)
+    rec_email = "recover@example.invalid"
+    rec_id = accounts.email_identity(rec_email)
+    rec_scope = "acct-uuid-rec/org-uuid-rec"
+    with eng.write("login") as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO login_selection "
+            "(engine, label, config_dir, identity, scope, version, selected_at, selected_by) "
+            "VALUES ('claude', 'rec-login', 'default', ?, ?, 1, '2026-12-16T00:00:00Z', 'cc-test-seed')",
+            (rec_id, rec_scope),
+        )
+
+    def _rec_auth_reader(_config_dir: str | None) -> dict[str, Any]:
+        return {
+            "loggedIn": True,
+            "authMethod": "claude.ai",
+            "apiProvider": "firstParty",
+            "email": rec_email,
+            "accountId": "acct-uuid-rec",
+            "subscriptionType": "max",
+            "loginExpiresAt": None,
+        }
+
+    def _rec_bound_usage_reader(_config_dir: str | None) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "auth_refused": False,
+            "profile_ok": True,
+            "usage_ok": True,
+            "scope": rec_scope,
+            "profile_email": rec_email,
+            "profile_identity": rec_id,
+            "usage": {"seven_day": {"utilization": 0.12}, "five_hour": {"utilization": 0.05}},
+            "profile_error": None,
+            "usage_error": None,
+        }
+
     x20_seen: list[dict[str, Any]] = []
     mod_name = "_test_k2_e2e_f5"
     mod = types.ModuleType(mod_name)
@@ -662,6 +700,8 @@ def test_end_to_end_three_field_host_resume_with_f5_x20_double(
             root=tmp_path / "host",
             socket_path=sock_path,
             engine_store=eng,
+            auth_reader=_rec_auth_reader,
+            bound_usage_reader=_rec_bound_usage_reader,
             launch_builder=lambda gen_dir, **kw: {"argv": [sys.executable, "-u", str(script)], "env": dict(os.environ)},
         )
 
