@@ -5683,3 +5683,439 @@ class Room:
             return run(tx)
         with self.store.read_snapshot() as snap:
             return run(snap)
+
+    # F8 operations module readers (Design §5.1, §11.5, I-4)
+
+    _F8_RESTART_ADMISSION_STATES: tuple[str, ...] = ("waiting", "ready", "assigned", "cancelled")
+    _F8_RESTART_RUN_STATES: tuple[str, ...] = ("started", "completed", "refused", "not known")
+    _F8_STANDING_SEATS: tuple[str, ...] = ("role:inbox", "role:desk", "role:allocator")
+    _F8_RESTART_REQUEST_SELECT: str = (
+        "SELECT r.id, r.requested_by, r.requested_at, r.admission_state, "
+        "r.ready_at, r.stop_generation, r.run_id, "
+        "r.cancelled_at, r.cancelled_by, r.cancel_reason, "
+        "run.id AS run__id, run.boot_id AS run__boot_id, run.state AS run__state, "
+        "run.started_at AS run__started_at, run.finished_at AS run__finished_at, "
+        "run.answer_json AS run__answer_json "
+    )
+
+    @staticmethod
+    def _f8_limit(value: Any, *, max_limit: int = 500) -> int:
+        lim = _limit(value)
+        if lim > max_limit:
+            raise ValueError(f"limit must be at most {max_limit}")
+        return lim
+
+    @staticmethod
+    def _project_opencode_restart_run(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": row["id"],
+            "boot_id": row["boot_id"],
+            "state": row["state"],
+            "started_at": row["started_at"],
+            "finished_at": row["finished_at"],
+            "answer_json": row["answer_json"],
+        }
+
+    @staticmethod
+    def _project_opencode_restart_request(row: sqlite3.Row) -> dict[str, Any]:
+        run_id_joined = row["run__id"]
+        run_dict: dict[str, Any] | None = (
+            {
+                "id": run_id_joined,
+                "boot_id": row["run__boot_id"],
+                "state": row["run__state"],
+                "started_at": row["run__started_at"],
+                "finished_at": row["run__finished_at"],
+                "answer_json": row["run__answer_json"],
+            }
+            if run_id_joined is not None
+            else None
+        )
+        admission_state = row["admission_state"]
+        effective_state = (
+            run_dict["state"]
+            if admission_state == "assigned" and run_dict is not None
+            else admission_state
+        )
+        return {
+            "id": row["id"],
+            "requested_by": row["requested_by"],
+            "requested_at": row["requested_at"],
+            "admission_state": admission_state,
+            "effective_state": effective_state,
+            "ready_at": row["ready_at"],
+            "stop_generation": row["stop_generation"],
+            "run_id": row["run_id"],
+            "cancelled_at": row["cancelled_at"],
+            "cancelled_by": row["cancelled_by"],
+            "cancel_reason": row["cancel_reason"],
+            "run": run_dict,
+        }
+
+    # @beacon[
+    #   id=engine-room@Room.opencode_restart_request,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=PK lookup on operations.opencode_restart_requests LEFT JOIN opencode_restart_runs projecting effective_state (run state when assigned, else admission_state) and run dict; returns not_found when absent and unknown_coverage when tables are absent.,
+    # ]
+    @_query
+    def opencode_restart_request(self, request_id: str, *, tx: Any = None) -> dict[str, Any]:
+        """Single PK lookup of one OpenCode restart request joined with its optional run."""
+        rid = _non_empty_str(request_id, "request_id")
+        rows = self._sql_read(
+            self._F8_RESTART_REQUEST_SELECT
+            + "FROM opencode_restart_requests AS r "
+            + "LEFT JOIN opencode_restart_runs AS run ON run.id = r.run_id "
+            + "WHERE r.id = ?",
+            (rid,),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", f"opencode restart request not found: {rid}"))
+        return self._answer(data=self._project_opencode_restart_request(rows[0]))
+
+    # @beacon[
+    #   id=engine-room@Room.opencode_restart_requests,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Bounded keyset-paged reader over operations.opencode_restart_requests (cap 500) using opencode_restart_requests_state_id when admission_state is given or PK index when omitted, LEFT JOIN opencode_restart_runs projecting effective_state.,
+    # ]
+    @_query
+    def opencode_restart_requests(
+        self,
+        *,
+        admission_state: str | None = None,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Keyset-paged listing of OpenCode restart requests optionally filtered by `admission_state`."""
+        if admission_state is not None and (
+            not isinstance(admission_state, str) or admission_state not in self._F8_RESTART_ADMISSION_STATES
+        ):
+            raise ValueError(
+                f"admission_state must be one of {', '.join(self._F8_RESTART_ADMISSION_STATES)}"
+            )
+        lim = self._f8_limit(limit)
+        after_id = self._text_cursor("opencode_restart_requests", cursor)
+        if admission_state is not None:
+            if after_id is None:
+                rows = self._sql_read(
+                    self._F8_RESTART_REQUEST_SELECT
+                    + "FROM opencode_restart_requests AS r INDEXED BY opencode_restart_requests_state_id "
+                    + "LEFT JOIN opencode_restart_runs AS run ON run.id = r.run_id "
+                    + "WHERE r.admission_state = ? ORDER BY r.id ASC LIMIT ?",
+                    (admission_state, lim + 1),
+                    tx=tx,
+                )
+            else:
+                rows = self._sql_read(
+                    self._F8_RESTART_REQUEST_SELECT
+                    + "FROM opencode_restart_requests AS r INDEXED BY opencode_restart_requests_state_id "
+                    + "LEFT JOIN opencode_restart_runs AS run ON run.id = r.run_id "
+                    + "WHERE r.admission_state = ? AND r.id > ? ORDER BY r.id ASC LIMIT ?",
+                    (admission_state, after_id, lim + 1),
+                    tx=tx,
+                )
+        else:
+            if after_id is None:
+                rows = self._sql_read(
+                    self._F8_RESTART_REQUEST_SELECT
+                    + "FROM opencode_restart_requests AS r "
+                    + "LEFT JOIN opencode_restart_runs AS run ON run.id = r.run_id "
+                    + "WHERE r.id >= '' ORDER BY r.id ASC LIMIT ?",
+                    (lim + 1,),
+                    tx=tx,
+                )
+            else:
+                rows = self._sql_read(
+                    self._F8_RESTART_REQUEST_SELECT
+                    + "FROM opencode_restart_requests AS r "
+                    + "LEFT JOIN opencode_restart_runs AS run ON run.id = r.run_id "
+                    + "WHERE r.id > ? ORDER BY r.id ASC LIMIT ?",
+                    (after_id, lim + 1),
+                    tx=tx,
+                )
+        more = len(rows) > lim
+        items = [self._project_opencode_restart_request(r) for r in rows[:lim]]
+        next_cursor = _cursor("opencode_restart_requests", items[-1]["id"]) if (more and items) else None
+        return self._answer(items=items, more=more, cursor=next_cursor)
+
+    # @beacon[
+    #   id=engine-room@Room.opencode_restart_run,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=PK lookup on operations.opencode_restart_runs(id) returning {id, boot_id, state, started_at, finished_at, answer_json} or not_found.,
+    # ]
+    @_query
+    def opencode_restart_run(self, run_id: str, *, tx: Any = None) -> dict[str, Any]:
+        """Single PK lookup of one OpenCode restart run."""
+        rid = _non_empty_str(run_id, "run_id")
+        rows = self._sql_read(
+            "SELECT id, boot_id, state, started_at, finished_at, answer_json "
+            "FROM opencode_restart_runs WHERE id = ?",
+            (rid,),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", f"opencode restart run not found: {rid}"))
+        return self._answer(data=self._project_opencode_restart_run(rows[0]))
+
+    # @beacon[
+    #   id=engine-room@Room.opencode_restart_runs,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Bounded keyset-paged reader over operations.opencode_restart_runs (cap 500): uses opencode_restart_runs_state with rowid cursor (zero temp B-tree) when state is given, or PK index when omitted.,
+    # ]
+    @_query
+    def opencode_restart_runs(
+        self,
+        *,
+        state: str | None = None,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Keyset-paged listing of OpenCode restart runs optionally filtered by `state`."""
+        if state is not None and (
+            not isinstance(state, str) or state not in self._F8_RESTART_RUN_STATES
+        ):
+            raise ValueError(f"state must be one of {', '.join(self._F8_RESTART_RUN_STATES)}")
+        lim = self._f8_limit(limit)
+        if state is not None:
+            after_rid = self._id_cursor("opencode_restart_runs_state", cursor)
+            if after_rid is None:
+                rows = self._sql_read(
+                    "SELECT rowid AS _rid, id, boot_id, state, started_at, finished_at, answer_json "
+                    "FROM opencode_restart_runs INDEXED BY opencode_restart_runs_state "
+                    "WHERE state = ? ORDER BY rowid ASC LIMIT ?",
+                    (state, lim + 1),
+                    tx=tx,
+                )
+            else:
+                rows = self._sql_read(
+                    "SELECT rowid AS _rid, id, boot_id, state, started_at, finished_at, answer_json "
+                    "FROM opencode_restart_runs INDEXED BY opencode_restart_runs_state "
+                    "WHERE state = ? AND rowid > ? ORDER BY rowid ASC LIMIT ?",
+                    (state, after_rid, lim + 1),
+                    tx=tx,
+                )
+            more = len(rows) > lim
+            page_rows = rows[:lim]
+            items = [self._project_opencode_restart_run(r) for r in page_rows]
+            next_cursor = (
+                _cursor("opencode_restart_runs_state", int(page_rows[-1]["_rid"]))
+                if (more and page_rows)
+                else None
+            )
+            return self._answer(items=items, more=more, cursor=next_cursor)
+
+        after_id = self._text_cursor("opencode_restart_runs", cursor)
+        if after_id is None:
+            rows = self._sql_read(
+                "SELECT id, boot_id, state, started_at, finished_at, answer_json "
+                "FROM opencode_restart_runs WHERE id >= '' ORDER BY id ASC LIMIT ?",
+                (lim + 1,),
+                tx=tx,
+            )
+        else:
+            rows = self._sql_read(
+                "SELECT id, boot_id, state, started_at, finished_at, answer_json "
+                "FROM opencode_restart_runs WHERE id > ? ORDER BY id ASC LIMIT ?",
+                (after_id, lim + 1),
+                tx=tx,
+            )
+        more = len(rows) > lim
+        items = [self._project_opencode_restart_run(r) for r in rows[:lim]]
+        next_cursor = _cursor("opencode_restart_runs", items[-1]["id"]) if (more and items) else None
+        return self._answer(items=items, more=more, cursor=next_cursor)
+
+    # @beacon[
+    #   id=engine-room@Room.standing_stand_down,
+    #   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,
+    #   kind=ast,
+    #   comment=PK lookup on operations.standing_stand_downs(seat) for canonical standing seats (role:inbox, role:desk, role:allocator), returning seat_number-scoped stand-down fact or not_found.,
+    # ]
+    @_query
+    def standing_stand_down(self, seat: str, *, tx: Any = None) -> dict[str, Any]:
+        """Single PK lookup of one standing seat's `seat_number`-scoped stand-down declaration."""
+        if not isinstance(seat, str) or seat not in self._F8_STANDING_SEATS:
+            raise ValueError(f"seat must be one of {', '.join(self._F8_STANDING_SEATS)}")
+        rows = self._sql_read(
+            "SELECT seat, seat_number, stood_down_at, stood_down_by "
+            "FROM standing_stand_downs WHERE seat = ?",
+            (seat,),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", f"standing stand-down not found: {seat}"))
+        row = rows[0]
+        return self._answer(
+            data={
+                "seat": row["seat"],
+                "seat_number": int(row["seat_number"]),
+                "stood_down_at": row["stood_down_at"],
+                "stood_down_by": row["stood_down_by"],
+            }
+        )
+
+    # @beacon[
+    #   id=engine-room@Room.program_wait,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=PK lookup on operations.program_waits(program) validating canonical [ap:CORE] handle and returning {program, waited_on_at, waited_on_by} or not_found.,
+    # ]
+    @_query
+    def program_wait(self, program: str, *, tx: Any = None) -> dict[str, Any]:
+        """Single PK lookup of a program's Dan-waits-on declaration."""
+        pid = _ap_handle(program)
+        rows = self._sql_read(
+            "SELECT program, waited_on_at, waited_on_by FROM program_waits WHERE program = ?",
+            (pid,),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", f"program wait not found: {pid}"))
+        return self._answer(data=dict(rows[0]))
+
+    # @beacon[
+    #   id=engine-room@Room.program_waits,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Bounded keyset-paged PK scan over operations.program_waits (cap 500, ORDER BY program ASC) for oc.sh managers.,
+    # ]
+    @_query
+    def program_waits(
+        self,
+        *,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Keyset-paged listing of active `program_waits` declarations in `program ASC` order."""
+        lim = self._f8_limit(limit)
+        after_prog = self._text_cursor("program_waits", cursor)
+        if after_prog is None:
+            rows = self._sql_read(
+                "SELECT program, waited_on_at, waited_on_by "
+                "FROM program_waits WHERE program >= '' ORDER BY program ASC LIMIT ?",
+                (lim + 1,),
+                tx=tx,
+            )
+        else:
+            rows = self._sql_read(
+                "SELECT program, waited_on_at, waited_on_by "
+                "FROM program_waits WHERE program > ? ORDER BY program ASC LIMIT ?",
+                (after_prog, lim + 1),
+                tx=tx,
+            )
+        more = len(rows) > lim
+        items = [dict(r) for r in rows[:lim]]
+        next_cursor = _cursor("program_waits", items[-1]["program"]) if (more and items) else None
+        return self._answer(items=items, more=more, cursor=next_cursor)
+
+    # @beacon[
+    #   id=engine-room@Room.delete_guard_mode,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Singleton PK lookup on operations.delete_guard_mode(id = 1) returning {mode, version, set_at, set_by} (omitting constant structural id) or not_found.,
+    # ]
+    @_query
+    def delete_guard_mode(self, *, tx: Any = None) -> dict[str, Any]:
+        """Singleton delete-guard mode `{mode, version, set_at, set_by}`, or `not_found`."""
+        rows = self._sql_read(
+            "SELECT mode, version, set_at, set_by FROM delete_guard_mode WHERE id = 1",
+            (),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", "delete_guard_mode is not recorded"))
+        row = rows[0]
+        return self._answer(
+            data={
+                "mode": row["mode"],
+                "version": int(row["version"]),
+                "set_at": row["set_at"],
+                "set_by": row["set_by"],
+            }
+        )
+
+    # @beacon[
+    #   id=engine-room@Room.backup_deadline,
+    #   slice_labels=opc-room-api,opc-data-map,opc-mail,
+    #   kind=ast,
+    #   comment=Single-snapshot PK lookup on operations.backup_deadlines(key) + PK lookup of messages(message_id) projecting {key, n, message_id, message} (matching Room.deadline) or not_found.,
+    # ]
+    @_query
+    def backup_deadline(self, key: str, *, tx: Any = None) -> dict[str, Any]:
+        """Single PK lookup of one `backup_deadlines` head pointer and its projected `messages` row."""
+        bkey = _non_empty_str(key, "key")
+
+        def run(reader: Any) -> dict[str, Any]:
+            rows = self._sql_read(
+                "SELECT key, n, message_id FROM backup_deadlines WHERE key = ?",
+                (bkey,),
+                tx=reader,
+            )
+            if not rows:
+                return self._answer(error=("not_found", f"backup deadline not found: {bkey}"))
+            row = rows[0]
+            mid = int(row["message_id"])
+            msg_rows = self._sql_read(
+                "SELECT * FROM messages WHERE id = ?",
+                (mid,),
+                tx=reader,
+            )
+            msg_data = _project_message(msg_rows[0]) if msg_rows else None
+            return self._answer(
+                data={
+                    "key": row["key"],
+                    "n": int(row["n"]),
+                    "message_id": mid,
+                    "message": msg_data,
+                }
+            )
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    # @beacon[
+    #   id=engine-room@Room.archive_target,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=PK lookup on operations.archive_targets(program) validating canonical [ap:CORE] handle and returning {program, dock, set_by, set_at} or not_found.,
+    # ]
+    @_query
+    def archive_target(self, program: str, *, tx: Any = None) -> dict[str, Any]:
+        """Single PK lookup of a program's recorded earlier-record Dock handle."""
+        pid = _ap_handle(program)
+        rows = self._sql_read(
+            "SELECT program, dock, set_by, set_at FROM archive_targets WHERE program = ?",
+            (pid,),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", f"archive target not found: {pid}"))
+        return self._answer(data=dict(rows[0]))
+
+    # @beacon[
+    #   id=engine-room@Room.program_archive,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=PK lookup on operations.program_archives(program) validating canonical [ap:CORE] handle and returning {program, archive_path, archive_sha256, observed_by, observed_at, basis} or not_found.,
+    # ]
+    @_query
+    def program_archive(self, program: str, *, tx: Any = None) -> dict[str, Any]:
+        """Single PK lookup of a program's recorded whole-program archive fact."""
+        pid = _ap_handle(program)
+        rows = self._sql_read(
+            "SELECT program, archive_path, archive_sha256, observed_by, observed_at, basis "
+            "FROM program_archives WHERE program = ?",
+            (pid,),
+            tx=tx,
+        )
+        if not rows:
+            return self._answer(error=("not_found", f"program archive not found: {pid}"))
+        return self._answer(data=dict(rows[0]))

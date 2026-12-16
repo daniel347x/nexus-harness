@@ -39,6 +39,12 @@ factory = "engine.app.fillers:build_f4_fillers"
 interfaces = ["X14"]
 store_modules = []
 
+[[extension_fillers]]
+piece = "F8"
+factory = "engine.operations.fillers:build_f8_fillers"
+interfaces = ["X1", "X5", "X7", "X21"]
+store_modules = ["operations"]
+
 [[message_key_families]]
 piece = "F5"
 prefixes = ["deadline:", "base-gone:"]
@@ -3146,3 +3152,410 @@ table = "refusals_events"
 column = "detail"
 owner_script = "engine.refusals.store.record_refusal"
 moment = "refusal detail message recorded inside Store.write('refusals') post-rollback"
+
+# --- F8 operations (45 rows across 9 tables; Store module 'operations', Design §5.1 & §11.5) ---
+
+[[fields]]
+block = "engine.operations.opencode_restart_runs"
+field = "id"
+plane = "managed"
+table = "opencode_restart_runs"
+column = "id"
+owner_script = "engine.operations.store.claim_ready_opencode_restart_cohort"
+moment = "unit INVOCATION_ID written inside Store.write('operations') when claiming a ready restart cohort"
+
+[[fields]]
+block = "engine.operations.opencode_restart_runs"
+field = "boot_id"
+plane = "managed"
+table = "opencode_restart_runs"
+column = "boot_id"
+owner_script = "engine.operations.store.claim_ready_opencode_restart_cohort"
+moment = "kernel boot_id captured at the cohort-claim act inside Store.write('operations')"
+
+[[fields]]
+block = "engine.operations.opencode_restart_runs"
+field = "state"
+plane = "managed"
+table = "opencode_restart_runs"
+column = "state"
+owner_script = "engine.operations.store.claim_ready_opencode_restart_cohort"
+moment = "'started' at cohort claim, then CAS to 'completed'|'refused'|'not known' via finish_opencode_restart_run, mark_interrupted_opencode_restart_runs, or recover_opencode_restart_run"
+
+[[fields]]
+block = "engine.operations.opencode_restart_runs"
+field = "started_at"
+plane = "managed"
+table = "opencode_restart_runs"
+column = "started_at"
+owner_script = "engine.operations.store.claim_ready_opencode_restart_cohort"
+moment = "epoch timestamp recorded inside Store.write('operations') when the restart run starts"
+
+[[fields]]
+block = "engine.operations.opencode_restart_runs"
+field = "finished_at"
+plane = "managed"
+table = "opencode_restart_runs"
+column = "finished_at"
+owner_script = "engine.operations.store.finish_opencode_restart_run"
+moment = "epoch timestamp recorded on transition from 'started' to terminal state (NULL while started)"
+
+[[fields]]
+block = "engine.operations.opencode_restart_runs"
+field = "answer_json"
+plane = "managed"
+table = "opencode_restart_runs"
+column = "answer_json"
+owner_script = "engine.operations.store.finish_opencode_restart_run"
+moment = "JSON-encoded native/script outcome or interruption/recovery record written on terminal transition (NULL while started)"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "id"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "id"
+owner_script = "engine.operations.store.create_opencode_restart_request"
+moment = "caller-supplied stable idempotency key written inside Store.write('operations') by role:primary"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "requested_by"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "requested_by"
+owner_script = "engine.operations.store.create_opencode_restart_request"
+moment = "attested role:primary session id recorded at waiting request creation"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "requested_at"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "requested_at"
+owner_script = "engine.operations.store.create_opencode_restart_request"
+moment = "epoch timestamp recorded at waiting request creation"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "admission_state"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "admission_state"
+owner_script = "engine.operations.store.create_opencode_restart_request"
+moment = "'waiting' at creation, 'ready' on requester's own F8 X5 stop, 'assigned' at cohort claim, or 'cancelled' on explicit or unrunnable-waiting cancel"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "ready_at"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "ready_at"
+owner_script = "engine.operations.fillers.x5_stop_operations"
+moment = "epoch timestamp recorded inside requester's own stop transaction when admission_state moves waiting -> ready"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "stop_generation"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "stop_generation"
+owner_script = "engine.operations.fillers.x5_stop_operations"
+moment = "requester's recorded sessions.generation at its own X5 stop (NULL for OpenCode requesters)"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "run_id"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "run_id"
+owner_script = "engine.operations.store.claim_ready_opencode_restart_cohort"
+moment = "opencode_restart_runs.id written atomically when ready requests are assigned to one restart run"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "cancelled_at"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "cancelled_at"
+owner_script = "engine.operations.store.cancel_opencode_restart_request"
+moment = "epoch timestamp recorded on explicit or unrunnable-waiting cancellation (NULL unless cancelled)"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "cancelled_by"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "cancelled_by"
+owner_script = "engine.operations.store.cancel_opencode_restart_request"
+moment = "attested requester/role:primary session id or restart unit actor recorded on cancellation"
+
+[[fields]]
+block = "engine.operations.opencode_restart_requests"
+field = "cancel_reason"
+plane = "managed"
+table = "opencode_restart_requests"
+column = "cancel_reason"
+owner_script = "engine.operations.store.cancel_opencode_restart_request"
+moment = "explicit cancel reason or 'requester_closed'|'requester_gone' recorded on cancellation"
+
+[[fields]]
+block = "engine.operations.standing_stand_downs"
+field = "seat"
+plane = "managed"
+table = "standing_stand_downs"
+column = "seat"
+owner_script = "engine.operations.store.stand_down_standing_seat"
+moment = "canonical standing seat ('role:inbox'|'role:desk'|'role:allocator') upserted inside the atomic stand-down close transaction"
+
+[[fields]]
+block = "engine.operations.standing_stand_downs"
+field = "seat_number"
+plane = "managed"
+table = "standing_stand_downs"
+column = "seat_number"
+owner_script = "engine.operations.store.stand_down_standing_seat"
+moment = "held session's recorded sessions.seat_number scoping the stand-down declaration until a higher seating supersedes it"
+
+[[fields]]
+block = "engine.operations.standing_stand_downs"
+field = "stood_down_at"
+plane = "managed"
+table = "standing_stand_downs"
+column = "stood_down_at"
+owner_script = "engine.operations.store.stand_down_standing_seat"
+moment = "epoch timestamp recorded inside the atomic stand-down close transaction"
+
+[[fields]]
+block = "engine.operations.standing_stand_downs"
+field = "stood_down_by"
+plane = "managed"
+table = "standing_stand_downs"
+column = "stood_down_by"
+owner_script = "engine.operations.store.stand_down_standing_seat"
+moment = "attested role:primary or seat-holder session id recorded inside the atomic stand-down close transaction"
+
+[[fields]]
+block = "engine.operations.program_waits"
+field = "program"
+plane = "managed"
+table = "program_waits"
+column = "program"
+owner_script = "engine.operations.store.set_program_wait"
+moment = "canonical [ap:CORE] program id upserted by role:primary and deleted by clear_program_wait, F8 X7 seal, or F8 X5 non-sealing lead done stop"
+
+[[fields]]
+block = "engine.operations.program_waits"
+field = "waited_on_at"
+plane = "managed"
+table = "program_waits"
+column = "waited_on_at"
+owner_script = "engine.operations.store.set_program_wait"
+moment = "epoch timestamp recorded inside Store.write('operations') when role:primary sets program_waits"
+
+[[fields]]
+block = "engine.operations.program_waits"
+field = "waited_on_by"
+plane = "managed"
+table = "program_waits"
+column = "waited_on_by"
+owner_script = "engine.operations.store.set_program_wait"
+moment = "attested role:primary session id recorded when program_waits is set"
+
+[[fields]]
+block = "engine.operations.delete_guard_mode"
+field = "id"
+plane = "managed"
+table = "delete_guard_mode"
+column = "id"
+owner_script = "engine.operations.store.set_delete_guard_mode"
+moment = "singleton primary key (1) written inside Store.write('operations') at initial delete_guard_mode insert"
+
+[[fields]]
+block = "engine.operations.delete_guard_mode"
+field = "mode"
+plane = "managed"
+table = "delete_guard_mode"
+column = "mode"
+owner_script = "engine.operations.store.set_delete_guard_mode"
+moment = "explicit 'enforce'|'shadow'|'off' value written by role:primary under version CAS"
+
+[[fields]]
+block = "engine.operations.delete_guard_mode"
+field = "version"
+plane = "managed"
+table = "delete_guard_mode"
+column = "version"
+owner_script = "engine.operations.store.set_delete_guard_mode"
+moment = "monotonic CAS version starting at 1 on initial insert and incremented on each exact-version update"
+
+[[fields]]
+block = "engine.operations.delete_guard_mode"
+field = "set_at"
+plane = "managed"
+table = "delete_guard_mode"
+column = "set_at"
+owner_script = "engine.operations.store.set_delete_guard_mode"
+moment = "epoch timestamp recorded inside Store.write('operations') on each mode update"
+
+[[fields]]
+block = "engine.operations.delete_guard_mode"
+field = "set_by"
+plane = "managed"
+table = "delete_guard_mode"
+column = "set_by"
+owner_script = "engine.operations.store.set_delete_guard_mode"
+moment = "attested role:primary session id recorded on each mode update"
+
+[[fields]]
+block = "engine.operations.backup_deadlines"
+field = "key"
+plane = "managed"
+table = "backup_deadlines"
+column = "key"
+owner_script = "engine.operations.store.issue_first_backup_deadline"
+moment = "configured backup deadline key written in ('operations','state') at initial issuance or attested renewal"
+
+[[fields]]
+block = "engine.operations.backup_deadlines"
+field = "n"
+plane = "managed"
+table = "backup_deadlines"
+column = "n"
+owner_script = "engine.operations.store.renew_backup_deadline"
+moment = "monotonic ring sequence number (1 on first issuance, head+1 on each post-receipt renewal)"
+
+[[fields]]
+block = "engine.operations.backup_deadlines"
+field = "message_id"
+plane = "managed"
+table = "backup_deadlines"
+column = "message_id"
+owner_script = "engine.operations.store.renew_backup_deadline"
+moment = "core messages.id of the current backup-due:<key>:<n> ring written atomically with Mail insert"
+
+[[fields]]
+block = "engine.operations.archive_targets"
+field = "program"
+plane = "managed"
+table = "archive_targets"
+column = "program"
+owner_script = "engine.operations.store.set_archive_target"
+moment = "canonical [ap:CORE] program id recorded inside Store.write('operations') by program holder or role:primary"
+
+[[fields]]
+block = "engine.operations.archive_targets"
+field = "dock"
+plane = "managed"
+table = "archive_targets"
+column = "dock"
+owner_script = "engine.operations.store.set_archive_target"
+moment = "earlier-record Anchor Dock handle recorded after live NEXUS handle/ancestry verification outside SQLite"
+
+[[fields]]
+block = "engine.operations.archive_targets"
+field = "set_by"
+plane = "managed"
+table = "archive_targets"
+column = "set_by"
+owner_script = "engine.operations.store.set_archive_target"
+moment = "attested program:<P> holder or role:primary session id recorded when setting archive_targets"
+
+[[fields]]
+block = "engine.operations.archive_targets"
+field = "set_at"
+plane = "managed"
+table = "archive_targets"
+column = "set_at"
+owner_script = "engine.operations.store.set_archive_target"
+moment = "epoch timestamp recorded when setting archive_targets"
+
+[[fields]]
+block = "engine.operations.program_archives"
+field = "program"
+plane = "managed"
+table = "program_archives"
+column = "program"
+owner_script = "engine.operations.store.record_program_archive"
+moment = "canonical [ap:CORE] sealed program id (0 open sessions verified) recorded after confirmed delete or operator observation"
+
+[[fields]]
+block = "engine.operations.program_archives"
+field = "archive_path"
+plane = "managed"
+table = "program_archives"
+column = "archive_path"
+owner_script = "engine.operations.store.record_program_archive"
+moment = "verified export archive file path written inside short Store.write('operations') after external export/hash work"
+
+[[fields]]
+block = "engine.operations.program_archives"
+field = "archive_sha256"
+plane = "managed"
+table = "program_archives"
+column = "archive_sha256"
+owner_script = "engine.operations.store.record_program_archive"
+moment = "64-hex lowercase SHA-256 of the verified archive file computed outside SQLite"
+
+[[fields]]
+block = "engine.operations.program_archives"
+field = "observed_by"
+plane = "managed"
+table = "program_archives"
+column = "observed_by"
+owner_script = "engine.operations.store.record_program_archive"
+moment = "attested role:primary session id or kernel-attested archival job unit id (confirmed_delete only)"
+
+[[fields]]
+block = "engine.operations.program_archives"
+field = "observed_at"
+plane = "managed"
+table = "program_archives"
+column = "observed_at"
+owner_script = "engine.operations.store.record_program_archive"
+moment = "epoch timestamp recorded inside short Store.write('operations') when recording the archive fact"
+
+[[fields]]
+block = "engine.operations.program_archives"
+field = "basis"
+plane = "managed"
+table = "program_archives"
+column = "basis"
+owner_script = "engine.operations.store.record_program_archive"
+moment = "'confirmed_delete' after confirmed whole-program delete or 'operator_observed' for explicit primary observation"
+
+[[fields]]
+block = "engine.operations.halt_recovery_sessions"
+field = "incident_id"
+plane = "managed"
+table = "halt_recovery_sessions"
+column = "incident_id"
+owner_script = "engine.operations.store.record_halt_recovery_session"
+moment = "active halt.lock incident id read in outside-SQLite preflight and written in F8 X1(phase='record')"
+
+[[fields]]
+block = "engine.operations.halt_recovery_sessions"
+field = "session_id"
+plane = "managed"
+table = "halt_recovery_sessions"
+column = "session_id"
+owner_script = "engine.operations.store.record_halt_recovery_session"
+moment = "new recovery manager_fork or inherited child session id written inside sessions.start F8 X1(phase='record')"
+
+[[fields]]
+block = "engine.operations.halt_recovery_sessions"
+field = "granted_by"
+plane = "managed"
+table = "halt_recovery_sessions"
+column = "granted_by"
+owner_script = "engine.operations.store.record_halt_recovery_session"
+moment = "attested role:primary or registered halt-recovery parent caller id written inside F8 X1(phase='record')"
+
+[[fields]]
+block = "engine.operations.halt_recovery_sessions"
+field = "granted_at"
+plane = "managed"
+table = "halt_recovery_sessions"
+column = "granted_at"
+owner_script = "engine.operations.store.record_halt_recovery_session"
+moment = "epoch timestamp recorded inside sessions.start F8 X1(phase='record')"
