@@ -1,16 +1,18 @@
 """Core single-owner writers for the `messages` table (Destination 2, I-5, Design §5 & §7)."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
+import inspect
 import math
+from pathlib import Path
 import time
 from typing import Any, Mapping
 
 from .. import identity, store as engine_store
 from ..identity import IdentityRefused
 from . import CoreExtensions, FillerLoadError, StateRefused, require_executable_filler
-from .process import read_process
+from . import process as state_process
 
 STANDING_SEATS: frozenset[str] = frozenset({
     "role:primary",
@@ -27,6 +29,7 @@ VALID_MESSAGE_KINDS: frozenset[str] = frozenset({
     "carry",
 })
 VALID_DELIVERIES: frozenset[str] = frozenset({"steer", "queue"})
+_VALID_STOP_KINDS: frozenset[str] = frozenset({"done", "partial", "failed", "halted", "waiting", "handoff"})
 _SYSTEM_SENDERS: frozenset[str] = frozenset({"engine", "claude-host"})
 
 
@@ -759,58 +762,197 @@ def _parse_wake_at(raw: str) -> float | None:
     return numeric if math.isfinite(numeric) else None
 
 
-def _wake_is_due(tx: Any, wake: str, now: float) -> bool:
+def _gone_reason(
+    stored_boot_id: Any,
+    *,
+    boot_id_path: Path | None = None,
+) -> str:
+    eff_boot_path = (
+        state_process.BOOT_ID_PATH
+        if boot_id_path is None or boot_id_path is state_process._DEFAULT_BOOT_ID_PATH
+        else Path(boot_id_path)
+    )
+    current = state_process._read_boot_id(eff_boot_path)
+    if current and isinstance(stored_boot_id, str) and stored_boot_id.strip() and stored_boot_id.strip() != current:
+        return "host rebooted"
+    return "process gone"
+
+
+def _call_read_proc(
+    read_proc: Callable[..., str],
+    pid: Any,
+    pid_start: Any,
+    boot_id: Any,
+    boot_id_path: Path,
+) -> str:
+    if read_proc is state_process.read_process:
+        return read_proc(pid, pid_start, boot_id, boot_id_path=boot_id_path)
+    try:
+        sig = inspect.signature(read_proc)
+    except (TypeError, ValueError):
+        return read_proc(pid, pid_start, boot_id)
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or (
+            param.name == "boot_id_path"
+            and param.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        ):
+            return read_proc(pid, pid_start, boot_id, boot_id_path=boot_id_path)
+    return read_proc(pid, pid_start, boot_id)
+
+
+# @beacon[
+#   id=engine.state.messages@evaluate_wake,
+#   slice_labels=opc-data-map,opc-mail,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Single authoritative wake evaluator (now, at:<T>, covered:<M>, gone:<S>) shared by worker.evaluate_wake, messages._wake_is_due, first_due_waiting_message, and Room.recovery_work: resolves root carry_of chains via indexed lookup, checks returned, covered:<stop_kind>, pre/post-pass close_requested_at, and I-9 read_process=='gone' with reboot/process detail, holding False on 'not known'.,
+# ]
+def evaluate_wake(
+    tx: Any,
+    row: Mapping[str, Any],
+    *,
+    now: float,
+    read_proc: Callable[..., str] | None = None,
+    boot_id_path: Path | None = None,
+) -> tuple[bool, str | None, str | None]:
+    """Evaluate a message's wake condition on core facts and I-9 alone.
+
+    Returns ``(is_due, rang_on, gone_detail)``. Never fires on I-9 ``'not known'``.
+    """
+    wake = row["wake"]
+    is_ring = row["kind"] == "ring"
     if wake == "now":
-        return True
+        return True, None, None
     if wake.startswith("at:"):
         due_at = _parse_wake_at(wake[3:].strip())
-        return due_at is not None and due_at <= now
+        if due_at is not None and due_at <= now:
+            return True, ("time" if is_ring else None), None
+        return False, None, None
+    eff_read_proc = state_process.read_process if read_proc is None else read_proc
+    eff_boot_path = (
+        state_process.BOOT_ID_PATH
+        if boot_id_path is None or boot_id_path is state_process._DEFAULT_BOOT_ID_PATH
+        else Path(boot_id_path)
+    )
     if wake.startswith("covered:"):
         raw_mid = wake[len("covered:") :].strip()
-        if not raw_mid.isdigit() or int(raw_mid) <= 0:
-            return False
-        target = tx.execute(
-            "SELECT state, passed_to, passed_seq FROM messages WHERE id = ?",
-            (int(raw_mid),),
+        if not raw_mid.isascii() or not raw_mid.isdigit() or int(raw_mid) <= 0:
+            return False, None, None
+        mid = int(raw_mid)
+        origin = tx.execute(
+            'SELECT id, "to", state, passed_to, passed_seq, carry_of FROM messages WHERE id = ?',
+            (mid,),
         ).fetchone()
-        if target is None:
-            return False
+        if origin is None:
+            return False, None, None
+        root_id = int(origin["carry_of"]) if origin["carry_of"] is not None else int(origin["id"])
+        # A later cover cannot release an input whose newest carry is still waiting.
+        carry_row = tx.execute(
+            'SELECT id, "to", state, passed_to, passed_seq FROM messages '
+            "WHERE carry_of = ? ORDER BY id DESC LIMIT 1",
+            (root_id,),
+        ).fetchone()
+        if carry_row is not None and int(carry_row["id"]) >= root_id:
+            target = carry_row
+        elif origin["carry_of"] is None:
+            target = origin
+        else:
+            target = tx.execute(
+                'SELECT id, "to", state, passed_to, passed_seq FROM messages WHERE id = ?',
+                (root_id,),
+            ).fetchone()
+            if target is None:
+                return False, None, None
         if target["state"] == "returned":
-            return True
-        if target["state"] == "passed" and target["passed_to"] is not None:
+            return True, ("returned" if is_ring else None), None
+
+        sess = None
+        if target["passed_to"] is not None:
             sess = tx.execute(
-                "SELECT covered_seq, close_requested_at FROM sessions WHERE id = ?",
+                "SELECT id, engine, pid, pid_start, boot_id, covered_seq, stop_kind, close_requested_at "
+                "FROM sessions WHERE id = ?",
                 (target["passed_to"],),
             ).fetchone()
-            if sess is not None:
-                if sess["close_requested_at"] is not None:
-                    return True
-                if target["passed_seq"] is not None and sess["covered_seq"] >= target["passed_seq"]:
-                    return True
-        return False
+        else:
+            target_to = target["to"]
+            if isinstance(target_to, str) and target_to:
+                sess = tx.execute(
+                    "SELECT id, engine, pid, pid_start, boot_id, covered_seq, stop_kind, close_requested_at "
+                    "FROM sessions WHERE id = ?",
+                    (target_to,),
+                ).fetchone()
+                if sess is None:
+                    sess = tx.execute(
+                        "SELECT id, engine, pid, pid_start, boot_id, covered_seq, stop_kind, close_requested_at "
+                        "FROM sessions WHERE seat = ? AND holds_seat = 1",
+                        (target_to,),
+                    ).fetchone()
+        if sess is None:
+            return False, None, None
+        if (
+            target["state"] == "passed"
+            and target["passed_to"] is not None
+            and target["passed_seq"] is not None
+            and sess["covered_seq"] >= target["passed_seq"]
+        ):
+            stop_kind = sess["stop_kind"] if sess["stop_kind"] in _VALID_STOP_KINDS else "done"
+            return True, (f"covered:{stop_kind}" if is_ring else None), None
+        if sess["close_requested_at"] is not None:
+            return True, ("closed" if is_ring else None), None
+        if sess["engine"] in ("claude", "antigravity"):
+            pstate = _call_read_proc(
+                eff_read_proc, sess["pid"], sess["pid_start"], sess["boot_id"], eff_boot_path
+            )
+            if pstate == "gone":
+                detail = _gone_reason(sess["boot_id"], boot_id_path=eff_boot_path)
+                return True, ("gone" if is_ring else None), detail
+        return False, None, None
     if wake.startswith("gone:"):
         target_sid = wake[len("gone:") :].strip()
         if not target_sid:
-            return False
+            return False, None, None
         sess = tx.execute(
             "SELECT engine, pid, pid_start, boot_id, close_requested_at FROM sessions WHERE id = ?",
             (target_sid,),
         ).fetchone()
         if sess is None:
-            return False
+            return False, None, None
         if sess["close_requested_at"] is not None:
-            return True
+            return True, ("closed" if is_ring else None), None
         if sess["engine"] in ("claude", "antigravity"):
-            return read_process(sess["pid"], sess["pid_start"], sess["boot_id"]) == "gone"
-        return False
-    return False
+            pstate = _call_read_proc(
+                eff_read_proc, sess["pid"], sess["pid_start"], sess["boot_id"], eff_boot_path
+            )
+            if pstate == "gone":
+                detail = _gone_reason(sess["boot_id"], boot_id_path=eff_boot_path)
+                return True, ("gone" if is_ring else None), detail
+        return False, None, None
+    return False, None, None
+
+
+def _wake_is_due(
+    tx: Any,
+    wake: str,
+    now: float,
+    *,
+    read_proc: Callable[..., str] | None = None,
+    boot_id_path: Path | None = None,
+) -> bool:
+    """Boolean projection of the single authoritative `evaluate_wake` evaluator."""
+    is_due, _rang_on, _gone_detail = evaluate_wake(
+        tx,
+        {"wake": wake, "kind": "steer"},
+        now=now,
+        read_proc=read_proc,
+        boot_id_path=boot_id_path,
+    )
+    return is_due
 
 
 # @beacon[
 #   id=engine.state.messages@first_due_waiting_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=ONE shared core due-waiting-message admissibility evaluator (CH-R; consumed by sessions.recovery_work and later loop step 3): scans idx_messages_to_state_id across addresses ordered by id ASC, optionally excluding job:oc-base-warm while keeping NULL sender, checks open program: lifecycle, skips superseded roots, evaluates now/at/covered/gone wakes on core facts only (excluding recipient liveness), and returns lowest admissible id or None.,
+#   comment=ONE shared core due-waiting-message admissibility evaluator (CH-R; consumed by sessions.recovery_work and Room.recovery_work): scans idx_messages_to_state_id across addresses ordered by id ASC, optionally excluding job:oc-base-warm while keeping NULL sender, checks open program: lifecycle, skips superseded roots, delegates all wake checks to the single shared evaluate_wake (via _wake_is_due, excluding recipient liveness), and returns lowest admissible id or None.,
 # ]
 def first_due_waiting_message(
     tx: Any,
@@ -818,6 +960,8 @@ def first_due_waiting_message(
     *,
     now: float,
     exclude_warm: bool = True,
+    read_proc: Callable[..., str] | None = None,
+    boot_id_path: Path | None = None,
 ) -> int | None:
     """Return the lowest admissible due waiting message id across `addresses`, or `None`."""
     unique_addrs: list[str] = []
@@ -868,7 +1012,7 @@ def first_due_waiting_message(
         root_id = int(row["carry_of"]) if row["carry_of"] is not None else int(row["id"])
         if is_superseded(tx, root_id):
             continue
-        if _wake_is_due(tx, row["wake"], ts):
+        if _wake_is_due(tx, row["wake"], ts, read_proc=read_proc, boot_id_path=boot_id_path):
             return int(row["id"])
     return None
 

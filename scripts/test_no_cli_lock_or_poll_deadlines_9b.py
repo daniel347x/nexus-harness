@@ -49,26 +49,22 @@ PRODUCTION_9B_FILES: tuple[str, ...] = (
 )
 
 
-class RoomWatchError(RuntimeError):
-    """Typed watch error raised by Unit 2 Room.await_boom_runs on inotify failure (zero poll fallback)."""
-
-
-class BoomRunNotFoundError(LookupError):
-    """Typed missing-run error raised by Unit 2 Room.await_boom_runs (never coerced to 'ready')."""
-
-
-def _libc():
-    return ctypes.CDLL("libc.so.6", use_errno=True)
+from engine.prog.boom import Boom
+from engine.room import BoomRunNotFoundError, Room, RoomWatchError
+from engine.state import process as state_process, schema as state_schema
+from engine.store import Store
 
 
 def test_await_boom_runs_delegates_to_room_arms_watch_before_read_wakes_post_commit_fails_loudly_on_watch_error_and_exits_on_cancelled(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """oc_view_run.await_boom_runs delegates strictly to Room.await_boom_runs with zero sleep, zero store paths, and explicit cancelled exit."""
+    """oc_view_run.await_boom_runs and real Room.await_boom_runs arm inotify before read, wake on boom.wake, and fail loudly."""
     import oc_view_run as view_run
 
     assert view_run.TERMINAL == frozenset({"ready", "failed", "cancelled"})
     assert not hasattr(view_run, "wait_runs")
+    assert hasattr(Room, "await_boom_runs")
 
     # Zero engine.sqlite3 or boom.wake references in any client module.
     for name in ("oc_view_run.py", "oc_view_now.py", "oc_view_find.py"):
@@ -76,87 +72,132 @@ def test_await_boom_runs_delegates_to_room_arms_watch_before_read_wakes_post_com
         assert "engine.sqlite3" not in src, f"{name} must not name engine.sqlite3"
         assert "boom.wake" not in src, f"{name} must not name boom.wake"
 
-    # Real Linux inotify arm-before-read + post-commit wake simulation inside a Room double (zero time.sleep).
-    wake_file = tmp_path / "wake.doorbell"
-    fd = os.open(wake_file, os.O_CREAT | os.O_RDONLY, 0o644)
-    os.close(fd)
+    # Prove real file-backed Store + Boom + Room (zero mock _InotifyRoom, zero time.sleep).
+    db_path = tmp_path / "boom_9b" / "engine.sqlite3"
+    store = Store.open(db_path, create=True)
+    try:
+        state_schema.ensure(store)
+        Boom.ensure(store)
+        boom = Boom(store)
+        boom.register_program("p1", "[ap:BM9B01]")
+        witness = state_process.capture_witness(os.getpid())
+        assert witness is not None
 
-    state_lock = threading.Lock()
-    runs: dict[str, dict[str, Any]] = {
-        "r-ready": {"run_id": "r-ready", "program_uuid": "p1", "state": "launching", "mode": "summary"},
-        "r-cancel": {"run_id": "r-cancel", "program_uuid": "p1", "state": "gathering", "mode": "tools"},
-    }
-    armed_event = threading.Event()
-    order_log: list[str] = []
+        enq_ready = boom.enqueue_run(
+            program_uuid="p1",
+            program="[ap:BM9B01]",
+            account_key="summary",
+            is_standing=True,
+            mode="summary",
+            kind="full",
+            config_model="anthropic/claude-opus-5-5",
+            config_effort="high",
+            config_policy="standard",
+        )
+        enq_cancel = boom.enqueue_run(
+            program_uuid="p1",
+            program="[ap:BM9B01]",
+            account_key="tools",
+            is_standing=False,
+            mode="tools",
+            kind="full",
+            config_model="anthropic/claude-opus-5-5",
+            config_effort="high",
+            config_policy="standard",
+        )
+        rid_ready = enq_ready["run"]["run_id"]
+        rid_cancel = enq_cancel["run"]["run_id"]
+        claimed = boom.claim_run(rid_ready, witness)
+        assert claimed["status"] == "claimed"
 
-    class _InotifyRoom:
-        def __init__(self, *, fail_watch: bool = False) -> None:
-            self.fail_watch = fail_watch
-            self.seen_ids: list[str] = []
-            self.store = self
+        room = Room.over(store)
+        order_log: list[str] = []
+        armed_event = threading.Event()
+        real_boom_run = room.boom_run
+        real_read = os.read
+        blocked_event = threading.Event()
 
-        def close(self) -> None:
-            return None
+        def _observed_boom_run(ident: str) -> dict[str, Any]:
+            order_log.append(f"read:{ident}")
+            return real_boom_run(ident)
 
-        def await_boom_runs(self, run_ids: list[str]) -> dict[str, dict[str, Any]]:
-            self.seen_ids = list(run_ids)
-            if self.fail_watch:
-                raise RoomWatchError("inotify_init1 failed: EMFILE")
-            libc = _libc()
-            IN_CLOEXEC = 0o2000000
-            IN_ATTRIB = 0x00000004
-            IN_CLOSE_WRITE = 0x00000008
-            ifd = libc.inotify_init1(IN_CLOEXEC)
-            if ifd < 0:
-                raise RoomWatchError(f"inotify_init1 failed errno={ctypes.get_errno()}")
-            try:
-                wd = libc.inotify_add_watch(ifd, os.fsencode(wake_file), IN_ATTRIB | IN_CLOSE_WRITE)
-                if wd < 0:
-                    raise RoomWatchError(f"inotify_add_watch failed errno={ctypes.get_errno()}")
+        def _observed_read(fd: int, n: int) -> bytes:
+            order_log.append("block")
+            blocked_event.set()
+            return real_read(fd, n)
+
+        import engine.room as room_mod
+
+        real_libc = room_mod._libc_inotify()
+        real_add_watch = real_libc.inotify_add_watch
+
+        class _ObservedLibc:
+            def inotify_init1(self, flags: int) -> int:
+                return int(real_libc.inotify_init1(flags))
+
+            def inotify_add_watch(self, fd: int, path: bytes, mask: int) -> int:
+                wd = int(real_add_watch(fd, path, mask))
                 order_log.append("armed")
                 armed_event.set()
-                while True:
-                    with state_lock:
-                        order_log.append("read")
-                        snap = {}
-                        for rid in run_ids:
-                            if rid not in runs:
-                                raise BoomRunNotFoundError(f"missing boom run: {rid}")
-                            snap[rid] = dict(runs[rid])
-                    if all(row["state"] in view_run.TERMINAL for row in snap.values()):
-                        return snap
-                    os.read(ifd, 4096)
-            finally:
-                os.close(ifd)
+                return wd
 
-    def producer():
-        assert armed_event.wait(timeout=5.0)
-        with state_lock:
-            runs["r-ready"]["state"] = "ready"
-            runs["r-cancel"]["state"] = "cancelled"
-            runs["r-cancel"]["error_detail"] = "user_cancelled"
-            order_log.append("commit")
-        os.utime(wake_file, None)
-        order_log.append("wake")
+        monkeypatch.setattr(room_mod, "_libc_inotify", lambda: _ObservedLibc())
+        monkeypatch.setattr(room, "boom_run", _observed_boom_run)
+        monkeypatch.setattr(os, "read", _observed_read)
 
-    worker = threading.Thread(target=producer, daemon=True)
-    worker.start()
-    room = _InotifyRoom()
-    finished = view_run.await_boom_runs([("p1", "r-ready"), ("p1", "r-cancel"), ("p1", "r-ready")], room=room)
-    worker.join(timeout=5.0)
-    assert not worker.is_alive()
-    assert room.seen_ids == ["r-ready", "r-cancel"]
-    assert order_log[0] == "armed"
-    assert finished["r-ready"]["state"] == "ready"
-    assert finished["r-cancel"]["state"] == "cancelled"
+        producer_errors: list[BaseException] = []
 
-    # Missing run fails loudly (never coerced to "ready").
-    with pytest.raises(BoomRunNotFoundError):
-        view_run.await_boom_runs([("p1", "r-missing")], room=_InotifyRoom())
+        def _producer() -> None:
+            try:
+                assert armed_event.wait(timeout=5.0)
+                assert blocked_event.wait(timeout=5.0)
+                order_log.append("commit")
+                res1 = boom.finish_no_generation(rid_ready, owner_witness=witness, reason="unchanged")
+                assert res1["applied"] is True
+                res2 = boom.cancel_run(rid_cancel, reason="user_cancelled")
+                assert res2["applied"] is True
+                order_log.append("wake")
+            except BaseException as exc:  # noqa: BLE001 — wake blocked test thread loudly on error
+                producer_errors.append(exc)
+                (db_path.parent / "boom.wake").unlink(missing_ok=True)
 
-    # Watch error fails loudly (never falls back to polling).
-    with pytest.raises(RoomWatchError):
-        view_run.await_boom_runs([("p1", "r-ready")], room=_InotifyRoom(fail_watch=True))
+        worker = threading.Thread(target=_producer, daemon=True)
+        worker.start()
+        finished = view_run.await_boom_runs([("p1", rid_ready), ("p1", rid_cancel), ("p1", rid_ready)], room=room)
+        worker.join(timeout=5.0)
+        assert not producer_errors, producer_errors
+        assert not worker.is_alive()
+        assert list(finished.keys()) == [rid_ready, rid_cancel]
+        assert order_log[0] == "armed"
+        assert "block" in order_log
+        assert finished[rid_ready]["state"] == "ready"
+        assert finished[rid_cancel]["state"] == "cancelled"
+
+        # Already-terminal runs return immediately without calling os.read.
+        order_log.clear()
+        already = view_run.await_boom_runs([("p1", rid_ready), ("p1", rid_cancel)], room=room)
+        assert already[rid_ready]["state"] == "ready"
+        assert already[rid_cancel]["state"] == "cancelled"
+        assert "block" not in order_log
+
+        # Missing run fails loudly (never coerced to "ready").
+        with pytest.raises(BoomRunNotFoundError, match="r-missing"):
+            view_run.await_boom_runs([("p1", "r-missing")], room=room)
+
+        # Watch initialization failure raises RoomWatchError loudly (never falls back to polling).
+        class _FailLibc:
+            def inotify_init1(self, flags: int) -> int:
+                ctypes.set_errno(24)  # EMFILE
+                return -1
+
+            def inotify_add_watch(self, fd: int, path: bytes, mask: int) -> int:
+                return -1
+
+        monkeypatch.setattr(room_mod, "_libc_inotify", lambda: _FailLibc())
+        with pytest.raises(RoomWatchError):
+            view_run.await_boom_runs([("p1", rid_ready)], room=room)
+    finally:
+        store.close()
 
 
 def test_summary_has_no_call_deadline() -> None:

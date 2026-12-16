@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from engine.msg.worker import ROOM_ANSWER_CMD, pass_one
+from engine.msg.worker import ROOM_ANSWER_CMD, evaluate_wake, pass_one
 from engine.state import CoreExtensions, StateRefused
 from engine.state import messages as state_messages
 from engine.state import schema as state_schema
@@ -150,6 +150,225 @@ def _insert_msg(
 
 def _empty_exts() -> CoreExtensions:
     return CoreExtensions(hooks={}, store_modules={}, contexts={}, pieces=())
+
+
+@pytest.mark.parametrize("engine", ["claude", "antigravity"])
+@pytest.mark.parametrize("message_state", ["waiting", "passed"])
+@pytest.mark.parametrize("process_state", ["alive", "gone", "not known"])
+@pytest.mark.parametrize("kind", ["ring", "steer"])
+def test_covered_wake_process_liveness_before_and_after_pass(
+    tmp_path: Path, engine: str, message_state: str, process_state: str, kind: str,
+) -> None:
+    store = _open_store(tmp_path)
+    boot_path = tmp_path / "boot_id"
+    boot_path.write_text("boot-test-1", encoding="utf-8")
+    reads: list[tuple[Any, ...]] = []
+
+    def read_proc(pid: Any, pid_start: Any, boot_id: Any, *, boot_id_path: Path) -> str:
+        reads.append((pid, pid_start, boot_id, boot_id_path))
+        return process_state
+
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_session(tx, "worker", engine=engine)
+            mid = _insert_msg(tx, key="watched-input", to="worker")
+            if message_state == "passed":
+                tx.execute(
+                    "UPDATE messages SET state = 'passed', passed_to = 'worker', passed_seq = 1 WHERE id = ?",
+                    (mid,),
+                )
+            result = evaluate_wake(
+                tx, {"wake": f"covered:{mid}", "kind": kind}, now=1100.0,
+                read_proc=read_proc, boot_id_path=boot_path,
+            )
+        expected = (True, "gone" if kind == "ring" else None, "process gone")
+        assert result == (expected if process_state == "gone" else (False, None, None))
+        assert reads == [(5001, 7001, "boot-test-1", boot_path)]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("engine", ["claude", "antigravity", "opencode"])
+@pytest.mark.parametrize("message_state", ["waiting", "passed"])
+@pytest.mark.parametrize("kind", ["ring", "steer"])
+def test_covered_wake_close_is_due_even_before_pass(
+    tmp_path: Path, engine: str, message_state: str, kind: str,
+) -> None:
+    store = _open_store(tmp_path)
+
+    def no_process_read(*_args: Any, **_kwargs: Any) -> str:
+        raise AssertionError("A recorded close releases the wake without a process read")
+
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_session(tx, "worker", engine=engine, close_requested_at=1001.0)
+            mid = _insert_msg(tx, key="closed-input", to="worker")
+            if message_state == "passed":
+                tx.execute(
+                    "UPDATE messages SET state = 'passed', passed_to = 'worker', passed_seq = 1 WHERE id = ?",
+                    (mid,),
+                )
+            assert evaluate_wake(
+                tx, {"wake": f"covered:{mid}", "kind": kind}, now=1100.0, read_proc=no_process_read,
+            ) == (True, "closed" if kind == "ring" else None, None)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("terminal", ["covered", "returned", "closed", "gone"])
+@pytest.mark.parametrize("kind", ["ring", "steer"])
+def test_covered_wake_waits_for_newest_generation_carry(
+    tmp_path: Path, terminal: str, kind: str,
+) -> None:
+    store = _open_store(tmp_path)
+    boot_path = tmp_path / "boot_id"
+    boot_path.write_text("boot-test-1", encoding="utf-8")
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_session(tx, "worker")
+            m1 = _insert_msg(tx, key="generation-one-input", to="worker")
+            tx.execute(
+                """UPDATE messages SET state = 'passed', passed_to = 'worker',
+                   generation = 1, passed_seq = 1 WHERE id = ?""", (m1,),
+            )
+            carried, _ = state_messages.carry(tx, m1, now=1010.0)
+            c1 = int(carried["id"])
+            later = _insert_msg(tx, key="generation-two-steer", to="worker")
+            tx.execute(
+                """UPDATE messages SET state = 'passed', passed_to = 'worker',
+                   generation = 2, passed_seq = 2 WHERE id = ?""", (later,),
+            )
+            tx.execute("UPDATE sessions SET generation = 2, covered_seq = 2 WHERE id = 'worker'")
+
+            # Neither the old passed_seq nor the later steer's cover covers the waiting carry.
+            for watched in (m1, c1):
+                assert evaluate_wake(
+                    tx, {"wake": f"covered:{watched}", "kind": kind}, now=1100.0,
+                    read_proc=lambda *args, **kwargs: "alive", boot_id_path=boot_path,
+                ) == (False, None, None)
+
+            tx.execute(
+                """UPDATE messages SET state = 'passing', passed_to = 'worker',
+                   generation = 2 WHERE id = ?""", (c1,),
+            )
+            assert evaluate_wake(
+                tx, {"wake": f"covered:{m1}", "kind": kind}, now=1100.0,
+                read_proc=lambda *args, **kwargs: "alive", boot_id_path=boot_path,
+            ) == (False, None, None)
+            tx.execute("UPDATE messages SET state = 'passed', passed_seq = 3 WHERE id = ?", (c1,))
+            assert evaluate_wake(
+                tx, {"wake": f"covered:{m1}", "kind": kind}, now=1100.0,
+                read_proc=lambda *args, **kwargs: "alive", boot_id_path=boot_path,
+            ) == (False, None, None)
+            # Return to waiting for the non-coverage cases: close and gone are independent facts.
+            if terminal != "covered":
+                tx.execute(
+                    "UPDATE messages SET state = 'waiting', passed_to = NULL, passed_seq = NULL WHERE id = ?",
+                    (c1,),
+                )
+            if terminal == "covered":
+                tx.execute("UPDATE sessions SET covered_seq = 3, stop_kind = 'partial' WHERE id = 'worker'")
+            elif terminal == "returned":
+                tx.execute("UPDATE messages SET state = 'returned', returned_why = 'session_closed' WHERE id = ?", (c1,))
+            elif terminal == "closed":
+                tx.execute("UPDATE sessions SET close_requested_at = 1050.0 WHERE id = 'worker'")
+
+            label = "covered:partial" if terminal == "covered" else terminal
+            for watched in (m1, c1):
+                assert evaluate_wake(
+                    tx, {"wake": f"covered:{watched}", "kind": kind}, now=1100.0,
+                    read_proc=lambda *args, **kwargs: "gone" if terminal == "gone" else "alive",
+                    boot_id_path=boot_path,
+                ) == (True, label if kind == "ring" else None, "process gone" if terminal == "gone" else None)
+    finally:
+        store.close()
+
+
+def test_covered_wake_from_a_carry_selects_newest_row_of_its_root(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_session(tx, "worker", engine="opencode")
+            m1 = _insert_msg(tx, key="root-input", to="worker")
+            c1 = int(state_messages.carry(tx, m1, now=1010.0)[0]["id"])
+            c2 = int(state_messages.carry(tx, c1, now=1020.0)[0]["id"])
+            tx.execute("UPDATE messages SET state = 'returned', returned_why = 'session_closed' WHERE id IN (?, ?)", (m1, c1))
+            # An unrelated newer returned row must not be mistaken for this root's newest row.
+            unrelated = _insert_msg(tx, key="unrelated-input", to="worker")
+            tx.execute("UPDATE messages SET state = 'returned', returned_why = 'session_closed' WHERE id = ?", (unrelated,))
+            for watched in (m1, c1, c2):
+                assert evaluate_wake(
+                    tx, {"wake": f"covered:{watched}", "kind": "ring"}, now=1100.0,
+                ) == (False, None, None)
+            tx.execute("UPDATE messages SET state = 'returned', returned_why = 'session_closed' WHERE id = ?", (c2,))
+            for watched in (m1, c1, c2):
+                assert evaluate_wake(
+                    tx, {"wake": f"covered:{watched}", "kind": "ring"}, now=1100.0,
+                ) == (True, "returned", None)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("seat", ["role:inbox", "program:[ap:WAKE]"])
+def test_covered_wake_resolves_current_seat_holder_and_prefers_passed_to(tmp_path: Path, seat: str) -> None:
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_program(tx, "[ap:WAKE]")
+            _seed_session(tx, "retired", engine="opencode", seat=seat, seat_number=1,
+                          holds_seat=0, close_requested_at=1001.0)
+            _seed_session(tx, "current", engine="opencode", seat=seat, seat_number=2, holds_seat=1)
+            mid = _insert_msg(tx, key="seat-input", to=seat)
+            wake = {"wake": f"covered:{mid}", "kind": "ring"}
+            assert evaluate_wake(tx, wake, now=1100.0) == (False, None, None)
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'retired', passed_seq = 1 WHERE id = ?", (mid,))
+            assert evaluate_wake(tx, wake, now=1100.0) == (True, "closed", None)
+            tx.execute("UPDATE messages SET state = 'waiting', passed_to = NULL, passed_seq = NULL WHERE id = ?", (mid,))
+            tx.execute("UPDATE sessions SET close_requested_at = 1002.0 WHERE id = 'current'")
+            assert evaluate_wake(tx, wake, now=1100.0) == (True, "closed", None)
+    finally:
+        store.close()
+
+
+def test_covered_wake_uses_private_i9_boot_path_and_preserves_reboot_detail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from engine.state import process
+
+    store = _open_store(tmp_path)
+    boot_path = tmp_path / "boot_id"
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    monkeypatch.setattr(process, "PROC", proc_root)
+    boot_path.write_text("boot-test-2", encoding="utf-8")
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_session(tx, "worker")
+            mid = _insert_msg(tx, key="reboot-input", to="worker")
+            wake = {"wake": f"covered:{mid}", "kind": "ring"}
+            assert evaluate_wake(tx, wake, now=1100.0, boot_id_path=boot_path) == (True, "gone", "host rebooted")
+            boot_path.write_text("boot-test-1", encoding="utf-8")
+            assert evaluate_wake(tx, wake, now=1100.0, boot_id_path=boot_path) == (True, "gone", "process gone")
+            boot_path.unlink()
+            assert evaluate_wake(tx, wake, now=1100.0, boot_id_path=boot_path) == (False, None, None)
+    finally:
+        store.close()
+
+
+def test_covered_wake_missing_message_or_session_holds(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            assert evaluate_wake(tx, {"wake": "covered:999", "kind": "ring"}, now=1100.0) == (False, None, None)
+            _seed_session(tx, "cc-mgr", role="manager")
+            mid = _insert_msg(tx, key="missing-holder", to="role:inbox")
+            assert evaluate_wake(tx, {"wake": f"covered:{mid}", "kind": "ring"}, now=1100.0) == (False, None, None)
+    finally:
+        store.close()
 
 
 def test_claim_rechecks_predicates(tmp_path: Path) -> None:
@@ -1257,5 +1476,490 @@ def test_parse_wake_admits_gone_session_and_retired_shims_removed(tmp_path: Path
         )
         assert created is True
         assert row["wake"] == "gone:cc-watched"
+    finally:
+        store.close()
+
+
+# ==============================================================================
+# OOS-1 · Single authoritative covered:/gone: wake evaluator parity
+# (worker.evaluate_wake == state_messages.evaluate_wake == _wake_is_due == Room.recovery_work)
+# ==============================================================================
+
+
+def _seed_private_proc(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    boot_id: str = "boot-oos1-1",
+    live_pids: dict[int, int] | None = None,
+) -> tuple[Path, Path]:
+    from engine.state import process as state_process
+
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir(exist_ok=True)
+    for pid, start_ticks in (live_pids or {}).items():
+        pdir = proc_root / str(pid)
+        pdir.mkdir(exist_ok=True)
+        # Fields after ') ': state(0) + 18 fields + starttime(19)
+        fields = ["S"] + ["0"] * 18 + [str(start_ticks)]
+        (pdir / "stat").write_text(f"{pid} (worker) {' '.join(fields)}\n", encoding="utf-8")
+    boot_path = tmp_path / "boot_id"
+    boot_path.write_text(f"{boot_id}\n", encoding="utf-8")
+    monkeypatch.setattr(state_process, "PROC", proc_root)
+    monkeypatch.setattr(state_process, "BOOT_ID_PATH", boot_path)
+    return proc_root, boot_path
+
+
+def _open_store_with_purge(tmp_path: Path) -> Store:
+    from engine.purge import schema as purge_schema
+
+    store = _open_store(tmp_path)
+    purge_schema.ensure(store)
+    return store
+
+
+def test_single_wake_evaluator_identity_and_no_duplicate_covered_logic() -> None:
+    """Negative postcondition: literally ONE wake evaluator in engine.state.messages; zero duplicate covered: logic."""
+    import inspect
+
+    from engine.msg import worker as msg_worker
+
+    assert msg_worker.evaluate_wake is state_messages.evaluate_wake
+    assert not hasattr(msg_worker, "_gone_reason")
+    worker_src = inspect.getsource(msg_worker)
+    assert "def evaluate_wake" not in worker_src
+    assert '"covered:"' not in worker_src and "'covered:'" not in worker_src
+    wake_is_due_src = inspect.getsource(state_messages._wake_is_due)
+    assert '"covered:"' not in wake_is_due_src and "'covered:'" not in wake_is_due_src
+
+
+def test_single_wake_evaluator_parity_carry_of_chains(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """worker.evaluate_wake, messages._wake_is_due, first_due_waiting_message, and Room.recovery_work agree identically across multi-hop carry_of chains."""
+    from engine.room import Room, _SnapshotTx
+
+    proc_root, boot_path = _seed_private_proc(tmp_path, monkeypatch, boot_id="boot-oos1-1", live_pids={5001: 7001})
+    store = _open_store_with_purge(tmp_path)
+    room = Room(store, clock=lambda: 1100.0)
+    try:
+        with store.write("state") as tx:
+            _seed_program(tx, "[ap:OOS1C]")
+            _seed_session(
+                tx,
+                "cc-cond",
+                engine="claude",
+                role="conductor",
+                program="[ap:OOS1C]",
+                seat="program:[ap:OOS1C]",
+                seat_number=1,
+                holds_seat=1,
+                pid=5001,
+                pid_start=7001,
+                boot_id="boot-oos1-1",
+            )
+            _seed_session(
+                tx,
+                "wk-carry",
+                engine="claude",
+                role="worker",
+                program="[ap:OOS1C]",
+                generation=3,
+                pid=5001,
+                pid_start=7001,
+                boot_id="boot-oos1-1",
+            )
+            m1 = _insert_msg(tx, key="oos1-m1", sender="cc-cond", to="wk-carry", body="root")
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'wk-carry', generation = 1, passed_seq = 1 WHERE id = ?",
+                (m1,),
+            )
+            c1 = int(state_messages.carry(tx, m1, now=1010.0)[0]["id"])
+            c2 = int(state_messages.carry(tx, c1, now=1020.0)[0]["id"])
+            tx.execute("UPDATE messages SET state = 'returned', returned_why = 'session_closed' WHERE id = ?", (c1,))
+            # Worker covers an unrelated later steer (covered_seq=2 >= m1.passed_seq=1) while c2 is still waiting.
+            later = _insert_msg(tx, key="oos1-later", sender="cc-cond", to="wk-carry", body="later steer")
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'wk-carry', generation = 3, passed_seq = 2 WHERE id = ?",
+                (later,),
+            )
+            tx.execute("UPDATE sessions SET covered_seq = 2 WHERE id = 'wk-carry'")
+
+            ring_id = _insert_msg(
+                tx,
+                key="oos1-ring-carry",
+                kind="ring",
+                sender="cc-cond",
+                to="cc-cond",
+                wake=f"covered:{m1}",
+                body="watch root",
+            )
+
+        # Verify carry_of chain lookup uses idx_messages_carry_of without table scan or temp B-tree.
+        plan = " ".join(
+            r[3]
+            for r in store.read(
+                'EXPLAIN QUERY PLAN SELECT id, "to", state, passed_to, passed_seq '
+                "FROM messages WHERE carry_of = ? ORDER BY id DESC LIMIT 1",
+                (m1,),
+            )
+        )
+        assert "idx_messages_carry_of" in plan
+        assert "SCAN messages" not in plan
+        assert "TEMP B-TREE" not in plan
+
+        def _assert_all(expected_due: bool, expected_rang_on: str | None, expected_detail: str | None = None) -> None:
+            with store.read_snapshot() as snap:
+                rtx = _SnapshotTx(snap)
+                for watched in (m1, c1, c2):
+                    wake_str = f"covered:{watched}"
+                    assert evaluate_wake(rtx, {"wake": wake_str, "kind": "ring"}, now=1100.0) == (
+                        expected_due,
+                        expected_rang_on,
+                        expected_detail,
+                    )
+                    assert state_messages._wake_is_due(rtx, wake_str, 1100.0) is expected_due
+                due_mid = state_messages.first_due_waiting_message(rtx, ["cc-cond"], now=1100.0)
+                assert due_mid == (ring_id if expected_due else None)
+            rec = room.recovery_work("cc-cond")
+            assert rec["ok"] is True
+            assert rec["data"] == {
+                "session": "cc-cond",
+                "status": "due" if expected_due else "none",
+                "message_id": ring_id if expected_due else None,
+            }
+
+        # Still waiting on c2 -> all hold False.
+        _assert_all(False, None)
+
+        # c2 passes at passed_seq=3 while covered_seq=2 -> still holds False.
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'wk-carry', generation = 3, passed_seq = 3 WHERE id = ?",
+                (c2,),
+            )
+        _assert_all(False, None)
+
+        # c2 covered with stop_kind='waiting' -> all agree True / covered:waiting.
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET covered_seq = 3, stop_kind = 'waiting' WHERE id = 'wk-carry'")
+        _assert_all(True, "covered:waiting")
+
+        # c2 covered with stop_kind='done' -> all agree True / covered:done.
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET stop_kind = 'done' WHERE id = 'wk-carry'")
+        _assert_all(True, "covered:done")
+
+        # Revert c2 to waiting + uncovered, then kill process (same boot -> process gone, new boot -> host rebooted).
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state = 'waiting', passed_to = NULL, passed_seq = NULL WHERE id = ?",
+                (c2,),
+            )
+            tx.execute("UPDATE sessions SET covered_seq = 2, stop_kind = NULL WHERE id = 'wk-carry'")
+        (proc_root / "5001" / "stat").unlink()
+        _assert_all(True, "gone", "process gone")
+
+        boot_path.write_text("boot-oos1-2\n", encoding="utf-8")
+        _assert_all(True, "gone", "host rebooted")
+
+        # Pre-pass close takes precedence over gone.
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET close_requested_at = 1090.0 WHERE id = 'wk-carry'")
+        _assert_all(True, "closed")
+
+        # Returned newest carry takes precedence over session state.
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET close_requested_at = NULL WHERE id = 'wk-carry'")
+            tx.execute("UPDATE messages SET state = 'returned', returned_why = 'dropped' WHERE id = ?", (c2,))
+        _assert_all(True, "returned")
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("engine", ["claude", "antigravity", "opencode"])
+@pytest.mark.parametrize("via_seat", [False, True])
+def test_single_wake_evaluator_parity_pre_pass_close(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: str,
+    via_seat: bool,
+) -> None:
+    """Pre-pass close makes covered:M due identically across worker.evaluate_wake, _wake_is_due, and Room.recovery_work without reading OS process."""
+    from engine.room import Room, _SnapshotTx
+
+    _seed_private_proc(tmp_path, monkeypatch, boot_id="boot-oos1-close", live_pids={5001: 7001})
+    store = _open_store_with_purge(tmp_path)
+    room = Room(store, clock=lambda: 1100.0)
+    try:
+        with store.write("state") as tx:
+            _seed_program(tx, "[ap:OOS1CL]")
+            _seed_session(
+                tx,
+                "cc-cond",
+                engine="claude",
+                role="conductor",
+                program="[ap:OOS1CL]",
+                seat="program:[ap:OOS1CL]",
+                seat_number=1,
+                holds_seat=1,
+                pid=5001,
+                pid_start=7001,
+                boot_id="boot-oos1-close",
+            )
+            _seed_session(
+                tx,
+                "wk-closed",
+                engine=engine,
+                role="worker",
+                program="[ap:OOS1CL]",
+                seat="role:desk" if via_seat else None,
+                seat_number=1 if via_seat else None,
+                holds_seat=1 if via_seat else 0,
+                pid=5001,
+                pid_start=7001,
+                boot_id="boot-oos1-close",
+                close_requested_at=1050.0,
+            )
+            # M1 stays state='waiting' (never passed; passed_to IS NULL).
+            m1 = _insert_msg(
+                tx,
+                key="oos1-prepass-m1",
+                sender="cc-cond",
+                to="role:desk" if via_seat else "wk-closed",
+                body="work",
+            )
+            if via_seat:
+                ring_id = int(
+                    tx.execute(
+                        """INSERT INTO messages (key, kind, sender, "to", body, wake, delivery, state, claims, created_at)
+                           VALUES (?, 'ring', 'cc-cond', 'cc-cond', 'watch', ?, 'steer', 'waiting', 0, 1050.0)""",
+                        ("oos1-prepass-ring", f"covered:{m1}"),
+                    ).lastrowid
+                )
+            else:
+                ring_id = _insert_msg(
+                    tx,
+                    key="oos1-prepass-ring",
+                    kind="ring",
+                    sender="cc-cond",
+                    to="cc-cond",
+                    wake=f"covered:{m1}",
+                    body="watch",
+                )
+
+        def _forbid_proc(*_args: Any, **_kwargs: Any) -> str:
+            raise AssertionError("close_requested_at must release wake without an OS process read")
+
+        with store.read_snapshot() as snap:
+            rtx = _SnapshotTx(snap)
+            wake_str = f"covered:{m1}"
+            assert evaluate_wake(rtx, {"wake": wake_str, "kind": "ring"}, now=1100.0, read_proc=_forbid_proc) == (
+                True,
+                "closed",
+                None,
+            )
+            assert state_messages._wake_is_due(rtx, wake_str, 1100.0, read_proc=_forbid_proc) is True
+            assert state_messages.first_due_waiting_message(
+                rtx, ["cc-cond"], now=1100.0, read_proc=_forbid_proc
+            ) == ring_id
+
+        rec = room.recovery_work("cc-cond")
+        assert rec["ok"] is True
+        assert rec["data"] == {"session": "cc-cond", "status": "due", "message_id": ring_id}
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("stop_kind", "expected_rang_on"),
+    [
+        ("waiting", "covered:waiting"),
+        ("done", "covered:done"),
+        ("partial", "covered:partial"),
+        (None, "covered:done"),
+    ],
+)
+def test_single_wake_evaluator_parity_covered_waiting_and_done(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stop_kind: str | None,
+    expected_rang_on: str,
+) -> None:
+    """covered:waiting / covered:done (and partial / NULL fallback) agree identically across worker.evaluate_wake, _wake_is_due, and Room.recovery_work."""
+    from engine.room import Room, _SnapshotTx
+
+    _seed_private_proc(tmp_path, monkeypatch, boot_id="boot-oos1-cov", live_pids={5001: 7001})
+    store = _open_store_with_purge(tmp_path)
+    room = Room(store, clock=lambda: 1100.0)
+    try:
+        with store.write("state") as tx:
+            _seed_program(tx, "[ap:OOS1CV]")
+            _seed_session(
+                tx,
+                "cc-cond",
+                engine="claude",
+                role="conductor",
+                program="[ap:OOS1CV]",
+                seat="program:[ap:OOS1CV]",
+                seat_number=1,
+                holds_seat=1,
+                pid=5001,
+                pid_start=7001,
+                boot_id="boot-oos1-cov",
+            )
+            _seed_session(
+                tx,
+                "wk-cov",
+                engine="claude",
+                role="worker",
+                program="[ap:OOS1CV]",
+                pid=5001,
+                pid_start=7001,
+                boot_id="boot-oos1-cov",
+            )
+            m1 = _insert_msg(tx, key="oos1-cov-m1", sender="cc-cond", to="wk-cov", body="task")
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'wk-cov', generation = 1, passed_seq = 1 WHERE id = ?",
+                (m1,),
+            )
+            ring_id = _insert_msg(
+                tx,
+                key="oos1-cov-ring",
+                kind="ring",
+                sender="cc-cond",
+                to="cc-cond",
+                wake=f"covered:{m1}",
+                body="watch cover",
+            )
+
+        wake_str = f"covered:{m1}"
+        # Before cover (covered_seq=0 < passed_seq=1): all hold False.
+        with store.read_snapshot() as snap:
+            rtx = _SnapshotTx(snap)
+            assert evaluate_wake(rtx, {"wake": wake_str, "kind": "ring"}, now=1100.0) == (False, None, None)
+            assert state_messages._wake_is_due(rtx, wake_str, 1100.0) is False
+            assert state_messages.first_due_waiting_message(rtx, ["cc-cond"], now=1100.0) is None
+        assert room.recovery_work("cc-cond")["data"] == {"session": "cc-cond", "status": "none", "message_id": None}
+
+        # After cover (covered_seq=1 >= passed_seq=1): all agree True with exact stop_kind rang_on.
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET covered_seq = 1, stop_kind = ? WHERE id = 'wk-cov'", (stop_kind,))
+        with store.read_snapshot() as snap:
+            rtx = _SnapshotTx(snap)
+            assert evaluate_wake(rtx, {"wake": wake_str, "kind": "ring"}, now=1100.0) == (
+                True,
+                expected_rang_on,
+                None,
+            )
+            assert state_messages._wake_is_due(rtx, wake_str, 1100.0) is True
+            assert state_messages.first_due_waiting_message(rtx, ["cc-cond"], now=1100.0) == ring_id
+        assert room.recovery_work("cc-cond")["data"] == {"session": "cc-cond", "status": "due", "message_id": ring_id}
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("engine", ["claude", "antigravity"])
+@pytest.mark.parametrize("m1_state", ["waiting", "passed"])
+def test_single_wake_evaluator_parity_process_gone_and_not_known(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    engine: str,
+    m1_state: str,
+) -> None:
+    """I-9 alive, not known, process gone, and host rebooted agree identically across worker.evaluate_wake, _wake_is_due, first_due_waiting_message, and Room.recovery_work."""
+    from engine.room import Room, _SnapshotTx
+
+    proc_root, boot_path = _seed_private_proc(tmp_path, monkeypatch, boot_id="boot-oos1-pg1", live_pids={5001: 7001})
+    store = _open_store_with_purge(tmp_path)
+    room = Room(store, clock=lambda: 1100.0)
+    try:
+        with store.write("state") as tx:
+            _seed_program(tx, "[ap:OOS1PG]")
+            _seed_session(
+                tx,
+                "cc-cond",
+                engine="claude",
+                role="conductor",
+                program="[ap:OOS1PG]",
+                seat="program:[ap:OOS1PG]",
+                seat_number=1,
+                holds_seat=1,
+                pid=5001,
+                pid_start=7001,
+                boot_id="boot-oos1-pg1",
+            )
+            _seed_session(
+                tx,
+                "wk-pg",
+                engine=engine,
+                role="worker",
+                program="[ap:OOS1PG]",
+                pid=5001,
+                pid_start=7001,
+                boot_id="boot-oos1-pg1",
+            )
+            m1 = _insert_msg(tx, key="oos1-pg-m1", sender="cc-cond", to="wk-pg", body="work")
+            if m1_state == "passed":
+                tx.execute(
+                    "UPDATE messages SET state = 'passed', passed_to = 'wk-pg', generation = 1, passed_seq = 1 WHERE id = ?",
+                    (m1,),
+                )
+            ring_id = _insert_msg(
+                tx,
+                key="oos1-pg-ring",
+                kind="ring",
+                sender="cc-cond",
+                to="cc-cond",
+                wake=f"covered:{m1}",
+                body="watch liveness",
+            )
+
+        wake_str = f"covered:{m1}"
+        gone_wake = "gone:wk-pg"
+
+        def _assert_all(expected_due: bool, expected_detail: str | None = None) -> None:
+            expected_rang = "gone" if expected_due else None
+            with store.read_snapshot() as snap:
+                rtx = _SnapshotTx(snap)
+                assert evaluate_wake(rtx, {"wake": wake_str, "kind": "ring"}, now=1100.0) == (
+                    expected_due,
+                    expected_rang,
+                    expected_detail,
+                )
+                assert evaluate_wake(rtx, {"wake": gone_wake, "kind": "ring"}, now=1100.0) == (
+                    expected_due,
+                    expected_rang,
+                    expected_detail,
+                )
+                assert state_messages._wake_is_due(rtx, wake_str, 1100.0) is expected_due
+                assert state_messages._wake_is_due(rtx, gone_wake, 1100.0) is expected_due
+                assert state_messages.first_due_waiting_message(rtx, ["cc-cond"], now=1100.0) == (
+                    ring_id if expected_due else None
+                )
+            rec = room.recovery_work("cc-cond")
+            assert rec["ok"] is True
+            assert rec["data"] == {
+                "session": "cc-cond",
+                "status": "due" if expected_due else "none",
+                "message_id": ring_id if expected_due else None,
+            }
+
+        # 1. Alive -> hold False.
+        _assert_all(False)
+
+        # 2. Unreadable boot_id -> I-9 'not known' -> hold False (never collapses to gone).
+        boot_path.unlink()
+        _assert_all(False)
+
+        # 3. Same boot + missing /proc/<pid>/stat -> I-9 'gone' ('process gone').
+        boot_path.write_text("boot-oos1-pg1\n", encoding="utf-8")
+        (proc_root / "5001" / "stat").unlink()
+        _assert_all(True, "process gone")
+
+        # 4. Different boot -> I-9 'gone' ('host rebooted').
+        boot_path.write_text("boot-oos1-pg2\n", encoding="utf-8")
+        _assert_all(True, "host rebooted")
     finally:
         store.close()

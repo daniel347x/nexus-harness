@@ -38,7 +38,6 @@ DEFAULT_HALT_LOCK = Path("/var/lib/oc-tripwire/halt.lock")
 ROOM_ANSWER_CMD = (
     "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh room answer"
 )
-_VALID_STOP_KINDS = frozenset({"done", "partial", "failed", "halted", "waiting", "handoff"})
 
 
 def read_halt_lock(path: Path | str = DEFAULT_HALT_LOCK) -> tuple[str, str | None]:
@@ -155,88 +154,8 @@ def _read_effective_exclusions(tx: Any, target_session: Mapping[str, Any]) -> tu
     return None, "invalid_exclusions"
 
 
-def _gone_reason(
-    stored_boot_id: Any,
-    *,
-    boot_id_path: Path = state_process.BOOT_ID_PATH,
-) -> str:
-    current = state_process._read_boot_id(boot_id_path)
-    if current and isinstance(stored_boot_id, str) and stored_boot_id.strip() and stored_boot_id.strip() != current:
-        return "host rebooted"
-    return "process gone"
-
-
-def evaluate_wake(
-    tx: Any,
-    row: Mapping[str, Any],
-    *,
-    now: float,
-    read_proc: Callable[..., str] = state_process.read_process,
-    boot_id_path: Path = state_process.BOOT_ID_PATH,
-) -> tuple[bool, str | None, str | None]:
-    """Evaluate a message's wake condition on core facts and I-9 alone.
-
-    Returns ``(is_due, rang_on, gone_detail)``. Never fires on I-9 ``'not known'``.
-    """
-    wake = row["wake"]
-    is_ring = row["kind"] == "ring"
-    if wake == "now":
-        return True, None, None
-    if wake.startswith("at:"):
-        due_at = state_messages._parse_wake_at(wake[3:].strip())
-        if due_at is not None and due_at <= now:
-            return True, ("time" if is_ring else None), None
-        return False, None, None
-    if wake.startswith("covered:"):
-        raw_mid = wake[len("covered:") :].strip()
-        if not raw_mid.isdigit() or int(raw_mid) <= 0:
-            return False, None, None
-        target = tx.execute(
-            "SELECT state, passed_to, passed_seq FROM messages WHERE id = ?",
-            (int(raw_mid),),
-        ).fetchone()
-        if target is None:
-            return False, None, None
-        if target["state"] == "returned":
-            return True, ("returned" if is_ring else None), None
-        if target["state"] == "passed" and target["passed_to"] is not None:
-            sess = tx.execute(
-                """SELECT engine, pid, pid_start, boot_id, covered_seq, stop_kind, close_requested_at
-                   FROM sessions WHERE id = ?""",
-                (target["passed_to"],),
-            ).fetchone()
-            if sess is None:
-                return False, None, None
-            if target["passed_seq"] is not None and sess["covered_seq"] >= target["passed_seq"]:
-                stop_kind = sess["stop_kind"] if sess["stop_kind"] in _VALID_STOP_KINDS else "done"
-                return True, (f"covered:{stop_kind}" if is_ring else None), None
-            if sess["close_requested_at"] is not None:
-                return True, ("closed" if is_ring else None), None
-            if sess["engine"] in ("claude", "antigravity"):
-                pstate = read_proc(sess["pid"], sess["pid_start"], sess["boot_id"])
-                if pstate == "gone":
-                    detail = _gone_reason(sess["boot_id"], boot_id_path=boot_id_path)
-                    return True, ("gone" if is_ring else None), detail
-        return False, None, None
-    if wake.startswith("gone:"):
-        target_sid = wake[len("gone:") :].strip()
-        if not target_sid:
-            return False, None, None
-        sess = tx.execute(
-            "SELECT engine, pid, pid_start, boot_id, close_requested_at FROM sessions WHERE id = ?",
-            (target_sid,),
-        ).fetchone()
-        if sess is None:
-            return False, None, None
-        if sess["close_requested_at"] is not None:
-            return True, ("closed" if is_ring else None), None
-        if sess["engine"] in ("claude", "antigravity"):
-            pstate = read_proc(sess["pid"], sess["pid_start"], sess["boot_id"])
-            if pstate == "gone":
-                detail = _gone_reason(sess["boot_id"], boot_id_path=boot_id_path)
-                return True, ("gone" if is_ring else None), detail
-        return False, None, None
-    return False, None, None
+# Single authoritative wake evaluator lives in engine.state.messages (SkyView Rule 1).
+evaluate_wake = state_messages.evaluate_wake
 
 
 def check_claim_predicates(
