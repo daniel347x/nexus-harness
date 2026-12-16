@@ -37,6 +37,25 @@ def _no_live_neon_quota(monkeypatch):
     monkeypatch.setattr(oc_usage_neon, "_native_command", offline)
 
 
+# @beacon[
+#   id=oc-conftest@_no_live_claude_auth_oauth,
+#   slice_labels=opc-stores,
+#   kind=ast,
+#   comment=Autouse Claude auth/OAuth guard: replaces accounts' default subprocess.run through a module-local namespace and _http_get_json with one RuntimeError refusal; explicit runner/fetch injection and unrelated subprocess callers remain unchanged.,
+# ]
+@pytest.fixture(autouse=True)
+def _no_live_claude_auth_oauth(monkeypatch):
+    """Offline tests inject Claude auth runners and OAuth fetchers instead of using live defaults."""
+    from types import SimpleNamespace
+    from claude_headless import accounts
+
+    def offline(*args, **kwargs):
+        raise RuntimeError("live Claude auth/OAuth refused in test: inject a runner/fetch")
+
+    monkeypatch.setattr(accounts, "subprocess", SimpleNamespace(**{**vars(accounts.subprocess), "run": offline}))
+    monkeypatch.setattr(accounts, "_http_get_json", offline)
+
+
 @pytest.fixture(autouse=True)
 def _no_live_neon_login(tmp_path, monkeypatch):
     """Offline tests never read Dan's live Neon login file (~/.gemini/antigravity-cli/antigravity-oauth-token);

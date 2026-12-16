@@ -398,7 +398,20 @@ def test_read_spend_and_aggregate_spend_with_room_roles_and_outside_lanes(tmp_pa
     assert "not recorded" in unrecorded["programs"]["[ap:MDQ6N8]"]["families"]["chatgpt"]["roles"]
 
 
-def test_read_provider_meters_reports_claude_not_known_and_direct_readings(monkeypatch):
+def test_read_provider_meters_reports_claude_not_known_and_direct_readings(tmp_path, monkeypatch):
+    registry = tmp_path / "claude-accounts.json"
+    registry.write_text(json.dumps({
+        "emails": {"offline": "offline@example.test"},
+        "folders": {"offline": str(tmp_path / "claude-offline")},
+        "scopes": {"offline": "offline-account/offline-org"},
+    }), encoding="utf-8")
+
+    def fake_claude_auth(*args, **kwargs):
+        return SimpleNamespace(returncode=1, stdout="")
+
+    def fake_claude_fetch(*args, **kwargs):
+        pytest.fail("Claude OAuth fetch must not run after failed auth")
+
     def fake_read(name, *, now=None):
         if name == "ollama":
             return {
@@ -414,7 +427,14 @@ def test_read_provider_meters_reports_claude_not_known_and_direct_readings(monke
         return {"ok": False, "error": "auth expired"}
 
     monkeypatch.setattr(oc_usage_api, "read_provider", fake_read)
-    readings = posture.read_provider_meters(providers=["claude", "ollama", "openrouter", "kimi"], now=M1)
+    readings = posture.read_provider_meters(
+        providers=["claude", "ollama", "openrouter", "kimi"],
+        now=M1,
+        room=SimpleNamespace(login_selection=lambda: {"ok": True, "data": None}),
+        claude_registry_path=registry,
+        claude_fetch=fake_claude_fetch,
+        claude_auth_runner=fake_claude_auth,
+    )
     by_prov = {r["provider"]: r for r in readings}
     assert by_prov["claude"]["status"] == "not_known" and "F1" in by_prov["claude"]["error"]
     assert by_prov["ollama"]["status"] == "ok" and by_prov["ollama"]["windows"][0]["percent_used"] == 12.5
