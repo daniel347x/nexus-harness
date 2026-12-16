@@ -1507,6 +1507,36 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
         from engine.refusals.store import record_refusal
         refusals_schema.ensure(store)
         record_refusal(store, act="dispatch", code="x11_refused", engine="claude", at=120.0)
+        from engine.proxy import schema as proxy_schema
+        from engine.proxy.store import ProxyStore
+        proxy_schema.ensure(store)
+        ProxyStore.record_forwarded(
+            store,
+            exchange_id="e-idx:1:1",
+            session_id="oc-1",
+            route="openai",
+            requested_model="openai/gpt-5",
+            wire_account_id="acct-idx",
+            wire_account_kind="chatgpt_account_id",
+            forwarded_at=100.0,
+        )
+        ProxyStore.complete_exchange(
+            store,
+            exchange_id="e-idx:1:1",
+            http_status=200,
+            stream_outcome="normal_end",
+            ended_at=105.0,
+        )
+        ProxyStore.record_forwarded(
+            store,
+            exchange_id="e-idx:2:1",
+            session_id="oc-1",
+            route="openai",
+            requested_model="openai/gpt-5",
+            wire_account_id="acct-idx",
+            wire_account_kind="chatgpt_account_id",
+            forwarded_at=110.0,
+        )
 
         room = Room.over(store)
         traced: list[str] = []
@@ -1526,6 +1556,9 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
             room.app_pairings()
             room.refusals(since_id=0, limit=10)
             room.refusals(since_id=0, since_at=100.0, limit=10)
+            room.proxy_exchanges("oc-1")
+            px1 = room.proxy_exchanges_by_account("acct-idx", limit=1)
+            room.proxy_exchanges_by_account("acct-idx", limit=1, cursor=px1["next_cursor"])
             room.open_sessions(live=False)
             room.open_sessions(engine="claude", live=False)
             room.open_sessions(role="worker", live=False)

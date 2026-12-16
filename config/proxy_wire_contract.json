@@ -2,7 +2,7 @@
   "schema": "proxy-wire-contract/1",
   "agent_header": "x-oc-agent",
   "legacy_strip_headers": ["x-oc-agent"],
-  "private_header_prefixes": ["x-oc-observe-"],
+  "private_header_prefixes": ["x-oc-observe-", "x-opencode-credential-id"],
   "anthropic_cache_ttl": {
     "default": "5m",
     "valid_ttls": ["5m", "1h", "off"],
