@@ -17,7 +17,7 @@ What a caller learns:
   ``warm`` stays single-module and ``desk`` combines only with ``state``). Argument validation precedes
   ``BEGIN IMMEDIATE``; writer-floor and static schema-membership checks run INSIDE the outermost ``BEGIN IMMEDIATE``
   (B2), rolling back with zero bytes written on refusal. Exact-table ownership applies to ``state``, ``warm``,
-  ``seats``, ``purge``, ``supervision``, ``operations``, ``dev_roots``, ``snapshots``, ``login``, and ``neon_gate``; ``<module>_`` prefix ownership applies to ``engine``, ``app``, ``optimizer``, ``refusals``,
+  ``seats``, ``purge``, ``supervision``, ``operations``, ``dev_roots``, ``snapshots``, ``login``, and ``neon_gate``; ``<module>_`` prefix ownership applies to ``engine``, ``app``, ``optimizer``, ``refusals``, ``proxy``,
   ``desk``, ``alloc``, ``mark``, ``prog``, ``relay``. Reads stay open inside any write transaction. Outermost
   file-backed ``"state"`` commits touch 0-byte ``state.wake`` post-COMMIT (raising ``StateWakeSignalError`` on
   ``OSError`` while leaving the committed row intact).
@@ -59,6 +59,7 @@ MODULES: tuple[str, ...] = (
     "app",
     "refusals",
     "neon_gate",
+    "proxy",
 )
 ALLOWED_MODULE_COMPOSITIONS: frozenset[tuple[str, ...]] = frozenset({
     # 2-tuples (5 — exact ALLOWED_MODULE_PAIRS; desk never combines with a 3rd module; warm stays single-module)
@@ -116,10 +117,10 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
 #   id=engine-store@SCHEMA_CODE_VERSIONS,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with 22 kept (engine:11, state:5, alloc:4, desk:4, prog.records:3, optimizer:1, supervision:1, purge:1, dev_roots:1, snapshots:1, login:1, app:1, refusals:1, operations:1, neon_gate:1) + 23 retired (including desk.w4e_fixture and mark.w4e_fixture), no lazy import and no default 0; enforces StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
+#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with 23 kept (engine:11, state:5, alloc:4, desk:4, prog.records:3, optimizer:1, supervision:1, purge:1, dev_roots:1, snapshots:1, login:1, app:1, refusals:1, operations:1, neon_gate:1, proxy:1) + 23 retired (including desk.w4e_fixture and mark.w4e_fixture), no lazy import and no default 0; enforces StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
 # ]
 SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
-    # Kept schemas (22 literal entries; unbuilt feature schemas land with their owning units)
+    # Kept schemas (23 literal entries; unbuilt feature schemas land with their owning units)
     "engine": (11, "kept"),
     "state": (5, "kept"),
     "seats.forks": (1, "kept"),
@@ -142,6 +143,7 @@ SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     "refusals": (1, "kept"),
     "operations": (1, "kept"),
     "neon_gate": (1, "kept"),
+    "proxy": (1, "kept"),
     # Retired schemas admitted at pin versions until cutover step 7c (23 literal entries; includes w4e fixtures)
     "seats.tenures": (3, "retired"),
     "seats.duties": (1, "retired"),

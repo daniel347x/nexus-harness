@@ -1,278 +1,341 @@
-"""Private lifecycle/native-file fixtures; never restart or inspect a live service."""
+"""Design §3.9.7 first-class disk retention proofs for stream-epochs/ and stream-native/ (private tmp_path only)."""
 from __future__ import annotations
 
-import fcntl
 import json
 import os
-import re
-import subprocess
 import sys
-import threading
-import uuid
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
-from stream_observation import ObservationStore
-from test_oc_stream_observation import exchange, frame, native, native_file
+ROOT = Path(__file__).resolve().parents[1]
+for _p in (str(ROOT / "proxy"), str(ROOT / "scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-DAY = 24 * 3600_000
-NOW = 1_796_601_600_000  # 2026-12-07T00:00:00Z; evidence night is older than seven days
-NIGHT = 1_793_865_600_000  # 2026-11-05T08:00:00Z
+import oc_payload_proxy as proxy
+import stream_observation as obs
 
 
-def finished_epoch(store, *, at=NOW - 20 * DAY, pid=12345, retired=True, epoch=None, generation=None):
-    epoch, generation = epoch or str(uuid.uuid4()), generation or str(uuid.uuid4())
-    facts = [{"type": "observation.generation.started", "pid": pid, "observed_at_ms": at, "observation_seq": 1}]
-    if retired:
-        facts.append({"type": "observation.generation.retired", "pid": pid, "observed_at_ms": at + 1, "observation_seq": 2})
-    path, _ = native_file(store, epoch, generation, facts)
-    os.utime(path, ns=(int(at * 1_000_000), int(at * 1_000_000)))
+def _write_config(tmp_path: Path, data: dict) -> Path:
+    cfg = tmp_path / "oc_config.json"
+    cfg.write_text(json.dumps(data), encoding="utf-8")
+    return cfg
+
+
+def _write_supervisor(state_dir: Path, invocation_id: str, workers: list[dict]) -> None:
+    proxy.write_supervisor_record(
+        state_dir,
+        {
+            "schema": 1,
+            "invocation_id": invocation_id,
+            "reload_seq": 0,
+            "last_reload": None,
+            "reloads": {},
+            "workers": workers,
+        },
+    )
+
+
+def _write_epoch_snapshot(
+    state_dir: Path,
+    epoch: str,
+    *,
+    created_at: str | None,
+    pid: int,
+    pid_start: int = 1000,
+    boot_id: str = "boot-a",
+    final: bool = True,
+    streams: list[dict] | None = None,
+    native_checkpoint: dict | None = None,
+) -> Path:
+    epoch_dir = state_dir / "stream-epochs"
+    epoch_dir.mkdir(parents=True, exist_ok=True)
+    payload: dict = {
+        "schema": 2,
+        "persistence": 3,
+        "source": "proxy",
+        "proxy_epoch": epoch,
+        "writer": {
+            "pid": pid,
+            "pid_start": pid_start,
+            "boot_id": boot_id,
+            "witness": {"pid": pid, "pid_start": pid_start, "boot_id": boot_id},
+            "state": "retired" if final else "observing",
+        },
+        "final": final,
+        "streams": streams or [],
+        "resolutions": [],
+        "acknowledgements": [],
+        "native_checkpoint": native_checkpoint or {"version": 3, "files": [], "events": [], "needs": [], "generations": []},
+    }
+    if created_at is not None:
+        payload["created_at"] = created_at
+    path = epoch_dir / f"{epoch}.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
     return path
 
 
-def checkpoint(store):
-    store._tail_native(); store._reduce(); store._persist()
-    return store.persist_path.read_bytes()
+def _write_native_folder(
+    native_root: Path,
+    native_epoch: str,
+    *,
+    owner: dict | None,
+    generation: str = "gen-1",
+) -> Path:
+    folder = native_root / native_epoch
+    folder.mkdir(parents=True, exist_ok=True)
+    if owner is not None:
+        (folder / "owner.json").write_text(json.dumps(owner) + "\n", encoding="utf-8")
+    (folder / f"{generation}.jsonl").write_text('{"schema":2,"type":"observation.generation.started"}\n', encoding="utf-8")
+    return folder
 
 
-def collector(store, **kwargs):
-    return ObservationStore(store.state_dir, native_root=store.native_root, clock=store.clock).collect_before_restart(**kwargs)
+# ------------------------------------------------------------------------------------ config fail-closed
 
 
-def test_only_old_finished_checkpointed_epochs_collected_without_losing_unresolved_facts(tmp_path):
-    store = ObservationStore(tmp_path / "proxy", native_root=tmp_path / "native", clock=lambda: NOW)
-    old = exchange(store, at=NOW - 25 * DAY, data=frame("response.output_item.added", item={
-        "type": "function_call", "id": "fc_unresolved", "call_id": "call_unresolved"}))
-    eligible = finished_epoch(store, epoch=old.base["native_epoch"], generation=old.base["plugin_generation"], retired=False)
-    native_file(store, old.base["native_epoch"], old.base["plugin_generation"], [
-        {**native(old, "step.started", 1), "observation_seq": 2},
-        {**native(old, "tool.input.started", 2, provider_call_id="call_unresolved"), "observation_seq": 3}], append=True)
-    os.utime(eligible, ns=((NOW - 20 * DAY) * 1_000_000,) * 2)
-    recent = finished_epoch(store, at=NOW - DAY)
-    live = finished_epoch(store, pid=12346)  # even a retired generation does not finish its process epoch
-    unknown = finished_epoch(store, pid=12347)
-    night = finished_epoch(store, at=NIGHT)
-    mixed_old = finished_epoch(store)
-    mixed_live = finished_epoch(store, pid=12346, epoch=mixed_old.parent.name)
-    recent_generation = finished_epoch(store, at=NOW - DAY, epoch=mixed_old.parent.name)
-    saved = checkpoint(store)
-    assert store.snapshot()["streams"][0]["unresolved"] and store.snapshot()["streams"][0]["native_step"]
-    before = {p: p.read_bytes() for p in (recent, live, unknown, night, mixed_old, mixed_live, recent_generation)}
-    result = collector(store, process_alive=lambda pid: {12346: True, 12347: None}.get(pid, False))
-    assert result["deleted_epochs"] == 1 and result["deleted_files"] == 1 and not eligible.parent.exists()
-    assert result["warnings"] == ["native_retention_native_identity_unavailable"]
-    assert all(path.read_bytes() == data for path, data in before.items())
-    assert store.persist_path.read_bytes() == saved, "retention must never rewrite/drop unresolved relay history"
-    restarted = ObservationStore(store.state_dir, native_root=store.native_root, clock=store.clock)
-    restarted._load(); restarted._tail_native(); restarted._reduce(); restarted._persist()
-    retained = restarted.snapshot()["streams"][0]
-    assert retained["exchange_id"] == old.base["exchange_id"] and retained["unresolved"]
-    assert retained["native_step"] and retained["provider_phase"] == "unknown"
-    assert "native_evidence_unavailable" in retained["coverage"] and "proxy_restart" in retained["coverage"]
-    # A later exact session execution end still resolves, but never donates a native phase/binding.
-    restarted.native_fact({**native(old, "execution.succeeded", 9), "native_epoch": str(uuid.uuid4()), "created": NOW + 1})
-    restarted._reduce(); restarted._persist()
-    assert restarted.snapshot()["streams"] == []
+def test_keep_closed_config_fails_closed_zero_default_zero_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing or invalid keep_closed keys refuse loudly by name with zero code default or ambient env override."""
+    monkeypatch.setenv("STREAM_EPOCHS_KEEP_CLOSED", "5")
+    monkeypatch.setenv("STREAM_NATIVE_KEEP_CLOSED", "5")
+
+    missing = tmp_path / "absent.json"
+    for key in (obs.STREAM_EPOCHS_KEEP_CLOSED_KEY, obs.STREAM_NATIVE_KEEP_CLOSED_KEY):
+        with pytest.raises(obs.RetentionConfigError) as err:
+            obs.read_keep_closed_config(key, config_path=missing)
+        assert err.value.code == "config_file_missing"
+
+    cfg = _write_config(tmp_path, {})
+    with pytest.raises(obs.RetentionConfigError) as err_e:
+        obs.prune_closed_epochs(tmp_path / "state", config_path=cfg, current_invocation_id="inv-1")
+    assert err_e.value.code == "config_key_missing"
+
+    with pytest.raises(obs.RetentionConfigError) as err_n:
+        obs.prune_closed_native_epochs(tmp_path / "state", tmp_path / "native", config_path=cfg, current_invocation_id="inv-1")
+    assert err_n.value.code == "config_key_missing"
+
+    for bad in (-1, True, False, "2", 1.5, None):
+        bad_cfg = _write_config(tmp_path, {obs.STREAM_EPOCHS_KEEP_CLOSED_KEY: bad, obs.STREAM_NATIVE_KEEP_CLOSED_KEY: bad})
+        for key in (obs.STREAM_EPOCHS_KEEP_CLOSED_KEY, obs.STREAM_NATIVE_KEEP_CLOSED_KEY):
+            with pytest.raises(obs.RetentionConfigError) as err_inv:
+                obs.read_keep_closed_config(key, config_path=bad_cfg)
+            assert err_inv.value.code == "config_key_invalid"
+
+    zero_cfg = _write_config(tmp_path, {obs.STREAM_EPOCHS_KEEP_CLOSED_KEY: 0, obs.STREAM_NATIVE_KEEP_CLOSED_KEY: 0})
+    assert obs.read_keep_closed_config(obs.STREAM_EPOCHS_KEEP_CLOSED_KEY, config_path=zero_cfg) == 0
+    assert obs.read_keep_closed_config(obs.STREAM_NATIVE_KEEP_CLOSED_KEY, config_path=zero_cfg) == 0
 
 
-@pytest.mark.parametrize("checkpoint_fault", ["absent", "corrupt", "legacy", "appended", "partial"])
-def test_uncheckpointed_or_changed_native_bytes_are_kept(tmp_path, checkpoint_fault):
-    store = ObservationStore(tmp_path / "proxy", native_root=tmp_path / "native", clock=lambda: NOW)
-    path = finished_epoch(store)
-    checkpoint(store)
-    if checkpoint_fault == "absent":
-        store.persist_path.unlink()
-    elif checkpoint_fault == "corrupt":
-        store.persist_path.write_text("{truncated")
-    elif checkpoint_fault == "legacy":
-        data = json.loads(store.persist_path.read_text())
-        data["native_checkpoint"]["version"] = 1
-        data["native_checkpoint"]["coverage"] = []
-        store.persist_path.write_text(json.dumps(data))
-    else:
-        with path.open("ab") as file:
-            file.write(b'{"schema":2}\n' if checkpoint_fault == "appended" else b'{"schema":2')
-        os.utime(path, ns=((NOW - 19 * DAY) * 1_000_000,) * 2)
-    before = path.read_bytes()
-    result = collector(store, process_alive=lambda _: False)
-    assert result["deleted_epochs"] == 0 and path.read_bytes() == before
-    assert result["warnings"] == ["native_retention_checkpoint_incomplete"]
+# ------------------------------------------------------------------------------------ stream-epochs/
 
 
-def test_reader_lease_and_legacy_pid_protect_old_or_draining_proxy_store(tmp_path, monkeypatch):
-    store = ObservationStore(tmp_path / "proxy", native_root=tmp_path / "native", clock=lambda: NOW)
-    path = finished_epoch(store)
-    checkpoint(store)
-    entered, release = threading.Event(), threading.Event()
-    reader = ObservationStore(store.state_dir, native_root=store.native_root, clock=store.clock)
-    def hold_tick():
-        entered.set()
-        assert release.wait(5)
-    monkeypatch.setattr(reader, "_tail_native", hold_tick)
-    reader.start()
-    try:
-        assert entered.wait(5), "the actual _run worker has acquired its shared native reader lease"
-        result = collector(store, process_alive=lambda _: False)
-        assert result["active_reader"] and not result["warnings"] and path.exists()
-    finally:
-        reader.stop(); release.set(); reader.worker.join(5)
-    assert not reader.worker.is_alive()
-    # U1 has no reader lease: the lifecycle's old proxy.pid remains authoritative
-    # until after collection, even if warm handoff has begun.
-    (store.state_dir / "proxy.pid").write_text("12346\n")
-    result = collector(store, process_alive=lambda pid: pid == 12346)
-    assert result["active_reader"] and path.exists() and result["warnings"] == []
-    result = collector(store, process_alive=lambda _: False)
-    assert result["deleted_epochs"] == 1 and not path.exists()
+def test_prune_closed_epochs_protects_live_and_orders_by_created_at_never_mtime(tmp_path: Path) -> None:
+    """prune_closed_epochs protects active/non-gone/invalid snapshots and orders closed gone epochs strictly by created_at."""
+    state_dir = tmp_path / "state"
+    cfg = _write_config(tmp_path, {obs.STREAM_EPOCHS_KEEP_CLOSED_KEY: 1})
 
-
-def test_collector_holds_exclusive_lease_and_detects_a_late_append(tmp_path):
-    store = ObservationStore(tmp_path / "proxy", native_root=tmp_path / "native", clock=lambda: NOW)
-    path = finished_epoch(store)
-    checkpoint(store)
-    checked = []
-    def owner_finished(pid):
-        if pid != 12345:
-            return False  # separate snapshot-writer ownership census from the native writer interleaving
-        checked.append(pid)
-        # A second store cannot enter native reads while the collector decides.
-        with (store.native_root / ".observation-readers.lock").open("a+b") as lease:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        with path.open("ab") as file:
-            file.write(b'late-complete-scalar-line\n')
-        os.utime(path, ns=((NOW - 19 * DAY) * 1_000_000,) * 2)
-        return False
-    result = collector(store, process_alive=owner_finished)
-    assert checked == [12345] and path.exists() and not result["deleted_epochs"]
-    assert result["warnings"] == ["native_retention_epoch_changed"]
-
-
-def test_evidence_epoch_spanning_night_is_pinned_even_after_it_is_old_and_finished(tmp_path):
-    store = ObservationStore(tmp_path / "proxy", native_root=tmp_path / "native", clock=lambda: NOW)
-    first = finished_epoch(store, at=NIGHT - DAY)
-    last = finished_epoch(store, at=NIGHT + 3 * DAY, epoch=first.parent.name)
-    checkpoint(store)
-    result = collector(store, process_alive=lambda _: False)
-    assert first.exists() and last.exists() and result["deleted_epochs"] == 0 and not result["warnings"]
-
-
-@pytest.mark.parametrize("route,path", [("openrouter", "/openrouter/v1/responses"), ("openai", "/openai/v1/chat/completions")])
-def test_legacy_outside_route_row_is_not_a_native_collection_need(tmp_path, route, path):
-    """Expected-green F2 control: reuse the reducer's native-coverage predicate.
-
-    Legacy snapshots can contain unrelated route rows. They must not turn this
-    newly added current-need check into permanent retention of all native bytes.
-    """
-    store = ObservationStore(tmp_path / "proxy", native_root=tmp_path / "native", clock=lambda: NOW)
-    witness = exchange(store, route=route, path=path, at=NOW - 25 * DAY)
-    raw = finished_epoch(store)
-    checkpoint(store)
-    legacy = {"schema": 2, "streams": [{**store.snapshot()["streams"][0], "unresolved": True, "resolved_by": None}]}
-    store.legacy_path.write_text(json.dumps(legacy))
-    before = store.legacy_path.read_bytes()
-    result = collector(store, process_alive=lambda _: False)
-    assert result["deleted_epochs"] == 1 and result["warnings"] == [] and not raw.exists()
-    assert store.legacy_path.read_bytes() == before
-    fresh = ObservationStore(store.state_dir, native_root=store.native_root, clock=store.clock)
-    try:
-        fresh._load()
-        assert fresh.snapshot()["streams"] == []
-    finally:
-        fresh.finish()
-
-
-@pytest.mark.parametrize("fault", ["unknown_child", "symlink", "bad_owner", "unlink_error"])
-def test_uncertain_epoch_is_explicit_without_touching_unresolved_checkpoint(tmp_path, monkeypatch, fault):
-    store = ObservationStore(tmp_path / "proxy", native_root=tmp_path / "native", clock=lambda: NOW)
-    exchange(store, at=NOW - 25 * DAY, data=frame("response.completed"))
-    path = finished_epoch(store)
-    saved = checkpoint(store)
-    if fault == "unknown_child":
-        (path.parent / "not-a-generation").write_text("opaque fixture")
-    elif fault == "symlink":
-        target = tmp_path / "outside"
-        target.write_bytes(path.read_bytes())
-        path.unlink(); path.symlink_to(target)
-    elif fault == "bad_owner":
-        path.write_text('{"message":"SENTINEL_SECRET"}\n')
-        os.utime(path, ns=((NOW - 20 * DAY) * 1_000_000,) * 2)
-    else:
-        original = Path.unlink
-        def fail_unlink(path_, *args, **kwargs):
-            if path_ == path:
-                raise PermissionError("SENTINEL_SECRET")
-            return original(path_, *args, **kwargs)
-        monkeypatch.setattr(Path, "unlink", fail_unlink)
-    result = collector(store, process_alive=lambda _: False)
-    assert path.exists() and not result["deleted_epochs"]
-    assert result["warnings"] == ["native_retention_epoch_unavailable"]
-    assert "SENTINEL_SECRET" not in json.dumps(result) and store.persist_path.read_bytes() == saved
-
-
-def test_lifecycle_collects_only_at_restart_boundary_and_normal_success_is_quiet(tmp_path):
-    root = Path(__file__).resolve().parents[1]
-    state = tmp_path / "state"
-    store = ObservationStore(state / "opencode-payload-proxy", native_root=state / "opencode-companion/stream-native",
-                             clock=lambda: NOW)
-    # Exact owned throwaway identity, already reaped; never signal any process.
-    child = subprocess.Popen([sys.executable, "-c", "pass"])
-    child.wait(timeout=5)
-    at = NOW - 20 * DAY  # Fixed outside the evidence night, unlike 20 days before the real clock.
-    path = finished_epoch(store, at=at, pid=child.pid)
-    checkpoint(store)
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    order = tmp_path / "order"
-    (bin_dir / "python3").write_text(
-        '#!/bin/sh\n'
-        'case "$*" in *stream_observation.py*) printf "collect\\n" >> "$U2_ORDER" ;; esac\n'
-        'exec "$U2_PY" "$@"\n'
+    _write_supervisor(
+        state_dir,
+        "inv-cur",
+        workers=[{
+            "epoch": "e-active",
+            "witness": {"pid": 100, "pid_start": 1000, "boot_id": "boot-a"},
+            "state": "accepting",
+        }],
     )
-    (bin_dir / "ss").write_text('#!/bin/sh\nexit 0\n')
-    for file in bin_dir.iterdir():
-        file.chmod(0o755)
-    (bin_dir / "sitecustomize.py").write_text(f"import time\ntime.time = lambda: {NOW / 1000!r}\n")
-    env = {"HOME": str(tmp_path / "home"), "XDG_STATE_HOME": str(state), "PYTHONPATH": str(bin_dir),
-           "PYTHONDONTWRITEBYTECODE": "1",
-           "OC_STREAM_NATIVE_ROOT": str(store.native_root), "OC_PROXY_URL": "http://127.0.0.1:1",
-           "OC_PROXY_PORT": "29991",
-           "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "U2_ORDER": str(order), "U2_PY": sys.executable}
-    # Inject the clock and process launch; execute the actual lifecycle/retention owner in a bound layout.
-    # No real listener/proxy, PID signal or live-port census can occur here.
-    from test_published_source_fixture import write_bound_snapshot_manifest
+    p_active = _write_epoch_snapshot(state_dir, "e-active", created_at="2026-12-10T00:00:00.000000Z", pid=100, final=False)
+    p_alive = _write_epoch_snapshot(state_dir, "e-alive", created_at="2026-12-10T01:00:00.000000Z", pid=101)
+    p_unknown = _write_epoch_snapshot(state_dir, "e-unknown", created_at="2026-12-10T02:00:00.000000Z", pid=102)
+    p_no_ts = _write_epoch_snapshot(state_dir, "e-no-ts", created_at=None, pid=103)
+    p_corrupt = state_dir / "stream-epochs" / "e-corrupt.json"
+    p_corrupt.write_text("{truncated", encoding="utf-8")
 
-    snap = tmp_path / "snap"
-    code = snap / "proxy"
-    code.mkdir(parents=True)
-    write_bound_snapshot_manifest(snap)
-    for name in ("stream_observation.py", "raw_argument_recorder.py"):
-        (code / name).write_bytes((root / "proxy" / name).read_bytes())
-    source = (root / "proxy/oc_payload_proxy.sh").read_text()
-    source, count = re.subn(r"(?ms)^launch\(\) \{.*?^\}", lambda _: 'launch() {\n  printf "start\\n" >> "$U2_ORDER"\n  NEW=$$\n  return 0\n}', source)
-    assert count == 1
-    source, verify_count = re.subn(
-        r"(?ms)^verify_restart_source\(\) \{.*?^\}",
-        lambda _: 'verify_restart_source() {\n  printf "%s\\n" "${2:-}"\n  return 0\n}',
-        source,
+    # Three closed gone epochs: deliberately invert filesystem mtime vs recorded created_at!
+    p_old = _write_epoch_snapshot(state_dir, "e-closed-old", created_at="2026-12-11T00:00:00.000000Z", pid=201)
+    p_mid = _write_epoch_snapshot(state_dir, "e-closed-mid", created_at="2026-12-12T00:00:00.000000Z", pid=202)
+    p_new = _write_epoch_snapshot(state_dir, "e-closed-new", created_at="2026-12-13T00:00:00.000000Z", pid=203)
+    os.utime(p_old, (2_000_000_000, 2_000_000_000))  # newest filesystem mtime, oldest created_at -> MUST be deleted!
+    os.utime(p_new, (1_500_000_000, 1_500_000_000))  # oldest filesystem mtime, newest created_at -> MUST be kept!
+
+    states = {100: "alive", 101: "alive", 102: "not known", 103: "gone", 201: "gone", 202: "gone", 203: "gone"}
+    reader = lambda pid, _start, _boot: states[pid]
+
+    # Wrong invocation_id holds EVERYTHING untouched.
+    held = obs.prune_closed_epochs(state_dir, config_path=cfg, current_invocation_id="inv-other", process_reader=reader)
+    assert held["status"] == "held_record_not_current" and held["deleted"] == []
+    assert all(p.exists() for p in (p_active, p_alive, p_unknown, p_no_ts, p_corrupt, p_old, p_mid, p_new))
+
+    # Matching invocation_id deletes only e-closed-mid and e-closed-old, keeping e-closed-new and all protected/invalid files.
+    res = obs.prune_closed_epochs(state_dir, config_path=cfg, current_invocation_id="inv-cur", process_reader=reader)
+    assert res["status"] == "ok"
+    assert res["kept_closed"] == ["e-closed-new"]
+    assert set(res["deleted"]) == {"e-closed-mid", "e-closed-old"}
+    assert set(res["kept_live"]) == {"e-active", "e-alive", "e-unknown"}
+    assert set(res["held_invalid"]) == {"e-corrupt", "e-no-ts"}
+    assert not p_old.exists() and not p_mid.exists()
+    assert all(p.exists() for p in (p_active, p_alive, p_unknown, p_no_ts, p_corrupt, p_new))
+
+
+# ------------------------------------------------------------------------------------ stream-native/
+
+
+def test_prune_closed_native_epochs_owner_json_missing_alert_and_created_at_order(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """prune_closed_native_epochs enforces owner.json I-9 witness, alerts missing owner in status/stderr (no Mail), and ignores mtime."""
+    state_dir = tmp_path / "state"
+    native_root = tmp_path / "stream-native"
+    cfg = _write_config(tmp_path, {obs.STREAM_NATIVE_KEEP_CLOSED_KEY: 1})
+
+    _write_supervisor(
+        state_dir,
+        "inv-live",
+        workers=[{
+            "epoch": "e-worker-live",
+            "witness": {"pid": 300, "pid_start": 3000, "boot_id": "boot-a"},
+            "state": "accepting",
+        }],
     )
-    assert verify_count == 1
-    shell = code / "oc_payload_proxy.sh"
-    shell.write_text(source)
-    status = subprocess.run(["/bin/bash", str(shell), "status"], env=env, capture_output=True, text=True, timeout=5)
-    assert not order.exists() and path.exists() and "retention" not in status.stderr
-    restarted = subprocess.run(["/bin/bash", str(shell), "restart"], env=env, capture_output=True, text=True, timeout=10)
-    assert restarted.returncode == 0 and not path.exists(), restarted.stderr
-    assert order.read_text().splitlines() == ["collect", "start"]
-    assert restarted.stderr == "" and "native retention" not in restarted.stdout, "only the lifecycle's one path line, no collection success line"
-    # Genuine eligibility uncertainty is one fixed-code line, never a refusal or
-    # a leaked header/error/body, and still reaches the same lifecycle start.
-    bad = finished_epoch(store, at=at, pid=child.pid)
-    bad.write_text('{"message":"SENTINEL_SECRET"}\n')
-    os.utime(bad, ns=(at * 1_000_000,) * 2)
-    warned = subprocess.run(["/bin/bash", str(shell), "restart"], env=env, capture_output=True, text=True, timeout=10)
-    assert warned.returncode == 0 and bad.exists() and order.read_text().splitlines() == ["collect", "start"] * 2
-    assert "native_retention_epoch_unavailable" in warned.stderr and "observation only" in warned.stderr
-    assert "SENTINEL_SECRET" not in warned.stderr
+    _write_epoch_snapshot(
+        state_dir,
+        "e-worker-live",
+        created_at="2026-12-15T00:00:00.000000Z",
+        pid=300,
+        pid_start=3000,
+        final=False,
+        streams=[{"exchange_id": "e-worker-live:1", "proxy_attempt": 1, "native_epoch": "ne-referenced", "unresolved": True}],
+        native_checkpoint={
+            "version": 3,
+            "files": [{"path": "ne-ckpt-file/gen-1.jsonl", "identity": [1, 2], "offset": 10, "seq": 1}],
+            "events": [],
+            "needs": [],
+            "generations": [],
+        },
+    )
+
+    f_missing = _write_native_folder(native_root, "ne-missing-owner", owner=None)
+    f_bad_owner = _write_native_folder(
+        native_root,
+        "ne-bad-owner",
+        owner={"schema": 1, "native_epoch": "wrong-epoch", "pid": 401, "pid_start": 10, "boot_id": "boot-a", "created_at": "2026-12-11T00:00:00Z"},
+    )
+    f_ref = _write_native_folder(
+        native_root,
+        "ne-referenced",
+        owner={"schema": 1, "native_epoch": "ne-referenced", "pid": 402, "pid_start": 10, "boot_id": "boot-a", "created_at": "2026-12-10T00:00:00Z"},
+    )
+    f_ckpt = _write_native_folder(
+        native_root,
+        "ne-ckpt-file",
+        owner={"schema": 1, "native_epoch": "ne-ckpt-file", "pid": 403, "pid_start": 10, "boot_id": "boot-a", "created_at": "2026-12-10T01:00:00Z"},
+    )
+    f_alive = _write_native_folder(
+        native_root,
+        "ne-alive",
+        owner={"schema": 1, "native_epoch": "ne-alive", "pid": 404, "pid_start": 10, "boot_id": "boot-a", "created_at": "2026-12-10T02:00:00Z"},
+    )
+    f_unknown = _write_native_folder(
+        native_root,
+        "ne-unknown",
+        owner={"schema": 1, "native_epoch": "ne-unknown", "pid": 405, "pid_start": 10, "boot_id": "boot-a", "created_at": "2026-12-10T03:00:00Z"},
+    )
+    # Three closed gone native folders with inverted mtimes vs created_at!
+    f_old = _write_native_folder(
+        native_root,
+        "ne-closed-old",
+        owner={"schema": 1, "native_epoch": "ne-closed-old", "pid": 501, "pid_start": 10, "boot_id": "boot-a", "created_at": "2026-12-11T00:00:00.000Z"},
+    )
+    f_mid = _write_native_folder(
+        native_root,
+        "ne-closed-mid",
+        owner={"schema": 1, "native_epoch": "ne-closed-mid", "pid": 502, "pid_start": 10, "boot_id": "boot-a", "created_at": "2026-12-12T00:00:00.000Z"},
+    )
+    f_new = _write_native_folder(
+        native_root,
+        "ne-closed-new",
+        owner={"schema": 1, "native_epoch": "ne-closed-new", "pid": 503, "pid_start": 10, "boot_id": "boot-a", "created_at": "2026-12-13T00:00:00.000Z"},
+    )
+    os.utime(f_old, (2_000_000_000, 2_000_000_000))
+    os.utime(f_new, (1_500_000_000, 1_500_000_000))
+
+    states = {
+        300: "alive",
+        401: "gone",
+        402: "gone",
+        403: "gone",
+        404: "alive",
+        405: "not known",
+        501: "gone",
+        502: "gone",
+        503: "gone",
+    }
+    reader = lambda pid, _start, _boot: states[pid]
+    observer = obs.ObservationStore(state_dir, native_root=native_root)
+
+    # Uncertain live worker state holds deletions while STILL surfacing held_missing_owner!
+    held_uncertain = obs.prune_closed_native_epochs(
+        state_dir,
+        native_root,
+        config_path=cfg,
+        current_invocation_id="inv-wrong",
+        process_reader=reader,
+        observation_store=observer,
+    )
+    assert held_uncertain["status"] == "held_live_state_uncertain"
+    assert held_uncertain["deleted"] == []
+    assert held_uncertain["held_missing_owner"] == ["ne-bad-owner", "ne-missing-owner"]
+    assert held_uncertain["coverage"] == ["native_owner_missing"]
+    assert all(p.exists() for p in (f_missing, f_bad_owner, f_ref, f_ckpt, f_alive, f_unknown, f_old, f_mid, f_new))
+
+    # Current invocation prunes ONLY ne-closed-mid and ne-closed-old, keeps ne-closed-new + live/referenced/missing-owner.
+    res = obs.prune_closed_native_epochs(
+        state_dir,
+        native_root,
+        config_path=cfg,
+        current_invocation_id="inv-live",
+        process_reader=reader,
+        observation_store=observer,
+    )
+    assert res["status"] == "ok"
+    assert res["kept_closed"] == ["ne-closed-new"]
+    assert set(res["deleted"]) == {"ne-closed-mid", "ne-closed-old"}
+    assert set(res["kept_referenced"]) == {"ne-ckpt-file", "ne-referenced"}
+    assert set(res["kept_live"]) == {"ne-alive", "ne-unknown"}
+    assert res["held_missing_owner"] == ["ne-bad-owner", "ne-missing-owner"]
+    assert res["coverage"] == ["native_owner_missing"]
+    assert not f_old.exists() and not f_mid.exists()
+    assert all(p.exists() for p in (f_missing, f_bad_owner, f_ref, f_ckpt, f_alive, f_unknown, f_new))
+
+    # Stderr diagnostic + /_proxy/status visibility (zero Mail).
+    stderr = capsys.readouterr().err
+    assert "native_owner_missing" in stderr and "ne-missing-owner" in stderr
+    status = proxy.status_payload(None, observer)
+    assert status["held_missing_owner"] == ["ne-bad-owner", "ne-missing-owner"]
+    assert "native_owner_missing" in status["observation"]["coverage"]
+    observer.finish()
+
+
+def test_prune_closed_native_epochs_holds_when_live_worker_snapshot_unavailable(tmp_path: Path) -> None:
+    """If an alive supervisor worker's snapshot file is missing/unavailable, native deletion holds untouched."""
+    state_dir = tmp_path / "state"
+    native_root = tmp_path / "stream-native"
+    cfg = _write_config(tmp_path, {obs.STREAM_NATIVE_KEEP_CLOSED_KEY: 0})
+
+    _write_supervisor(
+        state_dir,
+        "inv-snap-miss",
+        workers=[{
+            "epoch": "e-missing-snap",
+            "witness": {"pid": 600, "pid_start": 6000, "boot_id": "boot-a"},
+            "state": "accepting",
+        }],
+    )
+    f_closed = _write_native_folder(
+        native_root,
+        "ne-closed-1",
+        owner={"schema": 1, "native_epoch": "ne-closed-1", "pid": 601, "pid_start": 10, "boot_id": "boot-a", "created_at": "2026-12-10T00:00:00Z"},
+    )
+    reader = lambda pid, _s, _b: "alive" if pid == 600 else "gone"
+    res = obs.prune_closed_native_epochs(state_dir, native_root, config_path=cfg, current_invocation_id="inv-snap-miss", process_reader=reader)
+    assert res["status"] == "held_live_state_uncertain" and res["deleted"] == []
+    assert f_closed.exists()

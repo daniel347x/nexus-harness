@@ -1,14 +1,52 @@
-// Exercise the entire registration inventory and callback return contract, not source-string absence.
+// Exercise the entire registration inventory, callback return contract, and immutable owner.json witness.
 import assert from "node:assert/strict"
 import test from "node:test"
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises"
-import { join } from "node:path"
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { dirname, join, resolve } from "node:path"
+import { fileURLToPath, pathToFileURL } from "node:url"
 
-async function fixture(t, root) {
-  const home = root || await mkdtemp(join(process.env.TMPDIR || "/tmp/opencode", "stall-plugin-test."))
-  process.env.OC_STREAM_NATIVE_ROOT = join(home, "native")
-  process.env.OPENCODE_PROBE_PROXY_URL = "http://127.0.0.1:49991"
-  const { default: Plugin } = await import(`../plugins/openai-usage-tap.ts?test=${Math.random()}`)
+const SCRIPTS = dirname(fileURLToPath(import.meta.url))
+const REPO = resolve(SCRIPTS, "..")
+const EPOCH_SYM = Symbol.for("opencode-companion.stream-native.epoch")
+const OBSERVER_SYM = Symbol.for("opencode-companion.stream-native.observer")
+
+async function stageBoundSnapshot(baseDir) {
+  const root = join(baseDir, "snapshot")
+  await mkdir(join(root, "plugins"), { recursive: true })
+  await mkdir(join(root, "config"), { recursive: true })
+  for (const dir of ["plugins", "config"]) {
+    for (const name of await readdir(join(REPO, dir))) {
+      const src = join(REPO, dir, name)
+      if ((await stat(src)).isFile()) await copyFile(src, join(root, dir, name))
+    }
+  }
+  await writeFile(
+    join(root, ".published-source.json"),
+    JSON.stringify({
+      schema: 1,
+      repository: "opencode-companion",
+      remote: "origin",
+      branch: "main",
+      root: resolve(root),
+      checkout: REPO,
+      commit: "a".repeat(40),
+      tree: "b".repeat(40),
+      mode: "published",
+    }),
+  )
+  return root
+}
+
+async function fixture(t, { root, witnessOptions, keepEpoch = false } = {}) {
+  if (!keepEpoch) delete globalThis[EPOCH_SYM]
+  delete globalThis[OBSERVER_SYM]
+  const home = root || await mkdtemp(join(process.env.TMPDIR || tmpdir(), "stall-plugin-test."))
+  const snap = await stageBoundSnapshot(home)
+  const nativeRoot = join(home, "native")
+  const tapUrl = pathToFileURL(join(snap, "plugins", "openai-usage-tap.ts")).href
+  const mod = await import(`${tapUrl}?test=${Math.random()}`)
+  const Plugin = mod.default
   const queued = [], waiting = []
   let closed = 0, subscriptions = 0, lookup = 0
   const iterator = {
@@ -16,7 +54,7 @@ async function fixture(t, root) {
     return() { closed++; while (waiting.length) waiting.shift()({ done: true }); return Promise.resolve({ done: true }) },
   }
   const inventory = []
-  const cleanup = await Plugin.setup({
+  const cleanup = await mod.setupOpenAIUsageTap({
     rpc: { async register(definition, handlers) {
       assert.deepEqual(definition.methods, {})
       assert.deepEqual(handlers, {})
@@ -34,22 +72,41 @@ async function fixture(t, root) {
       options.signal.addEventListener("abort", () => { void iterator.return() })
       return { [Symbol.asyncIterator]: () => iterator }
     } },
-  })
+  }, { nativeRoot, witnessOptions })
   t.after(async () => {
     await cleanup?.()
-    if (typeof cleanup === "function") await result.rows(rows => rows.some(r => r.type === "observation.generation.retired"))
-    await rm(home, { recursive: true, force: true })
+    if (!witnessOptions && typeof cleanup === "function") {
+      await result.rows(rows => rows.some(r => r.type === "observation.generation.retired"))
+    }
+    delete globalThis[OBSERVER_SYM]
+    if (!root) await rm(home, { recursive: true, force: true })
   })
-  const result = { Plugin, inventory, cleanup, home, get closed() { return closed }, get lookup() { return lookup },
+  const result = {
+    Plugin, mod, inventory, cleanup, home, nativeRoot,
+    get closed() { return closed },
+    get lookup() { return lookup },
     get subscriptions() { return subscriptions },
     push(event) { if (waiting.length) waiting.shift()({ done: false, value: event }); else queued.push(event) },
+    async epochDir() {
+      const epochs = await readdir(nativeRoot)
+      assert.equal(epochs.length, 1)
+      return { epoch: epochs[0], dir: join(nativeRoot, epochs[0]) }
+    },
+    async owner() {
+      const { dir } = await result.epochDir()
+      return JSON.parse(await readFile(join(dir, "owner.json"), "utf8"))
+    },
     async rows(wanted) {
       const limit = Date.now() + 5000
       while (Date.now() < limit) {
         try {
-          const epoch = (await readdir(join(home, "native")))[0]
-          const gen = (await readdir(join(home, "native", epoch)))[0]
-          const rows = (await readFile(join(home, "native", epoch, gen), "utf8")).trim().split("\n").map(JSON.parse)
+          const epoch = (await readdir(nativeRoot))[0]
+          const files = (await readdir(join(nativeRoot, epoch))).filter(name => name.endsWith(".jsonl")).sort()
+          const rows = []
+          for (const gen of files) {
+            const text = (await readFile(join(nativeRoot, epoch, gen), "utf8")).trim()
+            if (text) for (const line of text.split("\n")) rows.push(JSON.parse(line))
+          }
           if (wanted(rows)) return rows
         } catch { /* incomplete asynchronous write, not a work policy */ }
         await new Promise(resolve => setTimeout(resolve, 10))
@@ -74,7 +131,7 @@ test("one model.request registration, one scoped subscription, no response owner
   assert.equal(typeof f.cleanup, "function")
   const model = { providerID: "openai", id: "gpt-test", variant: "xhigh" }
   const headers = { "session-id": "cache-parent", Authorization: "synthetic" }
-  const e = { model, baseURL: "http://127.0.0.1:49991/openai/v1", headers, sessionID: "ses_test", agent: "test", kind: "primary" }
+  const e = { model, baseURL: "http://127.0.0.1:4097/openai/v1", headers, sessionID: "ses_test", agent: "test", kind: "primary" }
   for (const key of ["request", "response", "body"]) Object.defineProperty(e, key, { get() { throw Error("must never inspect a body") } })
   const result = f.inventory[0].fn(e)
   assert.equal(result, undefined)
@@ -97,8 +154,8 @@ test("one model.request registration, one scoped subscription, no response owner
 test("direct/external/wrong-port/wrong-route and unrelated-provider traffic is untouched", async t => {
   const f = await fixture(t)
   for (const [providerID, baseURL] of [["openai", undefined], ["openai", "https://api.openai.com/v1"],
-    ["openai", "http://example.com:49991/openai/v1"], ["openai", "http://127.0.0.1:49992/openai/v1"],
-    ["openai", "http://127.0.0.1:49991/openrouter/v1"], ["openrouter", "http://127.0.0.1:49991/openai/v1"]]) {
+    ["openai", "http://example.com:4097/openai/v1"], ["openai", "http://127.0.0.1:49992/openai/v1"],
+    ["openai", "http://127.0.0.1:4097/openrouter/v1"], ["openrouter", "http://127.0.0.1:4097/openai/v1"]]) {
     const e = { model: { providerID, id: "test" }, baseURL, headers: { keep: "unchanged" } }
     const before = structuredClone(e)
     assert.equal(f.inventory[0].fn(e), undefined)
@@ -146,7 +203,7 @@ test("OpenCode 2.2's native field carries item and response ids, still scalar-on
   await f.cleanup()
 })
 
-test("gap, reused assistant generations and execution-end after a hot-load gap stay scalar", async t => {
+test("gap, reused assistant generations, and zero ctx.session.get hot-load lookup", async t => {
   const f = await fixture(t)
   f.push(event(1, "session.step.started", { model: { providerID: "openai", id: "test" } }))
   f.push(event(3, "session.step.streamed", {}))
@@ -154,9 +211,74 @@ test("gap, reused assistant generations and execution-end after a hot-load gap s
   const rows = await f.rows(rows => rows.filter(r => r.type === "session.step.started").length === 2)
   assert.equal(rows.filter(r => r.type === "observation.generation.gap").length, 1)
   assert.deepEqual(rows.filter(r => r.type === "session.step.started").map(r => r.event_id), ["evt_1", "evt_4"])
-  await f.cleanup() // end this independent fixture's process-observer lifetime
-  const g = await fixture(t)
-  g.push(event(7, "session.execution.succeeded", {}))
-  await g.rows(rows => rows.some(r => r.type === "session.execution.succeeded"))
-  assert.equal(g.lookup, 1, "unknown session gets only a metadata identity lookup off-path")
+  assert.equal(f.lookup, 0, "observer must never perform ctx.session.get hot-load recovery lookups")
+  await f.cleanup()
+})
+
+test("immutable <nativeEpoch>/owner.json carries exact I-9 witness before first .jsonl append and never overwrites", async t => {
+  const home = await mkdtemp(join(process.env.TMPDIR || tmpdir(), "tap-owner-test."))
+  try {
+    const f1 = await fixture(t, { root: home })
+    const rows1 = await f1.rows(rows => rows.some(r => r.type === "observation.generation.started"))
+    assert.equal(rows1.length, 1)
+
+    const { epoch, dir } = await f1.epochDir()
+    const ownerPath = join(dir, "owner.json")
+    const owner1 = await f1.owner()
+    const stat1 = await stat(ownerPath)
+    const expected = await f1.mod.captureProcessWitness()
+
+    assert.equal(owner1.schema, 1)
+    assert.equal(owner1.native_epoch, epoch)
+    assert.equal(owner1.pid, process.pid)
+    assert.equal(owner1.pid_start, expected.pid_start)
+    assert.equal(Number.isSafeInteger(owner1.pid_start) && owner1.pid_start >= 0, true)
+    assert.equal(owner1.boot_id, expected.boot_id)
+    assert.ok(typeof owner1.created_at === "string" && owner1.created_at.endsWith("Z"))
+
+    await f1.cleanup()
+    await f1.rows(rows => rows.some(r => r.type === "observation.generation.retired"))
+
+    // A fresh generation in the same process & epoch must NOT overwrite existing immutable owner.json.
+    const f2 = await fixture(t, { root: home, keepEpoch: true })
+    await f2.rows(rows => rows.filter(r => r.type === "observation.generation.started").length === 2)
+    const owner2 = await f2.owner()
+    const stat2 = await stat(ownerPath)
+    assert.deepEqual(owner2, owner1)
+    assert.equal(stat2.ino, stat1.ino)
+    await f2.cleanup()
+    await f2.rows(rows => rows.filter(r => r.type === "observation.generation.retired").length === 2)
+  } finally {
+    t.after(async () => { await rm(home, { recursive: true, force: true }) })
+  }
+})
+
+test("witness capture failure enters writer_error and appends zero .jsonl rows without owner.json", async t => {
+  const errors = []
+  const origError = console.error
+  console.error = text => errors.push(JSON.parse(text))
+  t.after(() => { console.error = origError })
+
+  const home = await mkdtemp(join(process.env.TMPDIR || tmpdir(), "tap-bad-witness-"))
+  t.after(async () => { await rm(home, { recursive: true, force: true }) })
+  const f = await fixture(t, {
+    root: home,
+    witnessOptions: { procStatPath: join(home, "nonexistent-stat"), bootIdPath: join(home, "nonexistent-boot") },
+  })
+  const limit = Date.now() + 3000
+  while (Date.now() < limit && !errors.length) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.equal(errors.length, 1)
+  assert.equal(errors[0].coverage_code, "native_writer_error")
+  const e = { model: { providerID: "openai", id: "gpt-test" }, baseURL: "http://127.0.0.1:4097/openai/v1", headers: {}, sessionID: "ses_w", agent: "test", kind: "primary" }
+  f.inventory[0].fn(e)
+  assert.equal(e.headers["x-oc-observe-native-state"], "writer_error")
+  const epochDirs = await readdir(f.nativeRoot)
+  if (epochDirs.length) {
+    const entries = await readdir(join(f.nativeRoot, epochDirs[0]))
+    assert.deepEqual(entries.filter(n => n.endsWith(".jsonl")), [])
+    assert.ok(!entries.includes("owner.json"))
+  }
+  await f.cleanup()
 })

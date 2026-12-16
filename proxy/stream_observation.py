@@ -18,6 +18,7 @@ import os
 import queue
 import re
 import secrets
+import shutil
 import sys
 import threading
 import time
@@ -33,6 +34,7 @@ for _path in (str(HERE), str(SCRIPTS_DIR)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+from engine.proxy.store import utc_now_iso
 from engine.state.process import capture_witness, read_process
 from raw_argument_recorder import RawArgumentRecorder
 
@@ -86,7 +88,7 @@ OBSERVE_SCHEMA_VERSION = str(_OBS["schema_version"])
 RESPONSES_ROUTE_ID = str(_OBS["route_id"])
 RESPONSES_PATH_PREFIX = str(_OBS["path_prefix"])
 NATIVE_STATE_FALLBACK = str(_OBS["native_state_fallback"])
-_OBSERVE_PREFIXES = tuple(str(p).lower() for p in WIRE["private_header_prefixes"])
+_OBSERVE_PREFIXES = ("x-oc-observe-",)
 
 SCHEMA = 2
 OBSERVE_HEADERS = frozenset(_OBS["headers"])
@@ -517,22 +519,23 @@ class ObservationQueue:
 #   id=opc-stream@ObservationStore,
 #   slice_labels=opc-basic,opc-proxy-plugins,
 #   kind=ast,
-#   comment=Atomic-replace whole epoch snapshots with whole I-9 process witnesses, (st_dev, st_ino)+offset native file cursors, and current-InvocationID supervisor.json + I-9 read_process peer observation; zero live sockets, locks, or mtime checks (closed-epoch/stream-native retention PENDING Design §3.9.7).,
+#   comment=Atomic-replace whole epoch snapshots with whole I-9 process witnesses, recorded created_at timestamps, (st_dev, st_ino)+offset native file cursors, current-InvocationID supervisor.json + I-9 read_process peer observation, R11 write-error and missing-owner hold status surfacing, and Design §3.9.7 closed-epoch/stream-native retention acts; zero live sockets, locks, or timestamp-stat checks.,
 # ]
 class ObservationStore:
     """Authoritative transport plus separately published semantic/native projection.
 
     Each worker is the sole writer of its epoch snapshot, published whole by
     atomic replace (temp file, fsync, rename) carrying a whole I-9 process
-    witness (pid, pid_start, boot_id). Readers read whole files with no locks,
-    no live observation socket, and no timestamp change tests: peer epochs are
-    selected strictly from supervisor.json when its invocation_id matches
-    systemd's current InvocationID (record_not_current otherwise), and each
-    listed worker is treated as live only while I-9 read_process returns alive
-    (gone ends live display; not known is reported visibly beside recorded_state).
-    Native file cursors track (st_dev, st_ino) identity and byte offset against
-    st_size. Closed-epoch and stream-native disk retention stays PENDING
-    post-Core-LOCK Design §3.9.7.
+    witness (pid, pid_start, boot_id) and recorded created_at timestamp. Readers
+    read whole files with no locks, no live observation socket, and no stat-time
+    change tests: peer epochs are selected strictly from supervisor.json when
+    its invocation_id matches systemd's current InvocationID (record_not_current
+    otherwise), and each listed worker is treated as live only while I-9
+    read_process returns alive (gone ends live display; not known is reported
+    visibly beside recorded_state). Native file cursors track (st_dev, st_ino)
+    identity and byte offset against st_size. Closed-epoch and stream-native
+    disk retention live in prune_closed_epochs and prune_closed_native_epochs
+    (Design §3.9.7).
     """
     def __init__(
         self,
@@ -554,9 +557,13 @@ class ObservationStore:
         self.current_invocation_id = current_invocation_id
         self.invocation_reader = invocation_reader
         self.process_reader = process_reader or read_process
-        self.epoch = str(uuid.uuid4())
+        self.epoch = f"e-{uuid.uuid4().hex}"
+        self.created_at = utc_now_iso()
         self.pid = os.getpid()
         self.process_witness = capture_witness(self.pid)
+        self._status_lock = threading.Lock()
+        self.proxy_exchange_write_error = 0
+        self.held_missing_owner: list[str] = []
         self.epoch_dir = self.state_dir / "stream-epochs"
         self.legacy_path = self.state_dir / "stream-unresolved.json"
         self.persist_path = self.epoch_dir / (self.epoch + ".json")
@@ -713,6 +720,26 @@ class ObservationStore:
             self.native_revision += 1
         self.health = {**self.health, "coverage": sorted(set(self.health["coverage"]) | {code})}
 
+    def record_proxy_exchange_write_error(self) -> int:
+        """Increment the hot-path R11 proxy_exchanges write error count and expose it in status coverage."""
+        with self._status_lock:
+            self.proxy_exchange_write_error += 1
+            count = self.proxy_exchange_write_error
+        self._health_error("proxy_exchange_write_error")
+        return count
+
+    def set_held_missing_owner(self, epochs) -> list[str]:
+        """Publish stream-native folders held for missing/invalid owner.json in status health (no Mail)."""
+        items = sorted({str(e) for e in epochs if isinstance(e, str) and e})
+        with self._status_lock:
+            self.held_missing_owner = items
+        if items:
+            self._health_error("native_owner_missing")
+        else:
+            cov = [c for c in self.health["coverage"] if c != "native_owner_missing"]
+            self.health = {**self.health, "coverage": cov}
+        return items
+
     def open_exchange(self, *, headers, session, route, model, original_body, started_at_ms, path):
         metadata = request_metadata(headers)
         base = {"schema": 2, "source": "proxy", "proxy_epoch": self.epoch, "proxy_pid": self.pid,
@@ -765,8 +792,12 @@ class ObservationStore:
             row = self._project(cell, reduced.get(key), now)
             if session is None or row["session_id"] == session:
                 rows[key] = row
+        with self._status_lock:
+            write_errors = self.proxy_exchange_write_error
+            missing_owners = list(self.held_missing_owner)
         health = {"schema": 2, "source": "proxy", "proxy_epoch": self.epoch, "proxy_pid": self.pid,
-                  "proxy_hash": self.proxy_hash, "as_of_ms": now, **self.health,
+                  "proxy_hash": self.proxy_hash, "created_at": self.created_at, "as_of_ms": now, **self.health,
+                  "proxy_exchange_write_error": write_errors, "held_missing_owner": missing_owners,
                   "progress": self.jobs.snapshot(), "recovering_needs": len(self.recoveries),
                   "native_catchup": self.tail_work is not None, "retiring": self.retiring.is_set()}
         return {"schema": 2, "streams": [{**r, "step_unresolved": False} if key in self.step_display_ends else r
@@ -2141,7 +2172,8 @@ class ObservationStore:
             if (r["unresolved"] or r.get("relay_end_at_ms") is None) and r.get("proxy_epoch") == self.epoch
         ]
         stable = [{**r, "as_of_ms": max(r.get("observed_at_ms", 0), r.get("native_as_of_ms") or 0)} for r in rows]
-        return {"schema": 2, "persistence": 3, "source": "proxy", "proxy_epoch": self.epoch, "writer": self._writer(),
+        return {"schema": 2, "persistence": 3, "source": "proxy", "proxy_epoch": self.epoch,
+                "created_at": self.created_at, "writer": self._writer(),
                 "final": final, "streams": stable, "resolutions": list(self.foreign_resolutions.values()),
                 "acknowledgements": list(self.acknowledged_resolutions.values()),
                 "native_checkpoint": checkpoint}
@@ -2244,7 +2276,7 @@ class ObservationStore:
             self.foreign_revision += 1
 
     # Closed-epoch (stream-epochs/) and closed native-tap (stream-native/) disk
-    # retention acts stay PENDING post-Core-LOCK Design §3.9.7 (never timestamp-pruned).
+    # retention acts are implemented by prune_closed_epochs and prune_closed_native_epochs (Design §3.9.7).
 
     def _run(self):
         location = "_run.birth_publication"
@@ -2427,6 +2459,346 @@ def read_live_epochs(
         "workers": workers,
         "epochs": epochs,
         "streams": streams,
+    }
+
+
+DEFAULT_OC_CONFIG_PATH = Path(__file__).resolve().parent.parent / "scripts" / ".oc_config.json"
+STREAM_EPOCHS_KEEP_CLOSED_KEY = "stream_epochs_keep_closed"
+STREAM_NATIVE_KEEP_CLOSED_KEY = "stream_native_keep_closed"
+
+
+class RetentionConfigError(ValueError):
+    """Fail-closed configuration refusal for §3.9.7 stream disk retention (zero code defaults, zero env overrides)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        self.message = message
+        super().__init__(f"{code}: {message}")
+
+
+def read_keep_closed_config(key: str, *, config_path: str | Path | None = None) -> int:
+    """Read one non-negative integer keep-closed count from scripts/.oc_config.json (fail-closed, zero default/env)."""
+    path = DEFAULT_OC_CONFIG_PATH if config_path is None else Path(config_path)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise RetentionConfigError(
+            "config_file_missing",
+            f"stream retention config file {path} does not exist; no code default is permitted",
+        ) from None
+    except (OSError, ValueError) as exc:
+        raise RetentionConfigError(
+            "config_file_unreadable",
+            f"stream retention config file {path} could not be read: {exc}",
+        ) from None
+    if not isinstance(raw, dict):
+        raise RetentionConfigError(
+            "config_file_invalid",
+            f"stream retention config file {path} must hold a JSON object",
+        )
+    if key not in raw:
+        raise RetentionConfigError("config_key_missing", f"config key {key!r} is missing from {path}")
+    val = raw[key]
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise RetentionConfigError(
+            "config_key_invalid",
+            f"config key {key!r} in {path} must be a non-negative integer, got {val!r}",
+        )
+    return val
+
+
+def _resolve_keep_closed(key: str, keep_closed: int | None, config_path: str | Path | None) -> int:
+    if keep_closed is None:
+        return read_keep_closed_config(key, config_path=config_path)
+    if isinstance(keep_closed, bool) or not isinstance(keep_closed, int) or keep_closed < 0:
+        raise RetentionConfigError(
+            "config_key_invalid",
+            f"keep_closed for {key!r} must be a non-negative integer, got {keep_closed!r}",
+        )
+    return keep_closed
+
+
+def _normalize_created_at(value) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _extract_i9_witness(obj) -> tuple[int, int, str] | None:
+    if not isinstance(obj, dict):
+        return None
+    pid = obj.get("pid")
+    pid_start = obj.get("pid_start")
+    boot_id = obj.get("boot_id")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    if isinstance(pid_start, bool) or not isinstance(pid_start, int) or pid_start < 0:
+        return None
+    if not isinstance(boot_id, str) or not boot_id.strip():
+        return None
+    return pid, pid_start, boot_id.strip()
+
+
+def _referenced_native_epochs(live_view: dict) -> set[str]:
+    referenced: set[str] = set()
+    for stream in live_view.get("streams") or []:
+        if isinstance(stream, dict):
+            ne = stream.get("native_epoch")
+            if isinstance(ne, str) and ne:
+                referenced.add(ne)
+    for data in (live_view.get("epochs") or {}).values():
+        if not isinstance(data, dict):
+            continue
+        for section in ("streams", "resolutions"):
+            for item in data.get(section) or []:
+                if isinstance(item, dict):
+                    ne = item.get("native_epoch")
+                    if isinstance(ne, str) and ne:
+                        referenced.add(ne)
+        ck = data.get("native_checkpoint")
+        if not isinstance(ck, dict):
+            continue
+        for item in ck.get("files") or []:
+            if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"]:
+                parts = Path(item["path"]).parts
+                if parts:
+                    referenced.add(parts[0])
+        for section in ("events", "needs", "recovering", "wire_witnesses", "step_displays"):
+            for item in ck.get(section) or []:
+                if isinstance(item, dict):
+                    ne = item.get("native_epoch")
+                    if isinstance(ne, str) and ne:
+                        referenced.add(ne)
+        for gen in ck.get("generations") or []:
+            if isinstance(gen, (list, tuple)) and gen and isinstance(gen[0], str) and gen[0]:
+                referenced.add(gen[0])
+    return referenced
+
+
+# @beacon[
+#   id=opc-stream@prune_closed_epochs,
+#   slice_labels=opc-basic,opc-proxy-plugins,opc-stores,
+#   kind=ast,
+#   comment=Design §3.9.7 first-class retention over stream-epochs/: reads fail-closed stream_epochs_keep_closed from scripts/.oc_config.json, holds on record_not_current, protects active supervisor workers and non-gone I-9 witnesses, orders closed epochs strictly by recorded created_at, keeps newest N, and unlinks older snapshots.,
+# ]
+def prune_closed_epochs(
+    state_dir,
+    *,
+    config_path: str | Path | None = None,
+    keep_closed: int | None = None,
+    current_invocation_id=None,
+    invocation_reader=None,
+    process_reader=read_process,
+) -> dict:
+    """Prune closed stream-epochs/<epoch>.json snapshots strictly via supervisor record, I-9, and recorded created_at."""
+    keep = _resolve_keep_closed(STREAM_EPOCHS_KEEP_CLOSED_KEY, keep_closed, config_path)
+    root = Path(state_dir)
+    status, record = _read_current_supervisor_record(
+        root,
+        current_invocation_id=current_invocation_id,
+        invocation_reader=invocation_reader,
+    )
+    if status != "current" or record is None:
+        return {
+            "status": "held_record_not_current",
+            "keep_closed": keep,
+            "kept_live": [],
+            "kept_closed": [],
+            "deleted": [],
+            "held_invalid": [],
+            "errors": [],
+        }
+
+    active_epochs = {
+        w["epoch"]
+        for w in (record.get("workers") or [])
+        if isinstance(w, dict) and isinstance(w.get("epoch"), str) and w["epoch"]
+    }
+    epoch_dir = root / "stream-epochs"
+    kept_live: list[str] = []
+    held_invalid: list[str] = []
+    closed_candidates: list[tuple[str, str, Path]] = []
+    if epoch_dir.is_dir():
+        for path in sorted(epoch_dir.iterdir(), key=lambda p: p.name):
+            if not path.is_file() or path.name.startswith(".") or path.suffix != ".json":
+                continue
+            epoch_name = path.stem
+            if epoch_name in active_epochs:
+                kept_live.append(epoch_name)
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                held_invalid.append(epoch_name)
+                continue
+            if not isinstance(data, dict):
+                held_invalid.append(epoch_name)
+                continue
+            created_iso = _normalize_created_at(data.get("created_at"))
+            writer = data.get("writer") if isinstance(data.get("writer"), dict) else {}
+            witness = _extract_i9_witness(writer.get("witness")) or _extract_i9_witness(writer)
+            if created_iso is None or witness is None:
+                held_invalid.append(epoch_name)
+                continue
+            liveness = process_reader(*witness)
+            if liveness != "gone":
+                kept_live.append(epoch_name)
+                continue
+            closed_candidates.append((created_iso, epoch_name, path))
+
+    closed_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    kept_closed = [epoch_name for _, epoch_name, _ in closed_candidates[:keep]]
+    deleted: list[str] = []
+    errors: list[dict] = []
+    for _, epoch_name, path in closed_candidates[keep:]:
+        try:
+            path.unlink()
+            deleted.append(epoch_name)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append({"epoch": epoch_name, "error": f"{type(exc).__name__}: {exc}"})
+            print(f"[stream-retention] failed to unlink epoch {epoch_name}: {exc}", file=sys.stderr, flush=True)
+    return {
+        "status": "ok" if not errors else "unlink_error",
+        "keep_closed": keep,
+        "kept_live": sorted(kept_live),
+        "kept_closed": kept_closed,
+        "deleted": deleted,
+        "held_invalid": sorted(held_invalid),
+        "errors": errors,
+    }
+
+
+# @beacon[
+#   id=opc-stream@prune_closed_native_epochs,
+#   slice_labels=opc-basic,opc-proxy-plugins,opc-stores,
+#   kind=ast,
+#   comment=Design §3.9.7 first-class retention over stream-native/: reads fail-closed stream_native_keep_closed from scripts/.oc_config.json, requires valid owner.json I-9 witness + created_at (holding missing/invalid owner folders untouched with held_missing_owner + native_owner_missing status/stderr alert and zero Mail), protects live-referenced or non-gone folders, holds when live worker state is uncertain, and removes older closed folders by created_at.,
+# ]
+def prune_closed_native_epochs(
+    state_dir,
+    native_root,
+    *,
+    config_path: str | Path | None = None,
+    keep_closed: int | None = None,
+    current_invocation_id=None,
+    invocation_reader=None,
+    process_reader=read_process,
+    observation_store: ObservationStore | None = None,
+) -> dict:
+    """Prune closed stream-native/<nativeEpoch>/ folders strictly via owner.json I-9 witness and live worker refs."""
+    keep = _resolve_keep_closed(STREAM_NATIVE_KEEP_CLOSED_KEY, keep_closed, config_path)
+    live_view = read_live_epochs(
+        state_dir,
+        current_invocation_id=current_invocation_id,
+        invocation_reader=invocation_reader,
+        process_reader=process_reader,
+    )
+    root = Path(native_root)
+    held_missing_owner: list[str] = []
+    valid_folders: list[tuple[str, Path, tuple[int, int, str], str]] = []
+    if root.is_dir():
+        for folder in sorted(root.iterdir(), key=lambda p: p.name):
+            if not folder.is_dir() or folder.name.startswith("."):
+                continue
+            owner_path = folder / "owner.json"
+            try:
+                owner_data = json.loads(owner_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                held_missing_owner.append(folder.name)
+                print(
+                    f"[stream-retention] native_owner_missing: holding stream-native/{folder.name} (missing/unreadable owner.json)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            if not isinstance(owner_data, dict):
+                held_missing_owner.append(folder.name)
+                print(
+                    f"[stream-retention] native_owner_missing: holding stream-native/{folder.name} (owner.json not object)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            witness = _extract_i9_witness(owner_data)
+            created_iso = _normalize_created_at(owner_data.get("created_at"))
+            if owner_data.get("schema") != 1 or owner_data.get("native_epoch") != folder.name or witness is None or created_iso is None:
+                held_missing_owner.append(folder.name)
+                print(
+                    f"[stream-retention] native_owner_missing: holding stream-native/{folder.name} (invalid owner.json witness/metadata)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
+            valid_folders.append((folder.name, folder, witness, created_iso))
+
+    held_sorted = sorted(held_missing_owner)
+    coverage = ["native_owner_missing"] if held_sorted else []
+    if observation_store is not None:
+        observation_store.set_held_missing_owner(held_sorted)
+
+    live_uncertain = live_view.get("status") != "current" or any(
+        w.get("liveness") == "not known"
+        or (w.get("liveness") == "alive" and w.get("snapshot_state") == "unavailable")
+        for w in (live_view.get("workers") or [])
+    )
+    if live_uncertain:
+        return {
+            "status": "held_live_state_uncertain",
+            "keep_closed": keep,
+            "kept_referenced": [],
+            "kept_live": [],
+            "kept_closed": [],
+            "deleted": [],
+            "held_missing_owner": held_sorted,
+            "coverage": coverage,
+            "errors": [],
+        }
+
+    referenced = _referenced_native_epochs(live_view)
+    kept_referenced: list[str] = []
+    kept_live: list[str] = []
+    closed_candidates: list[tuple[str, str, Path]] = []
+    for native_epoch, folder, witness, created_iso in valid_folders:
+        if native_epoch in referenced:
+            kept_referenced.append(native_epoch)
+            continue
+        if process_reader(*witness) != "gone":
+            kept_live.append(native_epoch)
+            continue
+        closed_candidates.append((created_iso, native_epoch, folder))
+
+    closed_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    kept_closed = [native_epoch for _, native_epoch, _ in closed_candidates[:keep]]
+    deleted: list[str] = []
+    errors: list[dict] = []
+    for _, native_epoch, folder in closed_candidates[keep:]:
+        try:
+            shutil.rmtree(folder)
+            deleted.append(native_epoch)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append({"native_epoch": native_epoch, "error": f"{type(exc).__name__}: {exc}"})
+            print(f"[stream-retention] failed to remove stream-native/{native_epoch}: {exc}", file=sys.stderr, flush=True)
+    return {
+        "status": "ok" if not errors else "rmtree_error",
+        "keep_closed": keep,
+        "kept_referenced": sorted(kept_referenced),
+        "kept_live": sorted(kept_live),
+        "kept_closed": kept_closed,
+        "deleted": deleted,
+        "held_missing_owner": held_sorted,
+        "coverage": coverage,
+        "errors": errors,
     }
 
 

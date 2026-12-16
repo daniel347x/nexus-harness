@@ -29,6 +29,7 @@ from ..operations import schema as operations_schema
 from ..optimizer import schema as optimizer_schema
 from ..prog import cards as prog_cards, reports as prog_reports, schema as prog_schema
 from ..prog.boom import Boom
+from ..proxy import schema as proxy_schema
 from ..purge import schema as purge_schema
 from ..refusals import schema as refusals_schema
 from ..relay import schema as relay_schema
@@ -65,6 +66,7 @@ KEPT_SCHEMA_ENSURERS: tuple[tuple[str, Callable[[Store], Any]], ...] = (
     ("refusals", refusals_schema.ensure),
     ("operations", operations_schema.ensure),
     ("neon_gate", neon_gate_schema.ensure),
+    ("proxy", proxy_schema.ensure),
 )
 
 BATON_TABLES: tuple[str, ...] = (
