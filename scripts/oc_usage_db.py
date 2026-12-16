@@ -34,6 +34,7 @@ import sqlite3
 import sys
 import time
 
+import oc_tripwire
 from published_source import stable_entry
 from usage_db_login import BUILD_KEY, ingest_proxy_login_observations
 from usage_db_neon import ingest_neon
@@ -278,10 +279,11 @@ def backup(db, source, dest_dir, keep_days=14):
             "kept": len(copies) - len(removed), "removed": removed, "seconds": round(time.time() - started, 1)}
 
 
+HERE = Path(__file__).resolve().parent
 UNIT_DIR = Path("/etc/systemd/system")
 SYSTEM_USER = "daniel347x"
 SYSTEM_HOME = "/home/daniel347x"
-HUNG_RUN_ATTRIBUTION = "Dan [ap:ERSQ0A]; Manager-Session-417 M-6065/M-6069; Desk D-460/D-481/D-504"
+USAGE_DB_UNITS = ("usage-db-sample", "usage-db-build", "usage-db-backup")
 
 
 def _rate_text(value):
@@ -334,64 +336,55 @@ def render_pace(rows):
     return "\n".join(lines)
 
 
-TIMERS = {  # unit: (what it does, oc.sh arguments, [Timer] lines, hung-run literal seconds, measurement basis)
-    "usage-db-sample": (
-        "one quota reading of every subscription",
-        "usage_db sample",
-        "OnBootSec=3min\nOnUnitActiveSec=5min\nAccuracySec=30s",
-        3600,
-        "measured 2026-12-15 from systemd user journal 2026-12-11T00:58:21Z..2026-12-15T11:09:42Z "
-        "(0 system runs; 1204 healthy user runs 2026-12-11T01:01:56Z..2026-12-15T11:07:57Z, "
-        "longest 84.471 s at 2026-12-11T19:40:49Z inv 98c453a7493f; max(3600, ceil(2 * 84.471)) = 3600 s)",
-    ),
-    "usage-db-build": (
-        "load new model calls from every session",
-        "usage_db build --since 2h",
-        "OnBootSec=5min\nOnUnitActiveSec=15min\nAccuracySec=1min",
-        3600,
-        "measured 2026-12-15 from systemd user journal 2026-12-11T00:58:21Z..2026-12-15T11:09:42Z "
-        "(0 system runs; 407 healthy user runs 2026-12-11T01:09:01Z..2026-12-15T10:56:33Z, "
-        "longest 169.103 s at 2026-12-11T20:10:04Z inv 7f7cdfa81438; max(3600, ceil(2 * 169.103)) = 3600 s)",
-    ),
-    "usage-db-backup": (
-        "daily compressed backup into the Manager Library",
-        "usage_db backup",
-        "OnCalendar=*-*-* 04:30:00\nPersistent=true\nAccuracySec=5min",
-        3600,
-        "measured 2026-12-15 from systemd user journal 2026-12-11T00:58:21Z..2026-12-15T11:09:42Z "
-        "(0 system runs; 5 healthy user runs 2026-12-11T09:30:01Z..2026-12-15T09:30:53Z, "
-        "longest 54.072 s at 2026-12-12T09:30:02Z inv 5fd99faa4231; max(3600, ceil(2 * 54.072)) = 3600 s)",
-    ),
-}
+def _resolve_usage_timer_managers(*, registry_path=None) -> dict[str, str]:
+    managers: dict[str, str] = {}
+    for unit in USAGE_DB_UNITS:
+        timer_unit = f"{unit}.timer"
+        row = oc_tripwire.check_timer_registry_for_enable(
+            timer_unit,
+            timer_path=HERE / "systemd" / timer_unit,
+            registry_path=registry_path,
+        )
+        managers[unit] = row["manager"]
+    return managers
+
+
+def _unit_dir_for_manager(manager: str, *, unit_dir=None) -> Path:
+    if unit_dir is not None:
+        return Path(unit_dir)
+    if manager == "system":
+        return UNIT_DIR
+    if manager == "user":
+        return Path.home() / ".config" / "systemd" / "user"
+    raise ValueError(f"unsupported systemd manager {manager!r}")
+
+
+def _scope_flags_for_manager(manager: str) -> tuple[str, ...]:
+    if manager == "system":
+        return ()
+    if manager == "user":
+        return ("--user",)
+    raise ValueError(f"unsupported systemd manager {manager!r}")
 
 
 def render_timer_units(unit, launcher, *, user=SYSTEM_USER, home=SYSTEM_HOME) -> tuple[str, str]:
-    """Render system .service and .timer unit text for one TIMERS entry under the one hung-run rule."""
-    what, command, schedule, limit_s, basis = TIMERS[unit]
+    """Render static .service and .timer templates for one usage-db unit under the one hung-run rule."""
+    if unit not in USAGE_DB_UNITS:
+        raise KeyError(unit)
+    template_dir = HERE / "systemd"
     service = (
-        f"[Unit]\n"
-        f"Description=Usage database: {what} (opencode-companion)\n"
-        f"After=local-fs.target\n\n"
-        f"[Service]\n"
-        f"Type=oneshot\n"
-        f"User={user}\n"
-        f"Group={user}\n"
-        f"Environment=HOME={home}\n"
-        f"Environment=PYTHONDONTWRITEBYTECODE=1\n"
-        f"ExecStart=/bin/bash {launcher} {command}\n"
-        f"ExecStopPost=/bin/bash {launcher} engine stopped\n"
-        f"# Hung-run limit: {basis}.\n"
-        f"# Approval: {HUNG_RUN_ATTRIBUTION}.\n"
-        f"TimeoutStartSec={limit_s}\n"
-        f"TimeoutStopSec={limit_s}\n"
+        (template_dir / f"{unit}.service")
+        .read_text(encoding="utf-8")
+        .replace("@OC_SH@", str(launcher))
+        .replace("@USER@", str(user))
+        .replace("@HOME@", str(home))
     )
     timer = (
-        f"[Unit]\n"
-        f"Description=Usage database: {what}\n\n"
-        f"[Timer]\n"
-        f"{schedule}\n\n"
-        f"[Install]\n"
-        f"WantedBy=timers.target\n"
+        (template_dir / f"{unit}.timer")
+        .read_text(encoding="utf-8")
+        .replace("@OC_SH@", str(launcher))
+        .replace("@USER@", str(user))
+        .replace("@HOME@", str(home))
     )
     return service, timer
 
@@ -400,35 +393,54 @@ def render_timer_units(unit, launcher, *, user=SYSTEM_USER, home=SYSTEM_HOME) ->
 #   id=usage-db@timers,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Installs, removes or shows the three systemd system timers (User=daniel347x, ExecStopPost= engine stopped, measured TimeoutStartSec==TimeoutStopSec >= 3600 s) that keep the usage database filling and backed up: quota reading every 5 min, call load every 15 min, backup daily at 04:30.,
+#   comment=X-12 installer for usage-db-{sample,build,backup}: validates all three timers against the ONE unit registry (oc_tripwire.check_timer_registry_for_enable), derives system/user manager and default unit dir solely from each registry row, renders from static scripts/systemd/usage-db-*.{service,timer} templates with measured TimeoutStartSec==TimeoutStopSec=3600 s and ExecStopPost=, and installs, removes, or lists them.,
 # ]
-def timers(action, *, unit_dir=UNIT_DIR, runner=None):
+def timers(action, *, unit_dir=None, runner=None, registry_path=None):
     import subprocess
+    managers = _resolve_usage_timer_managers(registry_path=registry_path)
     launcher = stable_entry("scripts/oc.sh", origin=__file__)
-    names = [f"{unit}.timer" for unit in TIMERS]
-    target_dir = Path(unit_dir)
+    unit_dirs = {unit: _unit_dir_for_manager(managers[unit], unit_dir=unit_dir) for unit in USAGE_DB_UNITS}
     run = runner or (lambda *cmd: subprocess.run(["systemctl", *cmd], capture_output=True, text=True))
+    managers_in_order = list(dict.fromkeys(managers[unit] for unit in USAGE_DB_UNITS))
     if action == "install":
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for unit in TIMERS:
+        for unit in USAGE_DB_UNITS:
+            target_dir = unit_dirs[unit]
+            target_dir.mkdir(parents=True, exist_ok=True)
             service_text, timer_text = render_timer_units(unit, launcher)
             (target_dir / f"{unit}.service").write_text(service_text, encoding="utf-8")
-            (target_dir / f"{unit}.timer").write_text(timer_text, encoding="utf-8")
-        for cmd in (["daemon-reload"], ["enable", "--now", *names]):
-            done = run(*cmd)
-            if done.returncode != 0:
-                print((done.stdout + done.stderr).strip(), file=sys.stderr)
-                return 1
+            timer_file = target_dir / f"{unit}.timer"
+            timer_file.write_text(timer_text, encoding="utf-8")
+            oc_tripwire.check_timer_registry_for_enable(
+                f"{unit}.timer",
+                manager=managers[unit],
+                timer_path=timer_file,
+                registry_path=registry_path,
+            )
+        for manager in managers_in_order:
+            scope_flags = _scope_flags_for_manager(manager)
+            mgr_names = [f"{unit}.timer" for unit in USAGE_DB_UNITS if managers[unit] == manager]
+            for cmd in ((*scope_flags, "daemon-reload"), (*scope_flags, "enable", "--now", *mgr_names)):
+                done = run(*cmd)
+                if done.returncode != 0:
+                    print((done.stdout + done.stderr).strip(), file=sys.stderr)
+                    return 1
     elif action == "uninstall":
-        run("disable", "--now", *names)
-        for unit in TIMERS:
-            for suffix in ("service", "timer"):
-                (target_dir / f"{unit}.{suffix}").unlink(missing_ok=True)
-        run("daemon-reload")
+        for manager in managers_in_order:
+            scope_flags = _scope_flags_for_manager(manager)
+            mgr_units = [unit for unit in USAGE_DB_UNITS if managers[unit] == manager]
+            mgr_names = [f"{unit}.timer" for unit in mgr_units]
+            run(*scope_flags, "disable", "--now", *mgr_names)
+            for unit in mgr_units:
+                for suffix in ("service", "timer"):
+                    (unit_dirs[unit] / f"{unit}.{suffix}").unlink(missing_ok=True)
+            run(*scope_flags, "daemon-reload")
         print("removed the usage database timers; the database and its backups stay")
         return 0
-    done = run("list-timers", "--all", *names)
-    print((done.stdout or done.stderr).strip())
+    for manager in managers_in_order:
+        scope_flags = _scope_flags_for_manager(manager)
+        mgr_names = [f"{unit}.timer" for unit in USAGE_DB_UNITS if managers[unit] == manager]
+        done = run(*scope_flags, "list-timers", "--all", *mgr_names)
+        print((done.stdout or done.stderr).strip())
     return 0
 
 

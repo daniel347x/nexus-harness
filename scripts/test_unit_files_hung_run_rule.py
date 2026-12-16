@@ -69,10 +69,22 @@ def test_no_shell_timeout_or_ignored_failure():
 
     usage_src = (ROOT / "scripts/oc_usage_db.py").read_text(encoding="utf-8")
     assert "timeout=60" not in usage_src
-    assert "--user" not in usage_src
+    assert not re.search(r"^\s*TIMERS\s*=\s*\{", usage_src, re.M)
+    assert "[Timer]" not in usage_src
+    assert "check_timer_registry_for_enable" in usage_src
     assert "ingest_billing" not in usage_src
     assert "billing-identity" not in usage_src
     assert '"--billing"' not in usage_src
+
+    # Verify static scripts/systemd/usage-db-{sample,build,backup}.{service,timer} templates exist directly on disk.
+    for unit, expected_limit in USAGE_DB_TIMERS.items():
+        svc_tpl = (SYSTEMD_DIR / f"{unit}.service").read_text(encoding="utf-8")
+        tmr_tpl = (SYSTEMD_DIR / f"{unit}.timer").read_text(encoding="utf-8")
+        assert f"TimeoutStartSec={expected_limit}" in svc_tpl
+        assert f"TimeoutStopSec={expected_limit}" in svc_tpl
+        assert "ExecStopPost=/bin/bash @OC_SH@ engine stopped" in svc_tpl
+        assert "2026-12-15" in svc_tpl and "[ap:ERSQ0A]" in svc_tpl
+        assert "[Timer]" in tmr_tpl and "WantedBy=timers.target" in tmr_tpl
 
 
 def test_each_watched_unit_has_literal_basis_and_stop_report():
@@ -120,7 +132,7 @@ def test_every_stop_reporter_is_a_listed_system_unit(tmp_path):
         text = (SYSTEMD_DIR / name).read_text(encoding="utf-8")
         assert "User=@USER@" in text and "Group=@USER@" in text, f"{name} must run as configured system User/Group"
 
-    # oc_usage_db targets /etc/systemd/system with User=daniel347x and system systemctl (no --user).
+    # oc_usage_db derives manager solely from the ONE unit registry: system -> no --user; user -> --user.
     assert oc_usage_db.UNIT_DIR == Path("/etc/systemd/system")
     calls: list[tuple[str, ...]] = []
 
@@ -132,6 +144,7 @@ def test_every_stop_reporter_is_a_listed_system_unit(tmp_path):
     assert rc == 0
     assert calls[0] == ("daemon-reload",)
     assert calls[1][0] == "enable" and "--now" in calls[1]
+    assert all("--user" not in cmd for cmd in calls)
     for unit, expected_limit in USAGE_DB_TIMERS.items():
         svc = (tmp_path / f"{unit}.service").read_text(encoding="utf-8")
         tmr = (tmp_path / f"{unit}.timer").read_text(encoding="utf-8")
@@ -144,9 +157,41 @@ def test_every_stop_reporter_is_a_listed_system_unit(tmp_path):
 
     rc_un = oc_usage_db.timers("uninstall", unit_dir=tmp_path, runner=fake_runner)
     assert rc_un == 0
+    assert all("--user" not in cmd for cmd in calls)
     for unit in USAGE_DB_TIMERS:
         assert not (tmp_path / f"{unit}.service").exists()
         assert not (tmp_path / f"{unit}.timer").exists()
+
+    # Synthetic user-manager registry drives --user (and only when registry declares manager = "user").
+    user_reg = tmp_path / "usage-user-registry.toml"
+    user_reg.write_text(
+        "\n".join(
+            f'[[units]]\nunit = "{unit}.service"\nowner_unit = "unit9"\n'
+            f'manager = "user"\nclass = "timer_job"\ntimer = "{unit}.timer"\n'
+            f'halt_class = "{"run" if unit == "usage-db-sample" else "pause"}"\n'
+            for unit in USAGE_DB_TIMERS
+        ),
+        encoding="utf-8",
+    )
+    user_dir = tmp_path / "user-units"
+    calls.clear()
+    assert oc_usage_db.timers("install", unit_dir=user_dir, runner=fake_runner, registry_path=user_reg) == 0
+    assert calls[0] == ("--user", "daemon-reload")
+    assert calls[1][:3] == ("--user", "enable", "--now")
+    assert calls[2][:3] == ("--user", "list-timers", "--all")
+
+    # Missing timer row in registry refuses fail-closed before any write or systemctl call.
+    calls.clear()
+    missing_reg = tmp_path / "usage-missing.toml"
+    missing_reg.write_text(
+        '[[units]]\nunit = "usage-db-sample.service"\nowner_unit = "unit9"\n'
+        'manager = "system"\nclass = "timer_job"\ntimer = "usage-db-sample.timer"\nhalt_class = "run"\n',
+        encoding="utf-8",
+    )
+    missing_dir = tmp_path / "should-not-exist"
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        oc_usage_db.timers("install", unit_dir=missing_dir, runner=fake_runner, registry_path=missing_reg)
+    assert not missing_dir.exists() and calls == []
 
 
 def test_oc_optimizer_service_and_timer_hung_run_rule():
