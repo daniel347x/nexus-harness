@@ -487,6 +487,9 @@ def test_dispatch_two_tx_refusal_rolls_back_tx2_and_closes_session_via_i8(monkey
             )
 
         monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_desk_run_refused"})
+        stopped = []
+        monkeypatch.setattr(oc_seat, "_stop_session_engine",
+                            lambda engine, sid, generation, **kw: stopped.append((engine, sid, generation)))
         env = {"OPENCODE_SESSION_ID": "ses_desk_disp"}
 
         with pytest.raises(oc_backend.SeatError) as exc:
@@ -525,5 +528,40 @@ def test_dispatch_two_tx_refusal_rolls_back_tx2_and_closes_session_via_i8(monkey
         w_row = room.session("ses_desk_run_refused", live=False)["data"]
         assert w_row["close_requested_at"] == 250.0
         assert w_row["close_requested_by"] == "ses_desk_disp"
+        assert stopped == [("opencode", "ses_desk_run_refused", None)]
+    finally:
+        store.close()
+
+
+def test_standing_role_relaunch_uses_next_historical_number(monkeypatch):
+    """A closed first holder does not make an established standing seat a first bind again."""
+    from engine.state import close_write_modules, sessions
+
+    store, room = _setup_store()
+    try:
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE sessions SET role='manager', seat='role:primary', seat_number=1, holds_seat=1 "
+                "WHERE id='ses_disp_caller'"
+            )
+        created = iter(("ses_inbox_first", "ses_inbox_second"))
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": next(created)})
+        env = {"OPENCODE_SESSION_ID": "ses_disp_caller"}
+
+        def dispatch(key):
+            return oc_seat.dispatch_two_tx(
+                store=store, room=room, engine="opencode", role="inbox",
+                program=None, socket=None, body="Read the inbox", m1_key=key,
+                standing_role="inbox", requested_model="openai/gpt-6-sol",
+                no_wait=True, env=env, catalog=_CATALOG,
+            )
+
+        first = dispatch("standing:first")
+        assert room.session(first["session"], live=False)["data"]["seat_number"] == 1
+        with store.write(close_write_modules()) as tx:
+            sessions.request_close(tx, session=first["session"], by="ses_disp_caller", env=env)
+        second = dispatch("standing:second")
+        assert room.session(second["session"], live=False)["data"]["seat_number"] == 2
+        assert room.seat("role:inbox")["data"]["holder"] == second["session"]
     finally:
         store.close()
