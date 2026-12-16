@@ -2785,7 +2785,7 @@ def test_host_output_commit_two_case_fence_and_post_drain_run_scope_clear(tmp_pa
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
 
-    store = _open_store()
+    store = _open_store(tmp_path / "engine.sqlite3")
     try:
         with store.write("state") as tx:
             _seed_session(tx, "ses_sender", role="worker")

@@ -1172,6 +1172,16 @@ def test_oc_seat_launch_manager_session_all_three_engines_and_guards(
                     _write_proc_stat(proc, pid, 888)
                     _seed_session(store, sid, engine="antigravity", role="manager", generation=1, pid=pid, pid_start=888, boot_id="boot-mgr")
                     return {"session": sid}
+                if method == "close_session" or (method == "antigravity" and params.get("operation") == "close"):
+                    return {
+                        "status": "already_absent",
+                        "code": None,
+                        "reason": "close",
+                        "pids": [],
+                        "scope": "identity_carrying_only",
+                        "detail": "already_absent (test fixture)",
+                        "unknown_proc_entries": [],
+                    }
                 return {"ok": True}
 
         def _fake_oc_create(**_kw: Any) -> dict[str, Any]:
