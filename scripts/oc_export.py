@@ -381,19 +381,21 @@ def parse_trailer(message: str, key: str) -> str | None:
 # ============================================================================= Room & cut-ledger readers
 
 def _require_export_opt_out(row: dict, program_id: str) -> bool:
-    """Require explicit boolean export_opt_out on Room program rows (Unit 2 F4); never silently default."""
+    """Require SQLite int|None export_opt_out on Room program rows (F4 §3.14.6: NULL/0 = False, 1 = True)."""
     if "export_opt_out" not in row:
         raise ExportFailed(
-            f"program {program_id}: missing explicit export_opt_out fact on Room program row (pending Unit 2 F4)",
+            f"program {program_id}: missing explicit export_opt_out fact on Room program row",
             code="export_opt_out_not_recorded",
         )
     value = row["export_opt_out"]
-    if not isinstance(value, bool):
-        raise ExportFailed(
-            f"program {program_id}: export_opt_out must be bool, got {value!r}",
-            code="export_opt_out_invalid",
-        )
-    return value
+    if value is None:
+        return False
+    if type(value) is int and value in (0, 1):
+        return value == 1
+    raise ExportFailed(
+        f"program {program_id}: export_opt_out must be None, 0, or 1, got {value!r}",
+        code="export_opt_out_invalid",
+    )
 
 
 def _room_all_programs(room) -> dict[str, dict]:
@@ -412,9 +414,9 @@ def _room_all_programs(room) -> dict[str, dict]:
             if not core:
                 raise ExportFailed(f"Room.programs returned non-canonical program id: {pid!r}")
             out[core] = item
-        if not ans.get("more"):
+        if not ans.get("has_more"):
             break
-        cursor = ans.get("cursor")
+        cursor = ans.get("next_cursor")
         if not cursor:
             break
     return out
@@ -474,9 +476,9 @@ def _room_marked_program_cores(room, kind: str) -> set[str]:
                 core = L.ap_of(subject[len("program:"):])
                 if core:
                     out.add(core)
-        if not ans.get("more"):
+        if not ans.get("has_more"):
             break
-        cursor = ans.get("cursor")
+        cursor = ans.get("next_cursor")
         if not cursor:
             break
     return out
@@ -582,7 +584,7 @@ class PreparedUnit:
 #   id=oc-export@Exporter,
 #   slice_labels=opc-export,opc-data-map,
 #   kind=ast,
-#   comment=nexus-data's engine: selects units from Room.programs() (export_opt_out=false) union Settings.docks, isolates nested independent roots via RootBoundaries and unbounded render_chapter, prepares each unit outside writer.lock (holding only run.lock) and applies under Repo.bulk() with fail-closed absence-based removal of unfrozen unarchived missing records, publishing closed unit and root manifests with zero write-journal reads.,
+#   comment=nexus-data's engine: selects units from Room.programs() (export_opt_out in (None, 0)) union Settings.docks, isolates nested independent roots via RootBoundaries and unbounded render_chapter, prepares each unit outside writer.lock (holding only run.lock) and applies under Repo.bulk() with fail-closed absence-based removal of unfrozen unarchived missing records, publishing closed unit and root manifests with zero write-journal reads.,
 # ]
 class Exporter:
     def __init__(self, repo: Repo, source, settings: Settings, *, room=None, store=None, clock=time.time,
@@ -708,7 +710,7 @@ class Exporter:
     #   id=oc-export@exportable_units,
     #   slice_labels=opc-export,
     #   kind=ast,
-    #   comment=Returns the export selection set: every non-export_opt_out Room.program (by canonical AP core, requiring explicit boolean export_opt_out) union every export.json Settings.docks entry (by Workflowy UUID), with zero tag discovery.,
+    #   comment=Returns the export selection set: every non-export_opt_out Room.program (by canonical AP core, requiring SQLite int|None export_opt_out: 0/1/None) union every export.json Settings.docks entry (by Workflowy UUID), with zero tag discovery.,
     # ]
     def exportable_units(self) -> list[Unit]:
         """Selection set for discover()/run: non-export_opt_out Room programs union Settings.docks."""

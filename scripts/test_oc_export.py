@@ -105,7 +105,7 @@ def world(tmp_path):
             }
         }
     )
-    room.add_program("EU5RD2", kind="quick", export_opt_out=False)
+    room.add_program("EU5RD2", kind="quick", export_opt_out=0)
     settings = E.Settings(repository=repo.path, cap=4000, configured=True)
     clock = {"now": T0 + 10_000}
     cut_ledger = tmp_path / "cuts.jsonl"
@@ -342,7 +342,7 @@ def test_a_promotion_makes_one_commit_of_renames_only(world):
     first = export(world)
     assert "/quick/" in first.folder
     head = repo.head()
-    world["room"].add_program("EU5RD2", kind="full", export_opt_out=False)
+    world["room"].add_program("EU5RD2", kind="full", export_opt_out=0)
     src.nodes[uid(1)]["name"] = "[ap:EU5RD2] PROGRAM · Program data on disk: a policy #wfy-ns--local"
     out = export(world)
     assert out.commits == 2 and "/quick/" not in out.folder
@@ -370,7 +370,7 @@ def test_a_promotion_keeps_frozen_records_and_docks_in_the_manifest(world):
     for node_id in (uid(31), uid(20), uid(21)):
         src.nodes.pop(node_id)
     before = repo.head()
-    world["room"].add_program("EU5RD2", kind="full", export_opt_out=False)
+    world["room"].add_program("EU5RD2", kind="full", export_opt_out=0)
     src.nodes[uid(1)]["name"] = "[ap:EU5RD2] PROGRAM · Program data on disk: a policy #wfy-ns--local"
     out = export(world)
     assert out.error is None and out.commits == 2 and "/quick/" not in out.folder
@@ -401,7 +401,7 @@ def test_a_promotion_keeps_frozen_records_and_docks_in_the_manifest(world):
 def test_export_opt_out_skips_a_program(world):
     src, repo = world["src"], world["repo"]
     program(src)
-    world["room"].add_program("EU5RD2", kind="quick", export_opt_out=True)
+    world["room"].add_program("EU5RD2", kind="quick", export_opt_out=1)
     before = commits(repo)
     out = export(world)
     assert out.skipped == "export_opt_out" and commits(repo) == before
@@ -562,7 +562,7 @@ def test_the_folder_is_found_not_recomputed_after_a_promotion(world, monkeypatch
     with repo.foreground():
         ex.commit_artifact(path, title="A landed report", reason="Before promotion")
     export(world)
-    world["room"].add_program("EU5RD2", kind="full", export_opt_out=False)
+    world["room"].add_program("EU5RD2", kind="full", export_opt_out=0)
     out = export(world)
     assert "/quick/" not in out.folder and not path.exists()
 
@@ -972,8 +972,8 @@ def test_source_render_cleans_up_temp_file_on_success_and_error(tmp_path):
 # ----------------------------------------------------------------------------- Room's program inventory
 
 def test_discover_reads_room_programs_and_skips_export_opt_out(world):
-    world["room"].add_program("RT86BM", kind="full", export_opt_out=True)
-    world["room"].add_program("SEAL01", kind="full", export_opt_out=False, lifecycle="sealed")
+    world["room"].add_program("RT86BM", kind="full", export_opt_out=1)
+    world["room"].add_program("SEAL01", kind="full", export_opt_out=0, lifecycle="sealed")
     assert [unit.core for unit in run(world["ex"].discover())] == ["EU5RD2", "SEAL01"]
 
 

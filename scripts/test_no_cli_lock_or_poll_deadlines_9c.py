@@ -142,8 +142,8 @@ def test_export_excludes_nested_opted_out_program_and_matches_ap_and_uuid_domain
     src.add(_uid(7), "[ap:KEEP01] Sibling kept", parent=_uid(2), note="KEPT_SIBLING_TEXT")
 
     room = FakeRoom()
-    room.add_program("OUTER1", kind="full", export_opt_out=False)
-    room.add_program("OPTOUT", kind="full", export_opt_out=True)
+    room.add_program("OUTER1", kind="full", export_opt_out=0)
+    room.add_program("OPTOUT", kind="full", export_opt_out=1)
     settings = E.Settings(repository=repo.path, cap=400000, configured=True,
                           docks=[{"core": "DOCK99", "root_id": _uid(5)}])
     ex = E.Exporter(repo, src, settings, room=room, cut_ledger_path=tmp_path / "cuts.jsonl", log=lambda *_: None)
@@ -199,7 +199,7 @@ def test_export_excludes_20_nested_boundaries_inside_ordinary_chapter_render_unb
     src.add(_uid(4), "[ap:CLEAN1] Clean Deep Child", parent=_uid(3), note="##### Five\n###### Six\nClean deep body")
 
     room = FakeRoom()
-    room.add_program("BIG001", kind="full", export_opt_out=False)
+    room.add_program("BIG001", kind="full", export_opt_out=0)
     docks: list[dict[str, str]] = []
     # Add 15 nested opted-out programs + 7 nested opted-in Docks = 22 nested boundaries (> 16 MAX_LENS_ATOMS!)
     for i in range(15):
@@ -207,7 +207,7 @@ def test_export_excludes_20_nested_boundaries_inside_ordinary_chapter_render_unb
         parent = _uid(2) if i % 2 == 0 else _uid(3)
         nid = _uid(100 + i)
         src.add(nid, f"[ap:{core}] PROGRAM · OptOut {i}", parent=parent, note=f"LEAK_PROG_{i}")
-        room.add_program(core, kind="full", export_opt_out=True)
+        room.add_program(core, kind="full", export_opt_out=1)
     for j in range(7):
         core = f"DCK{j:03d}"
         parent = _uid(2) if j % 2 == 0 else _uid(3)

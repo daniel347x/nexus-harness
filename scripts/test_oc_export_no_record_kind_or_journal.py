@@ -25,7 +25,7 @@ T0 = 1795904842.0
 
 
 class FakeRoom:
-    """Contract-faithful Room stand-in with explicit boolean export_opt_out (pending Unit 2 F4)."""
+    """Contract-faithful Room stand-in emitting SQLite int|None export_opt_out and has_more/next_cursor paging."""
 
     def __init__(self, programs: dict[str, dict] | None = None, *, cards: dict[str, dict] | None = None,
                  stars: set[str] | None = None, pins: set[str] | None = None):
@@ -34,7 +34,7 @@ class FakeRoom:
         self._stars = set(stars or ())
         self._pins = set(pins or ())
 
-    def add_program(self, core: str, *, kind: str | None = "quick", export_opt_out: bool | object = False,
+    def add_program(self, core: str, *, kind: str | None = "quick", export_opt_out: int | None | object = 0,
                     lifecycle: str = "open"):
         row = {"id": f"[ap:{core}]", "kind": kind, "lifecycle": lifecycle}
         if export_opt_out is not _OMIT:
@@ -42,9 +42,14 @@ class FakeRoom:
         self._programs[core] = row
 
     def programs(self, *, include_sealed=False, live=True, limit=100, cursor=None, **_kw):
-        items = [dict(self._programs[c]) for c in sorted(self._programs)
-                 if include_sealed or self._programs[c].get("lifecycle") != "sealed"]
-        return {"ok": True, "items": items, "more": False, "cursor": None}
+        rows = [dict(self._programs[c]) for c in sorted(self._programs)
+                if include_sealed or self._programs[c].get("lifecycle") != "sealed"]
+        if cursor is not None:
+            rows = [r for r in rows if r["id"] > cursor]
+        has_more = len(rows) > limit
+        items = rows[:limit]
+        next_cursor = items[-1]["id"] if (has_more and items) else None
+        return {"ok": True, "items": items, "has_more": has_more, "next_cursor": next_cursor}
 
     def program(self, handle: str, *, live=True, **_kw):
         core = L.ap_of(handle) or handle
@@ -69,9 +74,15 @@ class FakeRoom:
 
     def marks(self, *, kind=None, subject_prefix=None, limit=100, cursor=None, **_kw):
         cores = self._stars if kind == "star" else (self._pins if kind == "showcase" else set())
-        items = [{"id": i + 1, "subject": f"program:[ap:{c}]", "kind": kind, "value": "", "meta": {}}
-                 for i, c in enumerate(sorted(cores))]
-        return {"ok": True, "items": items, "more": False, "cursor": None}
+        rows = [{"id": i + 1, "subject": f"program:[ap:{c}]", "kind": kind, "value": "", "meta": {}}
+                for i, c in enumerate(sorted(cores))]
+        if cursor is not None:
+            after = int(cursor)
+            rows = [r for r in rows if r["id"] > after]
+        has_more = len(rows) > limit
+        items = rows[:limit]
+        next_cursor = str(items[-1]["id"]) if (has_more and items) else None
+        return {"ok": True, "items": items, "has_more": has_more, "next_cursor": next_cursor}
 
 
 _OMIT = object()
@@ -168,7 +179,7 @@ def test_zero_record_kind_zero_journal_zero_backfill_and_closed_manifest_schema(
     room = FakeRoom(
         cards={"PROG01": {"program": "[ap:PROG01]", "purpose_text": "Clean Git export", "owed": {"items": []}, "reports": []}},
     )
-    room.add_program("PROG01", kind="full", export_opt_out=False)
+    room.add_program("PROG01", kind="full", export_opt_out=0)
     ex = E.Exporter(repo, src, E.Settings(repository=repo.path, cap=10, configured=True),
                     room=room, cut_ledger_path=tmp_path / "cuts.jsonl", log=lambda *_: None)
 
@@ -201,7 +212,7 @@ def test_settings_docks_add_remove_list_and_c7_manifest_carry(tmp_path):
     src.add(_uid(30), "[ap:PROG01] PROGRAM · Real #wfy-ns--local", parent=_uid(0))
 
     room = FakeRoom()
-    room.add_program("PROG01", kind="full", export_opt_out=False)
+    room.add_program("PROG01", kind="full", export_opt_out=0)
     ex = E.Exporter(repo, src, settings, room=room, cut_ledger_path=tmp_path / "cuts.jsonl", log=lambda *_: None)
 
     # Non-Dock refused
@@ -232,36 +243,113 @@ def test_settings_docks_add_remove_list_and_c7_manifest_carry(tmp_path):
     assert E.dock_list(E.load_settings(settings_file)) == [{"core": "DOCK01", "root_id": _uid(10)}]
 
 
-def test_export_opt_out_missing_fails_by_name_never_defaults_to_false(tmp_path):
-    """Pending Unit 2 F4 seam: missing export_opt_out on Room program rows raises export_opt_out_not_recorded."""
+def test_export_opt_out_single_shape_validation_and_real_room_null_zero_one(tmp_path):
+    """F4 §3.14.6 single-shape contract: missing key fails by name, bool/invalid rejected, real Store NULL/0/1 work."""
     repo = Repo(tmp_path / "nexus-data")
     repo.init()
     src = FakeSource()
-    src.add(_uid(1), "[ap:PROG01] PROGRAM · Missing F4 col")
+    src.add(_uid(0), "Root")
+    src.add(_uid(1), "[ap:NULL01] PROGRAM · Birth Null", parent=_uid(0))
+    src.add(_uid(2), "[ap:ZERO01] PROGRAM · Explicit Zero", parent=_uid(0))
+    src.add(_uid(3), "[ap:ONE001] PROGRAM · Opted Out", parent=_uid(0))
+
+    # Missing export_opt_out key -> export_opt_out_not_recorded
     room = FakeRoom()
     room.add_program("PROG01", kind="full", export_opt_out=_OMIT)
     ex = E.Exporter(repo, src, E.Settings(repository=repo.path, configured=True),
                     room=room, cut_ledger_path=tmp_path / "cuts.jsonl", log=lambda *_: None)
-
     with pytest.raises(E.ExportFailed) as exc_info:
         ex.exportable_units()
     assert exc_info.value.code == "export_opt_out_not_recorded"
 
-    # Real in-memory Store + Room also surfaces export_opt_out_not_recorded (never silent False)
+    # Strict single-shape validation: bool (True/False), out-of-range ints, and strings are ALL rejected
+    for bad_value in (True, False, 2, -1, "1", "0"):
+        bad_room = FakeRoom()
+        bad_room.add_program("BAD001", kind="full", export_opt_out=bad_value)
+        bad_ex = E.Exporter(repo, src, E.Settings(repository=repo.path, configured=True),
+                            room=bad_room, cut_ledger_path=tmp_path / "cuts.jsonl", log=lambda *_: None)
+        with pytest.raises(E.ExportFailed) as bad_exc:
+            bad_ex.exportable_units()
+        assert bad_exc.value.code == "export_opt_out_invalid", f"expected invalid for {bad_value!r}"
+
+    # Real in-memory Store + Room: NULL (C7/birth) and 0 are exportable; 1 is excluded from exportable_units
+    # and skipped by prepare_unit, while ALL three remain in root_boundaries().
+    from engine.prog import cards as prog_cards
     from engine.state import schema as state_schema
 
     store = Store.memory()
     try:
         state_schema.ensure(store)
+        prog_cards.ensure(store)
         with store.write("state") as tx:
             tx.execute(
                 "INSERT INTO programs (id, kind, title, lifecycle) VALUES (?, ?, ?, ?)",
-                ("[ap:PROG01]", "full", "Missing F4", "open"),
+                ("[ap:NULL01]", "full", "Birth Null", "open"),
             )
-        real_ex = E.Exporter(repo, src, E.Settings(repository=repo.path, configured=True), store=store, log=lambda *_: None)
-        with pytest.raises(E.ExportFailed) as real_exc:
-            real_ex.exportable_units()
-        assert real_exc.value.code == "export_opt_out_not_recorded"
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, lifecycle, export_opt_out) VALUES (?, ?, ?, ?, ?)",
+                ("[ap:ZERO01]", "full", "Explicit Zero", "open", 0),
+            )
+            tx.execute(
+                "INSERT INTO programs (id, kind, title, lifecycle, export_opt_out) VALUES (?, ?, ?, ?, ?)",
+                ("[ap:ONE001]", "full", "Opted Out", "open", 1),
+            )
+        real_ex = E.Exporter(repo, src, E.Settings(repository=repo.path, configured=True),
+                             room=Room.over(store), cut_ledger_path=tmp_path / "cuts.jsonl", log=lambda *_: None)
+        assert [u.core for u in real_ex.exportable_units()] == ["NULL01", "ZERO01"]
+        assert real_ex.root_boundaries().program_cores == frozenset({"NULL01", "ZERO01", "ONE001"})
+        skipped = asyncio.run(real_ex.prepare_unit(E.Unit("program", _uid(3), "ONE001"), reason="opt-out check"))
+        assert skipped.skipped == "export_opt_out"
+        kept_null = asyncio.run(real_ex.prepare_unit(E.Unit("program", _uid(1), "NULL01"), reason="null check"))
+        assert kept_null.skipped is None and kept_null.root is not None
+        kept_zero = asyncio.run(real_ex.prepare_unit(E.Unit("program", _uid(2), "ZERO01"), reason="zero check"))
+        assert kept_zero.skipped is None and kept_zero.root is not None
+    finally:
+        store.close()
+
+
+def test_real_room_pagination_walks_past_first_100_programs_and_marks(tmp_path):
+    """Real Room.programs() and Room.marks() paginate past 100 rows via has_more/next_cursor."""
+    from engine.mark import schema as mark_schema
+    from engine.state import schema as state_schema
+
+    repo = Repo(tmp_path / "nexus-data")
+    repo.init()
+    src = FakeSource()
+    store = Store.memory()
+    try:
+        state_schema.ensure(store)
+        mark_schema.ensure(store)
+        with store.write("state") as tx:
+            for i in range(105):
+                core = f"PG{i:04d}"
+                opt = 1 if i == 104 else (None if i == 103 else 0)
+                tx.execute(
+                    "INSERT INTO programs (id, kind, title, lifecycle, export_opt_out) VALUES (?, ?, ?, ?, ?)",
+                    (f"[ap:{core}]", "full", f"Program {i}", "open", opt),
+                )
+        with store.write("mark") as tx:
+            tx.execute(
+                "INSERT OR REPLACE INTO mark_meta (key, value, updated_at) VALUES ('migrated_at', '1', ?)",
+                (T0,),
+            )
+            for i in range(105):
+                core = f"PG{i:04d}"
+                tx.execute(
+                    "INSERT INTO mark_marks (subject, kind, value, meta_json, set_at) VALUES (?, 'star', '', '{}', ?)",
+                    (f"program:[ap:{core}]", T0 + i),
+                )
+        room = Room.over(store)
+        ex = E.Exporter(repo, src, E.Settings(repository=repo.path, configured=True),
+                        room=room, cut_ledger_path=tmp_path / "cuts.jsonl", log=lambda *_: None)
+        exportable = [u.core for u in ex.exportable_units()]
+        assert len(exportable) == 104
+        assert "PG0103" in exportable and "PG0104" not in exportable
+        boundaries = ex.root_boundaries().program_cores
+        assert len(boundaries) == 105 and "PG0104" in boundaries
+
+        stars = E._room_marked_program_cores(room, "star")
+        assert len(stars) == 105 and "PG0000" in stars and "PG0104" in stars
     finally:
         store.close()
 
@@ -273,7 +361,7 @@ def test_unrecorded_program_kind_skips_and_names_declare_kind_command(tmp_path):
     src.add(_uid(0), "Root")
     src.add(_uid(1), "[ap:UNK001] PROGRAM · Unrecorded Kind", parent=_uid(0))
     room = FakeRoom()
-    room.add_program("UNK001", kind=None, export_opt_out=False)
+    room.add_program("UNK001", kind=None, export_opt_out=0)
     logs: list[str] = []
     ex = E.Exporter(repo, src, E.Settings(repository=repo.path, configured=True),
                     room=room, cut_ledger_path=tmp_path / "cuts.jsonl", log=logs.append)
@@ -298,7 +386,7 @@ def test_fail_closed_absence_removal_protects_frozen_archived_completed_and_fail
     src.add(_uid(5), "[ap:COMP01] Completed later", parent=_uid(1), note="will complete", created=T0 + 240)
 
     room = FakeRoom()
-    room.add_program("PROG01", kind="full", export_opt_out=False)
+    room.add_program("PROG01", kind="full", export_opt_out=0)
     ex = E.Exporter(repo, src, E.Settings(repository=repo.path, cap=10, configured=True),
                     room=room, cut_ledger_path=tmp_path / "cuts.jsonl", log=lambda *_: None)
 
@@ -353,7 +441,7 @@ def test_starred_md_reads_room_marks_and_cut_ledger_errors_propagate_loudly(tmp_
     src.add(_uid(0), "Root")
     src.add(_uid(1), "[ap:STAR01] PROGRAM · Starred One", parent=_uid(0))
     room = FakeRoom(stars={"STAR01"}, pins={"STAR01"})
-    room.add_program("STAR01", kind="full", export_opt_out=False)
+    room.add_program("STAR01", kind="full", export_opt_out=0)
     bad_ledger = tmp_path / "cuts.jsonl"
     bad_ledger.write_text("{corrupt json line\n", encoding="utf-8")
 
