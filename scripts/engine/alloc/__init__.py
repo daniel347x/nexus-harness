@@ -1,4 +1,11 @@
 """The allocator's sole SQLite writer and strictly read-only row readers (step 4)."""
+from .fillers import (
+    AFTER_REFUSAL_TYPED_ERROR_TYPES,
+    build_f3_fillers,
+    evaluate_openrouter_admission,
+    read_openrouter_preflight,
+    validate_after_refusal_error,
+)
 from .models import (
     Cap,
     DirectiveRecord,
@@ -35,6 +42,7 @@ from .store import (
 )
 
 __all__ = [
+    "AFTER_REFUSAL_TYPED_ERROR_TYPES",
     "ALLOC_CORE_TABLES",
     "ALLOC_TABLES",
     "Allocator",
@@ -52,9 +60,11 @@ __all__ = [
     "QueueEntry",
     "SpikeRecord",
     "UNSET",
+    "build_f3_fillers",
     "canonical_program",
     "cap_limit_amount",
     "ensure",
+    "evaluate_openrouter_admission",
     "format_lookback",
     "missing_tables",
     "parse_cap",
@@ -62,5 +72,7 @@ __all__ = [
     "present",
     "present_core",
     "present_extended",
+    "read_openrouter_preflight",
     "read_policy",
+    "validate_after_refusal_error",
 ]
