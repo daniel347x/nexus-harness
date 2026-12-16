@@ -14,7 +14,8 @@ from engine.state import close_write_modules
 import oc_claude
 
 
-MODEL = "anthropic/claude-opus-4-6"
+MODEL = "anthropic/claude-opus-5-5"
+REQUESTED_MODEL = "anthropic/claude-opus-4-6"
 CALLER = "ses_cli_manager"
 ENV = {"OPENCODE_SESSION_ID": CALLER}
 
@@ -22,7 +23,7 @@ ENV = {"OPENCODE_SESSION_ID": CALLER}
 def _seed(store, sid, *, role="worker", model=MODEL, **extra):
     row = {
         "id": sid, "engine": "claude", "role": role, "model": model,
-        "requested_model": MODEL, "generation": 3, "pid": 99999999,
+        "requested_model": REQUESTED_MODEL, "generation": 3, "pid": 99999999,
         "pid_start": 1, "boot_id": "private-test-boot", "holds_seat": 0,
         "covered_seq": 0, "close_on_done": 0, "program_kind": "freestanding",
         **extra,
@@ -88,8 +89,8 @@ def test_unconfirmed_model_is_not_known_and_info_labels_request(world, model):
     assert oc_claude.enforce_context_guard(sid, row, out=lambda line: None)["state"] == "not_known"
     lines = []
     oc_claude.info(sid, room=room, out=lines.append)
-    assert f"requested_model={MODEL}" in lines[0]
-    assert f" · model={MODEL}" not in lines[0]
+    assert f"requested_model={REQUESTED_MODEL}" in lines[0]
+    assert f" · model={REQUESTED_MODEL}" not in lines[0]
 
 
 def test_start_follow_up_and_wait_use_real_integrated_owners(world, tmp_path):
@@ -152,7 +153,7 @@ def test_cancel_composes_x6_waits_for_passing_and_stops_integer_generation(world
     host = _HostTransport(store)
 
     def trace(sql):
-        if "SELECT 1 FROM messages" in sql and "state = 'passing'" in sql:
+        if sql == f"SELECT 1 FROM messages WHERE passed_to = '{sid}' AND state = 'passing' LIMIT 1":
             waiting.set()
 
     def close():
