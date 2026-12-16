@@ -391,15 +391,6 @@ def _model_pool(bare_model: str | None, catalog: Mapping[str, Any]) -> str | Non
     return pool if isinstance(pool, str) and pool else None
 
 
-def _is_cash_route(bare_model: str | None, catalog: Mapping[str, Any]) -> bool:
-    """Exact cash predicate: provider entry's declared transport_route equals 'openrouter'."""
-    if not bare_model or "/" not in bare_model:
-        return False
-    provider = bare_model.split("/", 1)[0]
-    row = _provider_row_for_call_provider(provider, catalog)
-    return bool(row is not None and row.get("transport_route") == "openrouter")
-
-
 def _parse_model_spec(spec: str, variant: str | None = None) -> tuple[str, str | None]:
     try:
         parts = oc_backend.model_parts(spec)
@@ -653,13 +644,6 @@ def _evaluate_candidate_rules(
             **base,
             "reason": "neon_forbidden_for_background",
             "detail": f"model {bare_model!r} routes to antigravity while neon_allowed is false",
-        }
-
-    if _is_cash_route(bare_model, catalog):
-        return {
-            **base,
-            "reason": "cash_route_closed",
-            "detail": f"model {bare_model!r} uses OpenRouter cash route",
         }
 
     admit = state_sessions.x11_admit_request(exclusions, requested_model=bare_model, catalog=catalog)
@@ -1121,7 +1105,7 @@ def _evaluate_pooled_group(
 #   id=oc-seat-posture@choose_seat,
 #   slice_labels=opc-basic,opc-allocator,opc-pool-choice,
 #   kind=ast,
-#   comment=The one seat chooser on declared facts only (U6-P4, C5, D-2, R4, R5, R10, R14): reads Room.program exclusions or mutually-exclusive freestanding exclusions (expanded via engine.state.sessions), Room.allocator pool closures (programless reads none), and Room.allocator_ladders (explicit ladder= or R14 program-scoped role before global; evaluates explicit --agent directly with ladder=None/rung=None when no ladder maps role); evaluates R5 consecutive same-model same-effort DeepSeek pooled groups by one uncached oc_usage_api.read_provider per candidate pool failing closed (Open Design bound to OpenCode's key only) and picking largest min-remaining fraction with ladder-order ties; passes over excluded, unknown-while-excluded, closed-pool, cash, background-Neon (static RB-3 backend_for) and refused rungs, refuses explicit cash/excluded/closed/Neon models without swapping, and never uses bands or posture switches.,
+#   comment=The one seat chooser on declared facts only (U6-P4, C5, D-2, R1, R4, R5, R10, R14): reads Room.program exclusions or mutually-exclusive freestanding exclusions (expanded via engine.state.sessions), Room.allocator pool closures (programless reads none), and Room.allocator_ladders (explicit ladder= or R14 program-scoped role before global; evaluates explicit --agent directly with ladder=None/rung=None when no ladder maps role); evaluates R5 consecutive same-model same-effort DeepSeek pooled groups by one uncached oc_usage_api.read_provider per candidate pool failing closed (Open Design bound to OpenCode's key only) and picking largest min-remaining fraction with ladder-order ties; admits OpenRouter cash routes with pool='openrouter' so they reach F3 X1 preflight; passes over excluded, unknown-while-excluded, closed-pool, background-Neon (static RB-3 backend_for) and refused rungs, refuses explicit excluded/closed/Neon models without swapping, and never uses bands or posture switches.,
 # ]
 def choose_seat(
     role: str | None,
@@ -1224,11 +1208,6 @@ def choose_seat(
                     f"neon_forbidden_for_background: explicit model {bare_model!r} routes to antigravity",
                     code="neon_forbidden_for_background",
                 )
-            if _is_cash_route(bare_model, eff_catalog):
-                raise SeatChoiceError(
-                    f"cash_route_closed: explicit model {bare_model!r} uses OpenRouter cash route",
-                    code="cash_route_closed",
-                )
             admit = state_sessions.x11_admit_request(eff_exclusions, requested_model=bare_model, catalog=eff_catalog)
             if not admit["proved"]:
                 raise SeatChoiceError(
@@ -1252,17 +1231,9 @@ def choose_seat(
                 rung=None,
             )
 
-        # Explicit OpenRouter cash --agent is refused by name, never swapped.
         requested_ref: str | None = None
         if agent is not None:
             requested_ref = model_of_agent(agent) or seat_model(agent)
-            if requested_ref is not None:
-                req_bare_pre, _ = _parse_model_spec(requested_ref, variant)
-                if _is_cash_route(req_bare_pre, eff_catalog):
-                    raise SeatChoiceError(
-                        f"cash_route_closed: explicit agent {agent!r} ({req_bare_pre}) uses OpenRouter cash route",
-                        code="cash_route_closed",
-                    )
 
         # Ladder walk: read all ladders once in a snapshot, explicit ladder= or R14 program-scoped before global.
         if active_room is None:
@@ -1525,7 +1496,7 @@ def standing_seat(
 #   id=oc-seat-posture@step_down,
 #   slice_labels=opc-allocator,opc-provider-billing,
 #   kind=ast,
-#   comment=Walk a named ladder's declared rungs in order skipping closed pools, OpenRouter cash routes, and Neon when forbid_neon is set (static RB-3 backend_for), with zero band ranking, zero retired tier branch, and zero error swallows.,
+#   comment=Walk a named ladder's declared rungs in order skipping closed pools and Neon when forbid_neon is set (static RB-3 backend_for), with zero band ranking, zero retired tier branch, and zero error swallows.,
 # ]
 def step_down(
     agent: str,
@@ -1537,8 +1508,7 @@ def step_down(
     ladder_name: str = HELPERS,
     forbid_neon: bool = False,
 ) -> Rung | None:
-    """Walk one named ladder's declared rungs in order (no bands, no cash routes, no swallow)."""
-    eff_catalog = load_provider_data()
+    """Walk one named ladder's declared rungs in order (no bands, no swallow)."""
     eff_families = call_families() if families is None else families
 
     def quick(seat: str) -> str:
@@ -1573,9 +1543,6 @@ def step_down(
             continue
         if fam in program_closed:
             passed.append(f"{seat} ({fam} closed)")
-            continue
-        if _is_cash_route(bare, eff_catalog):
-            passed.append(f"{seat} (cash_route_closed)")
             continue
         return Rung(qname, seat, fam, tuple(passed))
     return None

@@ -1418,6 +1418,9 @@ def _start_engine_session(
     output_tokens: int | None = None,
     one_shot_user: str | None = None,
     start_key: str | None = None,
+    until: float | None = None,
+    check_in_s: int | None = None,
+    now: float | None = None,
 ) -> str | dict[str, Any]:
     """Execute Tx 1 session birth on the resolved engine and return the session id (or host reply dict for sealed_writer)."""
     if type(sealed_writer) is not bool:
@@ -1435,6 +1438,28 @@ def _start_engine_session(
     if start_key is not None and (not isinstance(start_key, str) or not start_key.strip()):
         raise oc_backend.SeatError(
             "❌ invalid_argument: start_key must be a non-empty string",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if until is not None and (
+        isinstance(until, bool)
+        or not isinstance(until, (int, float))
+        or not math.isfinite(float(until))
+    ):
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: until must be a finite number, got {until!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if check_in_s is not None and (type(check_in_s) is not int or check_in_s <= 0):
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: check_in_s must be a positive integer, got {check_in_s!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if until is not None and check_in_s is not None:
+        raise oc_backend.SeatError(
+            "❌ invalid_argument: until and check_in_s are mutually exclusive",
             oc_backend.EXIT_ERROR,
             code="invalid_argument",
         )
@@ -1495,6 +1520,8 @@ def _start_engine_session(
         start_args["pool"] = pool
     if pool_read is not None:
         start_args["pool_read"] = dict(pool_read)
+    if until is not None:
+        start_args["until"] = float(until)
 
     if engine == "opencode":
         eff_preflight: dict[str, Any] = dict(preflight) if isinstance(preflight, Mapping) else {}
@@ -1650,6 +1677,12 @@ def _start_engine_session(
         }
         if program is None and excluded_families is not None:
             core_row["excluded_families"] = list(excluded_families)
+        birth_now: float | None = (
+            float(now) if now is not None else (time.time() if check_in_s is not None else None)
+        )
+        if until is None and check_in_s is not None:
+            assert birth_now is not None
+            start_args["until"] = birth_now + check_in_s
         try:
             with store.write(state_pkg.start_write_modules()) as tx:
                 res = state_sessions.start(
@@ -1665,6 +1698,7 @@ def _start_engine_session(
                     catalog=catalog,
                     env=env,
                     attested_job_start=attested_job_start,
+                    now=birth_now,
                 )
         except StateRefused as exc:
             if record_refusal:
@@ -1731,6 +1765,10 @@ def _start_engine_session(
     }
     if fork_base is not None:
         wire_start_args["fork_from"] = fork_base
+    if until is not None:
+        wire_start_args["until"] = float(until)
+    elif check_in_s is not None:
+        wire_start_args["until"] = (float(now) if now is not None else time.time()) + check_in_s
 
     rpc_params: dict[str, Any] = {
         "role": role,
@@ -1869,7 +1907,7 @@ def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host:
 #   id=oc-seat@dispatch_two_tx,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=ONE admitted two-transaction start client across Claude, OpenCode, and Antigravity (I-3 session, listed job, or Dan-door App attestation + X11 admission + Tx 1 birth + Tx 2 M1/ring/X8 + optional delivery watch), plus the K2e sealed_writer=True one-shot Claude passthrough into extended Host.launch (forwarding sealed_writer, output_tokens, one_shot_user, start_key; skipping Tx 2 async M1; closing the row via attested sessions.request_close in finally).,
+#   comment=ONE admitted two-transaction start client across Claude, OpenCode, and Antigravity (I-3 session, listed job, or Dan-door App attestation + X11 admission + Tx 1 birth with optional until/check_in_s forwarding into start_args["until"] + Tx 2 M1/ring/X8 + optional delivery watch), plus the K2e sealed_writer=True one-shot Claude passthrough into extended Host.launch (forwarding sealed_writer, output_tokens, one_shot_user, start_key; skipping Tx 2 async M1; closing the row via attested sessions.request_close in finally).,
 # ]
 def dispatch_two_tx(
     *,
@@ -1924,6 +1962,8 @@ def dispatch_two_tx(
     record_refusal: bool = True,
     sealed_writer: bool = False,
     output_tokens: int | None = None,
+    until: float | None = None,
+    check_in_s: int | None = None,
 ) -> dict[str, Any]:
     """Two-transaction dispatch (or sealed one-shot Claude writer passthrough when sealed_writer=True)."""
     from engine.state import _write_modules_for, close_write_modules, seat_write_modules
@@ -1943,6 +1983,28 @@ def dispatch_two_tx(
     if output_tokens is not None and (type(output_tokens) is not int or not (0 < output_tokens < 2**63)):
         raise oc_backend.SeatError(
             "❌ invalid_argument: output_tokens must be a positive 64-bit integer",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if until is not None and (
+        isinstance(until, bool)
+        or not isinstance(until, (int, float))
+        or not math.isfinite(float(until))
+    ):
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: until must be a finite number, got {until!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if check_in_s is not None and (type(check_in_s) is not int or check_in_s <= 0):
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: check_in_s must be a positive integer, got {check_in_s!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if until is not None and check_in_s is not None:
+        raise oc_backend.SeatError(
+            "❌ invalid_argument: until and check_in_s are mutually exclusive",
             oc_backend.EXIT_ERROR,
             code="invalid_argument",
         )
@@ -2250,6 +2312,9 @@ def dispatch_two_tx(
                 output_tokens=output_tokens,
                 one_shot_user=body,
                 start_key=m1_key.strip(),
+                until=until,
+                check_in_s=check_in_s,
+                now=now,
             )
             if not isinstance(started, Mapping):
                 raise oc_backend.SeatError(
@@ -2389,6 +2454,9 @@ def dispatch_two_tx(
         record_refusal=record_refusal,
         reply_out=host_reply_meta,
         output_tokens=output_tokens,
+        until=until,
+        check_in_s=check_in_s,
+        now=now,
     )
     assert isinstance(sid, str)
 

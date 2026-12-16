@@ -23,8 +23,6 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
-API_TIMEOUT = 8
-HTTP_TIMEOUT = 20
 _RETIRED_READ_KWARGS = frozenset({"cache_dir", "force", "wake", "renew", "force_refresh"})
 
 PROVIDERS: dict[str, dict[str, Any]] = {}
@@ -63,7 +61,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def _request_json(url: str, headers: dict, body: dict | None = None, timeout: float | None = None) -> Any:
     req = urllib.request.Request(url, headers=headers, data=None if body is None else json.dumps(body).encode())
     try:
-        with urllib.request.build_opener(_NoRedirect).open(req, timeout=HTTP_TIMEOUT if timeout is None else timeout) as r:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as r:
             return json.loads(r.read(2 * 1024 * 1024))
     except urllib.error.HTTPError as e:
         code = ""
@@ -159,9 +157,9 @@ def _catalog_defaults(name: str, spec: dict[str, Any]) -> dict[str, Any]:
     return filled
 
 
-def _credential_get(route: str, timeout: int) -> Any:
+def _credential_get(route: str) -> Any:
     import oc_client
-    return oc_client.oc_get(route, timeout=timeout)
+    return oc_client.oc_get(route)
 
 
 def _error_name(error: BaseException) -> str:
@@ -193,13 +191,13 @@ def _reading_id(spec: dict[str, Any], account: dict) -> str:
 #   id=oc-usage-api@active_api_key,
 #   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Read OpenCode's credential list into memory and return only the active or explicitly named integration key plus unlabelled contract account metadata (credential id as identity, never 'main'); missing, ambiguous or unreadable credentials raise secret-free AuthNeededError or ProviderError.,
+#   comment=Read OpenCode's credential list into memory without a hardcoded local read deadline and return only the active or explicitly named integration key plus unlabelled contract account metadata (credential id as identity, never 'main'); missing, ambiguous or unreadable credentials raise secret-free AuthNeededError or ProviderError.,
 # ]
 def active_api_key(integration_id: str, credential_id: str | None = None,
-                   get: Callable[..., Any] | None = None) -> tuple[str, dict]:
+                   get: Callable[[str], Any] | None = None) -> tuple[str, dict]:
     """Resolve public active/id metadata, then read only that saved key in memory."""
     try:
-        integrations = (get or _credential_get)("/api/integration", timeout=API_TIMEOUT)
+        integrations = (get or _credential_get)("/api/integration")
     except Exception as error:  # noqa: BLE001 - server messages can contain sensitive material
         raise ProviderError(f"OpenCode integration read failed ({_error_name(error)})") from None
     integration = next((item for item in integrations if isinstance(item, dict) and item.get("id") == integration_id), None) \
@@ -215,7 +213,7 @@ def active_api_key(integration_id: str, credential_id: str | None = None,
     if selected is None:
         raise AuthNeededError(f"saved OpenCode credential is missing for {integration_id}: {selected_id or 'active'}")
     try:
-        credentials = (get or _credential_get)("/api/credential", timeout=API_TIMEOUT)
+        credentials = (get or _credential_get)("/api/credential")
     except Exception as error:  # noqa: BLE001 - server messages can contain sensitive material
         raise ProviderError(f"OpenCode credential read failed ({_error_name(error)})") from None
     matches = [item for item in credentials if isinstance(item, dict)
@@ -318,12 +316,12 @@ def _safe_error(error: BaseException) -> str:
 #   id=oc-usage-api@read_provider,
 #   slice_labels=opc-basic,opc-provider-billing,opc-pool-choice,
 #   kind=ast,
-#   comment=Direct stateless provider read at the act: dispatches custom readers or reads active/named OpenCode API key in memory and fetches the provider endpoint once with zero cache, flock, backoff, or wake; failures return explicit auth_needed or not_known naming the failure.,
+#   comment=Direct stateless provider read at the act: dispatches custom readers or reads active/named OpenCode API key in memory and fetches the provider endpoint once with zero cache, flock, backoff, wake, or hardcoded local read deadline; failures return explicit auth_needed or not_known naming the failure.,
 # ]
 def read_provider(name: str, *, credential_id: str | None = None,
                   fetch: Callable[[str, dict], Any] | None = None,
                   now: float | None = None,
-                  credential_get: Callable[..., Any] | None = None,
+                  credential_get: Callable[[str], Any] | None = None,
                   account: str | None = None, **provider_kwargs: Any) -> dict:
     """Perform one direct uncached provider read at the act; failures return explicit not_known/auth_needed."""
     retired = sorted(_RETIRED_READ_KWARGS.intersection(provider_kwargs))
@@ -345,7 +343,7 @@ def read_provider(name: str, *, credential_id: str | None = None,
         if account is not None:
             public_account = {**public_account, "label": account}
         if fetch is None:
-            fetch = lambda url, headers: http_json(url, headers, timeout=API_TIMEOUT)
+            fetch = http_json
         compose = spec.get("fetch")
         if compose is None:
             body = fetch(spec["url"], spec["headers"](key))

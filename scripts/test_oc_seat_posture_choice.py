@@ -310,12 +310,12 @@ def test_program_not_found_policy_applies_zero_closures(tmp_path: Path):
         store.close()
 
 
-def test_openrouter_cash_rung_passed_over(tmp_path: Path):
-    """OpenRouter cash rungs on a ladder are passed over by exact transport_route equality."""
+def test_openrouter_cash_rung_admitted_and_passed_over_when_refused(tmp_path: Path):
+    """WO-9: OpenRouter cash rungs pass choose_seat with pool='openrouter' and move on when refused by F3 X1."""
     store, room, alloc, actor = _make_store(tmp_path)
     try:
         _seed_program(store, "[ap:P00009]", excluded_families=[])
-        _seed_ladder(
+        lid = _seed_ladder(
             alloc,
             actor,
             ladder_name="helpers",
@@ -325,16 +325,57 @@ def test_openrouter_cash_rung_passed_over(tmp_path: Path):
                 ("acceptable", "quick-haiku55-high"),
             ],
         )
+        # 1. Eligible OpenRouter rung is returned with pool="openrouter" for F3 X1 preflight.
         choice = posture.choose_seat("helper", "[ap:P00009]", None, None, None, True, room=room)
-        assert choice.agent == "quick-haiku55-high"
-        assert choice.passed_over[0]["reason"] == "cash_route_closed"
-        assert choice.passed_over[0]["model"] == "openrouter/deepseek/deepseek-v4.1-flash-1017"
+        assert choice.agent == "quick-ds41-flash"
+        assert choice.model == "openrouter/deepseek/deepseek-v4.1-flash-1017"
+        assert choice.pool == "openrouter"
+        assert choice.ladder == lid
+        assert choice.rung == "preferred:0"
+        assert choice.passed_over == ()
+
+        # 2. Passed over cleanly when refused after F3 X1 openrouter_below_minimum or openrouter_config_missing.
+        for refusal_code in ("openrouter_below_minimum", "openrouter_config_missing"):
+            moved = posture.choose_seat(
+                "helper",
+                "[ap:P00009]",
+                None,
+                None,
+                None,
+                True,
+                refused=[{
+                    "rung": "preferred:0",
+                    "agent": "quick-ds41-flash",
+                    "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+                    "pool": "openrouter",
+                    "reason": refusal_code,
+                    "detail": f"F3 X1 refused {refusal_code}",
+                }],
+                room=room,
+            )
+            assert moved.agent == "quick-haiku55-high"
+            assert moved.rung == "acceptable:0"
+            assert moved.passed_over[0]["reason"] == refusal_code
+            assert moved.passed_over[0]["pool"] == "openrouter"
+
+        # 3. Still respects excluded_families (rule:no_chinese passes over OpenRouter DeepSeek).
+        _seed_program(store, "[ap:P00009B]", excluded_families=["rule:no_chinese"])
+        protected = posture.choose_seat("helper", "[ap:P00009B]", None, None, None, True, room=room)
+        assert protected.agent == "quick-haiku55-high"
+        assert protected.passed_over[0]["reason"] == "excluded_family"
+
+        # 4. Still respects closed_pools (closed_families=['openrouter']).
+        _seed_policy(store, "[ap:P00009]", closed_families=["openrouter"])
+        closed = posture.choose_seat("helper", "[ap:P00009]", None, None, None, True, room=room)
+        assert closed.agent == "quick-haiku55-high"
+        assert closed.passed_over[0]["reason"] == "pool_closed"
+        assert closed.passed_over[0]["pool"] == "openrouter"
     finally:
         store.close()
 
 
-def test_explicit_openrouter_cash_refused(tmp_path: Path):
-    """Both explicit OpenRouter cash --model and explicit OpenRouter cash --agent refuse cash_route_closed."""
+def test_explicit_openrouter_cash_admitted_with_openrouter_pool_and_respects_rules(tmp_path: Path):
+    """WO-9: Explicit OpenRouter cash --model and --agent return pool='openrouter' while enforcing exclusions/closures."""
     store, room, alloc, actor = _make_store(tmp_path)
     try:
         _seed_program(store, "[ap:P00010]", excluded_families=[])
@@ -345,7 +386,33 @@ def test_explicit_openrouter_cash_refused(tmp_path: Path):
             roles=["helper"],
             rungs=[("preferred", "quick-haiku55-high")],
         )
-        with pytest.raises(posture.SeatChoiceError) as model_exc:
+        model_choice = posture.choose_seat(
+            "helper",
+            "[ap:P00010]",
+            None,
+            "openrouter/openai/gpt-6.1-sol",
+            "xhigh",
+            True,
+            room=room,
+        )
+        assert model_choice.model == "openrouter/openai/gpt-6.1-sol"
+        assert model_choice.variant == "xhigh"
+        assert model_choice.pool == "openrouter"
+
+        agent_choice = posture.choose_seat("helper", "[ap:P00010]", "quick-ds41-flash", None, None, True, room=room)
+        assert agent_choice.agent == "quick-ds41-flash"
+        assert agent_choice.model == "openrouter/deepseek/deepseek-v4.1-flash-1017"
+        assert agent_choice.pool == "openrouter"
+
+        # Programless direct explicit cash also passes choose_seat with pool='openrouter'.
+        bare_choice = posture.choose_seat("helper", None, None, "openrouter/x-ai/grok-4.7", "high", True, room=room)
+        assert bare_choice.model == "openrouter/x-ai/grok-4.7"
+        assert bare_choice.variant == "high"
+        assert bare_choice.pool == "openrouter"
+
+        # Explicit OpenRouter cash still respects closed_pools and excluded_families.
+        _seed_policy(store, "[ap:P00010]", closed_families=["openrouter"])
+        with pytest.raises(posture.SeatChoiceError) as closed_exc:
             posture.choose_seat(
                 "helper",
                 "[ap:P00010]",
@@ -355,16 +422,20 @@ def test_explicit_openrouter_cash_refused(tmp_path: Path):
                 True,
                 room=room,
             )
-        assert model_exc.value.code == "cash_route_closed"
+        assert closed_exc.value.code == "pool_closed"
 
-        with pytest.raises(posture.SeatChoiceError) as agent_exc:
-            posture.choose_seat("helper", "[ap:P00010]", "quick-ds41-flash", None, None, True, room=room)
-        assert agent_exc.value.code == "cash_route_closed"
-
-        # Programless direct explicit cash also refuses.
-        with pytest.raises(posture.SeatChoiceError) as bare_exc:
-            posture.choose_seat("helper", None, None, "openrouter/x-ai/grok-4.7", "high", True, room=room)
-        assert bare_exc.value.code == "cash_route_closed"
+        _seed_program(store, "[ap:P00010B]", excluded_families=["rule:no_chinese"])
+        with pytest.raises(posture.SeatChoiceError) as excl_exc:
+            posture.choose_seat(
+                "helper",
+                "[ap:P00010B]",
+                None,
+                "openrouter/deepseek/deepseek-v4.1-flash-1017",
+                None,
+                True,
+                room=room,
+            )
+        assert excl_exc.value.code == "not_proved"
     finally:
         store.close()
 

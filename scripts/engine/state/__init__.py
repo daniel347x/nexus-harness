@@ -223,6 +223,7 @@ def _write_modules_for(
     interfaces: Iterable[str],
     *,
     exts: CoreExtensions | None = None,
+    extra_modules: Iterable[str] = (),
 ) -> str | tuple[str, ...]:
     """Resolve Store.write module or static canonical tuple required by bound fillers across interfaces."""
     from .. import store as engine_store
@@ -230,10 +231,11 @@ def _write_modules_for(
 
     ifaces = tuple(interfaces)
     loaded = load_extension_fillers() if exts is None else exts
-    mods: set[str] = set()
+    mods: set[str] = set(extra_modules)
     for iface in ifaces:
         for piece, _hook in loaded.hooks_for(iface):
             mods.update(loaded.store_modules_for(piece, iface))
+    mods.discard("state")
     if not mods:
         return "state"
     comp = tuple(sorted(mods | {"state"}))
@@ -272,7 +274,7 @@ def check_tx_modules(
 #   id=engine.state@seal_write_modules,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single-registry multi-module selector for Store.write(...) across bound X6/X7 fillers (CH-W): returns 'state' or canonical sorted tuple in ALLOWED_MODULE_COMPOSITIONS; paired with stop/start/seat/close(X6,X19)/resume/reopen/drain/failed_start/pre_effect(X1,X12)/claim(X3)_write_modules and check_tx_modules.,
+#   comment=Single-registry multi-module selector for Store.write(...) across bound X6/X7 fillers (CH-W): returns 'state' or canonical sorted tuple in ALLOWED_MODULE_COMPOSITIONS; paired with stop/start/seat/birth(X1,X2,X12,X6)/close(X6,X19)/resume/reopen/drain/failed_start/pre_effect(X1,X12)/claim(X3)_write_modules and check_tx_modules.,
 # ]
 def seal_write_modules() -> str | tuple[str, ...]:
     """Return 'state' or the canonical sorted Store.write tuple needed by bound X6/X7 fillers."""
@@ -296,6 +298,14 @@ def start_write_modules() -> str | tuple[str, ...]:
 def seat_write_modules() -> str | tuple[str, ...]:
     """Return 'state' or the canonical sorted Store.write tuple needed by bound X2/X12/X6 fillers."""
     return _write_modules_for(("X2", "X12", "X6"))
+
+
+def birth_write_modules(*, queue: bool = False) -> str | tuple[str, ...]:
+    """Return 'state' or the canonical sorted Store.write tuple needed by bound X1/X2/X12/X6 fillers (+ 'alloc' when queue=True)."""
+    return _write_modules_for(
+        ("X1", "X2", "X12", "X6"),
+        extra_modules=("alloc",) if queue else (),
+    )
 
 
 def close_write_modules() -> str | tuple[str, ...]:
@@ -340,6 +350,7 @@ __all__ = [
     "StateRefused",
     "VALID_EXTENSION_INTERFACES",
     "VALID_FILLER_STORE_MODULES",
+    "birth_write_modules",
     "check_tx_modules",
     "claim_write_modules",
     "close_write_modules",

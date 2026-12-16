@@ -80,6 +80,16 @@ class _WatchableRoom:
 def _setup_store() -> tuple[Store, Room]:
     store = Store.memory()
     schema.ensure(store)
+    from engine.alloc.store import Allocator
+    from engine.login import schema as login_schema
+    from engine.operations import schema as operations_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
+    operations_schema.ensure(store)
+    Allocator(store)
     with store.write("state") as tx:
         tx.execute(
             """INSERT INTO sessions (id, engine, role, program_kind, close_on_done, seat, seat_number, holds_seat, covered_seq, started_at)
@@ -161,9 +171,9 @@ def test_birth_writes_programs_row(monkeypatch):
         assert "Registry session number 001" in m1["body"]
 
         # 2. Queued-program birth admits any I-3-attested caller including role:allocator (U6-P16)
-        #    and commits optional queue_act inside ("alloc", "state") in the same transaction.
+        #    and commits optional queue_act inside birth_write_modules(queue=True) in the same transaction.
         alloc_env = {"OPENCODE_SESSION_ID": "ses_alloc"}
-        queue_tx_called: list[bool] = []
+        queue_tx_modules: list[frozenset[str]] = []
         res_alloc = oc_launch.birth_program(
             program="[ap:BRTH02]",
             kind="quick",
@@ -172,14 +182,14 @@ def test_birth_writes_programs_row(monkeypatch):
             variant="high",
             job="[ap:JOB002]",
             no_wait=True,
-            queue_act=lambda tx: queue_tx_called.append(True),
+            queue_act=lambda tx: queue_tx_modules.append(tx.modules),
             store=store,
             room=room,
             catalog=_CATALOG,
             env=alloc_env,
             now=210.0,
         )
-        assert queue_tx_called == [True]
+        assert len(queue_tx_modules) == 1 and "alloc" in queue_tx_modules[0]
         prog2 = room.program("[ap:BRTH02]", live=False)["data"]
         assert prog2["kind"] == "quick"
         assert prog2["started_by"] == "ses_alloc"
@@ -640,3 +650,50 @@ def test_birth_and_resume_delivery_watch_reports_passed_without_timer(monkeypatc
         }
     finally:
         store.close()
+
+
+def test_birth_write_modules_registry_and_queue_composition(monkeypatch):
+    """birth_write_modules derives X1/X2/X12/X6 from the filler registry, adds 'alloc' for queue=True, and enforces ALLOWED_MODULE_COMPOSITIONS."""
+    import engine.identity as engine_identity
+    import engine.state as engine_state
+    from engine.state import CoreExtensions, StateRefused, birth_write_modules
+    from engine.store import ALLOWED_MODULE_COMPOSITIONS
+
+    assert "birth_write_modules" in engine_state.__all__
+
+    # 1. Live config/field_ownership.toml includes F2(purge), F3(alloc), F5(supervision), F8(operations).
+    expected_live = ("alloc", "operations", "purge", "state", "supervision")
+    assert birth_write_modules() == expected_live
+    assert birth_write_modules(queue=True) == expected_live
+    assert expected_live in ALLOWED_MODULE_COMPOSITIONS
+
+    # 2. Fillerless registry: 'state' alone without queue, ('alloc', 'state') with queue=True.
+    empty_exts = CoreExtensions(hooks={}, store_modules={}, contexts={}, pieces=())
+    monkeypatch.setattr(engine_identity, "load_extension_fillers", lambda: empty_exts)
+    assert birth_write_modules() == "state"
+    assert birth_write_modules(queue=True) == ("alloc", "state")
+
+    # 3. Registry without F3 ('alloc' absent): queue=True adds 'alloc' and checks ALLOWED_MODULE_COMPOSITIONS.
+    noop = lambda *_a, **_k: None
+    no_f3_exts = CoreExtensions(
+        hooks={"X12": [("F2", noop)], "X2": [("F5", noop)]},
+        store_modules={("F2", "X12"): ("purge",), ("F5", "X2"): ("supervision",)},
+        contexts={},
+        pieces=("F2", "F5"),
+    )
+    monkeypatch.setattr(engine_identity, "load_extension_fillers", lambda: no_f3_exts)
+    assert birth_write_modules() == ("purge", "state", "supervision")
+    assert birth_write_modules(queue=True) == ("alloc", "purge", "state", "supervision")
+
+    # 4. Unadmitted composition ('desk' + 'alloc' + 'state') refuses invalid_store_composition.
+    bad_exts = CoreExtensions(
+        hooks={"X1": [("F6", noop)]},
+        store_modules={("F6", "X1"): ("desk",)},
+        contexts={},
+        pieces=("F6",),
+    )
+    monkeypatch.setattr(engine_identity, "load_extension_fillers", lambda: bad_exts)
+    assert birth_write_modules() == ("desk", "state")
+    with pytest.raises(StateRefused) as exc_bad:
+        birth_write_modules(queue=True)
+    assert exc_bad.value.code == "invalid_store_composition"

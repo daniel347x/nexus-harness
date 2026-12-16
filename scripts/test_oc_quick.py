@@ -79,11 +79,13 @@ def _setup_store() -> tuple[Store, Room]:
     schema.ensure(store)
     from engine.alloc.store import Allocator
     from engine.login import schema as login_schema
+    from engine.operations import schema as operations_schema
     from engine.purge import schema as purge_schema
     from engine.supervision import schema as supervision_schema
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
     login_schema.ensure(store)
+    operations_schema.ensure(store)
     Allocator(store)
     with store.write("state") as tx:
         tx.execute(
@@ -278,17 +280,22 @@ def test_run_quick_full_and_quick_single_tx_birth_and_delivery_watch(tmp_path, m
             ]
         )
 
+        err_box: list[BaseException] = []
+
         def _launch():
-            out_box.append(
-                oc_quick._run_quick(
-                    ap,
-                    args,
-                    store=store,
-                    room=wroom,
-                    catalog=_CATALOG,
-                    env={"OPENCODE_SESSION_ID": "ses_mgr"},
+            try:
+                out_box.append(
+                    oc_quick._run_quick(
+                        ap,
+                        args,
+                        store=store,
+                        room=wroom,
+                        catalog=_CATALOG,
+                        env={"OPENCODE_SESSION_ID": "ses_mgr"},
+                    )
                 )
-            )
+            except BaseException as exc:  # noqa: BLE001 - surface thread failure instead of spinning forever
+                err_box.append(exc)
 
         t = threading.Thread(target=_launch, daemon=True)
         t.start()
@@ -298,6 +305,12 @@ def test_run_quick_full_and_quick_single_tx_birth_and_delivery_watch(tmp_path, m
                 mid = rows[0]["id"]
                 sid = rows[0]["to"]
                 break
+            if err_box:
+                os.close(wfd)
+                raise err_box[0]
+            if not t.is_alive():
+                os.close(wfd)
+                raise AssertionError("_launch exited without inserting birth message")
         with store.write("state") as tx:
             tx.execute(
                 "UPDATE messages SET state='passed', passed_to=?, native_id='nat_q1', passed_seq=1 WHERE id=?",
@@ -426,5 +439,254 @@ def test_run_quick_fresh_route_uses_one_chooser_and_pins_ladder_rung(tmp_path, m
         assert dcall["requested_model"] == "anthropic/claude-haiku-5-5"
         assert dcall["requested_ladder"] == "global-workers-quick"
         assert dcall["requested_rung"] == "acceptable:0"
+    finally:
+        store.close()
+
+
+def _patch_quick_workflowy(monkeypatch, *, root: str, job: str):
+    async def fake_check_handles(_a):
+        return {"parent": {"uuid": "parent-uuid"}, "maps": ["[ap:MAP001]"], "skyview": "[ap:SKY001]"}
+
+    async def fake_create_home(_a, _job_text):
+        return root, f"uuid-{root}", job
+
+    async def fake_write_root(_root, _note):
+        return None
+
+    monkeypatch.setattr(oc_quick, "check_handles", fake_check_handles)
+    monkeypatch.setattr(oc_quick, "create_home", fake_create_home)
+    monkeypatch.setattr(oc_quick, "write_root", fake_write_root)
+
+
+def test_run_quick_fresh_pooled_birth_persists_pool_and_pool_read_and_emits_meter_notice(tmp_path, monkeypatch):
+    """WO-11: real-store pooled quick-worker birth persists sessions.pool & sessions.pool_read and sends one keyed pool-meter: notice."""
+    import json
+    import allocator_providers
+    import oc_usage_api
+    import oc_usage_ollama
+    from engine.alloc.store import Allocator
+
+    job_file = tmp_path / "job_pooled.md"
+    job_file.write_text("# Job\nPooled worker job.\n", encoding="utf-8")
+
+    store, room = _setup_store()
+    try:
+        alloc = Allocator(store)
+        alloc.create_ladder(
+            row={
+                "ladder_id": "global-workers-pooled",
+                "scope_kind": "global",
+                "scope_key": "*",
+                "ladder_name": "workers",
+                "roles_json": ["worker"],
+                "enabled": 1,
+                "pinned": 0,
+            },
+            rungs=[
+                {"tier": "preferred", "ordinal": 0, "agent": "quick-ds41go-flash"},
+                {"tier": "preferred", "ordinal": 1, "agent": "quick-ds41ollama-flash"},
+            ],
+            caller="ses_mgr",
+            env={},
+        )
+
+        ollama_parsed = oc_usage_ollama.parse_ollama(
+            {
+                "included": {
+                    "allowance_usd": 100.0,
+                    "balance_usd": 80.0,
+                    "period": {"from": "2026-12-01T00:00:00Z", "until": "2027-01-01T00:00:00Z"},
+                }
+            }
+        )
+
+        def fake_read_provider(name: str, **_kw):
+            if name == "opencode-go":
+                return {"ok": False, "status": "not_known", "stale": False, "error": "HTTP 503"}
+            if name == "ollama":
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "stale": False,
+                    "windows": ollama_parsed["windows"],
+                    "balances": ollama_parsed["balances"],
+                    "provider_data": ollama_parsed["provider_data"],
+                }
+            raise AssertionError(f"unexpected meter read: {name}")
+
+        created_calls: list[dict[str, Any]] = []
+        created_ids = iter(["ses_qcond_pooled", "ses_qworker_pooled"])
+
+        def fake_create_session(**kw):
+            sid = next(created_ids)
+            created_calls.append({"sid": sid, **kw})
+            return {"id": sid}
+
+        monkeypatch.setattr(oc_usage_api, "read_provider", fake_read_provider)
+        monkeypatch.setattr(oc_client, "oc_create_session", fake_create_session)
+        monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **kw: {"ok": True})
+        _patch_quick_workflowy(monkeypatch, root="[ap:QPRG10]", job="[ap:QJOB10]")
+
+        real_catalog = allocator_providers.load_provider_data()
+        ap = oc_quick.build_parser()
+        args = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]",
+                "--title", "Pooled Fresh Quick",
+                "--job", str(job_file),
+                "--exclusions", "none",
+                "--route", "fresh",
+                "--worker", "quick-ds41go-flash",
+                "--row", "IMPL.primary",
+                "--authority", "[ap:AUTH01]",
+                "--model", "openai/gpt-6.1-sol",
+                "--variant", "high",
+                "--no-wait",
+            ]
+        )
+        rc, payload = oc_quick._run_quick(
+            ap,
+            args,
+            store=store,
+            room=room,
+            catalog=real_catalog,
+            env={"OPENCODE_SESSION_ID": "ses_mgr"},
+        )
+        assert rc == 0
+        assert payload["worker"]["session"] == "ses_qworker_pooled"
+
+        wrow = store.read(
+            "SELECT pool, pool_read, requested_model, requested_ladder, requested_rung FROM sessions WHERE id = ?",
+            ("ses_qworker_pooled",),
+        )[0]
+        assert wrow["pool"] == "ollama"
+        assert wrow["requested_model"] == "ollama-cloud/deepseek-v4.1-flash"
+        assert wrow["requested_ladder"] == "global-workers-pooled"
+        assert wrow["requested_rung"] == "preferred:1"
+        assert wrow["pool_read"] is not None
+        pr = json.loads(wrow["pool_read"])
+        assert pr["chosen_pool"] == "ollama"
+        assert pr["pools"]["go"]["standing"] == "not known"
+        assert pr["pools"]["ollama"]["standing"] == "eligible"
+
+        notices = store.read(
+            "SELECT key, kind, \"to\", body FROM messages WHERE key LIKE 'pool-meter:%'"
+        )
+        assert len(notices) == 1
+        assert notices[0]["key"] == "pool-meter:go:http-503"
+        assert notices[0]["kind"] == "notice"
+        assert notices[0]["to"] == "role:primary"
+    finally:
+        store.close()
+
+
+def test_run_quick_fresh_walks_past_kimi_pool_at_limit_and_openrouter_below_minimum(tmp_path, monkeypatch):
+    """WO-11 (+ WO-9): real-store Kimi pool_at_limit and OpenRouter below_minimum walk to the next eligible rung."""
+    import json
+    import allocator_providers
+    from engine.alloc.store import Allocator
+
+    job_file = tmp_path / "job_walk.md"
+    job_file.write_text("# Job\nWalk worker job.\n", encoding="utf-8")
+
+    store, room = _setup_store()
+    try:
+        alloc = Allocator(store)
+        alloc.create_ladder(
+            row={
+                "ladder_id": "global-workers-walk",
+                "scope_kind": "global",
+                "scope_key": "*",
+                "ladder_name": "workers",
+                "roles_json": ["worker"],
+                "enabled": 1,
+                "pinned": 0,
+            },
+            rungs=[
+                {"tier": "preferred", "ordinal": 0, "agent": "quick-kimi31-max"},
+                {"tier": "acceptable", "ordinal": 0, "agent": "quick-ds41-flash"},
+                {"tier": "last_resort", "ordinal": 0, "agent": "quick-sol61-xhigh"},
+            ],
+            caller="ses_mgr",
+            env={},
+        )
+        # Seed 4 open Kimi sessions (Kimi concurrency_limit = 4) so rung 0 refuses pool_at_limit.
+        with store.write("state") as tx:
+            for idx in range(4):
+                tx.execute(
+                    """INSERT INTO sessions (id, engine, role, program_kind, holds_seat, close_on_done, pool, covered_seq, started_at)
+                       VALUES (?, 'opencode', 'worker', 'freestanding', 0, 1, 'kimi', 0, 120.0)""",
+                    (f"ses_kimi_open_{idx}",),
+                )
+
+        # Configure OpenRouter threshold $25 while preflight reports $10 -> rung 1 refuses openrouter_below_minimum.
+        oc_cfg = tmp_path / ".oc_config.json"
+        oc_cfg.write_text(json.dumps({"openrouter_min_remaining_usd": 25.0}), encoding="utf-8")
+        preflight_calls: list[int] = []
+
+        def fake_or_preflight():
+            preflight_calls.append(1)
+            return {
+                "ok": True,
+                "key_data": {"limit": None, "limit_remaining": None},
+                "credits_data": {"total_credits": 20.0, "total_usage": 10.0},
+                "observed_at": 1000.0,
+            }
+
+        created_calls: list[dict[str, Any]] = []
+        created_ids = iter(["ses_qcond_walk", "ses_qworker_walk"])
+
+        def fake_create_session(**kw):
+            sid = next(created_ids)
+            created_calls.append({"sid": sid, **kw})
+            return {"id": sid}
+
+        monkeypatch.setattr(oc_client, "oc_create_session", fake_create_session)
+        monkeypatch.setattr(oc_seat, "validate_quick_runtime", lambda ref, **kw: {"ok": True})
+        _patch_quick_workflowy(monkeypatch, root="[ap:QPRG11]", job="[ap:QJOB11]")
+
+        real_catalog = allocator_providers.load_provider_data()
+        ap = oc_quick.build_parser()
+        args = ap.parse_args(
+            [
+                "--parent", "[ap:PAR001]",
+                "--title", "Walk Fresh Quick",
+                "--job", str(job_file),
+                "--exclusions", "none",
+                "--route", "fresh",
+                "--worker", "quick-kimi31-max",
+                "--row", "IMPL.primary",
+                "--authority", "[ap:AUTH01]",
+                "--model", "openai/gpt-6.1-sol",
+                "--variant", "high",
+                "--no-wait",
+            ]
+        )
+        rc, payload = oc_quick._run_quick(
+            ap,
+            args,
+            store=store,
+            room=room,
+            catalog=real_catalog,
+            env={"OPENCODE_SESSION_ID": "ses_mgr"},
+            config_path=oc_cfg,
+            openrouter_preflight_reader=fake_or_preflight,
+        )
+        assert rc == 0
+        assert payload["worker"]["session"] == "ses_qworker_walk"
+        # OpenRouter preflight ran once (proving rung 1 reached F3 X1 after rung 0 Kimi pool_at_limit).
+        assert len(preflight_calls) == 1
+        # Conductor + final rung-2 worker only (zero native Kimi/OpenRouter worker session created).
+        assert [c["sid"] for c in created_calls] == ["ses_qcond_walk", "ses_qworker_walk"]
+        assert created_calls[1]["agent"] == "quick-sol61-xhigh"
+
+        wrow = store.read(
+            "SELECT pool, requested_model, requested_ladder, requested_rung FROM sessions WHERE id = ?",
+            ("ses_qworker_walk",),
+        )[0]
+        assert wrow["pool"] == "chatgpt"
+        assert wrow["requested_model"] == "openai/gpt-6.1-sol"
+        assert wrow["requested_ladder"] == "global-workers-walk"
+        assert wrow["requested_rung"] == "last_resort:0"
     finally:
         store.close()

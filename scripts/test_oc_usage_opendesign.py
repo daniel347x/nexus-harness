@@ -151,3 +151,29 @@ def test_control_key_narrowed_errors_and_missing_file(tmp_path):
     bad_json.write_text("{bad json", encoding="utf-8")
     unreadable = od.opendesign_usage(fetch=lambda *a: pytest.fail("no key"), now=NOW, config_path=bad_json)
     assert unreadable["status"] == "auth_needed" and "JSONDecodeError" in unreadable["error"]
+
+
+def test_opendesign_get_json_passes_no_hardcoded_local_timeout(monkeypatch):
+    seen_calls: list[tuple[tuple, dict]] = []
+
+    class _Resp:
+        def read(self) -> bytes:
+            return json.dumps({"workspaceId": "ws_123"}).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    class _Opener:
+        def open(self, request, *args, **kwargs):
+            seen_calls.append(((request.full_url, *args), dict(kwargs)))
+            return _Resp()
+
+    monkeypatch.setattr(od.urllib.request, "build_opener", lambda *a: _Opener())
+    body = od._get_json(od.CURRENT_URL, {"Authorization": "Bearer test"})
+    assert body == {"workspaceId": "ws_123"}
+    assert len(seen_calls) == 1
+    assert seen_calls[0][0] == (od.CURRENT_URL,)
+    assert "timeout" not in seen_calls[0][1]
