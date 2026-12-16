@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from claude_headless.root_search import ROOTS_CONFIG, ROOTS_ENV, Env, configured_roots, judge
+from claude_headless.root_search import ROOTS_CONFIG, Env, configured_roots, judge
 
 VECTORS = json.loads((Path(__file__).parent / 'fixtures/root_search_vectors.json').read_text(encoding='utf-8'))
 ENV = VECTORS['environment']
@@ -105,15 +105,19 @@ def test_a_long_argument_is_judged_in_linear_time(command):
     assert time.perf_counter() - started < 0.5
 
 
-def test_the_setting_reads_the_environment_then_the_config(tmp_path):
+def test_the_setting_reads_the_tracked_config_only(tmp_path, monkeypatch):
     config = tmp_path / 'roots.json'
+    config.write_text(json.dumps({'extra_roots': ['/srv/code', '~/src']}))
+    monkeypatch.setenv('ROOT_SEARCH_GUARD_ROOTS', os.pathsep.join(['/a', '', '/b']))
+    assert configured_roots(config) == ['/srv/code', '~/src']
     config.write_text(json.dumps({'extra_roots': ['/srv/code', 7, '~/src']}))
-    assert configured_roots({}, config) == ['/srv/code', '~/src']
-    assert configured_roots({ROOTS_ENV: os.pathsep.join(['/a', '', '/b'])}, config) == ['/a', '/b']
-    assert configured_roots({ROOTS_ENV: ''}, config) == []  # set, even empty, the variable wins
-    assert configured_roots({}, tmp_path / 'missing.json') == []
+    with pytest.raises(ValueError, match='extra_roots must be a list of strings'):
+        configured_roots(config)
+    with pytest.raises(FileNotFoundError):
+        configured_roots(tmp_path / 'missing.json')
     config.write_text('{not json')
-    assert configured_roots({}, config) == []
+    with pytest.raises(ValueError):
+        configured_roots(config)
     env = Env(home='/home/someone', extra_roots=['/srv/code', '~/src', 'relative', 'D:\\code'],
               is_repo=lambda path: False, listdir=lambda path: [])
     assert env.extra_roots == ['/srv/code', '/home/someone/src', '/mnt/d/code']
@@ -122,7 +126,7 @@ def test_the_setting_reads_the_environment_then_the_config(tmp_path):
 
 
 def test_the_repository_config_is_well_formed():
-    roots = configured_roots({}, ROOTS_CONFIG)
+    roots = configured_roots(ROOTS_CONFIG)
     assert roots and all(root.startswith('/') for root in roots)
 
 

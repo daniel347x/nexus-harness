@@ -19,7 +19,7 @@ from claude_headless import accounts, host as host_mod, launch, login_flow
 from engine import identity
 from engine.login import fillers as login_fillers, schema as login_schema
 from engine.room import Room
-from engine.state import StateRefused, messages as state_messages, schema as state_schema, sessions as state_sessions
+from engine.state import StateRefused, messages as state_messages, schema as state_schema, sessions as state_sessions, start_write_modules
 from engine.store import Store
 
 EMAIL_A = "Dan.Alpha@Example.COM"
@@ -112,8 +112,12 @@ def _make_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     login_schema.ensure(store)
+    from engine.alloc import schema as alloc_schema
+    from engine.operations import schema as operations_schema
     from engine.purge import schema as purge_schema
     from engine.supervision import schema as supervision_schema
+    alloc_schema.ensure(store)
+    operations_schema.ensure(store)
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
     return store
@@ -143,6 +147,8 @@ def _base_core_row(sid: str, *, engine: str = "claude", role: str = "worker", pa
         "covered_seq": 0,
         "program_kind": "freestanding",
         "run_dir": f"/tmp/run/{sid}" if engine != "opencode" else None,
+        "cwd": f"/tmp/run/{sid}" if engine != "opencode" else None,
+        "effort": "high" if engine != "opencode" else None,
         "close_on_done": 0,
         "excluded_families": None,
         "prompt_source": None,
@@ -326,7 +332,7 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
     store = _make_store(tmp_path)
     try:
         # 1. Manager starts outside cap & quota.
-        with store.write("state") as tx:
+        with store.write(start_write_modules()) as tx:
             state_sessions.start(
                 tx,
                 core_row=_base_core_row("cc-mgr", role="manager"),
@@ -335,7 +341,7 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
             tx.execute("UPDATE sessions SET context_tokens = 200, context_window = 1000 WHERE id = 'cc-mgr'")
 
         # 2. Counted worker 1 records row/context_target/login/login_dir/login_scope.
-        with store.write("state") as tx:
+        with store.write(start_write_modules()) as tx:
             state_sessions.start(
                 tx,
                 core_row=_base_core_row("cc-w1", role="worker"),
@@ -344,7 +350,7 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
             )
 
         # 3. Manager fork 1 (counted against both cap 2 and fork limit 1).
-        with store.write("state") as tx:
+        with store.write(start_write_modules()) as tx:
             state_sessions.start(
                 tx,
                 core_row=_base_core_row("cc-f1", role="manager_fork", parent="cc-mgr"),
@@ -353,7 +359,7 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
 
         # 4. Third counted Claude start hits seat cap (2).
         with pytest.raises(StateRefused) as cap_exc:
-            with store.write("state") as tx:
+            with store.write(start_write_modules()) as tx:
                 state_sessions.start(
                     tx,
                     core_row=_base_core_row("cc-w2", role="worker"),
@@ -364,7 +370,7 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
 
         # 5. Second Manager fork on Neon (outside Claude cap) still hits Manager fork limit (1)!
         with pytest.raises(StateRefused) as fork_exc:
-            with store.write("state") as tx:
+            with store.write(start_write_modules()) as tx:
                 state_sessions.start(
                     tx,
                     core_row=_base_core_row("agy-f2", engine="antigravity", role="manager_fork", parent="cc-mgr"),
@@ -375,7 +381,7 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
         # 6. Annual credential always refused.
         cfg_wide = _write_cfg(tmp_path, claude_max_seats=50)
         with pytest.raises(StateRefused) as ann_exc:
-            with store.write("state") as tx:
+            with store.write(start_write_modules()) as tx:
                 state_sessions.start(
                     tx,
                     core_row=_base_core_row("cc-ann", role="worker"),
@@ -385,7 +391,7 @@ def test_f1_x1_cap_fork_limit_d5_quota_and_session_columns(tmp_path: Path) -> No
 
         # 7. Held row RESEARCH.explain refuses extra-usage-only even when extra_usage enabled.
         with pytest.raises(StateRefused) as held_exc:
-            with store.write("state") as tx:
+            with store.write(start_write_modules()) as tx:
                 state_sessions.start(
                     tx,
                     core_row=_base_core_row("cc-held", role="worker"),
@@ -420,8 +426,8 @@ def test_f1_x3_x4_x13_x15_fillers_and_renew_login_records_signin(tmp_path: Path)
     store = _make_store(tmp_path)
     try:
         exts = identity.load_extension_fillers()
-        x3 = exts.hooks_for("X3")[0][1]
-        x4 = exts.hooks_for("X4")[0][1]
+        x3 = dict(exts.hooks_for("X3"))["F1"]
+        x4 = dict(exts.hooks_for("X4"))["F1"]
 
         # X4 unconditional initialize check (email casefold SHA-256 + byte-for-byte org UUID).
         ok_init = x4(
@@ -451,7 +457,7 @@ def test_f1_x3_x4_x13_x15_fillers_and_renew_login_records_signin(tmp_path: Path)
         assert missing_key.value.code == "initialize_identity_missing"
 
         # Seed held-row session + one passed/not-known message -> X3 & X15 both refuse generation_held_to_subscription_room.
-        with store.write("state") as tx:
+        with store.write(start_write_modules()) as tx:
             state_sessions.start(
                 tx,
                 core_row=_base_core_row("cc-mgr", role="manager", seat="role:primary"),
@@ -562,14 +568,14 @@ def test_f1_x3_x4_x13_x15_fillers_and_renew_login_records_signin(tmp_path: Path)
 
 def test_f1_x13_distinct_spool_offsets_commit_distinct_rate_limit_notices(tmp_path: Path) -> None:
     with _make_store(tmp_path) as store:
-        with store.write("state") as tx:
+        with store.write(start_write_modules()) as tx:
             tx.execute(
                 "INSERT INTO sessions(id, engine, role, holds_seat, covered_seq, close_on_done, "
                 "generation, spool, pid, pid_start, started_at) "
                 "VALUES ('cc-rate', 'claude', 'worker', 0, 0, 0, 1, '/tmp/rate.bin', 123, 1, 1)"
             )
         for offset in (120, 480):
-            with store.write("state") as tx:
+            with store.write(start_write_modules()) as tx:
                 result = state_sessions.record_output(
                     tx, session="cc-rate", spool_generation=1, spool_path="/tmp/rate.bin", read_offset=offset,
                     wire_refusal={
@@ -592,7 +598,7 @@ def test_f1_x13_distinct_spool_offsets_commit_distinct_rate_limit_notices(tmp_pa
 def test_f1_x13_accepts_real_wire_offset_and_deduplicates(tmp_path: Path, offset: int) -> None:
     with _make_store(tmp_path) as store:
         x13 = dict(identity.load_extension_fillers().hooks_for("X13"))["F1"]
-        with store.write("state") as tx:
+        with store.write(start_write_modules()) as tx:
             first = x13(tx, session="cc-rate", generation=1, wire_refusal={"offset": offset, "summary": "Refused"})
             second = x13(tx, session="cc-rate", generation=1, wire_refusal={"offset": offset, "summary": "Refused"})
             assert first["sent"] is True and second["duplicate"] is True
@@ -609,19 +615,20 @@ def test_f1_x13_missing_or_invalid_offset_refuses(tmp_path: Path, bad, source: s
         if source == "wire_offset":
             wire_refusal["offset"] = bad
         with pytest.raises(StateRefused) as exc:
-            with store.write("state") as tx:
+            with store.write(start_write_modules()) as tx:
                 x13(tx, session="cc-rate", generation=1, wire_refusal=wire_refusal, **kwargs)
         assert exc.value.code == "invalid_argument"
         assert store.read("SELECT id FROM messages") == []
 
 
 def test_host_use_account_and_account_status_attestation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
     cfg = _write_cfg(tmp_path)
     reg = _write_registry(tmp_path)
     store = _make_store(tmp_path)
     host = host_mod.Host(root=tmp_path / "host", socket_path=tmp_path / "host.sock", engine_store=store)
     try:
-        with store.write("state") as tx:
+        with store.write(start_write_modules()) as tx:
             state_sessions.start(
                 tx,
                 core_row=_base_core_row("cc-primary", role="manager", seat="role:primary"),

@@ -22,15 +22,46 @@ if _SCRIPTS not in sys.path:
 
 import claude_manager_headless
 import oc_backend
-from claude_headless import antigravity, channels, host as host_mod
+from claude_headless import accounts, antigravity, channels, host as host_mod
 from engine import identity
 from engine.state import StateRefused, messages, process as proc_mod, schema as state_schema, sessions as session_writers
 from engine.store import Store as EngineStore
 
 
+_LOGIN_EMAIL = "d3b2@example.invalid"
+_LOGIN_ID = accounts.email_identity(_LOGIN_EMAIL)
+_LOGIN_SCOPE = "acct-d3b2/org-d3b2"
+
+
+def _auth_reader(_config_dir):
+    return {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+            "email": _LOGIN_EMAIL, "accountId": "acct-d3b2", "subscriptionType": "max", "loginExpiresAt": None}
+
+
+def _bound_usage_reader(_config_dir):
+    return {"ok": True, "auth_refused": False, "profile_ok": True, "usage_ok": True,
+            "scope": _LOGIN_SCOPE, "profile_email": _LOGIN_EMAIL, "profile_identity": _LOGIN_ID,
+            "usage": {"seven_day": {"utilization": 0.12}, "five_hour": {"utilization": 0.05}},
+            "profile_error": None, "usage_error": None}
+
+
+@pytest.fixture(autouse=True)
+def _offline_claude_preflight(monkeypatch):
+    monkeypatch.setattr(accounts, "auth_status", _auth_reader)
+    monkeypatch.setattr(accounts, "read_bound_usage_and_profile", _bound_usage_reader)
+
+
 def _open_engine(tmp_path: Path) -> EngineStore:
     store = EngineStore.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
+    from engine.login import schema as login_schema
+    login_schema.ensure(store)
+    with store.write("login") as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at) "
+            "VALUES ('claude', 'd3b2-login', 'default', ?, ?, 1, '2026-12-16T00:00:00Z')",
+            (_LOGIN_ID, _LOGIN_SCOPE),
+        )
     from engine.neon_gate import schema as neon_gate_schema
     neon_gate_schema.ensure(store)
     with store.write("neon_gate") as tx:
@@ -99,7 +130,7 @@ def _fake_claude_script(
         "        if sub == 'initialize':\n"
         "            print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':{'hooks_ok':True}}}), flush=True)\n"
         "        elif sub == 'get_settings':\n"
-        "            body = {'applied':{'model':MODEL,'effort':EFFORT},'errors':[],'withheld':False,'apiProvider':'firstParty'}\n"
+        "            body = {'applied':{'model':MODEL,'effort':EFFORT,'apiProvider':'firstParty'},'errors':[],'withheld':False,'served_settings_state':'ok','sources':[{'source':'flagSettings'}]}\n"
         "            print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':body}}), flush=True)\n",
         encoding="utf-8",
     )
@@ -580,10 +611,15 @@ def test_b2a_canonical_model_normalization_host_neon_manager_and_readback(
                     "status": "success",
                     "response": {
                         "response": {
-                            "applied": {"model": "claude-unrecognized-99", "effort": "high"},
+                            "applied": {
+                                "model": "claude-unrecognized-99",
+                                "effort": "high",
+                                "apiProvider": "firstParty",
+                            },
                             "errors": [],
                             "withheld": False,
-                            "apiProvider": "firstParty",
+                            "served_settings_state": "ok",
+                            "sources": [{"source": "flagSettings"}],
                         }
                     },
                 },
