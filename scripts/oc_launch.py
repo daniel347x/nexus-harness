@@ -39,7 +39,7 @@ from conductor_fence import require_conductor_hold  # noqa: E402
 from engine import identity  # noqa: E402
 from engine.identity import IdentityRefused  # noqa: E402
 from engine.room import Room  # noqa: E402
-from engine.state import StateRefused, programs as state_programs, sessions as state_sessions  # noqa: E402
+from engine.state import StateRefused, birth_write_modules, programs as state_programs, sessions as state_sessions  # noqa: E402
 from engine.store import Store, StoreError  # noqa: E402
 
 IGNITION_ROOT = "[ap:QE4RXD]"
@@ -648,7 +648,7 @@ def birth_program(
                 if engine != "opencode"
                 else ({"requested_model": canonical_model} if excluded_families else None)
             )
-            write_scope: str | tuple[str, str] = ("alloc", "state") if queue_act is not None else "state"
+            write_scope = birth_write_modules(queue=queue_act is not None)
             with target_store.write(write_scope) as tx:
                 prog_row = seed_program_birth(
                     prog_id,
@@ -878,7 +878,7 @@ def launch_seeded(
                 if engine != "opencode"
                 else ({"requested_model": canonical_model} if excluded_families else None)
             )
-            write_scope: str | tuple[str, str] = ("alloc", "state") if queue_act is not None else "state"
+            write_scope = birth_write_modules(queue=queue_act is not None)
             with target_store.write(write_scope) as tx:
                 if engine == "opencode":
                     core_row: dict[str, Any] = {
@@ -1096,7 +1096,7 @@ def resume_program(
                 if engine != "opencode"
                 else ({"requested_model": canonical_model} if excluded_families else None)
             )
-            write_scope: str | tuple[str, str] = ("alloc", "state") if queue_act is not None else "state"
+            write_scope = birth_write_modules(queue=queue_act is not None)
             with target_store.write(write_scope) as tx:
                 if engine == "opencode":
                     core_row: dict[str, Any] = {
