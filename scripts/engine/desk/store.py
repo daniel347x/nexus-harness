@@ -1,7 +1,8 @@
 """Desk v4 ruling, run, and custody authority over engine.sqlite3 (Destination 2, F6 rev 37c / U8-P8).
 
-Every Desk state mutation runs inside one Store.write(("desk", "state")) (or "desk") transaction
-using core state.sessions, state.messages, bounded Room readers, and U2-P5 oc_seat.dispatch_two_tx.
+Every Desk state mutation runs inside one Store.write transaction using core state.sessions,
+state.messages, bounded Room readers, and U2-P5 oc_seat.dispatch_two_tx. Run close combines
+desk with the core's registered close-filler modules; other mutations use ("desk", "state") or "desk".
 Zero legacy Mail mirroring, zero Docket/Seats imports, zero table-census probes, zero timeouts.
 """
 from __future__ import annotations
@@ -18,7 +19,7 @@ from typing import Any, Callable, Mapping, Sequence
 from anchor_ids import parse_handle as parse_ap_handle
 from memory import ids  # the one Desk/Memory id codec (stdlib-only)
 
-from .. import identity
+from .. import identity, state
 from ..state import StateRefused, messages as state_messages, sessions as state_sessions
 from ..store import Store, StoreError
 from .fillers import (
@@ -615,13 +616,26 @@ def ruling_to_dict(
 
 
 # @beacon[
+#   id=engine-desk@desk_close_write_modules,
+#   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,
+#   kind=ast,
+#   comment=Derives the canonical Desk close transaction tuple at each call by adding desk to core state.close_write_modules() (bound X6/X19 fillers); no private filler list or fallback.,
+# ]
+def desk_close_write_modules() -> tuple[str, ...]:
+    """Return the sorted Store.write tuple combining desk with the core's bound close-filler modules."""
+    modules = state.close_write_modules()
+    core_modules = (modules,) if isinstance(modules, str) else modules
+    return tuple(sorted({"desk", *core_modules}))
+
+
+# @beacon[
 #   id=engine-desk@Desk,
 #   slice_labels=opc-desk-rulings,opc-engine,opc-memory,opc-data-map,
 #   kind=ast,
-#   comment=Desk v4 facade over module ('desk', 'state') in engine.sqlite3: starts runs strictly via U2-P5 oc_seat.dispatch_two_tx (X8), commits rulings atomically with declared delivery/X18/desk_relays custody transfer and CQ-2 steer revisions, finishes/closes runs with surviving card notices and I-8 session closes, records attested fates preserving [ap:CRWY2E] card-close independence, manages primary/inbox relays and report_ap, computes _is_ring_root dispatcher cover bounds, and serves kept indexed readers.,
+#   comment=Desk v4 facade over desk/state and core-derived close-filler modules in engine.sqlite3: starts runs strictly via U2-P5 oc_seat.dispatch_two_tx (X8), commits rulings atomically with declared delivery/X18/desk_relays custody transfer and CQ-2 steer revisions, finishes/closes runs with surviving card notices and I-8 session closes, records attested fates preserving [ap:CRWY2E] card-close independence, manages primary/inbox relays and report_ap, computes _is_ring_root dispatcher cover bounds, and serves kept indexed readers.,
 # ]
 class Desk:
-    """Desk v4 state authority over engine.sqlite3 (`("desk", "state")`, Room, Mail, sessions, U2-P5)."""
+    """Desk v4 state authority over engine.sqlite3 with atomic core-derived run close, Room, and U2-P5."""
 
     def __init__(self, store: Store, *, ensure_schema: bool = True) -> None:
         self.store = store
@@ -1686,7 +1700,7 @@ class Desk:
     #   id=engine-desk@Desk.close_run,
     #   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,
     #   kind=ast,
-    #   comment=Closes an open Desk run as superseded in one ('desk','state') transaction: admits role:desk or role:primary, splits exit IS NOT NULL->done and exit IS NULL->released, sends surviving desk-cards:<run_id> notice (T37-4), closes W via core sessions.request_close (I-8), and sends desk-run-timeout:<run_id> when reason=='timed_out'.,
+    #   comment=Closes an open Desk run as superseded in one desk_close_write_modules() transaction derived from the core's bound X6/X19 fillers: admits role:desk or role:primary, splits exit IS NOT NULL->done and exit IS NULL->released, sends surviving desk-cards:<run_id> notice (T37-4), closes W via core sessions.request_close (I-8), and sends desk-run-timeout:<run_id> when reason=='timed_out'.,
     # ]
     def close_run(
         self,
@@ -1698,13 +1712,13 @@ class Desk:
         env: Mapping[str, Any] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
-        """Close an open Desk run (`superseded`), preserving ruled items + cards notice and releasing unexited items."""
+        """Close a run in one core-derived filler transaction, preserving ruled items/cards and releasing unexited items."""
         if not isinstance(reason, str) or not reason.strip():
             raise StateRefused("invalid_argument", "close_run requires a non-empty reason")
         eff_reason = reason.strip()
         ts = _now_s(now)
 
-        with self.store.write(("desk", "state")) as tx:
+        with self.store.write(desk_close_write_modules()) as tx:
             caller_row = state_sessions.check_caller(tx, caller, env)
             caller_id = caller_row["id"]
             if not (
