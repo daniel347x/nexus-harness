@@ -849,7 +849,7 @@ def test_cancel_requested_on_active_leg_back_and_audit_settles_cancelled(tmp_pat
         base_sha=base_sha, head_sha=base_sha, credited_head_sha=base_sha, record_format=3,
         options={
             "worktree": str(wt), "scratch": str(scratch), "legs": 4, "round": False,
-            "audit": "split", "lump": None, "lump_with": None, "overlap": False, "then": "",
+            "audit": "[ap:AUDDCK]", "lump": None, "lump_with": None, "overlap": False, "then": "",
         },
         cast={
             "step_down": [TEST_AGENT], "step_up": [], "piece_check": [],
