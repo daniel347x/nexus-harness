@@ -1489,17 +1489,40 @@ class Room:
     #   id=engine-room@Room.warm_bases,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Read warm_bases rows (all rows unpaged ordered by session ASC with no limit, cursor, or horizon filter, or one exact session PK lookup); refuses invalid_argument on blank session and unknown_coverage when warm_bases table is absent, with zero _has_table probe or fallback.,
+    #   comment=Read warm_bases rows in three modes (F7 [ap:1GR8BN] rev 38d): exact PK lookup by session, active-horizon range seek by active_after using INDEXED BY idx_warm_bases_active_until ordered by (until ASC, session ASC) with zero fallback scan, or all rows ordered by session ASC (unpaged, has_more=False); refuses invalid_argument on both-args/blank session/non-finite or bool active_after and unknown_coverage when table or index is absent.,
     # ]
     @_query
-    def warm_bases(self, *, session: str | None = None, tx: Any = None) -> dict[str, Any]:
-        """All `warm_bases` rows ordered by session ASC, or the single row for `session`."""
+    def warm_bases(
+        self,
+        *,
+        session: str | None = None,
+        active_after: float | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Read `warm_bases` by PK (`session`), active horizon (`active_after`), or all rows."""
+        if session is not None and active_after is not None:
+            raise ValueError("pass at most one of session or active_after")
         if session is not None:
             sid = _non_empty_str(session, "session")
             rows = self._sql_read(
                 "SELECT session, max_age, until, set_by, released_at, released_by "
                 "FROM warm_bases WHERE session = ?",
                 (sid,),
+                tx=tx,
+            )
+        elif active_after is not None:
+            if (
+                isinstance(active_after, bool)
+                or not isinstance(active_after, (int, float))
+                or not math.isfinite(float(active_after))
+            ):
+                raise ValueError(f"active_after must be a finite number, got {active_after!r}")
+            rows = self._sql_read(
+                "SELECT session, max_age, until, set_by, released_at, released_by "
+                "FROM warm_bases INDEXED BY idx_warm_bases_active_until "
+                "WHERE released_at IS NULL AND until > ? "
+                "ORDER BY until ASC, session ASC",
+                (float(active_after),),
                 tx=tx,
             )
         else:

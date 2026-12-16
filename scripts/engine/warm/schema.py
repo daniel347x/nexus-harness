@@ -1,7 +1,7 @@
-"""Kept `warm` module DDL (`warm_bases` table) in `engine.sqlite3` (Unit 3 U3-P12, Design §5.8).
+"""Kept `warm` module DDL (`warm_bases` table + active-horizon partial index) in `engine.sqlite3` (Unit 3, Design §5.8 rev 38d).
 
-Owns strictly the `warm_bases` table under `Store.write("warm")` (`_EXACT_MODULE_TABLES["warm"]`).
-Zero SQL defaults, zero foreign keys, zero triggers, and zero baton tables.
+Owns strictly the `warm_bases` table and its additive partial index under `Store.write("warm")`
+(`_EXACT_MODULE_TABLES["warm"]`). Zero SQL defaults, zero foreign keys, zero triggers, and zero baton tables.
 """
 from __future__ import annotations
 
@@ -24,6 +24,10 @@ WARM_SCHEMA: tuple[tuple[str, ...], ...] = (
             CHECK (until IS NOT NULL OR released_at IS NOT NULL)
         )""",
     ),
+    (
+        """CREATE INDEX IF NOT EXISTS idx_warm_bases_active_until
+            ON warm_bases(until, session) WHERE released_at IS NULL""",
+    ),
 )
 
 
@@ -31,7 +35,7 @@ WARM_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine-warm@schema,
 #   slice_labels=opc-host-store,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Applies the kept warm module schema (SCHEMA_NAME='warm', WARM_SCHEMA v1) creating warm_bases in engine.sqlite3 under Store.write('warm'): primary key session only (zero secondary indexes), nullable max_age/until/set_by/released_at/released_by with four coupled CHECK constraints permitting a release-only row, zero SQL defaults, zero foreign keys or triggers; idempotent and a no-op on a current Store.reader.,
+#   comment=Applies the kept warm module schema (SCHEMA_NAME='warm', WARM_SCHEMA v2, F7 [ap:1GR8BN] rev 38d) under Store.write('warm'): step 1 creates warm_bases (primary key session, nullable max_age/until/set_by/released_at/released_by with four coupled CHECK constraints permitting a release-only row; zero SQL defaults, foreign keys, or triggers); step 2 adds partial index idx_warm_bases_active_until ON warm_bases(until, session) WHERE released_at IS NULL; idempotent and a no-op on a current Store.reader.,
 # ]
 def ensure(store: Store) -> int:
     """Apply `WARM_SCHEMA` to `store` under module `'warm'` and return the installed version."""

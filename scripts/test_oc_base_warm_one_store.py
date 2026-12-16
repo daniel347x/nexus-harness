@@ -1,4 +1,4 @@
-"""Unit 3 checkpoint 3f (U3-P12) tests: engine/warm/schema.py and oc_base_warm.py on the one store."""
+"""Unit 3 F7 LOCK [ap:1GR8BN] & X-12 registry tests: engine/warm/schema.py, oc_base_warm.py, and systemd templates."""
 from __future__ import annotations
 
 import hashlib
@@ -12,7 +12,9 @@ from typing import Any
 
 import pytest
 
-_SCRIPTS = str(Path(__file__).resolve().parent)
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_SCRIPTS = str(_SCRIPTS_DIR)
+_REPO_ROOT = _SCRIPTS_DIR.parent
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
@@ -24,6 +26,7 @@ from engine.store import SCHEMA_CODE_VERSIONS, Store, WriteRefused  # noqa: E402
 from engine.warm import SCHEMA_NAME, WARM_SCHEMA, ensure as ensure_warm  # noqa: E402
 import native_surface  # noqa: E402
 import oc_base_warm  # noqa: E402
+import oc_tripwire  # noqa: E402
 
 
 def _sha256(text: str) -> str:
@@ -97,8 +100,8 @@ class _ExplodingHost:
 
 def test_warm_schema_creates_warm_bases_and_enforces_module_ownership(tmp_path: Path):
     assert SCHEMA_NAME == "warm"
-    assert SCHEMA_CODE_VERSIONS["warm"] == (1, "kept")
-    assert len(WARM_SCHEMA) == SCHEMA_CODE_VERSIONS["warm"][0] == 1
+    assert SCHEMA_CODE_VERSIONS["warm"][1] == "kept"
+    assert len(WARM_SCHEMA) == 2
 
     baton_tables = (
         "prog_bookkeeping_meta",
@@ -122,14 +125,23 @@ def test_warm_schema_creates_warm_bases_and_enforces_module_ownership(tmp_path: 
     store = Store.open(db_path, create=True)
     try:
         ensure_state(store)
-        assert ensure_warm(store) == 1
-        assert ensure_warm(store) == 1  # idempotent
+        assert ensure_warm(store) == 2
+        assert ensure_warm(store) == 2  # idempotent
 
         cols = list(store.read("PRAGMA table_info(warm_bases)"))
         assert [c["name"] for c in cols] == [
             "session", "max_age", "until", "set_by", "released_at", "released_by",
         ]
         assert all(c["dflt_value"] is None for c in cols)
+
+        idx_rows = list(
+            store.read(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'warm_bases' "
+                "AND name = 'idx_warm_bases_active_until'"
+            )
+        )
+        assert len(idx_rows) == 1
+        assert "WHERE released_at IS NULL" in idx_rows[0]["sql"]
 
         # Store.write("warm") admits warm_bases and refuses state tables.
         with store.write("warm") as tx:
@@ -176,7 +188,7 @@ def test_warm_schema_creates_warm_bases_and_enforces_module_ownership(tmp_path: 
     # Current Store.reader is a no-op on ensure_warm.
     reader = Store.reader(db_path)
     try:
-        assert ensure_warm(reader) == 1
+        assert ensure_warm(reader) == 2
     finally:
         reader.close()
 
@@ -212,8 +224,12 @@ def test_no_private_registry_or_flock(tmp_path: Path, monkeypatch: pytest.Monkey
         oc_base_warm.status(store=store, now=1001.0)
         oc_base_warm.release("cc-base", store=store, env=env, now=1002.0)
 
-        # Only SQLite files exist under db_dir; zero JSON or lock files created.
-        extras = [p.name for p in db_dir.iterdir() if not p.name.startswith("engine.sqlite3")]
+        # Only engine.sqlite3* files and Store's CH-F3-1 state.wake doorbell exist under db_dir; zero JSON or flock files.
+        extras = [
+            p.name
+            for p in db_dir.iterdir()
+            if not p.name.startswith("engine.sqlite3") and p.name != "state.wake"
+        ]
         assert extras == []
     finally:
         store.close()
@@ -269,8 +285,8 @@ def test_retained_and_due_from_the_store(tmp_path: Path, monkeypatch: pytest.Mon
         _insert_program(store, "[ap:PRG003]", lifecycle=None)
 
         _insert_session(store, "cc-caller")
-        # Even with a recent context_at (now - 300), CQ-2 Option A1 (locked rev 18 steps 1-2) does NOT skip.
-        _insert_session(store, "cc-base", program="[ap:PRG001]", context_at=9700.0)
+        # Null context_at never skips (rev 38d LOCK [ap:1GR8BN] §5.8.2).
+        _insert_session(store, "cc-base", program="[ap:PRG001]", context_at=None)
         _insert_session(store, "cc-sealed", program="[ap:PRG002]")
         _insert_session(store, "cc-norec", program="[ap:PRG003]")
         _insert_session(store, "cc-missing-prog", program="[ap:PRG999]")
@@ -401,18 +417,26 @@ def test_retained_and_due_from_the_store(tmp_path: Path, monkeypatch: pytest.Mon
         assert r_closed["reason"] == "close requested"
         assert r_closed["sent"] is False
 
-        # (h) status + format_status + CQ-3 off (disables timer, rows stay).
-        rows = oc_base_warm.status(store=store, now=t0 + 3600.0)
-        text_default = oc_base_warm.format_status(rows, show_all=False, now=t0 + 3600.0)
+        # (h) default status reads bounded active population with no unretained count; --all adds unretained/released.
+        rows_default = oc_base_warm.status(store=store, now=t0 + 3600.0)
+        assert [r["session"] for r in rows_default] == ["cc-base", "cc-missing-prog", "cc-norec"]
+        text_default = oc_base_warm.format_status(rows_default, show_all=False, now=t0 + 3600.0)
+        assert text_default.splitlines()[0] == "Base warm: 3 retained"
+        assert "unretained" not in text_default
+        assert "--all" not in text_default
         assert "cc-base" in text_default
         assert "0 waits" in text_default
         assert "cache 10m ago" in text_default
-        assert "--all" in text_default
         assert "cc-sealed" not in text_default
+        assert "cc-closed" not in text_default
 
-        text_all = oc_base_warm.format_status(rows, show_all=True, now=t0 + 3600.0)
+        rows_all = oc_base_warm.status(store=store, now=t0 + 3600.0, show_all=True)
+        text_all = oc_base_warm.format_status(rows_all, show_all=True, now=t0 + 3600.0)
+        assert text_all.splitlines()[0] == "Base warm: 3 retained · 2 unretained"
         assert "cc-sealed" in text_all
         assert "program is sealed" in text_all
+        assert "cc-closed" in text_all
+        assert "close requested" in text_all
 
         calls: list[tuple[list[str], dict[str, Any]]] = []
         def fake_run(cmd, **kwargs):
@@ -420,6 +444,193 @@ def test_retained_and_due_from_the_store(tmp_path: Path, monkeypatch: pytest.Mon
         assert oc_base_warm.main(["off"], run=fake_run) == 0
         assert calls == [(["systemctl", "disable", "--now", "oc-base-warm.timer"], {"check": True})]
         assert len(room.warm_bases()["items"]) == 5  # rows untouched by off
+    finally:
+        store.close()
+
+
+def test_context_at_recency_skip_null_recent_boundary_and_max_clock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """F7 rev 38d §5.8.2: context_at < 50m skips; null never skips; == 50m is due; schedules from max(last_warm_at, context_at)."""
+    store = Store.memory()
+    _attest_unit(monkeypatch, tmp_path)
+    try:
+        ensure_state(store)
+        ensure_warm(store)
+        _insert_session(store, "cc-caller")
+        _insert_session(store, "cc-null", context_at=None)
+        _insert_session(store, "cc-recent", context_at=9700.0)
+        _insert_session(store, "cc-edge", context_at=7000.0)
+        env = _caller_env("cc-caller")
+        t0 = 10_000.0
+
+        oc_base_warm.arm("cc-null", store=store, env=env, now=t0)
+        oc_base_warm.arm("cc-recent", store=store, env=env, now=t0)
+        oc_base_warm.arm("cc-edge", store=store, env=env, now=t0)
+
+        # (1) NULL context_at never skips.
+        r_null = oc_base_warm.tick_one("cc-null", store=store, env={}, now=t0, out=lambda _s: None)
+        assert r_null["context_at"] is None
+        assert r_null["due"] is True
+        assert r_null["sent"] is True
+
+        # (2) Recent context_at (now - context_at == 300 < 3000) skips; 2999 still skips.
+        r_recent = oc_base_warm.tick_one("cc-recent", store=store, env={}, now=t0, out=lambda _s: None)
+        assert r_recent["context_at"] == 9700.0
+        assert r_recent["retained"] is True
+        assert r_recent["due"] is False
+        assert r_recent["due_reason"] == "completed model call within 50m"
+        assert r_recent["sent"] is False
+
+        r_2999 = oc_base_warm.tick_one("cc-recent", store=store, env={}, now=9700.0 + 2999.0, out=lambda _s: None)
+        assert r_2999["due"] is False
+        assert r_2999["due_reason"] == "completed model call within 50m"
+        assert r_2999["sent"] is False
+
+        # (3) Exact 50m boundary (now - context_at == 3000) is due.
+        r_3000 = oc_base_warm.tick_one("cc-recent", store=store, env={}, now=9700.0 + 3000.0, out=lambda _s: None)
+        assert r_3000["due"] is True
+        assert r_3000["sent"] is True
+        m_recent_id = r_3000["message_id"]
+
+        r_edge = oc_base_warm.tick_one("cc-edge", store=store, env={}, now=t0, out=lambda _s: None)
+        assert r_edge["context_at"] == 7000.0
+        assert r_edge["due"] is True
+        assert r_edge["sent"] is True
+
+        # (4) Next warm prompt becomes due 50m after max(last_warm_at, context_at).
+        with store.write("state") as tx:
+            tx.execute("UPDATE messages SET state = 'passed' WHERE id = ?", (m_recent_id,))
+            tx.execute("UPDATE sessions SET context_at = ? WHERE id = 'cc-recent'", (9700.0 + 4000.0,))
+        # At last_warm_at + 3000 (= 15700), context_at (= 13700) is only 2000s old -> skip.
+        r_after_call = oc_base_warm.tick_one("cc-recent", store=store, env={}, now=9700.0 + 6000.0, out=lambda _s: None)
+        assert r_after_call["due"] is False
+        assert r_after_call["due_reason"] == "completed model call within 50m"
+        assert r_after_call["sent"] is False
+        # At context_at + 3000 (= 16700) -> due again.
+        r_after_50m = oc_base_warm.tick_one("cc-recent", store=store, env={}, now=9700.0 + 7000.0, out=lambda _s: None)
+        assert r_after_50m["due"] is True
+        assert r_after_50m["sent"] is True
+    finally:
+        store.close()
+
+
+def test_tick_upgrades_v1_to_v2_and_bounds_candidates_and_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+):
+    """tick() runs ensure_warm (upgrading v1->v2) and evaluates only active horizons union Claude program: seat holders."""
+    store = Store.memory()
+    _attest_unit(monkeypatch, tmp_path)
+    try:
+        ensure_state(store)
+        # Seed a v1-only warm schema (no idx_warm_bases_active_until yet).
+        assert store.schema("warm", WARM_SCHEMA[:1]) == 1
+
+        _insert_program(store, "[ap:PRG100]", lifecycle="open")
+        _insert_program(store, "[ap:PRG200]", lifecycle="open")
+        _insert_program(store, "[ap:PRG300]", lifecycle="open")
+        _insert_session(store, "cc-active", program="[ap:PRG100]")
+        _insert_session(store, "cc-expired", program="[ap:PRG100]")
+        _insert_session(store, "cc-released", program="[ap:PRG100]")
+        _insert_session(store, "cc-rel-only", program="[ap:PRG100]")
+        _insert_session(store, "cc-unseated-open", program="[ap:PRG100]")
+        _insert_session(
+            store, "cc-cond-ring", role="conductor", program="[ap:PRG100]",
+            seat="program:[ap:PRG100]", seat_number=1, holds_seat=1,
+        )
+        _insert_session(
+            store, "cc-cond-released", role="conductor", program="[ap:PRG200]",
+            seat="program:[ap:PRG200]", seat_number=1, holds_seat=1,
+        )
+        _insert_session(
+            store, "ses-oc-cond", engine="opencode", role="conductor", program="[ap:PRG300]",
+            seat="program:[ap:PRG300]", seat_number=1, holds_seat=1, generation=None, binding_sha256=None,
+        )
+
+        t0 = 20_000.0
+        with store.write("warm") as tx:
+            tx.execute(
+                "INSERT INTO warm_bases (session, max_age, until, set_by, released_at, released_by) "
+                "VALUES ('cc-active', 28800.0, ?, 'cc-caller', NULL, NULL)",
+                (t0 + 5000.0,),
+            )
+            tx.execute(
+                "INSERT INTO warm_bases (session, max_age, until, set_by, released_at, released_by) "
+                "VALUES ('cc-expired', 28800.0, ?, 'cc-caller', NULL, NULL)",
+                (t0 - 10.0,),
+            )
+            tx.execute(
+                "INSERT INTO warm_bases (session, max_age, until, set_by, released_at, released_by) "
+                "VALUES ('cc-released', 28800.0, ?, 'cc-caller', ?, 'cc-caller')",
+                (t0 + 5000.0, t0 - 5.0),
+            )
+            tx.execute(
+                "INSERT INTO warm_bases (session, max_age, until, set_by, released_at, released_by) "
+                "VALUES ('cc-rel-only', NULL, NULL, NULL, ?, 'cc-caller')",
+                (t0 - 5.0,),
+            )
+            tx.execute(
+                "INSERT INTO warm_bases (session, max_age, until, set_by, released_at, released_by) "
+                "VALUES ('cc-cond-released', NULL, NULL, NULL, ?, 'cc-caller')",
+                (t0 - 5.0,),
+            )
+        with store.write("state") as tx:
+            for key, to_seat in (
+                ("ring:p100:1", "program:[ap:PRG100]"),
+                ("ring:p200:1", "program:[ap:PRG200]"),
+            ):
+                tx.execute(
+                    """INSERT INTO messages (
+                           key, kind, sender, "to", body, wake, delivery, created_at, state, claims
+                       ) VALUES (?, 'ring', 'cc-caller', ?, 'wait', 'at:99999', 'steer', ?, 'waiting', 0)""",
+                    (key, to_seat, t0),
+                )
+
+        # Before first tick on v1 DB, default status refuses unknown_coverage (zero fallback scan).
+        with pytest.raises(StateRefused) as before_err:
+            oc_base_warm.status(store=store, now=t0)
+        assert before_err.value.code == "unknown_coverage"
+
+        # First tick runs ensure_warm (upgrading v1 -> v2), then uses bounded idx_warm_bases_active_until.
+        traced: list[str] = []
+        store.db.set_trace_callback(traced.append)
+        try:
+            results = oc_base_warm.tick(store=store, env={}, now=t0, out=lambda _s: None)
+        finally:
+            store.db.set_trace_callback(None)
+
+        assert ensure_warm(store) == 2
+        assert [r["session"] for r in results] == ["cc-active", "cc-cond-released", "cc-cond-ring"]
+        by_sid = {r["session"]: r for r in results}
+        assert by_sid["cc-active"]["sent"] is True
+        assert by_sid["cc-cond-ring"]["sent"] is True
+        assert by_sid["cc-cond-released"]["retained"] is False
+        assert by_sid["cc-cond-released"]["reason"] == "released"
+        assert by_sid["cc-cond-released"]["sent"] is False
+        # Expired, released, release-only, unseated open, and OpenCode sessions are never evaluated.
+        assert any("idx_warm_bases_active_until" in sql for sql in traced)
+        assert not any("ORDER BY session ASC" in sql for sql in traced)
+
+        # Default CLI status evaluates bounded population and prints no unretained count; --all shows all stored rows.
+        assert oc_base_warm.main(["status"], store=store, now=t0 + 60.0) == 0
+        out_default = capsys.readouterr().out
+        assert out_default.splitlines()[0] == "Base warm: 2 retained"
+        assert "unretained" not in out_default
+        assert "cc-active" in out_default and "cc-cond-ring" in out_default
+        assert "cc-expired" not in out_default and "cc-released" not in out_default and "cc-rel-only" not in out_default
+
+        assert oc_base_warm.main(["status", "--all"], store=store, now=t0 + 60.0) == 0
+        out_all = capsys.readouterr().out
+        assert out_all.splitlines()[0] == "Base warm: 2 retained · 4 unretained"
+        assert "Unretained / released (4):" in out_all
+        for sid in ("cc-expired", "cc-released", "cc-rel-only", "cc-cond-released"):
+            assert sid in out_all
+
+        assert oc_base_warm.main(["status", "--json"], store=store, now=t0 + 60.0) == 0
+        json_default = json.loads(capsys.readouterr().out)
+        assert [r["session"] for r in json_default] == ["cc-active", "cc-cond-ring"]
+
+        assert oc_base_warm.main(["status", "--all", "--json"], store=store, now=t0 + 60.0) == 0
+        json_all = json.loads(capsys.readouterr().out)
+        assert len(json_all) == 6
     finally:
         store.close()
 
@@ -570,23 +781,25 @@ def test_fork_start_writes_source_row_unless_released():
         store.close()
 
 
-def test_unit_has_no_start_timeout(tmp_path: Path):
+def test_unit_has_no_start_timeout_exec_stop_post_and_x12_registry(tmp_path: Path):
     assert oc_base_warm.SYSTEMD_UNIT_DIR == Path("/etc/systemd/system")
 
     calls: list[tuple[list[str], dict[str, Any]]] = []
     def fake_run(cmd, **kwargs):
         calls.append((list(cmd), dict(kwargs)))
 
+    # (1) Real config/field_ownership.toml declares manager="system" for oc-base-warm.service/.timer.
+    sys_dir = tmp_path / "systemd" / "system"
     oc_base_warm.install(
         enabled=True,
         run=fake_run,
-        unit_dir=tmp_path,
+        unit_dir=sys_dir,
         user="dan-test",
         home="/home/dan-test",
     )
 
-    service_text = (tmp_path / "oc-base-warm.service").read_text(encoding="utf-8")
-    timer_text = (tmp_path / "oc-base-warm.timer").read_text(encoding="utf-8")
+    service_text = (sys_dir / "oc-base-warm.service").read_text(encoding="utf-8")
+    timer_text = (sys_dir / "oc-base-warm.timer").read_text(encoding="utf-8")
 
     assert "Type=oneshot\n" in service_text
     assert "User=dan-test\n" in service_text
@@ -594,14 +807,17 @@ def test_unit_has_no_start_timeout(tmp_path: Path):
     expected_posix = native_surface.path_config()["base_posix_path"]
     expected_path = ":".join(["/home/dan-test/.local/bin", "/home/dan-test/.opencode/bin", *expected_posix])
     assert f"Environment=PATH={expected_path}\n" in service_text
-    assert "base_warm tick\n" in service_text
-    assert "TimeoutStartSec" not in service_text
+    assert "ExecStart=/bin/bash " in service_text and " base_warm tick\n" in service_text
+    assert "ExecStopPost=/bin/bash " in service_text and " engine stopped\n" in service_text
+    for forbidden_key in ("TimeoutStartSec", "TimeoutStopSec", "RuntimeMaxSec"):
+        assert forbidden_key not in service_text
     assert "--root" not in service_text
-    assert not (tmp_path / "config.json").exists()
+    assert not (sys_dir / "config.json").exists()
 
     assert "OnBootSec=60\n" in timer_text
     assert "OnUnitActiveSec=60\n" in timer_text
     assert "AccuracySec=5\n" in timer_text
+    assert "Persistent=false\n" in timer_text
     assert "WantedBy=timers.target\n" in timer_text
 
     assert calls == [
@@ -613,8 +829,105 @@ def test_unit_has_no_start_timeout(tmp_path: Path):
         assert "timeout" not in kwargs
 
     calls.clear()
-    oc_base_warm.install(enabled=False, run=fake_run, unit_dir=tmp_path)
+    oc_base_warm.install(enabled=False, run=fake_run, unit_dir=sys_dir)
     assert calls == [(["systemctl", "disable", "--now", "oc-base-warm.timer"], {"check": True})]
+
+    # (2) Registry manager="user" drives systemctl --user and WantedBy=default.target without User=.
+    user_reg = tmp_path / "user-registry.toml"
+    user_reg.write_text(
+        '[[units]]\n'
+        'unit = "oc-base-warm.service"\n'
+        'owner_unit = "unit3"\n'
+        'manager = "user"\n'
+        'class = "timer_job"\n'
+        'timer = "oc-base-warm.timer"\n'
+        'halt_class = "pause"\n',
+        encoding="utf-8",
+    )
+    user_dir = tmp_path / "systemd" / "user"
+    calls.clear()
+    oc_base_warm.install(enabled=True, run=fake_run, unit_dir=user_dir, registry_path=user_reg)
+    user_service = (user_dir / "oc-base-warm.service").read_text(encoding="utf-8")
+    user_timer = (user_dir / "oc-base-warm.timer").read_text(encoding="utf-8")
+    assert "User=" not in user_service
+    assert "ExecStart=/bin/bash " in user_service and " base_warm tick\n" in user_service
+    assert "ExecStopPost=/bin/bash " in user_service and " engine stopped\n" in user_service
+    assert "WantedBy=default.target\n" in user_timer
+    assert calls == [
+        (["systemctl", "--user", "daemon-reload"], {"check": True}),
+        (["systemctl", "--user", "enable", "--now", "oc-base-warm.timer"], {"check": True}),
+    ]
+    calls.clear()
+    oc_base_warm.install(enabled=False, run=fake_run, unit_dir=user_dir, registry_path=user_reg)
+    assert calls == [(["systemctl", "--user", "disable", "--now", "oc-base-warm.timer"], {"check": True})]
+
+    # (3) Undeclared timer in registry refuses BEFORE writing files or calling systemctl.
+    empty_reg = tmp_path / "other-registry.toml"
+    empty_reg.write_text(
+        '[[units]]\n'
+        'unit = "oc-other.service"\n'
+        'owner_unit = "unit3"\n'
+        'manager = "system"\n'
+        'class = "timer_job"\n'
+        'timer = "oc-other.timer"\n'
+        'halt_class = "pause"\n',
+        encoding="utf-8",
+    )
+    calls.clear()
+    missing_dir = tmp_path / "missing-units"
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        oc_base_warm.install(enabled=True, run=fake_run, unit_dir=missing_dir, registry_path=empty_reg)
+    assert calls == []
+    assert not missing_dir.exists()
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        oc_base_warm.install(enabled=False, run=fake_run, registry_path=empty_reg)
+    assert calls == []
+
+    # (4) Timer path implying manager='user' while registry declares manager='system' refuses BEFORE systemctl.
+    calls.clear()
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        oc_base_warm.install(
+            enabled=True,
+            run=fake_run,
+            unit_dir=tmp_path / "bad" / "systemd" / "user",
+            user="dan-test",
+            home="/home/dan-test",
+        )
+    assert calls == []
+
+    # (5) Static systemd templates match config/field_ownership.toml with ExecStopPost= and zero timeout keys.
+    tpl_service = (_REPO_ROOT / "scripts" / "systemd" / "oc-base-warm.service").read_text(encoding="utf-8")
+    tpl_timer_path = _REPO_ROOT / "scripts" / "systemd" / "oc-base-warm.timer"
+    tpl_timer = tpl_timer_path.read_text(encoding="utf-8")
+    for required in (
+        "Type=oneshot\n",
+        "User=@USER@\n",
+        "Group=@USER@\n",
+        "Environment=HOME=@HOME@\n",
+        "Environment=PATH=@PATH@\n",
+        "Environment=PYTHONDONTWRITEBYTECODE=1\n",
+        'ExecStart=/bin/bash "@OC_SH@" base_warm tick\n',
+        'ExecStopPost=/bin/bash "@OC_SH@" engine stopped\n',
+    ):
+        assert required in tpl_service
+    for forbidden_key in ("TimeoutStartSec", "TimeoutStopSec", "RuntimeMaxSec"):
+        assert forbidden_key not in tpl_service
+    for required in (
+        "OnBootSec=60\n",
+        "OnUnitActiveSec=60\n",
+        "AccuracySec=5\n",
+        "Persistent=false\n",
+        "WantedBy=timers.target\n",
+    ):
+        assert required in tpl_timer
+    reg_row = oc_tripwire.check_timer_registry_for_enable(
+        "oc-base-warm.timer",
+        manager="system",
+        timer_path=tpl_timer_path,
+    )
+    assert reg_row["unit"] == "oc-base-warm.service"
+    assert reg_row["manager"] == "system"
+    assert reg_row["halt_class"] == "pause"
 
 
 def test_arm_and_release_refuse_invalid_args_and_unknown_caller(

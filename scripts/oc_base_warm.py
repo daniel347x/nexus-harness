@@ -1,15 +1,20 @@
 """Owned native Claude fork-base cache warming on the one store (`warm_bases` + Room + Mail.send).
 
-Rebuilt for Destination 2 Unit 3 checkpoint 3f (U3-P12, Design §5.8 locked rev 18 steps 1-2):
+Destination 2 Unit 3 (F7 LOCK [ap:1GR8BN], Design §5.8 rev 38d + X-12 unit-registry adoption):
 - Retention records live strictly in `engine.sqlite3` (`warm_bases` under `Store.write("warm")`),
   written by I-3 attested callers in `arm`, `release`, and `register_start`.
-- Every read (`tick_one`, `tick`, `status`, `program_stop`) goes strictly through `Room`.
-- `tick_one` sends one keyed notice through `Mail.send` (`sender='job:oc-base-warm'`,
-  `delivery='queue'`, `wake='now'`, `act='warm_prompt'`, zero supersedes) with no host calls,
-  no private files or locks, and no idle/parent-login/quota gates.
-- `install` writes a system unit under `/etc/systemd/system` with explicit `User=`,
-  `Environment=HOME=...`, and `Environment=PATH=...` (derived from OS passwd + `native_surface`)
-  and carries systemd's default oneshot start behavior (no start deadline).
+- Every read (`tick_one`, `tick`, `status`, `program_stop`) goes strictly through `Room`; `tick`
+  applies `ensure_warm` first and bounds candidates to `Room.warm_bases(active_after=now)` union
+  Claude `Room.seat_holders(prefix='program:')` (default `status` uses the same bounded read;
+  `--all` reads all `warm_bases` rows).
+- `_evaluate_session` skips warming when core `sessions.context_at` is non-null and within 50m
+  (null never skips), then `tick_one` sends one keyed notice through `Mail.send`
+  (`sender='job:oc-base-warm'`, `delivery='queue'`, `wake='now'`, `act='warm_prompt'`, zero
+  supersedes, zero deadlines) with no host calls, no private files or locks, and no idle/quota gates.
+- `install` validates `oc-base-warm.timer` against the ONE unit registry via
+  `oc_tripwire.check_timer_registry_for_enable`, derives `manager` solely from that row, emits
+  `ExecStopPost=/bin/bash ... engine stopped` with systemd's default oneshot behavior (no start
+  deadline), and verifies the written timer before `daemon-reload` / `enable --now`.
 """
 from __future__ import annotations
 
@@ -30,6 +35,7 @@ if str(_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS))
 
 import native_surface  # noqa: E402
+import oc_tripwire  # noqa: E402
 from published_source import stable_entry  # noqa: E402
 from engine import identity  # noqa: E402
 from engine.msg.store import Mail  # noqa: E402
@@ -287,7 +293,7 @@ def program_stop(program: str | None, *, room: Room) -> tuple[bool, str | None]:
 
 
 def _evaluate_session(room: Room, session_id: str, *, now: float) -> dict[str, Any]:
-    """Evaluate retention and due state for `session_id` strictly via Room (Design §5.8 rev 18 steps 1-2)."""
+    """Evaluate retention and due state for `session_id` strictly via Room (Design §5.8 rev 38d)."""
     sid = _require_session_id(session_id)
     wb = _read_warm_row(room, sid)
     s_ans = room.session(sid, live=False)
@@ -310,6 +316,7 @@ def _evaluate_session(room: Room, session_id: str, *, now: float) -> dict[str, A
                 "set_by": wb["set_by"] if wb is not None else None,
                 "released_at": wb["released_at"] if wb is not None else None,
                 "released_by": wb["released_by"] if wb is not None else None,
+                "context_at": None,
                 "last_warm_at": None,
                 "last_warm_id": 0,
                 "last_warm_state": None,
@@ -318,6 +325,12 @@ def _evaluate_session(room: Room, session_id: str, *, now: float) -> dict[str, A
 
     sess = s_ans["data"]
     program = sess.get("program")
+    raw_ctx = sess.get("context_at")
+    if not isinstance(raw_ctx, bool) and isinstance(raw_ctx, (int, float)) and math.isfinite(float(raw_ctx)):
+        context_at: float | None = float(raw_ctx)
+    else:
+        context_at = None
+
     if sess.get("engine") != "claude":
         reason = f"not a Claude session ({sess.get('engine')})"
         return {
@@ -335,6 +348,7 @@ def _evaluate_session(room: Room, session_id: str, *, now: float) -> dict[str, A
             "set_by": wb["set_by"] if wb is not None else None,
             "released_at": wb["released_at"] if wb is not None else None,
             "released_by": wb["released_by"] if wb is not None else None,
+            "context_at": context_at,
             "last_warm_at": None,
             "last_warm_id": 0,
             "last_warm_state": None,
@@ -400,6 +414,9 @@ def _evaluate_session(room: Room, session_id: str, *, now: float) -> dict[str, A
     elif last_warm_at is not None and (now - last_warm_at) < INTERVAL:
         due = False
         due_reason = "warm prompt created within 50m"
+    elif context_at is not None and (now - context_at) < INTERVAL:
+        due = False
+        due_reason = "completed model call within 50m"
     else:
         due = True
         due_reason = "due"
@@ -419,6 +436,7 @@ def _evaluate_session(room: Room, session_id: str, *, now: float) -> dict[str, A
         "set_by": wb["set_by"] if wb is not None else None,
         "released_at": wb["released_at"] if wb is not None else None,
         "released_by": wb["released_by"] if wb is not None else None,
+        "context_at": context_at,
         "last_warm_at": last_warm_at,
         "last_warm_id": prev_id,
         "last_warm_state": last_warm_state,
@@ -429,7 +447,7 @@ def _evaluate_session(room: Room, session_id: str, *, now: float) -> dict[str, A
 #   id=oc-base-warm@tick_one,
 #   slice_labels=opc-host-store,opc-claude-seats,
 #   kind=ast,
-#   comment=Evaluate one Claude session strictly through Room (warm_bases, Room.session live=False, Room.program lifecycle where only sealed stops, waiting rings on held program: seat, and job:oc-base-warm messages; does not read sessions.context_at) and when due (retained, no waiting/passing warm notice, and newest warm created_at absent or >= 50 min old) send one keyed Mail.send notice (sender=job:oc-base-warm, delivery='queue', wake='now', key='warm:<S>:<prev_id>', attested_actor=True, act='warm_prompt') with zero supersedes and zero host calls; tick() enumerates Room.warm_bases() union Claude Room.seat_holders(prefix='program:').,
+#   comment=Evaluate one Claude session strictly through Room (warm_bases, Room.session live=False incl. sessions.context_at recency skip where null never skips, Room.program lifecycle where only sealed stops, waiting rings on held program: seat, and job:oc-base-warm messages) and when due (retained, no waiting/passing warm notice, newest warm created_at absent or >= 50m old, and context_at null or >= 50m old) send one keyed Mail.send notice (sender=job:oc-base-warm, delivery='queue', wake='now', key='warm:<S>:<prev_id>', attested_actor=True, act='warm_prompt') with zero supersedes and zero host calls; tick() runs ensure_warm then enumerates Room.warm_bases(active_after=now) union Claude Room.seat_holders(prefix='program:').,
 # ]
 def tick_one(
     session_id: str,
@@ -484,8 +502,20 @@ def tick_one(
             active_store.close()
 
 
-def _candidate_sessions(room: Room) -> list[str]:
-    wb_rows = _room_ok(room.warm_bases(), context="Room.warm_bases()")["items"]
+def _candidate_sessions(
+    room: Room,
+    *,
+    now: float | None = None,
+    include_all: bool = False,
+) -> list[str]:
+    if include_all:
+        wb_rows = _room_ok(room.warm_bases(), context="Room.warm_bases()")["items"]
+    else:
+        ts = _require_now(now)
+        wb_rows = _room_ok(
+            room.warm_bases(active_after=ts),
+            context="Room.warm_bases(active_after)",
+        )["items"]
     seat_rows = _room_ok(room.seat_holders(prefix="program:"), context="Room.seat_holders(program:)")["items"]
     ids = {row["session"] for row in wb_rows}
     for holder in seat_rows:
@@ -501,14 +531,15 @@ def tick(
     now: float | None = None,
     out=print,
 ) -> list[dict[str, Any]]:
-    """Run one deterministic warm pass over all `warm_bases` rows and Claude `program:` seat holders."""
+    """Run one deterministic warm pass over active `warm_bases` horizons and Claude `program:` seat holders."""
     ts = _require_now(now)
     owned = store is None
     active_store = Store.open() if owned else store
     try:
+        ensure_warm(active_store)
         room = Room.over(active_store)
         results: list[dict[str, Any]] = []
-        for sid in _candidate_sessions(room):
+        for sid in _candidate_sessions(room, now=ts, include_all=False):
             row = tick_one(sid, store=active_store, env=env, now=ts, out=out)
             results.append(row)
             out(f"{row['session']} · {row['reason']}")
@@ -518,17 +549,22 @@ def tick(
             active_store.close()
 
 
-def status(*, store: Store | None = None, now: float | None = None) -> list[dict[str, Any]]:
-    """Read current retained and stored `warm_bases` rows strictly through Room."""
+def status(
+    *,
+    store: Store | None = None,
+    now: float | None = None,
+    show_all: bool = False,
+) -> list[dict[str, Any]]:
+    """Read current retained (or with `show_all=True`, all stored `warm_bases`) rows strictly through Room."""
     ts = _require_now(now)
     owned = store is None
     active_store = Store.reader() if owned else store
     try:
         room = Room.over(active_store)
         rows: list[dict[str, Any]] = []
-        for sid in _candidate_sessions(room):
+        for sid in _candidate_sessions(room, now=ts, include_all=show_all):
             info = _evaluate_session(room, sid, now=ts)
-            if info["has_warm_row"] or info["retained"]:
+            if info["retained"] or (show_all and info["has_warm_row"]):
                 rows.append(info)
         return rows
     finally:
@@ -591,7 +627,7 @@ def _resolve_unit_identity(
 #   id=oc-base-warm@install,
 #   slice_labels=opc-host-store,opc-claude-seats,
 #   kind=ast,
-#   comment=Install or disable the oc-base-warm system unit under /etc/systemd/system with explicit User=, Environment=HOME=..., Environment=PATH=... (derived from OS passwd + native_surface base_posix_path) and systemd default oneshot start behavior (no start deadline); disabling leaves warm_bases rows untouched.,
+#   comment=Install or disable oc-base-warm.{service,timer} via X-12 oc_tripwire.check_timer_registry_for_enable reading manager ('system'|'user') solely from the ONE unit registry row: emits ExecStart=base_warm tick and ExecStopPost=engine stopped with systemd default oneshot behavior (no start deadline), verifies timer_path against the registry before daemon-reload/enable, and leaves warm_bases rows untouched on disable.,
 # ]
 def install(
     *,
@@ -601,44 +637,79 @@ def install(
     user: str | None = None,
     home: str | None = None,
     base_posix_path: Sequence[str] | None = None,
+    registry_path: Path | None = None,
 ) -> None:
-    """Install and enable, or disable, the `oc-base-warm` system timer without touching `warm_bases` rows."""
+    """Install and enable, or disable, `oc-base-warm` via the ONE unit registry without touching `warm_bases` rows."""
+    timer_unit = UNIT + ".timer"
+    row = oc_tripwire.check_timer_registry_for_enable(
+        timer_unit,
+        registry_path=registry_path,
+    )
+    manager = row["manager"]
+    if manager == "system":
+        default_dir = SYSTEMD_UNIT_DIR
+        systemctl_prefix = ["systemctl"]
+        wanted_by = "timers.target"
+    elif manager == "user":
+        default_dir = Path.home() / ".config" / "systemd" / "user"
+        systemctl_prefix = ["systemctl", "--user"]
+        wanted_by = "default.target"
+    else:
+        raise ValueError(f"unsupported systemd manager {manager!r} for {timer_unit}")
+
     if not enabled:
-        run(["systemctl", "disable", "--now", UNIT + ".timer"], check=True)
+        run([*systemctl_prefix, "disable", "--now", timer_unit], check=True)
         return
 
-    eff_user, eff_home, eff_path = _resolve_unit_identity(
-        user=user,
-        home=home,
-        base_posix_path=base_posix_path,
-    )
-    target_dir = SYSTEMD_UNIT_DIR if unit_dir is None else Path(unit_dir)
+    target_dir = default_dir if unit_dir is None else Path(unit_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     launcher = stable_entry("scripts/oc.sh", origin=__file__)
-    service = (
-        "[Unit]\n"
-        "Description=Keep explicitly retained Claude fork bases warm\n\n"
-        "[Service]\n"
-        "Type=oneshot\n"
-        f"User={eff_user}\n"
-        f"Environment=HOME={eff_home}\n"
-        f"Environment=PATH={eff_path}\n"
-        f"ExecStart=/bin/bash {json.dumps(str(launcher))} base_warm tick\n"
-    )
+    service_lines = [
+        "[Unit]",
+        "Description=Keep explicitly retained Claude fork bases warm",
+        "",
+        "[Service]",
+        "Type=oneshot",
+    ]
+    if manager == "system":
+        eff_user, eff_home, eff_path = _resolve_unit_identity(
+            user=user,
+            home=home,
+            base_posix_path=base_posix_path,
+        )
+        service_lines.extend([
+            f"User={eff_user}",
+            f"Environment=HOME={eff_home}",
+            f"Environment=PATH={eff_path}",
+        ])
+    service_lines.extend([
+        f"ExecStart=/bin/bash {json.dumps(str(launcher))} base_warm tick",
+        f"ExecStopPost=/bin/bash {json.dumps(str(launcher))} engine stopped",
+    ])
+    service = "\n".join(service_lines) + "\n"
     timer = (
         "[Unit]\n"
         "Description=Check retained Claude fork bases once a minute\n\n"
         "[Timer]\n"
         "OnBootSec=60\n"
         "OnUnitActiveSec=60\n"
-        "AccuracySec=5\n\n"
+        "AccuracySec=5\n"
+        "Persistent=false\n\n"
         "[Install]\n"
-        "WantedBy=timers.target\n"
+        f"WantedBy={wanted_by}\n"
     )
-    (target_dir / (UNIT + ".service")).write_text(service, encoding="utf-8")
-    (target_dir / (UNIT + ".timer")).write_text(timer, encoding="utf-8")
-    run(["systemctl", "daemon-reload"], check=True)
-    run(["systemctl", "enable", "--now", UNIT + ".timer"], check=True)
+    service_file = target_dir / (UNIT + ".service")
+    timer_file = target_dir / timer_unit
+    service_file.write_text(service, encoding="utf-8")
+    timer_file.write_text(timer, encoding="utf-8")
+    oc_tripwire.check_timer_registry_for_enable(
+        timer_unit,
+        manager=manager,
+        timer_path=timer_file,
+        registry_path=registry_path,
+    )
+    run([*systemctl_prefix, "daemon-reload"], check=True)
+    run([*systemctl_prefix, "enable", "--now", timer_unit], check=True)
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -657,7 +728,10 @@ def format_status(rows: Sequence[Mapping[str, Any]], *, show_all: bool = False, 
     ts = _require_now(now)
     active = sorted((r for r in rows if r.get("retained")), key=lambda r: str(r.get("session", "")))
     inactive = sorted((r for r in rows if not r.get("retained")), key=lambda r: str(r.get("session", "")))
-    lines = [f"Base warm: {len(active)} retained · {len(inactive)} unretained"]
+    if show_all:
+        lines = [f"Base warm: {len(active)} retained · {len(inactive)} unretained"]
+    else:
+        lines = [f"Base warm: {len(active)} retained"]
     if not active:
         lines.append("No retained fork bases.")
     for row in active:
@@ -681,39 +755,36 @@ def format_status(rows: Sequence[Mapping[str, Any]], *, show_all: bool = False, 
             parts.append(str(row["program_note"]))
         lines.append("  " + " · ".join(parts))
 
-    if show_all:
-        if inactive:
-            lines.append(f"Unretained / released ({len(inactive)}):")
-            for row in inactive:
-                parts = [
-                    str(row["session"]),
-                    str(row.get("program") or "-"),
-                    "retained=no",
-                    str(row.get("reason") or "not retained"),
-                ]
-                released_at = row.get("released_at")
-                if isinstance(released_at, (int, float)) and math.isfinite(released_at):
-                    when = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(released_at))
-                    by = row.get("released_by") or "not recorded"
-                    parts.append(f"released {when} by {by}")
-                last_warm_at = row.get("last_warm_at")
-                if isinstance(last_warm_at, (int, float)) and math.isfinite(last_warm_at):
-                    parts.append(f"cache {_fmt_duration(ts - last_warm_at)} ago")
-                else:
-                    parts.append("cache never")
-                if row.get("program_note"):
-                    parts.append(str(row["program_note"]))
-                lines.append("  " + " · ".join(parts))
-    elif inactive:
-        lines.append(f"+{len(inactive)} more unretained · --all")
+    if show_all and inactive:
+        lines.append(f"Unretained / released ({len(inactive)}):")
+        for row in inactive:
+            parts = [
+                str(row["session"]),
+                str(row.get("program") or "-"),
+                "retained=no",
+                str(row.get("reason") or "not retained"),
+            ]
+            released_at = row.get("released_at")
+            if isinstance(released_at, (int, float)) and math.isfinite(released_at):
+                when = time.strftime("%Y-%m-%d %H:%MZ", time.gmtime(released_at))
+                by = row.get("released_by") or "not recorded"
+                parts.append(f"released {when} by {by}")
+            last_warm_at = row.get("last_warm_at")
+            if isinstance(last_warm_at, (int, float)) and math.isfinite(last_warm_at):
+                parts.append(f"cache {_fmt_duration(ts - last_warm_at)} ago")
+            else:
+                parts.append("cache never")
+            if row.get("program_note"):
+                parts.append(str(row["program_note"]))
+            lines.append("  " + " · ".join(parts))
     return "\n".join(lines)
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="oc.sh base_warm", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("install", help="Install and enable the oc-base-warm system timer.")
-    sub.add_parser("off", help="Disable the oc-base-warm system timer without altering warm_bases rows.")
+    sub.add_parser("install", help="Install and enable the oc-base-warm timer via the ONE unit registry.")
+    sub.add_parser("off", help="Disable the oc-base-warm timer without altering warm_bases rows.")
     add = sub.add_parser("arm", help="Explicitly retain one open Claude session in warm_bases.")
     add.add_argument("session")
     add.add_argument(
@@ -724,7 +795,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     remove = sub.add_parser("release", help="Durably release one Claude session until an explicit arm.")
     remove.add_argument("session")
-    st = sub.add_parser("status", help="Show retained bases and unretained count via Room (--all, --json).")
+    st = sub.add_parser("status", help="Show retained bases via Room (--all adds released/unretained rows, --json).")
     st.add_argument("--all", action="store_true", help="also list released and unretained warm_bases rows")
     st.add_argument("--json", action="store_true", help="emit structured JSON array")
     sub.add_parser("tick", help="Run one deterministic warm check via Room and Mail.send.")
@@ -735,7 +806,7 @@ def _build_parser() -> argparse.ArgumentParser:
 #   id=oc-base-warm@main,
 #   slice_labels=opc-host-store,opc-claude-seats,
 #   kind=ast,
-#   comment=CLI for oc.sh base_warm on engine.sqlite3: install/off manage the /etc/systemd/system oc-base-warm timer (no start deadline; warm_bases rows stay), arm/release write warm_bases with attested caller identity, status reads Room, and tick evaluates Room.warm_bases() union Claude Room.seat_holders(prefix='program:') and queues warm notices through Mail.send as job:oc-base-warm.,
+#   comment=CLI for oc.sh base_warm on engine.sqlite3: install/off manage oc-base-warm via X-12 unit registry (ExecStopPost=engine stopped, no start deadline; warm_bases rows stay), arm/release write warm_bases with attested caller identity, status reads bounded active horizons by default or all warm_bases rows with --all, and tick ensures WARM_SCHEMA v2 then evaluates Room.warm_bases(active_after=now) union Claude Room.seat_holders(prefix='program:') with sessions.context_at recency skip and queues warm notices through Mail.send as job:oc-base-warm.,
 # ]
 def main(
     argv: Sequence[str] | None = None,
@@ -745,15 +816,16 @@ def main(
     now: float | None = None,
     run=subprocess.run,
     unit_dir: Path | None = None,
+    registry_path: Path | None = None,
 ) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
         if args.command == "install":
-            install(enabled=True, run=run, unit_dir=unit_dir)
+            install(enabled=True, run=run, unit_dir=unit_dir, registry_path=registry_path)
             print("Native fork base timer enabled.")
         elif args.command == "off":
-            install(enabled=False, run=run, unit_dir=unit_dir)
+            install(enabled=False, run=run, unit_dir=unit_dir, registry_path=registry_path)
             print("Native fork base timer disabled.")
         elif args.command == "arm":
             row = arm(args.session, max_age=args.max_age, store=store, env=env, now=now)
@@ -762,7 +834,7 @@ def main(
             row = release(args.session, store=store, env=env, now=now)
             print(json.dumps(row, indent=2))
         elif args.command == "status":
-            rows = status(store=store, now=now)
+            rows = status(store=store, now=now, show_all=bool(args.all))
             if args.json:
                 print(json.dumps(rows, indent=2))
             else:
