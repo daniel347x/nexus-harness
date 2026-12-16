@@ -345,10 +345,22 @@ def _token() -> str | None:
     if tok:
         return tok.strip()
     explicit = os.environ.get("WORKFLOWY_BROKER_TOKEN_FILE")
+    unreadable: OSError | None = None
     for path in [explicit] if explicit else _token_candidates():
-        if path and os.path.exists(path):
+        if not path:
+            continue
+        try:
             with open(path, encoding="utf-8") as f:
                 return f.read().strip()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:  # an unreadable mount is not a missing token
+            unreadable = unreadable or exc
+    if unreadable is not None:
+        raise RuntimeError(
+            f"Workflowy MCP bearer token file unreadable ({unreadable}); "
+            "after a /mnt/c remount, restart the keeper: oc.sh engine restart"
+        ) from unreadable
     return None
 
 
