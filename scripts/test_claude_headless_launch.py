@@ -185,6 +185,7 @@ def test_build_launch_accepts_no_extra_argv_or_flags(tmp_path):
         "run_dir", "native_uuid", "cwd", "model", "effort", "system_prompt",
         "resume", "environ", "workflowy_url", "snapshot_source", "role", "fork_from", "account",
         "annual_credential", "verified_monthly", "generation", "write", "quick_worker_agents_sha256",
+        "sealed_writer", "output_tokens",
     ]
     assert parameters["run_dir"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
     assert parameters["run_dir"].default is inspect.Parameter.empty
