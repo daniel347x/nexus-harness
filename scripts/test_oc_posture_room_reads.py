@@ -636,15 +636,15 @@ def test_statements_program_reads_room_seat_and_session_with_requested_model():
         with store.write("state") as tx:
             tx.execute(
                 "INSERT INTO programs (id, kind, title, lifecycle, paused_until) VALUES (?, ?, ?, ?, ?)",
-                ("[ap:PROG1]", "full", "Program One", "open", None),
+                ("[ap:PROG01]", "full", "Program One", "open", None),
             )
             tx.execute(
                 "INSERT INTO programs (id, kind, title, lifecycle, paused_until) VALUES (?, ?, ?, ?, ?)",
-                ("[ap:PROG2]", "full", "Program Two", "open", "forever"),
+                ("[ap:PROG02]", "full", "Program Two", "open", "forever"),
             )
             tx.execute(
                 "INSERT INTO programs (id, kind, title, lifecycle, paused_until) VALUES (?, ?, ?, ?, ?)",
-                ("[ap:PROG3]", "quick", "Program Three", "open", None),
+                ("[ap:PROG03]", "quick", "Program Three", "open", None),
             )
             tx.execute(
                 """INSERT INTO sessions (
@@ -652,9 +652,9 @@ def test_statements_program_reads_room_seat_and_session_with_requested_model():
                     seat, holds_seat, covered_seq, close_on_done
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    "cc-cond-1", "claude", "[ap:PROG1]", "conductor",
+                    "cc-cond-1", "claude", "[ap:PROG01]", "conductor",
                     "anthropic/claude-opus-4-6", "anthropic/claude-opus-4-6", "conductor", "preferred:0",
-                    "program:[ap:PROG1]", 1, 0, 0,
+                    "program:[ap:PROG01]", 1, 0, 0,
                 ),
             )
             tx.execute(
@@ -663,9 +663,9 @@ def test_statements_program_reads_room_seat_and_session_with_requested_model():
                     seat, holds_seat, covered_seq, close_on_done
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    "cc-cond-2", "opencode", "[ap:PROG2]", "conductor",
+                    "cc-cond-2", "opencode", "[ap:PROG02]", "conductor",
                     None, "openai/gpt-5", "conductor", "acceptable:1",
-                    "program:[ap:PROG2]", 1, 0, 0,
+                    "program:[ap:PROG02]", 1, 0, 0,
                 ),
             )
             tx.execute(
@@ -675,23 +675,23 @@ def test_statements_program_reads_room_seat_and_session_with_requested_model():
             )
 
         alloc.create_queue_entry(
-            row={"queue_key": "[ap:PROG1]", "program": "[ap:PROG1]", "class": "critical", "care": "strict"},
+            row={"queue_key": "[ap:PROG01]", "program": "[ap:PROG01]", "class": "critical", "care": "strict"},
             caller="ses_primary",
             env={},
         )
         alloc.create_queue_entry(
-            row={"queue_key": "[ap:PROG2]", "program": "[ap:PROG2]", "class": "important", "care": "flexible"},
+            row={"queue_key": "[ap:PROG02]", "program": "[ap:PROG02]", "class": "important", "care": "flexible"},
             caller="ses_primary",
             env={},
         )
         alloc.create_queue_entry(
-            row={"queue_key": "[ap:PROG3]", "program": "[ap:PROG3]", "class": "background", "care": "open"},
+            row={"queue_key": "[ap:PROG03]", "program": "[ap:PROG03]", "class": "background", "care": "open"},
             caller="ses_primary",
             env={},
         )
 
         room = Room.over(store)
-        p1 = stmts._program("[ap:PROG1]", room=room)
+        p1 = stmts._program("[ap:PROG01]", room=room)
         assert p1["conductor_session"] == "cc-cond-1"
         assert p1["conductor_model"] == "anthropic/claude-opus-4-6"
         assert p1["conductor_request"] == {
@@ -702,7 +702,7 @@ def test_statements_program_reads_room_seat_and_session_with_requested_model():
         assert p1["conductor_request_basis"] == "our act's request"
 
         # Missing engine-reported model stays 'not known' while requested_* displays beside it (never substituted).
-        p2 = stmts._program("[ap:PROG2]", room=room)
+        p2 = stmts._program("[ap:PROG02]", room=room)
         assert p2["conductor_session"] == "cc-cond-2"
         assert p2["conductor_model"] == "not known"
         assert p2["conductor_request"] == {
@@ -711,7 +711,7 @@ def test_statements_program_reads_room_seat_and_session_with_requested_model():
             "requested_rung": "acceptable:1",
         }
 
-        p3 = stmts._program("[ap:PROG3]", room=room)
+        p3 = stmts._program("[ap:PROG03]", room=room)
         assert p3["seat_status"] == "no_holder"
         assert p3["conductor_session"] is None
         assert p3["conductor_model"] == "not known"
@@ -720,7 +720,7 @@ def test_statements_program_reads_room_seat_and_session_with_requested_model():
         # Full statements read touches zero Workflowy and produces 2-arg ladder block.
         payload = asyncio.run(stmts.read(room=room, now=1_797_300_000.0))
         assert payload["schema"] == "allocator-statements/1"
-        assert set(payload["programs"].keys()) == {"[ap:PROG1]", "[ap:PROG2]", "[ap:PROG3]"}
+        assert set(payload["programs"].keys()) == {"[ap:PROG01]", "[ap:PROG02]", "[ap:PROG03]"}
         assert "rules" not in payload["ladders"]["block"]
         assert "pools" not in payload["ladders"]["block"]
     finally:

@@ -44,6 +44,7 @@ def _neon_hash(email: str) -> str:
 
 def test_plan_labels_matches_active_neon_login_by_email_and_hex_hash(tmp_path: Path) -> None:
     """Enabled Neon account matching `antigravity.login_account` sets `labels['neon']` (email and 16-hex forms)."""
+    email_disabled = "disabled@example.invalid"
     email_personal = "personal@example.invalid"
     email_work = "Work.User@Example.Invalid"
     work_hash = _neon_hash(email_work)
@@ -51,14 +52,17 @@ def test_plan_labels_matches_active_neon_login_by_email_and_hex_hash(tmp_path: P
     reg = _write_registry(
         tmp_path / "subscriptions.json",
         [
-            {"provider": "neon", "label": "disabled-work", "enabled": False, "credentials": [{"kind": "local", "id": email_work}]},
-            {"provider": "neon", "label": "host", "enabled": True, "credentials": [{"kind": "local", "id": email_personal}]},
-            {"provider": "neon", "label": "unattributed", "enabled": True, "credentials": [{"kind": "local", "id": email_work}]},
+            {"provider": "neon", "label": "disabled-acct", "enabled": False, "credentials": [{"kind": "local", "id": email_disabled}]},
+            {"provider": "neon", "label": "host", "enabled": True, "credentials": [{"kind": "local", "id": None}]},
+            {"provider": "neon", "label": "unattributed", "enabled": True, "credentials": [{"kind": "local", "id": None}]},
             {"provider": "neon", "label": "no-id", "enabled": True, "credentials": [{"kind": "local", "id": None}]},
             {"provider": "neon", "label": "personal", "enabled": True, "credentials": [{"kind": "local", "id": email_personal}]},
             {"provider": "neon", "label": "work", "enabled": True, "credentials": [{"kind": "local", "id": work_hash}]},
         ],
     )
+
+    login_disabled = _write_neon_login(tmp_path / "login-disabled.json", {"id_token_email": email_disabled})
+    assert run_acc.plan_labels(str(reg), login_path=login_disabled) == {}
 
     login_personal = _write_neon_login(tmp_path / "login-personal.json", {"id_token_email": email_personal})
     assert run_acc.plan_labels(str(reg), login_path=login_personal) == {"neon": "personal"}
