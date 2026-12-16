@@ -205,10 +205,34 @@ def _aliases(db, registry, since, until):
 
 
 def inspect_db(db, *, since, until, registry_path: str | Path | None = None) -> dict[str, Any]:
-    """Run read-only coverage comparison against an already-open usage.sqlite connection; loud on error."""
+    """Run read-only coverage comparison against an already-open usage.sqlite connection; DB errors raise loudly."""
     import oc_subscriptions as subs
 
-    registry = subs.load(registry_path)
+    try:
+        registry = subs.load(registry_path)
+    except subs.RegistryError as error:
+        # Never turn a broken registry into an empty valid set; record an explicit gap so build alerts role:primary.
+        return {
+            "schema": "meter-check/1",
+            "since": since,
+            "until": until,
+            "calls": None,
+            "covered_calls": None,
+            "complete": False,
+            "gaps": [
+                {
+                    "key": "registry_unreadable",
+                    "kind": "registry_unreadable",
+                    "account": None,
+                    "provider": None,
+                    "model": None,
+                    "billing_account": None,
+                    "calls": 0,
+                    "priced_usd": 0,
+                    "reason": f"subscription coverage cannot be checked ({type(error).__name__})",
+                }
+            ],
+        }
     report = check_coverage(
         db,
         registry.accounts,

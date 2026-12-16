@@ -15,6 +15,7 @@ import memory.note_parts as note_parts_mod
 from engine import identity
 import engine.mark as mark_pkg
 from engine.mark import MarkMigrationPendingError, MarkStore, addresses, schema as mark_schema, store
+from engine.purge import schema as purge_schema
 from engine.state import StateRefused, schema as state_schema
 from engine.store import Store, StoreError
 
@@ -366,6 +367,8 @@ def test_no_migration_gate_or_backfill(tmp_path: Path):
     db_path = tmp_path / "fresh" / "engine.sqlite3"
     marks = MarkStore.open(db_path, create=True, clock=lambda: 1_800_000_000.0)
     try:
+        state_schema.ensure(marks._store)
+        purge_schema.ensure(marks._store)
         m = marks.set_mark(f"session:{_CC}", "star")
         assert m.subject == f"session:{_CC}" and m.version == 1
         tag = marks.put_tag_def("prio", name="Priority", color="amber")
