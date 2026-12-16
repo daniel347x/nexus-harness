@@ -96,7 +96,7 @@ def test_parse_ollama_rejects_booleans_nulls_partial_legacy_and_out_of_range(bad
 
 
 def test_ollama_missing_credential_and_http_error_are_explicit_and_uncached():
-    missing = ollama.ollama_usage(fetch=lambda *a: pytest.fail("no key"), credential_get=lambda route, timeout: [], now=NOW)
+    missing = ollama.ollama_usage(fetch=lambda *a: pytest.fail("no key"), credential_get=lambda route: [], now=NOW)
     assert missing["status"] == "auth_needed"
     assert "no credential saved" in "\n".join(ollama.render_ollama(missing))
 
