@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from engine.msg.worker import ROOM_ANSWER_CMD, pass_one
+from engine.msg.worker import ROOM_ANSWER_CMD, evaluate_wake, pass_one
 from engine.state import CoreExtensions, StateRefused
 from engine.state import messages as state_messages
 from engine.state import schema as state_schema
@@ -150,6 +150,225 @@ def _insert_msg(
 
 def _empty_exts() -> CoreExtensions:
     return CoreExtensions(hooks={}, store_modules={}, contexts={}, pieces=())
+
+
+@pytest.mark.parametrize("engine", ["claude", "antigravity"])
+@pytest.mark.parametrize("message_state", ["waiting", "passed"])
+@pytest.mark.parametrize("process_state", ["alive", "gone", "not known"])
+@pytest.mark.parametrize("kind", ["ring", "steer"])
+def test_covered_wake_process_liveness_before_and_after_pass(
+    tmp_path: Path, engine: str, message_state: str, process_state: str, kind: str,
+) -> None:
+    store = _open_store(tmp_path)
+    boot_path = tmp_path / "boot_id"
+    boot_path.write_text("boot-test-1", encoding="utf-8")
+    reads: list[tuple[Any, ...]] = []
+
+    def read_proc(pid: Any, pid_start: Any, boot_id: Any, *, boot_id_path: Path) -> str:
+        reads.append((pid, pid_start, boot_id, boot_id_path))
+        return process_state
+
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_session(tx, "worker", engine=engine)
+            mid = _insert_msg(tx, key="watched-input", to="worker")
+            if message_state == "passed":
+                tx.execute(
+                    "UPDATE messages SET state = 'passed', passed_to = 'worker', passed_seq = 1 WHERE id = ?",
+                    (mid,),
+                )
+            result = evaluate_wake(
+                tx, {"wake": f"covered:{mid}", "kind": kind}, now=1100.0,
+                read_proc=read_proc, boot_id_path=boot_path,
+            )
+        expected = (True, "gone" if kind == "ring" else None, "process gone")
+        assert result == (expected if process_state == "gone" else (False, None, None))
+        assert reads == [(5001, 7001, "boot-test-1", boot_path)]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("engine", ["claude", "antigravity", "opencode"])
+@pytest.mark.parametrize("message_state", ["waiting", "passed"])
+@pytest.mark.parametrize("kind", ["ring", "steer"])
+def test_covered_wake_close_is_due_even_before_pass(
+    tmp_path: Path, engine: str, message_state: str, kind: str,
+) -> None:
+    store = _open_store(tmp_path)
+
+    def no_process_read(*_args: Any, **_kwargs: Any) -> str:
+        raise AssertionError("A recorded close releases the wake without a process read")
+
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_session(tx, "worker", engine=engine, close_requested_at=1001.0)
+            mid = _insert_msg(tx, key="closed-input", to="worker")
+            if message_state == "passed":
+                tx.execute(
+                    "UPDATE messages SET state = 'passed', passed_to = 'worker', passed_seq = 1 WHERE id = ?",
+                    (mid,),
+                )
+            assert evaluate_wake(
+                tx, {"wake": f"covered:{mid}", "kind": kind}, now=1100.0, read_proc=no_process_read,
+            ) == (True, "closed" if kind == "ring" else None, None)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("terminal", ["covered", "returned", "closed", "gone"])
+@pytest.mark.parametrize("kind", ["ring", "steer"])
+def test_covered_wake_waits_for_newest_generation_carry(
+    tmp_path: Path, terminal: str, kind: str,
+) -> None:
+    store = _open_store(tmp_path)
+    boot_path = tmp_path / "boot_id"
+    boot_path.write_text("boot-test-1", encoding="utf-8")
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_session(tx, "worker")
+            m1 = _insert_msg(tx, key="generation-one-input", to="worker")
+            tx.execute(
+                """UPDATE messages SET state = 'passed', passed_to = 'worker',
+                   generation = 1, passed_seq = 1 WHERE id = ?""", (m1,),
+            )
+            carried, _ = state_messages.carry(tx, m1, now=1010.0)
+            c1 = int(carried["id"])
+            later = _insert_msg(tx, key="generation-two-steer", to="worker")
+            tx.execute(
+                """UPDATE messages SET state = 'passed', passed_to = 'worker',
+                   generation = 2, passed_seq = 2 WHERE id = ?""", (later,),
+            )
+            tx.execute("UPDATE sessions SET generation = 2, covered_seq = 2 WHERE id = 'worker'")
+
+            # Neither the old passed_seq nor the later steer's cover covers the waiting carry.
+            for watched in (m1, c1):
+                assert evaluate_wake(
+                    tx, {"wake": f"covered:{watched}", "kind": kind}, now=1100.0,
+                    read_proc=lambda *args, **kwargs: "alive", boot_id_path=boot_path,
+                ) == (False, None, None)
+
+            tx.execute(
+                """UPDATE messages SET state = 'passing', passed_to = 'worker',
+                   generation = 2 WHERE id = ?""", (c1,),
+            )
+            assert evaluate_wake(
+                tx, {"wake": f"covered:{m1}", "kind": kind}, now=1100.0,
+                read_proc=lambda *args, **kwargs: "alive", boot_id_path=boot_path,
+            ) == (False, None, None)
+            tx.execute("UPDATE messages SET state = 'passed', passed_seq = 3 WHERE id = ?", (c1,))
+            assert evaluate_wake(
+                tx, {"wake": f"covered:{m1}", "kind": kind}, now=1100.0,
+                read_proc=lambda *args, **kwargs: "alive", boot_id_path=boot_path,
+            ) == (False, None, None)
+            # Return to waiting for the non-coverage cases: close and gone are independent facts.
+            if terminal != "covered":
+                tx.execute(
+                    "UPDATE messages SET state = 'waiting', passed_to = NULL, passed_seq = NULL WHERE id = ?",
+                    (c1,),
+                )
+            if terminal == "covered":
+                tx.execute("UPDATE sessions SET covered_seq = 3, stop_kind = 'partial' WHERE id = 'worker'")
+            elif terminal == "returned":
+                tx.execute("UPDATE messages SET state = 'returned', returned_why = 'session_closed' WHERE id = ?", (c1,))
+            elif terminal == "closed":
+                tx.execute("UPDATE sessions SET close_requested_at = 1050.0 WHERE id = 'worker'")
+
+            label = "covered:partial" if terminal == "covered" else terminal
+            for watched in (m1, c1):
+                assert evaluate_wake(
+                    tx, {"wake": f"covered:{watched}", "kind": kind}, now=1100.0,
+                    read_proc=lambda *args, **kwargs: "gone" if terminal == "gone" else "alive",
+                    boot_id_path=boot_path,
+                ) == (True, label if kind == "ring" else None, "process gone" if terminal == "gone" else None)
+    finally:
+        store.close()
+
+
+def test_covered_wake_from_a_carry_selects_newest_row_of_its_root(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_session(tx, "worker", engine="opencode")
+            m1 = _insert_msg(tx, key="root-input", to="worker")
+            c1 = int(state_messages.carry(tx, m1, now=1010.0)[0]["id"])
+            c2 = int(state_messages.carry(tx, c1, now=1020.0)[0]["id"])
+            tx.execute("UPDATE messages SET state = 'returned', returned_why = 'session_closed' WHERE id IN (?, ?)", (m1, c1))
+            # An unrelated newer returned row must not be mistaken for this root's newest row.
+            unrelated = _insert_msg(tx, key="unrelated-input", to="worker")
+            tx.execute("UPDATE messages SET state = 'returned', returned_why = 'session_closed' WHERE id = ?", (unrelated,))
+            for watched in (m1, c1, c2):
+                assert evaluate_wake(
+                    tx, {"wake": f"covered:{watched}", "kind": "ring"}, now=1100.0,
+                ) == (False, None, None)
+            tx.execute("UPDATE messages SET state = 'returned', returned_why = 'session_closed' WHERE id = ?", (c2,))
+            for watched in (m1, c1, c2):
+                assert evaluate_wake(
+                    tx, {"wake": f"covered:{watched}", "kind": "ring"}, now=1100.0,
+                ) == (True, "returned", None)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("seat", ["role:inbox", "program:[ap:WAKE]"])
+def test_covered_wake_resolves_current_seat_holder_and_prefers_passed_to(tmp_path: Path, seat: str) -> None:
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_program(tx, "[ap:WAKE]")
+            _seed_session(tx, "retired", engine="opencode", seat=seat, seat_number=1,
+                          holds_seat=0, close_requested_at=1001.0)
+            _seed_session(tx, "current", engine="opencode", seat=seat, seat_number=2, holds_seat=1)
+            mid = _insert_msg(tx, key="seat-input", to=seat)
+            wake = {"wake": f"covered:{mid}", "kind": "ring"}
+            assert evaluate_wake(tx, wake, now=1100.0) == (False, None, None)
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'retired', passed_seq = 1 WHERE id = ?", (mid,))
+            assert evaluate_wake(tx, wake, now=1100.0) == (True, "closed", None)
+            tx.execute("UPDATE messages SET state = 'waiting', passed_to = NULL, passed_seq = NULL WHERE id = ?", (mid,))
+            tx.execute("UPDATE sessions SET close_requested_at = 1002.0 WHERE id = 'current'")
+            assert evaluate_wake(tx, wake, now=1100.0) == (True, "closed", None)
+    finally:
+        store.close()
+
+
+def test_covered_wake_uses_private_i9_boot_path_and_preserves_reboot_detail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from engine.state import process
+
+    store = _open_store(tmp_path)
+    boot_path = tmp_path / "boot_id"
+    proc_root = tmp_path / "proc"
+    proc_root.mkdir()
+    monkeypatch.setattr(process, "PROC", proc_root)
+    boot_path.write_text("boot-test-2", encoding="utf-8")
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_session(tx, "worker")
+            mid = _insert_msg(tx, key="reboot-input", to="worker")
+            wake = {"wake": f"covered:{mid}", "kind": "ring"}
+            assert evaluate_wake(tx, wake, now=1100.0, boot_id_path=boot_path) == (True, "gone", "host rebooted")
+            boot_path.write_text("boot-test-1", encoding="utf-8")
+            assert evaluate_wake(tx, wake, now=1100.0, boot_id_path=boot_path) == (True, "gone", "process gone")
+            boot_path.unlink()
+            assert evaluate_wake(tx, wake, now=1100.0, boot_id_path=boot_path) == (False, None, None)
+    finally:
+        store.close()
+
+
+def test_covered_wake_missing_message_or_session_holds(tmp_path: Path) -> None:
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            assert evaluate_wake(tx, {"wake": "covered:999", "kind": "ring"}, now=1100.0) == (False, None, None)
+            _seed_session(tx, "cc-mgr", role="manager")
+            mid = _insert_msg(tx, key="missing-holder", to="role:inbox")
+            assert evaluate_wake(tx, {"wake": f"covered:{mid}", "kind": "ring"}, now=1100.0) == (False, None, None)
+    finally:
+        store.close()
 
 
 def test_claim_rechecks_predicates(tmp_path: Path) -> None:
