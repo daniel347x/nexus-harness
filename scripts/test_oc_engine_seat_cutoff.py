@@ -430,7 +430,15 @@ def test_seat_cutoff_default_stop_delegates_to_shared_oc_seat_stop_with_tx_gener
         class _FakeHost:
             def call(self, verb: str, **params: Any) -> dict[str, Any]:
                 host_calls.append((verb, dict(params), store._tx is None))
-                return {"ok": True}
+                return {
+                    "status": "already_absent",
+                    "code": None,
+                    "reason": "close",
+                    "pids": [],
+                    "scope": "identity_carrying_only",
+                    "detail": "already_absent (test fixture)",
+                    "unknown_proc_entries": [],
+                }
 
         monkeypatch.setattr(oc_backend, "connect", lambda **_kw: _FakeHost())
 

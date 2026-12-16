@@ -96,11 +96,13 @@ def _seed_program_and_conductor(
     store = Store.memory()
     schema.ensure(store)
     from engine.login import schema as login_schema
+    from engine.operations import schema as operations_schema
     from engine.purge import schema as purge_schema
     from engine.supervision import schema as supervision_schema
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
     login_schema.ensure(store)
+    operations_schema.ensure(store)
     binding_sha = hashlib.sha256(outgoing_binding.encode("utf-8")).hexdigest() if outgoing_binding else None
     gen = 1 if outgoing_engine != "opencode" else None
     boot_id = "boot-out" if outgoing_engine != "opencode" else None
@@ -226,10 +228,16 @@ class _FakeHost:
                 "generation": self.generation,
                 "route_supported": self.route_supported,
             }
-        if method == "close_session":
-            return {"stopped": True, "session_id": params.get("session_id"), "generation": params.get("generation")}
-        if method == "antigravity" and params.get("operation") == "close":
-            return {"stopped": True, "session_id": params.get("session_id"), "generation": params.get("generation")}
+        if method == "close_session" or (method == "antigravity" and params.get("operation") == "close"):
+            return {
+                "status": "already_absent",
+                "code": None,
+                "reason": "close",
+                "pids": [],
+                "scope": "identity_carrying_only",
+                "detail": "already_absent (test fixture)",
+                "unknown_proc_entries": [],
+            }
         raise AssertionError(f"unexpected host method {method!r}")
 
 

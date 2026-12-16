@@ -48,15 +48,17 @@ _CATALOG: dict[str, Any] = {
 }
 
 
-def _open_store() -> Store:
-    store = Store.memory()
+def _open_store(path: Path | None = None) -> Store:
+    store = Store.memory() if path is None else Store.open(path, create=True)
     schema.ensure(store)
     from engine.login import schema as login_schema
+    from engine.operations import schema as operations_schema
     from engine.purge import schema as purge_schema
     from engine.supervision import schema as supervision_schema
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
     login_schema.ensure(store)
+    operations_schema.ensure(store)
     return store
 
 
@@ -739,8 +741,8 @@ def test_number_refused_when_seat_has_one():
         store.close()
 
 
-def test_stop_waits_on_passing_then_covers():
-    store = _open_store()
+def test_stop_waits_on_passing_then_covers(tmp_path):
+    store = _open_store(tmp_path / "engine.sqlite3")
     try:
         with store.write("state") as tx:
             _seed_session(tx, "ses_w1", role="worker")
@@ -2783,7 +2785,7 @@ def test_host_output_commit_two_case_fence_and_post_drain_run_scope_clear(tmp_pa
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
 
-    store = _open_store()
+    store = _open_store(tmp_path / "engine.sqlite3")
     try:
         with store.write("state") as tx:
             _seed_session(tx, "ses_sender", role="worker")
