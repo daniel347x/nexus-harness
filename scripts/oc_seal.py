@@ -412,9 +412,12 @@ def stop_session_engine(
         if not 200 <= status < 300:
             raise RuntimeError(f"OpenCode engine stop failed for {session_id} (HTTP {status}): {body}")
         return
-    from claude_headless import host
+    if engine in ("claude", "antigravity"):
+        import oc_seat
 
-    host.stop_session(session_id, generation)
+        oc_seat._stop_session_engine(engine, session_id, generation)
+        return
+    raise RuntimeError(f"cannot stop closed session {session_id}: unknown engine {engine!r}")
 
 
 def stop_cohort(
