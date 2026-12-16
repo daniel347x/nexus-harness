@@ -439,7 +439,6 @@ def test_f1_claude_bound_profile_usage_and_room_login_selection(tmp_path):
         },
         expected_version=0,
         store=store,
-        selected_by="session:test",
         registry_file=reg_path,
         auth_reader=lambda cfg: claude_accounts.auth_status(cfg, runner=runner),
         profile_reader=lambda cfg: claude_accounts.read_provider_profile(cfg, fetch=fetch_ok),

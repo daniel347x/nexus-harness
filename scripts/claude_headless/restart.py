@@ -292,16 +292,6 @@ def _compact_host_store(
         os.close(host_lock_fd)
 
 
-def _default_selected_by() -> str:
-    """Return the I-3 caller session identity when uniquely set, else 'claude-restart'."""
-    from engine.identity import IdentityRefused, session_identity
-
-    try:
-        return session_identity()
-    except IdentityRefused:
-        return "claude-restart"
-
-
 def _read_current_selection(eng_store: Any) -> tuple[str | None, int]:
     """Read current Claude login_selection once via Room; return ``(label_or_None, expected_version)``."""
     _login_schema.ensure(eng_store)
@@ -381,7 +371,6 @@ def run_restart(
     expected_active: str | None = None,
     engine_store: Any = None,
     engine_db_path: str | os.PathLike[str] | None = None,
-    selected_by: str | None = None,
     registry_file: str | os.PathLike[str] | None = None,
     auth_reader: Callable[..., dict[str, Any]] | None = None,
     profile_reader: Callable[..., dict[str, Any]] | None = None,
@@ -412,8 +401,6 @@ def run_restart(
             raise ValueError(f"invalid_argument: account_target must be a valid account label, got {account_target!r}")
         if expected_active is not None and not _accounts.valid_label(expected_active):
             raise ValueError(f"invalid_argument: expected_active must be a valid account label, got {expected_active!r}")
-        if selected_by is not None and (not isinstance(selected_by, str) or not selected_by.strip()):
-            raise ValueError("invalid_argument: selected_by must be a non-empty string when provided")
 
     from .host import SOCKET_PATH, STATE_ROOT
 
@@ -575,13 +562,11 @@ def run_restart(
             if kind == "account":
                 assert resolved_target is not None
                 assert expected_version is not None
-                eff_selected_by = selected_by.strip() if isinstance(selected_by, str) else _default_selected_by()
                 try:
                     commit_result = _accounts.commit_selection(
                         resolved_target,
                         expected_version,
                         store=eng_store,
-                        selected_by=eff_selected_by,
                         registry_file=registry_file,
                         auth_reader=auth_reader,
                         profile_reader=profile_reader,

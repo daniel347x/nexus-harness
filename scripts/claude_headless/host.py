@@ -2939,7 +2939,7 @@ class Host:
         from engine.room import Room
         from . import accounts
 
-        selected_by = self._attest_use_account_caller(
+        self._attest_use_account_caller(
             peer_sock=peer_sock,
             caller=caller,
             env=env,
@@ -2968,7 +2968,6 @@ class Host:
                     target,
                     eff_expected,
                     store=self.engine_store,
-                    selected_by=selected_by,
                     registry_file=registry_file,
                     auth_reader=auth_reader,
                     profile_reader=profile_reader,

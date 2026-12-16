@@ -299,7 +299,7 @@ def _commit_default(label):
     expected_version = int(raw_version) if type(raw_version) is int and raw_version >= 0 else 0
     store = Store.open()
     try:
-        committed = commit(account, expected_version, store=store, selected_by='app:oc-manager-app')
+        committed = commit(account, expected_version, store=store)
     except StateRefused as error:
         raise AccountError(409, error.code, str(error)) from None
     finally:
@@ -370,7 +370,7 @@ class AccountSwitch:
     #   id=opc-pane@AccountSwitch.use,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=One default-only selection through Unit 3's sole F1 selector writer (claude_headless.accounts.commit_selection via Store.write('login')), passing expected_version from Room.login_selection() and selected_by='app:oc-manager-app'; running generations keep their login and no restart is requested.,
+    #   comment=One default-only selection through Unit 3's sole F1 selector writer (claude_headless.accounts.commit_selection via Store.write('login')), passing expected_version from Room.login_selection() with no actor column; running generations keep their login and no restart is requested.,
     # ]
     def use(self, label):
         """Choose the new-work default through the one core act; no restart follows."""

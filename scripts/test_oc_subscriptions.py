@@ -183,8 +183,8 @@ def test_status_reads_claude_room_selection_and_neon_login_plus_gate_read_only(t
     neon_gate_schema.ensure(store)
     with store.write("login") as tx:
         tx.execute(
-            "INSERT INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at, selected_by) "
-            "VALUES ('claude', 'home', 'default', 'dan@example.com', 'acc/org', 2, '2026-12-15T00:00:00Z', 'cc-1')"
+            "INSERT INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at) "
+            "VALUES ('claude', 'home', 'default', 'dan@example.com', 'acc/org', 2, '2026-12-15T00:00:00Z')"
         )
     with store.write("neon_gate") as tx:
         tx.execute(

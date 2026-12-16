@@ -5933,7 +5933,7 @@ class Room:
     def login_selection(self, *, tx: Any = None) -> dict[str, Any]:
         """Read the singleton `login_selection` row for Claude (`None` if not yet recorded)."""
         rows = self._sql_read(
-            "SELECT engine, label, config_dir, identity, scope, version, selected_at, selected_by "
+            "SELECT engine, label, config_dir, identity, scope, version, selected_at "
             "FROM login_selection WHERE engine = 'claude'",
             (),
             tx=tx,
@@ -5970,7 +5970,7 @@ class Room:
     def login_signins(self, *, tx: Any = None) -> dict[str, Any]:
         """Read all interactive sign-in rows from `login_signins` ordered by label."""
         rows = self._sql_read(
-            "SELECT label, signed_in_at, signed_in_by FROM login_signins ORDER BY label ASC",
+            "SELECT label, signed_in_at FROM login_signins ORDER BY label ASC",
             (),
             tx=tx,
         )

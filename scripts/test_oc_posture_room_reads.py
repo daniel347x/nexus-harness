@@ -1000,8 +1000,8 @@ def test_wo12_live_claude_readings_selected_logins_and_replay(tmp_path, monkeypa
     login_schema.ensure(store)
     with store.write("login") as tx:
         tx.execute(
-            "INSERT INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at, selected_by) "
-            "VALUES ('claude', 'home', ?, ?, 'acc-1/org-1', 1, '2026-12-16T00:00:00Z', 'cc-mgr')",
+            "INSERT INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at) "
+            "VALUES ('claude', 'home', ?, ?, 'acc-1/org-1', 1, '2026-12-16T00:00:00Z')",
             (str(claude_dir), home_ident),
         )
 

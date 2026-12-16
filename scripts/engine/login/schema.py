@@ -22,13 +22,11 @@ LOGIN_SCHEMA: tuple[tuple[str, ...], ...] = (
             identity TEXT NOT NULL CHECK (length(trim(identity)) > 0),
             scope TEXT NOT NULL CHECK (length(trim(scope)) > 0),
             version INTEGER NOT NULL CHECK (version >= 1),
-            selected_at TEXT NOT NULL CHECK (length(trim(selected_at)) > 0),
-            selected_by TEXT NOT NULL CHECK (length(trim(selected_by)) > 0)
+            selected_at TEXT NOT NULL CHECK (length(trim(selected_at)) > 0)
         )""",
         """CREATE TABLE IF NOT EXISTS login_signins (
             label TEXT PRIMARY KEY CHECK (length(trim(label)) > 0),
-            signed_in_at TEXT NOT NULL CHECK (length(trim(signed_in_at)) > 0),
-            signed_in_by TEXT NOT NULL CHECK (length(trim(signed_in_by)) > 0)
+            signed_in_at TEXT NOT NULL CHECK (length(trim(signed_in_at)) > 0)
         )""",
         """CREATE TABLE IF NOT EXISTS login_watch_registry (
             id INTEGER PRIMARY KEY CHECK (id = 1),
