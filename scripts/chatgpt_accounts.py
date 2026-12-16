@@ -1,52 +1,53 @@
 #!/usr/bin/env python3
-"""chatgpt_accounts.py — the small file registry behind `oc.sh usage --provider chatgpt`.
+"""chatgpt_accounts.py — fixed-path ChatGPT account registry and R11 login evidence.
 
-Each label is one native Codex/ChatGPT enrolment, bound to the saved OpenCode credential that selects it:
+Each label in ``~/.config/opencode-companion/chatgpt-accounts.json`` maps one native Codex login
+folder (``codex_home``) to its saved OpenCode credential ID (``opencode_credential_id``):
 
-    ~/.config/opencode-companion/chatgpt-accounts.json
     {
       "personal": {"codex_home": "/home/dan/.codex",      "opencode_credential_id": "cred_…"},
       "work":     {"codex_home": "/home/dan/.codex-work", "opencode_credential_id": "cred_…"}
     }
 
-`codex_home` is the directory Codex sees as CODEX_HOME, so that account's login is `<codex_home>/auth.json` and its
-refresh lock/journal/backup/recovery stay beside it. The usage cache is likewise per label
-($XDG_STATE_HOME/opencode-companion/chatgpt-usage-<label hash>.json), so two accounts never show each other's stale reading.
-`opencode_credential_id` is the exact saved credential ID that `oc.sh chatgpt_accounts use LABEL` activates; it is optional
-(an entry without it can be read, but its active-account match stays unknown).
-
-The live active account is READ from OpenCode's public GET /api/integration list, never assumed: an integration's
-connections are already in the order its own CLI treats as authoritative — the CLI labels the FIRST credential
-connection "(active)" (credential.ts orders asc(active, time, id); integration.ts reverses that list). Only the
-secret-free public record is read; /api/credential (which returns secrets) is never called. The registry is a
-configured binding of label to credential ID, not a cryptographic proof that the provider identity matches it.
+Three facts are kept strictly separate:
+1. Live OpenCode active selection from public ``GET /api/integration`` at the act (never ``/api/credential``).
+2. Codex credential auth/quota (bound only to ``<codex_home>/auth.json``; never proves OpenCode inference usability).
+3. R11 ``proxy_exchanges`` rows read directly via ``Room.proxy_exchanges_by_account`` (what was sent and what the
+   upstream answered; never billed attribution, inference completion, or present login readiness).
 """
 from __future__ import annotations
 
-import hashlib
+import inspect
 import json
 import os
 import sqlite3
-import time
-from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from model_catalog import chatgpt_public_models
-from usage_db_login import BUILD_KEY, FAILURE_CATEGORIES, UNSCOPED_AUTH_CATEGORY
-
-REGISTRY_ENV = "OC_CHATGPT_ACCOUNTS"    # tests (and a private registry elsewhere) point this at another file
 INTEGRATION_ROUTE = "/api/integration"  # public, secret-free: Integration.Info[] with connections
 OPENAI_INTEGRATION_ID = "openai"
 FIELDS = ("codex_home", "opencode_credential_id")
+CODEX_QUOTA_NOTE = (
+    "Codex credential auth/quota (`oc.sh usage --provider chatgpt`) is bound to that Codex home's "
+    "own credential only and never proves OpenCode loaded the paired OpenCode credential or can "
+    "run inference on it."
+)
+EVIDENCE_NOTE = (
+    "R11 proxy_exchanges rows record what the proxy sent and what the upstream answered; "
+    "never which account was billed, that inference completed, or that a saved login is ready now."
+)
 
 Get = Callable[..., Any]
 
 
 class RegistryError(RuntimeError):
-    """The registry is absent where an account was asked for, or malformed; never guessed around."""
+    """The registry is absent or malformed; never guessed around."""
+
+    def __init__(self, message: str, *, code: str = "invalid_registry", public_detail: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.public_detail = public_detail or code
 
 
 @dataclass(frozen=True)
@@ -59,26 +60,9 @@ class Account:
     def auth_path(self) -> Path:
         return self.codex_home / "auth.json"
 
-    @property
-    def cache_path(self) -> Path:
-        # Labels are display names, not paths: spaces/Unicode/long native names need no artificial cap.
-        key = hashlib.sha256(self.label.encode()).hexdigest()[:16]
-        return state_dir() / f"chatgpt-usage-{key}.json"
-
-    @property
-    def cache_tag(self) -> str:
-        """Identity of the whole binding; changing its home OR native credential rejects old quota."""
-        return hashlib.sha256(f"{self.label}\0{os.path.realpath(self.codex_home)}\0{self.credential_id or ''}".encode()).hexdigest()[:16]
-
-
-def state_dir() -> Path:
-    return Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state")) / "opencode-companion"
-
 
 def registry_path() -> Path:
-    override = os.environ.get(REGISTRY_ENV)
-    return (Path(override).expanduser() if override
-            else Path.home() / ".config/opencode-companion/chatgpt-accounts.json")
+    return Path.home() / ".config/opencode-companion/chatgpt-accounts.json"
 
 
 def _where(path: str | Path | None) -> Path:
@@ -87,78 +71,125 @@ def _where(path: str | Path | None) -> Path:
 
 def _home(value: Any, label: str, path: Path) -> Path:
     if not isinstance(value, str) or not value.strip():
-        raise RegistryError(f"the ChatGPT account {label} in {path} has no usable codex_home")
+        raise RegistryError(
+            f"the ChatGPT account {label} in {path} has no usable codex_home",
+            code="invalid_codex_home",
+            public_detail="ChatGPT account entry has no usable codex_home",
+        )
     expanded = Path(value.strip()).expanduser()
     if not expanded.is_absolute():
-        raise RegistryError(f"the ChatGPT account {label} in {path} has a relative codex_home {value!r}; "
-                            "use an absolute path")
+        raise RegistryError(
+            f"the ChatGPT account {label} in {path} has a relative codex_home {value!r}; "
+            "use an absolute path",
+            code="relative_codex_home",
+            public_detail="ChatGPT account entry has a relative codex_home; use an absolute path",
+        )
     home = Path(os.path.abspath(expanded))
     if home.exists() and not home.is_dir():
-        raise RegistryError(f"the ChatGPT account {label} in {path} has codex_home {home}, which is not a directory")
+        raise RegistryError(
+            f"the ChatGPT account {label} in {path} has codex_home {home}, which is not a directory",
+            code="codex_home_not_directory",
+            public_detail="ChatGPT account entry codex_home is not a directory",
+        )
     return home
 
 
 # @beacon[
 #   id=chatgpt-accounts@load_registry,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Reads the label → {codex_home, opencode_credential_id} registry: absolute distinct native login homes and unambiguous credential IDs; labels are display names with hash-keyed caches, not restricted filenames. A missing file is None (legacy default), malformed bindings are explicit errors, never another account.,
+#   comment=Reads the fixed-path ~/.config/opencode-companion/chatgpt-accounts.json (or explicit test path) label -> {codex_home, opencode_credential_id} registry; missing or malformed files raise RegistryError loudly with zero env override and zero legacy default.,
 # ]
-def load_registry(path=None) -> dict[str, Account] | None:
-    """The named accounts, or None when the file does not exist. Raises RegistryError for malformed content."""
-    path = _where(path)
+def load_registry(path: str | Path | None = None) -> dict[str, Account]:
+    """Read configured ChatGPT accounts from the fixed registry path (or explicit test path).
+
+    Raises RegistryError when the file is missing, unreadable, or malformed; never returns a legacy default.
+    """
+    where = _where(path)
     try:
-        text = path.read_text(encoding="utf-8")
+        text = where.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return None
+        raise RegistryError(
+            f"no ChatGPT account registry at {where}; create it with one entry per native Codex "
+            "login (label → codex_home and opencode_credential_id)",
+            code="missing_registry",
+            public_detail="no ChatGPT account registry configured",
+        ) from None
+    except UnicodeDecodeError:
+        raise RegistryError(
+            f"the ChatGPT account registry {where} is not valid UTF-8",
+            code="invalid_utf8",
+            public_detail="ChatGPT account registry is not valid UTF-8",
+        ) from None
     except OSError as exc:
-        raise RegistryError(f"cannot read the ChatGPT account registry {path} ({type(exc).__name__})") from None
+        raise RegistryError(
+            f"cannot read the ChatGPT account registry {where} ({type(exc).__name__})",
+            code="registry_unreadable",
+            public_detail=f"ChatGPT account registry unreadable ({type(exc).__name__})",
+        ) from None
     try:
         raw = json.loads(text)
     except (TypeError, ValueError):
-        raise RegistryError(f"the ChatGPT account registry {path} is not valid JSON") from None
+        raise RegistryError(
+            f"the ChatGPT account registry {where} is not valid JSON",
+            code="invalid_json",
+            public_detail="ChatGPT account registry is not valid JSON",
+        ) from None
     if not isinstance(raw, dict):
-        raise RegistryError(f"the ChatGPT account registry {path} must be a JSON object mapping account label to "
-                            "its {codex_home, opencode_credential_id} record")
+        raise RegistryError(
+            f"the ChatGPT account registry {where} must be a JSON object mapping account label to "
+            "its {codex_home, opencode_credential_id} record",
+            code="invalid_registry_shape",
+            public_detail="ChatGPT account registry must be a JSON object",
+        )
     accounts: dict[str, Account] = {}
     homes: dict[str, str] = {}
     credentials: dict[str, str] = {}
     for label, entry in raw.items():
         if not isinstance(label, str) or not label.strip():
-            raise RegistryError(f"empty ChatGPT account label in {path}")
+            raise RegistryError(f"empty ChatGPT account label in {where}")
         if not isinstance(entry, dict):
-            raise RegistryError(f"the ChatGPT account {label} in {path} must be a JSON object")
+            raise RegistryError(f"the ChatGPT account {label} in {where} must be a JSON object")
         extra = sorted(set(entry) - set(FIELDS))
         if extra:
-            raise RegistryError(f"the ChatGPT account {label} in {path} has unknown field(s) "
-                                f"{', '.join(extra)}; allowed: {', '.join(FIELDS)}")
+            raise RegistryError(
+                f"the ChatGPT account {label} in {where} has unknown field(s) "
+                f"{', '.join(extra)}; allowed: {', '.join(FIELDS)}"
+            )
         if "codex_home" not in entry:
-            raise RegistryError(f"the ChatGPT account {label} in {path} has no codex_home")
-        home = _home(entry["codex_home"], label, path)
+            raise RegistryError(f"the ChatGPT account {label} in {where} has no codex_home")
+        home = _home(entry["codex_home"], label, where)
         real = os.path.realpath(home)
         if real in homes:
-            raise RegistryError(f"ChatGPT accounts {homes[real]} and {label} share codex_home {home}; each account "
-                                "needs its own login folder, refresh state and cache")
+            raise RegistryError(
+                f"ChatGPT accounts {homes[real]} and {label} share codex_home {home}; each account "
+                "needs its own login folder"
+            )
         homes[real] = label
         credential = entry.get("opencode_credential_id")
         if credential is not None:
             if not isinstance(credential, str) or not credential.strip():
-                raise RegistryError(f"the ChatGPT account {label} in {path} has an empty opencode_credential_id")
+                raise RegistryError(f"the ChatGPT account {label} in {where} has an empty opencode_credential_id")
             credential = credential.strip()
             if credential in credentials:
-                raise RegistryError(f"ChatGPT accounts {credentials[credential]} and {label} share OpenCode "
-                                    f"credential {credential}; one saved credential is one account")
+                raise RegistryError(
+                    f"ChatGPT accounts {credentials[credential]} and {label} share OpenCode "
+                    f"credential {credential}; one saved credential is one account"
+                )
             credentials[credential] = label
         accounts[label] = Account(label=label, codex_home=home, credential_id=credential)
     return accounts
 
 
-def lookup_account(registry: dict[str, Account] | None, label: str, path=None) -> Account:
+def lookup_account(registry: dict[str, Account] | None, label: str, path: str | Path | None = None) -> Account:
     """The configured account for `label`; an absent registry or unknown label is a clear RegistryError."""
     where = _where(path)
     if registry is None:
-        raise RegistryError(f"no ChatGPT account registry at {where}; create it with one entry per native Codex "
-                            "login (label → codex_home and opencode_credential_id)")
+        raise RegistryError(
+            f"no ChatGPT account registry at {where}; create it with one entry per native Codex "
+            "login (label → codex_home and opencode_credential_id)",
+            code="missing_registry",
+        )
     account = registry.get(label)
     if account is None:
         known = ", ".join(registry) or "none"
@@ -166,233 +197,402 @@ def lookup_account(registry: dict[str, Account] | None, label: str, path=None) -
     return account
 
 
-def account_for_label(label: str, path=None) -> Account:
+def account_for_label(label: str, path: str | Path | None = None) -> Account:
     return lookup_account(load_registry(path), label, path)
 
 
 def _unknown(detail: str) -> dict[str, Any]:
-    return {"known": False, "credential_id": None, "credential_label": None, "detail": detail}
+    return {
+        "known": False,
+        "status": "not_known",
+        "credential_id": None,
+        "credential_label": None,
+        "detail": detail,
+    }
 
 
 def _error_name(error: BaseException) -> str:
     status = getattr(error, "status", None)
-    return f"HTTP {status}" if isinstance(status, int) and not isinstance(status, bool) else type(error).__name__
+    if isinstance(status, int) and not isinstance(status, bool):
+        return f"HTTP {status}"
+    code = getattr(error, "code", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        return f"HTTP {code}"
+    return type(error).__name__
 
 
-def _public_integrations(path: str, timeout: int = 10) -> Any:
+def _public_integrations(path: str, timeout: int | None = None) -> Any:
     import oc_client  # lazy: listing/rendering needs no OpenCode client
+
+    if timeout is None:
+        return oc_client.oc_get(path)
     return oc_client.oc_get(path, timeout=timeout)
+
+
+def _call_get(get: Get | None, route: str) -> Any:
+    reader = get or _public_integrations
+    if get is None:
+        return reader(route)
+    try:
+        sig = inspect.signature(reader)
+        params = list(sig.parameters.values())
+        accepts_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+        has_timeout = "timeout" in sig.parameters
+        required_pos = [
+            p for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+            and p.default is inspect.Parameter.empty
+        ]
+        if has_timeout:
+            return reader(route, timeout=None)
+        if len(required_pos) >= 2:
+            return reader(route, None)
+        if accepts_varargs or accepts_varkw:
+            return reader(route)
+    except (TypeError, ValueError):
+        pass
+    return reader(route)
 
 
 # @beacon[
 #   id=chatgpt-accounts@opencode_active,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Projects the active saved OpenAI connection from the shared public native inventory; index zero is authoritative and unreadable or environment active remains UNKNOWN. No secret credential-list call or service start.,
+#   comment=Projects the active saved OpenAI connection from the shared public GET /api/integration inventory; index zero is authoritative and unreadable or environment-key active returns status='not_known' naming the failure. Never calls /api/credential.,
 # ]
-def opencode_active(get: Get | None = None, timeout: int = 10) -> dict[str, Any]:
-    """{known, credential_id, credential_label, detail} for OpenCode's active OpenAI account.
-
-    The integration list is the CLI's own public account source. A failed/slow server, a missing integration or an
-    environment-key connection makes `known` false; nothing here ever falls back to another account or raises. No
-    `location[directory]` query is sent: the credential store is global and the server's own location is the shared
-    view (its `openai` integration comes from the built-in provider plugin); a location failure is UNKNOWN, not a
-    guess. Only type/id/label of a credential connection are read — never /api/credential, whose payload has secrets.
-    """
-    return native_inventory(get, timeout)["active"]
+def opencode_active(get: Get | None = None) -> dict[str, Any]:
+    """{known, status, credential_id, credential_label, detail} for OpenCode's active OpenAI account."""
+    return native_inventory(get)["active"]
 
 
 # @beacon[
 #   id=chatgpt-accounts@native_inventory,
-#   slice_labels=opc-basic,opc-pane,
+#   slice_labels=opc-basic,opc-pane,opc-provider-billing,
 #   kind=ast,
-#   comment=Lists only public saved OpenAI IDs labels and methods independently of Codex enrollment; preserves native index-zero active semantics and discards all extra fields before publication. Never reads credential values.,
+#   comment=Lists public saved OpenAI credential IDs, labels, and methods from GET /api/integration; preserves index-zero active semantics, strips secret fields, and returns explicit status='not_known' naming error types on failure without swallows.,
 # ]
-def native_inventory(get: Get | None = None, timeout: int = 10) -> dict[str, Any]:
-    """Secret-free native selection truth, independent of optional quota configuration."""
-    def failed(detail):
-        return {"available": False, "accounts": [], "active": _unknown(detail), "error": detail}
+def native_inventory(get: Get | None = None) -> dict[str, Any]:
+    """Secret-free native selection truth from GET /api/integration, returning explicit not_known on failure."""
+    def failed(detail: str) -> dict[str, Any]:
+        return {
+            "available": False,
+            "status": "not_known",
+            "accounts": [],
+            "active": _unknown(detail),
+            "error": detail,
+        }
 
     try:
-        integrations = (get or _public_integrations)(INTEGRATION_ROUTE, timeout=timeout)
-    except Exception as exc:  # noqa: BLE001 - any failure to read the public list is UNKNOWN, never a guess
-        return failed(f"OpenCode unavailable ({_error_name(exc)})")
+        integrations = _call_get(get, INTEGRATION_ROUTE)
+    except Exception as exc:  # noqa: BLE001 - report explicit not_known naming error type without leaking secrets
+        return failed(f"not_known: OpenCode /api/integration read failed ({_error_name(exc)})")
     if not isinstance(integrations, list):
-        return failed("OpenCode returned an unexpected integration list")
-    integration = next((item for item in integrations
-                        if isinstance(item, dict) and item.get("id") == OPENAI_INTEGRATION_ID), None)
+        return failed("not_known: OpenCode returned an unexpected integration list")
+    integration = next(
+        (item for item in integrations if isinstance(item, dict) and item.get("id") == OPENAI_INTEGRATION_ID),
+        None,
+    )
     if integration is None:
-        return failed("OpenCode lists no openai integration")
+        return failed("not_known: OpenCode lists no openai integration")
     connections = integration.get("connections")
     if not isinstance(connections, list) or not connections:
-        return {"available": True, "accounts": [], "active": _unknown("OpenCode lists no OpenAI connection"), "error": None}
+        return {
+            "available": True,
+            "status": "not_known",
+            "accounts": [],
+            "active": _unknown("not_known: OpenCode lists no OpenAI connection"),
+            "error": None,
+        }
     rows, seen = [], set()
     for item in connections:
-        if (isinstance(item, dict) and item.get('type') == 'credential'
-                and isinstance(item.get('id'), str) and item['id']
-                and isinstance(item.get('label'), str) and item['label']):
-            if item['id'] in seen:
-                return failed('OpenCode returned duplicate saved OpenAI credential IDs')
-            seen.add(item['id'])
-            rows.append({'id': item['id'], 'label': item['label'],
-                         'method': item.get('method') if item.get('method') in ('oauth', 'api', 'key') else None})
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "credential"
+            and isinstance(item.get("id"), str)
+            and item["id"]
+            and isinstance(item.get("label"), str)
+            and item["label"]
+        ):
+            if item["id"] in seen:
+                return failed("not_known: OpenCode returned duplicate saved OpenAI credential IDs")
+            seen.add(item["id"])
+            rows.append({
+                "id": item["id"],
+                "label": item["label"],
+                "method": item.get("method") if item.get("method") in ("oauth", "api", "key") else None,
+            })
     first = connections[0]  # the CLI's active marker is index 0; never re-sort or search the list
     if not isinstance(first, dict) or first.get("type") != "credential":
-        active = _unknown("OpenCode's active OpenAI connection is an environment key, not a saved account")
-    elif (not isinstance(first.get('id'), str) or first['id'] not in seen
-          or not isinstance(first.get('label'), str) or not first['label']):
-        active = _unknown("OpenCode returned an unusable OpenAI connection record")
+        active = _unknown("not_known: OpenCode's active OpenAI connection is an environment key, not a saved account")
+    elif (
+        not isinstance(first.get("id"), str)
+        or first["id"] not in seen
+        or not isinstance(first.get("label"), str)
+        or not first["label"]
+    ):
+        active = _unknown("not_known: OpenCode returned an unusable OpenAI connection record")
     else:
-        active = {"known": True, "credential_id": first['id'], "credential_label": first['label'],
-                  "detail": "first credential connection in OpenCode's public integration list — credential.ts sorts "
-                            "asc(active, time, id) and integration.ts reverses it, and the CLI labels index 0 (active)"}
-    return {'available': True, 'accounts': rows, 'active': active, 'error': None}
+        active = {
+            "known": True,
+            "status": "ok",
+            "credential_id": first["id"],
+            "credential_label": first["label"],
+            "detail": (
+                "first credential connection in OpenCode's public integration list — credential.ts sorts "
+                "asc(active, time, id) and integration.ts reverses it, and the CLI labels index 0 (active)"
+            ),
+        }
+    return {
+        "available": True,
+        "status": "ok" if active["known"] else "not_known",
+        "accounts": rows,
+        "active": active,
+        "error": None,
+    }
 
 
 # @beacon[
 #   id=chatgpt-accounts@account_inventory,
-#   slice_labels=opc-basic,opc-pane,
+#   slice_labels=opc-basic,opc-pane,opc-provider-billing,
 #   kind=ast,
-#   comment=Joins saved native OpenAI entries to optional Codex quota bindings by exact ID; missing or broken mappings never remove selectable native entries. Browser projection carries no paths private cache keys or credentials.,
+#   comment=Joins live public OpenAI connections from GET /api/integration to configured chatgpt-accounts.json bindings by exact credential ID, surfacing any RegistryError explicitly in registry_error without swallowing or exposing paths/secrets.,
 # ]
-def account_inventory(path=None, get: Get | None = None, timeout: int = 10) -> dict[str, Any]:
-    """Public account rows; native selection does not depend on successful quota enrollment."""
-    result = native_inventory(get, timeout)
+def account_inventory(path: str | Path | None = None, get: Get | None = None) -> dict[str, Any]:
+    """Public account rows joined with registry bindings; surfaces missing or invalid registry explicitly."""
+    result = native_inventory(get)
+    registry: dict[str, Account] | None
     try:
         registry = load_registry(path)
-        mapping = 'configured' if registry is not None else 'missing'
-    except RegistryError:
-        registry, mapping = None, 'invalid'
+        mapping = "configured"
+        registry_error: str | None = None
+    except RegistryError as exc:
+        registry = None
+        mapping = "missing" if exc.code == "missing_registry" else "invalid"
+        registry_error = exc.public_detail
     by_id = {a.credential_id: a for a in (registry or {}).values() if a.credential_id}
-    for row in result['accounts']:
-        binding = by_id.get(row['id'])
-        row['quota'] = {'state': 'mapped' if binding else mapping if mapping != 'configured' else 'unmapped',
-                        'label': binding.label if binding else None,
-                        'authPresent': binding.auth_path.is_file() if binding else False}
-        row['active'] = row['id'] == result['active']['credential_id'] if result['active']['known'] else None
-    return {**result, 'mapping': mapping}
+    for row in result["accounts"]:
+        binding = by_id.get(row["id"])
+        row["quota"] = {
+            "state": "mapped" if binding else mapping if mapping != "configured" else "unmapped",
+            "label": binding.label if binding else None,
+            "authPresent": binding.auth_path.is_file() if binding else False,
+        }
+        row["active"] = row["id"] == result["active"]["credential_id"] if result["active"]["known"] else None
+    return {**result, "mapping": mapping, "registry_error": registry_error}
 
 
-def _evidence_clock(at, now):
-    if type(at) not in (int, float) or not 0 < at <= now:
-        raise ValueError("invalid evidence clock")
-    return {"at": datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-            "age_seconds": int(now - at)}
+def _open_default_room() -> tuple[Any | None, Any | None, str | None]:
+    """Open the engine store strictly read-only for R11 exchange reads; report explicit reason when absent/unreadable."""
+    from engine.room import Room
+    from engine.store import StaleBuildError, Store, StoreError
+
+    try:
+        opened = Store.reader(raise_on_stale=True)
+    except (StoreError, StaleBuildError, OSError, sqlite3.Error) as exc:
+        return None, None, f"{type(exc).__name__}: {exc}"
+    return opened, Room.over(opened), None
 
 
-def _latest_login_observation(db, category, credential_id, through, now):
-    row = db.execute("""SELECT observed_at, model FROM chatgpt_login_observations
-                      WHERE category=? AND credential_id IS ? AND observed_at<?
-                      ORDER BY observed_at DESC, call_id DESC LIMIT 1""", (category, credential_id, through)).fetchone()
-    if row is None:
-        return None
-    at, model = row
-    source = {
-        "success": "opencode_completion_with_billing_sample",
-        UNSCOPED_AUTH_CATEGORY: "opencode_execution",
-    }.get(category, "opencode_native")
-    return {**_evidence_clock(at, now), "category": category,
-            "source": source, "model": model if model in chatgpt_public_models() else None}
+def _account_exchange_evidence(room: Any, credential_id: str) -> tuple[str, str | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Read newest completed and newest failed R11 proxy_exchanges rows for one credential via Room."""
+    last_completed: dict[str, Any] | None = None
+    last_failed: dict[str, Any] | None = None
+    cursor: str | None = None
+    while True:
+        ans = room.proxy_exchanges_by_account(credential_id, limit=200, cursor=cursor)
+        if not ans.get("ok"):
+            reason = str(ans.get("code") or "room_error")
+            detail = ans.get("message")
+            return "not_known", f"{reason}: {detail}" if detail else reason, None, None
+        for item in ans.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            state = item.get("state")
+            if last_completed is None and state == "completed":
+                last_completed = {
+                    "exchange_id": item.get("exchange_id"),
+                    "http_status": item.get("http_status"),
+                    "stream_outcome": item.get("stream_outcome"),
+                    "requested_model": item.get("requested_model"),
+                    "response_model": item.get("response_model"),
+                    "ended_at": item.get("ended_at"),
+                    "wire_account_kind": item.get("wire_account_kind"),
+                    "evidence_kind": "sent_and_answered",
+                }
+            elif last_failed is None and state == "failed":
+                last_failed = {
+                    "exchange_id": item.get("exchange_id"),
+                    "error_type": item.get("error_type"),
+                    "requested_model": item.get("requested_model"),
+                    "ended_at": item.get("ended_at"),
+                    "wire_account_kind": item.get("wire_account_kind"),
+                    "evidence_kind": "sent_and_answered",
+                }
+            if last_completed is not None and last_failed is not None:
+                return "ok", None, last_completed, last_failed
+        if not ans.get("has_more") or not ans.get("cursor"):
+            break
+        cursor = ans["cursor"]
+    if last_completed is None and last_failed is None:
+        return "not_known", "no_proxy_exchanges_recorded", None, None
+    return "ok", None, last_completed, last_failed
 
 
 # @beacon[
 #   id=chatgpt-accounts@login_evidence,
-#   slice_labels=opc-basic,opc-agents-prompts,
+#   slice_labels=opc-basic,opc-agents-prompts,opc-provider-billing,
 #   kind=ast,
-#   comment=Reads passive GPT evidence by exact saved OAuth row through indexed read-only ledger lookups, filtering reported models against the live models catalog via model_catalog.chatgpt_public_models(). Publishes dates and qualified outcomes without join IDs, credential values, probes or selector changes.,
+#   comment=Keeps three ChatGPT facts strictly separate with zero age thresholds or swallows: (1) live GET /api/integration active selection, (2) Codex auth/quota distinctness (never proving OpenCode inference usability), and (3) direct R11 Room.proxy_exchanges_by_account newest completed and newest failed rows labelled sent_and_answered.,
 # ]
-def login_evidence(path=None, get: Get | None = None, *, db_path=None, now=None) -> dict[str, Any]:
-    """Read the evidence projection and join only currently mapped saved OAuth rows."""
-    from usage_db_store import DEFAULT_DB
+def login_evidence(
+    path: str | Path | None = None,
+    get: Get | None = None,
+    *,
+    store: Any = None,
+    room: Any = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Return strictly separated live active selection, Codex distinctness, and R11 proxy_exchanges evidence.
 
-    now = time.time() if now is None else now
+    Propagates RegistryError loudly when chatgpt-accounts.json is absent or malformed.
+    Reads R11 proxy_exchanges directly via Room without age thresholds or secret decoding.
+    """
+    del now  # zero age-threshold classification; retained only for pinned caller signature compatibility
+    registry = load_registry(path)
+    native = native_inventory(get)
+    live_active = native["active"]
+
+    owned_store = None
+    target_room = room
+    store_reason: str | None = None
+    if target_room is None:
+        if store is not None:
+            from engine.room import Room
+
+            target_room = Room.over(store)
+        else:
+            owned_store, target_room, store_reason = _open_default_room()
+
+    account_rows: list[dict[str, Any]] = []
+    store_status = "ok" if target_room is not None else "not_known"
     try:
-        registry = load_registry(path)
-        mapping = "missing" if registry is None else "configured"
-    except (RegistryError, UnicodeError):
-        registry, mapping = None, "invalid"
-    rows = {label: {"label": label, "active": None, "state": "unknown", "last_success": None,
-                    "last_confirmed_auth_failure": None, "warning": False} for label in registry or {}}
-    unavailable = {"state": "unavailable", "mapping": mapping, "through": None,
-                   "accounts": list(rows.values()), "unattributed_failures": [], "unscoped_authorization": None}
-    ledger = Path(db_path if db_path is not None else os.environ.get("OC_USAGE_DB", DEFAULT_DB))
-    try:
-        # Check for a published projection first; do not fetch an inventory for a missing or old build.
-        uri = ledger.expanduser().absolute().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
-            db.execute("BEGIN")
-            build = db.execute("SELECT value FROM state WHERE key=?", (BUILD_KEY,)).fetchone()
-            if build is None:
-                return unavailable
-            through = json.loads(build[0])
-            cutoff = _evidence_clock(through, now)
-            failures = [item for category in FAILURE_CATEGORIES if
-                        (item := _latest_login_observation(db, category, None, through, now)) is not None]
-            unscoped = _latest_login_observation(db, UNSCOPED_AUTH_CATEGORY, None, through, now)
-            # Close the SQLite snapshot before the public local inventory call. These are only
-            # exact-ID reads for configured labels; never read the main calls or refusals tables.
-            successes = {label: _latest_login_observation(db, "success", account.credential_id, through, now)
-                         for label, account in (registry or {}).items() if account.credential_id}
-    except (OSError, sqlite3.Error, ValueError, OverflowError, TypeError, RecursionError):
-        return unavailable
-    if successes:
-        native = native_inventory(get, timeout=2)
-        saved = {entry["id"] for entry in native["accounts"] if entry["method"] == "oauth"}
-        active = native["active"]
-        for label, newest in successes.items():
-            cid = registry[label].credential_id
-            if cid in saved:
-                rows[label].update(
-                    active=cid == active["credential_id"] if active["known"] else None,
-                    last_success=newest,
-                    state=("unverified" if newest is None else
-                           "stale" if newest["age_seconds"] >= 86400 else "recent_success"),
+        for label, account in registry.items():
+            active_match: bool | None = (
+                None
+                if not live_active["known"] or account.credential_id is None
+                else account.credential_id == live_active["credential_id"]
+            )
+            if account.credential_id is None:
+                ex_status, ex_reason, last_completed, last_failed = (
+                    "not_known",
+                    "no_opencode_credential_id",
+                    None,
+                    None,
                 )
-    return {**unavailable, "state": "available", "through": cutoff,
-            "unattributed_failures": failures, "unscoped_authorization": unscoped}
+            elif target_room is None:
+                ex_status, ex_reason, last_completed, last_failed = (
+                    "not_known",
+                    store_reason or "engine_store_not_known",
+                    None,
+                    None,
+                )
+            else:
+                ex_status, ex_reason, last_completed, last_failed = _account_exchange_evidence(
+                    target_room, account.credential_id
+                )
+                if ex_reason and ex_reason.startswith("unknown_coverage"):
+                    store_status = "not_known"
+                    store_reason = ex_reason
+            account_rows.append({
+                "label": label,
+                "active": active_match,
+                "credential_bound": account.credential_id is not None,
+                "codex_auth_present": account.auth_path.is_file(),
+                "inference_usability": "not_known",
+                "evidence_kind": "sent_and_answered",
+                "status": ex_status,
+                "reason": ex_reason,
+                "last_completed": last_completed,
+                "last_failed": last_failed,
+                "note": EVIDENCE_NOTE,
+            })
+    finally:
+        if owned_store is not None:
+            owned_store.close()
+
+    return {
+        "status": "ok" if (live_active["known"] and store_status == "ok") else "not_known",
+        "mapping": "configured",
+        "live_active": live_active,
+        "native_available": native["available"],
+        "codex_quota_note": CODEX_QUOTA_NOTE,
+        "inference_usability": "not_known",
+        "evidence_kind": "sent_and_answered",
+        "evidence_note": EVIDENCE_NOTE,
+        "exchange_store": {
+            "status": store_status,
+            "reason": store_reason,
+        },
+        "accounts": account_rows,
+    }
 
 
 def active_binding(registry: dict[str, Account], active: dict[str, Any]) -> dict[str, Any]:
     """Which configured label is bound to OpenCode's live active credential ID, if any."""
     credential_id = active.get("credential_id") if active.get("known") else None
-    label = next((account.label for account in registry.values()
-                  if credential_id and account.credential_id == credential_id), None)
-    return {"known": bool(active.get("known")), "credential_id": credential_id,
-            "credential_label": active.get("credential_label") if active.get("known") else None,
-            "label": label, "detail": active.get("detail")}
+    label = next(
+        (account.label for account in registry.values() if credential_id and account.credential_id == credential_id),
+        None,
+    )
+    return {
+        "known": bool(active.get("known")),
+        "status": "ok" if active.get("known") else "not_known",
+        "credential_id": credential_id,
+        "credential_label": active.get("credential_label") if active.get("known") else None,
+        "label": label,
+        "detail": active.get("detail"),
+    }
 
 
 # @beacon[
 #   id=chatgpt-accounts@account_stamp,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Builds every ChatGPT reading's provenance: configured label/credential ID and whether it matches OpenCode's live active ID (true/false/null when the binding or live value is unknown); configuration is not a verified provider identity.,
+#   comment=Builds every ChatGPT reading's provenance: configured label/credential ID and tri-state live active match from GET /api/integration without claiming cryptographic verification or OpenCode inference usability.,
 # ]
-def account_stamp(account: Account | None = None, active: dict[str, Any] | None = None,
-                  registry: dict[str, Account] | None = None, detail: str | None = None,
-                  binding: str = "configured label → saved OpenCode credential ID; live active state from OpenCode's "
-                                 "public integration list, not a cryptographic provider-identity check",
-                  quota_state: str | None = None) -> dict[str, Any]:
+def account_stamp(
+    account: Account | None = None,
+    active: dict[str, Any] | None = None,
+    registry: dict[str, Account] | None = None,
+    detail: str | None = None,
+    binding: str = (
+        "configured label → saved OpenCode credential ID; live active state from OpenCode's "
+        "public integration list, not a cryptographic provider-identity check"
+    ),
+    quota_state: str | None = None,
+) -> dict[str, Any]:
     """A reading's account provenance: label, credential id and tri-state active flag (True/False/None)."""
-    active = active or {"known": False, "credential_id": None, "credential_label": None, "detail": detail}
+    active = active or _unknown(detail or "no live answer")
     bound = active_binding(registry or {}, active)
     if not active.get("known"):
         state = None
-        text = detail or f"active account UNKNOWN — {active.get('detail') or 'no live answer'}"
+        text = detail or f"active account not_known — {active.get('detail') or 'no live answer'}"
     elif account is None:
         state = None
         text = detail or "no configured account was read"
     elif account.credential_id is None:
         state = None
-        text = ("active match UNKNOWN — this entry has no opencode_credential_id"
-                + (f"; OpenCode's active credential is {bound['credential_id']}" if bound["credential_id"] else ""))
+        text = "active match not_known — this entry has no opencode_credential_id" + (
+            f"; OpenCode's active credential is {bound['credential_id']}" if bound["credential_id"] else ""
+        )
     elif account.credential_id == bound["credential_id"]:
         state = True
         text = f"OpenCode reports credential {account.credential_id} as active"
     else:
         state = False
         text = f"OpenCode's active credential is {bound['credential_id']}"
-        text += (f" (configured label {bound['label']})" if bound["label"] else " (not a configured label)")
+        text += f" (configured label {bound['label']})" if bound["label"] else " (not a configured label)"
     stamp = {
         "label": account.label if account is not None else None,
         "codex_home": str(account.codex_home) if account is not None else None,
@@ -411,28 +611,41 @@ def account_stamp(account: Account | None = None, active: dict[str, Any] | None 
 
 # @beacon[
 #   id=chatgpt-accounts@list_accounts,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Lists configured Codex homes and bindings alongside the saved native OpenAI inventory and actual active connection; file-presence checks only no quota tokens or selection. Native inventory is separate from optional quota enrollments.,
+#   comment=Lists configured ChatGPT accounts from the fixed registry alongside live GET /api/integration active selection; missing or malformed registry raises RegistryError loudly with zero legacy default.,
 # ]
-def list_accounts(path=None, get: Get | None = None, timeout: int = 10) -> dict[str, Any]:
-    """The --list-accounts payload: configured entries, whether each has a login file, and OpenCode's live active one."""
+def list_accounts(path: str | Path | None = None, get: Get | None = None) -> dict[str, Any]:
+    """The list payload: configured entries, auth.json presence, and OpenCode's live active selection."""
     where = _where(path)
-    registry = load_registry(where)  # RegistryError is the caller's to report
-    native = native_inventory(get, timeout=timeout)
-    active = native['active']
-    bound = active_binding(registry or {}, active)
+    registry = load_registry(where)
+    native = native_inventory(get)
+    active = native["active"]
+    bound = active_binding(registry, active)
     rows = []
-    for account in (registry or {}).values():
+    for account in registry.values():
         rows.append({
             "label": account.label,
             "codex_home": str(account.codex_home),
             "opencode_credential_id": account.credential_id,
             "auth_present": account.auth_path.is_file(),
-            "active": (None if not active["known"] or account.credential_id is None
-                       else account.credential_id == bound["credential_id"]),
+            "active": (
+                None
+                if not active["known"] or account.credential_id is None
+                else account.credential_id == bound["credential_id"]
+            ),
         })
-    return {"registry": str(where), "configured": registry is not None, "accounts": rows, "native": native,
-            "active": {"known": bound["known"], "credential_id": bound["credential_id"],
-                       "credential_label": bound["credential_label"], "label": bound["label"],
-                       "detail": bound["detail"]}}
+    return {
+        "registry": str(where),
+        "configured": True,
+        "accounts": rows,
+        "native": native,
+        "active": {
+            "known": bound["known"],
+            "status": bound["status"],
+            "credential_id": bound["credential_id"],
+            "credential_label": bound["credential_label"],
+            "label": bound["label"],
+            "detail": bound["detail"],
+        },
+    }

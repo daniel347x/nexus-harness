@@ -29,7 +29,7 @@
       "properties": {
         "provider": {
           "enum": ["claude", "chatgpt", "kimi", "zai", "grok", "openrouter", "ollama", "opendesign", "opencode-go", "commandcode", "neon", "ledger"],
-          "description": "A built-in adapter key; ledger is the usage-database estimate for a plan with no usage endpoint."
+          "description": "A built-in adapter key; ledger summarizes recorded calls from the read-only usage database."
         },
         "label": {
           "type": "string",
@@ -66,11 +66,7 @@
           "properties": {
             "region": {},
             "warn_below_usd": {},
-            "providers": {},
-            "limits": {},
-            "windows": {},
-            "concurrency": {},
-            "selected_at": {}
+            "providers": {}
           },
           "description": "Only settings declared for this provider."
         }
@@ -189,11 +185,12 @@
         },
         {
           "if": {"properties": {"provider": {"const": "neon"}}, "required": ["provider"]},
-          "then": {"properties": {
-            "credentials": {"minItems": 1, "maxItems": 1, "items": {"$ref": "#/$defs/local"}},
-            "settings": {"type": "object", "additionalProperties": false,
-                         "properties": {"selected_at": {"type": ["number", "null"], "exclusiveMinimum": 0}}}
-          }}
+          "then": {
+            "properties": {
+              "credentials": {"minItems": 1, "maxItems": 1, "items": {"$ref": "#/$defs/local"}},
+              "settings": {"type": "object", "additionalProperties": false}
+            }
+          }
         },
         {
           "if": {"properties": {"provider": {"const": "ledger"}}, "required": ["provider"]},
@@ -203,44 +200,14 @@
               "settings": {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["providers", "limits", "windows"],
+                "required": ["providers"],
                 "properties": {
                   "providers": {
                     "type": "array",
                     "minItems": 1,
                     "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
-                    "description": "OpenCode provider ids whose calls this plan pays for (the usage database's calls.provider)."
-                  },
-                  "limits": {
-                    "type": "object",
-                    "minProperties": 1,
-                    "additionalProperties": {"type": "number", "exclusiveMinimum": 0},
-                    "description": "List-price dollars of each model (calls.model) one billing period allows; '*' covers every other model."
-                  },
-                  "windows": {
-                    "type": "array",
-                    "minItems": 1,
-                    "items": {
-                      "type": "object",
-                      "additionalProperties": false,
-                      "required": ["id", "share"],
-                      "properties": {
-                        "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"},
-                        "label": {"type": "string", "maxLength": 32},
-                        "seconds": {"type": "integer", "minimum": 1, "description": "Window length; rolling unless reset selects another mode."},
-                        "reset": {"type": "string", "enum": ["rolling", "first_use", "weekly_utc"], "description": "Optional reset rule: rolling lookback, a window opened by first use, or Monday 00:00 UTC. Omission keeps rolling behavior."},
-                        "anchor": {"type": "string", "description": "ISO date-time of the purchase: the billing month restarts on its day each month."},
-                        "share": {"type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "The fraction of one period's limits this window allows."}
-                      },
-                      "oneOf": [{"required": ["seconds"]}, {"required": ["anchor"]}],
-                      "allOf": [
-                        {"if": {"required": ["reset"]}, "then": {"required": ["seconds"]}},
-                        {"if": {"properties": {"reset": {"const": "weekly_utc"}}, "required": ["reset"]},
-                         "then": {"properties": {"seconds": {"const": 604800}}}}
-                      ]
-                    }
-                  },
-                  "concurrency": {"type": ["integer", "null"], "minimum": 1, "description": "Requests in flight the plan allows, when published."}
+                    "description": "OpenCode provider ids whose recorded calls this ledger account summarizes."
+                  }
                 }
               }
             }
@@ -275,7 +242,7 @@
       "properties": {
         "kind": {
           "const": "ledger",
-          "description": "No credential: the reading is estimated from the usage database's own calls."
+          "description": "No credential: reads recorded calls from the read-only usage database."
         }
       }
     },
@@ -306,7 +273,7 @@
         "id": {
           "type": ["string", "null"],
           "default": null,
-          "description": "Saved credential id; null or absent means the integration's active connection."
+          "description": "Saved credential id; null leaves billing and active matching unrecorded."
         },
         "name": {
           "type": "string",
