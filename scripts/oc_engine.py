@@ -408,7 +408,7 @@ def _display_pass_unit_state(unit_name: str, *, run: Callable[..., Any] | None =
 #   id=oc-engine@stop_pass,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=U4-P17 pidfd-bound stop-pass: reads Room.message (refuses not_passing), binds claim witness outside SQLite (boot_id, pidfd_open, /proc/<pid>/stat field 22 under open fd -> witness_gone only on positive OS answers, witness_not_known on unreadable/refused), admits role:primary caller + unchanged claim inside BEGIN IMMEDIATE and sends SIGKILL via pidfd_send_signal writing nothing to SQLite, then prints display-only unit state and I-9 reading.,
+#   comment=U4-P17 pidfd-bound stop-pass: reads Room.message (refuses not_passing), binds claim witness outside SQLite (boot_id, pidfd_open, /proc/<pid>/stat field 22 under open fd -> witness_gone only on positive OS answers, witness_not_known on unreadable/refused), admits role:primary caller + unchanged claim and sends SIGKILL via pidfd_send_signal inside BEGIN IMMEDIATE writing nothing to SQLite, then exits the write transaction and closes the pidfd on EVERY outcome before display-only unit state and I-9 readings.,
 # ]
 def stop_pass(
     store: Any,
@@ -498,63 +498,100 @@ def stop_pass(
         code_name = errno.errorcode.get(err.errno, str(err.errno)) if err.errno else type(err).__name__
         return _finish("witness_not_known", ok=False, signalled=False, error=f"pidfd_open {code_name}: {err}")
 
+    outcome = "signalled"
+    ok = True
+    signalled = True
+    error: str | None = None
     try:
+        stat_text: str | None = None
         try:
             stat_text = (proc_root / str(claim_pid) / "stat").read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
-            return _finish("witness_gone", ok=False, signalled=False, error="ENOENT")
+            outcome, ok, signalled, error = "witness_gone", False, False, "ENOENT"
         except OSError as err:
             if err.errno == errno.ENOENT:
-                return _finish("witness_gone", ok=False, signalled=False, error="ENOENT")
-            code_name = errno.errorcode.get(err.errno, str(err.errno)) if err.errno else type(err).__name__
-            return _finish("witness_not_known", ok=False, signalled=False, error=f"stat {code_name}: {err}")
-
-        parsed = state_process._parse_stat(stat_text)
-        if parsed is None:
-            return _finish("witness_not_known", ok=False, signalled=False, error="unparseable_stat")
-        pstate_char, actual_start = parsed
-        if actual_start != expected_start or pstate_char in ("Z", "X"):
-            return _finish("witness_gone", ok=False, signalled=False, error="pid_start_or_state_mismatch")
-
-        # Admit role:primary and signal inside ONE BEGIN IMMEDIATE write transaction, writing NOTHING to SQLite.
-        with store.write("state") as tx:
-            try:
-                caller_row = state_sessions.check_caller(tx, env=env)
-            except StateRefused as err:
-                return _finish("not_admitted", ok=False, signalled=False, error=f"{err.code}: {err.message}")
-            if not state_sessions.holds(tx, caller_row["id"], "role:primary"):
-                return _finish(
-                    "not_admitted",
-                    ok=False,
-                    signalled=False,
-                    error=f"caller {caller_row['id']!r} does not hold role:primary",
-                )
-            cur = tx.execute(
-                "SELECT state, claim_pid, claim_start, claim_boot FROM messages WHERE id = ?",
-                (mid,),
-            ).fetchone()
-            if (
-                cur is None
-                or cur["state"] != "passing"
-                or cur["claim_pid"] != claim_pid
-                or state_process._parse_pid_start(cur["claim_start"]) != expected_start
-                or cur["claim_boot"] != claim_boot
-            ):
-                return _finish("claim_changed", ok=False, signalled=False, error="claim_changed_before_signal")
-            try:
-                sender(fd, signal.SIGKILL)
-            except OSError as err:
-                if err.errno == errno.ESRCH:
-                    return _finish("witness_gone", ok=False, signalled=False, error="ESRCH_at_signal")
+                outcome, ok, signalled, error = "witness_gone", False, False, "ENOENT"
+            else:
                 code_name = errno.errorcode.get(err.errno, str(err.errno)) if err.errno else type(err).__name__
-                return _finish("signal_refused", ok=False, signalled=False, error=f"{code_name}: {err}")
+                outcome, ok, signalled, error = "witness_not_known", False, False, f"stat {code_name}: {err}"
+
+        if stat_text is not None:
+            parsed = state_process._parse_stat(stat_text)
+            if parsed is None:
+                outcome, ok, signalled, error = "witness_not_known", False, False, "unparseable_stat"
+            else:
+                pstate_char, actual_start = parsed
+                if actual_start != expected_start or pstate_char in ("Z", "X"):
+                    outcome, ok, signalled, error = "witness_gone", False, False, "pid_start_or_state_mismatch"
+                else:
+                    # Admit role:primary and signal inside ONE BEGIN IMMEDIATE write transaction, writing NOTHING to SQLite.
+                    # Record outcome locally and exit the write transaction BEFORE calling _finish(...) display reads.
+                    with store.write("state") as tx:
+                        try:
+                            caller_row = state_sessions.check_caller(tx, env=env)
+                        except StateRefused as err:
+                            outcome, ok, signalled, error = (
+                                "not_admitted",
+                                False,
+                                False,
+                                f"{err.code}: {err.message}",
+                            )
+                        else:
+                            if not state_sessions.holds(tx, caller_row["id"], "role:primary"):
+                                outcome, ok, signalled, error = (
+                                    "not_admitted",
+                                    False,
+                                    False,
+                                    f"caller {caller_row['id']!r} does not hold role:primary",
+                                )
+                            else:
+                                cur = tx.execute(
+                                    "SELECT state, claim_pid, claim_start, claim_boot FROM messages WHERE id = ?",
+                                    (mid,),
+                                ).fetchone()
+                                if (
+                                    cur is None
+                                    or cur["state"] != "passing"
+                                    or cur["claim_pid"] != claim_pid
+                                    or state_process._parse_pid_start(cur["claim_start"]) != expected_start
+                                    or cur["claim_boot"] != claim_boot
+                                ):
+                                    outcome, ok, signalled, error = (
+                                        "claim_changed",
+                                        False,
+                                        False,
+                                        "claim_changed_before_signal",
+                                    )
+                                else:
+                                    try:
+                                        sender(fd, signal.SIGKILL)
+                                    except OSError as err:
+                                        if err.errno == errno.ESRCH:
+                                            outcome, ok, signalled, error = (
+                                                "witness_gone",
+                                                False,
+                                                False,
+                                                "ESRCH_at_signal",
+                                            )
+                                        else:
+                                            code_name = (
+                                                errno.errorcode.get(err.errno, str(err.errno))
+                                                if err.errno
+                                                else type(err).__name__
+                                            )
+                                            outcome, ok, signalled, error = (
+                                                "signal_refused",
+                                                False,
+                                                False,
+                                                f"{code_name}: {err}",
+                                            )
     finally:
         try:
             close_fd(fd)
         except OSError:
             pass
 
-    return _finish("signalled", ok=True, signalled=True)
+    return _finish(outcome, ok=ok, signalled=signalled, error=error)
 
 
 # ---------------------------------------------------------------------------------------------- stopped (ExecStopPost)

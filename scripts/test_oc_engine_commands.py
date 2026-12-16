@@ -1153,6 +1153,112 @@ def test_stop_pass_prints_unit_state_and_i9_reading_deciding_nothing_from_the_un
         store.close()
 
 
+def test_stop_pass_releases_sqlite_writer_before_finish_on_all_refusal_paths(tmp_path: Path) -> None:
+    """WO 9 (F4): stop_pass never calls _finish, unit_reader, unit_state, or subprocess inside with store.write(...)."""
+    import ast
+    import inspect
+    import textwrap
+
+    # 1. Static AST proof: zero _finish/unit_reader/unit_state/subprocess references inside any store.write with-block.
+    src = textwrap.dedent(inspect.getsource(oc_engine.stop_pass))
+    tree = ast.parse(src)
+    write_withs = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.With)
+        and any(
+            isinstance(item.context_expr, ast.Call)
+            and isinstance(item.context_expr.func, ast.Attribute)
+            and item.context_expr.func.attr == "write"
+            for item in node.items
+        )
+    ]
+    assert len(write_withs) == 1
+    forbidden_in_tx = {"_finish", "unit_reader", "unit_state", "subprocess", "_display_pass_unit_state"}
+    for sub in ast.walk(write_withs[0]):
+        if isinstance(sub, ast.Name):
+            assert sub.id not in forbidden_in_tx, f"forbidden name {sub.id!r} inside store.write"
+        elif isinstance(sub, ast.Attribute):
+            assert sub.attr not in forbidden_in_tx, f"forbidden attr {sub.attr!r} inside store.write"
+
+    # 2. Runtime proofs across every refusal path inside store.write("state"):
+    #    check_caller StateRefused, non-primary not_admitted, claim_changed, ESRCH_at_signal, signal_refused.
+    store = _open_store(tmp_path)
+    proc_root, boot_path = _make_proc(tmp_path, 4444, 88888, boot_id="boot-test-1")
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1, binding="b-prim")
+            _seed_session(tx, "cc-worker", role="worker", binding="b-work")
+            _seed_session(tx, "cc-worker-2", role="worker", binding="b-work-2")
+            mid = _seed_passing_msg(tx, key="k-f4-lock", to="cc-worker", claim_pid=4444, claim_start=88888)
+            mid_chg = _seed_passing_msg(tx, key="k-f4-chg", to="cc-worker-2", claim_pid=4444, claim_start=88888)
+
+        prim_env = {"CC_CONTEXT_EXECUTION_ID": "cc-primary", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "b-prim"}
+        work_env = {"CC_CONTEXT_EXECUTION_ID": "cc-worker", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "b-work"}
+
+        def _mutate_claim_open(_p: int) -> int:
+            with store.write("state") as tx:
+                tx.execute("UPDATE messages SET claim_pid = 9999 WHERE id = ?", (mid_chg,))
+            return 43
+
+        cases: list[tuple[str, int, dict[str, str], Any, Any, str]] = [
+            ("check_caller_refused", mid, {}, lambda _p: 41, lambda _fd, _sig: None, "not_admitted"),
+            ("non_primary_refused", mid, work_env, lambda _p: 42, lambda _fd, _sig: None, "not_admitted"),
+            ("claim_changed", mid_chg, prim_env, _mutate_claim_open, lambda _fd, _sig: None, "claim_changed"),
+            (
+                "esrch_at_signal",
+                mid,
+                prim_env,
+                lambda _p: 44,
+                lambda _fd, _sig: (_ for _ in ()).throw(OSError(errno.ESRCH, "gone")),
+                "witness_gone",
+            ),
+            (
+                "signal_refused",
+                mid,
+                prim_env,
+                lambda _p: 45,
+                lambda _fd, _sig: (_ for _ in ()).throw(OSError(errno.EPERM, "perm")),
+                "signal_refused",
+            ),
+        ]
+
+        for label, target_mid, call_env, open_fn, send_fn, expected_outcome in cases:
+            events: list[str] = []
+
+            def _close_fd(_fd: int, _ev: list[str] = events) -> None:
+                _ev.append("close_fd")
+
+            def _read_unit(u: str, _ev: list[str] = events, _lbl: str = label) -> dict[str, Any]:
+                assert store._tx is None, f"{_lbl}: SQLite write tx still open during read_unit_state"
+                with store.write("state") as check_tx:
+                    assert check_tx.execute("SELECT 1").fetchone()[0] == 1
+                _ev.append("read_unit_state")
+                return {"unit": u, "active_state": "active", "sub_state": "running"}
+
+            def _read_proc(*_a: Any, _ev: list[str] = events, _lbl: str = label, **_kw: Any) -> str:
+                assert store._tx is None, f"{_lbl}: SQLite write tx still open during read_proc"
+                _ev.append("read_proc")
+                return "alive"
+
+            res = oc_engine.stop_pass(
+                store,
+                target_mid,
+                env=call_env,
+                proc=proc_root,
+                boot_id_path=boot_path,
+                pidfd_open=open_fn,
+                pidfd_send_signal=send_fn,
+                close_fd=_close_fd,
+                read_unit_state=_read_unit,
+                read_proc=_read_proc,
+            )
+            assert res["outcome"] == expected_outcome, f"{label}: got {res['outcome']}"
+            assert events == ["close_fd", "read_unit_state", "read_proc"], f"{label}: unexpected order {events}"
+    finally:
+        store.close()
+
+
 # ---------------------------------------------------------------------------------------------- restart, status, pass/settle
 
 def test_restart_no_block_prints_systemds_reading_and_keeps_no_clock(tmp_path: Path) -> None:
