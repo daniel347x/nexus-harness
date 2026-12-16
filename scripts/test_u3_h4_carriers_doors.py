@@ -1009,7 +1009,7 @@ def test_c4_recovery_doors_doc_parser_and_rollback_help(tmp_path: Path) -> None:
     assert parsed.number == 425
     assert "claude_host.sh start" in text
     assert "claude_host.sh call health" in text
-    assert "claude_host.sh call state" in text
+    assert "oc.sh room session <EXEC_ID>" in text
     assert "primary_already_seated" in text
     assert "manager-quick" not in text
 
