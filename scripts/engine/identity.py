@@ -126,7 +126,7 @@ def load_non_session_actors(config_path: str | os.PathLike[str] | None = None) -
 #   id=engine.identity@attested_unit,
 #   slice_labels=opc-data-map,opc-program-core,
 #   kind=ast,
-#   comment=Linux cgroup-v2 system-unit attestation in the caller's own process: requires initial cgroup namespace cgroup:[4026531835], single line 0::/system.slice/<unit>.service, no session identity env var, and a listed non_session_actors row (9 job:* units; app:oc-manager-app excluded) in config/field_ownership.toml; returns (kind, bare_unit) or raises IdentityRefused(not_attested).,
+#   comment=Linux cgroup-v2 system-unit attestation in the caller's own process: requires initial cgroup namespace cgroup:[4026531835], single line 0::/system.slice/<unit>.service, no session identity env var, and a listed non_session_actors row (job:* and app:* units) in config/field_ownership.toml; returns (kind, bare_unit) or raises IdentityRefused(not_attested).,
 # ]
 def attested_unit(
     cgroup_file: str | os.PathLike[str] | None = None,

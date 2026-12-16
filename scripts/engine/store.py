@@ -2,16 +2,21 @@
 
 What a caller learns:
 
-- ``Store.open(path=None)``: enforces F1's three live-store refusals (``/mnt/``, test process, unadmitted checkout)
-  BEFORE any ``mkdir``, ``sqlite3.connect``, pragmas, or schema step; sets WAL/FULL/busy_timeout/foreign_keys;
-  validates every existing ``engine_schema`` row against the static literal ``SCHEMA_CODE_VERSIONS`` table and
-  writer floors before running ``ENGINE_SCHEMA`` (steps 1-9 empty, breaking step 10 dropping ``engine_once``,
-  ``engine_heartbeat``, ``engine_events``, ``engine_restore_receipts``, empty breaking step 11 raising ``engine``'s
-  writer floor to 11 while keeping reader floor at 10); reads no restore marker.
+- ``Store.open(path=None, *, create=False)``: enforces F1's three live-store refusals (``/mnt/``, test process,
+  unadmitted checkout) BEFORE any ``mkdir``, maintenance-lock open, ``sqlite3.connect``, pragmas, or schema step;
+  takes a shared non-blocking ``flock`` on ``maintenance_lock_path(path)`` (refusing ``store_maintenance`` while
+  exclusively locked) and refuses ``store_missing`` when absent unless ``create=True``; sets
+  ``auto_vacuum=INCREMENTAL`` on brand-new stores and WAL/FULL/busy_timeout/foreign_keys; validates every existing
+  ``engine_schema`` row against the static literal ``SCHEMA_CODE_VERSIONS`` table and writer floors before running
+  ``ENGINE_SCHEMA`` (steps 1-9 empty, breaking step 10 dropping ``engine_once``, ``engine_heartbeat``,
+  ``engine_events``, ``engine_restore_receipts``, empty breaking step 11 raising ``engine``'s writer floor to 11
+  while keeping reader floor at 10); reads no restore marker.
 - ``Store.memory()``: the same store in memory, for tests.
-- ``Store.reader(path, raise_on_stale=False)`` / ``store.check_reader_floors()``: validates EVERY ``engine_schema``
-  row against ``SCHEMA_CODE_VERSIONS`` (unconditional ``StoreError``, closing ``db`` in ``Store.reader``) and then
-  checks positive ``min_reader_version`` floors (``StaleBuildError``).
+- ``Store.reader(path, raise_on_stale=False)`` / ``store.check_reader_floors()``: takes the same shared
+  non-blocking maintenance ``flock`` (refusing ``store_maintenance`` or ``store_missing``), validates EVERY
+  ``engine_schema`` row against ``SCHEMA_CODE_VERSIONS`` (unconditional ``StoreError``, closing ``db`` and
+  releasing the lock in ``Store.reader``) and then checks positive ``min_reader_version`` floors
+  (``StaleBuildError``).
 - ``with store.write(module) as tx:`` takes ONLY one module name in ``MODULES`` or one exact canonical sorted tuple
   in ``ALLOWED_MODULE_COMPOSITIONS`` (16 static compositions; ``ALLOWED_MODULE_PAIRS`` is its 5-tuple 2-element subset;
   ``warm`` stays single-module and ``desk`` combines only with ``state``). Argument validation precedes
@@ -28,6 +33,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
+import fcntl
 import os
 from pathlib import Path
 import pwd
@@ -117,12 +124,12 @@ _EXACT_MODULE_TABLES: dict[str, frozenset[str]] = {
 #   id=engine-store@SCHEMA_CODE_VERSIONS,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with 23 kept (engine:11, state:5, alloc:4, desk:4, prog.boom:3, prog.records:3, optimizer:1, supervision:1, purge:1, dev_roots:1, snapshots:1, login:1, app:1, refusals:1, operations:1, neon_gate:1, proxy:1) + 23 retired (including desk.w4e_fixture and mark.w4e_fixture), no lazy import and no default 0; enforces StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
+#   comment=One static literal code-version table mapping every admitted engine_schema name to (version, 'kept' | 'retired') with 23 kept (engine:11, state:6, alloc:4, desk:4, prog.boom:3, prog.records:3, optimizer:1, supervision:1, purge:1, dev_roots:1, snapshots:1, login:1, app:1, refusals:1, operations:1, neon_gate:1, proxy:1) + 23 retired (including desk.w4e_fixture and mark.w4e_fixture), no lazy import and no default 0; enforces StoreError (unlisted name) vs StaleBuildError (floor exceeded) at Store.open, inside Store.write's outermost BEGIN IMMEDIATE, and in Store.check_reader_floors.,
 # ]
 SCHEMA_CODE_VERSIONS: dict[str, tuple[int, str]] = {
     # Kept schemas (23 literal entries; unbuilt feature schemas land with their owning units)
     "engine": (11, "kept"),
-    "state": (5, "kept"),
+    "state": (6, "kept"),
     "seats.forks": (1, "kept"),
     "desk": (4, "kept"),
     "alloc": (4, "kept"),
@@ -223,7 +230,7 @@ _TRUSTED, _READ_ONLY = object(), object()
 _READS = {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
 _READ_PRAGMAS = {
     "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list",
-    "journal_mode", "synchronous", "busy_timeout", "foreign_keys", "user_version", "data_version",
+    "journal_mode", "synchronous", "busy_timeout", "foreign_keys", "auto_vacuum", "user_version", "data_version",
     "page_count", "page_size", "freelist_count", "integrity_check", "quick_check",
 }
 _INTROSPECTION_PRAGMAS = {
@@ -394,6 +401,65 @@ def default_path() -> Path:
     return Path(state) / "opencode-companion" / "engine" / FILE_NAME
 
 
+# @beacon[
+#   id=engine-store@maintenance_lock_path,
+#   slice_labels=opc-engine,opc-data-map,opc-stores,
+#   kind=ast,
+#   comment=Returns the canonical U8-P9 maintenance lock path '<resolved_store>.maintenance.lock' shared by Store.open/Store.reader (LOCK_SH|LOCK_NB) and backup restore_in_place (LOCK_EX|LOCK_NB).,
+# ]
+def maintenance_lock_path(path: str | os.PathLike[str]) -> Path:
+    """Canonical maintenance lock path ``<resolved_store>.maintenance.lock`` (U8-P9, 15-s15:115)."""
+    resolved = Path(path).expanduser().resolve()
+    return Path(f"{resolved}.maintenance.lock")
+
+
+def _acquire_maintenance_lock(resolved: Path, *, create: bool) -> int:
+    """Take a non-blocking shared ``flock`` on ``maintenance_lock_path(resolved)`` for a store connection's life.
+
+    Refuses ``store_maintenance`` when exclusively locked and ``store_missing`` when ``resolved`` is absent
+    outside ``create=True`` — without creating parent directories or stray lockfiles on missing paths.
+    """
+    lock_path = maintenance_lock_path(resolved)
+    if not create:
+        if not resolved.parent.exists():
+            raise StoreError(f"store_missing: no engine store at {resolved}")
+        if not resolved.exists():
+            if lock_path.exists():
+                try:
+                    probe_fd = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC)
+                except FileNotFoundError:
+                    raise StoreError(f"store_missing: no engine store at {resolved}") from None
+                try:
+                    try:
+                        fcntl.flock(probe_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    except OSError as err:
+                        if isinstance(err, BlockingIOError) or err.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                            raise StoreError(f"store_maintenance: {resolved} is locked for maintenance") from None
+                        raise
+                finally:
+                    os.close(probe_fd)
+            raise StoreError(f"store_missing: no engine store at {resolved}")
+    else:
+        resolved.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(resolved.parent, 0o700)
+
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as err:
+            if isinstance(err, BlockingIOError) or err.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise StoreError(f"store_maintenance: {resolved} is locked for maintenance") from None
+            raise
+        if not create and not resolved.exists():
+            raise StoreError(f"store_missing: no engine store at {resolved}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 @contextmanager
 def patience(seconds: float) -> Iterator[None]:
     """Within the block, every ``Store.open()`` in this process waits at most ``seconds`` for another process."""
@@ -484,16 +550,17 @@ def _is_unadmitted_git_checkout() -> bool:
 #   id=engine@Store,
 #   slice_labels=opc-engine,opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=One SQLite store across 13 MODULES (engine, state, seats, desk, alloc, mark, prog, relay, warm, optimizer, purge, supervision, operations) with exact-table authorization for state, warm, seats, purge, supervision, and operations and prefix authorization for the rest, single-module or static 16-tuple ALLOWED_MODULE_COMPOSITIONS writes (warm and optimizer single-module, desk 2-tuple-only), one-time C7 stage 7c cutover_write() entry, live-store open refusals before mkdir/connect/schema, static literal SCHEMA_CODE_VERSIONS (13 kept: engine:11, state:2, alloc:3, optimizer:1 + 23 retired), ENGINE_SCHEMA step 11 (floors 11/10 fencing engine<=10 writers), simplified post-COMMIT state.wake doorbell raising StateWakeSignalError on OSError, and engine-plus-wanted writer-floor checks inside outermost BEGIN IMMEDIATE.,
+#   comment=One SQLite store across 20 MODULES with exact-table and prefix authorization, single-module or static 16-tuple ALLOWED_MODULE_COMPOSITIONS writes, one-time C7 stage 7c cutover_write() entry, F1 live-store open refusals before mkdir/lock/connect/schema, U8-P9 shared non-blocking maintenance flock (store_maintenance) and create=False missing-store refusal (store_missing) across Store.open and Store.reader, PRAGMA auto_vacuum=INCREMENTAL on brand-new stores plus Store.incremental_vacuum(), static literal SCHEMA_CODE_VERSIONS, ENGINE_SCHEMA step 11, post-COMMIT state.wake doorbell, and writer-floor checks inside outermost BEGIN IMMEDIATE.,
 # ]
 class Store:
     """One engine store: one SQLite connection enforcing I-1's module/pair authority, static literal schema floors,
-    and F1 live-store open guards, shared across threads under one re-entrant lock (``_held``)."""
+    F1 live-store open guards, and U8-P9 shared maintenance flock, shared across threads under ``_held``."""
 
-    def __init__(self, db: sqlite3.Connection, path: Path | None):
+    def __init__(self, db: sqlite3.Connection, path: Path | None, *, _maint_lock_fd: int | None = None):
         self._lock = threading.RLock()
         self.db = db
         self.path = path
+        self._maint_lock_fd: int | None = None
         self.db.row_factory = sqlite3.Row
         self._mode: Any = _TRUSTED
         self._denied: str | None = None
@@ -532,13 +599,21 @@ class Store:
             self._hydrate_schema_table()
         self._mode = _READ_ONLY
         self.schema("engine", ENGINE_SCHEMA, min_writer_version=11, min_reader_version=10)
+        # Adopt ownership of the shared maintenance flock ONLY after __init__ cannot raise,
+        # preventing __del__ double-close on failed opens.
+        self._maint_lock_fd = _maint_lock_fd
 
     # ------------------------------------------------------------------ opening
 
     @classmethod
-    def open(cls, path: str | os.PathLike | None = None) -> "Store":
+    def open(cls, path: str | os.PathLike | None = None, *, create: bool = False) -> "Store":
         """Open a private WSL writer; F1 refuses /mnt/, live store in tests, and live store from unadmitted checkouts
-        BEFORE any mkdir, sqlite3.connect, pragmas, or ENGINE_SCHEMA step."""
+        BEFORE any mkdir, maintenance-lock open, sqlite3.connect, pragmas, or ENGINE_SCHEMA step.
+
+        U8-P9 (15-s15:115): acquires a shared non-blocking flock on ``maintenance_lock_path(path)`` for the
+        connection's life (refusing ``store_maintenance`` when exclusively locked) and refuses ``store_missing``
+        when the store file is absent unless ``create=True``.
+        """
         path = Path(path) if path else default_path()
         resolved = path.expanduser().resolve()
         if resolved.as_posix().startswith("/mnt/"):
@@ -555,47 +630,71 @@ class Store:
                 raise StoreError(f"live_store_refused_in_test: pass an explicit private engine path ({resolved})")
             if _is_unadmitted_git_checkout():
                 raise StoreError(f"live_store_refused_from_checkout: use a private engine path ({resolved})")
-        resolved.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(resolved.parent, 0o700)
-        db = sqlite3.connect(
-            resolved,
-            isolation_level=None,
-            timeout=BUSY_SECONDS,
-            cached_statements=0,
-            check_same_thread=False,
-        )
+        if not isinstance(create, bool):
+            raise ValueError(f"create must be a bool, got {create!r}")
+        maint_fd = _acquire_maintenance_lock(resolved, create=create)
+        db: sqlite3.Connection | None = None
         try:
+            is_brand_new = create and (not resolved.exists() or resolved.stat().st_size == 0)
+            if create:
+                db = sqlite3.connect(
+                    resolved,
+                    isolation_level=None,
+                    timeout=BUSY_SECONDS,
+                    cached_statements=0,
+                    check_same_thread=False,
+                )
+            else:
+                db = sqlite3.connect(
+                    f"{resolved.as_uri()}?mode=rw",
+                    uri=True,
+                    isolation_level=None,
+                    timeout=BUSY_SECONDS,
+                    cached_statements=0,
+                    check_same_thread=False,
+                )
             db.execute(f"PRAGMA busy_timeout={int(BUSY_SECONDS * 1000)}")
+            if is_brand_new:
+                db.execute("PRAGMA auto_vacuum=INCREMENTAL")
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=FULL")
             db.execute("PRAGMA foreign_keys=ON")
             os.chmod(resolved, 0o600)
-            return cls(db, resolved)
+            return cls(db, resolved, _maint_lock_fd=maint_fd)
         except BaseException:
-            db.close()
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:  # noqa: BLE001 — preserve original open failure
+                    pass
+            os.close(maint_fd)
             raise
 
     @classmethod
     def reader(cls, path: str | os.PathLike | None = None, *, raise_on_stale: bool = False) -> "Store":
-        """Read-only view (SQLite mode=ro). Validates every engine_schema row via check_reader_floors:
-        StaleBuildError closes db only when raise_on_stale=True; StoreError (unlisted schema) or any other
-        exception closes db and propagates unconditionally."""
+        """Read-only view (SQLite mode=ro) holding a shared non-blocking maintenance flock (U8-P9).
+
+        Validates every engine_schema row via check_reader_floors: StaleBuildError closes db and releases
+        the lock only when raise_on_stale=True; StoreError (unlisted schema) or any other exception closes
+        db, releases the lock, and propagates unconditionally.
+        """
         path = Path(path) if path else default_path()
         resolved = path.expanduser().resolve()
-        if not resolved.exists():
-            raise StoreError(f"no engine store at {resolved}")
-        db = sqlite3.connect(
-            f"{resolved.as_uri()}?mode=ro",
-            uri=True,
-            isolation_level=None,
-            timeout=BUSY_SECONDS,
-            cached_statements=0,
-            check_same_thread=False,
-        )
+        maint_fd = _acquire_maintenance_lock(resolved, create=False)
+        db: sqlite3.Connection | None = None
         try:
+            db = sqlite3.connect(
+                f"{resolved.as_uri()}?mode=ro",
+                uri=True,
+                isolation_level=None,
+                timeout=BUSY_SECONDS,
+                cached_statements=0,
+                check_same_thread=False,
+            )
             store = cls.__new__(cls)
             store._lock = threading.RLock()
             store.db, store.path = db, resolved
+            store._maint_lock_fd = None
             db.row_factory = sqlite3.Row
             store._mode, store._denied, store._tx = _READ_ONLY, None, None
             store._read_tx = None
@@ -613,13 +712,16 @@ class Store:
                 store.check_reader_floors()
             except StaleBuildError:
                 if raise_on_stale:
-                    db.close()
                     raise
+            store._maint_lock_fd = maint_fd
             return store
-        except StaleBuildError:
-            raise
         except BaseException:
-            db.close()
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:  # noqa: BLE001 — preserve original reader failure
+                    pass
+            os.close(maint_fd)
             raise
 
     @classmethod
@@ -627,23 +729,51 @@ class Store:
         """The in-memory adapter: the same interface and rules, nothing on disk (tests)."""
         db = sqlite3.connect(":memory:", isolation_level=None, cached_statements=0, check_same_thread=False)
         db.execute("PRAGMA foreign_keys=ON")
-        return cls(db, None)
+        return cls(db, None, _maint_lock_fd=None)
 
     def enable_foreign_keys(self) -> None:
         """Enforce this connection's declared foreign keys (outside any transaction)."""
         with self._held():
             self._run("PRAGMA foreign_keys=ON")
 
-    def close(self) -> None:
-        """Close the connection, from any thread; another thread's open transaction ends first."""
+    def incremental_vacuum(self) -> None:
+        """Run ``PRAGMA incremental_vacuum`` outside any transaction (for ``oc_engine_retention.py``)."""
+        if getattr(self, "read_only", False):
+            raise WriteRefused("a read never writes")
         with self._held():
-            self.db.close()
+            if self._read_tx is not None:
+                raise StoreError("incremental_vacuum() inside an open read_snapshot()")
+            if self._tx is not None:
+                raise StoreError("incremental_vacuum() inside an open write transaction")
+            self._run("PRAGMA incremental_vacuum").fetchall()
+
+    def _release_maintenance_lock(self, *, suppress_oserror: bool = False) -> None:
+        fd = getattr(self, "_maint_lock_fd", None)
+        if fd is None:
+            return
+        self._maint_lock_fd = None
+        try:
+            os.close(fd)
+        except OSError:
+            if not suppress_oserror:
+                raise
+
+    def close(self) -> None:
+        """Close the SQLite connection first, then release the shared maintenance flock (U8-P9)."""
+        with self._held():
+            try:
+                self.db.close()
+            finally:
+                self._release_maintenance_lock()
 
     def __del__(self) -> None:
         try:
-            self.db.close()
+            db = getattr(self, "db", None)
+            if db is not None:
+                db.close()
         except Exception:  # noqa: BLE001 — never raise from collector
             pass
+        self._release_maintenance_lock(suppress_oserror=True)
 
     def __enter__(self) -> "Store":
         return self
