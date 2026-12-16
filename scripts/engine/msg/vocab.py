@@ -33,16 +33,6 @@ class InvalidTransition(MailError):
     """The requested state change is not legal for this row."""
 
 
-# Q1 Option A import-only shims so untouched forbidden engine/msg/__init__.py and cutover.py
-# still import cleanly in checkpoint 4a; never raised anywhere in 4a and deleted in 4e/4h.
-class MailNotLive(MailError):
-    pass
-
-
-class CutoverBlocked(MailError):
-    pass
-
-
 KINDS: frozenset[str] = frozenset({"steer", "ask", "answer", "ring", "notice", "carry"})
 SENDABLE_KINDS: frozenset[str] = frozenset({"steer", "ask", "answer", "ring", "notice"})
 DELIVERIES: frozenset[str] = frozenset({"steer", "queue"})
@@ -120,7 +110,7 @@ def parse_recipient(recipient: str) -> str:
 
 
 def parse_wake(wake: str | None) -> str | None:
-    """Validate locked Design §5.5 wake forms admitted by Mail.send (None, now, at:<T>, covered:<id>)."""
+    """Validate locked Design §5.5 wake forms admitted by Mail.send (None, now, at:<T>, covered:<id>, gone:<session>)."""
     if wake is None:
         return None
     if not isinstance(wake, str):
@@ -136,8 +126,13 @@ def parse_wake(wake: str | None) -> str | None:
         if digits.isascii() and digits.isdigit() and int(digits) > 0:
             return wake
         raise InvalidEnvelope(f"covered: wake requires a positive integer message id, got {wake!r}")
+    if wake.startswith("gone:"):
+        sid = wake[5:]
+        if sid and not any(ch.isspace() for ch in sid) and ":" not in sid:
+            return wake
+        raise InvalidEnvelope(f"gone: wake requires a non-empty session id, got {wake!r}")
     raise InvalidEnvelope(
-        f"unsupported wake {wake!r}: Mail.send admits only 'now', 'at:<time>', or 'covered:<id>'"
+        f"unsupported wake {wake!r}: Mail.send admits only 'now', 'at:<time>', 'covered:<id>', or 'gone:<session>'"
     )
 
 

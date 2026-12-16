@@ -464,7 +464,11 @@ def test_ring_passes_on_cover_gone_close_returned(tmp_path: Path) -> None:
             assert row["rang_on"] == want_rang_on
 
         assert len(delivered) == 4
+        assert "(rang_on: covered:done)" in delivered[0][1]
+        assert "(rang_on: gone)" in delivered[1][1]
         assert "(process gone)" in delivered[1][1]
+        assert "(rang_on: closed)" in delivered[2][1]
+        assert "(rang_on: returned)" in delivered[3][1]
     finally:
         store.close()
 

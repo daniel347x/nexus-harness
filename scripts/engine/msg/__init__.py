@@ -3,12 +3,10 @@ from __future__ import annotations
 
 from .store import Mail
 from .vocab import (
-    CutoverBlocked,
     InvalidEnvelope,
     InvalidRecipient,
     InvalidTransition,
     MailError,
-    MailNotLive,
     UnauthorizedAction,
 )
 from .worker import MailWorker, pass_one, settle_one
@@ -19,8 +17,6 @@ __all__ = [
     "pass_one",
     "settle_one",
     "MailError",
-    "MailNotLive",
-    "CutoverBlocked",
     "InvalidRecipient",
     "InvalidEnvelope",
     "UnauthorizedAction",

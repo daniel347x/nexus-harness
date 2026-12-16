@@ -920,3 +920,342 @@ def test_claim_invokes_x3_hooks_in_claim_tx_and_rolls_back_on_refusal(tmp_path: 
         assert row["marked_at"] is None
     finally:
         store.close()
+
+
+def test_default_pass_one_loads_declared_catalog_and_fails_loud_on_corrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO 2 (F5): default pass_one(store, mid) loads allocator-providers.json without catalog=."""
+    import allocator_providers
+
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_program(tx, "[ap:SIGSW3]", excluded_families=["rule:no_chinese"])
+            _seed_session(
+                tx,
+                "cc-ok",
+                engine="claude",
+                program="[ap:SIGSW3]",
+                model="anthropic/claude-opus-5-5",
+                requested_model="anthropic/claude-opus-5-5",
+            )
+            _seed_session(
+                tx,
+                "ses-ok",
+                engine="opencode",
+                program="[ap:SIGSW3]",
+                model=None,
+                requested_model="openai/gpt-6.1-sol",
+            )
+            _seed_session(
+                tx,
+                "agy-ok",
+                engine="antigravity",
+                program="[ap:SIGSW3]",
+                model="antigravity/gemini-4-neon",
+                requested_model="antigravity/gemini-4-neon",
+            )
+            _seed_session(
+                tx,
+                "ses-bad",
+                engine="opencode",
+                program="[ap:SIGSW3]",
+                model=None,
+                requested_model="ollama-cloud/deepseek-v4.1-flash",
+            )
+            m_cl = _insert_msg(tx, key="wo2p-cl", to="cc-ok", body="claude work")
+            m_oc = _insert_msg(tx, key="wo2p-oc", to="ses-ok", body="opencode work")
+            m_ag = _insert_msg(tx, key="wo2p-ag", to="agy-ok", body="neon work")
+            m_ex = _insert_msg(tx, key="wo2p-ex", to="ses-bad", body="excluded work")
+
+        # No catalog= kwarg passed: all 3 allowed engines pass through both claim and mark-tx X11 checks.
+        res_cl = pass_one(
+            store,
+            m_cl,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            host_send=lambda _eng, _p: {"status": "written"},
+            read_proc=lambda *_: "alive",
+            capture_self_witness=lambda _: dict(_WITNESS),
+            exts=_empty_exts(),
+        )
+        assert res_cl["outcome"] == "passed"
+
+        res_oc = pass_one(
+            store,
+            m_oc,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            opencode_prompt=lambda sid, text, delivery=None, *, id=None: (200, {"id": id}),
+            capture_self_witness=lambda _: dict(_WITNESS),
+            exts=_empty_exts(),
+        )
+        assert res_oc["outcome"] == "passed"
+
+        res_ag = pass_one(
+            store,
+            m_ag,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            host_send=lambda _eng, _p: {"status": "written"},
+            read_proc=lambda *_: "alive",
+            capture_self_witness=lambda _: dict(_WITNESS),
+            exts=_empty_exts(),
+        )
+        assert res_ag["outcome"] == "passed"
+
+        res_ex = pass_one(
+            store,
+            m_ex,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            opencode_prompt=lambda sid, text, delivery=None, *, id=None: (200, {"id": id}),
+            capture_self_witness=lambda _: dict(_WITNESS),
+            exts=_empty_exts(),
+        )
+        assert res_ex["claimed"] is False
+        assert res_ex["outcome"] == "not_admitted"
+
+        # Corrupt / missing catalog fails loudly with ProviderDataError.
+        bad_file = tmp_path / "corrupt-providers.json"
+        bad_file.write_text("{corrupt", encoding="utf-8")
+        monkeypatch.setattr(allocator_providers, "DATA_PATH", bad_file)
+        allocator_providers.load_provider_data.cache_clear()
+        try:
+            with pytest.raises(allocator_providers.ProviderDataError):
+                pass_one(
+                    store,
+                    m_ex,
+                    halt_lock_path=tmp_path / "no-halt.lock",
+                    capture_self_witness=lambda _: dict(_WITNESS),
+                    exts=_empty_exts(),
+                )
+        finally:
+            allocator_providers.load_provider_data.cache_clear()
+    finally:
+        store.close()
+
+
+def test_compose_delivered_text_names_every_rang_on_condition_even_with_caller_body(tmp_path: Path) -> None:
+    """WO 4 (F20): every rang_on condition evaluated by evaluate_wake is named in delivered ring text."""
+    from engine.msg.worker import compose_delivered_text
+
+    all_non_gone = (
+        "covered:done",
+        "covered:partial",
+        "covered:failed",
+        "covered:halted",
+        "covered:waiting",
+        "covered:handoff",
+        "closed",
+        "returned",
+        "time",
+    )
+    for cond in all_non_gone:
+        row = {"id": 101, "kind": "ring", "body": "caller supplied note", "rang_on": cond}
+        text = compose_delivered_text(row, row, rang_on=cond)
+        assert "[M-101]" in text
+        assert "caller supplied note" in text
+        assert f"(rang_on: {cond})" in text
+
+    gone_row = {"id": 102, "kind": "ring", "body": "watch note", "rang_on": "gone"}
+    t_proc = compose_delivered_text(gone_row, gone_row, rang_on="gone", gone_detail="process gone")
+    assert "(rang_on: gone)" in t_proc and "(process gone)" in t_proc and "watch note" in t_proc
+    t_boot = compose_delivered_text(gone_row, gone_row, rang_on="gone", gone_detail="host rebooted")
+    assert "(rang_on: gone)" in t_boot and "(host rebooted)" in t_boot
+
+    # End-to-end through pass_one for covered:partial, covered:failed, and time rings with caller bodies.
+    from engine.purge import schema as purge_schema
+
+    store = _open_store(tmp_path)
+    purge_schema.ensure(store)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "ses_waiter", engine="opencode", role="conductor")
+            _seed_session(tx, "ses_w_part", engine="opencode", role="worker")
+            tx.execute("UPDATE sessions SET covered_seq = 1, stop_kind = 'partial' WHERE id = 'ses_w_part'")
+            _seed_session(tx, "ses_w_fail", engine="opencode", role="worker")
+            tx.execute("UPDATE sessions SET covered_seq = 1, stop_kind = 'failed' WHERE id = 'ses_w_fail'")
+            m_part = _insert_msg(tx, key="work-part", to="ses_w_part", body="task p")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_w_part', passed_seq = 1 WHERE id = ?", (m_part,))
+            m_fail = _insert_msg(tx, key="work-fail", to="ses_w_fail", body="task f")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_w_fail', passed_seq = 1 WHERE id = ?", (m_fail,))
+            r_part = _insert_msg(tx, key="ring-part", kind="ring", to="ses_waiter", wake=f"covered:{m_part}", body="custom partial note")
+            r_fail = _insert_msg(tx, key="ring-fail", kind="ring", to="ses_waiter", wake=f"covered:{m_fail}", body="custom failed note")
+            r_time = _insert_msg(tx, key="ring-time", kind="ring", to="ses_waiter", wake="at:1000.0", body="custom timer note")
+
+        seen: list[str] = []
+        for mid, expected in ((r_part, "(rang_on: covered:partial)"), (r_fail, "(rang_on: covered:failed)"), (r_time, "(rang_on: time)")):
+            res = pass_one(
+                store,
+                mid,
+                halt_lock_path=tmp_path / "no-halt.lock",
+                opencode_prompt=lambda _sid, text, delivery=None, *, id=None: seen.append(text) or (200, {"id": id}),
+                capture_self_witness=lambda _: dict(_WITNESS),
+                exts=_empty_exts(),
+                clock=lambda: 1500.0,
+            )
+            assert res["outcome"] == "passed"
+            assert expected in seen[-1]
+    finally:
+        store.close()
+
+
+def test_deadline_claim_composes_claim_time_uncovered_inputs_via_owes_work_index(tmp_path: Path) -> None:
+    """WO 4 (F26): claiming deadline:<S>:<n> reads uncovered inputs in claim tx via idx_messages_owes_work."""
+    from engine.supervision import Deadlines
+
+    store = _open_store(tmp_path)
+    try:
+        with store.write(("state", "supervision")) as tx:
+            _seed_session(tx, "ses_inbox", engine="opencode", role="inbox", seat="role:inbox", holds_seat=1)
+            _seed_session(tx, "ses_worker", engine="opencode", role="worker")
+            _seed_session(tx, "ses_clean", engine="opencode", role="worker")
+            tx.execute("UPDATE sessions SET covered_seq = 1 WHERE id IN ('ses_worker', 'ses_clean')")
+
+            # Covered input (passed_seq=1 <= covered_seq=1) -> must NOT appear.
+            m_cov = _insert_msg(tx, key="dl-cov", to="ses_worker", body="already covered")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_worker', passed_seq = 1 WHERE id = ?", (m_cov,))
+            # Uncovered warm prompt (sender='job:oc-base-warm', passed_seq=2) -> must NOT appear.
+            m_warm = _insert_msg(tx, key="dl-warm", to="ses_worker", sender="job:oc-base-warm", body="warm ping")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_worker', passed_seq = 2 WHERE id = ?", (m_warm,))
+            # Uncovered ordinary input (passed_seq=3) -> MUST appear.
+            m_unc1 = _insert_msg(tx, key="dl-unc1", to="ses_worker", body="work 1")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_worker', passed_seq = 3 WHERE id = ?", (m_unc1,))
+            # Uncovered NULL-sender carry (passed_seq=4) -> MUST appear (consistent with owes_work).
+            m_unc2 = _insert_msg(tx, key="dl-unc2", to="ses_worker", body="carry work")
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'ses_worker', passed_seq = 4, sender = NULL WHERE id = ?",
+                (m_unc2,),
+            )
+            # Clean worker has only covered + warm -> must report explicit 'none'.
+            m_c1 = _insert_msg(tx, key="dl-c1", to="ses_clean", body="done")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_clean', passed_seq = 1 WHERE id = ?", (m_c1,))
+            m_cw = _insert_msg(tx, key="dl-cw", to="ses_clean", sender="job:oc-base-warm", body="warm")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_clean', passed_seq = 2 WHERE id = ?", (m_cw,))
+
+            dl_work = Deadlines.issue(
+                tx,
+                "ses_worker",
+                1700000100.0,
+                "session start",
+                sender="ses_inbox",
+                to="role:inbox",
+                env={"OPENCODE_SESSION_ID": "ses_inbox"},
+                now=1700000000.0,
+            )
+            dl_clean = Deadlines.issue(
+                tx,
+                "ses_clean",
+                1700000100.0,
+                "session start",
+                sender="ses_inbox",
+                to="role:inbox",
+                env={"OPENCODE_SESSION_ID": "ses_inbox"},
+                now=1700000001.0,
+            )
+            # Give inbox holder a passed seat_input so first-input gate admits the rings.
+            m_boot = _insert_msg(tx, key="dl-inbox-boot", to="ses_inbox", body="boot")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_inbox', passed_seq = 1 WHERE id = ?", (m_boot,))
+            tx.execute("UPDATE sessions SET seat_input = ? WHERE id = 'ses_inbox'", (m_boot,))
+
+        # Verify query plan for uncovered passed inputs strictly uses idx_messages_owes_work.
+        plan = " ".join(
+            r[3]
+            for r in store.read(
+                "EXPLAIN QUERY PLAN SELECT id FROM messages "
+                "WHERE passed_to = ? AND state = 'passed' "
+                "AND (sender IS NULL OR sender != 'job:oc-base-warm') AND passed_seq > ? ORDER BY passed_seq ASC",
+                ("ses_worker", 1),
+            )
+        )
+        assert "idx_messages_owes_work" in plan and "SCAN messages" not in plan
+
+        # Claim deadline ring for ses_worker at 1700000200.0; cover m_unc1 during adapter write to prove claim-time snapshot!
+        delivered_work: list[str] = []
+
+        def _oc_capture_and_cover(_sid: str, text: str, delivery: Any = None, *, id: Any = None) -> tuple[int, dict[str, Any]]:
+            delivered_work.append(text)
+            with store.write("state") as tx2:
+                tx2.execute("UPDATE sessions SET covered_seq = 4 WHERE id = 'ses_worker'")
+            return 200, {"id": id}
+
+        res1 = pass_one(
+            store,
+            dl_work["deadline_id"],
+            halt_lock_path=tmp_path / "no-halt.lock",
+            opencode_prompt=_oc_capture_and_cover,
+            capture_self_witness=lambda _: dict(_WITNESS),
+            exts=_empty_exts(),
+            clock=lambda: 1700000200.0,
+        )
+        assert res1["outcome"] == "passed"
+        text1 = delivered_work[0]
+        assert "ses_worker's recorded deadline 2023-11-14T22:15:00Z" in text1
+        assert "passed without a later recorded renewal; as of this claim (2023-11-14T22:16:40Z), uncovered inputs:" in text1
+        assert f"M-{m_unc1}, M-{m_unc2}" in text1
+        assert f"M-{m_cov}" not in text1
+        assert f"M-{m_warm}" not in text1
+        assert "(rang_on: time)" in text1
+        assert "inspect Room for uncovered inputs as of this claim" not in text1
+        for banned in ("stuck", "idle", "hung", "answered"):
+            assert banned not in text1.lower()
+
+        # Claim deadline ring for ses_clean -> explicit 'uncovered inputs: none'.
+        delivered_clean: list[str] = []
+        res2 = pass_one(
+            store,
+            dl_clean["deadline_id"],
+            halt_lock_path=tmp_path / "no-halt.lock",
+            opencode_prompt=lambda _sid, text, delivery=None, *, id=None: delivered_clean.append(text) or (200, {"id": id}),
+            capture_self_witness=lambda _: dict(_WITNESS),
+            exts=_empty_exts(),
+            clock=lambda: 1700000205.0,
+        )
+        assert res2["outcome"] == "passed"
+        text2 = delivered_clean[0]
+        assert "ses_clean's recorded deadline 2023-11-14T22:15:00Z" in text2
+        assert "as of this claim (2023-11-14T22:16:45Z), uncovered inputs: none." in text2
+        assert "(rang_on: time)" in text2
+        for banned in ("stuck", "idle", "hung", "answered"):
+            assert banned not in text2.lower()
+    finally:
+        store.close()
+
+
+def test_parse_wake_admits_gone_session_and_retired_shims_removed(tmp_path: Path) -> None:
+    """WO 5 (F21): parse_wake accepts gone:<session>; MailNotLive and CutoverBlocked are removed."""
+    import engine.msg as engine_msg
+    import engine.msg.vocab as engine_vocab
+    from engine.msg import InvalidEnvelope, Mail
+    from engine.purge import schema as purge_schema
+
+    assert not hasattr(engine_msg, "MailNotLive")
+    assert not hasattr(engine_msg, "CutoverBlocked")
+    assert not hasattr(engine_vocab, "MailNotLive")
+    assert not hasattr(engine_vocab, "CutoverBlocked")
+
+    assert engine_vocab.parse_wake("gone:cc-123") == "gone:cc-123"
+    assert engine_vocab.parse_wake("gone:ses_abc") == "gone:ses_abc"
+    assert engine_vocab.parse_wake("gone:agy-456") == "gone:agy-456"
+    for bad in ("gone:", "gone:   ", "gone:cc 1", "gone:role:inbox"):
+        with pytest.raises(InvalidEnvelope):
+            engine_vocab.parse_wake(bad)
+
+    store = _open_store(tmp_path)
+    purge_schema.ensure(store)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "ses_sender", engine="opencode", role="conductor")
+            _seed_session(tx, "cc-watched", engine="claude", role="worker")
+        row, created = Mail(store).send(
+            kind="ring",
+            body="watch base loss",
+            key="wo5-gone-ring-1",
+            to="role:inbox",
+            wake="gone:cc-watched",
+            env={"OPENCODE_SESSION_ID": "ses_sender"},
+        )
+        assert created is True
+        assert row["wake"] == "gone:cc-watched"
+    finally:
+        store.close()

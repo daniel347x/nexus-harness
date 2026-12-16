@@ -726,14 +726,16 @@ def test_f4_x14_provenance_rules_carry_rule7_rule5_and_combined_f4_f6_multihook(
         )
         assert m_job["sender"] == "job:oc-mem-claims" and m_job["author_kind"] == "job" and m_job["door"] is None
 
-        m_eng, _ = mail.send(
-            kind="notice",
-            body="engine notice",
-            key="f4-eng-notice",
-            to="ses_mgr",
-            system_sender="engine",
-            now=1700000041.0,
-        )
+        with store.write("state") as tx:
+            m_eng, _ = state_messages.send_message(
+                tx,
+                kind="notice",
+                body="engine notice",
+                key="f4-eng-notice",
+                to="ses_mgr",
+                system_sender="engine",
+                now=1700000041.0,
+            )
         assert m_eng["author_kind"] == "job" and m_eng["door"] is None
 
         m_agent, _ = mail.send(
@@ -783,7 +785,7 @@ def test_f4_x14_provenance_rules_carry_rule7_rule5_and_combined_f4_f6_multihook(
         empty_cfg = _write_test_ownership(tmp_path, name="no_f4.toml", include_f4=False)
         monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", empty_cfg)
         with pytest.raises(StateRefused) as exc_r7a:
-            mail.send(kind="notice", body="x", key="r7-miss", to="ses_mgr", system_sender="engine")
+            mail.send(kind="notice", body="x", key="r7-miss", to="ses_mgr", env={"OPENCODE_SESSION_ID": "ses_mgr"})
         assert exc_r7a.value.code == "required_piece_missing:F4"
 
         broken_cfg = _write_test_ownership(
@@ -800,7 +802,7 @@ def test_f4_x14_provenance_rules_carry_rule7_rule5_and_combined_f4_f6_multihook(
         )
         monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", broken_cfg)
         with pytest.raises(StateRefused) as exc_r7b:
-            mail.send(kind="notice", body="x", key="r7-broken", to="ses_mgr", system_sender="engine")
+            mail.send(kind="notice", body="x", key="r7-broken", to="ses_mgr", env={"OPENCODE_SESSION_ID": "ses_mgr"})
         assert exc_r7b.value.code == "required_piece_missing:F4"
 
         # 7. Rule 5: core-only build ('app' absent from SCHEMA_CODE_VERSIONS & store) succeeds with empty TOML.
@@ -817,7 +819,7 @@ def test_f4_x14_provenance_rules_carry_rule7_rule5_and_combined_f4_f6_multihook(
                 body="core-only",
                 key="r5-core",
                 to="ses_core_mgr",
-                system_sender="engine",
+                env={"OPENCODE_SESSION_ID": "ses_core_mgr"},
                 now=1700000060.0,
             )
             assert m_r5["door"] is None and m_r5["author_kind"] is None
