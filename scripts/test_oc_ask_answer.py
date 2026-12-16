@@ -851,27 +851,24 @@ def test_wait_on_refuses_no_message_and_not_an_ask(tmp_path: Path) -> None:
         store.close()
 
 
-def test_cut_flags_rejected(tmp_path: Path) -> None:
+def test_cut_flags_rejected() -> None:
     ap = oc_ask.build_parser()
     for argv in (
         ["cc-1", "--when", "idle"],
         ["cc-1", "--when-idle", "300"],
+        ["--wait-on", "M-1", "--check-answer"],
+        ["cc-1", "--check-model", "claude-haiku-5-5:high"],
+        ["--wait-on", "M-1", "--check-model", "claude-haiku-5-5:high"],
     ):
         with pytest.raises(SystemExit) as exc:
             ap.parse_args(argv)
         assert exc.value.code == 2
 
-    # Pending D4-15 --check-answer refuses visibly without running
-    store = _open_store(tmp_path)
-    try:
-        with pytest.raises(oc_ask.Refused, match="pending_d4_15"):
-            oc_ask.ask(
-                ap.parse_args(["--wait-on", "M-1", "--check-answer"]),
-                store=store,
-                env={},
-            )
-    finally:
-        store.close()
+    # Dan's seven cuts [ap:CDRNX9]: CHECK_MODEL / --check-answer / --check-model removed from oc_ask.py
+    assert not hasattr(oc_ask, "CHECK_MODEL")
+    src = Path(oc_ask.__file__).read_text(encoding="utf-8")
+    for token in ("CHECK_MODEL", "--check-answer", "--check-model", "check_answer", "check_model"):
+        assert token not in src
 
 
 def test_answer_refused_when_non_session_sender(
@@ -997,49 +994,6 @@ def test_observe_answer_prints_recorded_returned_why_or_not_recorded(tmp_path: P
         joined_none = "\n".join(lines_none)
         assert "returned_why: not recorded" in joined_none
         assert "undelivered" not in joined_none
-    finally:
-        store.close()
-
-
-def test_standalone_check_model_refused_loudly(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    store = _open_store(tmp_path)
-    try:
-        asker_env = _seed_session(store, "ses_cm_asker", socket="[ap:ASKCM1]")
-        _seed_session(store, "cc-cm-target", engine="claude")
-        qf = _write_q(tmp_path, "qcm.md", "Standalone check-model test.")
-        captures: list[tuple[str, str]] = []
-
-        def forbid_capture(parent: str, title: str, body: str) -> str:
-            captures.append((parent, title))
-            raise AssertionError("must not capture on pending_4h refusal")
-
-        ap = oc_ask.build_parser()
-        for argv in (
-            ["cc-cm-target", "--check-model", "claude-haiku-5-5:high", "--file", str(qf)],
-            ["cc-cm-target", "--check-model", "", "--file", str(qf), "--no-record"],
-            ["--wait-on", "M-1", "--check-model", "claude-haiku-5-5:high"],
-        ):
-            with pytest.raises(oc_ask.Refused) as exc_info:
-                oc_ask.ask(ap.parse_args(argv), store=store, env=asker_env, capture=forbid_capture)
-            msg = str(exc_info.value)
-            assert "pending_4h" in msg
-            assert "--check-model" in msg
-            assert "D4-15" in msg
-            assert "11-s11-BVE3OL.md:27, :104, :154" in msg
-
-        # Verify CLI main() exits non-zero (4) before opening any store and prints refusal to stderr
-        capsys.readouterr()
-        rc = oc_ask.main(["cc-cm-target", "--check-model", "claude-haiku-5-5:high", "--file", str(qf), "--no-record"])
-        err = capsys.readouterr().err
-        assert rc == 4
-        assert "pending_4h" in err
-        assert "--check-model" in err
-
-        assert captures == []
-        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
     finally:
         store.close()
 
@@ -1197,8 +1151,6 @@ def test_ask_explicit_empty_arguments_refused_before_opening_store(
         force_context=False,
         no_record=True,
         socket=None,
-        check_answer=False,
-        check_model=None,
     )
     with pytest.raises(oc_ask.Refused, match="invalid_argument.*--manager"):
         oc_ask.ask(ns_empty_mgr, store=None, env={}, capture=forbid_capture)

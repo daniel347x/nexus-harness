@@ -229,12 +229,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--desk", metavar="NNN", default=None, help="speak as Desk-NNN")
     ap.add_argument("--allocator", action="store_true", help="speak as Seat allocator")
     ap.add_argument("--tripwire", action="store_true", help="speak as attested Sentinel tripwire unit")
-    ap.add_argument("--note", action="store_true", help="PENDING 4h: record-only note")
-    ap.add_argument("--note-id", metavar="ID", default=None, help="stable id for --note (PENDING 4h)")
 
     # Accepted so pending-design flags refuse visibly by pending ID rather than looking cut or being dropped.
     ap.add_argument("--about", metavar="REF", default=None, help="PENDING D4-12: structured message reference")
-    ap.add_argument("--fallback-program", metavar="AP", default=None, help="PENDING D4-14: fallback program")
     ap.add_argument("--resend", metavar="M-N", default=None, help="PENDING 2q: resend via oc.sh room mail resolve")
     return ap
 
@@ -347,14 +344,8 @@ def _read_only_tx(store: Store) -> Any:
 def _check_pending_flags(args: argparse.Namespace) -> str | None:
     if getattr(args, "about", None) is not None:
         return "pending_d4_12: --about requires messages.ref (PENDING D4-12)"
-    if getattr(args, "fallback_program", None) is not None:
-        return "pending_d4_14: --fallback-program is PENDING D4-14"
     if getattr(args, "resend", None) is not None:
         return "pending_2q: --resend routes through oc.sh room mail resolve (PENDING 2q)"
-    if getattr(args, "note", False):
-        return "pending_4h: --note lands in checkpoint 4h (U4-P17, packet-u4k 11-s11-BVE3OL.md:103, :154)"
-    if getattr(args, "note_id", None) is not None:
-        return "pending_4h: --note-id lands in checkpoint 4h (U4-P17, packet-u4k 11-s11-BVE3OL.md:103, :154)"
     return None
 
 
@@ -362,7 +353,7 @@ def _check_pending_flags(args: argparse.Namespace) -> str | None:
 #   id=oc-steer@manager_admission,
 #   slice_labels=opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Sole strictly read-only Manager-steer admission predicate (11-s11:103, S1 [ap:CGDE07], X-8 for oc_managers): evaluates (room, caller_id, target) over built Room + I-3 facts, permitting Manager self-sends with zero 'yourself' refusal, classifying manager_fork and attested units as non-Managers (keeping job:oc-tripwire 8000-char --asks cap), enforcing no_primary_holder / non_manager_rules / too_long / no_longer_current, and returning action='continue_closed_primary' rather than delivering to closed former primaries.,
+#   comment=Sole strictly read-only Manager-steer admission predicate (11-s11:103, S1 [ap:CGDE07], X-8 for oc_managers): evaluates (room, caller_id, target) over built Room + I-3 facts, permitting Manager self-sends with zero 'yourself' refusal, classifying manager_fork and attested units as non-Managers (keeping job:oc-tripwire 8000-char --asks cap), enforcing no_primary_holder / non_manager_rules / too_long / no_longer_current, and refusing target_closed on core-closed Manager rows (close_requested_at IS NOT NULL; D4-24 continuation cut by Dan [ap:CDRNX9]).,
 # ]
 def manager_admission(
     room: Room,
@@ -504,7 +495,14 @@ def manager_admission(
         status_line = f"status: current primary is {primary_id}"
         if target_row.get("close_requested_at") is None:
             return (True, None, status_line, None, "deliver", False)
-        return (True, None, status_line, None, "continue_closed_primary", False)
+        return (
+            False,
+            "target_closed",
+            f"session {target_row.get('id')} is closed; current primary is {primary_id}",
+            "current",
+            None,
+            False,
+        )
 
     # Non-primary session row (e.g. an open manager_fork listed by oc.sh managers before D4-24 sub-session schema).
     if is_tripwire:
@@ -517,20 +515,11 @@ def manager_admission(
             False,
         )
     if target_row.get("close_requested_at") is not None:
-        if not is_manager_caller:
-            return (
-                False,
-                "target_closed",
-                f"session {target_row.get('id')} is closed",
-                "current",
-                None,
-                False,
-            )
         return (
             False,
-            "pending_d4_24",
-            f"closed session {target_row.get('id')} requires D4-24 continuation contract",
-            None,
+            "target_closed",
+            f"session {target_row.get('id')} is closed",
+            "current",
             None,
             False,
         )
@@ -589,7 +578,7 @@ def _resolve_target(
             return (
                 None,
                 None,
-                "pending_d4_24: --manager NNN / NNN-x logical-representative lookup lands in 4h (D4-24); "
+                "pending_d4_24: --manager NNN / NNN-x indexed open/page-closed lookup lands in 4h (D4-24 (a)-(b)); "
                 "pass --manager inbox|desk|primary or --sid <session_id>",
             )
         try:
@@ -994,12 +983,6 @@ def _run_impl(
                 instead_suffix = f" (instead: {instead})" if instead else ""
                 _err(f"REFUSED: {code}: {why}{instead_suffix}")
                 return EXIT_ATTENTION if code == "no_primary_holder" else EXIT_CLI_REFUSED
-            if action == "continue_closed_primary":
-                _err(
-                    "REFUSED: pending_d4_24: continuation of closed former primary requires "
-                    "D4-24 (e) compound continuation-and-send contract"
-                )
-                return EXIT_CLI_REFUSED
             if why:
                 out(why)
 
@@ -1123,7 +1106,7 @@ def _run_impl(
 #   id=oc_steer@run,
 #   slice_labels=opc-basic,opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Single 4a+U4-P9+M2 oc.sh steer execution path: rejects cut and pending flags visibly, resolves caller by I-3, enforces --tripwire unconditionally (strictly job:oc-tripwire, --asks only, current role:primary only, <=8000 chars), supports kept --follow-up [ap:X] with --rules (composing follow-up [ap:X]:), pre-checks Room.message_by_key before capture, resolves target strictly by argument, validates --desk NNN and --allocator speaker flags against held I-3 seats and seat_number, enforces read-only manager_admission for Manager targets (S1 self-send admitted; closed former primary refused pending_d4_24), files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
+#   comment=Single 4a+U4-P9+M2 oc.sh steer execution path: rejects cut and pending flags visibly, resolves caller by I-3, enforces --tripwire unconditionally (strictly job:oc-tripwire, --asks only, current role:primary only, <=8000 chars), supports kept --follow-up [ap:X] with --rules (composing follow-up [ap:X]:), pre-checks Room.message_by_key before capture, resolves target strictly by argument, validates --desk NNN and --allocator speaker flags against held I-3 seats and seat_number, enforces read-only manager_admission for Manager targets (S1 self-send admitted; core-closed Manager rows refused target_closed), runs G7 context guard via oc_ask.context_reading/context_guard on direct session targets, files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
 # ]
 def run(
     args: argparse.Namespace,

@@ -40,22 +40,6 @@ POLL = 2.0
 RECENT = 40
 EXIT_ATTENTION = 4
 
-CHECK_MODEL = "claude-haiku-5-5:xhigh"
-CHECK_SYSTEM = (
-    "You decide whether an AI agent has already answered a question it was asked, or is still working "
-    "toward the answer. You select; you never write or rewrite an answer."
-)
-CHECK_PROMPT = (
-    "An agent was asked the question below{raced}{notified}. Its replies since the question follow, "
-    "numbered, with what happened between them (a tool call, a notification). Has the agent finished "
-    "answering and moved on to other work, or is it still working on the answer (looking things up, asking "
-    "someone, saying it will report back)? Only when it has clearly finished, name the replies that make "
-    "up its answer. Reply with one JSON object and nothing else: `{{\"verdict\": \"waiting\"}}` or "
-    "`{{\"verdict\": \"answered\", \"messages\": [the numbers, in order]}}`."
-)
-CHECK_RACED = "; it reached the agent in the middle of other work"
-CHECK_NOTIFIED = "; since then a notification of other work has arrived"
-
 _HEADS = ("Dan's question (relayed by", "Question from ")
 
 
@@ -305,17 +289,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="explicit Anchor Point parent [ap:X] for the Q&A record",
     )
-    ap.add_argument(
-        "--check-answer",
-        action="store_true",
-        help="PENDING D4-15: optional conversation review (refused in 4a until Unit 9 reader lands)",
-    )
-    ap.add_argument(
-        "--check-model",
-        metavar="MODEL[:EFFORT]",
-        default=None,
-        help="PENDING 4h (D4-15): model selection for --check-answer (refused in 4a until Unit 9 reader lands)",
-    )
     return ap
 
 
@@ -552,14 +525,6 @@ def ask(
     out: Callable[[str], Any] = print,
 ) -> int:
     """Send one ask through Mail.send (always delivery='queue') or observe an existing ask with --wait-on."""
-    if getattr(a, "check_answer", False):
-        raise Refused("pending_d4_15: --check-answer requires Unit 9 conversation reader (PENDING D4-15)")
-    if getattr(a, "check_model", None) is not None:
-        raise Refused(
-            "pending_4h: --check-model (paired with --check-answer, PENDING D4-15) lands in checkpoint 4h "
-            "(U4-P17, packet-u4k 11-s11-BVE3OL.md:27, :104, :154)"
-        )
-
     wait_on_id: int | None = None
     if a.wait_on is not None:
         if not isinstance(a.wait_on, str) or not a.wait_on.strip():

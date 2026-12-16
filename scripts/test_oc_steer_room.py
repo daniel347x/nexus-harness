@@ -911,11 +911,18 @@ def test_cut_flags_rejected() -> None:
         ["--manager", "--writes", "--file", "x.md", "--queue-class", "urgent"],
         ["--manager", "--writes", "--file", "x.md", "--keep-hold"],
         ["--manager", "--writes", "--offer", "--file", "x.md"],
+        ["--manager", "--writes", "--note", "--file", "x.md"],
+        ["--manager", "--writes", "--note-id", "n1", "--file", "x.md"],
+        ["--manager", "--writes", "--fallback-program", "[ap:P12345]", "--file", "x.md"],
     ]
     for argv in cut_flag_cases:
         with pytest.raises(SystemExit) as exc:
             ap.parse_args(argv)
         assert exc.value.code == 2
+
+    src = Path(oc_steer.__file__).read_text(encoding="utf-8")
+    for token in ("--note", "--note-id", "--fallback-program", "continue_closed_primary"):
+        assert token not in src
 
 
 def test_oc_steer_does_not_refuse_self_send(tmp_path: Path) -> None:
@@ -957,9 +964,7 @@ def test_pending_flags_refuse_loudly_without_silent_drop(
         f = _write_text(tmp_path, "p.md", "Pending check.")
         cases = [
             (["--manager", "--writes", "--about", "DR-1", "--file", str(f)], "pending_d4_12"),
-            (["--manager", "--writes", "--fallback-program", "[ap:P12345]", "--file", str(f)], "pending_d4_14"),
             (["--manager", "--writes", "--resend", "M-1", "--file", str(f)], "pending_2q"),
-            (["--manager", "--note", "--note-id", "n1", "--file", str(f)], "pending_4h"),
             (["--manager", "420", "--writes", "--file", str(f)], "pending_d4_24"),
             (["--manager", "420-a", "--writes", "--file", str(f)], "pending_d4_24"),
         ]
@@ -1038,40 +1043,6 @@ def test_manager_empty_or_whitespace_refused_loudly(
         )
         assert rc_prog == 0
         assert Room.over(store).message_by_key("steer:ses_emp_mgr:prog-ok")["data"]["to"] == "program:[ap:PRGEMP]"
-    finally:
-        store.close()
-
-
-def test_pending_4h_standalone_note_id_refused_loudly(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    store = _open_store(tmp_path)
-    try:
-        caller_env = _seed_session(store, "ses_pend4h", socket="[ap:SOCK4H]")
-        f = _write_text(tmp_path, "p4h.md", "Pending 4h flags.")
-        captures: list[tuple[str, str]] = []
-
-        def forbid_capture(parent: str, title: str, body: str) -> str:
-            captures.append((parent, title))
-            raise AssertionError("must not capture on pending_4h refusal")
-
-        cases = [
-            (["--manager", "--writes", "--note-id", "n-standalone", "--record", "--file", str(f)], "--note-id"),
-            (["--manager", "--writes", "--note-id", "", "--file", str(f)], "--note-id"),
-        ]
-        for cli, flag_name in cases:
-            capsys.readouterr()
-            args = oc_steer.build_parser().parse_args(cli)
-            rc = oc_steer.run(args, store=store, env=caller_env, capture=forbid_capture)
-            err = capsys.readouterr().err
-            assert rc == 2
-            assert "pending_4h" in err
-            assert flag_name in err
-            assert "11-s11-BVE3OL.md:103" in err
-
-        assert captures == []
-        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
     finally:
         store.close()
 
@@ -2017,18 +1988,25 @@ def test_manager_admission_self_current_former_open_and_non_manager_rules(
             True, None, "status: current primary is cc-primary-cur", None, "deliver", False
         )
         assert oc_steer.manager_admission(room, "cc-primary-cur", "cc-primary-old-closed", kind="writes") == (
-            True, None, "status: current primary is cc-primary-cur", None, "continue_closed_primary", False
+            False,
+            "target_closed",
+            "session cc-primary-old-closed is closed; current primary is cc-primary-cur",
+            "current",
+            None,
+            False,
         )
 
-        # Live CLI to closed former primary refuses pending_d4_24 and NEVER writes a message to the closed row.
+        # Live CLI to closed former primary refuses target_closed (Dan [ap:CDRNX9] cut continuation) and writes nothing.
         capsys.readouterr()
         rc_closed = oc_steer.run(
             oc_steer.build_parser().parse_args(["--sid", "cc-primary-old-closed", "--writes", "--file", str(f_short)]),
             store=store,
             env=pri_env,
         )
+        err_closed = capsys.readouterr().err
         assert rc_closed == oc_steer.EXIT_CLI_REFUSED
-        assert "pending_d4_24" in capsys.readouterr().err
+        assert "target_closed" in err_closed
+        assert "pending_d4_24" not in err_closed
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
 
         # Live CLI from Manager to open former primary delivers and prints status naming current primary.
@@ -2047,11 +2025,11 @@ def test_manager_admission_self_current_former_open_and_non_manager_rules(
         store.close()
 
 
-def test_manager_admission_is_read_only_dry_run_never_starts_continuation_and_reads_no_workflowy_directory(
+def test_manager_admission_is_read_only_and_reads_no_workflowy_directory(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """11-s11:174: manager_admission works over Store.reader() with zero writes and dry-run never starts continuation."""
+    """11-s11:166 + Dan [ap:CDRNX9]: manager_admission works over Store.reader() with zero writes."""
     db_path = tmp_path / "u4_adm_ro.sqlite3"
     store = Store.open(db_path, create=True)
     state_schema.ensure(store)
@@ -2080,12 +2058,17 @@ def test_manager_admission_is_read_only_dry_run_never_starts_continuation_and_re
             True, None, None, None, "deliver", False
         )
         assert oc_steer.manager_admission(ro_room, "cc-pri-ro", "cc-pri-ro-closed") == (
-            True, None, "status: current primary is cc-pri-ro", None, "continue_closed_primary", False
+            False,
+            "target_closed",
+            "session cc-pri-ro-closed is closed; current primary is cc-pri-ro",
+            "current",
+            None,
+            False,
         )
     finally:
         reader.close()
 
-    # --dry-run on closed former primary refuses pending_d4_24 and writes zero rows.
+    # --dry-run on closed former primary refuses target_closed and writes zero rows.
     store2 = Store.open(db_path)
     try:
         f = _write_text(tmp_path, "dry.md", "Dry run check.")
@@ -2097,11 +2080,65 @@ def test_manager_admission_is_read_only_dry_run_never_starts_continuation_and_re
             store=store2,
             env=pri_env,
         )
+        err_dry = capsys.readouterr().err
         assert rc == oc_steer.EXIT_CLI_REFUSED
-        assert "pending_d4_24" in capsys.readouterr().err
+        assert "target_closed" in err_dry
+        assert "pending_d4_24" not in err_dry
         assert store2.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
     finally:
         store2.close()
+
+
+def test_manager_admission_refuses_target_closed_on_core_closed_manager_rows(
+    tmp_path: Path,
+) -> None:
+    """11-s11:166 + Dan [ap:CDRNX9]: every core-closed Manager row refuses target_closed for every caller."""
+    store = _open_store(tmp_path)
+    try:
+        _seed_session(
+            store, "cc-pri-cut", engine="claude", role="manager", seat="role:primary", seat_number=433, holds_seat=1
+        )
+        _seed_session(
+            store,
+            "cc-former-closed",
+            engine="claude",
+            role="manager",
+            seat="role:primary",
+            seat_number=432,
+            holds_seat=0,
+            close_requested_at=1600.0,
+        )
+        _seed_session(
+            store,
+            "cc-sub-closed",
+            engine="claude",
+            role="manager_fork",
+            close_requested_at=1601.0,
+        )
+        _seed_session(store, "ses_worker_cut", role="worker")
+        room = Room.over(store)
+
+        # Manager caller targeting core-closed former primary -> target_closed (instead='current')
+        assert oc_steer.manager_admission(room, "cc-pri-cut", "cc-former-closed", kind="writes") == (
+            False,
+            "target_closed",
+            "session cc-former-closed is closed; current primary is cc-pri-cut",
+            "current",
+            None,
+            False,
+        )
+        # Manager caller AND worker caller targeting core-closed non-primary -> target_closed (never pending_d4_24)
+        for caller in ("cc-pri-cut", "ses_worker_cut"):
+            assert oc_steer.manager_admission(room, caller, "cc-sub-closed", kind="asks") == (
+                False,
+                "target_closed",
+                "session cc-sub-closed is closed",
+                "current",
+                None,
+                False,
+            )
+    finally:
+        store.close()
 
 
 def test_manager_admission_takes_i3s_whole_caller_domain_attested_jobs_as_non_managers_and_the_tripwire_rule(
