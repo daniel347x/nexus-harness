@@ -340,6 +340,7 @@ def send_inbox_notice(
             delivery="steer",
             wake="now",
             attested_actor=actor,
+            act="notice",
             now=ts,
         )
     finally:

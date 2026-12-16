@@ -41,17 +41,15 @@ SYSTEM_UNIT_DIR = Path("/etc/systemd/system")
 
 
 def _default_service_path(home: str) -> str:
-    """Build deterministic POSIX PATH from config/native_surface.toml plus user local bin."""
-    import tomllib
+    """Read the maintained native surface validator; invalid or missing PATH configuration raises visibly."""
+    import native_surface
 
     surface_path = HERE.parent / "config" / "native_surface.toml"
-    base_entries: list[str] = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
-    if surface_path.is_file():
-        data = tomllib.loads(surface_path.read_text(encoding="utf-8"))
-        cfg_base = data.get("path", {}).get("base_posix_path")
-        if isinstance(cfg_base, list) and all(isinstance(p, str) and p for p in cfg_base):
-            base_entries = list(cfg_base)
-    ordered = [f"{home}/.local/bin", *base_entries]
+    try:
+        base_entries = native_surface._load(surface_path)["path"]["base_posix_path"]
+    except native_surface.InventoryError as exc:
+        raise RuntimeError(f"{surface_path}: {exc}") from exc
+    ordered = [f"{home}/.local/bin", f"{home}/.opencode/bin", *base_entries]
     seen: set[str] = set()
     unique: list[str] = []
     for entry in ordered:
@@ -253,14 +251,14 @@ def run_once(
 
         room = Room(active_store)
         claude_ans = room.open_sessions(engine="claude", live=False)
-        if not claude_ans.get("ok"):
-            code = claude_ans.get("code") or "store_read_error"
-            print(f"store_read_error: open_sessions(claude) -> {code}", file=stream)
+        if claude_ans.get("ok") is not True:
+            err = claude_ans.get("error") or claude_ans
+            print(f"store_read_error: open_sessions(claude) -> {err.get('code')}: {err.get('message')}", file=stream)
             return 1, results
         neon_ans = room.open_sessions(engine="antigravity", live=False)
-        if not neon_ans.get("ok"):
-            code = neon_ans.get("code") or "store_read_error"
-            print(f"store_read_error: open_sessions(antigravity) -> {code}", file=stream)
+        if neon_ans.get("ok") is not True:
+            err = neon_ans.get("error") or neon_ans
+            print(f"store_read_error: open_sessions(antigravity) -> {err.get('code')}: {err.get('message')}", file=stream)
             return 1, results
 
         rows = sorted(
@@ -283,10 +281,11 @@ def run_once(
             if prog is not None:
                 if prog not in program_open_cache:
                     prog_ans = room.program(prog)
-                    if not prog_ans.get("ok"):
-                        program_open_cache[prog] = False
-                    else:
-                        program_open_cache[prog] = prog_ans["data"].get("lifecycle") == "open"
+                    if prog_ans.get("ok") is not True:
+                        err = prog_ans.get("error") or prog_ans
+                        print(f"store_read_error: program({prog}) -> {err.get('code')}: {err.get('message')}", file=stream)
+                        return 1, results
+                    program_open_cache[prog] = prog_ans["data"].get("lifecycle") == "open"
                 if not program_open_cache[prog]:
                     continue
 

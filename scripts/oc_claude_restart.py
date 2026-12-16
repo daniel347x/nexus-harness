@@ -66,7 +66,7 @@ def _room_error(label: str, answer: Any) -> oc_backend.SeatError:
 #   id=opc@close_covered,
 #   slice_labels=opc-basic,opc-claude-restart,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=One standalone pass over Room.open_sessions(engine='claude'|'antigravity', live=False) closing via real Unit 2 I-8 oc_seat.cmd_close each session whose core sessions.owes_work reads false; nothing else decides.,
+#   comment=Read open Claude/Neon sessions and owes_work through Room, close covered sessions through real oc_seat.cmd_close, and report nonzero close returns or exceptions in failed rather than closed.,
 # ]
 def close_covered(
     *,
@@ -76,7 +76,7 @@ def close_covered(
     socket_path: Path | str | None = None,
     env: Mapping[str, Any] | None = None,
 ) -> dict[str, list[str]]:
-    """Close each open Claude-host session whose core ``sessions.owes_work`` reads False via ``oc_seat.cmd_close``."""
+    """Close covered sessions through cmd_close and distinguish successful, failed, and kept sessions."""
     owned = False
     if room is not None:
         target_store, target_room = room.store, room
@@ -98,6 +98,7 @@ def close_covered(
 
         closed: list[str] = []
         kept: list[str] = []
+        failed: list[str] = []
         conn = host
         for row in open_rows:
             sid = str(row["id"])
@@ -107,17 +108,26 @@ def close_covered(
             if bool(owes_ans["data"]["owes_work"]):
                 kept.append(sid)
                 continue
-            if conn is None and socket_path is not None:
-                conn = oc_backend.connect(socket_path=socket_path, require_seats=False, wait=True)
-            oc_seat.cmd_close(
-                argparse.Namespace(sid=sid),
-                store=target_store,
-                room=target_room,
-                host=conn,
-                env=env,
-            )
-            closed.append(sid)
-        return {"closed": closed, "kept": kept}
+            try:
+                if conn is None and socket_path is not None:
+                    conn = oc_backend.connect(socket_path=socket_path, require_seats=False, wait=True)
+                rc = oc_seat.cmd_close(
+                    argparse.Namespace(sid=sid),
+                    store=target_store,
+                    room=target_room,
+                    host=conn,
+                    env=env,
+                )
+            except Exception as exc:
+                failed.append(sid)
+                print(f"close-covered: {sid}: {type(exc).__name__}: {exc}", file=sys.stderr)
+                continue
+            if rc != 0:
+                failed.append(sid)
+                print(f"close-covered: {sid}: close exited {rc}", file=sys.stderr)
+            else:
+                closed.append(sid)
+        return {"closed": closed, "kept": kept, "failed": failed}
     finally:
         if owned:
             target_store.close()
@@ -127,7 +137,7 @@ def close_covered(
 #   id=opc@oc_claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,opc-runtime-compat,
 #   kind=ast,
-#   comment=Synchronous CLI entry for oc.sh claude_restart: standalone --close-covered over Room.open_sessions(engine='claude'|'antigravity') + sessions.owes_work + real oc_seat.cmd_close, or direct delegation to claude_headless.restart.main (warm restart, --account LABEL [--expected-active LABEL], --compact-store [--warm] [--host-already-stopped], --status ID, --operations) with zero detached subprocesses, popups, or settlement loops.,
+#   comment=Synchronous restart CLI: --close-covered reports closed/kept/failed from real Room and cmd_close and exits nonzero on any failed close; all other verbs delegate to the existing restart owner with no new worker or wait loop.,
 # ]
 def main(
     argv: Sequence[str] | None = None,
@@ -137,7 +147,7 @@ def main(
     host: Any = None,
     env: Mapping[str, Any] | None = None,
 ) -> int:
-    """Run standalone ``--close-covered`` or delegate to the synchronous restart CLI."""
+    """Run close-covered with a nonzero exit on failed closes, or delegate to the synchronous restart CLI."""
     argv_list = list(sys.argv[1:] if argv is None else argv)
     if any(arg == "--close-covered" or arg.startswith("--close-covered=") for arg in argv_list):
         args = _build_close_covered_parser().parse_args(argv_list)
@@ -160,8 +170,8 @@ def main(
                     socket_path=args.socket_path,
                     env=env,
                 )
-                print(f"close-covered: closed {len(result['closed'])}, kept {len(result['kept'])}")
-            return 0
+                print(f"close-covered: closed {len(result['closed'])}, kept {len(result['kept'])}, failed {len(result['failed'])}")
+            return restart.ERROR_EXIT if result["failed"] else 0
         except oc_backend.SeatError as exc:
             return oc_backend.report(exc)
         except Exception as exc:

@@ -411,6 +411,91 @@ def _write_unit_registry(path: Path, body: str) -> Path:
     return path
 
 
+def _attest_login_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from engine import identity
+
+    cgroup = tmp_path / "login-watch.cgroup"
+    cgroup.write_text("0::/system.slice/oc-login-watch.service\n", encoding="utf-8")
+    ns = tmp_path / "login-watch.ns"
+    ns.symlink_to(identity.INIT_CGROUP_NS)
+    monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", cgroup)
+    monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns)
+
+
+def test_attested_login_notice_writes_real_memory_mail(tmp_path, monkeypatch):
+    from _test_u3_host_fixture import open_union_engine_store
+
+    _attest_login_job(tmp_path, monkeypatch)
+    with open_union_engine_store() as store:
+        message, created = oc_login_watch._send_inbox_notice(
+            store, key="login-recover:offline-notice", body="Private login notice.", now=NOW,
+        )
+        assert created is True
+        saved = Room(store).message(message["id"])["data"]
+        assert saved["sender"] == "job:oc-login-watch"
+        assert saved["to"] == "role:inbox"
+        assert saved["kind"] == "notice"
+        assert saved["body"] == "Private login notice."
+
+
+def test_default_login_resume_uses_real_seat_and_enqueues_recovery_text(tmp_path, monkeypatch):
+    from _test_u3_host_fixture import open_union_engine_store
+
+    _attest_login_job(tmp_path, monkeypatch)
+    calls = []
+
+    class HostTransport:
+        def call(self, method, **params):
+            calls.append((method, params))
+            return {"generation": 2}
+
+    with open_union_engine_store() as store:
+        sid = "cc-offline-login-move"
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, model, login, generation, holds_seat, covered_seq, close_on_done) "
+                "VALUES (?, 'claude', 'worker', 'anthropic/claude-opus-5-5', ?, 1, 0, 0, 0)",
+                (sid, ID_A),
+            )
+        result = oc_login_watch._default_u2p5_resume(
+            session=sid, expect_login=ID_A, expect_generation=1,
+            first_input=oc_login_watch.LOGIN_RECOVERY_TEXT,
+            store=store, room=Room(store), host=HostTransport(), env={},
+        )
+        assert result["generation"] == 2
+        assert calls == [("resume", {
+            "execution_id": sid, "expect_login": ID_A, "expect_generation": 1,
+        })]
+        messages = store.read("SELECT * FROM messages")
+        assert len(messages) == 1
+        assert messages[0]["body"] == oc_login_watch.LOGIN_RECOVERY_TEXT
+        assert messages[0]["sender"] == "job:oc-login-watch"
+        assert messages[0]["to"] == sid and messages[0]["delivery"] == "queue"
+
+
+@pytest.mark.parametrize("reader", ["login_signins", "login_selection", "open_sessions"])
+def test_room_read_failure_is_loud(tmp_path, monkeypatch, reader):
+    from engine.state import StateRefused
+
+    store, reg, cfg, _ = _setup_env(tmp_path)
+    monkeypatch.setattr(Room, reader, lambda *args, **kwargs: {
+        "ok": False, "code": "unknown_coverage", "message": f"Private {reader} read failed.",
+    })
+    try:
+        with pytest.raises(StateRefused) as error:
+            oc_login_watch.run_once(
+                store=store, now=NOW, registry_file=reg, config_path=cfg,
+                auth_reader=lambda d: _auth(EMAIL_A if d is None else EMAIL_B),
+                bound_reader=lambda d: _bound_401() if d is None else _bound_ok(SCOPE_B),
+                mail_sender=lambda **kwargs: {"ok": True},
+                resume_caller=lambda **kwargs: {"generation": 2},
+            )
+        assert error.value.code == "unknown_coverage"
+        assert f"Private {reader} read failed." in str(error.value)
+    finally:
+        store.close()
+
+
 def test_install_x12_registry_driven_manager_and_fail_closed_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

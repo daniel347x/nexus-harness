@@ -1,11 +1,4 @@
-"""Unit 3 checkpoint 3f (U3-P12 / U3-P13) tests: oc_neon_switch.py on Room + I-3.
-
-Per Conductor ruling [ap:FBE5IN]: live imports of untouched pre-3b/3d/3e `claude_headless.antigravity`
-and `claude_headless.client`/`host` fail on `ModuleNotFoundError: seat_turn` until 3b/3d/3e remove
-`agy_reads.py` and `oc_agy.py`'s `seat_turn` import. These tests substitute those modules strictly
-test-side via pytest `monkeypatch` on `sys.modules` + package attributes to prove `oc_neon_switch`'s
-own Room, I-3, CLI, display, drain, and gate contract with zero extra production parameters.
-"""
+"""Offline Neon switch tests using real Antigravity login reads, Room, and I-3."""
 from __future__ import annotations
 
 import hashlib
@@ -13,7 +6,6 @@ import inspect
 import json
 from pathlib import Path
 import sys
-import types
 from typing import Any
 
 import pytest
@@ -22,8 +14,7 @@ _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-import claude_headless  # noqa: E402
-from claude_headless import census  # noqa: E402
+from claude_headless import antigravity, census, client as host_client, host as host_mod  # noqa: E402
 from engine.identity import IdentityRefused  # noqa: E402
 from engine.state.schema import ensure as ensure_state  # noqa: E402
 from engine.store import Store  # noqa: E402
@@ -63,16 +54,10 @@ def _insert_passing_prompt(store: Store, sid: str) -> None:
         )
 
 
-class _StubHostNotSent(OSError):
-    pass
-
-
-class _StubHostError(RuntimeError):
-    def __init__(self, code: str, message: str, extra: dict[str, Any] | None = None):
-        super().__init__(message)
-        self.code = code
-        self.error = {"code": code, "message": message, "extra": extra or {}}
-        self.extra = extra or {}
+@pytest.fixture(autouse=True)
+def _private_fixed_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The fixed census path is also private; no test reads the live OAuth token."""
+    monkeypatch.setattr(census, "NEON_LOGIN_PATH", tmp_path / "neon-oauth-token.json")
 
 
 def _install_host_client_stubs(
@@ -83,8 +68,7 @@ def _install_host_client_stubs(
     reply: dict[str, Any] | None = None,
     raise_on: dict[str, Exception] | None = None,
 ) -> None:
-    host_mod = types.ModuleType("claude_headless.host")
-    host_mod.SOCKET_PATH = default_socket  # type: ignore[attr-defined]
+    monkeypatch.setattr(host_mod, "SOCKET_PATH", default_socket)
 
     class _StubClient:
         def __init__(self, socket_path: str):
@@ -101,70 +85,7 @@ def _install_host_client_stubs(
                 }
             return dict(reply or {})
 
-    client_mod = types.ModuleType("claude_headless.client")
-    client_mod.Client = _StubClient  # type: ignore[attr-defined]
-    client_mod.HostNotSent = _StubHostNotSent  # type: ignore[attr-defined]
-    client_mod.HostError = _StubHostError  # type: ignore[attr-defined]
-
-    monkeypatch.setitem(sys.modules, "claude_headless.host", host_mod)
-    monkeypatch.setitem(sys.modules, "claude_headless.client", client_mod)
-    monkeypatch.setattr(claude_headless, "host", host_mod, raising=False)
-    monkeypatch.setattr(claude_headless, "client", client_mod, raising=False)
-
-
-def _install_antigravity_stub(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    enrolled_by_email: dict[str, str],
-    calls: list[tuple[str, dict[str, Any]]],
-) -> None:
-    def _login_account(*, login_path=None, retry_delay: float = 0.0) -> dict[str, Any]:
-        calls.append(("login_account", {"login_path": login_path, "retry_delay": retry_delay}))
-        path = census.neon_login_path(login_path)
-        data = json.loads(path.read_text(encoding="utf-8"))
-        email = data.get("id_token_email", "").strip().lower()
-        label = enrolled_by_email.get(email)
-        if not label:
-            return {"identity": None, "label": "neon:unknown", "reason": "unenrolled_account"}
-        ident = hashlib.sha256(email.encode("utf-8")).hexdigest()[:16]
-        return {"identity": ident, "label": label}
-
-    def _check_login_structure(*, login_path=None, agy_version=None, binary_path=None) -> dict[str, Any]:
-        calls.append(
-            (
-                "check_login_structure",
-                {"login_path": login_path, "agy_version": agy_version, "binary_path": binary_path},
-            )
-        )
-        path = census.neon_login_path(login_path)
-        data = json.loads(path.read_text(encoding="utf-8"))
-        acct = _login_account(login_path=path, retry_delay=0)
-        bin_path = Path(binary_path) if binary_path is not None else Path("/nonexistent/agy")
-        is_elf = bin_path.is_file() and bin_path.read_bytes()[:4] == b"\x7fELF"
-        ok = bool(acct["identity"]) and is_elf and bin_path.name == "agy"
-        return {
-            "ok": ok,
-            "agy_version": agy_version,
-            "structure": {k: type(v).__name__ for k, v in data.items()},
-            "expected_key": "id_token_email",
-            "has_expected_key": "id_token_email" in data,
-            "binary": {
-                "ok": is_elf and bin_path.name == "agy",
-                "program_name": bin_path.name,
-                "expected": "agy",
-                "is_elf": is_elf,
-            },
-            "account": {"identity": acct["identity"], "label": acct["label"]},
-            "reason": None if ok else "check_failed",
-            "fix": None,
-        }
-
-    agy_mod = types.ModuleType("claude_headless.antigravity")
-    agy_mod.login_account = _login_account  # type: ignore[attr-defined]
-    agy_mod.check_login_structure = _check_login_structure  # type: ignore[attr-defined]
-
-    monkeypatch.setitem(sys.modules, "claude_headless.antigravity", agy_mod)
-    monkeypatch.setattr(claude_headless, "antigravity", agy_mod, raising=False)
+    monkeypatch.setattr(host_client, "Client", _StubClient)
 
 
 def _write_fake_elf(tmp_path: Path) -> Path:
@@ -394,7 +315,7 @@ def test_caller_by_identity(
         monkeypatch,
         default_socket=tmp_path / "host.sock",
         log=calls,
-        raise_on={"health": _StubHostNotSent("connection refused")},
+        raise_on={"health": host_client.HostNotSent("connection refused")},
     )
     assert oc_neon_switch.main(["gate", "status", "--json"], env={}) == 2
     assert json.loads(capsys.readouterr().out)["error"]["code"] == "host_unavailable"
@@ -403,7 +324,7 @@ def test_caller_by_identity(
         monkeypatch,
         default_socket=tmp_path / "host.sock",
         log=calls,
-        raise_on={"antigravity": _StubHostError("gate_denied", "denied by host")},
+        raise_on={"antigravity": host_client.HostError("denied by host", code="gate_denied")},
     )
     assert oc_neon_switch.main(
         ["gate", "close", "--json"],
@@ -418,12 +339,8 @@ def test_quiet_check_named_or_program_seats_only(
     login_file = tmp_path / "neon-oauth-token.json"
     login_file.write_text(json.dumps({"id_token_email": "dan@example.com"}), encoding="utf-8")
     fake_agy = _write_fake_elf(tmp_path)
-    agy_calls: list[tuple[str, dict[str, Any]]] = []
-    _install_antigravity_stub(
-        monkeypatch,
-        enrolled_by_email={"dan@example.com": "neon:primary"},
-        calls=agy_calls,
-    )
+    expected_account = antigravity.login_account(login_path=login_file)
+    assert expected_account["status"] == "known"
 
     store = Store.memory()
     try:
@@ -471,9 +388,8 @@ def test_quiet_check_named_or_program_seats_only(
         assert out["sessions"][0]["engine"] == "antigravity"
         assert out["sessions"][0]["seat"] == "program:[ap:NS0001]"
         assert "turn" in out["sessions"][0]
-        assert out["login_account"]["label"] == "neon:primary"
-        assert out["login_account"]["identity"] is not None
-        assert agy_calls[-1] == ("login_account", {"login_path": login_file, "retry_delay": 0})
+        assert out["login_account"] == expected_account
+        assert "label" not in out["login_account"]
 
         # (2) quiet --session: strictly the operator-named sessions, reporting not_found without crashing.
         rc2 = oc_neon_switch.main(
@@ -503,7 +419,9 @@ def test_quiet_check_named_or_program_seats_only(
         assert rc3 == 0
         out3 = json.loads(capsys.readouterr().out)
         assert out3["ok"] is True
-        assert out3["account"]["label"] == "neon:primary"
+        assert out3["account"] == {
+            "identity": expected_account["identity"], "status": expected_account["status"],
+        }
         assert out3["binary"]["ok"] is True
         assert out3["scope"] == "program seat holders only"
         assert [s["id"] for s in out3["sessions"]] == ["agy-lead"]
@@ -517,6 +435,22 @@ def test_quiet_check_named_or_program_seats_only(
         out4 = json.loads(capsys.readouterr().out)
         assert out4["ok"] is True
         assert "scope" not in out4
+    finally:
+        store.close()
+
+
+def test_quiet_reports_real_missing_login_reason(tmp_path: Path, capsys):
+    store = Store.memory()
+    try:
+        ensure_state(store)
+        missing = tmp_path / "missing-login.json"
+        assert oc_neon_switch.main(
+            ["quiet", "--program-seats", "--json"], store=store, login_path=missing,
+        ) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["login_account"] == antigravity.login_account(login_path=missing)
+        assert payload["login_account"]["status"] == "not known"
+        assert payload["login_account"]["reason"]
     finally:
         store.close()
 

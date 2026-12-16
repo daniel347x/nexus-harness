@@ -817,6 +817,7 @@ def test_oc_claude_restart_close_covered_closes_only_covered_claude_host_session
         assert payload == {
             "closed": ["agy-covered-worker", "cc-covered-worker", "ses_mismatched_claude_id"],
             "kept": ["cc-caller", "cc-owes-carry", "cc-owes-passing"],
+            "failed": [],
         }
         assert host.calls == [
             ("antigravity", {"operation": "close", "session_id": "agy-covered-worker", "generation": 1}),
@@ -853,6 +854,28 @@ def test_oc_claude_restart_close_covered_closes_only_covered_claude_host_session
         assert "close-covered: closed 0, kept 3" in capsys.readouterr().out
     finally:
         eng.close()
+
+
+@pytest.mark.parametrize("failure", ["nonzero return", "raised stop error"])
+def test_close_covered_reports_failed_close_and_main_exits_nonzero(monkeypatch, capsys, failure):
+    with _test_u3_host_fixture.open_union_engine_store() as eng:
+        _seed_c4_session(eng, sid="cc-close-fails", engine="claude")
+        room = Room.over(eng)
+
+        def close(*args, **kwargs):
+            if failure == "raised stop error":
+                raise RuntimeError("Private engine stop failed.")
+            return oc_backend.EXIT_ERROR
+
+        monkeypatch.setattr(oc_claude_restart.oc_seat, "cmd_close", close)
+        assert oc_claude_restart.close_covered(store=eng, room=room, env={}) == {
+            "closed": [], "kept": [], "failed": ["cc-close-fails"],
+        }
+        assert oc_claude_restart.main(
+            ["--close-covered", "--json"], store=eng, room=room, env={},
+        ) != 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["closed"] == [] and payload["failed"] == ["cc-close-fails"]
 
 
 def test_oc_claude_restart_close_covered_standalone_flags_and_missing_identity_refusal(

@@ -441,9 +441,9 @@ def test_retained_and_due_from_the_store(tmp_path: Path, monkeypatch: pytest.Mon
         calls: list[tuple[list[str], dict[str, Any]]] = []
         def fake_run(cmd, **kwargs):
             calls.append((list(cmd), dict(kwargs)))
-        assert oc_base_warm.main(["off"], run=fake_run) == 0
+        assert oc_base_warm.main(["disable"], run=fake_run) == 0
         assert calls == [(["systemctl", "disable", "--now", "oc-base-warm.timer"], {"check": True})]
-        assert len(room.warm_bases()["items"]) == 5  # rows untouched by off
+        assert len(room.warm_bases()["items"]) == 5  # rows untouched by timer disable
     finally:
         store.close()
 
@@ -690,6 +690,29 @@ def test_release_is_durable_until_arm(tmp_path: Path, monkeypatch: pytest.Monkey
         assert oc_base_warm.tick_one("cc-base", store=store, env={}, now=5000.0)["sent"] is False
     finally:
         store.close()
+
+
+def test_off_releases_only_named_session_without_systemctl(capsys):
+    with Store.memory() as store:
+        ensure_state(store)
+        ensure_warm(store)
+        _insert_session(store, "cc-caller")
+        _insert_session(store, "cc-base")
+        _insert_session(store, "cc-other")
+        env = _caller_env("cc-caller")
+        oc_base_warm.arm("cc-base", store=store, env=env, now=100.0)
+        oc_base_warm.arm("cc-other", store=store, env=env, now=100.0)
+        calls = []
+        assert oc_base_warm.main(
+            ["off", "cc-base"], store=store, env=env, now=200.0,
+            run=lambda *args, **kwargs: calls.append((args, kwargs)),
+        ) == 0
+        assert calls == []
+        result = json.loads(capsys.readouterr().out)
+        assert result["released_at"] == 200.0 and result["released_by"] == "cc-caller"
+        rows = {r["session"]: r for r in Room(store).warm_bases()["items"]}
+        assert rows["cc-base"]["released_at"] == 200.0
+        assert rows["cc-other"]["released_at"] is None
 
 
 def test_fork_start_writes_source_row_unless_released():

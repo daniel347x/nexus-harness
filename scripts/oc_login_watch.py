@@ -110,6 +110,7 @@ def _send_inbox_notice(
         delivery="steer",
         wake="now",
         attested_actor=actor,
+        act="notice",
         now=now,
     )
 
@@ -128,22 +129,37 @@ def _default_u2p5_resume(
     expect_login: str,
     expect_generation: int,
     first_input: str,
+    store: Store | None = None,
+    room: Room | None = None,
+    host: Any = None,
+    env: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Delegate non-Manager login move through Unit 2 U2-P5 (`oc_seat.resume_session`, pending Unit 2 C2 [ap:QV7Z64])."""
+    """Resume through real U2-P5 as the attested login job, then enqueue its recovery text through Mail."""
     import oc_seat
 
-    fn = getattr(oc_seat, "resume_session", None)
-    if not callable(fn):
-        raise RuntimeError(
-            "U2-P5 oc_seat.resume_session(expect_login=..., expect_generation=...) is not yet merged on this branch "
-            "(pending Unit 2 C2 [ap:QV7Z64])"
+    owned = Store.open() if store is None and room is None else None
+    active_store = owned if owned is not None else (store if store is not None else room.store)
+    active_room = Room(active_store) if room is None else room
+    try:
+        result = oc_seat.resume_session(
+            sid=session,
+            expect_login=expect_login,
+            expect_generation=expect_generation,
+            attested_actor=True,
+            store=active_store,
+            room=active_room,
+            host=host,
+            env=env,
         )
-    return fn(
-        session=session,
-        expect_login=expect_login,
-        expect_generation=expect_generation,
-        first_input=first_input,
-    )
+        Mail(active_store).send(
+            kind="notice", to=session, body=first_input,
+            key=f"login-recover:{session}:{expect_generation}:input",
+            wake="now", delivery="queue", attested_actor=True, act="notice", env=env,
+        )
+        return result
+    finally:
+        if owned is not None:
+            owned.close()
 
 
 def _evaluate_entry(
@@ -370,7 +386,10 @@ def run_once(
     read_auth = accounts.auth_status if auth_reader is None else auth_reader
     read_bound = accounts.read_bound_usage_and_profile if bound_reader is None else bound_reader
     call_use_account = _default_use_account if use_account_caller is None else use_account_caller
-    call_resume = _default_u2p5_resume if resume_caller is None else resume_caller
+    call_resume = (
+        (lambda **kw: _default_u2p5_resume(store=store, **kw))
+        if resume_caller is None else resume_caller
+    )
 
     evaluated = [
         _evaluate_entry(
@@ -435,7 +454,10 @@ def run_once(
 
     # Step 4: Per-login notices (signed_out, advance expiry warning, sign-in age reminder).
     signins_ans = room.login_signins()
-    signins_by_label = {r["label"]: r for r in (signins_ans.get("items") or [])} if signins_ans.get("ok") else {}
+    if signins_ans.get("ok") is not True:
+        err = signins_ans.get("error") or signins_ans
+        raise StateRefused(err.get("code") or "room_error", err.get("message") or "Room.login_signins failed")
+    signins_by_label = {r["label"]: r for r in signins_ans["items"]}
 
     for row in evaluated:
         label = row["label"]
@@ -479,14 +501,20 @@ def run_once(
         reason_tag = "expired" if row["status"] == "expired" else "exhausted"
 
         sel_ans = room.login_selection()
-        current_sel = sel_ans.get("data") if sel_ans.get("ok") else None
+        if sel_ans.get("ok") is not True:
+            err = sel_ans.get("error") or sel_ans
+            raise StateRefused(err.get("code") or "room_error", err.get("message") or "Room.login_selection failed")
+        current_sel = sel_ans.get("data")
         selection_is_failed = isinstance(current_sel, Mapping) and (
             current_sel.get("label") == failed_label or current_sel.get("identity") == failed_identity
         )
 
         # Open Claude sessions running on this failed login (via F1 sessions_open_login_idx).
         open_ans = room.open_sessions(engine="claude", login=failed_identity, live=False)
-        open_on_failed = list(open_ans.get("items") or []) if open_ans.get("ok") else []
+        if open_ans.get("ok") is not True:
+            err = open_ans.get("error") or open_ans
+            raise StateRefused(err.get("code") or "room_error", err.get("message") or "Room.open_sessions failed")
+        open_on_failed = list(open_ans["items"])
         managers = [s for s in open_on_failed if s.get("role") == "manager"]
         non_managers = [s for s in open_on_failed if s.get("role") != "manager"]
 
