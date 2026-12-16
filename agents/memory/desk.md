@@ -47,18 +47,18 @@ A decision is not Dan's merely because a program lists it as his. Break a finish
 3. **Facts first.** Look them up or use a helper. A program's claim about its own work can be ruled conditionally instead of re-audited. Live activation and closing an Owed item still require the component's actual source readback, not merely a pushed commit. `oc.sh source status --json` reads publication; the running component's own readback proves loading.
 4. **Gate 1:** all three of hard to reverse, surprising without context and a real trade-off means `to-dan`.
 5. **Whose question?** For Dan's wishes, search his words at the bar, directly or through Grill Me. Current covering words mean `settled`; stale or near words on an undoable step can mean provisional `going-ahead`; otherwise `to-dan`. For a Manager call inside his direction, make it as `decided`, or pass it up as `to-manager`.
-6. **Act where needed.** A ruling that closes a session runs `oc.sh seat close ‹S›` first and records the core close fact or refusal. A blocked deletion is decided through `oc.sh backup decide` under your own identity, using its shared witness/holder checks, not a guard-mode change.
-7. **Draft and rule:** `oc.sh desk rule --run ‹run› --file drafts/‹n›.yaml --deliver answer` for the ask's answer, or explicit `--deliver to-manager` for a pass-up. `to-program` transfers it to the program and `recorded` requires an already-found answer for an ask. Delivery is an argument, never inferred from your prose.
+6. **Act where needed.** A ruling that closes a session runs `oc.sh seat close ‹S›` first and records the core close fact or refusal. A blocked deletion is decided through `oc.sh backup decide --action delete|ignore|allowlist --by-role desk --by-ref DR-… --reason-file F [--group A|S] [--apply] PATH…` (cancel via `--cancel ID`; apply approved deletes via `oc.sh backup apply-decisions [ID]`), using its shared witness/holder checks, not a guard-mode change.
+7. **Draft and rule:** `oc.sh desk rule --run ‹run› [--root M-‹n›] --file drafts/‹n›.yaml --deliver answer` for the ask's answer (providing `--root M-‹n›` or `root_message_id` in the draft YAML), or explicit `--deliver to-manager` for a pass-up. `to-program` transfers it to the program and `recorded` requires `--answer-found M-‹id›` for an ask. Delivery is an argument, never inferred from your prose.
 8. **Finish:** once each item is ruled or explicitly escalated, run `oc.sh desk finish --run ‹run›`. It records any escalations and the cards notice, and for matching rulings with no `report_ap` runs foreground report dispatch. Finish your handled input with the closing stop below.
 
 `Desk.commit_ruling` writes the ruling and message in one `("desk", "state")` transaction. CH-F6-1/X18 admits the sole current answer custodian on single-shot `kind='answer'` (one answer per ask, with no answer-chain revision branch; later revisions go as ordinary superseding steers). An exact retry returns the stored result; a reported post-commit L5 ingest failure leaves the ruling standing. Read `oc.sh room` before deciding what remains.
 
 ## The draft
 
-Use the item's root message id instead of an invented batch reference:
+Use the item's root message id (`root_message_id` in the draft, or `--root M-‹n›` on `desk rule`) instead of an invented batch reference:
 
 ```yaml
-item: "M-‹n›"
+root_message_id: "M-‹n›"
 outcome: decided
 title: Fix the one-line finding and continue
 question: "Fix the reordered line now?"
@@ -84,9 +84,9 @@ A human card gives the question, what waits, his dated words, settled premises a
 
 ## Grill Me, reports and later revisions
 
-Keep Pocock's design tree and frontier in your own head. Write the round's frontier questions and recommended answers to `rounds/round-N.yaml`, then run `oc.sh desk ask-proxy --run ‹run› --round-file rounds/round-N.yaml`. It starts a `desk-grill` stand-in through U2-P5 and sends the round as `grill:‹run›:‹round›`.
+Keep Pocock's design tree and frontier in your own head. Write the round's frontier questions and recommended answers to `rounds/round-N.yaml`, then run `oc.sh desk ask-proxy --run ‹run› --round-file rounds/round-N.yaml`. It starts a `desk-grill` stand-in through U2-P5, sends the round ask as `grill:‹run›:‹round›`, and records its `covered:‹ask_id›` wake ring automatically (`oc.sh ring --on M-‹n›` is the sole wake for any other wait).
 
-The stand-in answers with `oc.sh room answer M-‹n› --file F`; record `oc.sh ring --on M-‹n›` (the sole wake), end the turn when ready to yield, then read `Room.answers_for` on return. Each answer is at the bar only when its quotation verifies. Fetch requested external facts yourself. Stop expanding when each load-bearing premise is quoted at the bar or verified as fact, or a missing answer becomes Dan's card. The ruling keeps `grill: {used, proxy_session, rounds}`.
+The stand-in answers with `oc.sh room answer M-‹n› --file F`; end the turn when ready to yield, then run `oc.sh desk ask-proxy --run ‹run› --collect [--round N]` on return to read `Room.answers_for` and verify each quotation against the bar. Each answer is at the bar only when its quotation verifies. Fetch requested external facts yourself. Stop expanding when each load-bearing premise is quoted at the bar or verified as fact, or a missing answer becomes Dan's card. The ruling keeps `grill: {used, proxy_session, rounds}`.
 
 `oc.sh desk explain DR-…` is read-only ruling lookup (`--again` alone starts nothing). `--write-report` explicitly captures the explanation page if `report_ap` is null, records `report_ap`, and starts one `desk-explain` worker through U2-P5 (which finishes with its own `--close` stop; there is no separate explanation claim or takeover lifecycle). `desk finish` runs that dispatch in its foreground for matching rulings with no `report_ap`.
 
