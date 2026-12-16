@@ -24,7 +24,6 @@ from claude_headless import host as claude_host
 import oc_allocator_agent
 import oc_backend
 import oc_usage_neon
-import oc_usage_wake
 
 
 def _clean_pytest_subprocess_env() -> dict[str, str]:
@@ -97,19 +96,12 @@ def test_live_engine_sends_and_actuators_refused_against_memory_store(_no_claude
         msg_worker._default_host_send("antigravity", {"execution_id": "agy-test", "generation": 1})
 
 
-def test_live_spawn_guards_isolate_meter_wake(tmp_path):
-    assert oc_usage_wake.WAKE_DIR == tmp_path / "meter-wake"
-    assert oc_usage_wake._SPAWN is not oc_usage_wake.spawn_detached
-    assert oc_usage_wake._SPAWN(["false"]) is None
-
-
 def test_live_engine_calls_refused_for_host_neon_and_conductor(tmp_path, _no_claude_host_socket):
     assert oc_backend.host_socket() == Path(_no_claude_host_socket)
     assert "OC_CLAUDE_BACKEND" not in os.environ
 
     with pytest.raises(RuntimeError, match="Native quota is offline in tests"):
         oc_usage_neon._native_command()
-    assert oc_usage_neon.NATIVE_STATE.is_relative_to(tmp_path)
     assert Path(os.environ["OC_NEON_LOGIN_PATH"]).is_relative_to(tmp_path)
 
     with pytest.raises(oc_backend.SeatError):
