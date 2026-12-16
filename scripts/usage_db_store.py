@@ -288,6 +288,13 @@ TAP_STATE_SQL = """CREATE TABLE IF NOT EXISTS tap_state (
     updated_at REAL NOT NULL
 )"""
 
+METER_BUILDS_SQL = """CREATE TABLE IF NOT EXISTS meter_builds (
+    build_id INTEGER PRIMARY KEY,
+    gaps_json TEXT NOT NULL,
+    changed INTEGER NOT NULL CHECK(changed IN (0, 1)),
+    finished_at REAL NOT NULL
+)"""
+
 UNIT_KINDS = ("program", "lane", "manager", "job", "session", "unattributed")
 
 READ_COLUMNS = (
@@ -378,6 +385,7 @@ V7_INDEXES = (
     "CREATE INDEX IF NOT EXISTS daily_provider_day ON daily(provider, day)",
     "CREATE INDEX IF NOT EXISTS idx_ingest_sessions_open ON ingest_sessions(engine, settled_at) WHERE settled_at IS NULL",
     "CREATE INDEX IF NOT EXISTS idx_ingest_files_session ON ingest_files(session_id)",
+    "CREATE INDEX IF NOT EXISTS meter_builds_changed ON meter_builds(build_id) WHERE changed=1",
 )
 
 _DAILY_SELECT_MAP = {
@@ -501,6 +509,7 @@ def _create_v7_schema(db: sqlite3.Connection) -> None:
             match_kind TEXT CHECK(match_kind IS NULL OR match_kind IN ('unmatched','native','supplemental')))"""
     )
     db.execute(TAP_STATE_SQL)
+    db.execute(METER_BUILDS_SQL)
     db.execute(INGEST_SESSIONS_SQL)
     db.execute(INGEST_FILES_SQL)
     db.execute(READ_TABLE_SQL)
@@ -716,6 +725,85 @@ def state_put(db, key: str, value) -> None:
         "INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (key, json.dumps(value, separators=(",", ":"))),
     )
+
+
+# @beacon[
+#   id=usage-db-store@record_meter_build,
+#   slice_labels=opc-stores,opc-usage-store,
+#   kind=ast,
+#   comment=Sole N-5 meter_builds writer called inside usage-db build commit: compares canonical gaps_json strictly against the immediately preceding build row, sets changed=1 iff nonempty and different from predecessor, and writes (build_id, gaps_json, changed, finished_at) in the active transaction.,
+# ]
+def record_meter_build(
+    db: sqlite3.Connection,
+    *,
+    build_id: int,
+    gaps_json: str,
+    finished_at: float,
+) -> dict:
+    """Write one N-5 meter_builds row in the active build transaction (no commit)."""
+    if isinstance(build_id, bool) or not isinstance(build_id, int) or build_id <= 0:
+        raise ValueError(f"build_id must be a positive integer, got {build_id!r}")
+    if not isinstance(gaps_json, str):
+        raise ValueError("gaps_json must be a JSON string")
+    parsed = json.loads(gaps_json)
+    if not isinstance(parsed, list):
+        raise ValueError("gaps_json must decode to a JSON array")
+    if isinstance(finished_at, bool) or not isinstance(finished_at, (int, float)):
+        raise ValueError(f"finished_at must be numeric epoch seconds, got {finished_at!r}")
+    prev = db.execute(
+        "SELECT gaps_json FROM meter_builds WHERE build_id < ? ORDER BY build_id DESC LIMIT 1",
+        (build_id,),
+    ).fetchone()
+    changed = 1 if (bool(parsed) and (prev is None or prev[0] != gaps_json)) else 0
+    finished = float(finished_at)
+    db.execute(
+        "INSERT INTO meter_builds(build_id, gaps_json, changed, finished_at) VALUES (?, ?, ?, ?)",
+        (build_id, gaps_json, changed, finished),
+    )
+    return {
+        "build_id": build_id,
+        "gaps_json": gaps_json,
+        "changed": changed,
+        "finished_at": finished,
+    }
+
+
+# @beacon[
+#   id=usage-db-store@meter_builds_after,
+#   slice_labels=opc-stores,opc-usage-store,
+#   kind=ast,
+#   comment=Sole N-5 reader over partial index meter_builds_changed: returns changed=1 builds with after < build_id <= through ordered by build_id ASC bounded by limit.,
+# ]
+def meter_builds_after(
+    db: sqlite3.Connection,
+    *,
+    after: int,
+    limit: int,
+    through: int,
+) -> list[dict]:
+    """Return retained changed meter_builds rows strictly after `after` and at most `through`."""
+    if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+        raise ValueError(f"after must be a non-negative integer, got {after!r}")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError(f"limit must be a positive integer, got {limit!r}")
+    if isinstance(through, bool) or not isinstance(through, int) or through < 0:
+        raise ValueError(f"through must be a non-negative integer, got {through!r}")
+    rows = db.execute(
+        "SELECT build_id, gaps_json, changed, finished_at "
+        "FROM meter_builds "
+        "WHERE changed = 1 AND build_id > ? AND build_id <= ? "
+        "ORDER BY build_id ASC LIMIT ?",
+        (after, through, limit),
+    ).fetchall()
+    return [
+        {
+            "build_id": int(r[0]),
+            "gaps_json": r[1],
+            "changed": int(r[2]),
+            "finished_at": float(r[3]),
+        }
+        for r in rows
+    ]
 
 
 def program_unit_fields(program_id, kind=None):

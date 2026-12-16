@@ -61,19 +61,16 @@ def preserve_unreadable(path):
 #   id=mark_files@publish,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Publishes document bytes by same-folder hidden temp plus fsync/replace/read-back; never chmods a Library folder and tolerates DrvFs fchmod failure.,
+#   comment=Publishes document bytes by same-folder hidden temp plus loud fchmod(0o600), fsync, replace, and exact read-back; never swallows fchmod OSError and cleans up the temp file on failure.,
 # ]
 def publish(path, data: bytes):
-    """Atomically publish and verify exact bytes; E: mode bits are not asserted."""
+    """Atomically publish and verify exact bytes; fchmod OSError propagates loudly."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix='.' + path.name + '-', suffix='.tmp', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
-            try:
-                os.fchmod(stream.fileno(), 0o600)
-            except OSError:
-                pass
+            os.fchmod(stream.fileno(), 0o600)
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())

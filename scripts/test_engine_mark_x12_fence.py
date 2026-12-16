@@ -152,7 +152,6 @@ def _open_isolated_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tup
             )"""
         )
     marks = MarkStore(store, clock=lambda: T0)
-    marks.admit_fresh()
     return store, marks
 
 

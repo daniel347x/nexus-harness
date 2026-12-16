@@ -1,15 +1,23 @@
-"""Pure syntax-only tests for Unit 8 8b-addr (engine/mark/addresses.py grammar & _mark_revision cleanup).
+"""Unit 8 O4 locked Marks tests (`15-s15:322`): syntax-only addresses, migration/backfill removal, loud note_parts & fchmod.
 
-Note: ::test_no_migration_gate_or_backfill and ::test_note_parts_no_swallow belong to the rest of
-Unit 8 8b once CH-A locks MarkStore.set_mark and store.py's migration-gate deletions.
-Zero Store, SQLite, filesystem, network, or live-store touches.
+Strictly isolated in tmp_path / Store.open(..., create=True) / Store.memory(); zero live-store touches.
 """
 from __future__ import annotations
 
 import ast
+import os
 from pathlib import Path
 
-from engine.mark import addresses, store
+import pytest
+
+import mark_files
+import memory.note_parts as note_parts_mod
+from engine import identity
+import engine.mark as mark_pkg
+from engine.mark import MarkMigrationPendingError, MarkStore, addresses, schema as mark_schema, store
+from engine.purge import schema as purge_schema
+from engine.state import StateRefused, schema as state_schema
+from engine.store import Store, StoreError
 
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -306,3 +314,167 @@ def test_mark_addresses_schema_and_room_import_cleanly():
     assert Room.__name__ == "Room"
     assert mark_addresses.parse_mark_address is addresses.parse_mark_address
     assert mark_addresses.MarkAddressKind is addresses.MarkAddressKind
+
+
+def test_no_migration_gate_or_backfill(tmp_path: Path):
+    """Migration gates, backfill_capture_meta, schema probes, _bump_rev swallow, and retired importers are gone."""
+    source_text = _STORE_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(source_text)
+    forbidden_names = {
+        "_table_exists",
+        "_migrated_value",
+        "is_migrated",
+        "require_migrated",
+        "admit_fresh",
+        "mark_migrated_for_test",
+        "backfill_capture_meta",
+        "ImportSummary",
+        "ParityReport",
+        "table_sql",
+        "sqlite_master",
+        "record_kind",
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            assert node.name not in forbidden_names, f"forbidden definition in store.py: {node.name}"
+        elif isinstance(node, ast.Name):
+            assert node.id not in forbidden_names, f"forbidden reference in store.py: {node.id}"
+        elif isinstance(node, ast.Attribute):
+            assert node.attr not in forbidden_names, f"forbidden attribute in store.py: {node.attr}"
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            assert "sqlite_master" not in node.value
+            assert "record_kind" not in node.value
+
+    for deleted in ("backfill_capture_meta", "ImportSummary", "ParityReport"):
+        assert not hasattr(store, deleted), f"deleted symbol still on store: {deleted}"
+    for deleted in ("_table_exists", "_migrated_value", "is_migrated", "require_migrated",
+                    "admit_fresh", "mark_migrated_for_test"):
+        assert not hasattr(MarkStore, deleted), f"deleted method still on MarkStore: {deleted}"
+    assert MarkMigrationPendingError is addresses.MarkMigrationPendingError
+    assert mark_pkg.MarkMigrationPendingError is addresses.MarkMigrationPendingError
+
+    # Retired importers deleted whole.
+    assert not (_SCRIPTS_DIR / "oc_marks.py").exists()
+    assert not (_SCRIPTS_DIR / "engine" / "mark" / "migrate.py").exists()
+
+    # MarkStore.open defaults create=False and refuses missing store loudly.
+    missing_db = tmp_path / "missing" / "engine.sqlite3"
+    with pytest.raises(StoreError, match="store_missing"):
+        MarkStore.open(missing_db)
+    assert not missing_db.exists()
+
+    # Fresh store writes marks, tag defs, notes, and views immediately without any migration gate.
+    db_path = tmp_path / "fresh" / "engine.sqlite3"
+    marks = MarkStore.open(db_path, create=True, clock=lambda: 1_800_000_000.0)
+    try:
+        state_schema.ensure(marks._store)
+        purge_schema.ensure(marks._store)
+        m = marks.set_mark(f"session:{_CC}", "star")
+        assert m.subject == f"session:{_CC}" and m.version == 1
+        tag = marks.put_tag_def("prio", name="Priority", color="amber")
+        assert tag.tag_id == "prio"
+        note, outcome = marks.put_note(
+            "session",
+            _CC,
+            text="human words",
+            captured='{"text":"captured snippet","role":"user"}',
+        )
+        assert outcome.outcome == "saved" and note.capture_meta is not None
+        listed = marks.list_notes("session", include_captured=False)
+        assert len(listed) == 1 and listed[0].captured is None and listed[0].capture_meta == note.capture_meta
+        view = marks.open_view("dock", "abcd1234", render_spec={"dock": "abcd1234"}, root_title="Dock")
+        assert view.view_id.startswith("vw_")
+
+        # _bump_rev raises loudly on corrupt non-integer revision metadata (zero swallow to 0).
+        marks.set_meta("rev:stars", "not-an-integer")
+        with pytest.raises(ValueError):
+            marks.set_mark("program:[ap:ABC123]", "star")
+    finally:
+        marks.close()
+
+    # Existing store opens cleanly with default create=False.
+    reopened = MarkStore.open(db_path)
+    try:
+        assert reopened.get_mark(f"session:{_CC}", "star") is not None
+    finally:
+        reopened.close()
+
+
+def test_note_parts_no_swallow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """_replace_note_parts propagates memory.note_parts.labelled errors loudly and mark_files.publish propagates fchmod OSError."""
+    db_path = tmp_path / "notes" / "engine.sqlite3"
+    store_obj = Store.open(db_path, create=True)
+    mark_schema.ensure(store_obj)
+    marks = MarkStore(store_obj, clock=lambda: 1_800_000_000.0)
+    try:
+        # 1. Plain human-typed note where labelled returns None stores one 'dan' / 'human_typed' part.
+        row, outcome = marks.put_note("session", _CC, text="plain note from Dan")
+        assert outcome.outcome == "saved"
+        assert len(row.parts) == 1
+        assert row.parts[0].kind == "dan"
+        assert row.parts[0].authorship_source == "human_typed"
+        assert row.parts[0].text == "plain note from Dan"
+
+        # 2. Valid checksum-covered browser-writer envelope stores structured spans.
+        body = "**Dan's words:**\nkeep this\n**Topic summary:**\nsummary line\n"
+        sha = note_parts_mod.digest(body)
+        enveloped = f"<!-- app-note-parts:v1 sha256={sha} -->\n{body}"
+        env_row, _ = marks.put_note("session", _AGY, text=enveloped)
+        assert len(env_row.parts) > 1
+        assert all(p.authorship_source == "writer_structured" for p in env_row.parts)
+        assert any(p.kind == "dan" and "keep this" in p.text for p in env_row.parts)
+
+        # 3. Any exception from memory.note_parts.labelled propagates loudly instead of falling back to 'dan'.
+        def boom(_text: str):
+            raise note_parts_mod.PartitionError("corrupt partition envelope")
+
+        monkeypatch.setattr(note_parts_mod, "labelled", boom)
+        with pytest.raises(note_parts_mod.PartitionError, match="corrupt partition envelope"):
+            marks.put_note("session", _OC, text="must not fall back to dan")
+        assert marks.get_note("session", _OC, include_parts=True) is None
+    finally:
+        store_obj.close()
+
+    # 4. mark_files.publish propagates os.fchmod OSError loudly and leaves no temp file.
+    def deny_fchmod(_fd: int, _mode: int):
+        raise PermissionError("fchmod denied")
+
+    monkeypatch.setattr(os, "fchmod", deny_fchmod)
+    target = tmp_path / "pub" / "marks.json"
+    with pytest.raises(PermissionError, match="fchmod denied"):
+        mark_files.publish(target, b"{}")
+    assert not target.exists()
+    assert not list(target.parent.glob(".*.tmp"))
+
+
+def test_x12_purge_fence_preserved_after_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """MarkStore.set_mark preserves read-only X12 purge fence for session: and program: subjects."""
+    seen: list[tuple[str, str | None, str | None]] = []
+
+    def fence(tx, *, phase, session=None, program=None, **_kwargs):
+        seen.append((phase, session, program))
+        if phase == "session_fence" and session == _CC:
+            raise StateRefused("purge_in_progress", "deleting")
+        if phase == "program_fence" and program == "[ap:ABC123]":
+            raise StateRefused("purge_in_progress", "deleting")
+
+    class _Exts:
+        def hooks_for(self, name: str):
+            return [("F2", fence)] if name == "X12" else []
+
+    monkeypatch.setattr(identity, "load_extension_fillers", lambda: _Exts())
+    store_obj = Store.open(tmp_path / "x12" / "engine.sqlite3", create=True)
+    state_schema.ensure(store_obj)
+    mark_schema.ensure(store_obj)
+    marks = MarkStore(store_obj, clock=lambda: 1_800_000_000.0)
+    try:
+        with pytest.raises(StateRefused) as exc_s:
+            marks.set_mark(f"session:{_CC}", "star")
+        assert exc_s.value.code == "purge_in_progress"
+        with pytest.raises(StateRefused) as exc_p:
+            marks.set_mark("program:[ap:abc123]", "star")
+        assert exc_p.value.code == "purge_in_progress"
+        assert seen == [("session_fence", _CC, None), ("program_fence", None, "[ap:ABC123]")]
+        assert marks.list_marks() == []
+    finally:
+        store_obj.close()
