@@ -45,6 +45,12 @@ factory = "engine.operations.fillers:build_f8_fillers"
 interfaces = ["X1", "X5", "X7", "X21"]
 store_modules = ["operations"]
 
+[[extension_fillers]]
+piece = "F3"
+factory = "engine.alloc.fillers:build_f3_fillers"
+interfaces = ["X1", "X7"]
+store_modules = ["alloc"]
+
 [[message_key_families]]
 piece = "F5"
 prefixes = ["deadline:", "base-gone:"]

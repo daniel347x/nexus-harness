@@ -365,3 +365,244 @@ def test_pool_start_gate_exact_lookup_no_default(tmp_path):
 ])
 def test_primary_window_identity_is_not_supplemental_model_coverage(window, expected):
     assert providers.is_model_scoped_window(window) is expected
+
+
+def test_extract_structured_refusal_code_accepts_json_error_code_and_type_in_provider_codes():
+    """Design §3.10.2: accepts strict parsed JSON error.code/error.type/code/type declared for call_provider."""
+    assert (
+        providers.extract_structured_refusal_code(
+            '{"error":{"code":"GoUsageLimitError","message":"limit"}}',
+            call_provider="opencode-go",
+        )
+        == "GoUsageLimitError"
+    )
+    assert (
+        providers.extract_structured_refusal_code(
+            '{"error":{"code":"creditlimitexceeded"}}',
+            call_provider="opencode-go",
+        )
+        == "GoUsageLimitError"
+    )
+    assert (
+        providers.extract_structured_refusal_code(
+            '{"error":{"type":"exceeded_current_quota_error"}}',
+            call_provider="kimi-code-plan-global",
+        )
+        == "exceeded_current_quota_error"
+    )
+    # Declared alias resolves strictly to its owning provider spec.
+    assert (
+        providers.extract_structured_refusal_code(
+            '{"error":{"type":"exceeded_current_quota_error"}}',
+            call_provider="moonshotai",
+        )
+        == "exceeded_current_quota_error"
+    )
+    # Top-level integer code and top-level type in provider codes.
+    assert (
+        providers.extract_structured_refusal_code(
+            '{"code":1313,"message":"fair use"}',
+            call_provider="zai-coding-plan",
+        )
+        == "1313"
+    )
+    assert (
+        providers.extract_structured_refusal_code(
+            '{"type":"tier_limit_exceeded"}',
+            call_provider="opendesign",
+        )
+        == "tier_limit_exceeded"
+    )
+    # Boolean values in JSON code/type are ignored.
+    assert (
+        providers.extract_structured_refusal_code(
+            '{"error":{"code":true,"type":false}}',
+            call_provider="opencode-go",
+        )
+        is None
+    )
+
+
+def test_extract_structured_refusal_code_accepts_leading_declared_bracket_code_only():
+    """Design §3.10.2: leading [<token>] admitted only when declared in BOTH bracket_codes and codes for call_provider."""
+    assert (
+        providers.extract_structured_refusal_code(
+            "[prefill_cap_refused] cluster busy",
+            call_provider="opencode-go",
+        )
+        == "prefill_cap_refused"
+    )
+    assert (
+        providers.extract_structured_refusal_code(
+            "   [TTFT_ADMISSION_REFUSED] retry shortly",
+            call_provider="opencode-go",
+        )
+        == "ttft_admission_refused"
+    )
+    # Mid-prose bracket token is rejected (must be leading).
+    assert (
+        providers.extract_structured_refusal_code(
+            "Upstream refused: [prefill_cap_refused] cluster busy",
+            call_provider="opencode-go",
+        )
+        is None
+    )
+    # Code present in codes but NOT in bracket_codes is rejected as a bracket token.
+    assert (
+        providers.extract_structured_refusal_code(
+            "[cell_at_capacity] busy",
+            call_provider="opencode-go",
+        )
+        is None
+    )
+    # Bracket token declared on opencode-go is NOT accepted for another call_provider.
+    assert (
+        providers.extract_structured_refusal_code(
+            "[prefill_cap_refused] cluster busy",
+            call_provider="commandcode",
+        )
+        is None
+    )
+    assert (
+        providers.extract_structured_refusal_code(
+            "[prefill_cap_refused] cluster busy",
+            call_provider="ollama-cloud",
+        )
+        is None
+    )
+
+
+def test_extract_structured_refusal_code_rejects_prose_substrings_like_usage_limit_and_at_capacity():
+    """Design §3.10.2: never matches spec['text'] prose substrings."""
+    for body in (
+        "usage limit reached for this account",
+        "cluster is at capacity right now",
+        '{"error":{"message":"You hit your usage limit; cluster at capacity"}}',
+        '{"error":{"message":"GoUsageLimitError in prose only"}}',
+        '{"error":{"message":"[prefill_cap_refused] embedded inside JSON message"}}',
+    ):
+        assert (
+            providers.extract_structured_refusal_code(body, call_provider="opencode-go")
+            is None
+        ), body
+    assert (
+        providers.extract_structured_refusal_code(
+            '{"error":"monthly usage limit"}',
+            call_provider="ollama-cloud",
+        )
+        is None
+    )
+
+
+def test_extract_structured_refusal_code_rejects_non_json_raw_regex_and_other_provider_codes():
+    """Design §3.10.2: rejects raw-text code/type regex traps and codes owned by another provider."""
+    # Non-JSON raw text carrying "code": "..." must NOT be extracted by regex.
+    assert (
+        providers.extract_structured_refusal_code(
+            'upstream failure: "code": "GoUsageLimitError", "type": "BudgetLimitError"',
+            call_provider="opencode-go",
+        )
+        is None
+    )
+    assert (
+        providers.extract_structured_refusal_code(
+            'truncated {"error":{"code":"1313"',
+            call_provider="zai-coding-plan",
+        )
+        is None
+    )
+    # Another provider's structured code is rejected on this call_provider.
+    assert (
+        providers.extract_structured_refusal_code(
+            '{"error":{"code":"upgrade_required"}}',
+            call_provider="opencode-go",
+        )
+        is None
+    )
+    assert (
+        providers.extract_structured_refusal_code(
+            '{"error":{"code":"GoUsageLimitError"}}',
+            call_provider="commandcode",
+        )
+        is None
+    )
+    assert (
+        providers.extract_structured_refusal_code(
+            '{"error":{"code":"GoUsageLimitError"}}',
+            call_provider=None,
+        )
+        is None
+    )
+    assert (
+        providers.extract_structured_refusal_code(
+            '{"error":{"code":"GoUsageLimitError"}}',
+            call_provider="unknown-provider",
+        )
+        is None
+    )
+
+
+def test_extract_structured_refusal_code_rejects_malformed_400_payload():
+    """Design §3.10.2: malformed JSON, non-dict JSON, schema errors, and empty bodies return None."""
+    for body in (
+        None,
+        "",
+        "   ",
+        "{malformed json",
+        '["GoUsageLimitError"]',
+        '"GoUsageLimitError"',
+        "400 Bad Request: invalid schema for parameter messages",
+        '{"error":{"code":"invalid_request_error","message":"context length exceeded"}}',
+        '{"error":"GoUsageLimitError"}',
+        "[] empty bracket",
+        "[unterminated_bracket",
+    ):
+        assert (
+            providers.extract_structured_refusal_code(body, call_provider="opencode-go")
+            is None
+        ), repr(body)
+
+
+def test_pool_for_model_and_is_openrouter_cash_model():
+    """Exact OpenCode provider->pool lookup (stripping #variant) with zero substring heuristics."""
+    assert providers.pool_for_model("kimi-code-plan-global/k3.1-pro") == "kimi"
+    assert providers.pool_for_model("kimi-code-plan-global/k3.1-pro#high") == "kimi"
+    assert providers.pool_for_model("openrouter/moonshotai/kimi-k3") == "openrouter"
+    assert providers.pool_for_model("openrouter/anthropic/claude-opus-5.5#xhigh") == "openrouter"
+    assert providers.pool_for_model("opencode-go/deepseek-v4.1-flash") == "go"
+    assert providers.pool_for_model("ollama-cloud/deepseek-v4.1-flash") == "ollama"
+    assert providers.pool_for_model("commandcode/deepseek/deepseek-v4.1-flash") == "cmdcode"
+    assert providers.pool_for_model("opendesign/deepseek-v4.1-flash") == "opendesign"
+    assert providers.pool_for_model("openai/gpt-6.1-sol") == "chatgpt"
+    assert providers.pool_for_model("zai-coding-plan/glm-5.3-flash") == "glm"
+    assert providers.pool_for_model("xai/grok-4.7") == "grok"
+    assert providers.pool_for_model("google/gemini-3.8-flash") is None
+    assert providers.pool_for_model("bare-model-no-slash") is None
+    assert providers.pool_for_model("openrouter/") is None
+    assert providers.pool_for_model("") is None
+    assert providers.pool_for_model(None) is None
+    # Zero substring heuristics: provider containing "openrouter" as substring is NOT openrouter.
+    assert providers.pool_for_model("my-openrouter-proxy/foo") is None
+
+    assert providers.is_openrouter_cash_model("openrouter/moonshotai/kimi-k3") is True
+    assert providers.is_openrouter_cash_model("openrouter/anthropic/claude-opus-5.5#max") is True
+    assert providers.is_openrouter_cash_model("kimi-code-plan-global/k3.1-pro") is False
+    assert providers.is_openrouter_cash_model("my-openrouter-proxy/foo") is False
+    assert providers.is_openrouter_cash_model(None) is False
+
+
+def test_validate_rejects_undeclared_or_malformed_bracket_codes(tmp_path):
+    """_validate requires bracket_codes to be non-empty strings each declared case-insensitively in codes."""
+    for bad_bc, expected_where in (
+        ("prefill_cap_refused", "refusals.providers.opencode-go.bracket_codes"),
+        ([""], "refusals.providers.opencode-go.bracket_codes"),
+        ([123], "refusals.providers.opencode-go.bracket_codes"),
+        (["undeclared_bracket_token"], "refusals.providers.opencode-go.bracket_codes[0]"),
+    ):
+        broken = json.loads(DATA.read_text(encoding="utf-8"))
+        broken["refusals"]["providers"]["opencode-go"]["bracket_codes"] = bad_bc
+        p = tmp_path / f"bad_bc_{abs(hash(str(bad_bc)))}.json"
+        p.write_text(json.dumps(broken), encoding="utf-8")
+        with pytest.raises(providers.ProviderDataError) as caught:
+            providers.load_provider_data(p)
+        assert expected_where in str(caught.value)
