@@ -22,13 +22,16 @@ from collections.abc import Callable, Mapping, Sequence
 import concurrent.futures
 import errno
 import hashlib
+import hmac
 import json
 import logging
 import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -41,14 +44,15 @@ _SCRIPTS = str(Path(__file__).resolve().parents[1])
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-from engine.state import sessions as session_writers
+from engine.state import StateRefused, sessions as session_writers
 from engine.state.process import BOOT_ID_PATH, PROC, _read_boot_id, capture_witness, read_process
 
 import native_surface
 import prompt_composer
 import session_ids
 
-from . import census, channels, close_task
+from . import agy_delivery, agy_hooks, census, channels, close_task
+from .delete_guard import Decision, check as check_delete
 from .errors import (
     EXECUTION_NOT_FOUND,
     NATIVE_NOT_READY,
@@ -116,6 +120,61 @@ def _canonical(value: Any) -> str:
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _materialize_workspace_hooks(session_dir: Path, eff_cwd: str) -> Path | None:
+    """Write ``.agents/hooks.json`` strictly inside ``session_dir/workspace`` (CQ-3).
+
+    With an explicit ``--cwd`` outside ``session_dir/workspace``, writes no ``hooks.json``
+    anywhere and adds no refusal: a Neon session started with an explicit ``--cwd`` runs
+    without the delete-guard hook (Tolerated, CQ-3). Never embeds any binding secret.
+    """
+    private_ws = (session_dir / "workspace").resolve()
+    target_cwd = Path(eff_cwd).resolve()
+    if target_cwd != private_ws:
+        return None
+    agents_dir = private_dir(private_ws / ".agents")
+    hook_script = SCRIPTS / "claude_headless" / "agy_hooks.py"
+    command = shlex.join([sys.executable, "-B", str(hook_script)])
+    payload = {
+        "engine-room": {
+            "PreToolUse": [
+                {
+                    "matcher": "run_command",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": command,
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+    hooks_path = agents_dir / "hooks.json"
+    tmp_path = agents_dir / f".hooks.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            try:
+                tmp_path.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+        os.replace(tmp_path, hooks_path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+    return hooks_path
 
 
 def _account_identity(email: str) -> str:
@@ -976,6 +1035,7 @@ class Native:
         requested_model: str | None = None,
         requested_effort: str | None = None,
         system_prompt: str = "",
+        cwd: str | None = None,
         binding: str | None = None,
         input_stream_known: bool = True,
         adopted: bool = False,
@@ -997,6 +1057,7 @@ class Native:
         self.requested_model = requested_model
         self.requested_effort = requested_effort
         self.system_prompt = system_prompt
+        self.cwd = cwd
         self.binding = binding
         self.input_stream_known = bool(input_stream_known)
         self.adopted = bool(adopted)
@@ -1803,7 +1864,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.launch,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=D-3/B2/U1/F3/O1 Neon generation-1 launch: requires canonical antigravity/<native> model (translated once via oc_backend.native_model_arg) and canonical effort (zero xhigh default), enforces kernel-attested job peer when attested_job_start=True (forwarding attested_peer into sessions.start instead of attested_job_start), creates session_dir/workspace when cwd omitted, writes immutable system-prompt.txt directly under session_dir (sessions.run_dir), enforces fail-closed neon_gate.require_open inside BEGIN IMMEDIATE before sessions.start under start_write_modules(), spawns in transient scope with pre-exec vs post-spawn close_failed_start distinction, and runs synchronous setup_acp by default (auto_setup=True; setup failure stops child and closes failed start with before_process_ran=False under close_write_modules()).,
+    #   comment=D-3/B2/U1/F3/O1/CQ-3 Neon generation-1 launch: requires canonical antigravity/<native> model (translated once via oc_backend.native_model_arg) and canonical effort (zero xhigh default), enforces kernel-attested job peer when attested_job_start=True (forwarding attested_peer into sessions.start instead of attested_job_start), creates session_dir/workspace and materializes .agents/hooks.json strictly inside it when cwd omitted (a Neon session started with an explicit --cwd runs without the delete-guard hook), writes immutable system-prompt.txt directly under session_dir (sessions.run_dir), enforces fail-closed neon_gate.require_open inside BEGIN IMMEDIATE before sessions.start under start_write_modules(), spawns in transient scope with pre-exec vs post-spawn close_failed_start distinction, and runs synchronous setup_acp by default (auto_setup=True; setup failure stops child and closes failed start with before_process_ran=False under close_write_modules()).,
     # ]
     async def launch(
         self,
@@ -1877,6 +1938,7 @@ class Runtime:
 
             session_dir = private_dir(self.host.root / "antigravity" / sid)
             eff_cwd = str(private_dir(session_dir / "workspace")) if cwd is None else str(cwd)
+            _materialize_workspace_hooks(session_dir, eff_cwd)
             gen_dir = private_dir(session_dir / "g000001")
             spool_path = str(gen_dir / "stdout.bin")
             # D-3: immutable birth system-prompt.txt directly under session_dir (sessions.run_dir), never g000001/.
@@ -2029,6 +2091,7 @@ class Runtime:
                     requested_model=bare_model,
                     requested_effort=effort,
                     system_prompt=system_prompt,
+                    cwd=eff_cwd,
                     binding=binding,
                     input_stream_known=True,
                     proc=self.proc,
@@ -2171,7 +2234,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime._attach,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Narrow D-3/B2/CH-R/F3 expected-generation Neon resume/load on I-9 agy_attach_blockers and R32-1: verifies root system-prompt.txt before advancing generation, enforces CH-R attested_peer on recovery=True (forbidding model/effort overrides and forcing live_replacement=False), enforces fail-closed neon_gate.require_open inside BEGIN IMMEDIATE before next_generation under resume_write_modules(), drains prior generation under drain_write_modules(), clears run_scope via clear_run_scope_after_drain (AND close_requested_at IS NULL), reads {requested_model, cwd, effort, run_dir} from next_res, spawns g+1 in engine-room.slice, and runs synchronous setup_acp by default.,
+    #   comment=Narrow D-3/B2/CH-R/F3/CQ-3 expected-generation Neon resume/load on I-9 agy_attach_blockers and R32-1: verifies root system-prompt.txt before advancing generation, enforces CH-R attested_peer on recovery=True (forbidding model/effort overrides and forcing live_replacement=False), enforces fail-closed neon_gate.require_open inside BEGIN IMMEDIATE before next_generation under resume_write_modules(), drains prior generation under drain_write_modules(), clears run_scope via clear_run_scope_after_drain (AND close_requested_at IS NULL), reads {requested_model, cwd, effort, run_dir} from next_res, refreshes .agents/hooks.json strictly inside session_dir/workspace when cwd matches (a Neon session started with an explicit --cwd runs without the delete-guard hook), spawns g+1 in engine-room.slice, and runs synchronous setup_acp by default.,
     # ]
     async def _attach(
         self,
@@ -2376,6 +2439,7 @@ class Runtime:
             eff_cwd = next_res["cwd"]
             eff_effort = next_res["effort"]
             saved_prompt = (session_dir / "system-prompt.txt").read_text(encoding="utf-8")
+            _materialize_workspace_hooks(session_dir, eff_cwd)
 
             if self.builder is not None:
                 spec = self.builder(
@@ -2463,6 +2527,7 @@ class Runtime:
                 requested_model=bare_model,
                 requested_effort=eff_effort,
                 system_prompt=saved_prompt,
+                cwd=eff_cwd,
                 binding=binding,
                 input_stream_known=True,
                 proc=self.proc,
@@ -2735,16 +2800,284 @@ class Runtime:
             "gate": saved,
         }
 
+    def _send_delete_denial_notice(
+        self,
+        *,
+        execution_id: str,
+        generation: int,
+        binding: str,
+        call_id: str | None,
+        command: str,
+        cwd: str,
+        decision: Decision,
+    ) -> dict[str, Any]:
+        """Send one Neon I-3 attested delete-guard denial notice to role:desk; never overturns the denial."""
+        if not isinstance(decision, Decision):
+            raise TypeError(
+                f"delete_guard.check passed unexpected type {type(decision).__name__}; expected Decision"
+            )
+        if not isinstance(call_id, str) or not call_id.strip():
+            logger.warning(
+                "delete_guard denial notice skipped for %s: native toolCall.id missing",
+                execution_id,
+            )
+            return {
+                "sent": False,
+                "code": "missing_call_id",
+                "message": "native toolCall.id not supplied; denial notice not sent",
+            }
+        if self.host.engine_store is None:
+            logger.error(
+                "delete_guard denial notice skipped for %s (%s): host engine_store unavailable",
+                execution_id,
+                call_id,
+            )
+            return {
+                "sent": False,
+                "code": "store_unavailable",
+                "message": "host engine_store is unavailable; denial notice not sent",
+            }
+
+        import oc_delete_guard
+        from engine.identity import IdentityRefused
+        from engine.store import StoreError
+
+        rec = decision.record
+        refusal = rec.get("refusal") or {
+            "outcome": rec.get("outcome"),
+            "message": decision.message,
+        }
+        # Full Neon I-3 session attestation checked by engine.state.sessions.check_caller:
+        # AGY_CONTEXT_EXECUTION_ID + AGY_CONTEXT_GENERATION + AGY_CONTEXT_BINDING.
+        caller_env: dict[str, str] = {
+            "AGY_CONTEXT_EXECUTION_ID": execution_id,
+            "AGY_CONTEXT_GENERATION": str(generation),
+            "AGY_CONTEXT_BINDING": binding,
+        }
+        try:
+            return oc_delete_guard.send_denial_notice(
+                self.host.engine_store,
+                session=execution_id,
+                call_id=call_id,
+                command_summary=command,
+                refusal=refusal,
+                cwd=cwd,
+                env=caller_env,
+            )
+        except (StateRefused, IdentityRefused) as err:
+            logger.warning(
+                "delete_guard denial notice refused for %s (%s): %s: %s",
+                execution_id,
+                call_id,
+                err.code,
+                err.message,
+            )
+            return {
+                "sent": False,
+                "code": err.code,
+                "message": err.message,
+            }
+        except (StoreError, OSError, sqlite3.Error) as err:
+            logger.error(
+                "delete_guard denial notice failed for %s (%s): %s: %s",
+                execution_id,
+                call_id,
+                type(err).__name__,
+                err,
+            )
+            return {
+                "sent": False,
+                "code": type(err).__name__,
+                "message": str(err),
+            }
+
+    # @beacon[
+    #   id=opc-neon-host@Runtime._handle_hook,
+    #   slice_labels=opc-neon-host,opc-delete-guard,opc-host-core,
+    #   kind=ast,
+    #   comment=Internal Neon hook handler for Runtime.dispatch(operation='_hook'): verifies (execution_id, generation, binding) via hmac.compare_digest against live Native session (or sessions.binding_sha256 on adopted generations), runs off-loop via run_hook_thread, evaluates PreToolUse run_command taking cwd strictly from the hook payload (denying fail-closed with cwd_not_in_hook_payload when absent or blank, zero sess.cwd/row fallback), reads delete_guard.Decision declared attributes directly with zero getattr probes, sends Neon I-3 attested oc_delete_guard.send_denial_notice (delete-guard:<eid>:<toolCall.id>, never hashing missing call_id and never overturning denial on notice failure), denies fail-closed on malformed run_command args, and delegates PostToolUse/PreInvocation to agy_hooks.handle_hook + DeliveryQueue.,
+    # ]
+    async def _handle_hook(
+        self,
+        *,
+        execution_id: str,
+        generation: int,
+        binding: str,
+        raw: str,
+    ) -> dict[str, Any]:
+        """Verify Neon generation hook binding and execute one hook off-loop under the generation lock."""
+        from .host import SendBusy
+
+        if not isinstance(execution_id, str) or not execution_id.strip():
+            raise SendBusy("invalid_argument", "execution_id must be a non-empty string")
+        if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
+            raise SendBusy("invalid_argument", "generation must be a positive integer")
+        if not isinstance(binding, str) or not binding:
+            raise SendBusy("binding_mismatch", "binding must be a non-empty string")
+        if not isinstance(raw, str):
+            raise SendBusy("invalid_argument", "raw hook payload must be a JSON string")
+
+        sess = self._require_session(execution_id, generation)
+        if isinstance(sess.binding, str) and sess.binding:
+            if not hmac.compare_digest(sess.binding, binding):
+                raise SendBusy(
+                    "binding_mismatch",
+                    f"Neon hook binding mismatch for {sess.execution_id!r} generation {generation}",
+                )
+        else:
+            if self.host.engine_store is None:
+                raise SendBusy(
+                    "binding_mismatch",
+                    f"Neon hook binding unverifiable for {sess.execution_id!r} generation {generation}",
+                )
+            rows = self.host.engine_store.read(
+                "SELECT binding_sha256 FROM sessions WHERE id = ? AND generation = ? AND close_requested_at IS NULL",
+                (sess.execution_id, generation),
+            )
+            stored_hash = rows[0]["binding_sha256"] if rows else None
+            if (
+                not isinstance(stored_hash, str)
+                or not stored_hash
+                or not hmac.compare_digest(_sha(binding.encode("utf-8")), stored_hash)
+            ):
+                raise SendBusy(
+                    "binding_mismatch",
+                    f"Neon hook binding mismatch for {sess.execution_id!r} generation {generation}",
+                )
+
+        try:
+            payload = json.loads(raw)
+        except ValueError as exc:
+            raise SendBusy("invalid_argument", f"Neon hook payload must be JSON: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise SendBusy("invalid_argument", "Neon hook payload must be a JSON object")
+
+        def _run_hook() -> dict[str, Any]:
+            event_name = payload.get("hookEventName")
+            if event_name == "PreToolUse":
+                tool_call = payload.get("toolCall")
+                if not isinstance(tool_call, Mapping) or tool_call.get("name") != "run_command":
+                    return {"response_text": json.dumps({"decision": "allow"})}
+                args = tool_call.get("args")
+                if not isinstance(args, Mapping):
+                    return {
+                        "response_text": json.dumps(
+                            {
+                                "decision": "deny",
+                                "reason": (
+                                    "Refused by the delete guard: malformed run_command toolCall.args "
+                                    "in PreToolUse hook. Nothing in this command ran."
+                                ),
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                command = args.get("CommandLine")
+                if not isinstance(command, str) or not command.strip():
+                    return {
+                        "response_text": json.dumps(
+                            {
+                                "decision": "deny",
+                                "reason": (
+                                    "Refused by the delete guard: missing or non-string "
+                                    "toolCall.args.CommandLine in PreToolUse hook. Nothing in this command ran."
+                                ),
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                raw_cwd = payload.get("cwd")
+                if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+                    return {
+                        "response_text": json.dumps(
+                            {
+                                "decision": "deny",
+                                "reason": (
+                                    "Refused by the delete guard (cwd_not_in_hook_payload): "
+                                    "missing or blank cwd in PreToolUse hook payload. "
+                                    "Nothing in this command ran."
+                                ),
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                cwd = raw_cwd
+                raw_call_id = tool_call.get("id")
+                call_id = raw_call_id.strip() if isinstance(raw_call_id, str) and raw_call_id.strip() else None
+
+                def _notice_sender(
+                    *,
+                    session: str | None,
+                    call_id: str | None,
+                    command: str,
+                    cwd: str,
+                    decision: Decision,
+                ) -> dict[str, Any]:
+                    del session
+                    return self._send_delete_denial_notice(
+                        execution_id=sess.execution_id,
+                        generation=generation,
+                        binding=binding,
+                        call_id=call_id,
+                        command=command,
+                        cwd=cwd,
+                        decision=decision,
+                    )
+
+                decision = check_delete(
+                    command,
+                    cwd=cwd,
+                    session=sess.execution_id,
+                    store=self.host.engine_store,
+                    backend="antigravity",
+                    call_id=call_id,
+                    notice_sender=_notice_sender,
+                )
+                if decision is not None:
+                    if not isinstance(decision, Decision):
+                        raise TypeError(
+                            f"delete_guard.check returned unexpected type {type(decision).__name__}; expected Decision"
+                        )
+                    if decision.deny:
+                        if not isinstance(decision.message, str) or not decision.message:
+                            raise ValueError("delete_guard.Decision(deny=True) missing message")
+                        return {
+                            "response_text": json.dumps(
+                                {"decision": "deny", "reason": decision.message},
+                                ensure_ascii=False,
+                            )
+                        }
+                return {"response_text": json.dumps({"decision": "allow"})}
+
+            if event_name in ("PostToolUse", "PreInvocation"):
+                if isinstance(sess.engine_session_id, str) and sess.engine_session_id:
+                    if event_name == "PostToolUse" and not agy_delivery.workflowy_call(payload.get("toolCall")):
+                        return {"response_text": "{}"}
+                    queue = agy_delivery.DeliveryQueue(
+                        sess.run_dir,
+                        sess.engine_session_id,
+                        lock=sess.hook_lock,
+                    )
+                    resp = agy_hooks.handle_hook(event_name, payload, queue=queue)
+                    return {"response_text": json.dumps(resp, ensure_ascii=False)}
+                return {"response_text": "{}"}
+
+            return {"response_text": "{}"}
+
+        return await self.run_hook_thread(sess.execution_id, _run_hook)
+
     # @beacon[
     #   id=opc-neon-host@Runtime.dispatch,
     #   slice_labels=opc-neon-host,opc-host-core,
     #   kind=ast,
-    #   comment=Dispatch strictly surviving Neon operations (launch, fork, resume, load, send, close, drain, quota_read, neon_gate): forbids IPC auto_setup/attested_peer/private keys and resume/load caller cwd/system_prompt, forwards socket-attested attested_peer strictly on operation='launch' and operation='resume', and answers every cut operation unknown_method.,
+    #   comment=Dispatch strictly surviving Neon operations (launch, fork, resume, load, send, close, drain, quota_read, neon_gate) plus internal generation-bound operation='_hook' (not in external ANTIGRAVITY_OPERATIONS): forbids IPC auto_setup/attested_peer/private keys and resume/load caller cwd/system_prompt, forwards socket-attested attested_peer strictly on operation='launch' and operation='resume', and answers every cut operation unknown_method.,
     # ]
     async def dispatch(self, *, operation: str, attested_peer: str | None = None, **params: Any) -> Any:
         """Route Neon IPC operations strictly to surviving handlers; cut operations answer unknown_method."""
         from .host import SendBusy
 
+        if operation == "_hook":
+            return await self._handle_hook(**params)
         if operation in ("launch", "fork", "resume", "load"):
             bad = [k for k in params if k in ("auto_setup", "attested_peer") or k.startswith("_")]
             if bad:

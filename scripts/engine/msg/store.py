@@ -187,7 +187,7 @@ class Mail:
     #   id=msg@Mail.send,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Validate closed SENDABLE_KINDS, locked §5.5 wakes, delivery, record handle, §5.4 recipient, root-only supersedes, and session-sender answer address, then delegate once to engine.state.messages.send_message under I-3 attestation (forwarding CH-F4-1 provenance) with zero raw sender override.,
+    #   comment=Validate closed SENDABLE_KINDS, locked §5.5 wakes, delivery, record handle, optional free sender reference ref (D4-12), §5.4 recipient, root-only supersedes, and session-sender answer address, then delegate once to engine.state.messages.send_message under I-3 attestation (forwarding CH-F4-1 provenance) with zero raw sender override.,
     # ]
     def send(
         self,
@@ -201,6 +201,7 @@ class Mail:
         reply_to: int | None = None,
         supersedes: int | None = None,
         wake: str | None = None,
+        ref: str | None = None,
         door: str | None = None,
         original_text: str | None = None,
         reply_segments_json: str | None = None,
@@ -220,6 +221,11 @@ class Mail:
         if delivery is not None and (not isinstance(delivery, str) or delivery not in DELIVERIES):
             raise InvalidEnvelope(f"delivery must be 'steer' or 'queue', got {delivery!r}")
         norm_record = parse_record_ap(record)
+        norm_ref: str | None = None
+        if ref is not None:
+            if not isinstance(ref, str) or not ref.strip():
+                raise StateRefused("invalid_argument", f"ref must be a non-empty string or None, got {ref!r}")
+            norm_ref = ref.strip()
         if supersedes is not None and (type(supersedes) is not int or supersedes <= 0):
             raise InvalidEnvelope(f"supersedes must be a positive integer message id, got {supersedes!r}")
 
@@ -285,6 +291,7 @@ class Mail:
                 reply_to=reply_to,
                 supersedes=supersedes,
                 wake=norm_wake,
+                ref=norm_ref,
                 door=door,
                 original_text=original_text,
                 reply_segments_json=reply_segments_json,
