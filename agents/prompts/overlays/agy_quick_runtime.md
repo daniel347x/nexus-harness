@@ -11,21 +11,22 @@ verb and params objects. If exposed lazily, use call_mcp_tool with ServerName wo
 ToolName node (or the family) and Arguments containing that same verb and params object. Call
 describe before guessing a nested payload. Native tools and file windows have their own schemas.
 
-Your agy-UUID is a host identity. Pass it exactly to ordinary seat wait/info/socket and, where
-your task permits helpers, as parent-seat. Never send it or a bare native conversation UUID to
+Your agy-UUID is a host identity. Pass it exactly to ordinary seat info/state/socket/close and,
+where your task permits helpers, as parent-seat. Never send it or a bare native conversation UUID to
 OpenCode's fuzzy resolver. Public native resume/load/fork is not implemented in this first release;
 an interrupted native history is retained, not silently replaced or replayed.
 
-For every wait or long command (`oc_seat.sh wait ‹id› --max 3000`, `oc.sh ask --when-idle`,
-`oc.sh view --wait`, `oc.sh timer`, `oc_map_refresh.sh`, long test runs), call `run_command` with
-`WaitMsBeforeAsync: 500` and `IsDaemon: false` (never `IsDaemon: true`, `&`, `nohup`, or `setsid`),
-then keep working on independent steps or end your turn (call no more tools). A tracked non-daemon
-task's completion wakes this native agent automatically, and closing your turn lets Dan or your
-Conductor reach you while the task runs. Never poll `manage_task` `Action: "status"` in a loop:
-polling keeps your own turn open and delays steers (check `manage_task` `Action: "list"` once before
-ending a turn if needed, and keep the caller's ordinary seat wait armed for any helper). A prompt
-response is not proof that tasks or wakes have finished. There is no host turn deadline or
-silence-triggered action.
+Use `oc.sh ring` (`oc.sh ring --on M-‹n›` / `oc.sh ring --at ‹TIME›`) as the sole wake for helpers
+or timers: arm your ring, record `oc.sh card --waiting --covers M-‹your input›`, and end your turn
+(call no more tools). Read managed state solely through `oc.sh room`, answer delivered asks with
+`oc.sh room answer M-‹n› --file F`, refresh your O22 check-in deadline with `oc.sh checkin [--until T]`,
+and close finished work with `oc.sh card --done --covers M-‹n› --close`. For genuinely long local
+commands (`oc.sh view --wait`, `oc.sh ask --wait`/`--wait-on`, `oc_map_refresh.sh`, long test runs),
+call `run_command` with `WaitMsBeforeAsync: 500` and `IsDaemon: false` (never `IsDaemon: true`, `&`,
+`nohup`, or `setsid`), then keep working on independent steps or end your turn without polling
+`manage_task` `Action: "status"` in a loop (`manage_task` `Action: "list"` once before ending a turn
+if needed). A prompt response is not proof that tasks or wakes have finished. There is no host turn
+deadline or silence-triggered action.
 
 The context_status tool is mcp_context_context_status, called with no arguments; on a lazy MCP
 surface use call_mcp_tool, ServerName context, ToolName context_status, Arguments {}. Its private

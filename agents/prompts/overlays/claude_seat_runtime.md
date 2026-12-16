@@ -6,8 +6,8 @@ role, Workflowy and the work applies unchanged; this section adapts the harness.
 
 - **Your session id is the `cc-…` id your first message names.** Wherever your instructions say
   "your session id" (a helper's `--parent-seat`, for example), pass exactly that id, copied, never
-  retyped. `bash {{OC_SEAT}}` routes `cc-` ids to the Claude host (`quick --parent-seat`, `wait`,
-  `info`, `socket`, `resume`); never give one to any other OpenCode tool, API or resolver.
+  retyped. `bash {{OC_SEAT}}` routes `cc-` ids to the Claude host (`quick --parent-seat`, `info`,
+  `state`, `socket`, `resume`, `close`); never give one to any other OpenCode tool, API or resolver.
 - **Helpers, when your instructions let you start them:** choose the agent exactly as §6 above
   says: DeepSeek pools by room left at start, then outage fallbacks and its company-facing exception (CAST [ap:DDXU5A] owns
   them). An agent name alone does not pin a pool: fixed-pool starts, including live proofs and
@@ -30,13 +30,13 @@ role, Workflowy and the work applies unchanged; this section adapts the harness.
   above, `cd repo && … grep -r … .` included, or a Grep, Glob or `rg` across the repositories under a
   folder above them (`__repos`, `$HOME`); its message names the subfolders to search instead. What it
   cannot be sure of passes, so the rule is still yours to keep.
-- **Waiting on a script:** run `oc_seat.sh wait ‹id› --max 3000` in the background with Bash
-  `run_in_background: true` and `timeout: 3600000`, then keep working or end your turn: its
-  completion notification wakes you with the path of its output, and while your turn is closed Dan
-  or your Conductor can steer you at once (a foreground wait blocks steers until it ends). This
-  works for one session or several at once. A session you start sends you no completion notice of
-  its own, so never end your turn while one runs with no background wait of yours running (the
-  scripts' 🛎️ line names the exact background command). There is no Monitor tool and no sleep
-  loop: `oc_seat.sh wait` is the way to wait.
-  **Never `cmd &`, `nohup`, `setsid` or any other detached process:** the host cannot see it, and
-  your session may be closed while it runs.
+- **Rings and long commands:** `oc.sh ring` (`oc.sh ring --on M-‹n›` / `oc.sh ring --at ‹TIME›`)
+  is the sole wake for helpers or timers. After starting a helper, record `oc.sh ring --on M-‹helper
+  input›`, then keep working or record `oc.sh card --waiting --covers M-‹your input›` and end your
+  turn; when the ring wakes you, read the helper's socket `## Result`. Use `oc.sh room` for managed
+  state, `oc.sh room answer M-‹n› --file F` to answer delivered asks, `oc.sh checkin [--until T]` to
+  refresh your O22 check-in deadline, and `oc.sh card --done --covers M-‹n› --close` when done. For
+  genuinely long local commands (long test runs, `oc.sh view … --wait`, `oc.sh ask … --wait`), use
+  Bash `run_in_background: true` with an explicit `timeout` (up to `3600000`). **Never `cmd &`,
+  `nohup`, `setsid` or any other detached process:** the host cannot see it, and your session may be
+  closed while it runs.
