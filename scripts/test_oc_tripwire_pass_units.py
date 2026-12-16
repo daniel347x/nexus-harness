@@ -2066,7 +2066,7 @@ def test_post_group_n_restore_engine_start_and_resume_work_without_caller_row(
             read_unit=lambda _u, _is_u: {"ok": True, "active_state": "active", "sub_state": "running", "result": "success", "main_pid": 1, "invocation_id": "inv"},
         )
         assert res_eng["restart"]["ok"] is True
-        assert seen_engine_cmd == [["sudo", "-n", "systemctl", "restart", "--no-block", "oc-engine.service"]]
+        assert seen_engine_cmd == [["sudo", "-n", "systemctl", "restart", "oc-engine.service"]]
 
         # 2. request_resume opens NO store (even if Store.open would explode) and works for an un-rowed recovery caller.
         _seed_halted_incident(cfg, "INC-POSTN")
