@@ -2272,3 +2272,137 @@ def test_speak_as_desk_requires_hold_and_number_and_writes_no_reply_field(
         assert "oc.sh steer" not in alloc_row["body"]
     finally:
         store.close()
+
+
+def test_tripwire_enforces_job_identity_primary_target_asks_only_and_cap_unconditionally(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WO 15 / F13: --tripwire strictly requires job:oc-tripwire, --asks, current role:primary, and <=8000 chars."""
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store, "[ap:PRGTW1]", notes_ap="[ap:NOTETW]")
+        _seed_session(
+            store, "cc-tw-pri-cur", engine="claude", role="manager", seat="role:primary", seat_number=440, holds_seat=1
+        )
+        _seed_session(
+            store, "cc-tw-pri-old", engine="claude", role="manager", seat="role:primary", seat_number=439, holds_seat=0
+        )
+        worker_env = _seed_session(store, "ses_tw_worker", role="worker", socket="[ap:SOCKTW]")
+        f_ok = _write_text(tmp_path, "tw_ok.md", "Tripwire halted agents.")
+        f_cap = _write_text(tmp_path, "tw_cap.md", "T" * oc_steer.TRIPWIRE_CAP)
+        f_over = _write_text(tmp_path, "tw_over.md", "T" * (oc_steer.TRIPWIRE_CAP + 1))
+        captures: list[tuple[str, str]] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            raise AssertionError("must not capture on --tripwire refusal")
+
+        # 1. Attested unit OTHER than job:oc-tripwire MUST be refused even with valid --manager primary --asks.
+        _patch_attested_unit(monkeypatch, tmp_path, unit="oc-upgrade-watch.service", acts=["own_failure", "notice"])
+        capsys.readouterr()
+        rc_other = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "primary", "--tripwire", "--asks", "--file", str(f_ok)]
+            ),
+            store=store,
+            env={},
+            capture=forbid_capture,
+        )
+        assert rc_other == oc_steer.EXIT_ATTENTION
+        assert "unauthorized_tripwire" in capsys.readouterr().err
+
+        # 2. Ordinary session caller (not attested) MUST be refused.
+        _patch_attested_unit(
+            monkeypatch,
+            tmp_path,
+            unit="oc-tripwire.service",
+            acts=["own_failure", "notice"],
+            cgroup_text="0::/user.slice/user-1000.slice/session-1.scope\n",
+        )
+        capsys.readouterr()
+        rc_sess = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "primary", "--tripwire", "--asks", "--file", str(f_ok)]
+            ),
+            store=store,
+            env=worker_env,
+            capture=forbid_capture,
+        )
+        assert rc_sess == oc_steer.EXIT_ATTENTION
+        assert "not_attested" in capsys.readouterr().err
+
+        # Now attest strictly as job:oc-tripwire.
+        _patch_attested_unit(monkeypatch, tmp_path, unit="oc-tripwire.service", acts=["own_failure", "notice"])
+
+        # 3. --rules and --writes refused unconditionally, including on program and --sid targets.
+        for bad_cli in (
+            ["--manager", "primary", "--tripwire", "--rules", "--file", str(f_ok)],
+            ["--manager", "primary", "--tripwire", "--writes", "--file", str(f_ok)],
+            ["[ap:PRGTW1]", "--tripwire", "--rules", "--file", str(f_ok)],
+            ["[ap:PRGTW1]", "--tripwire", "--writes", "--file", str(f_ok)],
+            ["--sid", "ses_tw_worker", "--tripwire", "--writes", "--file", str(f_ok)],
+        ):
+            capsys.readouterr()
+            rc = oc_steer.run(
+                oc_steer.build_parser().parse_args(bad_cli),
+                store=store,
+                env={},
+                capture=forbid_capture,
+            )
+            assert rc == oc_steer.EXIT_CLI_REFUSED
+            assert "non_manager_rules" in capsys.readouterr().err
+
+        # 4. Non-primary targets (program, inbox, desk, worker --sid, former primary --sid) refused unconditionally.
+        for bad_target_cli, expected_code in (
+            (["[ap:PRGTW1]", "--tripwire", "--asks", "--record", "--file", str(f_ok)], "tripwire_target_not_primary"),
+            (["--manager", "--tripwire", "--asks", "--file", str(f_ok)], "tripwire_target_not_primary"),
+            (["--manager", "inbox", "--tripwire", "--asks", "--file", str(f_ok)], "tripwire_target_not_primary"),
+            (["--manager", "desk", "--tripwire", "--asks", "--file", str(f_ok)], "tripwire_target_not_primary"),
+            (["--sid", "ses_tw_worker", "--tripwire", "--asks", "--record", "--file", str(f_ok)], "no_longer_current"),
+            (["--sid", "cc-tw-pri-old", "--tripwire", "--asks", "--file", str(f_ok)], "no_longer_current"),
+        ):
+            capsys.readouterr()
+            rc = oc_steer.run(
+                oc_steer.build_parser().parse_args(bad_target_cli),
+                store=store,
+                env={},
+                capture=forbid_capture,
+            )
+            assert rc == oc_steer.EXIT_CLI_REFUSED
+            assert expected_code in capsys.readouterr().err
+
+        # 5. Over 8,000-char cap refused on both role:primary and current primary --sid.
+        for over_cli in (
+            ["--manager", "primary", "--tripwire", "--asks", "--file", str(f_over)],
+            ["--sid", "cc-tw-pri-cur", "--tripwire", "--asks", "--file", str(f_over)],
+        ):
+            capsys.readouterr()
+            rc = oc_steer.run(
+                oc_steer.build_parser().parse_args(over_cli),
+                store=store,
+                env={},
+                capture=forbid_capture,
+            )
+            assert rc == oc_steer.EXIT_CLI_REFUSED
+            assert "too_long" in capsys.readouterr().err
+
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+
+        # 6. Valid job:oc-tripwire --asks <= 8000 chars succeeds to role:primary AND to current primary --sid.
+        for key, ok_cli, expected_to in (
+            ("tw-seat", ["--manager", "primary", "--tripwire", "--asks", "--key", "tw-seat", "--file", str(f_cap)], "role:primary"),
+            ("tw-sid", ["--sid", "cc-tw-pri-cur", "--tripwire", "--asks", "--key", "tw-sid", "--file", str(f_ok)], "cc-tw-pri-cur"),
+        ):
+            rc_ok = oc_steer.run(oc_steer.build_parser().parse_args(ok_cli), store=store, env={})
+            assert rc_ok == 0
+            row = Room.over(store).message_by_key(f"steer:job:oc-tripwire:{key}")["data"]
+            assert row["sender"] == "job:oc-tripwire"
+            assert row["to"] == expected_to
+            assert row["kind"] == "ask"
+            assert row["delivery"] == "queue"
+            assert row["body"].startswith("Sentinel tripwire writes: ")
+    finally:
+        store.close()

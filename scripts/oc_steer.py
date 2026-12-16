@@ -816,13 +816,23 @@ def _run_impl(
     # 1. Resolve caller strictly by I-3 BEFORE any capture or write.
     attested_actor = False
     act: str | None = None
-    if getattr(args, "tripwire", False):
+    is_tripwire_flag = bool(getattr(args, "tripwire", False))
+    if is_tripwire_flag:
         try:
             unit_kind, bare_unit = identity.attested_unit(environ=env)
         except IdentityRefused as exc:
             _err(f"REFUSED: {exc.code}: {exc.message}")
             return EXIT_ATTENTION
         caller_id = f"{unit_kind}:{bare_unit}"
+        if caller_id != "job:oc-tripwire":
+            _err(
+                f"REFUSED: unauthorized_tripwire: --tripwire is restricted to job:oc-tripwire, "
+                f"got {caller_id!r}"
+            )
+            return EXIT_ATTENTION
+        if not args.asks:
+            _err("REFUSED: non_manager_rules: --tripwire requires --asks (refuses --rules and --writes)")
+            return EXIT_CLI_REFUSED
         attested_actor = True
         act = "notice"
     else:
@@ -922,20 +932,7 @@ def _run_impl(
             kind = "steer"
             delivery = "queue" if args.queue else "steer"
 
-        # 5. Single-session G7 context guard via oc_ask's one body (not known never refuses).
-        if target_sess is not None:
-            try:
-                oc_ask.context_guard(
-                    to,
-                    oc_ask.context_reading(session=target_sess),
-                    force=bool(getattr(args, "force_context", False)),
-                    out=out,
-                )
-            except oc_ask.Refused as exc:
-                _err(f"REFUSED: {exc}")
-                return EXIT_ATTENTION
-
-        # 6. Read message text and enforce read-only Manager-steer admission before capture or write.
+        # 5. Read message text and enforce read-only Manager-steer / --tripwire admission before G7, capture, or write.
         try:
             raw_text = text_override.strip() if text_override is not None else _read_text(args.file, "--file")
             if not raw_text:
@@ -945,10 +942,23 @@ def _run_impl(
             _err(f"REFUSED: invalid_argument: {exc}")
             return EXIT_CLI_REFUSED
 
+        if is_tripwire_flag:
+            if to != "role:primary" and target_sess is None:
+                _err(
+                    "REFUSED: tripwire_target_not_primary: --tripwire may address only role:primary "
+                    f"or the current role:primary holder, got {to!r}"
+                )
+                return EXIT_CLI_REFUSED
+            if len(raw_text) > TRIPWIRE_CAP:
+                _err(
+                    f"REFUSED: too_long: job:oc-tripwire steer exceeds {TRIPWIRE_CAP} chars ({len(raw_text)})"
+                )
+                return EXIT_CLI_REFUSED
+
         is_manager_target = to == "role:primary" or (
             target_sess is not None and target_sess.get("seat") == "role:primary"
         )
-        if is_manager_target:
+        if is_manager_target or is_tripwire_flag:
             admit_kind = "asks" if args.asks else ("rules" if args.rules else "writes")
             allowed, code, why, instead, action, _reopen = manager_admission(
                 room,
@@ -970,6 +980,19 @@ def _run_impl(
                 return EXIT_CLI_REFUSED
             if why:
                 out(why)
+
+        # 6. Single-session G7 context guard via oc_ask's one body (not known never refuses).
+        if target_sess is not None:
+            try:
+                oc_ask.context_guard(
+                    to,
+                    oc_ask.context_reading(session=target_sess),
+                    force=bool(getattr(args, "force_context", False)),
+                    out=out,
+                )
+            except oc_ask.Refused as exc:
+                _err(f"REFUSED: {exc}")
+                return EXIT_ATTENTION
 
         message = _compose_body(
             args,
@@ -1075,7 +1098,7 @@ def _run_impl(
 #   id=oc_steer@run,
 #   slice_labels=opc-basic,opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Single 4a+U4-P9+M2 oc.sh steer execution path: rejects cut and pending flags visibly, resolves caller by I-3, pre-checks Room.message_by_key before capture, resolves target strictly by argument, validates --desk NNN and --allocator speaker flags against held I-3 seats and seat_number, enforces read-only manager_admission for Manager targets (S1 self-send admitted; closed former primary refused pending_d4_24), files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
+#   comment=Single 4a+U4-P9+M2 oc.sh steer execution path: rejects cut and pending flags visibly, resolves caller by I-3, enforces --tripwire unconditionally (strictly job:oc-tripwire, --asks only, current role:primary only, <=8000 chars), pre-checks Room.message_by_key before capture, resolves target strictly by argument, validates --desk NNN and --allocator speaker flags against held I-3 seats and seat_number, enforces read-only manager_admission for Manager targets (S1 self-send admitted; closed former primary refused pending_d4_24), files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
 # ]
 def run(
     args: argparse.Namespace,
