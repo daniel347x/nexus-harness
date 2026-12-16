@@ -111,10 +111,10 @@ def test_replacement_paths_use_only_declared_stable_entries(monkeypatch):
     output, _, faults, _ = pc.resolve_slots(
         "A <!-- @slot:leaf -->B<!-- @end:leaf --> C", doc_id="sample",
         runtime="claude", role="worker", manifest=cfg)
-    assert output == "A /stable/scripts/oc_seat.sh /stable/scripts/oc_self_resume.sh /stable/scripts/oc.sh C"
+    assert output == "A /stable/scripts/oc_seat.sh {{OC_SELF_RESUME}} /stable/scripts/oc.sh C"
     assert faults == []
     assert [relative for relative, _ in calls] == [
-        "scripts/oc_seat.sh", "scripts/oc_self_resume.sh", "scripts/oc.sh"]
+        "scripts/oc_seat.sh", "scripts/oc.sh"]
     assert all(origin == pc.__file__ for _, origin in calls)
 
 
