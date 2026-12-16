@@ -340,6 +340,7 @@ def test_each_line_one_owner_read_not_known_on_failure(
     # Now inject failures across every owner section: nothing swallows or crashes, every line prints `not known (...)`.
     failing_room = Room(store)
     monkeypatch.setattr(failing_room, "program_waits", lambda **_kw: {"ok": False, "error": {"code": "db_locked", "message": "waits busy"}})
+    monkeypatch.setattr(failing_room, "sessions_by_parent", lambda *_a, **_kw: {"ok": False, "error": {"code": "sub_err", "message": "sub failed"}})
     monkeypatch.setattr(failing_room, "open_sessions", lambda **_kw: {"ok": False, "error": {"code": "open_err", "message": "open failed"}})
     monkeypatch.setattr(failing_room, "login_selection", lambda **_kw: {"ok": False, "error": {"code": "login_err", "message": "login table missing"}})
 
@@ -364,7 +365,7 @@ def test_each_line_one_owner_read_not_known_on_failure(
     rendered = oc_managers.render(view)
     assert "Caller: not known (no_identity:" in rendered
     assert "Dan waits on: not known (db_locked: waits busy)" in rendered
-    assert "Sub-sessions: not known (open_err: open failed)" in rendered
+    assert "Sub-sessions: not known (sub_err: sub failed)" in rendered
     assert "You may steer: not known (caller not known (no_identity:" in rendered
     assert "Open: not known (open_err: open failed)" in rendered
     assert "Workflowy: not known (RuntimeError: wfsize_status_unreadable: broken json)" in rendered

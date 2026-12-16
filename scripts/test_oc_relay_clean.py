@@ -259,7 +259,7 @@ def _stub_opencode_leaf(monkeypatch):
 
     def fake_interrupt(sid: str):
         interrupted.append(sid)
-        return True
+        return (200, {})
 
     def fake_choose_seat(**kwargs):
         agent = kwargs.get("agent") or TEST_AGENT
