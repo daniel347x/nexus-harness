@@ -25,6 +25,9 @@ STANDING_SEATS: frozenset[str] = frozenset({
 })
 _PRIMARY_REPORTING_ROLES: frozenset[str] = frozenset({
     "standing",
+    "inbox",
+    "desk",
+    "allocator",
     "desk-run",
     "desk-grill",
     "desk-explain",
@@ -86,11 +89,11 @@ def _validate_finite(value: Any, name: str) -> float:
 
 
 def _format_deadline_body(session: str, until: float, cause: str) -> str:
-    """Factual dated deadline ring body (Design §3.15:28; never says stuck, idle, hung, or answered)."""
+    """Factual dated deadline ring body at issuance (Design §3.15:28; claim-time uncovered list composed at claim)."""
     until_iso = datetime.fromtimestamp(until, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     return (
         f"{session}'s recorded deadline {until_iso} (epoch {until:.3f}) passed without a later "
-        f"recorded renewal (cause: {cause}); inspect Room for uncovered inputs as of this claim."
+        f"recorded renewal (cause: {cause})."
     )
 
 

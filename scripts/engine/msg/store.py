@@ -1,7 +1,7 @@
 """Mail: Destination 2 sending door (`Mail.send`, U4-P1) and single-job loop pass (`Mail.step`, U4-P2).
 
-`Mail.send` resolves callers strictly via I-3 (session identity + check_caller, kernel-attested listed unit +
-act, or system sender in {'engine', 'claude-host'}) with zero caller-supplied raw sender override, validates
+`Mail.send` resolves callers strictly via I-3 (session identity + check_caller, or kernel-attested listed unit +
+act) with zero caller-supplied raw sender override, validates
 closed sendable kinds, locked §5.5 wakes, explicit delivery, root-only supersedes, and session-sender reply
 addresses for answers, and delegates once to `engine.state.messages.send_message`.
 
@@ -21,6 +21,7 @@ import time
 import traceback
 from typing import Any
 
+import allocator_providers
 from published_source import stable_entry
 
 from .. import identity
@@ -126,8 +127,21 @@ def build_settle_unit_cmd(
     ]
 
 
+def _launch_failure_detail(res: Any) -> str | None:
+    """Return failure detail if `res` carries a nonzero `returncode`, else None."""
+    rc = getattr(res, "returncode", 0)
+    if rc is None or rc == 0:
+        return None
+    output = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()[:240]
+    return f"exit {rc}: {output}" if output else f"exit {rc}"
+
+
 def _default_launch_unit(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    detail = _launch_failure_detail(res)
+    if detail is not None:
+        raise RuntimeError(f"systemd-run failed ({detail})")
+    return res
 
 
 class _ReadOnlyCursor:
@@ -194,7 +208,6 @@ class Mail:
         act: str | None = None,
         env: Mapping[str, Any] | None = None,
         attested_actor: bool = False,
-        system_sender: str | None = None,
         now: float | None = None,
         tx: Tx | None = None,
     ) -> tuple[dict[str, Any], bool]:
@@ -279,7 +292,6 @@ class Mail:
                 act=act,
                 env=env,
                 attested_actor=attested_actor,
-                system_sender=system_sender,
                 now=ts,
             )
 
@@ -292,7 +304,7 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Single-job Destination 2 loop pass (U4-P2 + X-13 SH-U4-02) making zero engine/host calls: settles dead claims via I-9 (leaving not known passing), returns superseded/session-closed waiting rows (never sealed), evaluates due waiting rows with read-only X11 and halt.lock/X21 gate, and launches transient oc-pass, oc-pass-recovery, and oc-settle user units with independent per-item transactions so any raise rolls back alone, journals its traceback to stderr, and suppresses WATCHDOG=1.,
+    #   comment=Single-job Destination 2 loop pass (U4-P2 + X-13 SH-U4-02) making zero engine/host calls: loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), settles dead claims via I-9 (leaving not known passing), returns superseded/session-closed waiting rows (never sealed), evaluates due waiting rows with read-only X11 and halt.lock/X21 gate, and launches transient oc-pass, oc-pass-recovery, and oc-settle user units inspecting returncode (nonzero exit records error to stderr and errors without appending to launched/settlers_launched) with independent per-item transactions so any raise or launch refusal suppresses WATCHDOG=1.,
     # ]
     def step(
         self,
@@ -310,6 +322,7 @@ class Mail:
         ts = float(self.clock()) if now is None else float(now)
         launcher = _default_launch_unit if launch_unit is None else launch_unit
         oc_sh_path = default_oc_sh() if oc_sh is None else Path(oc_sh)
+        eff_catalog = allocator_providers.load_provider_data() if catalog is None else catalog
 
         # Read halt.lock once per pass outside SQLite (X-13 SH-U4-02).
         lock_state, lock_incident = read_halt_lock(halt_lock_path)
@@ -519,10 +532,16 @@ class Mail:
                 if lock_state == "absent":
                     cmd = build_settle_unit_cmd(mid, int(row["claims"]), oc_sh=oc_sh_path)
                     try:
-                        launcher(cmd)
-                        settlers_launched.append(
-                            {"id": mid, "unit": f"oc-settle-{mid}-{int(row['claims'])}", "cmd": cmd}
-                        )
+                        res = launcher(cmd)
+                        fail_detail = _launch_failure_detail(res)
+                        if fail_detail is not None:
+                            err_msg = f"launch-settle:M-{mid}: {fail_detail}"
+                            print(err_msg, file=sys.stderr, flush=True)
+                            errors.append(err_msg)
+                        else:
+                            settlers_launched.append(
+                                {"id": mid, "unit": f"oc-settle-{mid}-{int(row['claims'])}", "cmd": cmd}
+                            )
                     except StaleBuildError:
                         raise
                     except Exception as exc:  # noqa: BLE001
@@ -614,7 +633,7 @@ class Mail:
                                 exts=loaded_exts,
                                 read_proc=read_proc,
                                 boot_id_path=boot_id_path,
-                                catalog=catalog,
+                                catalog=eff_catalog,
                             )
                             if admitted and sess is not None and sess["id"] not in picked_sessions:
                                 picked_sessions.add(sess["id"])
@@ -651,17 +670,23 @@ class Mail:
                         else f"oc-pass-recovery-{mid}-{next_claims}"
                     )
                     try:
-                        launcher(cmd)
-                        launched.append(
-                            {
-                                "id": mid,
-                                "unit": unit_name,
-                                "cmd": cmd,
-                                "halt_incident": active_halt_incident,
-                                "rang_on": item["rang_on"],
-                                "gone_detail": item["gone_detail"],
-                            }
-                        )
+                        res = launcher(cmd)
+                        fail_detail = _launch_failure_detail(res)
+                        if fail_detail is not None:
+                            err_msg = f"launch-pass:M-{mid}: {fail_detail}"
+                            print(err_msg, file=sys.stderr, flush=True)
+                            errors.append(err_msg)
+                        else:
+                            launched.append(
+                                {
+                                    "id": mid,
+                                    "unit": unit_name,
+                                    "cmd": cmd,
+                                    "halt_incident": active_halt_incident,
+                                    "rang_on": item["rang_on"],
+                                    "gone_detail": item["gone_detail"],
+                                }
+                            )
                     except StaleBuildError:
                         raise
                     except Exception as exc:  # noqa: BLE001

@@ -292,30 +292,16 @@ def test_mail_send_i3_session_and_attested_job_and_system_senders(
             )
         assert err_ns.value.code == "not_attested"
 
-        # System senders ('engine', 'claude-host') + invalid system sender
-        row_sys, created = mail.send(
-            kind="notice",
-            body="engine notice",
-            key="k-sys-1",
-            to="role:primary",
-            system_sender="engine",
-        )
-        assert created is True
-        assert row_sys["sender"] == "engine"
-
-        row_host, created = mail.send(
-            kind="notice",
-            body="host notice",
-            key="k-sys-2",
-            to="role:inbox",
-            system_sender="claude-host",
-        )
-        assert created is True
-        assert row_host["sender"] == "claude-host"
-
-        with pytest.raises(StateRefused) as err_sys:
-            mail.send(kind="notice", body="x", key="k-sys-bad", to="role:inbox", system_sender="manager")
-        assert err_sys.value.code == "invalid_argument"
+        # Public Mail.send rejects unattested system_sender (WO 1 / F1)
+        for raw_sys in ("engine", "claude-host", "manager"):
+            with pytest.raises(TypeError):
+                mail.send(
+                    kind="notice",
+                    body="x",
+                    key=f"k-sys-{raw_sys}",
+                    to="role:primary",
+                    system_sender=raw_sys,
+                )
 
         # Caller-supplied tx works without nested write
         with store.write("state") as tx:
@@ -372,12 +358,26 @@ def test_mail_send_closed_kinds_wakes_and_delivery_defaults(
             with pytest.raises(InvalidRecipient):
                 parse_recipient(bad_to)
 
-        # Locked §5.5 wakes only (now / at:T / covered:<pos-int>); gone: and polling wakes refused
+        # Locked §5.5 wakes only (now / at:T / covered:<pos-int> / gone:<session>); malformed gone: and polling wakes refused
         assert parse_wake(None) is None
         assert parse_wake("now") == "now"
         assert parse_wake("at:2026-12-15T05:00:00Z") == "at:2026-12-15T05:00:00Z"
         assert parse_wake("covered:7") == "covered:7"
-        for bad_wake in ("idle", "when_idle", "after_turn_of", "with_next", "gone:ses_vocab_1", "at:", "at:  ", "covered:0", "covered:M-1"):
+        assert parse_wake("gone:ses_vocab_1") == "gone:ses_vocab_1"
+        for bad_wake in (
+            "idle",
+            "when_idle",
+            "after_turn_of",
+            "with_next",
+            "gone:",
+            "gone:   ",
+            "gone:a b",
+            "gone:role:inbox",
+            "at:",
+            "at:  ",
+            "covered:0",
+            "covered:M-1",
+        ):
             with pytest.raises(InvalidEnvelope):
                 parse_wake(bad_wake)
             with pytest.raises(InvalidEnvelope):
