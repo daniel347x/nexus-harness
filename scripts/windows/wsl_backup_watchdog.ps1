@@ -1,36 +1,126 @@
-# The WSL backup's watchdog (plan [ap:UT4IK9], MasterSpec section 5.11): an hourly per-user task that shows a Windows
-# notification from the backup's ONE health truth, E:\WSL-Backup\receipts\health.json, read directly and judged live:
+﻿# The WSL backup's watchdog (U8-P9 / N-10 / F-7 [ap:53D8V2]): an hourly per-user Windows task that alarms strictly
+# on recorded facts — ZERO wall-clock staleness comparisons, ZERO side-file run state reads, ZERO empty catch blocks:
 #   (a) E:\WSL-Backup\.oc-backup-root.json is missing (is E: there?);
-#   (b) health.json is missing, unreadable or structurally incomplete (no readable published_at or
-#       tiers.15m.last_good_at), was published over 60 minutes ago (unless an active long run within its limit
-#       explains the delay), or the 15m tier's last_good_at is over 45 minutes old while no 15m run is in progress and
-#       no long run within its limit explains it -- every age is computed live from the UTC timestamps, never from a
-#       stored age_minutes, so a fresh hourly copy can never hide a dead 15-minute snapshot;
-#   (c) health.json.state is "red" (its problems are reported);
-#   (d) WSL itself is not running.
-# degraded and a non-zero unaccounted_count NEVER notify: those are the census's and the Manager App's to read, not a
-# Windows toast. It is the one check that still works when WSL itself is gone or its timers have vanished. Pattern:
-# start_after_reboot_task.ps1. Run from PowerShell, not as administrator (from WSL:
+#   (b) E:\WSL-Backup\receipts\health.json is missing, unreadable, non-object, or reports state "red";
+#   (c) WSL distribution is not running (wsl.exe errors are captured honestly as "not known", never "not running");
+#   (d) any of the six wsl-backup-*.service units reports a systemd Result other than "success" (including unknown/empty);
+#   (e) oc.sh backup status --json reports any passed backup-due ring (displayed beside last_good_at, display only).
+# degraded and a non-zero unaccounted_count NEVER notify. Errors during notification or writing watchdog-last.json
+# are logged to watchdog.log and stderr and exit non-zero so Task Scheduler records LastTaskResult for
+# job:oc-windows-watch.
+#
+# Run from PowerShell, not as administrator (from WSL:
 # powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'E:\...\scripts\windows\wsl_backup_watchdog.ps1' -Install):
-#   -Install         register (or re-register) the hourly task; it runs hidden (conhost --headless), never a window
+#   -Install         register (or re-register) the hourly task; runs hidden (conhost --headless)
 #   -Status          its state, last run and result, and the last check it wrote
 #   -Uninstall       remove the task
 #   -Run [-DryRun]   what the task runs: check, print the verdict, and notify on a problem unless -DryRun
 #   -Test            show one test notification, to see that the alarm can reach you
 # Each check is written to E:\WSL-Backup\receipts\watchdog-last.json (one small file, replaced each hour).
-param([switch]$Install, [switch]$Status, [switch]$Uninstall, [switch]$Run, [switch]$DryRun, [switch]$Test,
-      [string]$Root = 'E:\WSL-Backup', [int]$StaleMinutes = 45, [string]$Distro = 'Ubuntu')
+param(
+    [switch]$Install,
+    [switch]$Status,
+    [switch]$Uninstall,
+    [switch]$Run,
+    [switch]$DryRun,
+    [switch]$Test,
+    [string]$Root = 'E:\WSL-Backup',
+    [string]$Distro = 'Ubuntu',
+    [string]$WslUser = 'daniel347x',
+    [string]$OcShPath = '/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh',
+    [string]$WslExe = 'wsl.exe'
+)
 $ErrorActionPreference = 'Stop'
 $taskName = 'wsl-backup-watchdog'
+$backupUnits = @(
+    'wsl-backup-15m.service',
+    'wsl-backup-1h.service',
+    'wsl-backup-6h.service',
+    'wsl-backup-daily.service',
+    'wsl-backup-library.service',
+    'wsl-backup-weekly.service'
+)
 
-function Convert-Utc($value) {
-    # Every stored timestamp is UTC ISO-8601: parse it as UTC, and never trust a stored age in its place.
-    if ($null -eq $value -or "$value".Trim() -eq '') { return $null }
-    if ($value -is [datetime]) { return $value.ToUniversalTime() }
+function Write-WatchdogLog([string]$Message) {
+    $stamp = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $line = "$stamp $Message"
+    [Console]::Error.WriteLine($line)
+    $receipts = Join-Path $Root 'receipts'
+    if (Test-Path -LiteralPath $receipts) {
+        [IO.File]::AppendAllText(
+            (Join-Path $receipts 'watchdog.log'),
+            ($line + "`n"),
+            (New-Object Text.UTF8Encoding $false)
+        )
+    }
+}
+
+function Invoke-WslCommand([string[]]$Arguments) {
+    $env:WSL_UTF8 = '1'
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $exitCode = 1
+    $errText = $null
+    $outText = ''
     try {
-        return [datetime]::Parse([string]$value, [Globalization.CultureInfo]::InvariantCulture,
-            [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
-    } catch { return $null }
+        $raw = & $WslExe @Arguments 2>&1
+        $exitCode = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+        $outText = (($raw | ForEach-Object { "$_" }) -join "`n") -replace "`0", ''
+    } catch {
+        $errText = $_.Exception.Message
+        $exitCode = 1
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    return [pscustomobject]@{
+        ExitCode = $exitCode
+        Output   = $outText.Trim()
+        Error    = $errText
+    }
+}
+
+function Get-LastGoodDisplay($statusDoc, [string]$key, $ring) {
+    if ($null -ne $ring -and $null -ne $ring.PSObject.Properties['last_good_at'] -and
+        $null -ne $ring.last_good_at -and "$($ring.last_good_at)".Trim() -ne '') {
+        return [string]$ring.last_good_at
+    }
+    if ($null -ne $statusDoc.PSObject.Properties['tiers'] -and $null -ne $statusDoc.tiers) {
+        $tierProp = $statusDoc.tiers.PSObject.Properties[$key]
+        if ($null -ne $tierProp -and $null -ne $tierProp.Value -and
+            $null -ne $tierProp.Value.PSObject.Properties['last_good_at'] -and
+            $null -ne $tierProp.Value.last_good_at -and "$($tierProp.Value.last_good_at)".Trim() -ne '') {
+            return [string]$tierProp.Value.last_good_at
+        }
+    }
+    if ($key -eq 'verify' -and $null -ne $statusDoc.PSObject.Properties['verify'] -and $null -ne $statusDoc.verify) {
+        foreach ($cand in @('last_good_at', 'finished_at')) {
+            $p = $statusDoc.verify.PSObject.Properties[$cand]
+            if ($null -ne $p -and $null -ne $p.Value -and "$($p.Value)".Trim() -ne '') {
+                return [string]$p.Value
+            }
+        }
+    }
+    if ($key -eq 'k-second' -and $null -ne $statusDoc.PSObject.Properties['git_second_disk'] -and $null -ne $statusDoc.git_second_disk) {
+        foreach ($cand in @('last_good_at', 'finished_at')) {
+            $p = $statusDoc.git_second_disk.PSObject.Properties[$cand]
+            if ($null -ne $p -and $null -ne $p.Value -and "$($p.Value)".Trim() -ne '') {
+                return [string]$p.Value
+            }
+        }
+    }
+    if ($key.StartsWith('library-') -and $null -ne $statusDoc.PSObject.Properties['library'] -and $null -ne $statusDoc.library) {
+        $subKey = $key.Substring('library-'.Length)
+        $subProp = $statusDoc.library.PSObject.Properties[$subKey]
+        if ($null -ne $subProp -and $null -ne $subProp.Value) {
+            foreach ($cand in @('last_good_at', 'finished_at')) {
+                $p = $subProp.Value.PSObject.Properties[$cand]
+                if ($null -ne $p -and $null -ne $p.Value -and "$($p.Value)".Trim() -ne '') {
+                    return [string]$p.Value
+                }
+            }
+        }
+    }
+    return 'not recorded'
 }
 
 function Get-Problems {
@@ -39,25 +129,8 @@ function Get-Problems {
     if (-not (Test-Path -LiteralPath (Join-Path $Root '.oc-backup-root.json'))) {
         $problems += "$Root has no backup marker: is E: there?"
     }
-    # A long run (hourly, 6-hour, daily, Library, verify) holds the lock for minutes and displaces 15-minute runs:
-    # inside its limit (config busy_fail_minutes) the backup is busy, not stale. A 15m run is never in this table:
-    # a 15m run stuck over its own limit explains nothing and must not mask 15m staleness.
-    $busy = $false
-    $limits = @{ '1h' = 40; '6h' = 120; 'daily' = 60; 'library' = 180; 'verify' = 90 }
-    $current = Join-Path $receipts 'current-run.json'
-    if (Test-Path -LiteralPath $current) {
-        try {
-            $run = Get-Content -LiteralPath $current -Raw | ConvertFrom-Json
-            $tier = [string]$run.tier
-            $since = Convert-Utc $run.started_at
-            if ($run.state -eq 'running' -and $limits.ContainsKey($tier) -and $null -ne $since) {
-                $held = [int]([datetime]::UtcNow - $since).TotalMinutes
-                if ($held -le $limits[$tier]) { $busy = $true }
-                else { $problems += "a $tier run has been running for $held minutes (limit $($limits[$tier]) minutes)" }
-            }
-        } catch { }   # an unreadable current-run file is no evidence of an active run
-    }
-    # ONE atomic truth, read directly: receipts\health.json.
+
+    # 1. Backup health verdict on E:\WSL-Backup (red only on recorded facts; ZERO clock comparisons).
     $healthPath = Join-Path $receipts 'health.json'
     $health = $null
     if (-not (Test-Path -LiteralPath $healthPath)) {
@@ -66,38 +139,121 @@ function Get-Problems {
         $why = $null
         try { $health = Get-Content -LiteralPath $healthPath -Raw | ConvertFrom-Json }
         catch { $why = $_.Exception.Message }
-        if ($null -eq $health) {
-            $problems += "receipts\health.json is unreadable or empty$(if ($why) { ': ' + $why })"
+        if ($null -eq $health -or ($health -isnot [pscustomobject])) {
+            $problems += "receipts\health.json is unreadable or not a JSON object$(if ($why) { ': ' + $why })"
+            $health = $null
         }
     }
     if ($null -ne $health) {
-        $published = Convert-Utc $health.published_at
-        if ($null -eq $published) {
-            $problems += 'receipts\health.json is incomplete: no readable published_at'
-        } elseif (([datetime]::UtcNow - $published).TotalMinutes -gt 60 -and -not $busy) {
-            $age = [int]([datetime]::UtcNow - $published).TotalMinutes
-            $problems += "the backup's health was published $age minutes ago (limit 60 minutes)"
-        }
-        $tier15 = $null
-        if ($null -ne $health.tiers) { $tier15 = $health.tiers.'15m' }
-        $good15 = $null
-        if ($null -ne $tier15) { $good15 = Convert-Utc $tier15.last_good_at }
-        if ($null -eq $good15) {
-            $problems += 'receipts\health.json is incomplete: no readable tiers.15m.last_good_at'
-        } elseif (([datetime]::UtcNow - $good15).TotalMinutes -gt $StaleMinutes -and
-                  $null -eq $tier15.in_progress -and -not $busy) {
-            $age = [int]([datetime]::UtcNow - $good15).TotalMinutes
-            $problems += "the newest 15-minute snapshot is $age minutes old (limit $StaleMinutes minutes)"
-        }
         if ($health.state -eq 'red') {
             $reported = @($health.problems | Where-Object { $null -ne $_ -and "$_".Trim() -ne '' })
-            if ($reported.Count) { foreach ($entry in $reported) { $problems += "$entry" } }
-            else { $problems += 'receipts\health.json reports state red: oc.sh backup status' }
+            if ($reported.Count) {
+                foreach ($entry in $reported) { $problems += "$entry" }
+            } else {
+                $problems += 'receipts\health.json reports state red: oc.sh backup status'
+            }
         }
     }
-    $env:WSL_UTF8 = '1'
-    $running = ((& wsl.exe --list --running --quiet 2>$null) -join "`n") -replace "`0", ''
-    if ($running -notmatch "(?m)^\s*$([regex]::Escape($Distro))\s*$") { $problems += "WSL ($Distro) is not running" }
+
+    # 2. Windows' own answer whether the WSL distribution runs (wsl.exe errors -> not known, never "not running").
+    $wslCheck = Invoke-WslCommand @('--list', '--running', '--quiet')
+    $wslRunning = $false
+    if ($null -ne $wslCheck.Error -or $wslCheck.ExitCode -ne 0) {
+        $detail = if ($wslCheck.Error) { $wslCheck.Error } elseif ($wslCheck.Output) { $wslCheck.Output } else { "exit $($wslCheck.ExitCode)" }
+        $problems += "WSL ($Distro) status not known ($detail)"
+    } elseif ($wslCheck.Output -notmatch "(?m)^\s*$([regex]::Escape($Distro))\s*$") {
+        $problems += "WSL ($Distro) is not running"
+    } else {
+        $wslRunning = $true
+    }
+
+    if ($wslRunning) {
+        # 3. Each wsl-backup-* systemd unit's recorded Result, ActiveState, and ExecMainExitTimestamp.
+        foreach ($unit in $backupUnits) {
+            $show = Invoke-WslCommand @(
+                '-d', $Distro, '-u', 'root',
+                'systemctl', 'show', $unit,
+                '-p', 'Result', '-p', 'ActiveState', '-p', 'ExecMainExitTimestamp'
+            )
+            if ($null -ne $show.Error -or $show.ExitCode -ne 0) {
+                $detail = if ($show.Error) { $show.Error } elseif ($show.Output) { $show.Output } else { "exit $($show.ExitCode)" }
+                $problems += "$unit status not known ($detail)"
+                continue
+            }
+            $fields = @{}
+            foreach ($line in ($show.Output -split "`r?`n")) {
+                if ($line -match '^([A-Za-z0-9_]+)=(.*)$') {
+                    $fields[$matches[1]] = $matches[2].Trim()
+                }
+            }
+            $resVal = if ($fields.ContainsKey('Result')) { $fields['Result'] } else { '' }
+            $activeVal = if ($fields.ContainsKey('ActiveState')) { $fields['ActiveState'] } else { '' }
+            $exitTs = if ($fields.ContainsKey('ExecMainExitTimestamp')) { $fields['ExecMainExitTimestamp'] } else { '' }
+            if ($resVal -eq '' -or $resVal -eq 'unknown') {
+                $problems += "$unit Result is not known (ActiveState=$activeVal, ExecMainExitTimestamp=$exitTs)"
+            } elseif ($resVal -ne 'success') {
+                $problems += "$unit recorded Result=$resVal (ActiveState=$activeVal, ExecMainExitTimestamp=$exitTs)"
+            }
+        }
+
+        # 4. Each configured backup-due ring read through Room via oc.sh backup status --json (no clock comparison).
+        $statusCall = Invoke-WslCommand @(
+            '-d', $Distro, '-u', $WslUser,
+            'bash', $OcShPath, 'backup', 'status', '--json'
+        )
+        $statusDoc = $null
+        $statusParseErr = $null
+        if ($null -ne $statusCall.Error) {
+            $statusParseErr = $statusCall.Error
+        } elseif ($statusCall.Output -eq '') {
+            $statusParseErr = "empty output (exit $($statusCall.ExitCode))"
+        } else {
+            try { $statusDoc = $statusCall.Output | ConvertFrom-Json }
+            catch { $statusParseErr = "$($_.Exception.Message) (exit $($statusCall.ExitCode))" }
+        }
+        if ($null -ne $statusParseErr -or $null -eq $statusDoc -or ($statusDoc -isnot [pscustomobject])) {
+            $detail = if ($statusParseErr) { $statusParseErr } else { 'output is not a JSON object' }
+            $problems += "backup status due rings not known ($detail)"
+        } else {
+            $dueProp = $statusDoc.PSObject.Properties['due']
+            if ($null -eq $dueProp -or $null -eq $dueProp.Value -or ($dueProp.Value -isnot [pscustomobject])) {
+                $problems += 'backup status due rings not known (missing due section)'
+            } else {
+                foreach ($entry in $dueProp.Value.PSObject.Properties) {
+                    $key = $entry.Name
+                    $ring = $entry.Value
+                    if ($null -eq $ring) { continue }
+                    $msg = if ($null -ne $ring.PSObject.Properties['message'] -and $null -ne $ring.message) { $ring.message } else { $ring }
+                    $stateVal = if ($null -ne $msg.PSObject.Properties['state']) { [string]$msg.state } else { '' }
+                    $passedAt = if ($null -ne $msg.PSObject.Properties['passed_at']) { $msg.passed_at } else { $null }
+                    $isPassed = ($stateVal -eq 'passed') -or ($null -ne $passedAt -and "$passedAt".Trim() -ne '')
+                    if ($isPassed) {
+                        $t0 = 'not recorded'
+                        foreach ($cand in @('renewed_at', 'since', 'sent_at')) {
+                            if ($null -ne $ring.PSObject.Properties[$cand] -and $null -ne $ring.$cand -and "$($ring.$cand)".Trim() -ne '') {
+                                $t0 = [string]$ring.$cand; break
+                            }
+                            if ($null -ne $msg.PSObject.Properties[$cand] -and $null -ne $msg.$cand -and "$($msg.$cand)".Trim() -ne '') {
+                                $t0 = [string]$msg.$cand; break
+                            }
+                        }
+                        $dueAt = 'not recorded'
+                        foreach ($cand in @('due_at', 'wake')) {
+                            if ($null -ne $ring.PSObject.Properties[$cand] -and $null -ne $ring.$cand -and "$($ring.$cand)".Trim() -ne '') {
+                                $dueAt = [string]$ring.$cand; break
+                            }
+                            if ($null -ne $msg.PSObject.Properties[$cand] -and $null -ne $msg.$cand -and "$($msg.$cand)".Trim() -ne '') {
+                                $dueAt = [string]$msg.$cand; break
+                            }
+                        }
+                        $lastGood = Get-LastGoodDisplay $statusDoc $key $ring
+                        $problems += "no renewal of the $key backup deadline recorded since $t0; it fell due at $dueAt (last_good_at: $lastGood)"
+                    }
+                }
+            }
+        }
+    }
+
     return ,$problems
 }
 
@@ -114,30 +270,53 @@ function Show-Notification([string]$title, [string]$body) {
 }
 
 if ($Test) {
-    Show-Notification 'WSL backup watchdog' 'A test: when the backup stops or WSL is down, the hourly check shows a notice like this.'
+    Show-Notification 'WSL backup watchdog' 'A test: when the backup reports red, a unit fails, a backup-due ring passes, or WSL is down, the hourly check shows a notice like this.'
     'test notification shown'
     exit 0
 }
 
 if ($Run) {
+    $runtimeError = $false
     $problems = Get-Problems
     $verdict = if ($problems.Count) { 'PROBLEM' } else { 'ok' }
     $notified = $false
     $notifyError = $null
     if ($problems.Count -and -not $DryRun) {
-        try { Show-Notification 'WSL backup needs attention' ($problems -join ' · '); $notified = $true }
-        catch { $notifyError = $_.Exception.Message }
+        try {
+            Show-Notification 'WSL backup needs attention' ($problems -join ' · ')
+            $notified = $true
+        } catch {
+            $notifyError = $_.Exception.Message
+            $runtimeError = $true
+            Write-WatchdogLog "toast notification failed: $notifyError"
+        }
     }
-    $record = [ordered]@{ checked_at = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'); verdict = $verdict;
-                          problems = $problems; notified = $notified; notify_error = $notifyError; dry_run = [bool]$DryRun }
+    $record = [ordered]@{
+        checked_at   = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        verdict      = $verdict
+        problems     = $problems
+        notified     = $notified
+        notify_error = $notifyError
+        dry_run      = [bool]$DryRun
+    }
     try {
         $receipts = Join-Path $Root 'receipts'
-        if (Test-Path -LiteralPath $receipts) {  # UTF-8 without a byte-order mark, so any JSON reader takes it
-            [IO.File]::WriteAllText((Join-Path $receipts 'watchdog-last.json'), ($record | ConvertTo-Json),
-                                    (New-Object Text.UTF8Encoding $false))
+        if (-not (Test-Path -LiteralPath $receipts)) {
+            throw "receipts directory missing: $receipts"
         }
-    } catch { }
+        # UTF-8 without a byte-order mark, so any JSON reader takes it.
+        [IO.File]::WriteAllText(
+            (Join-Path $receipts 'watchdog-last.json'),
+            ($record | ConvertTo-Json -Depth 6),
+            (New-Object Text.UTF8Encoding $false)
+        )
+    } catch {
+        $writeErr = $_.Exception.Message
+        $runtimeError = $true
+        Write-WatchdogLog "failed writing watchdog-last.json: $writeErr"
+    }
     "$verdict$(if ($problems.Count) { ': ' + ($problems -join ' · ') })"
+    if ($runtimeError) { exit 1 }
     exit 0
 }
 
@@ -150,13 +329,16 @@ if ($Install) {
     $first = (Get-Date).Date.AddHours((Get-Date).Hour + 1).AddMinutes(7)
     $trigger = New-ScheduledTaskTrigger -Once -At $first -RepetitionInterval (New-TimeSpan -Hours 1)
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    # Hung-run per-run limit: 3600 s (PT1H), approved directly by Dan [ap:53D8V2] (F-7, 2026-12-14 19:39 EST,
+    # settling DR-20261214-199 / M-6810; 1-hour floor beside [ap:ERSQ0A] because Windows Task Scheduler's
+    # Operational log is disabled on this host, read 2026-12-14, so no per-run history is recorded).
     $settings = New-ScheduledTaskSettingsSet -Hidden -StartWhenAvailable -AllowStartIfOnBatteries `
-        -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
+        -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 3600) -MultipleInstances IgnoreNew
     Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal `
         -Settings $settings -Force -Description (
-        'Hourly: a Windows notification when the WSL backup in E:\WSL-Backup reports red, its health.json is missing, ' +
-        'unreadable, stale or incomplete, its newest 15-minute snapshot is over 45 minutes old without a long run ' +
-        'explaining it, or WSL is not running (opencode-companion scripts/windows/wsl_backup_watchdog.ps1).') | Out-Null
+        'Hourly: a Windows notification when the WSL backup in E:\WSL-Backup reports red, health.json is missing or ' +
+        'unreadable, WSL is not running, a wsl-backup-* systemd unit Result is not success, or a backup-due ring has ' +
+        'passed (opencode-companion scripts/windows/wsl_backup_watchdog.ps1).') | Out-Null
     $Status = $true
 }
 if ($Uninstall) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false; "Removed $taskName"; exit 0 }
