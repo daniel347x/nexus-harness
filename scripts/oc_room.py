@@ -488,10 +488,12 @@ def _command_verb(args) -> bool:
 #   id=oc-room@allocator_write,
 #   slice_labels=opc-allocator,opc-room-api,
 #   kind=ast,
-#   comment=Select writable Store.open(create=False) only for explicit surviving allocator mutations (queue set/remove, holds set/lift, spikes set/expire, ladders set/remove, directive commit); reads and export-mirrors stay on the strict read-only Room.,
+#   comment=Select writable Store.open(create=False) only for explicit surviving allocator mutations (queue set/remove, holds set/lift, spikes set/expire, ladders set/remove, directive commit); reads, dry-runs and export-mirrors stay on the strict read-only Room.,
 # ]
 def _allocator_write(args) -> bool:
-    """Whether an allocator invocation writes SQLite; reads and export-mirrors use strict read-only Room."""
+    """Whether an allocator invocation writes SQLite; reads, dry-runs and export-mirrors use strict read-only Room."""
+    if getattr(args, "dry_run", False):
+        return False
     target = getattr(args, "target", None)
     action = getattr(args, "program", None)
     writes = {
@@ -1322,11 +1324,25 @@ def _ladder_scope(text: str | None) -> tuple[str, str]:
 
 
 def _ladder_rungs(ladder_id: str, args: dict) -> list[dict]:
-    """Three-tier ladder rungs only (preferred, acceptable, last_resort); no company_facing."""
+    """Three-tier ladder rungs only (preferred, acceptable, last_resort); no company_facing.
+
+    Each flag value may be a comma-separated list; agents are trimmed, ordered as given, and empty or
+    duplicate agents within one tier are rejected as ValueError (invalid_argument).
+    """
     rungs = []
     for tier, key in (("preferred", "preferred"), ("acceptable", "acceptable"), ("last_resort", "last_resort")):
-        for ordinal, seat in enumerate(args.get(key) or []):
-            rungs.append({"ladder_id": ladder_id, "tier": tier, "ordinal": ordinal, "agent": str(seat).strip()})
+        seen: set[str] = set()
+        ordinal = 0
+        for raw in args.get(key) or []:
+            for part in str(raw).split(","):
+                agent = part.strip()
+                if not agent:
+                    raise ValueError(f"invalid --{key.replace('_', '-')} rung list: {raw!r}")
+                if agent in seen:
+                    raise ValueError(f"duplicate --{key.replace('_', '-')} rung agent: {agent!r}")
+                seen.add(agent)
+                rungs.append({"ladder_id": ladder_id, "tier": tier, "ordinal": ordinal, "agent": agent})
+                ordinal += 1
     return rungs
 
 
@@ -1580,7 +1596,7 @@ def _allocator_sub(room: Room, args: dict, target: str, *, env=None, wf_factory=
             overlay = scope.split(":", 1)[1] if scope.startswith("crunch_overlay:") else None
             program = entity or (scope.split(":", 1)[1] if scope.startswith("program:") else None)
             return room.allocator_ladders(program=program, overlay_scope=overlay, resolved=True)
-        from engine.alloc import Allocator, UNSET, canonical_program
+        from engine.alloc import Allocator, ConflictError, UNSET, canonical_program
 
         scope_kind, scope_key = _ladder_scope(args.get("scope"))
         name = args.get("ladder") or entity
@@ -1597,7 +1613,43 @@ def _allocator_sub(room: Room, args: dict, target: str, *, env=None, wf_factory=
             )
             if not existing.get("ok"):
                 return existing
-            found = any(row.get("ladder_id") == ladder_id for row in (existing.get("items") or ()))
+            found_row = next(
+                (row for row in (existing.get("items") or ()) if row.get("ladder_id") == ladder_id), None
+            )
+            found = found_row is not None
+            rungs = _ladder_rungs(ladder_id, args) if has_rungs else []
+            if args.get("dry_run"):
+                if found:
+                    header_fields = {}
+                    if args.get("roles"):
+                        header_fields["roles_json"] = list(args["roles"])
+                    if "disable" in args:
+                        header_fields["enabled"] = 0
+                    planned = {
+                        "operation": "update" if (header_fields or has_rungs) else "unchanged",
+                        "header_fields": header_fields,
+                        "replace_rungs": has_rungs,
+                        "rungs": rungs,
+                    }
+                else:
+                    planned = {
+                        "operation": "create",
+                        "header_fields": {
+                            "roles_json": list(args.get("roles") or []),
+                            "enabled": 0 if args.get("disable") else 1,
+                        },
+                        "replace_rungs": has_rungs,
+                        "rungs": rungs,
+                    }
+                return room._answer(data={
+                    "dry_run": True,
+                    "action": "set",
+                    "ladder_id": ladder_id,
+                    "scope_kind": scope_kind,
+                    "scope_key": scope_key,
+                    "ladder_name": name,
+                    "planned": planned,
+                })
             allocator = Allocator(room.store)
             if found:
                 header_fields = {}
@@ -1615,7 +1667,7 @@ def _allocator_sub(room: Room, args: dict, target: str, *, env=None, wf_factory=
                 if has_rungs:
                     allocator.set_ladder_rungs(
                         ladder_id=ladder_id,
-                        rungs=_ladder_rungs(ladder_id, args),
+                        rungs=rungs,
                         expected_version=UNSET if header_fields else expect_ver,
                         env=env,
                     )
@@ -1627,11 +1679,45 @@ def _allocator_sub(room: Room, args: dict, target: str, *, env=None, wf_factory=
                     ladder_name=name,
                     roles_json=list(args.get("roles") or []),
                     enabled=0 if args.get("disable") else 1,
-                    rungs=_ladder_rungs(ladder_id, args) if has_rungs else (),
+                    rungs=rungs if has_rungs else (),
                     env=env,
                 )
             return room.allocator_ladders(program=canonical_program(scope_key) if scope_kind == "program" else None)
         if action == "remove":
+            if args.get("dry_run"):
+                existing = room.allocator_ladders(
+                    program=canonical_program(scope_key) if scope_kind == "program" else None,
+                    overlay_scope=scope_key if scope_kind == "crunch_overlay" else None,
+                    resolved=False,
+                )
+                if not existing.get("ok"):
+                    return existing
+                if bool(args.get("all")):
+                    targets = [
+                        row["ladder_id"]
+                        for row in (existing.get("items") or ())
+                        if row.get("scope_kind") == scope_kind and row.get("scope_key") == scope_key
+                    ]
+                    return room._answer(data={
+                        "dry_run": True,
+                        "action": "remove",
+                        "ladder_id": None,
+                        "planned": {"all": True, "ladder_ids": targets, "removed": len(targets)},
+                    })
+                if not name:
+                    raise ValueError("allocator ladders remove needs a ladder name or --all")
+                ladder_id = f"{scope_kind}:{scope_key}:{name}"
+                row = next(
+                    (row for row in (existing.get("items") or ()) if row.get("ladder_id") == ladder_id), None
+                )
+                if row is None or (expect_ver is not UNSET and row.get("version") != expect_ver):
+                    raise ConflictError("alloc_ladders: stale version or missing row")
+                return room._answer(data={
+                    "dry_run": True,
+                    "action": "remove",
+                    "ladder_id": ladder_id,
+                    "planned": {"ladder_id": ladder_id, "removed": 1},
+                })
             allocator = Allocator(room.store)
             if bool(args.get("all")):
                 existing = room.allocator_ladders(
