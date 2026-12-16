@@ -31,7 +31,7 @@ from tools import pane_quiet  # noqa: E402
 
 
 def _build_pane_snapshots(tmp_path: Path):
-    """Materialize companion C1/C2 and NEXUS N1/N2 snapshots with real static/watcher/glimpse-cache files."""
+    """Materialize companion C1/C2 and NEXUS N1/N2 snapshots with real static/glimpse-cache files."""
     index_v1 = (
         '<!doctype html><html><head>'
         '<link rel="stylesheet" href="/m.css">'
@@ -57,8 +57,8 @@ def _build_pane_snapshots(tmp_path: Path):
             "transcription-pane/static/m.webmanifest": '{"name":"pane-c1"}\n',
             "transcription-pane/static/glimpse.js": "console.log('glimpse-c1');\n",
             "transcription-pane/static/dictation-worklet.js": "/* worklet-c1 */\n",
-            "chrome-extension/codenomad-session-watcher/tool-record-text.js": "/* watcher-c1 */\n",
-            "chrome-extension/codenomad-session-watcher/tool-preview-core.js": "/* preview-c1 */\n",
+            "transcription-pane/static/tool-record-text.js": "/* tool-record-text-c1 */\n",
+            "transcription-pane/static/tool-preview-core.js": "/* tool-preview-core-c1 */\n",
         },
         extra_nexus_files={
             "workflowy-glimpse-cache/marked.min.js": "/* marked-n1 */\n",
@@ -81,7 +81,8 @@ def _build_pane_snapshots(tmp_path: Path):
         {
             "transcription-pane/static/app.js": "console.log('app-c2');\n",
             "transcription-pane/static/dictation-worklet.js": "/* worklet-c2 */\n",
-            "chrome-extension/codenomad-session-watcher/tool-record-text.js": "/* watcher-c2 */\n",
+            "transcription-pane/static/tool-record-text.js": "/* tool-record-text-c2 */\n",
+            "transcription-pane/static/tool-preview-core.js": "/* tool-preview-core-c2 */\n",
         },
         message="advance companion to c2",
     )
@@ -154,8 +155,13 @@ def test_companion_and_nexus_commit_assets_200(tmp_path: Path) -> None:
         assert st1 == 200 and b"app-c2" in b1
         assert hdr1.get("Cache-Control") == server.IMMUTABLE_CACHE_CONTROL
 
-        st_w, _hw, bw = _http_req(port, "GET", f"/src/companion/{c2.commit}/tool-record-text.js")
-        assert st_w == 200 and b"watcher-c2" in bw
+        st_w, hw, bw = _http_req(port, "GET", f"/src/companion/{c2.commit}/tool-record-text.js")
+        assert st_w == 200 and b"tool-record-text-c2" in bw
+        assert hw.get("Content-Type") == "text/javascript; charset=utf-8"
+
+        st_p, hp, bp = _http_req(port, "GET", f"/src/companion/{c2.commit}/tool-preview-core.js")
+        assert st_p == 200 and b"tool-preview-core-c2" in bp
+        assert hp.get("Content-Type") == "text/javascript; charset=utf-8"
 
         st_m, hm, bm = _http_req(port, "GET", f"/src/companion/{c2.commit}/m.webmanifest")
         assert st_m == 200 and b"pane-c1" in bm
@@ -295,9 +301,9 @@ def test_pruned_origin_main_commit_rematerializes_once_and_returns_200(tmp_path:
             assert hdr1.get("Cache-Control") == server.IMMUTABLE_CACHE_CONTROL
             assert mat_calls == [("opencode-companion", c1.commit)]
 
-            # 2. Second asset from C1 (and shared watcher asset) hits disk with zero additional materialization.
+            # 2. Second asset from C1 (tool-record-text.js in static/) hits disk with zero additional materialization.
             st1b, _, body1b = _http_req(port, "GET", f"/src/companion/{c1.commit}/tool-record-text.js")
-            assert st1b == 200 and body1b == b"/* watcher-c1 */\n"
+            assert st1b == 200 and body1b == b"/* tool-record-text-c1 */\n"
             assert mat_calls == [("opencode-companion", c1.commit)]
 
             # 3. Pruned NEXUS asset -> materializes N1 once and returns 200 with exact N1 bytes.
@@ -549,8 +555,8 @@ def _build_use_time_harness(tmp_path: Path):
             "transcription-pane/static/app.js": "console.log('app-c0');\n",
             "transcription-pane/static/style.css": "body{color:#000}\n",
             "transcription-pane/static/glimpse.js": "console.log('glimpse-c0');\n",
-            "chrome-extension/codenomad-session-watcher/tool-record-text.js": "/* w-c0 */\n",
-            "chrome-extension/codenomad-session-watcher/tool-preview-core.js": "/* p-c0 */\n",
+            "transcription-pane/static/tool-record-text.js": "/* tool-record-text-c0 */\n",
+            "transcription-pane/static/tool-preview-core.js": "/* tool-preview-core-c0 */\n",
         },
         extra_nexus_files={
             "workflowy-glimpse-cache/marked.min.js": "/* marked-n0 */\n",
@@ -846,6 +852,48 @@ def test_source_error_returns_503_on_html_and_200_on_pane_quiet_and_missing_html
         assert q["nexus_source"]["commit"] == n0.commit
         assert q["page_source"]["code"] == "ref_unavailable"
         assert "error" in q["page_source"]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_companion_tool_scripts_serve_from_static_without_chrome_extension(tmp_path: Path) -> None:
+    """WO-1 forcing check: tool-record-text.js and tool-preview-core.js serve from transcription-pane/static/
+    with ZERO chrome-extension/ directory present, returning 200, text/javascript; charset=utf-8, and exact bytes."""
+    real_record = (PANE_DIR / "static" / "tool-record-text.js").read_bytes()
+    real_preview = (PANE_DIR / "static" / "tool-preview-core.js").read_bytes()
+    harness = build_published_source_harness(
+        tmp_path,
+        extra_companion_files={
+            "transcription-pane/static/tool-record-text.js": real_record,
+            "transcription-pane/static/tool-preview-core.js": real_preview,
+        },
+        extra_nexus_files={
+            "workflowy-glimpse-cache/marked.min.js": "/* marked */\n",
+        },
+    )
+    store = published_source.SourceStore(
+        {
+            "opencode-companion": harness.primary,
+            "workflowy-nexus-mcp-tools": harness.nexus_primary,
+        },
+        root=harness.runtime_root,
+    )
+    c0 = store.materialize("opencode-companion", harness.initial_commit)
+    n0 = store.materialize("workflowy-nexus-mcp-tools", harness.initial_nexus_commit)
+    assert not (c0.root / "chrome-extension").exists()
+
+    httpd, port = _start_server(store, c0.to_dict(), n0.to_dict())
+    try:
+        for name, expected in (
+            ("tool-record-text.js", real_record),
+            ("tool-preview-core.js", real_preview),
+        ):
+            st, hdrs, body = _http_req(port, "GET", f"/src/companion/{c0.commit}/{name}")
+            assert st == 200, f"{name} returned {st}"
+            assert hdrs.get("Content-Type") == "text/javascript; charset=utf-8"
+            assert hdrs.get("Cache-Control") == server.IMMUTABLE_CACHE_CONTROL
+            assert body == expected
     finally:
         httpd.shutdown()
         httpd.server_close()

@@ -253,16 +253,16 @@ class PhoneRemoteTests(unittest.TestCase):
     def test_phone_preview_serves_the_exact_commit_asset_with_the_same_remote_policy(self):
         route = f'/src/companion/{self.COMPANION_COMMIT}/tool-preview-core.js'
         core = Path(__file__).resolve().parents[2] / 'transcription-pane/static/tool-preview-core.js'
-        # Held untouched per [ap:HQV0B3] #2a: server.py:3458-3466 (_companion_asset_file) still resolves under
-        # retired chrome-extension/codenomad-session-watcher/ (named Unit 9 production finding).
-        watcher = Path(self.temp.name) / 'chrome-extension/codenomad-session-watcher'
-        watcher.mkdir(parents=True)
-        (watcher / 'tool-preview-core.js').write_bytes(core.read_bytes())
+        static_dir = Path(self.temp.name) / 'transcription-pane/static'
+        static_dir.mkdir(parents=True, exist_ok=True)
+        (static_dir / 'tool-preview-core.js').write_bytes(core.read_bytes())
+        self.assertFalse((Path(self.temp.name) / 'chrome-extension').exists())
         self.assertEqual(self.request(route, self.dan_headers())[0], 403)  # verifier OFF
         self.assertEqual(self.request(route, self.loopback_headers())[2], core.read_bytes())
         self.enable()
         code, resp_headers, script = self.request(route, self.dan_headers())
         self.assertEqual(code, 200)
+        self.assertEqual(resp_headers['Content-Type'], 'text/javascript; charset=utf-8')
         self.assertEqual(script, core.read_bytes())
         self.assertEqual(resp_headers['Cache-Control'], 'public, max-age=31536000, immutable')
         self.assertNotIn('Access-Control-Allow-Origin', resp_headers)
