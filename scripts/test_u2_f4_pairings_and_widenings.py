@@ -199,7 +199,7 @@ def test_app_pairings_schema_module_cutover_and_ownership_rows(tmp_path: Path) -
     """C1/C2 DDL, single-module 'app' prefix ownership, zero new ALLOWED_MODULE_PAIRS, cutover, and TOML rows."""
     assert "app" in MODULES
     assert SCHEMA_CODE_VERSIONS["app"] == (1, "kept")
-    assert SCHEMA_CODE_VERSIONS["state"] == (5, "kept")
+    assert SCHEMA_CODE_VERSIONS["state"] == (6, "kept")
     assert len(ALLOWED_MODULE_PAIRS) == 5
     assert len(ALLOWED_MODULE_COMPOSITIONS) == 16
     assert any(name == "app" for name, _fn in cutover.KEPT_SCHEMA_ENSURERS)
@@ -265,7 +265,35 @@ def test_app_pairings_schema_module_cutover_and_ownership_rows(tmp_path: Path) -
         "store_modules": [],
     }]
     actors_by_id = {a["id"]: a for a in raw["non_session_actors"]}
-    assert "app:oc-manager-app" not in actors_by_id
+    assert actors_by_id["app:oc-manager-app"] == {
+        "id": "app:oc-manager-app",
+        "kind": "app",
+        "unit": "oc-manager-app.service",
+        "acts": [
+            "own_failure",
+            "mail",
+            "close",
+            "seal",
+            "reopen",
+            "pause",
+            "pairing",
+            "new_manager",
+            "interrupt",
+            "account_default",
+            "account_switch",
+            "login_renewal",
+            "chatgpt_switch",
+            "effort",
+            "resume",
+        ],
+    }
+    units_by_name = {u["unit"]: u for u in raw["units"]}
+    assert units_by_name["oc-manager-app.service"] == {
+        "unit": "oc-manager-app.service",
+        "owner_unit": "unit9",
+        "manager": "system",
+        "class": "continuous_service",
+    }
     assert actors_by_id["job:oc-mem-claims"]["acts"] == ["own_failure", "notice", "scheduled_start", "close"]
     assert actors_by_id["job:oc-mem-ingest"]["acts"] == ["own_failure"]
 
@@ -883,8 +911,8 @@ def test_memory_job_attestation_and_oc_seat_close_session_cmd_close(
     store = _open_full_store()
     room = Room.over(store)
     try:
-        # 1. Production TOML attests job:oc-mem-claims (incl. 'notice') and job:oc-mem-ingest ('own_failure'),
-        #    while keeping app:oc-manager-app excluded.
+        # 1. Production TOML attests job:oc-mem-claims (incl. 'notice'), job:oc-mem-ingest ('own_failure'),
+        #    and app:oc-manager-app (registered in C0 after 9g cgroup exclusivity).
         monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", PROD_OWNERSHIP)
         _seed_session(store, "ses_primary", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
         _setup_cgroup(tmp_path, monkeypatch, "oc-mem-claims")
@@ -897,9 +925,8 @@ def test_memory_job_attestation_and_oc_seat_close_session_cmd_close(
         assert msg_ing["sender"] == "job:oc-mem-ingest"
 
         _setup_cgroup(tmp_path, monkeypatch, "oc-manager-app")
-        with pytest.raises(StateRefused) as exc_prod_app:
-            mail.send(kind="notice", body="blocked", key="prod-app-n1", to="role:primary", door="cloudflare_access:dan@example.com", act="mail", env={}, attested_actor=True)
-        assert exc_prod_app.value.code == "not_attested"
+        msg_app, _ = mail.send(kind="notice", body="app notice", key="prod-app-n1", to="role:primary", door="cloudflare_access:dan@example.com", act="mail", env={}, attested_actor=True)
+        assert msg_app["sender"] == "app:oc-manager-app" and msg_app["author_kind"] == "app_notice" and msg_app["door"] == "cloudflare_access:dan@example.com"
 
         # 2. job:oc-mem-claims closes its own started_by_job sessions across Claude, Antigravity, OpenCode via 9e's exact cmd_close call.
         _setup_cgroup(tmp_path, monkeypatch, "oc-mem-claims")
@@ -1213,7 +1240,7 @@ def test_oc_seat_launch_manager_session_all_three_engines_and_guards(
 def test_oc_room_session_verb_u2_p18_json_and_text(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """oc_room.py U2-P18 session verb (--json, --index-only, --fresh refusal, not_found, human text)."""
     db_path = tmp_path / "u2p18" / "engine.sqlite3"
-    store = Store.open(db_path)
+    store = Store.open(db_path, create=True)
     try:
         state_schema.ensure(store)
         app_schema.ensure(store)

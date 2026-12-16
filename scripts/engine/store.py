@@ -230,7 +230,7 @@ _TRUSTED, _READ_ONLY = object(), object()
 _READS = {sqlite3.SQLITE_READ, sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE}
 _READ_PRAGMAS = {
     "table_info", "table_xinfo", "index_list", "index_info", "index_xinfo", "foreign_key_list",
-    "journal_mode", "synchronous", "busy_timeout", "foreign_keys", "user_version", "data_version",
+    "journal_mode", "synchronous", "busy_timeout", "foreign_keys", "auto_vacuum", "user_version", "data_version",
     "page_count", "page_size", "freelist_count", "integrity_check", "quick_check",
 }
 _INTROSPECTION_PRAGMAS = {
