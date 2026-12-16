@@ -43,6 +43,10 @@ DECIDE_HINT = ('A recorded delete decision lets the guard admit this path: '
                '`oc.sh backup decide --action delete --apply <canonical_path>` records and executes it, and '
                '`oc.sh backup unaccounted` lists the leftovers worth approving.')
 DESK_HINT = 'oc.sh ask "role:desk"'
+DESK_REVIEW_HINT = (
+    'ask Desk via `oc.sh ask "role:desk"` (or escalate urgently via `--manager primary`; '
+    'inbox and Desk windows run on ~10-minute latency)'
+)
 ALLOW_LIST = ('…/__repos/oc-scratch/‹project›/…, /tmp, /mnt/c/tmp, /var/tmp, a mktemp folder made in the same '
               'command, `git worktree remove`, …/__repos/oc-worktrees/‹name›, .codenomad/worktrees/‹name›, ~/.cache/…, '
               'or a build folder (node_modules, __pycache__, dist, …) inside a repository')
@@ -135,26 +139,47 @@ def _load_path_declarations(config_path=None):
 #   id=delete-guard@read_mode,
 #   slice_labels=opc-claude-seats,opc-runtime-code,opc-delete-guard,
 #   kind=ast,
-#   comment=Single isolated delete-guard mode reader (swappable to Room N-3 delete_guard_mode once Unit 8 8h lands): reads static mode solely from tracked config/delete-guard.json and raises OSError/ValueError on any missing, unreadable, malformed, or invalid config (zero sidecar override or silent fallback).,
+#   comment=Single live delete-guard mode reader over O0 N-3 Room.delete_guard_mode(): returns ('enforce'|'shadow'|'off', None) when recorded, or ('enforce', 'not known (<reason>)') on not_found, unknown_coverage, invalid value, or store read error (fail-closed, zero config or sidecar fallback).,
 # ]
-def read_mode(config_path=None):
-    """Read the static delete-guard mode (`off` | `shadow` | `enforce`) from `config/delete-guard.json`.
+def read_mode(store=None, *, mode_reader=None):
+    """Read live delete-guard mode (`off` | `shadow` | `enforce`) strictly through `Room.delete_guard_mode()`.
 
-    Isolated as one helper so Unit 8 `8h` / X-7 can swap in Room's N-3 `delete_guard_mode` read cleanly.
-    Fails loudly (`OSError` / `ValueError`) if missing, unreadable, malformed JSON, or invalid mode.
+    Returns `(mode, mode_not_known_reason)`:
+    - `('enforce' | 'shadow' | 'off', None)` when `operations.delete_guard_mode` holds a valid row;
+    - `('enforce', 'not known (<reason>)')` when the row is absent (`not_found`), coverage is unknown
+      (`unknown_coverage`), the store cannot be read, or the answer is invalid — enforcing fail-closed
+      while stating why. Never reads `config/delete-guard.json` or any sidecar file.
     """
-    path = Path(config_path or CONFIG_PATH)
-    text = path.read_text(encoding='utf-8')
+    from engine.room import Room
+    from engine.store import StoreError
+
+    opened_room = None
     try:
-        data = json.loads(text)
-    except ValueError as error:
-        raise ValueError(f'{path}: not valid JSON ({error})') from error
-    if not isinstance(data, dict):
-        raise ValueError(f'{path}: delete-guard config must be a JSON object')
-    mode = data.get('mode')
-    if mode not in MODES:
-        raise ValueError(f'{path}: mode must be one of {MODES!r}, not {mode!r}')
-    return mode
+        if mode_reader is not None:
+            answer = mode_reader()
+        elif store is not None:
+            answer = Room.over(store).delete_guard_mode()
+        else:
+            opened_room = Room.open()
+            answer = opened_room.delete_guard_mode()
+    except (OSError, sqlite3.Error, StoreError, ValueError, RuntimeError, ImportError) as error:
+        return 'enforce', f'not known ({type(error).__name__}: {error})'
+    finally:
+        if opened_room is not None:
+            opened_room.store.close()
+
+    if not isinstance(answer, dict):
+        return 'enforce', 'not known (Room.delete_guard_mode returned a non-dict answer)'
+    if answer.get('ok') is True:
+        data = answer.get('data')
+        mode = data.get('mode') if isinstance(data, dict) else None
+        if mode in MODES:
+            return mode, None
+        return 'enforce', f'not known (invalid mode {mode!r})'
+    err_obj = answer.get('error') if isinstance(answer.get('error'), dict) else {}
+    code = answer.get('code') or err_obj.get('code') or 'unknown_coverage'
+    msg = answer.get('message') or err_obj.get('message') or 'delete_guard_mode unavailable'
+    return 'enforce', f'not known ({code}: {msg})'
 
 
 def danger(env, *, config_path=None):
@@ -485,9 +510,27 @@ def _resolve_lineage(chain, context, session_chain_reader=None):
     }
 
 
-def _answer(mode, message, record, *, shadow_outcome='would_refuse'):
+def _mode_not_known_suffix(mode_not_known_reason):
+    if not mode_not_known_reason:
+        return ''
+    detail = mode_not_known_reason
+    if detail.startswith('not known (') and detail.endswith(')'):
+        detail = detail[len('not known ('):-1]
+    return f' (delete_guard_mode is not known: {detail}; enforcing fail-closed)'
+
+
+def _mode_record_fields(mode, mode_not_known_reason, *, call_id=None):
+    fields = {'mode': mode, 'mode_status': 'not known' if mode_not_known_reason else 'recorded'}
+    if mode_not_known_reason:
+        fields['mode_reason'] = mode_not_known_reason
+    if call_id is not None:
+        fields['call_id'] = call_id
+    return fields
+
+
+def _answer(mode, message, record, *, shadow_outcome='would_refuse', mode_not_known_reason=None):
     if mode == 'enforce':
-        return Decision(True, message, record)
+        return Decision(True, message + _mode_not_known_suffix(mode_not_known_reason), record)
     return Decision(False, None, {**record, 'outcome': shadow_outcome})
 
 
@@ -495,16 +538,16 @@ def _refusal_message(refusal):
     if refusal.kind == 'guard_error':
         return (f'Refused by the delete guard: {refusal.reason}, and it holds a delete, so it is refused rather than '
                 f'allowed unread. Nothing in this command ran. Deletes are allowed inside: {ALLOW_LIST}. '
-                f'If this delete is needed, ask Desk via `{DESK_HINT}`. Never rephrase a refused delete to get '
+                f'If this delete is needed, {DESK_REVIEW_HINT}. Never rephrase a refused delete to get '
                 f'past the guard.')
     if refusal.code == 'default':
         return (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
-                f'Deletes are allowed inside: {ALLOW_LIST}. {DECIDE_HINT} If this delete is genuinely needed, ask '
-                f'Desk via `{DESK_HINT}` so Desk can record an approved decision with `oc.sh backup decide`. '
-                f'Never rephrase a refused delete to get past the guard.')
+                f'Deletes are allowed inside: {ALLOW_LIST}. {DECIDE_HINT} If this delete is genuinely needed, '
+                f'{DESK_REVIEW_HINT} so Desk can record an approved decision with `oc.sh backup decide` and answer '
+                f'with `oc.sh room answer`. Never rephrase a refused delete to get past the guard.')
     return (f'Refused by the delete guard: `{refusal.piece}`: {refusal.reason}. Nothing in this command ran. '
             f'Deletes are allowed inside: {ALLOW_LIST}. Do not delete it; work inside your own scratch or worktree, '
-            f'or ask Desk via `{DESK_HINT}`. Never rephrase a refused delete to get past the guard.')
+            f'or {DESK_REVIEW_HINT}. Never rephrase a refused delete to get past the guard.')
 
 
 def _store_error_message(refusal, error):
@@ -518,7 +561,7 @@ def _store_error_message(refusal, error):
 #   id=opc@delete_guard.check,
 #   slice_labels=opc-claude-seats,opc-delete-guard,
 #   kind=ast,
-#   comment=The delete guard's one entry point for Claude host and OpenCode bridge hooks: accepts str or tool_input dict and session/session_id; reads static mode from config/delete-guard.json (failing closed to DENY if unreadable), resolves optional I-15 Room.session_chain context (no_row still judged by path rules; unknown_coverage/not_known denies in enforce), runs delete_guard_shell.py path rules, and ONLY on code='default' refusals consults Unit 8 backup.decisions.load_active + verify_and_admit_for_guard with zero swallow (explicit fail-closed DENY naming store errors), routing non-vault refusals to oc.sh ask "role:desk".,
+#   comment=The delete guard's one entry point for Claude host and OpenCode bridge hooks: accepts str or tool_input dict and session/session_id; reads live N-3 mode from Room.delete_guard_mode() (enforcing fail-closed saying why on not known), resolves optional I-15 Room.session_chain context (no_row still judged by path rules; unknown_coverage/not_known denies in enforce), runs delete_guard_shell.py path rules over static config/delete-guard.json, consults Unit 8 backup.decisions on code='default' with zero swallow, and routes refusals to oc.sh ask "role:desk" / --manager primary with ~10-minute latency.,
 # ]
 def check(
     command,
@@ -533,85 +576,150 @@ def check(
     config_path=None,
     decisions_dir=None,
     session_chain_reader=None,
+    store=None,
+    mode_reader=None,
+    call_id=None,
+    notice_sender=None,
 ):
     """None when the call may run unremarked (no delete token, mode off, or nothing refused); else a Decision.
 
     Accepts both the OpenCode bridge call form (`command: str, session=..., backend=...`) and the Claude host
-    call form (`tool_input: dict, cwd, session_id=...`). In `shadow` mode refusals are logged visibly without
-    denying; in `enforce` mode any refusal, unreadable config, unknown I-15 coverage, or broken `backup.decisions`
-    store returns an explicit fail-closed `Decision(deny=True, ...)`.
+    call form (`tool_input: dict, cwd, session_id=...`). Live mode comes solely from N-3 `Room.delete_guard_mode()`;
+    an absent or unreadable row is `not known` and enforces fail-closed saying why. In `shadow` mode refusals are
+    logged visibly without denying; in `enforce` mode any refusal, unreadable path policy, unknown I-15 coverage,
+    or broken `backup.decisions` store returns an explicit fail-closed `Decision(deny=True, ...)`.
     """
     text = _extract_command(command)
     if not isinstance(text, str) or not PREFILTER.search(text):
         return None
     effective_session = session if session is not None else session_id
 
-    try:
-        mode = read_mode(config_path)
-    except (OSError, ValueError) as error:
-        logger.error('delete_guard: cannot read config/delete-guard.json: %s: %s', type(error).__name__, error)
-        message = (f'Refused by the delete guard: cannot read config/delete-guard.json '
-                   f'({type(error).__name__}: {error}). Nothing in this command ran.')
-        return Decision(True, message, {'mode': 'enforce', 'backend': backend, 'session': effective_session,
-                                        'cwd': cwd, 'outcome': 'guard_config_error',
-                                        'error': f'{type(error).__name__}: {error}'})
+    opened_store = None
+    store_open_error = None
+    active_store = store
+    if active_store is None and (mode_reader is None or (chain is not None and session_chain_reader is None)):
+        from engine.store import Store, StoreError
 
-    if mode == 'off':
-        return None
-
-    lineage = _resolve_lineage(chain, context, session_chain_reader=session_chain_reader)
-    if not lineage['ok']:
-        code = lineage['code']
-        err_msg = lineage['message']
-        logger.error('delete_guard [%s]: lineage %s: %s', mode, code, err_msg)
-        message = (f'Refused by the delete guard: cannot verify session lineage ({code}: {err_msg}). '
-                   f'Nothing in this command ran. Ask Desk via `{DESK_HINT}`.')
-        return _answer(mode, message, {'mode': mode, 'backend': backend, 'session': effective_session, 'cwd': cwd,
-                                       'outcome': 'refused_unknown_coverage', 'code': code, 'error': err_msg,
-                                       'lineage': lineage},
-                       shadow_outcome='would_refuse_unknown_coverage')
-
-    try:
-        refusal = judge(text, cwd, env, config_path=config_path)
-    except (OSError, ValueError) as error:
-        logger.error('delete_guard [%s]: unreadable path declarations: %s: %s', mode, type(error).__name__, error)
-        message = (f'Refused by the delete guard: cannot read path rules from config/delete-guard.json '
-                   f'({type(error).__name__}: {error}). Nothing in this command ran.')
-        return _answer(mode, message, {'mode': mode, 'backend': backend, 'session': effective_session, 'cwd': cwd,
-                                       'outcome': 'guard_config_error', 'error': f'{type(error).__name__}: {error}',
-                                       'lineage': lineage},
-                       shadow_outcome='would_refuse_config_error')
-    except (ArithmeticError, LookupError, TypeError, AttributeError, RuntimeError, RecursionError) as error:
-        logger.warning('delete_guard [%s]: parser failed (%s: %s)', mode, type(error).__name__, error)
-        refusal = Refusal('‹unread›', '‹the whole command›', None,
-                          f'the guard could not read this command ({type(error).__name__})', kind='guard_error',
-                          code='guard_error')
-
-    if refusal is None:
-        return None
-
-    if refusal.code == 'default':
-        # Step 4: only a default refusal consults Unit 8's backup.decisions store (lazy import, zero swallow).
         try:
-            decision, refusal = _admit_by_decision(
-                text, cwd, env, refusal, session=effective_session, backend=backend, mode=mode,
-                config_path=config_path, decisions_dir=decisions_dir, lineage=lineage,
-            )
-        except (BackupDecisionStoreError, OSError, ValueError, ImportError, RuntimeError, KeyError, TypeError) as error:
-            logger.error('delete_guard [%s]: backup.decisions store error: %s: %s', mode, type(error).__name__, error)
-            message = _store_error_message(refusal, error)
-            return _answer(mode, message, {'mode': mode, 'backend': backend, 'session': effective_session, 'cwd': cwd,
-                                           'outcome': 'guard_decision_error',
-                                           'error': f'{type(error).__name__}: {error}',
-                                           'refusal': refusal.record(), 'lineage': lineage},
-                           shadow_outcome='would_refuse_decision_error')
-        if decision is not None:
-            return decision
+            opened_store = Store.reader()
+            active_store = opened_store
+        except (OSError, sqlite3.Error, StoreError, ValueError, RuntimeError) as error:
+            store_open_error = f'{type(error).__name__}: {error}'
 
-    message = _refusal_message(refusal)
-    logger.warning('delete_guard [%s]: %s: %s', mode, refusal.code, refusal.piece)
-    return _answer(mode, message, {'mode': mode, 'backend': backend, 'session': effective_session, 'cwd': cwd,
-                                   'outcome': 'refused', 'refusal': refusal.record(), 'lineage': lineage})
+    try:
+        if mode_reader is not None:
+            mode, mode_not_known_reason = read_mode(mode_reader=mode_reader)
+        elif store_open_error is not None:
+            mode, mode_not_known_reason = 'enforce', f'not known ({store_open_error})'
+        else:
+            mode, mode_not_known_reason = read_mode(store=active_store)
+
+        if mode == 'off':
+            return None
+
+        mode_fields = _mode_record_fields(mode, mode_not_known_reason, call_id=call_id)
+        if mode_not_known_reason:
+            logger.warning('delete_guard [enforce]: mode is %s; enforcing fail-closed', mode_not_known_reason)
+
+        effective_chain_reader = session_chain_reader
+        if effective_chain_reader is None and chain is not None:
+            if store_open_error is not None:
+                err_text = store_open_error
+                effective_chain_reader = lambda _c, err=err_text: {
+                    'ok': False, 'code': 'unknown_coverage', 'message': err,
+                }
+            elif active_store is not None:
+                from engine.room import Room
+
+                room_for_chain = Room.over(active_store)
+                effective_chain_reader = room_for_chain.session_chain
+
+        lineage = _resolve_lineage(chain, context, session_chain_reader=effective_chain_reader)
+        decision = None
+        if not lineage['ok']:
+            code = lineage['code']
+            err_msg = lineage['message']
+            logger.error('delete_guard [%s]: lineage %s: %s', mode, code, err_msg)
+            message = (f'Refused by the delete guard: cannot verify session lineage ({code}: {err_msg}). '
+                       f'Nothing in this command ran. Ask Desk via `{DESK_HINT}`.')
+            decision = _answer(
+                mode, message,
+                {**mode_fields, 'backend': backend, 'session': effective_session, 'cwd': cwd,
+                 'outcome': 'refused_unknown_coverage', 'code': code, 'error': err_msg, 'lineage': lineage},
+                shadow_outcome='would_refuse_unknown_coverage',
+                mode_not_known_reason=mode_not_known_reason,
+            )
+        else:
+            refusal = None
+            try:
+                refusal = judge(text, cwd, env, config_path=config_path)
+            except (OSError, ValueError) as error:
+                logger.error('delete_guard [%s]: unreadable path declarations: %s: %s', mode, type(error).__name__, error)
+                message = (f'Refused by the delete guard: cannot read path rules from config/delete-guard.json '
+                           f'({type(error).__name__}: {error}). Nothing in this command ran.')
+                decision = _answer(
+                    mode, message,
+                    {**mode_fields, 'backend': backend, 'session': effective_session, 'cwd': cwd,
+                     'outcome': 'guard_config_error', 'error': f'{type(error).__name__}: {error}',
+                     'lineage': lineage},
+                    shadow_outcome='would_refuse_config_error',
+                    mode_not_known_reason=mode_not_known_reason,
+                )
+            except (ArithmeticError, LookupError, TypeError, AttributeError, RuntimeError, RecursionError) as error:
+                logger.warning('delete_guard [%s]: parser failed (%s: %s)', mode, type(error).__name__, error)
+                refusal = Refusal('‹unread›', '‹the whole command›', None,
+                                  f'the guard could not read this command ({type(error).__name__})', kind='guard_error',
+                                  code='guard_error')
+
+            if decision is None and refusal is None:
+                return None
+
+            if decision is None and refusal.code == 'default':
+                # Step 4: only a default refusal consults Unit 8's backup.decisions store (lazy import, zero swallow).
+                try:
+                    admitted, refusal = _admit_by_decision(
+                        text, cwd, env, refusal, session=effective_session, backend=backend, mode=mode,
+                        config_path=config_path, decisions_dir=decisions_dir, lineage=lineage,
+                        mode_not_known_reason=mode_not_known_reason, mode_fields=mode_fields,
+                    )
+                except (BackupDecisionStoreError, OSError, ValueError, ImportError, RuntimeError, KeyError, TypeError) as error:
+                    logger.error('delete_guard [%s]: backup.decisions store error: %s: %s', mode, type(error).__name__, error)
+                    message = _store_error_message(refusal, error)
+                    decision = _answer(
+                        mode, message,
+                        {**mode_fields, 'backend': backend, 'session': effective_session, 'cwd': cwd,
+                         'outcome': 'guard_decision_error',
+                         'error': f'{type(error).__name__}: {error}',
+                         'refusal': refusal.record(), 'lineage': lineage},
+                        shadow_outcome='would_refuse_decision_error',
+                        mode_not_known_reason=mode_not_known_reason,
+                    )
+                else:
+                    if admitted is not None:
+                        decision = admitted
+
+            if decision is None:
+                message = _refusal_message(refusal)
+                logger.warning('delete_guard [%s]: %s: %s', mode, refusal.code, refusal.piece)
+                decision = _answer(
+                    mode, message,
+                    {**mode_fields, 'backend': backend, 'session': effective_session, 'cwd': cwd,
+                     'outcome': 'refused', 'refusal': refusal.record(), 'lineage': lineage},
+                    mode_not_known_reason=mode_not_known_reason,
+                )
+
+        if decision is not None and decision.deny and notice_sender is not None:
+            decision.record['notice'] = notice_sender(
+                session=effective_session,
+                call_id=call_id,
+                command=text,
+                cwd=cwd,
+                decision=decision,
+            )
+        return decision
+    finally:
+        if opened_store is not None:
+            opened_store.close()
 
 
 def _admit_by_decision(
@@ -626,6 +734,8 @@ def _admit_by_decision(
     config_path=None,
     decisions_dir=None,
     lineage=None,
+    mode_not_known_reason=None,
+    mode_fields=None,
 ):
     """Step 4's admission seam: (Decision | None, refusal).
 
@@ -635,6 +745,7 @@ def _admit_by_decision(
     """
     from backup import decisions
 
+    extra_mode = mode_fields if mode_fields is not None else {'mode': mode}
     active = decisions.load_active(decisions_dir)
     corrupt = tuple(getattr(active, 'corrupt_files', ()) or ())
     if corrupt:
@@ -651,7 +762,7 @@ def _admit_by_decision(
     result = decisions.verify_and_admit_for_guard(matched, meta, decisions_dir, dry_run=(mode != 'enforce'))
     if result.ok:
         logger.info('delete_guard [%s]: %s decisions=%s', mode, result.outcome, list(result.decision_ids))
-        return Decision(False, None, {'mode': mode, 'outcome': result.outcome,
+        return Decision(False, None, {**extra_mode, 'outcome': result.outcome,
                                       'decisions': list(result.decision_ids),
                                       'receipts': list(result.receipt_ids),
                                       'lineage': lineage}), refusal
@@ -660,11 +771,12 @@ def _admit_by_decision(
         logger.warning('delete_guard [%s]: refused_decision_mismatch (%s) decisions=%s',
                        mode, result.outcome, list(result.decision_ids))
         return _answer(mode, message,
-                       {'mode': mode, 'backend': backend, 'session': session, 'cwd': cwd,
+                       {**extra_mode, 'backend': backend, 'session': session, 'cwd': cwd,
                         'outcome': 'refused_decision_mismatch',
                         'decisions': list(result.decision_ids),
                         'refusal': refusal.record(), 'lineage': lineage},
-                       shadow_outcome='would_refuse_decision_mismatch'), refusal
+                       shadow_outcome='would_refuse_decision_mismatch',
+                       mode_not_known_reason=mode_not_known_reason), refusal
     return None, refusal
 
 

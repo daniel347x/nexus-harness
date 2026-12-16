@@ -1,17 +1,5 @@
 {
-  "_doc": "The delete guard enforces on a fresh install (docs/delete-guard.md). The live switch is `oc.sh delete_guard mode off|shadow|enforce` (~/.local/state/opencode-companion/delete-guard/mode.json), read on each call that holds a delete token; it outranks `mode` here. The reviewer is Claude only, never GPT.",
-  "mode": "enforce",
-  "allow_window_minutes": 15,
-  "deny_hold_hours": 24,
-  "review_in_shadow": true,
-  "max_reviews_per_hour": 20,
-  "review_stale_minutes": 10,
-  "review_timeout_seconds": 300,
-  "reviewer": [
-    {"model": "claude-opus-5-5", "effort": "max"},
-    {"model": "claude-opus-5-5", "effort": "xhigh"}
-  ],
-  "log_max_bytes": 1000000,
+  "_doc": "Static path policy for the delete guard (docs/delete-guard.md). Live mode (enforce|shadow|off) lives strictly in engine.sqlite3 operations.delete_guard_mode via `oc.sh delete_guard mode` and `Room.delete_guard_mode()`; absent or unreadable mode enforces fail-closed.",
   "protected_abs": ["/"],
   "protected_home_rel": ["", ".config", ".local", ".claude"],
   "dangerous_abs": ["/home", "/mnt", "/mnt/wsl", "/mnt/wslg"],
