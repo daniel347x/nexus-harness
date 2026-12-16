@@ -320,3 +320,109 @@ def test_oc_allocator_cli_actuate_steer_file_stdin_errors_and_deleted_verbs(tmp_
     # 5. Deleted legacy functions remain absent from allocator_actuation.
     for deleted_name in ("_invoke", "_steer_receipt", "count_lines", "count_lines_from_running", "dry_run_start"):
         assert not hasattr(allocator_actuation, deleted_name)
+
+
+def test_send_steer_rejects_zero_and_invalid_seat_lines_without_writing():
+    """WO-5 (a): supplied seat lines: 0 (or bool/negative/non-int) refuses loudly and writes nothing."""
+    store = Store.memory()
+    try:
+        _seed_store(store)
+        env = {"OPENCODE_SESSION_ID": "ses_alloc"}
+
+        for bad_lines in (0, -1, False, True, None, "0", 1.5):
+            decision = {
+                "action": "run",
+                "why": "Check strict seat slot_count.",
+                "seats": {"implementers": [{"agent": "quick-sol61-high", "lines": bad_lines}]},
+            }
+            with pytest.raises(ValueError, match="slot_count|integer >= 1"):
+                allocator_actuation.send_steer(PROGRAM, decision, expected_version=0, store=store, env=env)
+
+            # Direct _directive_seats call also refuses without silently coercing to 1.
+            with pytest.raises(ValueError, match="slot_count|integer >= 1"):
+                allocator_actuation._directive_seats(
+                    {"seats": {"implementers": [{"agent": "quick-sol61-high", "lines": bad_lines}]}}
+                )
+
+        assert store.read("SELECT * FROM alloc_directives") == []
+        assert store.read("SELECT * FROM alloc_directive_seats") == []
+        assert store.read("SELECT * FROM alloc_program_policy") == []
+        assert store.read("SELECT * FROM messages") == []
+
+        # Explicitly omitted seat "lines" key uses contracted single-slot semantics (slot_count=1).
+        ok = allocator_actuation.send_steer(
+            PROGRAM,
+            {
+                "action": "run",
+                "why": "Single slot when lines key omitted.",
+                "seats": {"implementers": [{"agent": "quick-sol61-high"}]},
+            },
+            expected_version=0,
+            store=store,
+            env=env,
+            now=2000.0,
+        )
+        assert ok["directive_version"] == 1
+        seat_rows = store.read(
+            "SELECT role_or_ladder, agent, slot_count FROM alloc_directive_seats WHERE directive_id=?",
+            (ok["directive_id"],),
+        )
+        assert [dict(r) for r in seat_rows] == [
+            {"role_or_ladder": "implementers", "agent": "quick-sol61-high", "slot_count": 1}
+        ]
+    finally:
+        store.close()
+
+
+def test_send_steer_explicit_empty_seats_clears_role_seats_while_omitted_preserves():
+    """WO-5 (b)/(c): explicit seats={} clears committed role_seats to {}; omitted seats preserves prior role_seats."""
+    store = Store.memory()
+    try:
+        _seed_store(store)
+        env = {"OPENCODE_SESSION_ID": "ses_alloc"}
+
+        # v1: commit initial role_seats.
+        r1 = allocator_actuation.send_steer(
+            PROGRAM,
+            {
+                "action": "run",
+                "lines": 2,
+                "why": "Assign implementer cast.",
+                "seats": {"implementers": [{"agent": "quick-sol61-high", "lines": 2}]},
+            },
+            expected_version=0,
+            store=store,
+            env=env,
+            now=2100.0,
+        )
+        assert r1["directive"]["has_seats"] == 1
+        assert r1["policy"]["role_seats"] == {"implementers": "quick-sol61-high"}
+
+        # v2: omit "seats" -> has_seats=0 and prior role_seats preserved.
+        r2 = allocator_actuation.send_steer(
+            PROGRAM,
+            {"action": "pause", "why": "Pause without changing seats."},
+            expected_version=1,
+            store=store,
+            env=env,
+            now=2101.0,
+        )
+        assert r2["directive"]["has_seats"] == 0
+        assert r2["policy"]["role_seats"] == {"implementers": "quick-sol61-high"}
+        assert Room.over(store).allocator(PROGRAM)["data"]["role_seats"] == {"implementers": "quick-sol61-high"}
+
+        # v3: explicit "seats": {} -> has_seats=1, seats=(), clears role_seats to {}.
+        r3 = allocator_actuation.send_steer(
+            PROGRAM,
+            {"action": "run", "why": "Clear cast.", "seats": {}},
+            expected_version=2,
+            store=store,
+            env=env,
+            now=2102.0,
+        )
+        assert r3["directive"]["has_seats"] == 1
+        assert r3["policy"]["role_seats"] == {}
+        assert Room.over(store).allocator(PROGRAM)["data"]["role_seats"] == {}
+        assert store.read("SELECT * FROM alloc_directive_seats WHERE directive_id=?", (r3["directive_id"],)) == []
+    finally:
+        store.close()

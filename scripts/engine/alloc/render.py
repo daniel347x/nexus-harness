@@ -1,8 +1,8 @@
 """One-way allocator presenters: post-commit Workflowy mirrors and the one-way steer formatter.
 
-The allocator's SQLite step-4 tables are the sole authority. Mirrors render strictly after a committed
-SQLite transaction with their HTTP push running outside every SQLite transaction: a mirror failure
-never rolls back a commit and nothing reads a mirror back.
+The allocator's SQLite step-4 tables are the sole authority, read strictly through Room. Mirrors render
+strictly after a committed SQLite transaction with their HTTP push running outside every SQLite
+transaction: a mirror failure never rolls back a commit and nothing reads a mirror back.
 """
 from __future__ import annotations
 
@@ -10,7 +10,18 @@ from datetime import datetime, timezone
 import inspect
 import json
 
+from ..room import Room
+from .store import CoverageError
+
 MIRROR_HANDLES = {"queue": "[ap:153CP4]", "ladders": "[ap:UM3CSW]"}
+
+
+class MirrorCoverageError(CoverageError):
+    """Raised when a Room read feeding an allocator mirror returns a non-ok envelope."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
 
 
 def _iso(at) -> str:
@@ -27,21 +38,60 @@ def _list(values) -> str:
     return "[" + ", ".join(_text(value) for value in values or ()) + "]"
 
 
-def _queue_snapshot(store) -> dict:
-    """The committed queue generation a mirror renders: every non-removed entry, its active hold, and spikes."""
-    queue = [dict(row) for row in store.read(
-        "SELECT * FROM alloc_queue WHERE state != 'removed' ORDER BY sort_order, queue_key")]
-    holds = [dict(row) for row in store.read("SELECT * FROM alloc_holds WHERE state='active'")]
-    blockers: dict[str, list[str]] = {}
-    for row in store.read("SELECT hold_id, blocker_program FROM alloc_hold_blockers"):
-        blockers.setdefault(row["hold_id"], []).append(row["blocker_program"])
-    spikes = [dict(row) for row in store.read("SELECT * FROM alloc_spikes ORDER BY starts_at, spike_id")]
-    programs: dict[str, list[str]] = {}
-    families: dict[str, list[str]] = {}
-    for row in store.read("SELECT spike_id, program FROM alloc_spike_programs"):
-        programs.setdefault(row["spike_id"], []).append(row["program"])
-    for row in store.read("SELECT spike_id, family FROM alloc_spike_families"):
-        families.setdefault(row["spike_id"], []).append(row["family"])
+def _bool_or_unrecorded(value) -> str:
+    if value is None:
+        return "not recorded"
+    return "true" if value else "false"
+
+
+def _snapshot_scope(room: Room):
+    """Share one read-only snapshot across multi-call Room reads."""
+    return room.store.read_snapshot()
+
+
+def _room_items(answer, *, query: str) -> list[dict]:
+    """Unpack one Room envelope's items; fail loudly on any non-ok or malformed envelope."""
+    if not isinstance(answer, dict) or answer.get("ok") is not True or answer.get("error"):
+        err = answer.get("error") if isinstance(answer, dict) else None
+        if isinstance(err, dict):
+            code = str(err.get("code") or answer.get("code") or "unknown_coverage")
+            message = str(err.get("message") or answer.get("message") or f"{query} failed")
+        elif isinstance(answer, dict):
+            code = str(answer.get("code") or "unknown_coverage")
+            message = str(err or answer.get("message") or f"{query} failed")
+        else:
+            code = "unknown_coverage"
+            message = f"{query} returned invalid Room envelope: {answer!r}"
+        raise MirrorCoverageError(code, f"{query} ({code}): {message}")
+    items = answer.get("items")
+    if items is None and isinstance(answer.get("data"), dict):
+        items = answer["data"].get("items")
+    if not isinstance(items, list):
+        raise MirrorCoverageError("unknown_coverage", f"{query} returned non-list items")
+    return [dict(row) for row in items if isinstance(row, dict)]
+
+
+def queue_snapshot(room: Room) -> dict:
+    """The committed queue generation a mirror renders, read strictly through a Room."""
+    with _snapshot_scope(room):
+        queue = _room_items(room.allocator_queue(include_removed=False), query="Room.allocator_queue")
+        holds = _room_items(room.allocator_holds(active_only=True), query="Room.allocator_holds")
+        spikes = _room_items(room.allocator_spikes(active_only=False), query="Room.allocator_spikes")
+    blockers = {
+        row["hold_id"]: list(row.get("blockers") or ())
+        for row in holds
+        if row.get("hold_id")
+    }
+    programs = {
+        row["spike_id"]: list(row.get("programs") or ())
+        for row in spikes
+        if row.get("spike_id")
+    }
+    families = {
+        row["spike_id"]: list(row.get("families") or ())
+        for row in spikes
+        if row.get("spike_id")
+    }
     return {
         "queue": queue,
         "holds": holds,
@@ -52,16 +102,18 @@ def _queue_snapshot(store) -> dict:
     }
 
 
-def _ladders_snapshot(store) -> dict:
-    """The committed global ladder generation a mirror renders (caller-scoped overlays stay in SQLite)."""
-    ladders = [dict(row) for row in store.read(
-        "SELECT * FROM alloc_ladders WHERE scope_kind='global' ORDER BY ladder_name")]
-    ids = {row["ladder_id"] for row in ladders}
-    rungs = [dict(row) for row in store.read(
-        "SELECT * FROM alloc_ladder_rungs ORDER BY ladder_id, tier, ordinal")]
+def ladders_snapshot(room: Room) -> dict:
+    """The committed global ladder generation a mirror renders, read strictly through a Room."""
+    with _snapshot_scope(room):
+        raw = _room_items(room.allocator_ladders(resolved=False), query="Room.allocator_ladders")
+    ladders = sorted(
+        (row for row in raw if row.get("scope_kind") == "global"),
+        key=lambda row: (str(row.get("ladder_name") or ""), str(row.get("ladder_id") or "")),
+    )
+    rungs = [dict(rung) for row in ladders for rung in (row.get("rungs") or ())]
     return {
         "ladders": ladders,
-        "rungs": [rung for rung in rungs if rung["ladder_id"] in ids],
+        "rungs": rungs,
     }
 
 
@@ -106,7 +158,17 @@ def render_queue_mirror(snapshot: dict) -> str:
         lines.append(f"    class: {entry['class']}")
         lines.append(f"    care: {entry['care']}")
         lines.append(f"    note: {_text(entry.get('note'))}")
-        lines.append(f"    unlined: {'true' if entry.get('unlined') else 'false'}")
+        lines.append(f"    unlined: {_bool_or_unrecorded(entry.get('unlined'))}")
+        lines.append(f"    audit_final: {_bool_or_unrecorded(entry.get('audit_final'))}")
+        lines.append(
+            f"    lines_fixed: {'not recorded' if entry.get('lines_fixed') is None else entry['lines_fixed']}"
+        )
+        lines.append(
+            f"    demand_lines: {'not recorded' if entry.get('demand_lines') is None else entry['demand_lines']}"
+        )
+        lines.append(
+            f"    share: {'not recorded' if entry.get('share') is None else entry['share']}"
+        )
         hold = holds.get(entry.get("queue_key"))
         if hold is not None:
             lines.append(f"    hold: {_text(hold.get('reason_text'))}")
@@ -136,8 +198,30 @@ def _ladder_generation(snapshot: dict) -> int:
     return versions * 1000 + len(snapshot.get("rungs") or ())
 
 
+def _ladder_roles(ladder: dict) -> list:
+    label = ladder.get("ladder_id") or ladder.get("ladder_name")
+    if "roles_json" in ladder and ladder["roles_json"] is not None:
+        raw = ladder["roles_json"]
+        if isinstance(raw, str):
+            try:
+                roles = json.loads(raw)
+            except ValueError as error:
+                raise ValueError(f"invalid roles_json for ladder {label!r}: {error}") from error
+        elif isinstance(raw, (list, tuple)):
+            roles = list(raw)
+        else:
+            raise ValueError(f"invalid roles_json for ladder {label!r}: expected JSON array")
+    elif "roles" in ladder and ladder["roles"] is not None:
+        roles = ladder["roles"]
+    else:
+        raise ValueError(f"missing roles_json for ladder {label!r}")
+    if not isinstance(roles, (list, tuple)):
+        raise ValueError(f"invalid roles_json for ladder {label!r}: expected JSON array")
+    return list(roles)
+
+
 def render_ladders_mirror(snapshot: dict) -> str:
-    """Render the seat-ladders page's one-way YAML in the kept three-tier shape."""
+    """Render the seat-ladders page's one-way YAML in the kept three-tier shape; raises on invalid roles_json."""
     tiers = ("preferred", "acceptable", "last_resort")
     lines = [
         "# One-way seat-ladders mirror. engine.sqlite3 is the only authority; edit with `oc.sh room allocator ladders`.",
@@ -152,10 +236,7 @@ def render_ladders_mirror(snapshot: dict) -> str:
     for ladder in ladders:
         name = ladder.get("ladder_name") or ladder.get("ladder_id")
         lines.append(f"  {name}:")
-        try:
-            roles = json.loads(ladder.get("roles_json") or "[]")
-        except (TypeError, ValueError):
-            roles = []
+        roles = _ladder_roles(ladder)
         lines.append(f"    roles: {_list(roles)}")
         for tier in tiers:
             seats = [rung["agent"] for rung in rungs
@@ -180,19 +261,18 @@ async def _push_note(wf, handle: str, text: str):
     return await pushed if inspect.isawaitable(pushed) else pushed
 
 
-async def _sync(store, wf, *, kind: str, handle: str) -> dict:
-    """Read the latest committed WAL generation outside any write transaction, then push the mirror."""
-    if getattr(store.db, "in_transaction", False):
+async def _sync(room: Room, wf, *, kind: str, handle: str) -> dict:
+    """Read the latest committed WAL generation through a Room outside any write transaction, then push the mirror."""
+    if room.store.db.in_transaction:
         raise RuntimeError("the mirror HTTP push never runs inside a SQLite transaction")
-    with store.read_snapshot():
-        if kind == "queue":
-            snapshot = _queue_snapshot(store)
-            text = render_queue_mirror(snapshot)
-            generation = _queue_generation(snapshot)
-        else:
-            snapshot = _ladders_snapshot(store)
-            text = render_ladders_mirror(snapshot)
-            generation = _ladder_generation(snapshot)
+    if kind == "queue":
+        snapshot = queue_snapshot(room)
+        text = render_queue_mirror(snapshot)
+        generation = _queue_generation(snapshot)
+    else:
+        snapshot = ladders_snapshot(room)
+        text = render_ladders_mirror(snapshot)
+        generation = _ladder_generation(snapshot)
     try:
         await _push_note(wf, handle, text)
     except (OSError, RuntimeError) as error:
@@ -206,22 +286,22 @@ async def _sync(store, wf, *, kind: str, handle: str) -> dict:
 #   id=engine-alloc@sync_queue_mirror,
 #   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=Publish the one-way queue mirror strictly after commit outside every SQLite transaction: reads the committed step-4 queue, holds and spikes snapshot with zero look-state or lock-file reads, computes mirror_generation from kept-table versions, pushes to Workflowy, and reports any mirror failure without rolling SQLite back.,
+#   comment=Publish the one-way queue mirror strictly after commit outside every SQLite transaction: takes a Room, checks room.store.db.in_transaction directly, reads queue, holds and spikes strictly through Room (queue_snapshot under room.store.read_snapshot, failing loudly on any non-ok Room envelope, zero direct SQL), renders nullable unlined/audit_final/R15 fields as not recorded when NULL, pushes to Workflowy, and reports push failure without rolling SQLite back.,
 # ]
-async def sync_queue_mirror(store, wf, *, handle: str = MIRROR_HANDLES["queue"]) -> dict:
-    """One-way queue mirror: committed WAL snapshot, HTTP push outside SQLite."""
-    return await _sync(store, wf, kind="queue", handle=handle)
+async def sync_queue_mirror(room: Room, wf, *, handle: str = MIRROR_HANDLES["queue"]) -> dict:
+    """One-way queue mirror: takes a Room, renders committed snapshot, pushes outside SQLite."""
+    return await _sync(room, wf, kind="queue", handle=handle)
 
 
 # @beacon[
 #   id=engine-alloc@sync_ladders_mirror,
 #   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=Publish the one-way seat-ladders mirror strictly after commit outside every SQLite transaction: reads committed step-4 global ladders and three-tier rungs with zero look-state or lock-file reads, omits banned rungs, pushes to Workflowy, and reports any mirror failure without rolling SQLite back.,
+#   comment=Publish the one-way seat-ladders mirror strictly after commit outside every SQLite transaction: takes a Room, checks room.store.db.in_transaction directly, reads global ladders and three-tier rungs strictly through Room (ladders_snapshot under room.store.read_snapshot, failing loudly on non-ok Room envelopes or invalid roles_json, zero direct SQL), omits banned rungs, pushes to Workflowy, and reports push failure without rolling SQLite back.,
 # ]
-async def sync_ladders_mirror(store, wf, *, handle: str = MIRROR_HANDLES["ladders"]) -> dict:
-    """One-way ladders mirror: committed WAL snapshot, HTTP push outside SQLite."""
-    return await _sync(store, wf, kind="ladders", handle=handle)
+async def sync_ladders_mirror(room: Room, wf, *, handle: str = MIRROR_HANDLES["ladders"]) -> dict:
+    """One-way ladders mirror: takes a Room, renders committed snapshot, pushes outside SQLite."""
+    return await _sync(room, wf, kind="ladders", handle=handle)
 
 
 # @beacon[

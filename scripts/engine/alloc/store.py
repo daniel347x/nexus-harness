@@ -303,6 +303,27 @@ def _validate_queue_fields(data: dict, *, require_declared: bool) -> None:
             raise ValueError("alloc_queue.care: use strict, careful, flexible, or open")
         data["care"] = care
 
+    for flag_col in ("unlined", "audit_final"):
+        if flag_col in data and data[flag_col] is not None:
+            raw_flag = data[flag_col]
+            if isinstance(raw_flag, bool) or not isinstance(raw_flag, int) or raw_flag not in (0, 1):
+                raise ValueError(f"alloc_queue.{flag_col} must be None, 0, or 1, got {raw_flag!r}")
+
+    for int_col in ("lines_min", "lines_max", "lines_fixed", "demand_lines"):
+        if int_col in data and data[int_col] is not None:
+            raw_int = data[int_col]
+            if isinstance(raw_int, bool) or not isinstance(raw_int, int) or raw_int < 0:
+                raise ValueError(f"alloc_queue.{int_col} must be None or a non-negative integer, got {raw_int!r}")
+
+    if "share" in data and data["share"] is not None:
+        raw_share = data["share"]
+        if isinstance(raw_share, bool) or not isinstance(raw_share, (int, float)):
+            raise ValueError(f"alloc_queue.share must be None or a finite number in (0, 1], got {raw_share!r}")
+        share_val = float(raw_share)
+        if not (math.isfinite(share_val) and 0.0 < share_val <= 1.0):
+            raise ValueError(f"alloc_queue.share must be None or a finite number in (0, 1], got {raw_share!r}")
+        data["share"] = share_val
+
 
 def _encode_row(table, data):
     json_columns = JSON_COLUMNS.get(table, ())
@@ -348,7 +369,7 @@ def _update_row(tx, table, key, data, expected_version=UNSET):
 #   id=engine-alloc@Allocator,
 #   slice_labels=opc-allocator,opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Sole writer of the allocator's step-4 SQLite tables: fences all 12 queue/hold/spike/ladder mutators inside Store.write('alloc') via I-3 check_caller and holds with R6 (b) sealed checks, R14 program-ladder role uniqueness, and create_hold queue-row program stamping/mismatch refusal, provides R6 (a) Allocator.on_program_sealed(tx, program, caller) and R12 Allocator.release_on_resume(tx, program, caller) for ('alloc', 'state') acts, owns directive commit on ('alloc', 'state'), and runs bounded keep-job passes reconcile_step(limit=50) and prune_step(limit=50).,
+#   comment=Sole writer of the allocator's step-4 SQLite tables: fences all queue/hold/spike/ladder mutators and atomic compound apply_queue_edit inside Store.write('alloc') via I-3 check_caller and holds with R6 (b) sealed checks, R14 program-ladder role uniqueness, nullable unlined/audit_final, and create_hold queue-row program stamping/mismatch refusal, provides R6 (a) Allocator.on_program_sealed(tx, program, caller) and R12 Allocator.release_on_resume(tx, program, caller) for ('alloc', 'state') acts, owns directive commit on ('alloc', 'state'), and runs bounded keep-job passes reconcile_step(limit=50) and prune_step(limit=50).,
 # ]
 class Allocator:
     """The sole writer of the allocator's step-4 SQLite tables."""
@@ -953,10 +974,10 @@ class Allocator:
             "changed": bool(released_holds),
         }
 
-    # ------------------------------------------------------------------ fenced per-table CRUD/CAS mutators (U6-P3, R6 (b), R14)
+    # ------------------------------------------------------------------ fenced per-table CRUD/CAS mutators (U6-P3, R6 (b), R14, WO-8)
 
-    def create_queue_entry(self, *, row=None, now=None, caller=None, env=None, **fields):
-        """Insert one step-4 queue row inside an I-3 fenced Store.write('alloc'); → the stored row mapping."""
+    @staticmethod
+    def _prepare_create_queue_entry(row, fields, now):
         _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_queue"], extra=("start_cmd",), where="create_queue_entry")
         _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_queue"], extra=("start_cmd", "now"), where="create_queue_entry")
         at = _at(fields.get("now", now))
@@ -979,24 +1000,24 @@ class Allocator:
         data.setdefault("words", "")
         data.setdefault("note", "")
         data.setdefault("state", "active")
-        data.setdefault("unlined", 0)
-        data.setdefault("audit_final", 0)
         data.setdefault("start_cmd_json", [])
         data.setdefault("sort_order", 0)
         data.setdefault("version", 1)
-        allowed = ("role:primary", "role:allocator", f"program:{prog}") if prog else ("role:primary", "role:allocator")
-        with self.store.write("alloc") as tx:
-            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
-            if prog is not None:
-                _check_program_not_sealed(self.store, tx, prog)
-            data["updated_at"] = at
-            data["updated_by"] = actor_sid
-            _insert_row(tx, "alloc_queue", data)
-        return data
+        return data, prog, at
 
-    def set_queue_entry(self, *, queue_key, row=None, expected_version=UNSET, now=None,
-                        caller=None, env=None, **fields):
-        """Version-CAS update of one queue row inside an I-3 fenced Store.write('alloc'); → the row mapping written."""
+    def _create_queue_entry_in_tx(self, tx, data, prog, *, at, caller=None, env=None):
+        row_data = dict(data)
+        allowed = ("role:primary", "role:allocator", f"program:{prog}") if prog else ("role:primary", "role:allocator")
+        actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+        if prog is not None:
+            _check_program_not_sealed(self.store, tx, prog)
+        row_data["updated_at"] = at
+        row_data["updated_by"] = actor_sid
+        _insert_row(tx, "alloc_queue", row_data)
+        return row_data
+
+    @staticmethod
+    def _prepare_set_queue_entry(queue_key, row, fields, now):
         _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_queue"], extra=("start_cmd",), where="set_queue_entry")
         _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_queue"], extra=("start_cmd", "now"), where="set_queue_entry")
         at = _at(fields.get("now", now))
@@ -1008,53 +1029,34 @@ class Allocator:
             raise ValueError("set_queue_entry needs a queue_key")
         if "program" in data:
             data["program"] = _parse_optional_program(data["program"])
-        with self.store.write("alloc") as tx:
-            existing = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (key,)).fetchone()
-            progs = []
-            for candidate in (
-                existing["program"] if existing is not None else None,
-                data.get("program"),
-                _try_ap_program(key) if existing is None else None,
-            ):
-                if candidate is not None and candidate not in progs:
-                    progs.append(candidate)
-            allowed = (
-                ("role:primary", "role:allocator", f"program:{progs[0]}")
-                if len(progs) == 1
-                else ("role:primary", "role:allocator")
-            )
-            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
-            for prog in progs:
-                _check_program_not_sealed(self.store, tx, prog)
-            data["updated_at"] = at
-            data["updated_by"] = actor_sid
-            _update_row(tx, "alloc_queue", {"queue_key": key}, data, expected_version)
-        return data
+        return key, data, at
 
-    def remove_queue_entry(self, *, queue_key, expected_version=UNSET, now=None, caller=None, env=None):
-        """Delete one queue row after I-3 authorization and version check; → rows removed."""
-        _at(now)
-        if not queue_key:
-            raise ValueError("remove_queue_entry needs a queue_key")
-        with self.store.write("alloc") as tx:
-            existing = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (queue_key,)).fetchone()
-            prog = existing["program"] if existing is not None else _try_ap_program(queue_key)
-            allowed = ("role:primary", "role:allocator", f"program:{prog}") if prog else ("role:primary", "role:allocator")
-            _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
-            sql = "DELETE FROM alloc_queue WHERE queue_key=?"
-            args = [queue_key]
-            if expected_version is not UNSET:
-                sql += " AND version=?"
-                args.append(expected_version)
-            removed = tx.execute(sql, tuple(args)).rowcount
-            if removed != 1:
-                raise ConflictError("alloc_queue: stale version or missing row")
-        return removed
+    def _set_queue_entry_in_tx(self, tx, key, data, *, expected_version=UNSET, at, caller=None, env=None):
+        row_data = dict(data)
+        existing = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (key,)).fetchone()
+        progs = []
+        for candidate in (
+            existing["program"] if existing is not None else None,
+            row_data.get("program"),
+            _try_ap_program(key) if existing is None else None,
+        ):
+            if candidate is not None and candidate not in progs:
+                progs.append(candidate)
+        allowed = (
+            ("role:primary", "role:allocator", f"program:{progs[0]}")
+            if len(progs) == 1
+            else ("role:primary", "role:allocator")
+        )
+        actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+        for prog in progs:
+            _check_program_not_sealed(self.store, tx, prog)
+        row_data["updated_at"] = at
+        row_data["updated_by"] = actor_sid
+        _update_row(tx, "alloc_queue", {"queue_key": key}, row_data, expected_version)
+        return row_data
 
-    def create_hold(self, *, row=None, now=None, caller=None, env=None, blockers=UNSET, **fields):
-        """Insert one step-4 hold row with I-3 attested owner_seat/created_by and R6 (b) sealed checks."""
-        from ..state import StateRefused
-
+    @staticmethod
+    def _prepare_create_hold(row, fields, blockers, now):
         _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_holds"], extra=("blockers",), where="create_hold")
         _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_holds"], extra=("now",), where="create_hold")
         at = _at(fields.get("now", now))
@@ -1094,50 +1096,51 @@ class Allocator:
         data.setdefault("reason_text", "")
         data["held_at"] = _number(data["held_at"], "held_at") if data.get("held_at") is not None else at
         data.setdefault("version", 1)
+        return data, prog, release_kind, blocker_list, at
 
-        with self.store.write("alloc") as tx:
-            qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (data["queue_key"],)).fetchone()
-            queue_prog = qrow["program"] if qrow is not None else None
-            eff_prog = prog
-            if eff_prog is None:
-                eff_prog = queue_prog if queue_prog is not None else _try_ap_program(data["queue_key"])
-            allowed = (
-                ("role:primary", "role:allocator", f"program:{eff_prog}")
-                if eff_prog
-                else ("role:primary", "role:allocator")
-            )
-            actor_sid, owner_seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
-            if queue_prog is not None:
-                if prog is None:
-                    data["program"] = queue_prog
-                elif prog != queue_prog:
-                    raise StateRefused(
-                        "program_mismatch",
-                        f"hold program {prog} contradicts queue entry {data['queue_key']!r} program {queue_prog}",
-                    )
-            if eff_prog is not None:
-                _check_program_not_sealed(self.store, tx, eff_prog)
-            if release_kind == "sealed" and data["state"] == "active":
-                sealed_flags = [_program_is_sealed(self.store, tx, b) for b in blocker_list]
-                if all(sealed_flags):
-                    raise StateRefused(
-                        "all_blockers_already_sealed",
-                        f"all blockers are already sealed: {', '.join(blocker_list)}",
-                    )
-            data["owner_seat"] = owner_seat
-            data["created_by"] = actor_sid
-            data["updated_at"] = at
-            data["updated_by"] = actor_sid
-            _insert_row(tx, "alloc_holds", data)
-            for blocker in blocker_list:
-                _insert_row(tx, "alloc_hold_blockers", {"hold_id": data["hold_id"], "blocker_program": blocker})
-        return data
-
-    def set_hold(self, *, hold_id, row=None, expected_version=UNSET, now=None,
-                 caller=None, env=None, blockers=UNSET, **fields):
-        """Version-CAS update of one hold row with I-3 attestation and R6 (b) sealed checks."""
+    def _create_hold_in_tx(self, tx, data, prog, release_kind, blocker_list, *, at, caller=None, env=None):
         from ..state import StateRefused
 
+        row_data = dict(data)
+        qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (row_data["queue_key"],)).fetchone()
+        queue_prog = qrow["program"] if qrow is not None else None
+        eff_prog = prog
+        if eff_prog is None:
+            eff_prog = queue_prog if queue_prog is not None else _try_ap_program(row_data["queue_key"])
+        allowed = (
+            ("role:primary", "role:allocator", f"program:{eff_prog}")
+            if eff_prog
+            else ("role:primary", "role:allocator")
+        )
+        actor_sid, owner_seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+        if queue_prog is not None:
+            if prog is None:
+                row_data["program"] = queue_prog
+            elif prog != queue_prog:
+                raise StateRefused(
+                    "program_mismatch",
+                    f"hold program {prog} contradicts queue entry {row_data['queue_key']!r} program {queue_prog}",
+                )
+        if eff_prog is not None:
+            _check_program_not_sealed(self.store, tx, eff_prog)
+        if release_kind == "sealed" and row_data["state"] == "active":
+            sealed_flags = [_program_is_sealed(self.store, tx, b) for b in blocker_list]
+            if all(sealed_flags):
+                raise StateRefused(
+                    "all_blockers_already_sealed",
+                    f"all blockers are already sealed: {', '.join(blocker_list)}",
+                )
+        row_data["owner_seat"] = owner_seat
+        row_data["created_by"] = actor_sid
+        row_data["updated_at"] = at
+        row_data["updated_by"] = actor_sid
+        _insert_row(tx, "alloc_holds", row_data)
+        for blocker in blocker_list:
+            _insert_row(tx, "alloc_hold_blockers", {"hold_id": row_data["hold_id"], "blocker_program": blocker})
+        return row_data
+
+    @staticmethod
+    def _prepare_set_hold(hold_id, row, fields, blockers, now):
         _reject_unknown_keys(row, allowed=TABLE_COLUMNS["alloc_holds"], where="set_hold")
         _reject_unknown_keys(fields, allowed=TABLE_COLUMNS["alloc_holds"], extra=("now",), where="set_hold")
         at = _at(fields.get("now", now))
@@ -1163,86 +1166,303 @@ class Allocator:
         if blockers is not UNSET:
             raw_blockers = [blockers] if isinstance(blockers, str) else list(blockers or ())
             new_blockers = list(dict.fromkeys(canonical_program(b) for b in raw_blockers))
+        return key, data, new_blockers, at
 
-        with self.store.write("alloc") as tx:
-            hrow = tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (key,)).fetchone()
-            progs = []
-            if hrow is not None:
-                if hrow["program"] is not None:
-                    progs.append(hrow["program"])
-                else:
-                    qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (hrow["queue_key"],)).fetchone()
-                    if qrow is not None and qrow["program"] is not None:
-                        progs.append(qrow["program"])
-            if data.get("program") is not None and data["program"] not in progs:
-                progs.append(data["program"])
-            allowed = (
-                ("role:primary", "role:allocator", f"program:{progs[0]}")
-                if len(progs) == 1
-                else ("role:primary", "role:allocator")
-            )
-            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
-            if hrow is None:
-                raise ConflictError("alloc_holds: stale version or missing row")
-            eff_prog = data["program"] if "program" in data else (progs[0] if progs else None)
-            eff_kind = data.get("release_kind", hrow["release_kind"])
-            eff_state = data.get("state", hrow["state"])
-            if new_blockers is not None:
-                eff_blockers = new_blockers
+    def _set_hold_in_tx(self, tx, key, data, new_blockers, *, expected_version=UNSET, at, caller=None, env=None):
+        from ..state import StateRefused
+
+        row_data = dict(data)
+        hrow = tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (key,)).fetchone()
+        progs = []
+        if hrow is not None:
+            if hrow["program"] is not None:
+                progs.append(hrow["program"])
             else:
-                eff_blockers = [
-                    r["blocker_program"]
-                    for r in tx.execute(
-                        "SELECT blocker_program FROM alloc_hold_blockers WHERE hold_id=? ORDER BY blocker_program",
-                        (key,),
-                    ).fetchall()
-                ]
-            if eff_kind == "sealed" and not eff_blockers:
-                raise ValueError("sealed hold requires at least one blocker program")
-            if eff_kind != "sealed" and new_blockers:
-                raise ValueError(f"release_kind={eff_kind!r} does not take blockers")
-            if eff_prog is not None:
-                _check_program_not_sealed(self.store, tx, eff_prog)
-            if eff_kind == "sealed" and eff_state == "active":
-                sealed_flags = [_program_is_sealed(self.store, tx, b) for b in eff_blockers]
-                if all(sealed_flags):
-                    raise StateRefused(
-                        "all_blockers_already_sealed",
-                        f"all blockers are already sealed: {', '.join(eff_blockers)}",
+                qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (hrow["queue_key"],)).fetchone()
+                if qrow is not None and qrow["program"] is not None:
+                    progs.append(qrow["program"])
+        if row_data.get("program") is not None and row_data["program"] not in progs:
+            progs.append(row_data["program"])
+        allowed = (
+            ("role:primary", "role:allocator", f"program:{progs[0]}")
+            if len(progs) == 1
+            else ("role:primary", "role:allocator")
+        )
+        actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+        if hrow is None:
+            raise ConflictError("alloc_holds: stale version or missing row")
+        eff_prog = row_data["program"] if "program" in row_data else (progs[0] if progs else None)
+        eff_kind = row_data.get("release_kind", hrow["release_kind"])
+        eff_state = row_data.get("state", hrow["state"])
+        if new_blockers is not None:
+            eff_blockers = new_blockers
+        else:
+            eff_blockers = [
+                r["blocker_program"]
+                for r in tx.execute(
+                    "SELECT blocker_program FROM alloc_hold_blockers WHERE hold_id=? ORDER BY blocker_program",
+                    (key,),
+                ).fetchall()
+            ]
+        if eff_kind == "sealed" and not eff_blockers:
+            raise ValueError("sealed hold requires at least one blocker program")
+        if eff_kind != "sealed" and new_blockers:
+            raise ValueError(f"release_kind={eff_kind!r} does not take blockers")
+        if eff_prog is not None:
+            _check_program_not_sealed(self.store, tx, eff_prog)
+        if eff_kind == "sealed" and eff_state == "active":
+            sealed_flags = [_program_is_sealed(self.store, tx, b) for b in eff_blockers]
+            if all(sealed_flags):
+                raise StateRefused(
+                    "all_blockers_already_sealed",
+                    f"all blockers are already sealed: {', '.join(eff_blockers)}",
+                )
+        row_data["updated_at"] = at
+        row_data["updated_by"] = actor_sid
+        _update_row(tx, "alloc_holds", {"hold_id": key}, row_data, expected_version)
+        if new_blockers is not None:
+            tx.execute("DELETE FROM alloc_hold_blockers WHERE hold_id=?", (key,))
+            for blocker in new_blockers:
+                _insert_row(tx, "alloc_hold_blockers", {"hold_id": key, "blocker_program": blocker})
+        return row_data
+
+    @staticmethod
+    def _lift_hold_in_tx(tx, *, hold_id, reason: str = "", expected_version=UNSET, at, caller=None, env=None):
+        row = tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (hold_id,)).fetchone()
+        prog = None
+        if row is not None:
+            prog = row["program"]
+            if prog is None:
+                qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (row["queue_key"],)).fetchone()
+                if qrow is not None:
+                    prog = qrow["program"]
+        allowed = ("role:primary", "role:allocator", f"program:{prog}") if prog else ("role:primary", "role:allocator")
+        actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+        if row is None:
+            raise ConflictError("unknown_hold")
+        if expected_version is not UNSET and row["version"] != expected_version:
+            raise ConflictError("stale_hold_version")
+        tx.execute(
+            "UPDATE alloc_holds SET state='lifted', released_at=?, released_by=?, reason_text=?, "
+            "version=version+1, updated_at=?, updated_by=? WHERE hold_id=?",
+            (at, actor_sid, reason or row["reason_text"], at, actor_sid, hold_id),
+        )
+        return _row_dict(tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (hold_id,)).fetchone())
+
+    # @beacon[
+    #   id=engine-alloc@apply_queue_edit,
+    #   slice_labels=opc-allocator,opc-engine,
+    #   kind=ast,
+    #   comment=Atomic compound queue act inside one Store.write('alloc') transaction: runs optional queue create or CAS update, optional hold create/set/lift/replace (lifting the old active hold and inserting the replacement hold with R6 (b) sealed/blocker checks in the same tx), and optional peer reorder CAS updates with per-row I-3 authorization; any refusal or CAS conflict rolls back every write completely.,
+    # ]
+    def apply_queue_edit(
+        self,
+        *,
+        create_row=None,
+        queue_update=None,
+        hold_action=None,
+        reorder_updates=(),
+        now=None,
+        caller=None,
+        env=None,
+    ) -> dict:
+        """Execute one compound queue CLI edit atomically inside a single Store.write('alloc') transaction."""
+        if create_row is not None and queue_update is not None:
+            raise ValueError("apply_queue_edit cannot take both create_row and queue_update")
+        at = _at(now)
+
+        prepared_create = None
+        if create_row is not None:
+            prepared_create = self._prepare_create_queue_entry(create_row, {}, at)
+
+        prepared_update = None
+        if queue_update is not None:
+            key, upd_data, _ = self._prepare_set_queue_entry(
+                queue_update.get("queue_key"),
+                queue_update.get("row"),
+                {},
+                at,
+            )
+            prepared_update = (key, upd_data, queue_update.get("expected_version", UNSET))
+
+        prepared_hold = None
+        if hold_action is not None:
+            op = hold_action.get("op")
+            if op == "lift":
+                prepared_hold = (
+                    "lift",
+                    {
+                        "hold_id": hold_action["hold_id"],
+                        "reason": str(hold_action.get("reason") or ""),
+                        "expected_version": hold_action.get("expected_version", UNSET),
+                    },
+                )
+            elif op == "set":
+                hkey, hdata, hblockers, _ = self._prepare_set_hold(
+                    hold_action.get("hold_id"),
+                    hold_action.get("row"),
+                    {},
+                    hold_action.get("blockers", UNSET),
+                    at,
+                )
+                prepared_hold = ("set", (hkey, hdata, hblockers, hold_action.get("expected_version", UNSET)))
+            elif op == "create":
+                hdata, hprog, hkind, hblockers, _ = self._prepare_create_hold(
+                    hold_action.get("row"),
+                    {},
+                    hold_action.get("blockers", UNSET),
+                    at,
+                )
+                prepared_hold = ("create", (hdata, hprog, hkind, hblockers))
+            elif op == "replace":
+                lift_spec = hold_action["lift"]
+                create_spec = hold_action["create"]
+                hdata, hprog, hkind, hblockers, _ = self._prepare_create_hold(
+                    create_spec.get("row"),
+                    {},
+                    create_spec.get("blockers", UNSET),
+                    at,
+                )
+                prepared_hold = (
+                    "replace",
+                    (
+                        {
+                            "hold_id": lift_spec["hold_id"],
+                            "reason": str(lift_spec.get("reason") or ""),
+                            "expected_version": lift_spec.get("expected_version", UNSET),
+                        },
+                        (hdata, hprog, hkind, hblockers),
+                    ),
+                )
+            else:
+                raise ValueError(f"unknown hold_action op: {op!r}")
+
+        prepared_reorders = []
+        for item in reorder_updates or ():
+            rkey, rdata, _ = self._prepare_set_queue_entry(
+                item.get("queue_key"),
+                {"sort_order": item["sort_order"]},
+                {},
+                at,
+            )
+            prepared_reorders.append((rkey, rdata, item.get("expected_version", UNSET)))
+
+        result: dict = {"queue": None, "hold": None, "lifted_hold": None, "reordered": []}
+        with self.store.write("alloc") as tx:
+            if prepared_create is not None:
+                data, prog, _ = prepared_create
+                result["queue"] = self._create_queue_entry_in_tx(
+                    tx, data, prog, at=at, caller=caller, env=env,
+                )
+            elif prepared_update is not None:
+                key, upd_data, exp_ver = prepared_update
+                result["queue"] = self._set_queue_entry_in_tx(
+                    tx, key, upd_data, expected_version=exp_ver, at=at, caller=caller, env=env,
+                )
+
+            if prepared_hold is not None:
+                op, payload = prepared_hold
+                if op == "lift":
+                    result["hold"] = self._lift_hold_in_tx(
+                        tx,
+                        hold_id=payload["hold_id"],
+                        reason=payload["reason"],
+                        expected_version=payload["expected_version"],
+                        at=at,
+                        caller=caller,
+                        env=env,
                     )
-            data["updated_at"] = at
-            data["updated_by"] = actor_sid
-            _update_row(tx, "alloc_holds", {"hold_id": key}, data, expected_version)
-            if new_blockers is not None:
-                tx.execute("DELETE FROM alloc_hold_blockers WHERE hold_id=?", (key,))
-                for blocker in new_blockers:
-                    _insert_row(tx, "alloc_hold_blockers", {"hold_id": key, "blocker_program": blocker})
-        return data
+                elif op == "set":
+                    hkey, hdata, hblockers, hexp = payload
+                    result["hold"] = self._set_hold_in_tx(
+                        tx, hkey, hdata, hblockers, expected_version=hexp, at=at, caller=caller, env=env,
+                    )
+                elif op == "create":
+                    hdata, hprog, hkind, hblockers = payload
+                    result["hold"] = self._create_hold_in_tx(
+                        tx, hdata, hprog, hkind, hblockers, at=at, caller=caller, env=env,
+                    )
+                elif op == "replace":
+                    lift_info, (hdata, hprog, hkind, hblockers) = payload
+                    result["lifted_hold"] = self._lift_hold_in_tx(
+                        tx,
+                        hold_id=lift_info["hold_id"],
+                        reason=lift_info["reason"],
+                        expected_version=lift_info["expected_version"],
+                        at=at,
+                        caller=caller,
+                        env=env,
+                    )
+                    result["hold"] = self._create_hold_in_tx(
+                        tx, hdata, hprog, hkind, hblockers, at=at, caller=caller, env=env,
+                    )
+
+            for rkey, rdata, rexp in prepared_reorders:
+                updated_peer = self._set_queue_entry_in_tx(
+                    tx, rkey, rdata, expected_version=rexp, at=at, caller=caller, env=env,
+                )
+                result["reordered"].append({"queue_key": rkey, **updated_peer})
+        return result
+
+    def create_queue_entry(self, *, row=None, now=None, caller=None, env=None, **fields):
+        """Insert one step-4 queue row inside an I-3 fenced Store.write('alloc'); → the stored row mapping."""
+        data, prog, at = self._prepare_create_queue_entry(row, fields, now)
+        with self.store.write("alloc") as tx:
+            return self._create_queue_entry_in_tx(tx, data, prog, at=at, caller=caller, env=env)
+
+    def set_queue_entry(self, *, queue_key, row=None, expected_version=UNSET, now=None,
+                        caller=None, env=None, **fields):
+        """Version-CAS update of one queue row inside an I-3 fenced Store.write('alloc'); → the row mapping written."""
+        key, data, at = self._prepare_set_queue_entry(queue_key, row, fields, now)
+        with self.store.write("alloc") as tx:
+            return self._set_queue_entry_in_tx(
+                tx, key, data, expected_version=expected_version, at=at, caller=caller, env=env,
+            )
+
+    def remove_queue_entry(self, *, queue_key, expected_version=UNSET, now=None, caller=None, env=None):
+        """Delete one queue row after I-3 authorization and version check; → rows removed."""
+        _at(now)
+        if not queue_key:
+            raise ValueError("remove_queue_entry needs a queue_key")
+        with self.store.write("alloc") as tx:
+            existing = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (queue_key,)).fetchone()
+            prog = existing["program"] if existing is not None else _try_ap_program(queue_key)
+            allowed = ("role:primary", "role:allocator", f"program:{prog}") if prog else ("role:primary", "role:allocator")
+            _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
+            sql = "DELETE FROM alloc_queue WHERE queue_key=?"
+            args = [queue_key]
+            if expected_version is not UNSET:
+                sql += " AND version=?"
+                args.append(expected_version)
+            removed = tx.execute(sql, tuple(args)).rowcount
+            if removed != 1:
+                raise ConflictError("alloc_queue: stale version or missing row")
+        return removed
+
+    def create_hold(self, *, row=None, now=None, caller=None, env=None, blockers=UNSET, **fields):
+        """Insert one step-4 hold row with I-3 attested owner_seat/created_by and R6 (b) sealed checks."""
+        data, prog, release_kind, blocker_list, at = self._prepare_create_hold(row, fields, blockers, now)
+        with self.store.write("alloc") as tx:
+            return self._create_hold_in_tx(
+                tx, data, prog, release_kind, blocker_list, at=at, caller=caller, env=env,
+            )
+
+    def set_hold(self, *, hold_id, row=None, expected_version=UNSET, now=None,
+                 caller=None, env=None, blockers=UNSET, **fields):
+        """Version-CAS update of one hold row with I-3 attestation and R6 (b) sealed checks."""
+        key, data, new_blockers, at = self._prepare_set_hold(hold_id, row, fields, blockers, now)
+        with self.store.write("alloc") as tx:
+            return self._set_hold_in_tx(
+                tx, key, data, new_blockers, expected_version=expected_version, at=at, caller=caller, env=env,
+            )
 
     def lift_hold(self, *, hold_id, reason: str = "", now=None, expected_version=UNSET, caller=None, env=None):
         """Release one hold by hand under I-3 attestation; → the stored row mapping."""
         at = _at(now)
         with self.store.write("alloc") as tx:
-            row = tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (hold_id,)).fetchone()
-            prog = None
-            if row is not None:
-                prog = row["program"]
-                if prog is None:
-                    qrow = tx.execute("SELECT program FROM alloc_queue WHERE queue_key=?", (row["queue_key"],)).fetchone()
-                    if qrow is not None:
-                        prog = qrow["program"]
-            allowed = ("role:primary", "role:allocator", f"program:{prog}") if prog else ("role:primary", "role:allocator")
-            actor_sid, _seat = _authorize_alloc_act(tx, allowed_seats=allowed, caller=caller, env=env)
-            if row is None:
-                raise ConflictError("unknown_hold")
-            if expected_version is not UNSET and row["version"] != expected_version:
-                raise ConflictError("stale_hold_version")
-            tx.execute(
-                "UPDATE alloc_holds SET state='lifted', released_at=?, released_by=?, reason_text=?, "
-                "version=version+1, updated_at=?, updated_by=? WHERE hold_id=?",
-                (at, actor_sid, reason or row["reason_text"], at, actor_sid, hold_id),
+            return self._lift_hold_in_tx(
+                tx, hold_id=hold_id, reason=reason, expected_version=expected_version, at=at, caller=caller, env=env,
             )
-            return _row_dict(tx.execute("SELECT * FROM alloc_holds WHERE hold_id=?", (hold_id,)).fetchone())
 
     def create_spike(self, *, row=None, now=None, programs=(), families=(), caller=None, env=None, **fields):
         """Insert one step-4 spike with its explicit programs/families under I-3 attestation."""

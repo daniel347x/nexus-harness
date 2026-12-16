@@ -265,3 +265,235 @@ def test_r12_deleted_overlay_helpers_and_prewrite_queue_flag_validation():
     ):
         with pytest.raises(ValueError, match=flag_name):
             queue.validate_queue_args(ap.parse_args(bad_argv))
+
+
+def test_bare_sealed_release_rejected_preserving_note_and_manual_hold(mirror, capsys):
+    """WO-8 (a): set P --note NEW --release sealed refuses before any write, preserving note and active manual hold."""
+    seed(P, note="original")
+    assert run("hold", P, "--why", "manual pause", "--release", "manual") == 0
+    capsys.readouterr()
+    before_hold = rows("alloc_holds", "WHERE program=? AND state='active'", (P,))[0]
+    mirror.notes.clear()
+
+    with pytest.raises(ValueError, match="blocker"):
+        queue._release_parts("sealed", before_hold)
+    with pytest.raises(ValueError, match="blocker"):
+        queue._validate_release_changes(before_hold, {"release": "sealed"}, key_id=P)
+
+    rc = run("set", P, "--note", "NEW", "--release", "sealed")
+    assert rc == 2
+    assert "blocker" in capsys.readouterr().err
+    assert mirror.notes == []
+
+    after_q = rows("alloc_queue", "WHERE program=?", (P,))[0]
+    after_holds = rows("alloc_holds", "WHERE program=?", (P,))
+    assert after_q["note"] == "original"
+    assert len(after_holds) == 1
+    assert after_holds[0]["hold_id"] == before_hold["hold_id"]
+    assert after_holds[0]["state"] == "active"
+    assert after_holds[0]["release_kind"] == "manual"
+    assert after_holds[0]["version"] == before_hold["version"]
+
+
+def test_concurrent_blocker_seal_rolls_back_note_and_old_hold_lift(mirror, monkeypatch, capsys):
+    """WO-8 (b): replacement hold whose blocker seals concurrently rolls back BOTH note edit and old-hold lift."""
+    seed(P, SECOND, THIRD, note="before")
+    assert run("hold", P, "--why", "manual pause", "--release", "manual") == 0
+    capsys.readouterr()
+    before_hold = rows("alloc_holds", "WHERE program=? AND state='active'", (P,))[0]
+
+    # Interleave a concurrent seal of SECOND right after pre-read and right before apply_queue_edit opens its tx.
+    orig_apply = Allocator.apply_queue_edit
+    sealed_once = {"done": False}
+
+    def _seal_blocker_then_apply(self, *args, **kwargs):
+        if not sealed_once["done"]:
+            sealed_once["done"] = True
+            with self.store.write("state") as tx:
+                tx.execute("UPDATE programs SET lifecycle='sealed' WHERE id=?", (SECOND,))
+        return orig_apply(self, *args, **kwargs)
+
+    monkeypatch.setattr(Allocator, "apply_queue_edit", _seal_blocker_then_apply)
+    mirror.notes.clear()
+
+    rc = run("set", P, "--note", "NEW", "--release", f"sealed {SECOND}")
+    assert rc == 2
+    assert "all_blockers_already_sealed" in capsys.readouterr().err
+    assert mirror.notes == []
+
+    # Both the note edit and the old-hold lift must be completely rolled back.
+    after_q = rows("alloc_queue", "WHERE program=?", (P,))[0]
+    after_holds = rows("alloc_holds", "WHERE program=?", (P,))
+    assert after_q["note"] == "before"
+    assert len(after_holds) == 1
+    assert after_holds[0]["hold_id"] == before_hold["hold_id"]
+    assert after_holds[0]["state"] == "active"
+    assert after_holds[0]["release_kind"] == "manual"
+    assert after_holds[0]["version"] == before_hold["version"]
+
+    # Replacement against an open blocker (THIRD) succeeds atomically even within the same second.
+    monkeypatch.setattr(Allocator, "apply_queue_edit", orig_apply)
+    assert run("set", P, "--note", "UPDATED", "--release", f"sealed {THIRD}") == 0
+    capsys.readouterr()
+    final_q = rows("alloc_queue", "WHERE program=?", (P,))[0]
+    final_holds = rows("alloc_holds", "WHERE program=? ORDER BY held_at, hold_id", (P,))
+    assert final_q["note"] == "UPDATED"
+    assert len(final_holds) == 2
+    by_state = {h["state"]: h for h in final_holds}
+    assert by_state["lifted"]["hold_id"] == before_hold["hold_id"]
+    assert by_state["active"]["release_kind"] == "sealed"
+    blockers = rows("alloc_hold_blockers", "WHERE hold_id=?", (by_state["active"]["hold_id"],))
+    assert [b["blocker_program"] for b in blockers] == [THIRD]
+
+
+def test_reorder_refusal_on_peer_i3_fence_writes_zero_partial_sort_orders(mirror, monkeypatch, capsys):
+    """WO-8 (c): move/reorder refusing on another program's I-3 fence rolls back ALL sort_order changes."""
+    seed(P, SECOND, THIRD)
+    before = [
+        (r["queue_key"], r["sort_order"], r["version"])
+        for r in rows("alloc_queue", "ORDER BY sort_order, queue_key")
+    ]
+    assert [(k, s) for k, s, _ in before] == [(P, 0), (SECOND, 1), (THIRD, 2)]
+
+    # ses_cond_p holds program:P only — NOT role:primary, role:allocator, or program:SECOND/THIRD.
+    monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_cond_p")
+    mirror.notes.clear()
+
+    rc = run("move", P, "--after", THIRD)
+    assert rc == 5
+    assert "no_authority" in capsys.readouterr().err
+    assert mirror.notes == []
+
+    after = [
+        (r["queue_key"], r["sort_order"], r["version"])
+        for r in rows("alloc_queue", "ORDER BY sort_order, queue_key")
+    ]
+    assert after == before
+
+
+def test_r15_cli_set_display_clear_and_reject_invalid_values(mirror, capsys):
+    """WO-10: add/set/show support --lines-fixed, --demand-lines, --share, --clear-*, and reject invalid inputs."""
+    # Add with all three R15 commitments; unlined and audit_final stay NULL.
+    assert run(
+        "add", "[ap:NEWONE]",
+        "--class", "important",
+        "--care", "flexible",
+        "--lines-fixed", "2",
+        "--demand-lines", "4",
+        "--share", "0.5",
+    ) == 0
+    capsys.readouterr()
+
+    saved = rows("alloc_queue", "WHERE program=?", ("[ap:NEWONE]",))[0]
+    assert saved["lines_fixed"] == 2
+    assert saved["demand_lines"] == 4
+    assert saved["share"] == 0.5
+    assert saved["unlined"] is None
+    assert saved["audit_final"] is None
+
+    # One-line show displays declared commitments.
+    assert run("show") == 0
+    summary = capsys.readouterr().out
+    assert "fixed=2" in summary and "demand=4" in summary and "share=0.5" in summary
+
+    # Per-program show displays declared R15 commitments and honest not recorded for omitted NULL flags.
+    assert run("show", "[ap:NEWONE]") == 0
+    one = capsys.readouterr().out
+    assert "lines_fixed: 2" in one
+    assert "demand_lines: 4" in one
+    assert "share: 0.5" in one
+    assert "unlined: not recorded" in one
+    assert "audit_final: not recorded" in one
+
+    # Zero values (0 for lines_fixed/demand_lines, 1.0 for share) are preserved honestly, never treated as NULL.
+    assert run("set", "[ap:NEWONE]", "--lines-fixed", "0", "--demand-lines", "0", "--share", "1.0") == 0
+    capsys.readouterr()
+    zeroed = rows("alloc_queue", "WHERE program=?", ("[ap:NEWONE]",))[0]
+    assert zeroed["lines_fixed"] == 0
+    assert zeroed["demand_lines"] == 0
+    assert zeroed["share"] == 1.0
+
+    # Clear all three back to NULL via --clear-*.
+    assert run(
+        "set", "[ap:NEWONE]",
+        "--clear-lines-fixed",
+        "--clear-demand-lines",
+        "--clear-share",
+    ) == 0
+    capsys.readouterr()
+    cleared = rows("alloc_queue", "WHERE program=?", ("[ap:NEWONE]",))[0]
+    assert cleared["lines_fixed"] is None
+    assert cleared["demand_lines"] is None
+    assert cleared["share"] is None
+
+    assert run("show", "[ap:NEWONE]") == 0
+    one_cleared = capsys.readouterr().out
+    assert "lines_fixed: not recorded" in one_cleared
+    assert "demand_lines: not recorded" in one_cleared
+    assert "share: not recorded" in one_cleared
+
+    assert run("show", "--verbose") == 0
+    verbose_cleared = capsys.readouterr().out
+    assert "lines_fixed: not recorded" in verbose_cleared
+    assert "demand_lines: not recorded" in verbose_cleared
+    assert "share: not recorded" in verbose_cleared
+
+    assert run("show", "[ap:NEWONE]", "--json") == 0
+    js = json.loads(capsys.readouterr().out)
+    assert js["entries"][0]["lines_fixed"] is None
+    assert js["entries"][0]["demand_lines"] is None
+    assert js["entries"][0]["share"] is None
+
+    # Contradictory set + clear flags refuse cleanly with exit 2 and zero writes.
+    for contradictory in (
+        ["set", "[ap:NEWONE]", "--lines-fixed", "2", "--clear-lines-fixed"],
+        ["set", "[ap:NEWONE]", "--demand-lines", "2", "--clear-demand-lines"],
+        ["set", "[ap:NEWONE]", "--share", "0.5", "--clear-share"],
+        ["add", "[ap:BAD001]", "--class", "important", "--care", "strict", "--lines-fixed", "1", "--clear-lines-fixed"],
+    ):
+        rc = run(*contradictory)
+        assert rc == 2
+        capsys.readouterr()
+
+    # Out-of-domain CLI values refuse cleanly with exit 2 and leave row untouched.
+    for invalid_argv in (
+        ["set", "[ap:NEWONE]", "--lines-fixed", "-1"],
+        ["set", "[ap:NEWONE]", "--lines-fixed", "1.5"],
+        ["set", "[ap:NEWONE]", "--lines-fixed", "abc"],
+        ["set", "[ap:NEWONE]", "--demand-lines", "-1"],
+        ["set", "[ap:NEWONE]", "--demand-lines", "2.5"],
+        ["set", "[ap:NEWONE]", "--demand-lines", "abc"],
+        ["set", "[ap:NEWONE]", "--share", "0"],
+        ["set", "[ap:NEWONE]", "--share", "-0.25"],
+        ["set", "[ap:NEWONE]", "--share", "1.5"],
+        ["set", "[ap:NEWONE]", "--share", "nan"],
+        ["set", "[ap:NEWONE]", "--share", "inf"],
+        ["set", "[ap:NEWONE]", "--share", "abc"],
+    ):
+        rc = run(*invalid_argv)
+        assert rc == 2, f"expected exit 2 for {invalid_argv}"
+        capsys.readouterr()
+
+    still_null = rows("alloc_queue", "WHERE program=?", ("[ap:NEWONE]",))[0]
+    assert (still_null["lines_fixed"], still_null["demand_lines"], still_null["share"]) == (None, None, None)
+
+    # _queue_updates validates booleans/non-finite values and preserves explicit None clears.
+    assert queue._queue_updates({"lines_fixed": None, "demand_lines": None, "share": None}) == {
+        "lines_fixed": None,
+        "demand_lines": None,
+        "share": None,
+    }
+    for bad_map in (
+        {"lines_fixed": True},
+        {"demand_lines": False},
+        {"demand_lines": -1},
+        {"demand_lines": 1.5},
+        {"share": True},
+        {"share": 0},
+        {"share": -0.5},
+        {"share": 1.01},
+        {"share": float("nan")},
+        {"share": float("inf")},
+    ):
+        with pytest.raises(ValueError):
+            queue._queue_updates(bad_map)

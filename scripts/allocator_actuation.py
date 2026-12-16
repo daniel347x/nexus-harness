@@ -34,6 +34,12 @@ def _lines(value) -> int:
     return value
 
 
+def _seat_lines(value) -> int:
+    if type(value) is not int or value < 1:
+        raise ValueError("seat lines (slot_count) must be an integer >= 1")
+    return value
+
+
 def _change(program, decision) -> dict:
     """The normalized change dictionary shared by format_steer and send_steer."""
     if not isinstance(decision, Mapping):
@@ -63,15 +69,24 @@ def _change(program, decision) -> dict:
         change["held_by_dan"] = True
     if decision.get("detail"):
         change["why"] += "; " + str(decision["detail"]).strip()
-    for role, choices in (decision.get("seats") or {}).items():
-        choices = choices if isinstance(choices, list) else [choices]
-        change.setdefault("seats", {})[role] = [
-            {
-                "agent": choice.get("agent") or choice["seat"],
-                **({"lines": _lines(choice["lines"])} if "lines" in choice else {}),
-            }
-            for choice in choices
-        ]
+    if "seats" in decision and decision["seats"] is not None:
+        raw_seats = decision["seats"]
+        if not isinstance(raw_seats, Mapping):
+            raise ValueError("seats must be a JSON object")
+        change["seats"] = {}
+        for role, choices in raw_seats.items():
+            choices = choices if isinstance(choices, list) else [choices]
+            normalized_choices = []
+            for choice in choices:
+                if not isinstance(choice, Mapping):
+                    raise ValueError(f"seat entry for {role!r} must be a JSON object")
+                normalized_choices.append(
+                    {
+                        "agent": choice.get("agent") or choice["seat"],
+                        **({"lines": _seat_lines(choice["lines"])} if "lines" in choice else {}),
+                    }
+                )
+            change["seats"][role] = normalized_choices
     audit = decision.get("audit_level")
     if audit:
         if audit not in ("thorough", "standard", "light"):
@@ -112,12 +127,13 @@ def _directive_seats(change) -> tuple:
         for row in rows:
             if not isinstance(row, dict) or not row.get("agent"):
                 continue
+            slot_count = _seat_lines(row["lines"]) if "lines" in row else 1
             seats.append(
                 DirectiveSeat(
                     role_or_ladder=str(roles),
                     rank_order=rank,
                     agent=str(row["agent"]),
-                    slot_count=int(row.get("lines") or 1),
+                    slot_count=slot_count,
                 )
             )
             rank += 1
@@ -145,7 +161,7 @@ def _directive_from_change(handle: str, change: dict, seats: tuple):
         lines_held_by_dan=1 if change.get("held_by_dan") else 0,
         has_audit_level=1 if change.get("audit_level") else 0,
         audit_level=change.get("audit_level"),
-        has_seats=1 if seats else 0,
+        has_seats=1 if ("seats" in change or seats) else 0,
         has_closed_families=1 if "closed_families" in change else 0,
         closed_families=change.get("closed_families"),
         has_wait=1 if change.get("until") else 0,
@@ -161,7 +177,7 @@ def _directive_from_change(handle: str, change: dict, seats: tuple):
 #   id=allocator-actuation@format_steer,
 #   slice_labels=opc-allocator,
 #   kind=ast,
-#   comment=Formats a steer decision (run/start/resume/throttle/hold/pause/stop/halt) into one-way display prose via engine.alloc.render.compose_steer from declared fields only (no test banner, no retired look fields); never sends.,
+#   comment=Formats a steer decision (run/start/resume/throttle/hold/pause/stop/halt) into one-way display prose via engine.alloc.render.compose_steer from declared fields only (rejecting seat lines < 1 without coercion, preserving explicit seats={} presence, no test banner, no retired look fields); never sends.,
 # ]
 def format_steer(program, decision) -> str:
     """Render one steer decision through ``engine.alloc.render.compose_steer``."""
@@ -178,7 +194,7 @@ def format_steer(program, decision) -> str:
 #   id=allocator-actuation@send_steer,
 #   slice_labels=opc-allocator,opc-addressing,
 #   kind=ast,
-#   comment=Commits one allocator steer directive (run|pause|stop|halt), policy row, and core I-5 Mail steer in one Allocator.commit_directive_and_notify ('alloc', 'state') transaction requiring explicit expected_version CAS and I-3 caller attestation; drops test mode, copied delivery fields, and actor defaults, and preserves omitted message_body as has_message_body=0.,
+#   comment=Commits one allocator steer directive (run|pause|stop|halt), policy row, and core I-5 Mail steer in one Allocator.commit_directive_and_notify ('alloc', 'state') transaction requiring explicit expected_version CAS and I-3 caller attestation; rejects seat lines < 1 (zero silent coercion to 1), preserves explicit seats={} as has_seats=1 clearing role_seats while omitted seats sets has_seats=0, drops test mode/copied delivery fields/actor defaults, and preserves omitted message_body as has_message_body=0.,
 # ]
 def send_steer(
     program,

@@ -543,5 +543,68 @@ def test_no_ddl_defaults():
 
         assert not ddl_defaults, f"Kept alloc_* tables still declare DDL DEFAULT clauses: {ddl_defaults}"
         assert not source_columns, f"Inert source columns still present: {source_columns}"
+
+        # WO-4: unlined and audit_final are nullable in step-4 alloc_queue DDL.
+        q_info = {col["name"]: col for col in store.read("PRAGMA table_info(alloc_queue)")}
+        assert q_info["unlined"]["notnull"] == 0
+        assert q_info["audit_final"]["notnull"] == 0
     finally:
         store.close()
+
+
+def test_omitted_audit_final_and_unlined_stay_null_and_render_not_recorded(capsys):
+    """WO-4: adding a queue row with only --class and --care leaves audit_final/unlined NULL and renders not recorded."""
+    from engine.alloc.models import QueueEntry
+    from engine.alloc.render import queue_snapshot, render_queue_mirror
+
+    # Dataclass defaults are None (not 0).
+    entry_obj = QueueEntry(queue_key="[ap:NUL001]", queue_class="important", care="flexible", state="active")
+    assert entry_obj.unlined is None
+    assert entry_obj.audit_final is None
+
+    # CLI add with only --class and --care stores NULL in SQLite and Room.
+    rc = oc_allocator_queue.main(["add", "[ap:NUL001]", "--class", "important", "--care", "flexible"])
+    assert rc == 0
+    capsys.readouterr()
+
+    rows = _queue_rows_in_default_store()
+    row = next(r for r in rows if r["program"] == "[ap:NUL001]")
+    assert row["unlined"] is None
+    assert row["audit_final"] is None
+
+    # Explicit 0/1 values still persist as 0/1.
+    store = Store.open()
+    try:
+        alloc = Allocator(store)
+        alloc.create_queue_entry(
+            row={
+                "queue_key": "[ap:EXP001]",
+                "program": "[ap:EXP001]",
+                "class": "critical",
+                "care": "strict",
+                "unlined": 0,
+                "audit_final": 1,
+            }
+        )
+        room = Room.over(store)
+        room_items = {item["program"]: item for item in room.allocator_queue()["items"]}
+        assert room_items["[ap:NUL001]"]["unlined"] is None
+        assert room_items["[ap:NUL001]"]["audit_final"] is None
+        assert room_items["[ap:EXP001]"]["unlined"] == 0
+        assert room_items["[ap:EXP001]"]["audit_final"] == 1
+
+        mirror_yaml = render_queue_mirror(queue_snapshot(room))
+        nul_block = mirror_yaml.split('program: "[ap:NUL001]"')[1].split("  - program:")[0]
+        exp_block = mirror_yaml.split('program: "[ap:EXP001]"')[1].split("  - program:")[0]
+        assert "unlined: not recorded" in nul_block
+        assert "audit_final: not recorded" in nul_block
+        assert "unlined: false" in exp_block
+        assert "audit_final: true" in exp_block
+    finally:
+        store.close()
+
+    # oc_allocator_queue show --verbose displays NULL honestly as not recorded.
+    assert oc_allocator_queue.main(["show", "--verbose"]) == 0
+    verbose_out = capsys.readouterr().out
+    assert "unlined: not recorded" in verbose_out
+    assert "audit_final: not recorded" in verbose_out
