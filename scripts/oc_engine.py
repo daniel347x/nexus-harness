@@ -1275,30 +1275,6 @@ def daily_brief(run: str, folder: Path, now: float, booted: float | None) -> str
     )
 
 
-def _stop_session_engine(row: Mapping[str, Any]) -> dict[str, Any]:
-    """Stop the underlying engine for a session after `sessions.request_close` committed (outside SQLite tx)."""
-    engine = row.get("engine")
-    sid = str(row["id"])
-    if engine == "opencode":
-        import oc_client
-
-        oc_client.oc_interrupt(sid)
-        return {"ok": True, "engine": "opencode", "action": "interrupt"}
-    from claude_headless.client import Client
-
-    client = Client()
-    if engine == "claude":
-        return client.call("stop", execution_id=sid)
-    if engine == "antigravity":
-        return client.call("antigravity", operation="stop", execution_id=sid)
-    return {"ok": False, "engine": engine, "error": "unknown_engine"}
-
-
-def _stop_daily_session_engine(row: Mapping[str, Any]) -> dict[str, Any]:
-    """Stop the underlying engine for a daily session after `sessions.request_close` committed."""
-    return _stop_session_engine(row)
-
-
 def _default_start_daily_seat(
     *,
     store: Any,
@@ -1373,7 +1349,7 @@ def _default_start_daily_seat(
 #   id=oc-engine@daily,
 #   slice_labels=opc-engine,opc-addressing,opc-engine-check,
 #   kind=ast,
-#   comment=oc.sh engine daily (U4-P10 duty 4, Design §5.1 act 5): without --direct delegates to systemctl start oc-engine-daily.service so the unit attests job:oc-engine-daily; --direct reads open daily sessions solely via Room.open_sessions(live=False) for Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW]) via sessions.request_close + primary notice, delegates daily concurrency admission strictly to core I-16 sessions.start (zero private sessions SQL scan), and starts one session with parent=NULL and brief ending in stop --close.,
+#   comment=oc.sh engine daily (U4-P10 duty 4, Design §5.1 act 5): without --direct delegates to systemctl start oc-engine-daily.service so the unit attests job:oc-engine-daily; --direct reads open daily sessions solely via Room.open_sessions(live=False) for Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW]) via sessions.request_close (reading generation in-tx via Room.session, guarding changed, delegating engine stop outside SQLite tx to shared oc_seat._stop_session_engine, and sending committed-fact primary notice), delegates daily concurrency admission strictly to core I-16 sessions.start (zero private sessions SQL scan), and starts one session with parent=NULL and brief ending in stop --close.,
 # ]
 def daily(
     now: float | None = None,
@@ -1423,7 +1399,6 @@ def daily(
     from engine.state import StateRefused, close_write_modules, sessions as state_sessions
     from engine.store import Store
 
-    engine_closer = _stop_daily_session_engine if close_engine is None else close_engine
     eff_env = os.environ if env is None else env
 
     owned = store is None
@@ -1465,23 +1440,69 @@ def daily(
             age_s = ts - started_at
             if age_s >= DAILY_CUTOFF_S:
                 # Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW], D4-6): close via attested job:oc-engine-daily.
+                close_engine_name = row.get("engine")
+                close_generation: int | None = None
                 with target_store.write(close_write_modules()) as tx:
-                    state_sessions.request_close(
+                    res = state_sessions.request_close(
                         tx,
                         session=sid,
                         attested_actor=True,
                         env=eff_env,
                         now=ts,
                     )
-                stop_res = engine_closer(row)
+                    if res.get("changed"):
+                        sess_ans = room.session(sid, tx=tx, live=False)
+                        if (
+                            not isinstance(sess_ans, Mapping)
+                            or sess_ans.get("ok") is not True
+                            or not isinstance(sess_ans.get("data"), Mapping)
+                        ):
+                            err_info = sess_ans.get("error") if isinstance(sess_ans, Mapping) else {}
+                            raise RuntimeError(
+                                f"Room.session({sid!r}, live=False) failed after request_close: "
+                                f"{(err_info or {}).get('code')}: {(err_info or {}).get('message')}"
+                            )
+                        sess_data = sess_ans["data"]
+                        close_engine_name = sess_data.get("engine")
+                        close_generation = sess_data.get("generation")
+                if not res.get("changed"):
+                    continue
+
+                close_ts = res.get("close_requested_at")
+                stop_ok = False
+                stop_result: Any = None
+                stop_error: str | None = None
+                try:
+                    if close_engine is None:
+                        import oc_seat
+
+                        oc_seat._stop_session_engine(close_engine_name, sid, close_generation)
+                        stop_ok = True
+                        stop_result = {"ok": True, "engine": close_engine_name, "generation": close_generation}
+                    else:
+                        stop_row = {**row, "engine": close_engine_name, "generation": close_generation}
+                        stop_result = close_engine(stop_row)
+                        if isinstance(stop_result, Mapping):
+                            stop_ok = bool(stop_result.get("ok", True))
+                            if not stop_ok:
+                                stop_error = str(
+                                    stop_result.get("error") or stop_result.get("detail") or "engine_stop_failed"
+                                )
+                        else:
+                            stop_ok = True
+                except Exception as err:  # noqa: BLE001 — close already committed; report exact stop error in primary notice
+                    stop_ok = False
+                    stop_error = f"{type(err).__name__}: {err}"
+
+                stop_summary = "stopped" if stop_ok else f"stop_failed ({stop_error})"
                 notice_row, _created = Mail(target_store, clock=lambda: ts).send(
                     kind="notice",
                     to="role:primary",
                     key=f"daily-cutoff:{sid}",
                     body=(
-                        f"oc-engine-daily one-hour cutoff ([ap:MGS0KW]): closed daily session {sid} "
-                        f"after {int(age_s)}s (started_by_job='job:oc-engine-daily'); "
-                        "run marked timed out and will be redone cleanly with no data loss."
+                        f"oc-engine-daily one-hour cutoff ([ap:MGS0KW]): committed close for daily session {sid} "
+                        f"after {int(age_s)}s (started_by_job='job:oc-engine-daily', close_requested_at={close_ts}); "
+                        f"engine_stop={stop_summary}."
                     ),
                     delivery="steer",
                     wake="now",
@@ -1494,8 +1515,11 @@ def daily(
                     {
                         "session": sid,
                         "age_s": age_s,
+                        "close_requested_at": close_ts,
                         "notice_id": int(notice_row["id"]),
-                        "stop_result": stop_res,
+                        "stop_ok": stop_ok,
+                        "stop_result": stop_result,
+                        "stop_error": stop_error,
                     }
                 )
 
@@ -1546,7 +1570,7 @@ def daily(
 #   id=oc-engine@seat_cutoff,
 #   slice_labels=opc-engine,opc-mail,
 #   kind=ast,
-#   comment=Strictly candidate-only SW-1 cutoff client (job:oc-seat-cutoff, packet-sw1-b [ap:WM6J6C], Design §5.1 act 6b): enumerates Cohort A standing seats via Room.seat and Cohort B desk-run rows via Room.open_sessions(role='desk-run', live=False), delegates sole cutoff evaluation to core sessions.request_close(..., attested_actor=True, seat_cutoff=True) over close_write_modules(), stops the engine outside SQLite tx on commit, and sends ONE keyed seat-cutoff:<S> notice to role:primary.,
+#   comment=Strictly candidate-only SW-1 cutoff client (job:oc-seat-cutoff, packet-sw1-b [ap:WM6J6C], Design §5.1 act 6b): enumerates Cohort A standing seats via Room.seat and Cohort B desk-run rows via Room.open_sessions(role='desk-run', live=False), delegates sole cutoff evaluation to core sessions.request_close(..., attested_actor=True, seat_cutoff=True) over close_write_modules() while reading generation in-tx via Room.session, stops the engine outside SQLite tx via shared oc_seat._stop_session_engine, and sends ONE keyed seat-cutoff:<S> notice to role:primary.,
 # ]
 def seat_cutoff(
     store: Any,
@@ -1562,7 +1586,6 @@ def seat_cutoff(
     from engine.store import StoreError
 
     eff_env = os.environ if env is None else env
-    engine_stopper = _stop_session_engine if stop_engine is None else stop_engine
     ts = float(clock())
     room = Room.over(store)
 
@@ -1633,6 +1656,8 @@ def seat_cutoff(
     # Step (1)-(3): delegate evaluation strictly to core sessions.request_close (sole evaluator).
     for cand in candidates:
         sid = cand["id"]
+        close_engine_name = cand.get("engine")
+        close_generation: int | None = None
         try:
             write_mods = close_write_modules()
             with store.write(write_mods) as tx:
@@ -1644,6 +1669,21 @@ def seat_cutoff(
                     env=eff_env,
                     now=ts,
                 )
+                if res.get("changed"):
+                    sess_ans = room.session(sid, tx=tx, live=False)
+                    if (
+                        not isinstance(sess_ans, Mapping)
+                        or sess_ans.get("ok") is not True
+                        or not isinstance(sess_ans.get("data"), Mapping)
+                    ):
+                        err_info = sess_ans.get("error") if isinstance(sess_ans, Mapping) else {}
+                        raise RuntimeError(
+                            f"Room.session({sid!r}, live=False) failed after request_close: "
+                            f"{(err_info or {}).get('code')}: {(err_info or {}).get('message')}"
+                        )
+                    sess_data = sess_ans["data"]
+                    close_engine_name = sess_data.get("engine")
+                    close_generation = sess_data.get("generation")
         except StateRefused as err:
             if err.code in SEAT_CUTOFF_SKIPPABLE_CODES:
                 skipped.append(
@@ -1695,13 +1735,21 @@ def seat_cutoff(
         stop_result: Any = None
         stop_error: str | None = None
         try:
-            stop_result = engine_stopper(cand)
-            if isinstance(stop_result, Mapping):
-                stop_ok = bool(stop_result.get("ok", True))
-                if not stop_ok:
-                    stop_error = str(stop_result.get("error") or stop_result.get("detail") or "engine_stop_failed")
-            else:
+            if stop_engine is None:
+                import oc_seat
+
+                oc_seat._stop_session_engine(close_engine_name, sid, close_generation)
                 stop_ok = True
+                stop_result = {"ok": True, "engine": close_engine_name, "generation": close_generation}
+            else:
+                stop_row = {**cand, "engine": close_engine_name, "generation": close_generation}
+                stop_result = stop_engine(stop_row)
+                if isinstance(stop_result, Mapping):
+                    stop_ok = bool(stop_result.get("ok", True))
+                    if not stop_ok:
+                        stop_error = str(stop_result.get("error") or stop_result.get("detail") or "engine_stop_failed")
+                else:
+                    stop_ok = True
         except Exception as err:  # noqa: BLE001 — close already committed; report exact stop error in primary notice
             stop_ok = False
             stop_error = f"{type(err).__name__}: {err}"

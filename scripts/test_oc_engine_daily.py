@@ -34,6 +34,7 @@ def _seed_daily_session(
     pid: int | None = 7001,
     pid_start: int | None = 1111,
     boot_id: str | None = "boot-1",
+    generation: int | None = 1,
 ) -> None:
     tx.execute(
         """INSERT INTO sessions (
@@ -49,7 +50,7 @@ def _seed_daily_session(
         ) VALUES (
             ?, ?, NULL, NULL, NULL, 'worker',
             'anthropic/claude-opus-5-5', 'anthropic/claude-opus-5-5', NULL, NULL,
-            1, ?, ?, ?, NULL, NULL, NULL,
+            ?, ?, ?, ?, NULL, NULL, NULL,
             NULL, NULL, 0, NULL,
             0, NULL, NULL,
             NULL, NULL, NULL,
@@ -57,7 +58,7 @@ def _seed_daily_session(
             NULL, 'freestanding', NULL, NULL, NULL,
             NULL, 1, NULL, NULL, NULL
         )""",
-        (sid, engine, pid, pid_start, boot_id, started_at, close_requested_at),
+        (sid, engine, generation, pid, pid_start, boot_id, started_at, close_requested_at),
     )
 
 
@@ -452,5 +453,110 @@ def test_daily_session_one_hour_cutoff_closes_via_started_by_job_notifies_primar
         assert notices[0]["sender"] == "job:oc-engine-daily"
         assert notices[0]["to"] == "role:primary"
         assert notices[0]["kind"] == "notice"
+    finally:
+        store.close()
+
+
+def test_daily_default_cutoff_delegates_to_shared_oc_seat_stop_checks_changed_and_honest_notice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO 8 (F7): default daily cutoff reads generation in-tx, delegates to oc_seat._stop_session_engine,
+    guards request_close['changed'], catches stop errors without dropping notice, and states committed facts only."""
+    import oc_backend
+    from engine.room import Room
+    from engine.state import sessions as state_sessions
+
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_daily_session(tx, "cc-daily-g4", engine="claude", started_at=1000.0, generation=4)
+            _seed_daily_session(tx, "agy-daily-fail", engine="antigravity", started_at=1001.0, generation=2)
+
+        monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-engine-daily"))
+
+        room_session_calls: list[tuple[str, bool, bool]] = []
+        orig_room_session = Room.session
+
+        def _spy_room_session(self: Any, session_id: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:
+            room_session_calls.append((session_id, tx is not None, live))
+            return orig_room_session(self, session_id, tx=tx, live=live)
+
+        monkeypatch.setattr(Room, "session", _spy_room_session)
+
+        host_calls: list[tuple[str, dict[str, Any], bool]] = []
+
+        class _FakeHost:
+            def call(self, verb: str, **params: Any) -> dict[str, Any]:
+                host_calls.append((verb, dict(params), store._tx is None))
+                if params.get("session_id") == "agy-daily-fail":
+                    raise RuntimeError("host down")
+                return {"ok": True}
+
+        monkeypatch.setattr(oc_backend, "connect", lambda **_kw: _FakeHost())
+
+        # Default production seam: close_engine=None!
+        res = oc_engine.daily(
+            now=1000.0 + 3600.0 + 5.0,
+            direct=True,
+            store=store,
+            start_seat=lambda **_kw: {"session": "cc-daily-next", "message_id": 101},
+            run_root=tmp_path / "daily",
+            env={},
+        )
+        assert res["state"] == "started"
+        assert len(res["cutoffs"]) == 2
+
+        by_sid = {c["session"]: c for c in res["cutoffs"]}
+        assert by_sid["cc-daily-g4"]["stop_ok"] is True
+        assert by_sid["agy-daily-fail"]["stop_ok"] is False
+        assert "host down" in (by_sid["agy-daily-fail"]["stop_error"] or "")
+
+        # Generation read in-tx via Room.session(..., tx=tx, live=False).
+        assert ("cc-daily-g4", True, False) in room_session_calls
+        assert ("agy-daily-fail", True, False) in room_session_calls
+
+        # Shared oc_seat._stop_session_engine called exact host IPC verbs with generation outside SQLite tx.
+        assert ("close_session", {"session_id": "cc-daily-g4", "generation": 4}, True) in host_calls
+        assert (
+            "antigravity",
+            {"operation": "close", "session_id": "agy-daily-fail", "generation": 2},
+            True,
+        ) in host_calls
+
+        # Both cutoff notices committed with truthful facts only (zero false "marked timed out" claim).
+        n_ok = store.read("SELECT body FROM messages WHERE key = 'daily-cutoff:cc-daily-g4'")[0]["body"]
+        assert "committed close for daily session cc-daily-g4" in n_ok
+        assert "close_requested_at=" in n_ok
+        assert "engine_stop=stopped" in n_ok
+        assert "marked timed out" not in n_ok
+
+        n_fail = store.read("SELECT body FROM messages WHERE key = 'daily-cutoff:agy-daily-fail'")[0]["body"]
+        assert "committed close for daily session agy-daily-fail" in n_fail
+        assert "engine_stop=stop_failed" in n_fail and "host down" in n_fail
+        assert "marked timed out" not in n_fail
+
+        # changed=False guard: if another actor already closed the row concurrently, daily skips stop & notice.
+        with store.write("state") as tx:
+            _seed_daily_session(tx, "cc-daily-raced", engine="claude", started_at=500.0, generation=7)
+
+        host_calls.clear()
+        monkeypatch.setattr(
+            state_sessions,
+            "request_close",
+            lambda *_a, **_kw: {"session": "cc-daily-raced", "changed": False, "close_requested_at": 4000.0},
+        )
+        res_raced = oc_engine.daily(
+            now=5000.0,
+            direct=True,
+            store=store,
+            start_seat=lambda **_kw: {"session": "cc-daily-after-race", "message_id": 102},
+            run_root=tmp_path / "daily",
+            env={},
+        )
+        assert res_raced["state"] == "started"
+        assert res_raced["cutoffs"] == []
+        assert host_calls == []
+        assert store.read("SELECT id FROM messages WHERE key = 'daily-cutoff:cc-daily-raced'") == []
     finally:
         store.close()
