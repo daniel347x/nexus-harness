@@ -16,7 +16,7 @@ title = "Desk"
 dock = "[ap:S1GYXQ]"
 template = "[ap:DGIFE2]"
 ladder = "desk_dispatcher"
-row = "MGR_TOOL"
+row = "MGR_TOOL.desk"
 recoverable = true
 instructions = "Start every pass with `oc.sh checkin` before any work. Read [ap:9CZAZP], [ap:DGIFE2], and `agents/memory/desk.md`. Dispatch batches via `oc.sh desk run --from-messages ...` and cover only below open items. Never rule directly from `role:desk`."
 

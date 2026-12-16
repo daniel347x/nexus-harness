@@ -76,11 +76,13 @@ def _agent_spec(agent):
     """(provider/model, level) for a host-only native quick alias or a catalog-registered agent; never requires a .md file
     for native."""
     import oc_backend
-    import oc_seat as seat
     native = oc_backend.native_quick_worker(agent)
     if native:
         return f"{native['backend']}/{native['model']}", native.get('effort')
-    return seat.agent_model(agent), seat.agent_variant(agent)
+    spec = agent_catalog.get_agent(agent)
+    if spec is None:
+        return None, None
+    return spec.model, spec.effort
 
 
 # @beacon[

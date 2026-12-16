@@ -122,7 +122,7 @@ def test_passes_over_excluded_and_closed_rungs(tmp_path: Path):
         # glm is excluded by maker family; go is closed by subscription pool; ollama (also DeepSeek!) is admitted.
         choice = posture.choose_seat("helper", "[ap:P00001]", None, None, None, True, room=room)
         assert choice.agent == "quick-ds41ollama-flash"
-        assert choice.model == "ollama-cloud/deepseek-v4.1-flash"
+        assert choice.model == "ollama-cloud/deepseek-v4.1-flash:1214"
         assert choice.variant == "max"
         assert choice.pool == "ollama"
         assert choice.ladder == lid
@@ -328,7 +328,7 @@ def test_openrouter_cash_rung_admitted_and_passed_over_when_refused(tmp_path: Pa
         # 1. Eligible OpenRouter rung is returned with pool="openrouter" for F3 X1 preflight.
         choice = posture.choose_seat("helper", "[ap:P00009]", None, None, None, True, room=room)
         assert choice.agent == "quick-ds41-flash"
-        assert choice.model == "openrouter/deepseek/deepseek-v4.1-flash-1017"
+        assert choice.model == "openrouter/deepseek/deepseek-v4.1-flash-1214"
         assert choice.pool == "openrouter"
         assert choice.ladder == lid
         assert choice.rung == "preferred:0"
@@ -346,7 +346,7 @@ def test_openrouter_cash_rung_admitted_and_passed_over_when_refused(tmp_path: Pa
                 refused=[{
                     "rung": "preferred:0",
                     "agent": "quick-ds41-flash",
-                    "model": "openrouter/deepseek/deepseek-v4.1-flash-1017",
+                    "model": "openrouter/deepseek/deepseek-v4.1-flash-1214",
                     "pool": "openrouter",
                     "reason": refusal_code,
                     "detail": f"F3 X1 refused {refusal_code}",
@@ -401,7 +401,7 @@ def test_explicit_openrouter_cash_admitted_with_openrouter_pool_and_respects_rul
 
         agent_choice = posture.choose_seat("helper", "[ap:P00010]", "quick-ds41-flash", None, None, True, room=room)
         assert agent_choice.agent == "quick-ds41-flash"
-        assert agent_choice.model == "openrouter/deepseek/deepseek-v4.1-flash-1017"
+        assert agent_choice.model == "openrouter/deepseek/deepseek-v4.1-flash-1214"
         assert agent_choice.pool == "openrouter"
 
         # Programless direct explicit cash also passes choose_seat with pool='openrouter'.
@@ -425,17 +425,21 @@ def test_explicit_openrouter_cash_admitted_with_openrouter_pool_and_respects_rul
         assert closed_exc.value.code == "pool_closed"
 
         _seed_program(store, "[ap:P00010B]", excluded_families=["rule:no_chinese"])
-        with pytest.raises(posture.SeatChoiceError) as excl_exc:
-            posture.choose_seat(
-                "helper",
-                "[ap:P00010B]",
-                None,
-                "openrouter/deepseek/deepseek-v4.1-flash-1017",
-                None,
-                True,
-                room=room,
-            )
-        assert excl_exc.value.code == "not_proved"
+        for excluded_or in (
+            "openrouter/deepseek/deepseek-v4.1-flash-1017",
+            "openrouter/deepseek/deepseek-v4.1-flash-1214",
+        ):
+            with pytest.raises(posture.SeatChoiceError) as excl_exc:
+                posture.choose_seat(
+                    "helper",
+                    "[ap:P00010B]",
+                    None,
+                    excluded_or,
+                    None,
+                    True,
+                    room=room,
+                )
+            assert excl_exc.value.code == "not_proved"
     finally:
         store.close()
 
@@ -1486,3 +1490,48 @@ def test_explicit_agent_admitted_directly_when_no_ladder_maps_role(tmp_path: Pat
         assert err_neon.value.code == "neon_forbidden_for_background"
     finally:
         store.close()
+
+
+def test_pooled_model_key_reads_declared_pool_model_strictly_with_no_rsplit():
+    """packet-r7-pool (Option 1A): strict declared (family, pool_model) grouping across pinned 1214/rolling IDs with zero rsplit fallback."""
+    import copy
+
+    catalog = allocator_providers.load_provider_data()
+    expected_agents = [
+        ("quick-ds41go-flash", "opencode-go/deepseek-v4.1-flash", "go"),
+        ("quick-ds41ollama-flash", "ollama-cloud/deepseek-v4.1-flash:1214", "ollama"),
+        ("quick-ds41cmdcode-flash", "commandcode/deepseek/deepseek-v4.1-flash", "cmdcode"),
+        ("quick-ds41opendesign-flash", "opendesign/deepseek-v4.1-flash-1214", "opendesign"),
+    ]
+    candidates = []
+    for idx, (agent, expected_model, expected_pool) in enumerate(expected_agents):
+        ref = posture.model_of_agent(agent)
+        assert ref == f"{expected_model}#max"
+        assert posture._pooled_model_key(expected_model, catalog) == ("deepseek", "deepseek-v4.1-flash")
+        candidates.append({
+            "rung_id": f"preferred:{idx}",
+            "tier": "preferred",
+            "ordinal": idx,
+            "agent": agent,
+            "model": expected_model,
+            "variant": "max",
+            "pool": expected_pool,
+        })
+
+    # All 4 pinned DeepSeek Flash agents form ONE 4-pool group despite distinct provider suffixes (:1214 / -1214 / rolling).
+    assert posture._group_candidates(candidates, catalog=catalog) == [[0, 1, 2, 3]]
+
+    # Non-pooled catalog entries omit pool_model and return None.
+    assert posture._pooled_model_key("openrouter/deepseek/deepseek-v4.1-flash-1214", catalog) is None
+    assert posture._pooled_model_key("openrouter/deepseek/deepseek-v4.1-flash-1017", catalog) is None
+    assert posture._pooled_model_key("opencode-go/deepseek-v4-pro", catalog) is None
+
+    # Removing pool_model from an entry whose rsplit("/", 1)[-1] still matches another rung returns None (zero Option 1B fallback).
+    no_pm_catalog = copy.deepcopy(catalog)
+    no_pm_catalog["models"]["opencode-go/deepseek-v4.1-flash"].pop("pool_model")
+    assert posture._pooled_model_key("opencode-go/deepseek-v4.1-flash", no_pm_catalog) is None
+    assert posture._group_candidates(candidates, catalog=no_pm_catalog) == [[0], [1, 2, 3]]
+
+    # Source check: zero rsplit heuristic remains anywhere in scripts/oc_seat_posture.py.
+    src = (HERE / "oc_seat_posture.py").read_text(encoding="utf-8")
+    assert "rsplit" not in src

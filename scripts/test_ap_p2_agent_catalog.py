@@ -7,8 +7,8 @@ LOCKED contract: [ap:TYHEJP] rev 5 (§0 AP-Q2, §2.1–§2.3, §4 AP-P2, §5 AT-
   on D6 or schema violations.
 - AT-AP04: Single-edit agent propagation witness — adding ONE synthetic agent `quick-synth-high`
   in a temp `agents.toml` propagates with ZERO code edits through `agent_catalog` (AP-P2 core),
-  `oc_backend.backend_for`, `oc_seat_posture.model_of_agent`, `oc_allocator.Agents.model`,
-  `oc_allocator_compile.SeatCatalog.route` (AP-P3 seams), and `oc_seat.agent_model`/`agent_variant`,
+  `oc_backend.backend_for`, `oc_seat_posture.model_of_agent`,
+  `oc_allocator_compile.SeatCatalog.route` (AP-P3 seams), and
   `oc_preflight`, `boom_bridge`, and `opencode_server.rendered_agent_bytes()` (AP-P5 seams).
 """
 from __future__ import annotations
@@ -45,11 +45,11 @@ LEGACY_144_AGENTS: tuple[tuple[str, str, str, str | None, str | None, str, str, 
     ("astra62-xhigh", "subagent", "opencode", "openai/gpt-6.2-astra", "xhigh", "worker", "cast_worker", "not_for_use", "astra-xhigh"),
     ("astra62", "subagent", "opencode", "openai/gpt-6.2-astra", "high", "worker", "cast_worker", "not_for_use", "astra"),
     ("conductor", "primary", "opencode", None, None, "worker", "conductor", "active", None),
-    ("ds41-flash", "subagent", "opencode", "openrouter/deepseek/deepseek-v4.1-flash-1017", "max", "worker", "cast_worker", "active", None),
+    ("ds41-flash", "subagent", "opencode", "openrouter/deepseek/deepseek-v4.1-flash-1214", "max", "worker", "cast_worker", "active", None),
     ("ds41cmdcode-flash", "subagent", "opencode", "commandcode/deepseek/deepseek-v4.1-flash", "max", "worker", "cast_worker", "active", None),
     ("ds41go-flash", "subagent", "opencode", "opencode-go/deepseek-v4.1-flash", "max", "worker", "cast_worker", "active", None),
-    ("ds41ollama-flash", "subagent", "opencode", "ollama-cloud/deepseek-v4.1-flash", "max", "worker", "cast_worker", "active", None),
-    ("ds41opendesign-flash", "subagent", "opencode", "opendesign/deepseek-v4.1-flash", "max", "worker", "cast_worker", "active", None),
+    ("ds41ollama-flash", "subagent", "opencode", "ollama-cloud/deepseek-v4.1-flash:1214", "max", "worker", "cast_worker", "active", None),
+    ("ds41opendesign-flash", "subagent", "opencode", "opendesign/deepseek-v4.1-flash-1214", "max", "worker", "cast_worker", "active", None),
     ("fable51-max", "subagent", "claude-code", "anthropic/claude-fable-5-1", "max", "worker", "cast_worker", "active", None),
     ("fable51-or", "subagent", "opencode", "openrouter/anthropic/claude-fable-5.1", "high", "worker", "cast_worker", "active", None),
     ("fable51-xhigh", "subagent", "claude-code", "anthropic/claude-fable-5-1", "xhigh", "worker", "cast_worker", "active", None),
@@ -97,11 +97,11 @@ LEGACY_144_AGENTS: tuple[tuple[str, str, str, str | None, str | None, str, str, 
     ("quick-astra62-max", "subagent", "opencode", "openai/gpt-6.2-astra", "max", "worker", "quick_worker", "not_for_use", "quick-astra-max"),
     ("quick-astra62-medium", "subagent", "opencode", "openai/gpt-6.2-astra", "medium", "worker", "quick_worker", "not_for_use", "quick-astra-medium"),
     ("quick-astra62-xhigh", "subagent", "opencode", "openai/gpt-6.2-astra", "xhigh", "worker", "quick_worker", "not_for_use", "quick-astra-xhigh"),
-    ("quick-ds41-flash", "subagent", "opencode", "openrouter/deepseek/deepseek-v4.1-flash-1017", "max", "worker", "quick_worker", "active", None),
+    ("quick-ds41-flash", "subagent", "opencode", "openrouter/deepseek/deepseek-v4.1-flash-1214", "max", "worker", "quick_worker", "active", None),
     ("quick-ds41cmdcode-flash", "subagent", "opencode", "commandcode/deepseek/deepseek-v4.1-flash", "max", "worker", "quick_worker", "active", None),
     ("quick-ds41go-flash", "subagent", "opencode", "opencode-go/deepseek-v4.1-flash", "max", "worker", "quick_worker", "active", None),
-    ("quick-ds41ollama-flash", "subagent", "opencode", "ollama-cloud/deepseek-v4.1-flash", "max", "worker", "quick_worker", "active", None),
-    ("quick-ds41opendesign-flash", "subagent", "opencode", "opendesign/deepseek-v4.1-flash", "max", "worker", "quick_worker", "active", None),
+    ("quick-ds41ollama-flash", "subagent", "opencode", "ollama-cloud/deepseek-v4.1-flash:1214", "max", "worker", "quick_worker", "active", None),
+    ("quick-ds41opendesign-flash", "subagent", "opencode", "opendesign/deepseek-v4.1-flash-1214", "max", "worker", "quick_worker", "active", None),
     ("quick-fable51-high", "subagent", "claude-code", "anthropic/claude-fable-5-1", "high", "worker", "quick_worker", "active", None),
     ("quick-fable51-max", "subagent", "claude-code", "anthropic/claude-fable-5-1", "max", "worker", "quick_worker", "active", None),
     ("quick-fable51-medium", "subagent", "claude-code", "anthropic/claude-fable-5-1", "medium", "worker", "quick_worker", "active", None),
@@ -433,8 +433,8 @@ def test_at_ap04_single_edit_agent_catalog_and_render(tmp_path):
 
 def test_at_ap04_single_edit_backend_and_allocator_propagation(tmp_path, monkeypatch):
     """AT-AP04 (AP-P3 seam): synthetic quick-synth-high propagates through oc_backend.backend_for,
-    oc_seat_posture.model_of_agent, oc_allocator.Agents.model, and oc_allocator_compile.SeatCatalog.route
-    with zero code edits (green once AP-P3 joins)."""
+    oc_seat_posture.model_of_agent, and oc_allocator_compile.SeatCatalog.route
+    with zero code edits."""
     ac = _import_agent_catalog()
     synth_path = _write_temp_catalog_with_synth(tmp_path)
     _redirect_agent_catalog(monkeypatch, ac, synth_path)
@@ -442,14 +442,10 @@ def test_at_ap04_single_edit_backend_and_allocator_propagation(tmp_path, monkeyp
     _ensure_paths(SCRIPTS)
     import oc_backend
     import oc_seat_posture
-    import oc_allocator
     import oc_allocator_compile
 
     assert oc_backend.backend_for("quick-synth-high") == "opencode"
     assert oc_seat_posture.model_of_agent("quick-synth-high") == "openai/gpt-6.1-sol#high"
-
-    agents = oc_allocator.Agents()
-    assert agents.model("quick-synth-high", "at-ap04") == "openai/gpt-6.1-sol"
 
     seat_cat = oc_allocator_compile.SeatCatalog()
     route = seat_cat.route("quick-synth-high")
@@ -458,25 +454,17 @@ def test_at_ap04_single_edit_backend_and_allocator_propagation(tmp_path, monkeyp
 
 
 def test_at_ap04_single_edit_cli_boom_and_staging_propagation(tmp_path, monkeypatch):
-    """AT-AP04 (AP-P5 seam): synthetic quick-synth-high propagates through oc_seat.agent_model/variant,
+    """AT-AP04 (AP-P5 seam): synthetic quick-synth-high propagates through
     oc_preflight.agent_file_variant, boom_bridge._cast_problem, and opencode_server.rendered_agent_bytes()
-    with zero code edits (green once AP-P5 joins)."""
+    with zero code edits."""
     ac = _import_agent_catalog()
     synth_path = _write_temp_catalog_with_synth(tmp_path)
     _redirect_agent_catalog(monkeypatch, ac, synth_path)
 
     _ensure_paths(SCRIPTS, PANE)
-    import oc_seat
     import oc_preflight
     import opencode_server
     import boom_bridge
-
-    model_info = oc_seat.agent_model("quick-synth-high")
-    if isinstance(model_info, dict):
-        assert model_info.get("providerID") == "openai" and model_info.get("id") == "gpt-6.1-sol"
-    else:
-        assert "openai/gpt-6.1-sol" in str(model_info)
-    assert oc_seat.agent_variant("quick-synth-high") == "high"
 
     exists, variant = oc_preflight.agent_file_variant("quick-synth-high")
     assert (exists, variant) == (True, "high")

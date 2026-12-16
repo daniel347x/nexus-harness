@@ -130,7 +130,8 @@
     },
     "commandcode/deepseek/deepseek-v4.1-flash": {
       "family": "deepseek",
-      "window": 1000000
+      "window": 1000000,
+      "pool_model": "deepseek-v4.1-flash"
     },
     "google/gemini-3.8-flash": {
       "family": "gemini",
@@ -146,7 +147,13 @@
     },
     "ollama-cloud/deepseek-v4.1-flash": {
       "family": "deepseek",
-      "window": 1048576
+      "window": 1048576,
+      "pool_model": "deepseek-v4.1-flash"
+    },
+    "ollama-cloud/deepseek-v4.1-flash:1214": {
+      "family": "deepseek",
+      "window": 1048576,
+      "pool_model": "deepseek-v4.1-flash"
     },
     "openai/gpt-6-astra": {
       "family": "gpt",
@@ -186,11 +193,18 @@
     },
     "opencode-go/deepseek-v4.1-flash": {
       "family": "deepseek",
-      "window": 1000000
+      "window": 1000000,
+      "pool_model": "deepseek-v4.1-flash"
     },
     "opendesign/deepseek-v4.1-flash": {
       "family": "deepseek",
-      "window": 1048000
+      "window": 1048000,
+      "pool_model": "deepseek-v4.1-flash"
+    },
+    "opendesign/deepseek-v4.1-flash-1214": {
+      "family": "deepseek",
+      "window": 1048000,
+      "pool_model": "deepseek-v4.1-flash"
     },
     "openrouter/anthropic/claude-fable-5.1": {
       "family": "claude",
@@ -205,6 +219,10 @@
       "window": 1000000
     },
     "openrouter/deepseek/deepseek-v4.1-flash-1017": {
+      "family": "deepseek",
+      "window": 1048576
+    },
+    "openrouter/deepseek/deepseek-v4.1-flash-1214": {
       "family": "deepseek",
       "window": 1048576
     },
@@ -277,7 +295,7 @@
     "standing_roles": {
       "role:primary": false,
       "role:inbox": true,
-      "role:desk": true,
+      "role:desk": false,
       "role:allocator": true
     },
     "rows": {
@@ -338,6 +356,7 @@
       "MGR_TOOL": true,
       "MGR_TOOL.allocator": true,
       "MGR_TOOL.boom": false,
+      "MGR_TOOL.desk": false,
       "MGR_TOOL.desk_report": true,
       "MGR_TOOL.finder": true,
       "MGR_TOOL.inbox": true,
@@ -371,7 +390,7 @@
       "memory.claim-writer": true,
       "memory.conductor": false,
       "memory.conductor_fork": false,
-      "memory.desk": true,
+      "memory.desk": false,
       "memory.desk_report": true,
       "memory.engine-daily": true,
       "memory.finder": true,
@@ -386,7 +405,7 @@
       "memory.warm": false,
       "oc_desk.explain": true,
       "oc_desk.grill": true,
-      "oc_desk.run": true,
+      "oc_desk.run": false,
       "oc_engine.daily": true,
       "oc_launch": false,
       "oc_launch.birth": false,
@@ -408,8 +427,8 @@
       "oc_seat.forklift": false,
       "oc_seat.quick": false,
       "oc_seat.warm": false,
-      "oc_standing.adopt": true,
-      "oc_standing.start": true,
+      "oc_standing.adopt": false,
+      "oc_standing.start": false,
       "oc_standing.watch": true,
       "oc_usage_grok.refresh": true,
       "oc_view.answer": false,

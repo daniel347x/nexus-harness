@@ -1,7 +1,7 @@
 """Provider policy as data: one versioned file, ``config/allocator-providers.json`` (``allocator-providers/2``).
 
 The payload proxy, seat allocator, usage readers and usage database read every provider-policy value from this one
-file — maker families, the exact ``models`` catalog (maker family + declared integer ``window``), declared
+file — maker families, the exact ``models`` catalog (maker family + declared integer ``window`` + optional ``pool_model``), declared
 ``background_work`` tables, display names, model variants and twins, Claude subscription plan tokens, company-facing
 rules, peak-billing clocks and the unified provider refusal table
 (codes first, headers first, provider words only where a provider gives no code). None of those values is a constant in
@@ -11,7 +11,7 @@ Version 2 adds the provider and billing catalog beside that policy: ``subscripti
 family: display names, its primary window, peak bump, DeepSeek pool and rate meter), ``providers`` (one row per built-in
 meter: the OpenCode call provider it reads, its subscription family, account mode,
 transport route, source label, allowed provider data, switch reason, credential kind, settings keys and static
-capabilities), ``models`` (exact ``<provider>/<model>`` to maker-family and declared ``window`` catalog), ``background_work`` (exact declared standing_roles, rows and launchers tables), and ``account_display_order``. A route's own facts moved to ``config/transport_routes.json``, so
+capabilities), ``models`` (exact ``<provider>/<model>`` to maker-family, declared ``window``, and optional ``pool_model`` catalog), ``background_work`` (exact declared standing_roles, rows and launchers tables), and ``account_display_order``. A route's own facts moved to ``config/transport_routes.json``, so
 ``refusals.route_providers`` is retired and this module delegates it to :mod:`transport_routes`.
 
 This module uses only the Python standard library so both ``proxy/oc_payload_proxy.py`` and ``scripts/`` import it
@@ -136,6 +136,10 @@ def _validate(data, source: Path) -> None:
             win = entry["window"]
             if type(win) is not int or win < 1:
                 fail(f"{where}.window", f"must be a positive whole number, not {win!r}")
+        if "pool_model" in entry:
+            pm = entry["pool_model"]
+            if not isinstance(pm, str) or not pm or pm != pm.strip():
+                fail(f"{where}.pool_model", f"must be a non-empty trimmed string, not {pm!r}")
 
     bw = data["background_work"]
     if not isinstance(bw, dict) or set(bw.keys()) != {"standing_roles", "rows", "launchers"}:
@@ -385,7 +389,7 @@ def _validate_providers(providers, families, fail) -> None:
 #   id=allocator-providers@load_provider_data,
 #   slice_labels=opc-allocator,opc-runtime-code,opc-provider-billing,
 #   kind=ast,
-#   comment=Reads and shape-checks the one provider-policy data file (config/allocator-providers.json, cached per process via lru_cache): maker families, the exact models catalog (maker family and optional declared integer window), background_work ({standing_roles, rows, launchers}), display names, model variants and twins, Claude subscription tokens, rules, peak clocks, the unified provider refusal table, and the v2 subscription_families, providers (including optional capabilities.start_gate) and account_display_order catalog behind every billing, account and route reader.,
+#   comment=Reads and shape-checks the one provider-policy data file (config/allocator-providers.json, cached per process via lru_cache): maker families, the exact models catalog (maker family, optional declared integer window, and optional trimmed pool_model), background_work ({standing_roles, rows, launchers}), display names, model variants and twins, Claude subscription tokens, rules, peak clocks, the unified provider refusal table, and the v2 subscription_families, providers (including optional capabilities.start_gate) and account_display_order catalog behind every billing, account and route reader.,
 # ]
 @lru_cache(maxsize=8)
 def load_provider_data(path: str | Path | None = None) -> dict:

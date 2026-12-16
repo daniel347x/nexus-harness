@@ -696,10 +696,19 @@ def _pooled_model_key(bare_model: str | None, catalog: Mapping[str, Any]) -> tup
         return None
     models = catalog.get("models")
     entry = models.get(bare_model) if isinstance(models, Mapping) else None
-    family = entry.get("family") if isinstance(entry, Mapping) else None
-    if not isinstance(family, str) or not family:
+    if not isinstance(entry, Mapping):
         return None
-    return family, bare_model.rsplit("/", 1)[-1]
+    family = entry.get("family")
+    pool_model = entry.get("pool_model")
+    if (
+        not isinstance(family, str)
+        or not family
+        or not isinstance(pool_model, str)
+        or not pool_model
+        or pool_model != pool_model.strip()
+    ):
+        return None
+    return family, pool_model
 
 
 def _group_candidates(
@@ -707,7 +716,7 @@ def _group_candidates(
     *,
     catalog: Mapping[str, Any],
 ) -> list[list[int]]:
-    """Partition ordered candidates into single rungs or consecutive R5 pooled groups (same tier, model, effort, distinct DeepSeek pools)."""
+    """Partition ordered candidates into single rungs or consecutive R5 pooled groups (same tier, declared (family, pool_model), effort, distinct DeepSeek pools)."""
     ds_pools = _deepseek_pools(catalog)
     groups: list[list[int]] = []
     idx = 0
@@ -1105,7 +1114,7 @@ def _evaluate_pooled_group(
 #   id=oc-seat-posture@choose_seat,
 #   slice_labels=opc-basic,opc-allocator,opc-pool-choice,
 #   kind=ast,
-#   comment=The one seat chooser on declared facts only (U6-P4, C5, D-2, R1, R4, R5, R10, R14): reads Room.program exclusions or mutually-exclusive freestanding exclusions (expanded via engine.state.sessions), Room.allocator pool closures (programless reads none), and Room.allocator_ladders (explicit ladder= or R14 program-scoped role before global; evaluates explicit --agent directly with ladder=None/rung=None when no ladder maps role); evaluates R5 consecutive same-model same-effort DeepSeek pooled groups by one uncached oc_usage_api.read_provider per candidate pool failing closed (Open Design bound to OpenCode's key only) and picking largest min-remaining fraction with ladder-order ties; admits OpenRouter cash routes with pool='openrouter' so they reach F3 X1 preflight; passes over excluded, unknown-while-excluded, closed-pool, background-Neon (static RB-3 backend_for) and refused rungs, refuses explicit excluded/closed/Neon models without swapping, and never uses bands or posture switches.,
+#   comment=The one seat chooser on declared facts only (U6-P4, C5, D-2, R1, R4, R5, R10, R14): reads Room.program exclusions or mutually-exclusive freestanding exclusions (expanded via engine.state.sessions), Room.allocator pool closures (programless reads none), and Room.allocator_ladders (explicit ladder= or R14 program-scoped role before global; evaluates explicit --agent directly with ladder=None/rung=None when no ladder maps role); evaluates R5 consecutive same declared (family, pool_model) same-effort DeepSeek pooled groups (strict models.<id>.pool_model, zero suffix-splitting heuristic) by one uncached oc_usage_api.read_provider per candidate pool failing closed (Open Design bound to OpenCode's key only) and picking largest min-remaining fraction with ladder-order ties; admits OpenRouter cash routes with pool='openrouter' so they reach F3 X1 preflight; passes over excluded, unknown-while-excluded, closed-pool, background-Neon (static RB-3 backend_for) and refused rungs, refuses explicit excluded/closed/Neon models without swapping, and never uses bands or posture switches.,
 # ]
 def choose_seat(
     role: str | None,

@@ -31,7 +31,6 @@ def test_neon_refused_for_background_role_by_backend_for():
 
     for own in (
         Classification(standing_role="role:inbox", launcher="oc_standing.start"),
-        Classification(standing_role="role:desk", launcher="oc_standing.start"),
         Classification(standing_role="role:allocator", launcher="oc_standing.start"),
         Classification(row="MGR_TOOL", launcher="oc_seat.quick"),
         Classification(row="MGR_TOOL.finder", launcher="oc_view.find"),
@@ -50,6 +49,11 @@ def test_neon_refused_for_background_role_by_backend_for():
 
     for own in (
         Classification(standing_role="role:primary", launcher="oc_seat.quick"),
+        Classification(standing_role="role:primary", row="MANAGER", launcher="oc_standing.start"),
+        Classification(standing_role="role:desk", row="MGR_TOOL.desk", launcher="oc_standing.start"),
+        Classification(standing_role="role:desk", row="MGR_TOOL.desk", launcher="oc_standing.adopt"),
+        Classification(row="MGR_TOOL.desk", launcher="oc_desk.run"),
+        Classification(row="MGR_TOOL.desk", launcher="memory.desk"),
         Classification(row="IMPL.primary", launcher="oc_seat.quick"),
         Classification(row="MGR_TOOL.boom", launcher="oc_view.research"),
         Classification(row="MGR_TOOL.boom", launcher="oc_view.answer"),
@@ -156,7 +160,7 @@ def test_standing_seat_domain_exact_role_prefix_match():
     """standing_roles uses the exact Design §3.5 'role:*' domain with zero bare-name normalization."""
     assert policy.background_role(standing_role="role:primary") is None
     assert policy.background_role(standing_role="role:inbox") == "role:inbox"
-    assert policy.background_role(standing_role="role:desk") == "role:desk"
+    assert policy.background_role(standing_role="role:desk") is None
     assert policy.background_role(standing_role="role:allocator") == "role:allocator"
 
     for bare_or_unknown in ("primary", "inbox", "desk", "allocator", "conductor", "watch", "role:watch", "role:"):
@@ -170,7 +174,6 @@ def test_background_parent_seat_or_row_blocks_neon_helper():
     own_helper = Classification(row="HELPER.quick", launcher="oc_seat.quick")
 
     for parent_kwargs in (
-        {"parent_seat": "role:desk"},
         {"parent_seat": "role:allocator"},
         {"parent_seat": "role:inbox"},
         {"parent_row": "MGR_TOOL.finder"},
@@ -181,9 +184,16 @@ def test_background_parent_seat_or_row_blocks_neon_helper():
             policy.check_launch(backend="antigravity", own=own_helper, **parent_kwargs)
         assert exc.value.code == "neon_forbidden_for_background"
 
-    # Foreground program or primary parent admits a Neon helper.
+    # Foreground program, primary, or declarative Desk parent admits a Neon helper.
     assert policy.neon_allowed(own=own_helper, parent_seat="program:[ap:PRG001]", parent_row="CONDUCTOR") is True
     assert policy.neon_allowed(own=own_helper, parent_seat="role:primary", parent_row="MANAGER") is True
+    assert policy.neon_allowed(own=own_helper, parent_seat="role:desk", parent_row="MGR_TOOL.desk") is True
+    assert policy.check_launch(
+        backend="antigravity",
+        own=own_helper,
+        parent_seat="role:desk",
+        parent_row="MGR_TOOL.desk",
+    ) == "foreground"
     assert policy.check_launch(
         backend="antigravity",
         own=own_helper,
@@ -303,6 +313,7 @@ def test_neon_allowed_is_check_launch_predicate():
         {"own": Classification(row="IMPL.primary", launcher="oc_seat.quick")},
         {"own": Classification(row="MGR_TOOL.finder", launcher="oc_view.find")},
         {"own": Classification(row="HELPER.quick", launcher="oc_seat.quick"), "parent_seat": "role:desk"},
+        {"own": Classification(row="HELPER.quick", launcher="oc_seat.quick"), "parent_seat": "role:inbox"},
         {"own": Classification(row="HELPER.fork", launcher="oc_seat.fork"), "source_row": "MGR_TOOL.allocator"},
         {"own": Classification(row="MGR_TOOL.boom", launcher="oc_view.answer"), "parent_seat": "role:primary"},
     ]
@@ -340,3 +351,74 @@ def test_fork_inherits_source_seat_and_row_background():
         source_seat=None,
         source_row=None,
     ) == "foreground"
+
+
+def test_declarative_desk_on_neon_admits_desk_and_keeps_other_background_roles_refused():
+    """packet-r7-pool (R7): Desk-on-Neon is 100% declarative in background_work with zero Desk bypass in policy code."""
+    # All Desk paths and primary standing paths admit Neon declaratively.
+    for kwargs in (
+        {"own": Classification(standing_role="role:desk", row="MGR_TOOL.desk", launcher="oc_standing.start")},
+        {"own": Classification(standing_role="role:desk", row="MGR_TOOL.desk", launcher="oc_standing.adopt")},
+        {
+            "own": Classification(row="MGR_TOOL.desk", launcher="oc_desk.run"),
+            "parent_seat": "role:desk",
+            "parent_row": "MGR_TOOL.desk",
+        },
+        {
+            "own": Classification(row="MGR_TOOL.desk", launcher="oc_desk.run"),
+            "parent_seat": "role:primary",
+            "parent_row": "MANAGER",
+        },
+        {"own": Classification(row="MGR_TOOL.desk", launcher="memory.desk")},
+        {"own": Classification(standing_role="role:primary", row="MANAGER", launcher="oc_standing.start")},
+        {"own": Classification(standing_role="role:primary", row="MANAGER", launcher="oc_standing.adopt")},
+    ):
+        assert policy.neon_allowed(**kwargs) is True, kwargs
+        assert policy.check_launch(backend="antigravity", **kwargs) == "foreground", kwargs
+
+    # Every unrelated background role, row, launcher, and background-parent helper stays refused on Neon.
+    for kwargs in (
+        {"own": Classification(standing_role="role:inbox", row="MGR_TOOL.inbox", launcher="oc_standing.start")},
+        {"own": Classification(standing_role="role:inbox", row="MGR_TOOL.inbox", launcher="oc_standing.adopt")},
+        {"own": Classification(standing_role="role:allocator", row="MGR_TOOL.allocator", launcher="oc_standing.start")},
+        {"own": Classification(standing_role="role:allocator", row="MGR_TOOL.allocator", launcher="oc_standing.adopt")},
+        {"own": Classification(row="MGR_TOOL", launcher="oc_seat.quick")},
+        {"own": Classification(row="MGR_TOOL.desk_report", launcher="oc_desk.explain")},
+        {"own": Classification(row="MGR_TOOL.inbox", launcher="oc_seat.quick")},
+        {"own": Classification(row="MGR_TOOL.allocator", launcher="oc_seat.quick")},
+        {"own": Classification(row="MGR_TOOL.finder", launcher="oc_view.find")},
+        {"own": Classification(row="MGR_TOOL", launcher="memory.claim-writer")},
+        {"own": Classification(row="MGR_TOOL", launcher="memory.proxy")},
+        {"own": Classification(row="MGR_TOOL", launcher="memory.engine-daily")},
+        {"own": Classification(row="MGR_TOOL", launcher="oc_desk.grill"), "parent_row": "MGR_TOOL.desk"},
+        {"own": Classification(launcher="oc_standing.watch")},
+        {
+            "own": Classification(row="MGR_TOOL.desk", launcher="oc_desk.run"),
+            "parent_seat": "role:inbox",
+            "parent_row": "MGR_TOOL.inbox",
+        },
+        {"own": Classification(row="HELPER.quick", launcher="oc_seat.quick"), "parent_seat": "role:inbox"},
+        {"own": Classification(row="HELPER.quick", launcher="oc_seat.quick"), "parent_seat": "role:allocator"},
+        {"own": Classification(row="HELPER.quick", launcher="oc_seat.quick"), "parent_row": "MGR_TOOL"},
+    ):
+        assert policy.neon_allowed(**kwargs) is False, kwargs
+        with pytest.raises(BackgroundSeatError) as exc:
+            policy.check_launch(backend="antigravity", **kwargs)
+        assert exc.value.code == "neon_forbidden_for_background", kwargs
+
+    # Zero hard-coded Desk bypass in scripts/background_seat_policy.py (AST non-docstring string literals).
+    src = (HERE / "background_seat_policy.py").read_text(encoding="utf-8")
+    assert "memory.desk" not in src
+    tree = ast.parse(src)
+    docstring_nodes: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                docstring_nodes.add(id(first.value))
+    code_strings = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstring_nodes
+    ]
+    assert not any("desk" in s.lower() for s in code_strings), code_strings

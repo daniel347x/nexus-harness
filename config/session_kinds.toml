@@ -68,7 +68,7 @@ description = "A parked warm base."
 [kinds.desk]
 lifetime_class = "job"
 accounting_owner = "desk"
-default_row = "MGR_TOOL"
+default_row = "MGR_TOOL.desk"
 description = "A Desk ruling worker."
 is_work = true
 

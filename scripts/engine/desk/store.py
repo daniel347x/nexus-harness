@@ -870,7 +870,7 @@ class Desk:
     #   id=engine-desk@Desk.start_run,
     #   slice_labels=opc-desk-rulings,opc-engine,opc-data-map,
     #   kind=ast,
-    #   comment=Starts one Desk batch run strictly through U2-P5 oc_seat.dispatch_two_tx (zero Desk-local Tx1/Tx2): Pre-Tx1 validates passed role:desk messages rejecting ring roots (_is_ring_root), exhausts desk_relays, skips done pairs (returning all_items_already_done), checks item_claimed, collects prior_released_run_id, and delegates Tx1+Tx2 (M1, covered:M1 ring to role:desk, F6 X8 hook) to dispatch_two_tx.,
+    #   comment=Starts one Desk batch run strictly through U2-P5 oc_seat.dispatch_two_tx (zero Desk-local Tx1/Tx2): Pre-Tx1 validates passed role:desk messages rejecting ring roots (_is_ring_root), exhausts desk_relays, skips done pairs (returning all_items_already_done), checks item_claimed, collects prior_released_run_id, enforces declarative background_seat_policy.check_launch (row='MGR_TOOL.desk', launcher='oc_desk.run', one-hop parent seat/row from Room.session), and delegates Tx1+Tx2 (row='MGR_TOOL.desk', M1, covered:M1 ring to role:desk, F6 X8 hook) to dispatch_two_tx.,
     # ]
     def start_run(
         self,
@@ -1017,6 +1017,32 @@ class Desk:
                 if not eff_run_id:
                     raise StateRefused("invalid_argument", "run_id must be non-empty")
 
+        import background_seat_policy
+        from background_seat_policy import BackgroundSeatError, Classification
+
+        parent_res = room.session(caller_id, live=False)
+        if parent_res.get("ok"):
+            parent_data = parent_res.get("data") or {}
+            parent_seat = parent_data.get("seat")
+            parent_row = parent_data.get("row")
+        elif parent_res.get("code") == "not_found":
+            parent_seat = None
+            parent_row = None
+        else:
+            raise StateRefused(
+                str(parent_res.get("code") or "room_error"),
+                str(parent_res.get("message") or f"Room.session({caller_id}) failed"),
+            )
+        try:
+            background_seat_policy.check_launch(
+                backend=engine,
+                own=Classification(row="MGR_TOOL.desk", launcher="oc_desk.run"),
+                parent_seat=parent_seat,
+                parent_row=parent_row,
+            )
+        except BackgroundSeatError as err:
+            raise StateRefused(err.code, str(err)) from None
+
         eff_label = desk_label if desk_label is not None else self.allocate_desk_label(int(round(ts * 1000)))
 
         if compose_m1_fn is not None:
@@ -1060,6 +1086,7 @@ class Desk:
                 variant=variant,
                 title=title or f"{eff_label} {eff_run_id}",
                 agent=agent,
+                row="MGR_TOOL.desk",
                 target=target,
                 no_wait=no_wait,
                 env=env,
