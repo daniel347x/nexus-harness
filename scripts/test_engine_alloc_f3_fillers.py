@@ -1025,9 +1025,10 @@ def test_quick_program_done_stop_runs_f3_x7_atomically():
             )
             tx.execute(
                 """INSERT INTO messages
-                       (key, kind, sender, "to", body, wake, delivery, created_at, state, passed_to, passed_seq)
+                       (key, kind, sender, "to", body, wake, delivery, created_at, state,
+                        passed_to, claims, passed_at, passed_seq)
                    VALUES ('m-q1', 'steer', 'ses_primary', 'ses_qlead', 'finish quick job',
-                           'now', 'steer', 1001.0, 'passed', 'ses_qlead', 1)"""
+                           'now', 'steer', 1001.0, 'passed', 'ses_qlead', 1, 1002.0, 1)"""
             )
             m1_id = int(tx.execute("SELECT id FROM messages WHERE key = 'm-q1'").fetchone()["id"])
 

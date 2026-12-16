@@ -27,6 +27,8 @@ import math
 from pathlib import Path
 import time
 from typing import Any
+import urllib.error
+import urllib.request
 
 import allocator_providers
 import oc_usage_api
@@ -56,6 +58,29 @@ def _finite_number(value: Any) -> float | None:
         return None
     num = float(value)
     return num if math.isfinite(num) else None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # never forward Authorization headers to a redirect target
+
+
+class _OpenRouterHTTPError(oc_usage_api.ProviderError):
+    def __init__(self, status: int) -> None:
+        self.status = status
+        super().__init__(f"HTTP {status}")
+
+
+def _http_json_get(url: str, headers: dict[str, str]) -> Any:
+    """Uncached stdlib no-redirect JSON GET for OpenRouter preflight; never echoes bodies or headers."""
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req) as resp:
+            return json.loads(resp.read(2 * 1024 * 1024))
+    except urllib.error.HTTPError as exc:
+        raise _OpenRouterHTTPError(int(exc.code)) from None
+    except Exception as exc:  # noqa: BLE001 - never echo response bodies or headers
+        raise oc_usage_api.ProviderError(f"request failed ({type(exc).__name__})") from None
 
 
 def _scrub_error_detail(error: BaseException, secret: str | None = None) -> str:
@@ -131,12 +156,7 @@ def read_openrouter_preflight(
             "read_at": ts,
         }
 
-    if fetch is None:
-        import oc_usage
-
-        eff_fetch: Callable[[str, dict[str, str]], Any] = oc_usage.http_json
-    else:
-        eff_fetch = fetch
+    eff_fetch: Callable[[str, dict[str, str]], Any] = _http_json_get if fetch is None else fetch
 
     try:
         raw = oc_usage_openrouter._read_endpoints(
