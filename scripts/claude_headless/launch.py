@@ -470,8 +470,15 @@ def collector_envelope(profile: dict, policy: dict, argv: list, env: dict) -> di
     effective_env = {**env, **profile_env}
     tools = policy.get("tools")
     default_tools = tools == "default"
-    monitor_offered = not isinstance(tools, list) or any(
-        isinstance(tool, str) and tool.lower() == "monitor" for tool in tools)
+    empty_tools = tools == ""
+    monitor_offered = (
+        False
+        if empty_tools
+        else (
+            not isinstance(tools, list)
+            or any(isinstance(tool, str) and tool.lower() == "monitor" for tool in tools)
+        )
+    )
     state_variable = next((name for name in
         ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "CLAUDE_CODE_SDK_READS_SESSION_STATE")
         if effective_env.get(name) == "1"), None)
@@ -542,6 +549,7 @@ def collector_envelope(profile: dict, policy: dict, argv: list, env: dict) -> di
             "cron_disabled": cron_disabled,
             "monitor_not_offered": not monitor_offered,
             "tools_policy": "default" if default_tools else
+                            [] if empty_tools else
                             sorted(tools) if isinstance(tools, list) else "unknown",
             "hooks_absent": hooks_absent,
             "setting_sources_empty": setting_sources_empty,
@@ -1010,7 +1018,7 @@ def command_memory_environment(env: dict[str, str], native_uuid: str, *, install
 #   id=claude-headless@build_launch,
 #   slice_labels=opc-basic,opc-runtime-code,opc-claude-host-sessions,opc-runtime-compat,opc-agents-prompts,
 #   kind=ast,
-#   comment=Builds fixed native launches from bound settings and role policy; applies the single route-variable predicate is_route_variable across every surviving path (fresh, resume, fork; verified monthly and stored OAuth), refuses annual credentials by name (annual_login_refused), and optionally emits CC_CONTEXT_GENERATION while keeping stored mcp.json snapshots byte-identical on resume/fork.,
+#   comment=Builds fixed native launches from bound settings and role policy; supports sealed_writer=True (zero built-in tools, empty mcp.json, replace-mode system_prompt, disable_skills, skipping Workflowy endpoint/bearer resolution) and optional positive signed-64-bit output_tokens (materializing CLAUDE_CODE_MAX_OUTPUT_TOKENS into per-run settings.json env and child_env); applies is_route_variable across every surviving path, refuses annual credentials by name (annual_login_refused), and keeps stored snapshots byte-identical on resume/fork.,
 # ]
 def build_launch(
     run_dir: Path,
@@ -1032,6 +1040,8 @@ def build_launch(
     generation: int | None = None,
     write=None,
     quick_worker_agents_sha256: str | None = None,
+    sealed_writer: bool = False,
+    output_tokens: int | None = None,
 ) -> dict:
     """Build the fixed launch of one persistent headless Claude Code session.
 
@@ -1092,6 +1102,10 @@ def build_launch(
         raise ValueError("annual_login_refused: annual OAuth credentials are not admitted (annual token reads not known)")
     if generation is not None and (type(generation) is not int or generation < 1):
         raise ValueError("generation must be a positive integer")
+    if type(sealed_writer) is not bool:
+        raise ValueError("sealed_writer must be a boolean")
+    if output_tokens is not None and (type(output_tokens) is not int or output_tokens <= 0 or output_tokens >= 2**63):
+        raise ValueError("output_tokens must be a positive signed 64-bit integer")
 
     run_dir = Path(run_dir)
     if not run_dir.is_absolute() or not run_dir.is_dir():
@@ -1105,6 +1119,8 @@ def build_launch(
         raise ValueError("system_prompt must be a string")
     if not isinstance(resume, bool):
         raise ValueError("resume must be a boolean")
+    if sealed_writer and (resume or fork_from is not None or snapshot_source is not None):
+        raise ValueError("sealed_writer=True is forbidden with resume, fork_from, or snapshot_source")
     if fork_from is not None:
         fork_from = _validated_session_id(fork_from)
         if resume:
@@ -1128,7 +1144,10 @@ def build_launch(
     source = Path(snapshot_source) if snapshot_source is not None else None
     if source is not None and not resume and fork_from is None:
         raise ValueError('snapshot_source is for a resume or a fork only')
-    policy = role_policy(role, source)
+    if sealed_writer:
+        policy = {"system_prompt_mode": "replace", "tools": "", "disable_skills": True}
+    else:
+        policy = role_policy(role, source)
     raw_profile = (source / 'settings.json').read_bytes() if source else _profile_bytes()
     # A resume validates its stored bytes against the rules that protect a real property only; a policy
     # rule added since its launch warns (profile_warnings), so it can never refuse every sleeping session.
@@ -1159,11 +1178,21 @@ def build_launch(
         # The generated profile materializes the collector's native gates where the maintained
         # profile is silent; a resume keeps the stored settings bytes and carries the gates in the
         # child environment only, and only where the stored profile is silent.
-        profile = {**FORCED_PROFILE_SETTINGS, **profile,
-                   "env": {**FORCED_LAUNCH_ENV, **UNRECOGNIZED_MODEL_ENV, **FORCED_PROFILE_ENV, **profile["env"]}}
-        resolution = resolve_workflowy_endpoint(workflowy_url, base_environ)
-        previous_url = None
-        mcp_bytes = None  # built from the resolved endpoint below
+        merged_profile_env = {**FORCED_LAUNCH_ENV, **UNRECOGNIZED_MODEL_ENV, **FORCED_PROFILE_ENV, **profile["env"]}
+        if output_tokens is not None:
+            # settings.json["env"] outranks child_env, so materialize CLAUDE_CODE_MAX_OUTPUT_TOKENS
+            # in BOTH per-run settings.json and child_env to override the maintained profile's 128000.
+            merged_profile_env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(output_tokens)
+            child_env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(output_tokens)
+        profile = {**FORCED_PROFILE_SETTINGS, **profile, "env": merged_profile_env}
+        if sealed_writer:
+            resolution = {"url": None, "source": "sealed_writer_none"}
+            previous_url = None
+            mcp_bytes = (json.dumps({"mcpServers": {}}, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        else:
+            resolution = resolve_workflowy_endpoint(workflowy_url, base_environ)
+            previous_url = None
+            mcp_bytes = None  # built from the resolved endpoint below
     else:
         saved_mcp = (source / 'mcp.json').read_bytes()
         previous_url = _workflowy_url_span(_decode_saved_mcp(saved_mcp))[2]
@@ -1171,7 +1200,8 @@ def build_launch(
         mcp_bytes = migrate_mcp_endpoint(
             saved_mcp, resolution['url'], context_script=context_mcp_script())['bytes']
     endpoint = resolution['url']
-    child_env[BEARER_ENV] = _resolve_bearer(base_environ)
+    if not sealed_writer:
+        child_env[BEARER_ENV] = _resolve_bearer(base_environ)
     command_memory_environment(child_env, session_id)
 
     prompt_path = run_dir / "prompt.md"
@@ -1291,6 +1321,10 @@ def build_launch(
         safe['fork_snapshot_source'] = str(source)
     if request_env:
         safe['request_env'] = request_env
+    if sealed_writer:
+        safe["sealed_writer"] = True
+    if source is None and output_tokens is not None:
+        safe["output_tokens"] = output_tokens
     if agents_bytes is not None:
         safe['paths']['agents'] = str(run_dir / 'agents.json')
         safe['agents_sha256'] = _sha256(agents_bytes)
