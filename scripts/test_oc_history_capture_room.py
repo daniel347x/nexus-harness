@@ -833,7 +833,6 @@ def test_optional_fact_errors_are_explicit_and_body_capture_continues(world, mon
     assert result['archived'] == 1 and not result['failures'] and result['facts_error']
 
 
-@pytest.mark.xfail(reason='Unit 9 must rebuild usage facts without the deleted engine.meta reader', strict=True)
 def test_usage_facts_owner_import_is_pending_unit9():
     import usage_db_turns
     assert not hasattr(usage_db_turns, 'host_receipts')

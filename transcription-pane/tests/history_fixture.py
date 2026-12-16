@@ -24,26 +24,29 @@ for _path in (str(HERE.parent), str(HERE.parent.parent / 'scripts')):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-# §3.3, normative (column order free; every timestamp epoch milliseconds).
+# v4 archive DDL (aligned with scripts/oc_history.py SCHEMA_VERSION = 4; every timestamp epoch milliseconds).
 DDL = """
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE sessions (
   key TEXT PRIMARY KEY, unit_key TEXT NOT NULL, backend TEXT NOT NULL, id TEXT NOT NULL, native_uuid TEXT,
   program_core TEXT, parent_key TEXT, kind TEXT NOT NULL, role TEXT, title TEXT, chosen_name TEXT, socket TEXT,
-  manager_session TEXT, cwd TEXT, created_at INTEGER NOT NULL, first_at INTEGER, last_at INTEGER NOT NULL,
+  manager_session TEXT, cwd TEXT, created_at INTEGER, first_at INTEGER, last_at INTEGER,
   close_reason TEXT, outcome TEXT, cost_usd REAL, tokens_json TEXT, models_json TEXT NOT NULL,
   levels_json TEXT NOT NULL, turns INTEGER NOT NULL, turn_facts_json TEXT NOT NULL, telemetry_json TEXT,
   source_json TEXT NOT NULL, notes_json TEXT, raw_bytes INTEGER NOT NULL, witness TEXT NOT NULL,
   body_sha256 TEXT NOT NULL, body_bytes INTEGER NOT NULL, archived_at INTEGER NOT NULL, pruned_at INTEGER,
-  archive_version INTEGER NOT NULL, UNIQUE (backend, id));
+  restored_at INTEGER, archive_version INTEGER NOT NULL, is_subagent INTEGER NOT NULL DEFAULT 0,
+  agent_id TEXT, manager_ordinal INTEGER, manager_sub_ordinal TEXT, UNIQUE (backend, id));
 CREATE INDEX sessions_unit ON sessions (unit_key, last_at);
 CREATE INDEX sessions_program ON sessions (program_core);
 CREATE INDEX sessions_last ON sessions (last_at);
+CREATE INDEX sessions_id ON sessions (id);
+CREATE INDEX sessions_manager_ord ON sessions (manager_ordinal, manager_sub_ordinal);
 CREATE TABLE bodies (key TEXT PRIMARY KEY REFERENCES sessions(key), codec TEXT NOT NULL CHECK (codec = 'zlib-json'),
   body BLOB NOT NULL);
 CREATE TABLE units (
-  unit_key TEXT PRIMARY KEY, kind TEXT NOT NULL, program_core TEXT, first_at INTEGER NOT NULL,
-  last_at INTEGER NOT NULL, sessions INTEGER NOT NULL, cost_usd REAL, backends_json TEXT NOT NULL,
+  unit_key TEXT PRIMARY KEY, kind TEXT NOT NULL, program_core TEXT, first_at INTEGER,
+  last_at INTEGER, sessions INTEGER NOT NULL, cost_usd REAL, backends_json TEXT NOT NULL,
   sealed_at INTEGER, seal TEXT, telemetry_json TEXT, archived_at INTEGER NOT NULL);
 CREATE INDEX units_order ON units (last_at DESC, unit_key DESC);
 """
@@ -124,6 +127,8 @@ def session_row(key, *, turns=(), source=None, unit_key=None, kind=None, program
     created_at = created_at if created_at is not None else (min(stamps) if stamps else now - 3_600_000)
     last_at = last_at if last_at is not None else (max(stamps) if stamps else created_at)
     facts = turn_facts(turns)
+    subagent = (kind == 'subagent') or ('/agent-' in sid)
+    agent_id = sid.split('/agent-', 1)[1] if '/agent-' in sid else None
     row = {'key': key, 'unit_key': unit_key or (f'program:{program_core}' if program_core else 'session:' + key),
            'backend': backend, 'id': sid,
            'native_uuid': sid[3:39] if backend == 'claude' else None, 'program_core': program_core,
@@ -137,7 +142,8 @@ def session_row(key, *, turns=(), source=None, unit_key=None, kind=None, program
            'notes_json': None, 'raw_bytes': len(raw) * 3,
            'witness': json.dumps({'kind': f'{backend}-fixture', 'size': len(raw)}, sort_keys=True, separators=(',', ':')),
            'body_sha256': hashlib.sha256(raw).hexdigest(), 'body_bytes': 0, 'archived_at': archived_at or now,
-           'pruned_at': pruned_at, 'archive_version': archive_version}
+           'pruned_at': pruned_at, 'restored_at': None, 'archive_version': archive_version,
+           'is_subagent': int(subagent), 'agent_id': agent_id, 'manager_ordinal': None, 'manager_sub_ordinal': None}
     blob = zlib.compress(raw, 6) if body is None else body
     row['body_bytes'] = len(blob)
     return row, (key, 'zlib-json', blob)
@@ -177,7 +183,7 @@ class Archive:
         if wal:
             self.db.execute('PRAGMA journal_mode=WAL')
         self.db.executescript(DDL)
-        values = {'schema_version': '1', 'archive_version': '1', 'created_at': str(int(time.time() * 1000)), **(meta or {})}
+        values = {'schema_version': '4', 'archive_version': '1', 'created_at': str(int(time.time() * 1000)), **(meta or {})}
         self.db.executemany('INSERT INTO meta VALUES (?, ?)', list(values.items()))
 
     def add(self, key, *, sealed_at=None, unit_telemetry=None, **fields) -> dict:

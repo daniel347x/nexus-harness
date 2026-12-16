@@ -414,7 +414,7 @@ def test_prune_step_deletes_cancelled_spikes_over_90d():
 
 
 def test_systemd_unit_files_match_locked_f5_f8_contract():
-    """oc-allocator-loop.{service,timer} carry exact F5+F8 lines, # deadline basis above TimeoutStartSec=3600, and zero extra timeouts."""
+    """oc-allocator-loop.{service,timer} carry exact F5+F8 lines, # deadline basis above TimeoutStartSec=3600 and matching TimeoutStopSec=3600, and zero extra timeouts."""
     service_lines = (SCRIPTS / "systemd" / "oc-allocator-loop.service").read_text(encoding="utf-8").splitlines()
     timer_text = (SCRIPTS / "systemd" / "oc-allocator-loop.timer").read_text(encoding="utf-8")
 
@@ -426,14 +426,16 @@ def test_systemd_unit_files_match_locked_f5_f8_contract():
         'ExecStart=/bin/bash "@OC_SH@" allocator keep',
         'ExecStopPost=/bin/bash "@OC_SH@" engine stopped',
         "TimeoutStartSec=3600",
+        "TimeoutStopSec=3600",
     ):
         assert required in service_lines, f"missing service line: {required}"
 
     timeout_idx = service_lines.index("TimeoutStartSec=3600")
     assert timeout_idx > 0 and service_lines[timeout_idx - 1].startswith("# deadline basis:")
+    assert service_lines.index("TimeoutStopSec=3600") == timeout_idx + 1
 
     service_text = "\n".join(service_lines)
-    for forbidden in ("TimeoutSec=", "TimeoutStopSec=", "RuntimeMaxSec=", "WatchdogSec=", "ExitType=", "/usr/bin/timeout"):
+    for forbidden in ("TimeoutSec=", "RuntimeMaxSec=", "WatchdogSec=", "ExitType=", "/usr/bin/timeout"):
         assert forbidden not in service_text, f"forbidden timeout/unit key present: {forbidden}"
 
     for required in ("OnCalendar=*:00/15", "Persistent=true", "AccuracySec=15s", "WantedBy=timers.target"):
