@@ -112,7 +112,7 @@ def test_the_memory_adapter_keeps_the_same_rules_and_backs_up_to_a_file(tmp_path
 
 def test_the_file_store_is_private_and_stays_off_the_windows_drive(tmp_path, monkeypatch):
     assert default_path() == tmp_path / "engine" / FILE_NAME   # conftest points OC_ENGINE_DIR here
-    store = Store.open()
+    store = Store.open(create=True)
     try:
         assert store.path == (tmp_path / "engine" / FILE_NAME).resolve()
         assert store.read("PRAGMA journal_mode")[0][0] == "wal"
@@ -134,7 +134,7 @@ def test_the_file_store_is_private_and_stays_off_the_windows_drive(tmp_path, mon
 
 def test_two_processes_share_one_file(tmp_path):
     path = tmp_path / "engine" / FILE_NAME
-    store = Store.open(path)
+    store = Store.open(path, create=True)
     try:
         store.schema("mark", MARK_SCHEMA)
         go = tmp_path / "go"
@@ -210,16 +210,16 @@ def test_a_store_dropped_without_close_lets_go_of_its_file_at_once(tmp_path):
     collecting = gc.isenabled()
     gc.disable()   # what is closed here is closed by the drop itself, not by a collection
     try:
-        store = Store.open(folder / "dropped.sqlite3")
+        store = Store.open(folder / "dropped.sqlite3", create=True)
         store.read("SELECT 1")
-        assert len(_open_under(folder)) == 3   # the file, -wal and -shm
+        assert len(_open_under(folder)) == 4   # the file, -wal, -shm and .maintenance.lock
         del store
         assert _open_under(folder) == []
-        assert Store.open(folder / "one_line.sqlite3").read("SELECT 1")[0][0] == 1
+        assert Store.open(folder / "one_line.sqlite3", create=True).read("SELECT 1")[0][0] == 1
         assert _open_under(folder) == []
         assert Store.reader(folder / "one_line.sqlite3").read("SELECT 1")[0][0] == 1
         assert _open_under(folder) == []
-        with Store.open(folder / "closed.sqlite3") as kept:
+        with Store.open(folder / "closed.sqlite3", create=True) as kept:
             kept.read("SELECT 1")
             assert _open_under(folder)
         assert _open_under(folder) == []
@@ -251,7 +251,7 @@ def on_another_thread(work):
 def test_a_store_opened_on_one_thread_serves_every_other(tmp_path, kind):
     """Every store verb works on any thread, whichever thread opened the store."""
     folder = tmp_path / "engine"
-    store = on_another_thread((lambda: Store.open(folder / FILE_NAME)) if kind == "file" else Store.memory)
+    store = on_another_thread((lambda: Store.open(folder / FILE_NAME, create=True)) if kind == "file" else Store.memory)
     assert store.schema("mark", MARK_SCHEMA) == 2
     with store.write("mark") as tx:
         tx.execute("INSERT INTO mark_meta(key, value, updated_at) VALUES ('k1', 'loop', 1.0)")
@@ -276,7 +276,7 @@ def test_a_reader_opened_on_one_thread_reads_on_every_other_and_refuses_every_wr
     """Store.reader takes the store's one lock and check_same_thread=False: opened on one thread, it reads on
     another and on an asyncio.to_thread executor, and stays read-only on each of them."""
     path = tmp_path / "engine" / FILE_NAME
-    with Store.open(path) as live:
+    with Store.open(path, create=True) as live:
         live.schema("mark", MARK_SCHEMA)
         with live.write("mark") as tx:
             tx.execute("INSERT INTO mark_meta(key, value, updated_at) VALUES ('k', 'kept', 1.0)")
@@ -366,7 +366,7 @@ def test_another_threads_write_waits_for_this_transaction_and_never_joins_it():
 
 def test_threads_sharing_one_store_see_only_whole_transactions(tmp_path):
     """Writers and readers on one shared file store: every write lands and no read sees a torn transaction."""
-    store = Store.open(tmp_path / "engine" / FILE_NAME)
+    store = Store.open(tmp_path / "engine" / FILE_NAME, create=True)
     try:
         store.schema("mark", MARK_SCHEMA)
         torn: list = []

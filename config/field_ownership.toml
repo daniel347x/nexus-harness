@@ -235,6 +235,12 @@ kind = "job"
 unit = "oc-windows-watch.service"
 acts = ["own_failure", "notice"]
 
+[[non_session_actors]]
+id = "app:oc-manager-app"
+kind = "app"
+unit = "oc-manager-app.service"
+acts = ["own_failure", "mail", "close", "seal", "reopen", "pause", "pairing", "new_manager", "interrupt", "account_default", "account_switch", "login_renewal", "chatgpt_switch", "effort", "resume"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
@@ -263,7 +269,7 @@ owner_unit = "unit3"
 manager = "system"
 class = "timer_job"
 timer = "oc-upgrade-watch.timer"
-halt_class = "pause"
+halt_class = "run"
 
 [[units]]
 unit = "oc-base-warm.service"
@@ -379,6 +385,20 @@ owner_unit = "unit8"
 manager = "system"
 class = "timer_job"
 timer = "oc-boom.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-manager-app.service"
+owner_unit = "unit9"
+manager = "system"
+class = "continuous_service"
+
+[[units]]
+unit = "oc-engine-retention.service"
+owner_unit = "unit2"
+manager = "system"
+class = "timer_job"
+timer = "oc-engine-retention.timer"
 halt_class = "pause"
 
 [[fields]]

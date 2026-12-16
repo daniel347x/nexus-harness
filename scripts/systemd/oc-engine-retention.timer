@@ -1,0 +1,10 @@
+[Unit]
+Description=Run engine store retention daily (opencode-companion oc.sh engine_retention)
+
+[Timer]
+OnCalendar=daily
+Persistent=false
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

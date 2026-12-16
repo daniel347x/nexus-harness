@@ -390,6 +390,7 @@ def run_step(
                     now=now,
                     cwd=eff_cwd,
                     system_prompt=eff_prompt,
+                    require_seat=f"program:{canon_program}",
                 )
             except (oc_backend.SeatError, StateRefused, IdentityRefused) as err:
                 results.append({
