@@ -56,9 +56,10 @@ def run_fixture(tmp_path, suite, *, real_time_markdown=False, marker='true', fai
 def test_native_dialog_fixtures_use_real_frames(tmp_path, suite, real_time_markdown):
     outcome, call, results = run_fixture(tmp_path, suite, real_time_markdown=real_time_markdown)
     command = call.args[0]
-    assert command[0] == '/mnt/c/Program Files/nodejs/node.exe'
+    assert command[0] == runner.DEFAULT_LINUX_NODE
     assert command[1].endswith('/transcription-pane/tests/run_tap_browser.cjs')
     assert command[2] == f'http://127.0.0.1:12345/transcription-pane/tests/{suite}.html'
+    assert command[5] == runner.HEADLESS_CHROME_WRAPPER
     assert command[-2:] == [suite, '90000' if suite == 'phone-manager' else '30000']
     assert call.kwargs['timeout'] == (105 if suite == 'phone-manager' else 45)
     assert not any('--virtual-time-budget' in arg for arg in command)
@@ -90,9 +91,10 @@ def test_native_dialog_fixtures_keep_completion_and_failure_reporting(tmp_path, 
 def test_named_native_dialog_fixtures_accept_true_completion(tmp_path, suite):
     outcome, call, results = run_fixture(tmp_path, suite, entry_point=named_runner)
     command = call.args[0]
-    assert command[0] == '/mnt/c/Program Files/nodejs/node.exe'
+    assert command[0] == runner.DEFAULT_LINUX_NODE
     assert command[1].endswith('/transcription-pane/tests/run_tap_browser.cjs')
     assert command[2] == f'http://127.0.0.1:12345/transcription-pane/tests/{suite}.html'
+    assert command[5] == runner.HEADLESS_CHROME_WRAPPER
     assert command[-1] == suite  # The driver retains its existing default observation horizon.
     assert call.kwargs['timeout'] == 45
     assert not any('--virtual-time-budget' in arg for arg in command)
@@ -161,3 +163,29 @@ def test_view_tags_use_real_frames_and_keep_scale_opt_in(tmp_path, suite, fixtur
     assert (suite in runner.SUITES) is (suite == 'view-tags')
     assert not any('--virtual-time-budget' in arg for arg in command)
     assert outcome == 0 and results[0]['passed'] is True
+
+
+@pytest.mark.parametrize('entry_point', [runner, named_runner], ids=['policy', 'named'])
+def test_dump_dom_suites_launch_strictly_through_headless_chrome_wrapper(tmp_path, entry_point):
+    outcome, call, results = run_fixture(tmp_path, 'model-picker', entry_point=entry_point)
+    command = call.args[0]
+    assert command[0] == 'bash'
+    assert command[1] == runner.HEADLESS_CHROME_WRAPPER
+    assert command[2] == '--full-chrome'
+    assert '--dump-dom' in command
+    assert not any(arg.startswith('--headless') for arg in command)
+    assert not any(arg.startswith('--user-data-dir') for arg in command)
+    assert outcome == 0 and results[0]['passed'] is True
+
+
+def test_browser_pair_refuses_windows_exe_binaries():
+    import argparse
+    parser = argparse.ArgumentParser()
+    runner.add_browser_options(parser)
+    for bad in (
+        ['--chrome', '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe'],
+        ['--node', '/mnt/c/Program Files/nodejs/node.exe'],
+    ):
+        args = parser.parse_args(bad)
+        with pytest.raises(SystemExit):
+            runner.browser_pair(parser, args)

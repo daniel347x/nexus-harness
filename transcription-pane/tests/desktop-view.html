@@ -8,7 +8,7 @@ const DEAD=new Set(['conversation-presenter.css','conversation-presenter.js','co
 globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(input&&input.url)||String(input);let base='';
   try{base=new URL(url,location.href).pathname.split('/').pop()||'';}catch(_){base='';}
   if(DEAD.has(base))return new Response('',{status:200,headers:{'Content-Type':'text/plain'}});
-  return REAL(input,init);})();})();
+  return REAL(input,init);};})();
 </script>
 <script src="view-roots-fake.js"></script>
 <script>
@@ -59,7 +59,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const page=(from,count=40,q=t)=>{const events=[];if(q===t)for(let n=from;n<Math.min(N,from+count);n++)events.push(ev(n));const more=q===t && from+count<N;
       return env({...t,sessionRef:q.sessionRef,scopeRef:q.scopeRef,events,branches:[],diagnostics:[],traces:[],status:'complete',change:'snapshot',hasMore:more,
         ...(more?{nextCursor:'c'+(from+count)}:{}),deltaCursor:ref('D'),targetInfo:t,liveState:{status:'ready'}});};
-    fx.accountPosts=[];fx.defaultPosts=[];fx.accountCancels=[];fx.accountOperation=null;fx.accountPhase='waiting';
+    fx.accountPosts=[];fx.defaultPosts=[];fx.accountOperation=null;fx.accountPhase='waiting';fx.accountDetail='';
     fx.transport=async(url,opts={})=>{
       fx.requests.push(String(url));const u=new URL(String(url),'http://inert'),q=Object.fromEntries(u.searchParams),body=opts.body?JSON.parse(opts.body):null;let d;
       if((opts.method || 'GET')!=='GET'&&/^\/api\/(marks|item-stars)(\/|$)/.test(u.pathname))fx.markWrites.push(String(url));
@@ -77,10 +77,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
           {kind:'weekly_scoped',label:'Fable weekly',percent:work?63:40,resets_at:now+(work?259200:50400)}]}};
       }
       else if(u.pathname==='/api/claude/account-switch'&&opts.method==='POST'){
-        fx.accountPosts.push(body);d=env({operation:fx.accountOperation={id:body.operationId,account:body.account,phase:fx.accountPhase,canCancel:fx.accountPhase==='waiting'}});
-      }
-      else if(u.pathname==='/api/claude/account-switch/cancel'){
-        fx.accountCancels.push(body);d=env({operation:fx.accountOperation={...fx.accountOperation,phase:'cancelled',canCancel:false,detail:'Switch cancelled; Personal stays active.'}});
+        fx.accountPosts.push(body);d=env({operation:fx.accountOperation={id:body.operationId,account:body.account,phase:fx.accountPhase,detail:fx.accountDetail}});
       }
       else if(u.pathname==='/api/claude/account-switch')d=env({operation:fx.accountOperation});
       else if(u.pathname==='/api/claude/sessions')d=env({sessions:[manager,qw],status:'complete',hasMore:false});
@@ -327,7 +324,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     }
     {
       const root=el('claude-account'),a=sel=>root.querySelector(sel),personal=a('[data-account="personal"]'),work=a('[data-account="work"]');
-      const details=a('[data-account-details]'),switcher=a('[data-account-switch]'),cancel=a('[data-account-cancel]');
+      const details=a('[data-account-details]'),switcher=a('[data-account-switch]');
       const quotas=()=>[...a('[data-account-quotas]').querySelectorAll('.account-quota')],accountApi=w.OCAccounts.get(root);
       // The account widgets sit behind the header's Usage, collapsed by default (still mounted and reading underneath).
       await until(()=>quotas().length===2,'initial account quota · '+w.fixture.errors.join('; '));
@@ -336,7 +333,8 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       const ring=w.getComputedStyle(personal).outlineColor;
       check('desktop: the account quota sheet starts folded; Personal has the active green ring, independently of the view',!details.open&&
         personal.dataset.active==='true'&&work.dataset.active==='false'&&personal.getAttribute('aria-pressed')==='true'&&
-        w.getComputedStyle(personal).outlineStyle==='solid'&&ring==='rgb(76, 217, 100)'&&fx.accountPosts.length===0);
+        w.getComputedStyle(personal).outlineStyle==='solid'&&ring==='rgb(76, 217, 100)'&&fx.accountPosts.length===0&&
+        [...root.querySelectorAll('.account-actions button')].every(b=>!/cancel/i.test(b.textContent))&&!('cancel' in accountApi));
       work.click();await until(()=>quotas()[0]?.querySelector('.m-meter-percent').textContent==='81% used','Work quota');
       check('desktop: one Work tap views own quota only, keeps Personal as new-work default, and exposes separate default/restart actions',
         details.open&&a('[data-account-viewing]').textContent==='Viewing Work quota\nNOT the default for new work · Personal is default for new work'&&
@@ -347,51 +345,38 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         w.getComputedStyle(work).outlineColor==='rgb(255, 180, 84)'&&fx.accountPosts.length===0&&
         switcher.textContent==='Move everything now (restart) · Work'&&!switcher.disabled&&
         a('[data-account-default]').textContent==='Use Work for new work'&&fx.requests.some(u=>u==='/api/usage?account=work'));
-      switcher.click();switcher.click();await until(()=>root.dataset.phase==='waiting'&&!cancel.hidden&&!accountApi.state.submitting,'waiting switch');const posted=fx.accountPosts[0];
-      check('desktop: explicit Switch sends exactly one labelled request with persisted ID; waiting explains the quiet host restart and offers Cancel',
+      switcher.click();switcher.click();await until(()=>root.dataset.phase==='waiting'&&!accountApi.state.submitting,'waiting switch');const posted=fx.accountPosts[0];
+      check('desktop: explicit Switch sends one synchronous labelled POST with no sessionStorage journal or cancel button',
         fx.accountPosts.length===1&&Object.keys(posted).sort().join('|')==='account|backend|operationId|schemaVersion'&&
         posted.account==='work'&&posted.backend==='claude'&&posted.schemaVersion===1&&typeof posted.operationId==='string'&&posted.operationId.length>10&&
-        JSON.parse(w.sessionStorage.getItem('pane_claude_account_switch_v1')).id===posted.operationId&&switcher.disabled&&!cancel.hidden&&
-        /Running sessions keep their original login; Manager readiness will be reported separately/.test(a('[data-account-status]').textContent)&&
-        w.getComputedStyle(a('[data-account-status]')).whiteSpace==='normal');
+        !w.sessionStorage.getItem('pane_claude_account_switch_v1')&&[...root.querySelectorAll('.account-actions button')].every(b=>!/cancel/i.test(b.textContent))&&
+        /Last switch press · Work · waiting.*not current default or migration evidence/.test(a('[data-account-status]').textContent)&&
+        w.getComputedStyle(a('[data-account-status]')).whiteSpace==='normal'&&!fx.requests.some(u=>u.includes('/cancel')));
       personal.click();await until(()=>quotas()[0]?.querySelector('.m-meter-percent').textContent==='45% used','Personal while waiting');
       work.click();await until(()=>quotas()[0]?.querySelector('.m-meter-percent').textContent==='81% used','Work while waiting');
-      check('desktop: both account views remain usable while waiting, with no additional switch and no active-account change',!personal.disabled&&!work.disabled&&
-        fx.accountPosts.length===1&&personal.dataset.active==='true'&&!cancel.hidden&&switcher.disabled);
-      cancel.click();await until(()=>root.dataset.phase==='cancelled'&&!switcher.disabled,'cancelled switch');
-      check('desktop: Cancel uses the same ID, is terminal and re-enables immediately, with Personal still active',fx.accountCancels.length===1&&
-        Object.keys(fx.accountCancels[0]).sort().join('|')==='backend|operationId|schemaVersion'&&fx.accountCancels[0].operationId===posted.operationId&&
-        fx.accountCancels[0].backend==='claude'&&fx.accountCancels[0].schemaVersion===1&&cancel.hidden&&root.dataset.busy==='false'&&
-        personal.dataset.active==='true'&&work.dataset.active==='false'&&a('[data-account-current]').textContent==='Personal'&&!w.sessionStorage.getItem('pane_claude_account_switch_v1'));
-      fx.accountPhase='switching';switcher.click();await until(()=>root.dataset.phase==='switching','host stopping');
-      check('desktop: stopping/restarting offers no Cancel and explains it is too late; viewing still works',cancel.hidden&&switcher.disabled&&!personal.disabled&&!work.disabled&&
-        /stopping admission won; host exit and replacement readiness are not yet proved. Too late to cancel/.test(a('[data-account-status]').textContent)&&fx.accountPosts.length===2&&
-        fx.accountPosts[1].operationId!==posted.operationId&&personal.dataset.active==='true');
-      const observe=async phase=>{fx.accountOperation={...fx.accountOperation,...phase,canCancel:false};accountApi.state.pendingId=null;await accountApi.refresh(false);};
-      await observe({phase:'unknown',detail:'Evidence pending; query this same ID.'});
-      check('desktop: unknown remains query-only after rehydration, with no second POST',root.dataset.phase==='unknown'&&fx.accountPosts.length===2&&switcher.disabled&&cancel.hidden);
-      await observe({phase:'starting',detail:'Personal replacement starting; Manager pending; notice pending.'});
-      check('desktop: viable replacement says starting, never failed/ready/resumed',root.dataset.phase==='starting'&&/Replacement starting; not ready yet.*Manager pending/.test(a('[data-account-status]').textContent)&&personal.dataset.active==='true');
-      await observe({phase:'restored',detail:'Switch failed; personal service restored. Manager pending; notice scheduled.'});
-      const oldRestore={...fx.accountOperation};
-      check('desktop: failed switch/old service restored keeps Personal ringed and Manager/notice pending honest',root.dataset.phase==='restored'&&/Switch failed; personal service restored.*Manager pending; notice scheduled/.test(a('[data-account-status]').textContent)&&personal.dataset.active==='true'&&work.dataset.active==='false');
-      fx.accountSelected='work';await observe({id:oldRestore.id+'-later',phase:'starting',detail:'Work selected; replacement starting. Manager pending; notice pending.'});
-      check('desktop: Work selection alone rings Work but does not claim operation active',work.dataset.active==='true'&&personal.dataset.active==='false'&&root.dataset.phase==='starting');
-      await observe({phase:'active',detail:'Work host ready. Manager pending; notice scheduled.'});
+      check('desktop: both account views remain usable after a switch press, with no additional switch and no active-account change',!personal.disabled&&!work.disabled&&
+        fx.accountPosts.length===1&&personal.dataset.active==='true');
+      fx.accountPhase='restored';fx.accountDetail='Switch failed; personal service restored. Manager pending; notice scheduled.';
+      switcher.click();await until(()=>root.dataset.phase==='restored'&&!accountApi.state.submitting,'restored switch');
+      check('desktop: failed switch/old service restored keeps Personal ringed and Manager/notice pending honest',root.dataset.phase==='restored'&&
+        /Switch failed; personal service restored.*Manager pending; notice scheduled/.test(a('[data-account-status]').textContent)&&
+        personal.dataset.active==='true'&&work.dataset.active==='false'&&fx.accountPosts.length===2&&fx.accountPosts[1].operationId!==posted.operationId);
+      fx.accountSelected='work';await accountApi.refresh(false);
+      check('desktop: Work selection alone rings Work without clearing or altering the historical switch press receipt',work.dataset.active==='true'&&personal.dataset.active==='false'&&
+        root.dataset.phase==='restored'&&fx.accountPosts.length===2);
+      work.click();fx.accountPhase='active';fx.accountDetail='Work host ready. Manager pending; notice scheduled.';
+      switcher.click();await until(()=>root.dataset.phase==='active'&&!accountApi.state.submitting,'active switch');
       check('desktop: ready Work host does not claim a resumed Manager or delivered notice',/Work host ready. Manager pending; notice scheduled/.test(a('[data-account-status]').textContent)&&root.dataset.phase==='active');
-      await observe(oldRestore);
-      check('desktop: historical old-restore receipt never repaints today\'s selected Work ring',work.dataset.active==='true'&&personal.dataset.active==='false'&&fx.accountPosts.length===2);
-      await observe({...oldRestore,phase:'waiting',canCancel:true});personal.click();
+      personal.click();
       const use=a('[data-account-default]');
-      check('desktop: a waiting maintenance restart never disables default-only selection',!use.disabled&&use.textContent==='Use Personal for new work');
+      check('desktop: default-only selection stays enabled after switch receipts',!use.disabled&&use.textContent==='Use Personal for new work');
       use.click();await until(()=>fx.defaultPosts.length===1&&!accountApi.state.using&&personal.dataset.active==='true','default-only choice');
-      check('desktop: one Use changes only default and keeps actual running accounts and restart receipt distinct',
-        fx.accountPosts.length===2&&fx.defaultPosts[0].account==='personal'&&
-        a('[data-account-running]').textContent==='Still running on Personal: 2'&&fx.accountOperation.phase==='waiting');
+      check('desktop: one Use changes only default and keeps actual running accounts and switch receipt distinct',
+        fx.accountPosts.length===3&&fx.defaultPosts[0].account==='personal'&&
+        a('[data-account-running]').textContent==='Still running on Personal: 2'&&!fx.requests.some(u=>u.includes('/cancel')));
       fx.accountSelected='personal';
-      // Synthetic-operation teardown only; no native host exists in this fixture.
-      w.clearTimeout(accountApi.state.timer);accountApi.state.pendingId=null;accountApi.state.operation=null;fx.accountOperation=null;
-      w.sessionStorage.removeItem('pane_claude_account_switch_v1');await accountApi.refresh();details.open=false;el('usage-toggle').click();
+      accountApi.state.press=null;accountApi.state.error=null;fx.accountOperation=null;fx.accountPhase='waiting';fx.accountDetail='';
+      await accountApi.refresh();details.open=false;el('usage-toggle').click();
     }
     const inner=el('claude-sessions-frame');
     await initSessionsFrame();

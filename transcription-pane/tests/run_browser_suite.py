@@ -17,14 +17,14 @@ import time
 
 from run_browser_checks import SUITES, CDP_SUITES, CDP_DRIVERS, DEVICE_SUITES, NATIVE_DIALOG_SUITES, FixtureFiles, check_nexus_md
 from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
-from run_browser_checks import add_browser_options, browser_pair, write_provenance
+from run_browser_checks import add_browser_options, browser_pair, headless_wrapper_call, write_provenance
 
 
 # @beacon[
 #   id=opc-pane-tests@run_browser_suite.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs named actual-markup suites with external receipts and a finally-cleaned profile per suite; trusted-input suites share the main runner's CDP selection and native-dialog phone fixtures retain their true completion-marker requirement. Sweeps day-old crash leftovers. Uses the main runner's explicit browser/node pair and provenance.json.,
+#   comment=Runs named actual-markup suites with external receipts and isolated profiles; both --dump-dom and CDP suites launch strictly through scripts/headless_chrome.sh (--full-chrome, private /tmp/oc-chrome-* profile, --headless=new) with Linux Node, refusing Windows .exe binaries. Trusted-input suites share the main runner's CDP selection and native-dialog phone fixtures retain their true completion-marker requirement. Sweeps day-old crash leftovers and writes provenance.json.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -83,11 +83,15 @@ def main():
                     print(json.dumps(results[-1]), flush=True)
                     (receipt / 'browser.json').write_text(json.dumps(results, indent=2) + '\n')
                     continue
-                process = subprocess.run([args.chrome, '--headless=new', '--disable-gpu', '--no-first-run',
-                    '--no-default-browser-check', '--virtual-time-budget=16000', '--window-size=1400,1000',
-                    '--user-data-dir=' + native(profile), '--dump-dom',
-                    f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{suite}.html'],
-                    capture_output=True, timeout=45)
+                dump_cmd, dump_env = headless_wrapper_call(repo, args.chrome, [
+                    '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+                    '--virtual-time-budget=16000', '--window-size=1400,1000', '--dump-dom',
+                    f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{suite}.html',
+                ])
+                run_kwargs = dict(capture_output=True, timeout=45)
+                if dump_env is not None:
+                    run_kwargs['env'] = dump_env
+                process = subprocess.run(dump_cmd, **run_kwargs)
                 (receipt / (suite + '.dom')).write_bytes(process.stdout)
                 (receipt / (suite + '.stderr')).write_bytes(process.stderr)
                 dom = process.stdout.decode('utf-8', errors='replace')

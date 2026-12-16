@@ -37,7 +37,7 @@ function panel() {
   const buttonRow = element();
   personal.parentNode = buttonRow; work.parentNode = buttonRow;
   buttonRow.appendChild = function (node) { this.children.push(node); buttons.push(node); node.parentNode = this; return node; };
-  const viewing = element(), switchButton = element(), cancel = element(), quotas = element(), quotaStatus = element(), refresh = element();
+  const viewing = element(), switchButton = element(), quotas = element(), quotaStatus = element(), refresh = element();
   const renewalControls = element();
   const neonRowsHost = element();
   const neon = {
@@ -52,7 +52,6 @@ function panel() {
     '[data-account-status]': status,
     '[data-account-viewing]': viewing,
     '[data-account-switch]': switchButton,
-    '[data-account-cancel]': cancel,
     '[data-account-quotas]': quotas,
     '[data-account-quota-status]': quotaStatus,
     '[data-account-refresh]': refresh,
@@ -65,7 +64,7 @@ function panel() {
     setAttribute(name, value) { this.attrs[name] = String(value); },
     getAttribute(name) { return this.attrs[name] ?? null; },
   };
-  return { root, current, identity, status, personal, work, buttons, buttonRow, viewing, switchButton, cancel, quotas, quotaStatus,
+  return { root, current, identity, status, personal, work, buttons, buttonRow, viewing, switchButton, quotas, quotaStatus,
     refresh, renewalControls, header: element(), neon, neonRows: neonRowsHost };
 }
 
@@ -87,7 +86,7 @@ function accounts({ selected = 'personal', epoch = 4, available = true, installe
 
 function operation(phase, account = 'work', detail = '') {
   return { id: 'op-1', account, fromAccount: 'personal', phase, detail,
-    startedAt: 1, updatedAt: 2, finishedAt: phase === 'active' ? 3 : null, durationSeconds: 2, canCancel: phase === 'waiting' };
+    startedAt: 1, updatedAt: 2, finishedAt: phase === 'active' ? 3 : null, durationSeconds: 2 };
 }
 
 function quota(label, percent = label === 'work' ? 12 : 76) {
@@ -360,7 +359,6 @@ test('only explicit Switch posts the label and ID; the reply decides the outcome
   assert.match(page.ui.status.textContent, /not current default or migration evidence/);
   assert.equal(page.ui.root.getAttribute('data-phase'), 'waiting');
   assert.equal(page.ui.personal.getAttribute('data-active'), 'true');
-  assert.equal(page.ui.cancel.hidden, false, 'a waiting switch can be cancelled');
   assert.equal(page.requests.some(r=>r.url.includes('operationId=')), false, 'no receipt poll exists');
   assert.equal(page.requests.filter(r=>r.url==='/api/claude/account-switch').length, 1, 'one POST only');
   assert.equal(page.events.at(-1).type, 'oc-account-switch');
@@ -400,7 +398,6 @@ test('a non-OK switch refusal surfaces the server error and keeps the active rin
   assert.match(page.ui.status.textContent, /another switch is already in progress/);
   assert.equal(page.ui.personal.getAttribute('data-active'), 'true');
   assert.equal(page.ui.root.getAttribute('data-phase'), 'ready');
-  assert.equal(page.ui.cancel.hidden, true);
   assert.equal(page.storage.size, 0);
 });
 
@@ -678,39 +675,27 @@ for (const [name, credits, expected] of [
   assert.match(banked.textContent, expected);
 });
 
-test('Cancel while waiting posts exactly the saved operation and leaves Personal ringed', async () => {
-  const cancelled=operation('cancelled','work','Switch cancelled; personal is still active');
-  const page=boot({routes:[{status:200,body:accounts()},
-    {status:202,body:{schemaVersion:1,backend:'claude-accounts',operation:operation('waiting')}},
-    {status:200,body:accounts()},
-    {status:200,body:{operation:cancelled}},
-    {status:200,body:accounts()}]});
+test('Dan cut #4: no account-switch cancel control, API method, or /cancel route exists', async () => {
+  const page = boot({ routes: [
+    { status: 200, body: accounts() },
+    { status: 202, body: { schemaVersion: 1, backend: 'claude-accounts', operation: operation('waiting') } },
+    { status: 200, body: accounts() },
+  ] });
   await tick();
+  const control = page.api.get(page.ui.root);
+  assert.equal('cancel' in control, false, 'account-switch API exposes no cancel method');
+  assert.equal('cancelling' in control.state, false, 'account-switch state keeps no cancelling flag');
+  assert.equal(source.includes('/cancel'), false, 'account-switch.js references no /cancel route');
+  assert.equal(source.includes('Cancel switch'), false, 'account-switch.js renders no Cancel switch control');
+  for (const file of ['index.html', 'm.html']) {
+    const html = fs.readFileSync(path.join(__dirname, '../static', file), 'utf8');
+    assert.equal(html.includes('Cancel switch'), false, file + ' contains no Cancel switch button');
+    assert.match(html, /<div class="account-actions"><button type="button" data-account-switch disabled>Switch<\/button><\/div>/,
+      file + ' keeps only the Switch button in .account-actions');
+  }
   page.ui.work.listeners.click(); await tick();
-  assert.equal(page.ui.cancel.hidden,true,'no operation until an explicit Switch');
   page.ui.switchButton.listeners.click(); await tick(); await tick();
-  assert.equal(page.ui.cancel.hidden,false);
-  page.ui.cancel.listeners.click(); await tick(); await tick();
-  const posts=page.requests.filter(r=>r.method==='POST');
-  assert.equal(posts.length,2);
-  assert.equal(posts[1].url,'/api/claude/account-switch/cancel');
-  assert.deepEqual(posts[1].body,{schemaVersion:1,backend:'claude',operationId:'op-1'});
-  assert.equal(page.ui.personal.getAttribute('data-active'),'true');
-  assert.equal(page.ui.cancel.hidden,true);
-  assert.match(page.ui.status.textContent,/cancelled/);
-  assert.equal(page.storage.size,0);
-});
-
-test('a lost Cancel reply says the outcome is not known and never posts another switch', async () => {
-  const page=boot({routes:[{status:200,body:accounts()},
-    {status:202,body:{operation:operation('waiting')}},
-    {status:200,body:accounts()},new Error('reply lost'),{status:200,body:accounts()}]});
-  await tick();page.ui.work.listeners.click();await tick();
-  page.ui.switchButton.listeners.click();await tick();await tick();
-  page.ui.cancel.listeners.click();await tick();await tick();
-  assert.equal(page.requests.filter(r=>r.method==='POST').length,2, 'the switch and its Cancel only');
-  assert.match(page.ui.status.textContent, /Cancel reply lost; the switch outcome is not known: reply lost/);
-  assert.equal(page.storage.size,0);
+  assert.equal(page.requests.some(r => r.url.includes('/cancel')), false, 'no /cancel POST is ever sent');
 });
 
 test('the polling cadence runs only while the page is visible and a visibilitychange reads once', async () => {
