@@ -935,8 +935,8 @@ def check_file(path: str) -> tuple[str, str]:
             local = path
         elif path.startswith("/"):
             try:
-                cp = subprocess.run(["wsl.exe", "-e", "test", "-f", path], capture_output=True, timeout=30)
-            except (OSError, subprocess.TimeoutExpired) as e:
+                cp = subprocess.run(["wsl.exe", "-e", "test", "-f", path], capture_output=True)
+            except OSError as e:
                 return "note", f"Linux-only path; could not ask WSL ({str(e)[:80]}) — check it there by hand"
             if cp.returncode == 0:
                 return "ok", "exists in WSL (Linux-only path; checked with wsl.exe test -f)"
@@ -1247,14 +1247,14 @@ async def run(args: argparse.Namespace, *, room: Room | None = None) -> int:
 
     # ---- server (OpenCode). Its problems are judged at the end, once the routes are known (zero sleep/retry).
     try:
-        code, info = oc_request("GET", "/api/info", timeout=20)
+        code, info = oc_request("GET", "/api/info")
     except Exception as e:  # noqa: BLE001  — refused / unreachable
         code, info = 0, str(e)
     oc_up = code == 200 and isinstance(info, dict) and bool(info.get("version"))
     if oc_up:
         r.ok("server /api/info", f"v{info.get('version')} · pid {info.get('pid')}")
         try:
-            code, mcp = oc_request("GET", "/api/mcp", timeout=60)
+            code, mcp = oc_request("GET", "/api/mcp")
         except Exception as e:  # noqa: BLE001
             code, mcp = 0, str(e)
         if code == 200 and isinstance(mcp, list):

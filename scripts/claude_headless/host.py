@@ -181,102 +181,172 @@ def _extract_claude_usage(usage: Mapping[str, Any] | None) -> int | None:
     return sum(v for v in parts if type(v) is int and v >= 0)
 
 
+class ProtectedReadbackResult(tuple):
+    """4-tuple (ok, applied_model, code, detail) carrying `clear_model` for positive other-route reports."""
+
+    clear_model: bool
+
+    def __new__(
+        cls,
+        ok: bool,
+        applied_model: str | None,
+        code: str | None,
+        detail: str | None,
+        *,
+        clear_model: bool = False,
+    ) -> "ProtectedReadbackResult":
+        obj = super().__new__(cls, (ok, applied_model, code, detail))
+        obj.clear_model = bool(clear_model)
+        return obj
+
+
 # @beacon[
 #   id=claude-headless@_validate_settings_readback,
 #   slice_labels=opc-claude-host-sessions,opc-claude-seats,
 #   kind=ast,
-#   comment=Validate the single native get_settings envelope and its actual installed-engine route facts: applied.apiProvider firstParty, served_settings_state ok and one source object naming flagSettings, plus model and optional refusal fields; the same validator serves initial confirmation and every protected write without a fallback reply shape.,
+#   comment=Validate the single native get_settings envelope and its actual installed-engine route facts: applied.apiProvider firstParty, served_settings_state ok and one source object naming flagSettings, plus model and optional refusal fields; sets clear_model=True strictly on a positive report of another provider or another/extra settings source, serving initial confirmation and every protected write without a fallback reply shape.,
 # ]
-def _validate_settings_readback(record: Any) -> tuple[bool, str | None, str | None, str | None]:
+def _validate_settings_readback(record: Any) -> ProtectedReadbackResult:
     """Return the native model only for the supported route in the observed Claude Code reply shape."""
     if not isinstance(record, Mapping) or record.get("status") != "success":
-        return (False, None, "readback_failed", "get_settings readback did not succeed")
+        return ProtectedReadbackResult(
+            False, None, "readback_failed", "get_settings readback did not succeed", clear_model=False
+        )
     outer = record.get("response")
     if not isinstance(outer, Mapping):
-        return (False, None, "readback_missing_field", "get_settings response envelope missing")
+        return ProtectedReadbackResult(
+            False, None, "readback_missing_field", "get_settings response envelope missing", clear_model=False
+        )
     body = outer.get("response")
     if not isinstance(body, Mapping):
-        return (False, None, "readback_missing_field", "get_settings response body missing")
+        return ProtectedReadbackResult(
+            False, None, "readback_missing_field", "get_settings response body missing", clear_model=False
+        )
+
+    applied = body.get("applied")
+    applied_map = applied if isinstance(applied, Mapping) else None
+    api_provider = applied_map.get("apiProvider") if applied_map is not None else None
+    other_provider = isinstance(api_provider, str) and bool(api_provider.strip()) and api_provider != "firstParty"
+    key_parts = (body, applied_map) if applied_map is not None else (body,)
+    has_api_key = any(bool(part.get(key)) for part in key_parts for key in ("apiKey", "apiKeySource"))
+    sources = body.get("sources")
+    other_source = (
+        isinstance(sources, list)
+        and len(sources) > 0
+        and any(
+            isinstance(entry, Mapping)
+            and isinstance(entry.get("source"), str)
+            and bool(entry["source"].strip())
+            and entry["source"] != "flagSettings"
+            for entry in sources
+        )
+    )
+    other_route = other_provider or has_api_key or other_source
 
     if body.get("ineligible") is True or (
         "ineligible" in body and body.get("ineligible") not in (False, None)
     ):
-        return (False, None, "readback_ineligible", "get_settings readback reports route ineligible")
+        return ProtectedReadbackResult(
+            False, None, "readback_ineligible", "get_settings readback reports route ineligible",
+            clear_model=other_route,
+        )
 
     if "errors" in body:
         errors_val = body["errors"]
         if not isinstance(errors_val, list) or len(errors_val) > 0:
-            return (
+            return ProtectedReadbackResult(
                 False,
                 None,
                 "readback_errors",
                 f"get_settings readback has non-empty or invalid errors: {errors_val!r}",
+                clear_model=other_route,
             )
 
     if "withheld" in body and body["withheld"] is not False:
-        return (
+        return ProtectedReadbackResult(
             False,
             None,
             "readback_withheld",
             f"get_settings readback withheld={body['withheld']!r}",
+            clear_model=other_route,
         )
 
-    applied = body.get("applied")
-    if not isinstance(applied, Mapping):
-        return (False, None, "readback_missing_field", "get_settings readback missing applied block")
+    if applied_map is None:
+        return ProtectedReadbackResult(
+            False, None, "readback_missing_field", "get_settings readback missing applied block",
+            clear_model=other_route,
+        )
 
-    applied_model = applied.get("model")
+    applied_model = applied_map.get("model")
     if not isinstance(applied_model, str) or not applied_model.strip():
-        return (False, None, "readback_missing_field", "get_settings readback missing applied.model")
+        return ProtectedReadbackResult(
+            False, None, "readback_missing_field", "get_settings readback missing applied.model",
+            clear_model=other_route,
+        )
 
-    if applied.get("apiProvider") != "firstParty":
-        return (
+    if applied_map.get("apiProvider") != "firstParty":
+        return ProtectedReadbackResult(
             False,
             None,
-            "readback_missing_field" if "apiProvider" not in applied else "readback_ineligible",
+            "readback_missing_field" if "apiProvider" not in applied_map else "readback_ineligible",
             "get_settings applied.apiProvider is missing or is not firstParty",
+            clear_model=other_route,
         )
-    if any(part.get(key) for part in (body, applied) for key in ("apiKey", "apiKeySource")):
-        return (False, None, "readback_ineligible", "get_settings readback reports API key billing")
+    if has_api_key:
+        return ProtectedReadbackResult(
+            False, None, "readback_ineligible", "get_settings readback reports API key billing",
+            clear_model=True,
+        )
     if body.get("served_settings_state") != "ok":
-        return (
-            False, None,
+        return ProtectedReadbackResult(
+            False,
+            None,
             "readback_missing_field" if "served_settings_state" not in body else "readback_ineligible",
             "get_settings served_settings_state is missing or is not ok",
+            clear_model=other_route,
         )
-    sources = body.get("sources")
     if not (
         isinstance(sources, list) and len(sources) == 1
         and isinstance(sources[0], Mapping) and sources[0].get("source") == "flagSettings"
     ):
-        return (
-            False, None,
+        return ProtectedReadbackResult(
+            False,
+            None,
             "readback_missing_field" if "sources" not in body else "readback_ineligible",
             "get_settings sources must contain exactly one native entry naming flagSettings",
+            clear_model=other_route,
         )
-    return (True, applied_model.strip(), None, None)
+    return ProtectedReadbackResult(True, applied_model.strip(), None, None, clear_model=False)
 
 
 def validate_protected_readback(
     record: Any,
     expanded_exclusions: frozenset[str],
     catalog: Mapping[str, Any] | None,
-) -> tuple[bool, str | None, str | None, str | None]:
+) -> ProtectedReadbackResult:
     """Validate the native route once, then prove its canonical model against the protected program's catalog."""
     import oc_backend
 
-    ok, applied_model, code, detail = _validate_settings_readback(record)
+    result = _validate_settings_readback(record)
+    ok, applied_model, code, detail = result
     if not ok:
-        return (False, None, code, detail)
+        return result
+    assert applied_model is not None
     try:
         canonical_applied = oc_backend.canonical_model_id("claude", applied_model)
     except oc_backend.SeatError as err:
-        return (False, None, "not_proved", f"unrecognized Claude readback model {applied_model!r}: {err}")
+        return ProtectedReadbackResult(
+            False, None, "not_proved", f"unrecognized Claude readback model {applied_model!r}: {err}",
+            clear_model=False,
+        )
 
     check = session_writers._check_catalog_model(canonical_applied, expanded_exclusions, catalog)
     if not check["proved"]:
-        return (False, canonical_applied, check["code"] or "not_proved", check["reason"])
-    return (True, canonical_applied, None, None)
+        return ProtectedReadbackResult(
+            False, canonical_applied, check["code"] or "not_proved", check["reason"],
+            clear_model=False,
+        )
+    return ProtectedReadbackResult(True, canonical_applied, None, None, clear_model=False)
 
 
 from .restart_record import mark_drained
@@ -668,18 +738,21 @@ class NativeSession:
                 }
             expanded_exclusions = expanded
             readback_record = await self._run_protected_readback()
-            ok, applied_model, ref_code, ref_detail = validate_protected_readback(
+            readback_result = validate_protected_readback(
                 readback_record,
                 expanded_exclusions,
                 eff_catalog,
             )
+            ok, applied_model, ref_code, ref_detail = readback_result
             if not ok:
-                # §5.2 rev 15: clear sessions.model to NULL by CAS on this generation before refusing.
-                if self.host.engine_store is not None:
-                    with self.host.engine_store.write("state") as tx:
-                        session_writers.clear_model(tx, session=self.execution_id, generation=self.generation)
-                self.applied_model = None
-                self.confirmed_canonical_model = None
+                # §5.2:46 & §11.3:39: clear sessions.model and resident confirmations ONLY on a
+                # positive report of another provider or another/extra settings source.
+                if readback_result.clear_model:
+                    if self.host.engine_store is not None:
+                        with self.host.engine_store.write("state") as tx:
+                            session_writers.clear_model(tx, session=self.execution_id, generation=self.generation)
+                    self.applied_model = None
+                    self.confirmed_canonical_model = None
                 return {
                     "status": "refused",
                     "code": ref_code or "protected_write_refused",
