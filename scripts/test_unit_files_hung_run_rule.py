@@ -124,7 +124,7 @@ def test_each_watched_unit_has_literal_basis_and_stop_report():
     assert "Tolerated:" in opt_timer and "[ap:HAOAN5]" in opt_timer
 
 
-def test_every_stop_reporter_is_a_listed_system_unit(tmp_path):
+def test_every_stop_reporter_is_a_listed_system_unit(tmp_path, monkeypatch):
     import oc_usage_db
 
     # Static unit templates carry system-unit User=/Group=.
@@ -132,22 +132,54 @@ def test_every_stop_reporter_is_a_listed_system_unit(tmp_path):
         text = (SYSTEMD_DIR / name).read_text(encoding="utf-8")
         assert "User=@USER@" in text and "Group=@USER@" in text, f"{name} must run as configured system User/Group"
 
-    # oc_usage_db derives manager solely from the ONE unit registry: system -> no --user; user -> --user.
+    # oc_usage_db derives manager solely from the ONE unit registry:
+    # system -> sudo -n tee / chmod 0644 / rm -f / sudo -n systemctl (never unprivileged write or bare systemctl);
+    # user -> direct user unit dir + systemctl --user (zero sudo -n).
     assert oc_usage_db.UNIT_DIR == Path("/etc/systemd/system")
-    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(oc_usage_db.os, "geteuid", lambda: 1000)
 
-    def fake_runner(*cmd: str):
-        calls.append(cmd)
-        return subprocess.CompletedProcess(["systemctl", *cmd], 0, "ok\n", "")
+    sys_dir = tmp_path / "sys-units"
+    sys_dir.mkdir()
+    calls: list[tuple[list[str], str | None]] = []
 
-    rc = oc_usage_db.timers("install", unit_dir=tmp_path, runner=fake_runner)
+    def fake_runner(cmd: list[str], *, input: str | None = None, capture_output: bool = True, text: bool = True):
+        assert capture_output is True and text is True
+        cmd_list = list(cmd)
+        calls.append((cmd_list, input))
+        if cmd_list[:3] == ["sudo", "-n", "tee"]:
+            target = Path(cmd_list[3])
+            assert target.parent == sys_dir
+            assert not target.exists(), f"timers() wrote {target} without sudo -n tee"
+            assert isinstance(input, str)
+            target.write_text(input, encoding="utf-8")
+        elif cmd_list[:3] == ["sudo", "-n", "rm"] and cmd_list[3] == "-f":
+            target = Path(cmd_list[4])
+            assert target.parent == sys_dir
+            assert target.exists(), f"timers() unlinked {target} without sudo -n rm -f"
+            target.unlink()
+        return subprocess.CompletedProcess(cmd_list, 0, "ok\n", "")
+
+    rc = oc_usage_db.timers("install", unit_dir=sys_dir, runner=fake_runner)
     assert rc == 0
-    assert calls[0] == ("daemon-reload",)
-    assert calls[1][0] == "enable" and "--now" in calls[1]
-    assert all("--user" not in cmd for cmd in calls)
+    cmds = [cmd for cmd, _ in calls]
+    assert all(cmd[:2] == ["sudo", "-n"] for cmd in cmds)
+    assert all("--user" not in cmd for cmd in cmds)
+    expected_write_cmds: list[list[str]] = []
+    for unit in oc_usage_db.USAGE_DB_UNITS:
+        for suffix in ("service", "timer"):
+            target = str(sys_dir / f"{unit}.{suffix}")
+            expected_write_cmds.append(["sudo", "-n", "tee", target])
+            expected_write_cmds.append(["sudo", "-n", "chmod", "0644", target])
+    mgr_timers = [f"{unit}.timer" for unit in oc_usage_db.USAGE_DB_UNITS]
+    assert cmds == [
+        *expected_write_cmds,
+        ["sudo", "-n", "systemctl", "daemon-reload"],
+        ["sudo", "-n", "systemctl", "enable", "--now", *mgr_timers],
+        ["sudo", "-n", "systemctl", "list-timers", "--all", *mgr_timers],
+    ]
     for unit, expected_limit in USAGE_DB_TIMERS.items():
-        svc = (tmp_path / f"{unit}.service").read_text(encoding="utf-8")
-        tmr = (tmp_path / f"{unit}.timer").read_text(encoding="utf-8")
+        svc = (sys_dir / f"{unit}.service").read_text(encoding="utf-8")
+        tmr = (sys_dir / f"{unit}.timer").read_text(encoding="utf-8")
         assert "User=daniel347x" in svc and "Group=daniel347x" in svc
         assert "Environment=HOME=/home/daniel347x" in svc
         assert f"TimeoutStartSec={expected_limit}" in svc
@@ -155,14 +187,48 @@ def test_every_stop_reporter_is_a_listed_system_unit(tmp_path):
         assert "engine stopped" in svc
         assert "[Timer]" in tmr and "WantedBy=timers.target" in tmr
 
-    rc_un = oc_usage_db.timers("uninstall", unit_dir=tmp_path, runner=fake_runner)
-    assert rc_un == 0
-    assert all("--user" not in cmd for cmd in calls)
-    for unit in USAGE_DB_TIMERS:
-        assert not (tmp_path / f"{unit}.service").exists()
-        assert not (tmp_path / f"{unit}.timer").exists()
+    calls.clear()
+    rc_status = oc_usage_db.timers("status", unit_dir=sys_dir, runner=fake_runner)
+    assert rc_status == 0
+    assert [cmd for cmd, _ in calls] == [["sudo", "-n", "systemctl", "list-timers", "--all", *mgr_timers]]
 
-    # Synthetic user-manager registry drives --user (and only when registry declares manager = "user").
+    calls.clear()
+    rc_un = oc_usage_db.timers("uninstall", unit_dir=sys_dir, runner=fake_runner)
+    assert rc_un == 0
+    un_cmds = [cmd for cmd, _ in calls]
+    expected_rm_cmds = [
+        ["sudo", "-n", "rm", "-f", str(sys_dir / f"{unit}.{suffix}")]
+        for unit in oc_usage_db.USAGE_DB_UNITS
+        for suffix in ("service", "timer")
+    ]
+    assert un_cmds == [
+        ["sudo", "-n", "systemctl", "disable", "--now", *mgr_timers],
+        *expected_rm_cmds,
+        ["sudo", "-n", "systemctl", "daemon-reload"],
+    ]
+    for unit in USAGE_DB_TIMERS:
+        assert not (sys_dir / f"{unit}.service").exists()
+        assert not (sys_dir / f"{unit}.timer").exists()
+
+    # Non-zero sudo/systemctl return codes fail loudly with exit 1.
+    def failing_runner(cmd: list[str], *, input: str | None = None, capture_output: bool = True, text: bool = True):
+        return subprocess.CompletedProcess(list(cmd), 1, "", "sudo: a password is required\n")
+
+    assert oc_usage_db.timers("install", unit_dir=sys_dir, runner=failing_runner) == 1
+    assert oc_usage_db.timers("uninstall", unit_dir=sys_dir, runner=failing_runner) == 1
+    assert oc_usage_db.timers("status", unit_dir=sys_dir, runner=failing_runner) == 1
+
+    # Root (os.geteuid() == 0) is refused loudly on system install and uninstall before any write or command.
+    monkeypatch.setattr(oc_usage_db.os, "geteuid", lambda: 0)
+    calls.clear()
+    with pytest.raises(RuntimeError, match="not as root"):
+        oc_usage_db.timers("install", unit_dir=sys_dir, runner=fake_runner)
+    with pytest.raises(RuntimeError, match="not as root"):
+        oc_usage_db.timers("uninstall", unit_dir=sys_dir, runner=fake_runner)
+    assert calls == []
+    monkeypatch.setattr(oc_usage_db.os, "geteuid", lambda: 1000)
+
+    # Synthetic user-manager registry drives --user without sudo -n (and writes/removes directly in user_dir).
     user_reg = tmp_path / "usage-user-registry.toml"
     user_reg.write_text(
         "\n".join(
@@ -176,9 +242,26 @@ def test_every_stop_reporter_is_a_listed_system_unit(tmp_path):
     user_dir = tmp_path / "user-units"
     calls.clear()
     assert oc_usage_db.timers("install", unit_dir=user_dir, runner=fake_runner, registry_path=user_reg) == 0
-    assert calls[0] == ("--user", "daemon-reload")
-    assert calls[1][:3] == ("--user", "enable", "--now")
-    assert calls[2][:3] == ("--user", "list-timers", "--all")
+    user_cmds = [cmd for cmd, _ in calls]
+    assert all(cmd[0] != "sudo" for cmd in user_cmds)
+    assert user_cmds == [
+        ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "enable", "--now", *mgr_timers],
+        ["systemctl", "--user", "list-timers", "--all", *mgr_timers],
+    ]
+    for unit in USAGE_DB_TIMERS:
+        assert (user_dir / f"{unit}.service").exists()
+        assert (user_dir / f"{unit}.timer").exists()
+
+    calls.clear()
+    assert oc_usage_db.timers("uninstall", unit_dir=user_dir, runner=fake_runner, registry_path=user_reg) == 0
+    assert [cmd for cmd, _ in calls] == [
+        ["systemctl", "--user", "disable", "--now", *mgr_timers],
+        ["systemctl", "--user", "daemon-reload"],
+    ]
+    for unit in USAGE_DB_TIMERS:
+        assert not (user_dir / f"{unit}.service").exists()
+        assert not (user_dir / f"{unit}.timer").exists()
 
     # Missing timer row in registry refuses fail-closed before any write or systemctl call.
     calls.clear()
