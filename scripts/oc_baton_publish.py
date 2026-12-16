@@ -14,11 +14,13 @@ to its Workflowy ConductorState page once before C7 step 7c drops those seven ta
    - ``page_shared`` (handle named by >1 program in the dump): keeps all naming programs' rows, names them, continues;
    - missing handle (blank/null handle or no ``prog_conductor_state`` row): preserved in dump, named, zero NEXUS
      calls, re-checked and deleted in one short ``Store.write("prog")`` transaction;
-   - unique handle: writes whole via ordinary ``node.edit`` (part 1) + ``node.append_note(..., separator="")``
-     (remaining parts), reads back via ``node.read``, compares byte for byte; on equality opens one short
-     ``Store.write("prog")`` transaction that re-checks that program's raw rows value for value
-     (``rows_changed_since_export`` refuses without deleting) and deletes in FK-safe order; on mismatch, refusal,
-     or error keeps that program's rows, names it, and continues.
+   - unique handle: reads the page once via ``node.read`` (``page_read_failed`` keeps rows and continues); if the
+     title's ``ConductorState · v‹N›`` is later than ``prog_conductor_state.version``, writes nothing, runs the same
+     re-check and delete, and names ``page_newer_than_row`` with both versions; otherwise writes whole via ordinary
+     ``node.edit`` (part 1) + ``node.append_note(..., separator="")`` (remaining parts), reads back via ``node.read``,
+     compares byte for byte; on equality opens one short ``Store.write("prog")`` transaction that re-checks that
+     program's raw rows value for value (``rows_changed_since_export`` refuses without deleting) and deletes in
+     FK-safe order; on mismatch, refusal, or error keeps that program's rows, names it, and continues.
 5. Clears global ``prog_bookkeeping_meta`` and orphan ``prog_bookkeeping_reclaim`` rows only after zero
    per-program rows remain and their raw rows match the dump. Re-running is the whole crash and retry rule.
 
@@ -36,6 +38,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import sys
 from typing import Any, Callable
 
@@ -579,6 +582,17 @@ def _check_write_reply(reply: Any, operation: str) -> None:
         raise WorkflowyToolError(f"{operation}: {json.dumps(err_obj, ensure_ascii=False)}", error=err_obj)
 
 
+_PAGE_TITLE_VERSION_RE = re.compile(r"\bConductorState\s*·\s*v(\d+)\b")
+
+
+def _page_title_version(name: str) -> int | None:
+    """Return integer version N from a ConductorState page title's ``ConductorState · v‹N›`` token, or None."""
+    if not name:
+        return None
+    match = _PAGE_TITLE_VERSION_RE.search(name)
+    return int(match.group(1)) if match is not None else None
+
+
 async def _write_and_verify_page(
     wf: Any,
     handle: str,
@@ -919,6 +933,7 @@ async def publish_batons(
         # 4. Program-by-program publish loop (NEXUS + readback outside any tx; short delete tx on equal).
         results: list[dict[str, Any]] = []
         published: list[str] = []
+        page_newer_than_row_list: list[str] = []
         missing_handle_deleted: list[str] = []
         page_shared_list: list[str] = []
         rows_changed_list: list[str] = []
@@ -967,6 +982,50 @@ async def publish_batons(
 
                 expected_render, expected_sha = renders[entry.program]
                 assert wf is not None
+                try:
+                    page_name, _page_note = await wf.read_note(entry.normalized_handle)
+                except Exception as exc:  # noqa: BLE001 — keep rows untouched, name failure, continue to next program
+                    err = tool_error(exc)
+                    failed_list.append(entry.program)
+                    results.append(
+                        {
+                            "program": entry.program,
+                            "handle": entry.normalized_handle,
+                            "status": "page_read_failed",
+                            "error_code": err.get("code") if err else type(exc).__name__,
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+
+                page_version = _page_title_version(page_name)
+                row_version = int(entry.raw_rows["prog_conductor_state"][0]["version"])
+                if page_version is not None and page_version > row_version:
+                    deleted, reason = _delete_program_if_unchanged(store, entry, snapshot.present_families)
+                    if not deleted:
+                        rows_changed_list.append(entry.program)
+                        results.append(
+                            {
+                                "program": entry.program,
+                                "handle": entry.normalized_handle,
+                                "status": reason,
+                                "page_version": page_version,
+                                "row_version": row_version,
+                            }
+                        )
+                        continue
+                    page_newer_than_row_list.append(entry.program)
+                    results.append(
+                        {
+                            "program": entry.program,
+                            "handle": entry.normalized_handle,
+                            "status": "page_newer_than_row",
+                            "page_version": page_version,
+                            "row_version": row_version,
+                        }
+                    )
+                    continue
+
                 ok, fail_status, detail = await _write_and_verify_page(
                     wf,
                     entry.normalized_handle,
@@ -1044,6 +1103,7 @@ async def publish_batons(
         "dump_sha256": dump_sha256,
         "dump_bytes": dump_bytes,
         "published": published,
+        "page_newer_than_row": page_newer_than_row_list,
         "missing_handle_deleted": missing_handle_deleted,
         "page_shared": page_shared_list,
         "rows_changed_since_export": rows_changed_list,
@@ -1171,7 +1231,8 @@ def _format_dry_run(report: Mapping[str, Any]) -> str:
 def _format_apply_summary(summary: Mapping[str, Any]) -> str:
     lines = [
         f"baton_publish --apply · dump={summary['dump_path']} sha256={summary['dump_sha256']}",
-        f"  published={len(summary['published'])} missing_handle_deleted={len(summary['missing_handle_deleted'])} "
+        f"  published={len(summary['published'])} page_newer_than_row={len(summary['page_newer_than_row'])} "
+        f"missing_handle_deleted={len(summary['missing_handle_deleted'])} "
         f"page_shared={len(summary['page_shared'])} rows_changed={len(summary['rows_changed_since_export'])} "
         f"failed={len(summary['failed'])} global_cleanup={summary['global_cleanup']} "
         f"remaining_rows={summary['remaining_rows']}",
@@ -1184,6 +1245,11 @@ def _format_apply_summary(summary: Mapping[str, Any]) -> str:
             lines.append(f"  page_shared: {prog} ({handle}) shared with {', '.join(row['shared_with'])}")
         elif status == "missing_handle_deleted":
             lines.append(f"  missing_handle: {prog} (exported to dump and deleted)")
+        elif status == "page_newer_than_row":
+            lines.append(
+                f"  page_newer_than_row: {prog} ({handle}) "
+                f"page v{row['page_version']} > row v{row['row_version']} (page kept, rows deleted)"
+            )
         elif status == "published":
             lines.append(f"  published: {prog} -> {handle} ({row['bytes']} B, {row['parts']} part(s))")
         elif status == "rows_changed_since_export":
@@ -1202,7 +1268,7 @@ def _format_apply_summary(summary: Mapping[str, Any]) -> str:
 #   id=oc-baton-publish@main,
 #   slice_labels=opc-program-core,
 #   kind=ast,
-#   comment=One-time C7 step 7b attended baton publisher (oc.sh baton_publish [--apply]): verifies stage 7a read-only before Store.open, loads remaining baton rows in one closed read_snapshot, renders whole without truncation, writes one plain timestamped JSON dump and activation-record entry before any page write, writes/reads back each page outside any transaction, re-checks raw rows and deletes in a short prog write transaction (removed at step 11).,
+#   comment=One-time C7 step 7b attended baton publisher (oc.sh baton_publish [--apply]): verifies stage 7a read-only before Store.open, loads remaining baton rows in one closed read_snapshot, renders whole without truncation, writes one plain timestamped JSON dump and activation-record entry before any page write, reads each unique page once before writing (keeping any page whose title vN is newer than its row as page_newer_than_row and deleting its rows after re-check), otherwise writes/reads back each page outside any transaction, re-checks raw rows and deletes in a short prog write transaction (removed at step 11).,
 # ]
 def main(
     argv: Sequence[str] | None = None,
