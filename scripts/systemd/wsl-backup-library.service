@@ -13,7 +13,10 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 # library_lock_wait_seconds (3600) for a running daily base, then builds. Excludes ordinary K Git data and keeps off
 # SyncBack's 08:45-09:15 window; wsl-backup-1h.service catches up after.
 ExecStart=/bin/bash "@OC_SH@" backup library
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# Hung-run deadline basis: 4 healthy runs, longest 2582.4 s (2026-12-12 10:35 UTC); existing 10800 s kept; measured 2026-12-14; Dan [ap:ERSQ0A].
 TimeoutStartSec=10800
+TimeoutStopSec=10800
 Nice=10
 IOSchedulingClass=idle
 ProtectSystem=full

@@ -199,6 +199,42 @@ kind = "job"
 unit = "oc-payload-proxy.service"
 acts = []
 
+[[non_session_actors]]
+id = "job:wsl-backup-15m"
+kind = "job"
+unit = "wsl-backup-15m.service"
+acts = ["own_failure", "notice", "backup_deadline"]
+
+[[non_session_actors]]
+id = "job:wsl-backup-1h"
+kind = "job"
+unit = "wsl-backup-1h.service"
+acts = ["own_failure", "notice", "backup_deadline"]
+
+[[non_session_actors]]
+id = "job:wsl-backup-6h"
+kind = "job"
+unit = "wsl-backup-6h.service"
+acts = ["own_failure", "notice", "backup_deadline"]
+
+[[non_session_actors]]
+id = "job:wsl-backup-daily"
+kind = "job"
+unit = "wsl-backup-daily.service"
+acts = ["own_failure", "notice", "backup_deadline"]
+
+[[non_session_actors]]
+id = "job:wsl-backup-library"
+kind = "job"
+unit = "wsl-backup-library.service"
+acts = ["own_failure", "notice", "backup_deadline"]
+
+[[non_session_actors]]
+id = "job:wsl-backup-weekly"
+kind = "job"
+unit = "wsl-backup-weekly.service"
+acts = ["own_failure", "notice", "backup_deadline"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
@@ -265,6 +301,54 @@ owner_unit = "unit9"
 manager = "system"
 class = "timer_job"
 timer = "usage-db-backup.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "wsl-backup-15m.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "wsl-backup-15m.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "wsl-backup-1h.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "wsl-backup-1h.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "wsl-backup-6h.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "wsl-backup-6h.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "wsl-backup-daily.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "wsl-backup-daily.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "wsl-backup-library.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "wsl-backup-library.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "wsl-backup-weekly.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "wsl-backup-weekly.timer"
 halt_class = "pause"
 
 [[fields]]

@@ -14,7 +14,10 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 # daily base (up to verify_lock_wait_seconds, 3600), and the 15-minute runs it displaces are expected skips. A failed
 # check exits 1 and turns oc.sh backup status red.
 ExecStart=/bin/bash "@OC_SH@" backup verify
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# Hung-run deadline basis: 1 healthy run, 1682.1 s (2026-12-13 14:30 UTC); existing 7200 s kept; measured 2026-12-14; Dan [ap:ERSQ0A].
 TimeoutStartSec=7200
+TimeoutStopSec=7200
 Nice=10
 IOSchedulingClass=idle
 ProtectSystem=full
