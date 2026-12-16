@@ -111,3 +111,39 @@ def test_usage_db_static_templates_preserve_schedules_deadlines_and_stop_hook() 
 
     with pytest.raises(KeyError):
         oc_usage_db.render_timer_units("usage-db-unknown", "/opt/oc.sh")
+
+
+def test_cq3_backup_engine_verify_timers_delegates_to_o9_gate_and_reads_manager_from_registry(tmp_path: Path) -> None:
+    """CQ-3: scripts/backup/engine.py::_verify_timers_in_unit_registry uses check_timer_registry_for_enable and reads manager from row."""
+    from backup import engine as backup_engine
+
+    src = (REPO_ROOT / "scripts/backup/engine.py").read_text(encoding="utf-8")
+    assert "check_timer_registry_for_enable" in src
+
+    _all_units, timers = backup_engine.discover_units()
+    assert len(timers) == 6
+
+    # Default expected_manager=None reads manager directly from each registry row (works for both system and user).
+    user_reg = tmp_path / "backup-user.toml"
+    user_reg.write_text(
+        "\n".join(
+            f'[[units]]\nunit = "{t.removesuffix(".timer")}.service"\nowner_unit = "unit8"\n'
+            f'manager = "user"\nclass = "timer_job"\ntimer = "{t}"\nhalt_class = "pause"\n'
+            for t in timers
+        ),
+        encoding="utf-8",
+    )
+    matched = backup_engine._verify_timers_in_unit_registry(timers, ownership_config=user_reg)
+    assert set(matched) == set(timers)
+    assert all(row["manager"] == "user" and row["halt_class"] == "pause" for row in matched.values())
+
+    # Template manager mismatch (WantedBy=default.target vs manager=system) fails closed via O9's gate.
+    bad_src = tmp_path / "bad-systemd"
+    bad_src.mkdir()
+    (bad_src / timers[0]).write_text("[Unit]\n[Timer]\nOnCalendar=daily\n[Install]\nWantedBy=default.target\n", encoding="utf-8")
+    with pytest.raises(backup_engine.GuardError, match="timer_path_manager_mismatch"):
+        backup_engine._verify_timers_in_unit_registry((timers[0],), unit_source_dir=bad_src)
+
+    # Unreadable registry fails closed with GuardError.
+    with pytest.raises(backup_engine.GuardError):
+        backup_engine._verify_timers_in_unit_registry(timers, ownership_config=tmp_path / "absent.toml")
