@@ -601,3 +601,143 @@ def test_ring_cli_validation_and_zero_raw_sender_bypass(
         assert bad_bind.value.code == "binding_mismatch"
     finally:
         store.close()
+
+
+def test_ring_explicit_key_namespaced_by_waiter_and_refuses_envelope_mismatch(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WO 18 / F19: --key K is namespaced by waiter and refuses key_envelope_mismatch on created=False parity drift."""
+    store = _open_store(tmp_path)
+    try:
+        _seed_session(store, "ses_primary", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
+        _seed_program(store, "[ap:PRGRK1]")
+        _seed_session(
+            store,
+            "ses_cond_k",
+            role="conductor",
+            program="[ap:PRGRK1]",
+            seat="program:[ap:PRGRK1]",
+            seat_number=1,
+            holds_seat=1,
+        )
+        _seed_session(store, "ses_wait_a", role="worker")
+        _seed_session(store, "ses_wait_b", role="worker")
+        _seed_session(store, "ses_tgt_1", role="worker")
+        _seed_session(store, "ses_tgt_2", role="worker")
+
+        m1 = _insert_message(store, key="work:k1", sender="ses_wait_a", to="ses_tgt_1")
+        m2 = _insert_message(store, key="work:k2", sender="ses_wait_b", to="ses_tgt_2")
+        now_ts = 1797354000.0  # 2026-12-15T17:00:00Z
+
+        # 1. Distinct waiters using the same explicit --key K do NOT collide (namespaced by waiter).
+        rc_a = oc_ring.main(
+            ["--on", f"M-{m1}", "--key", "shared-k", "--json"],
+            store=store,
+            env=_env_oc("ses_wait_a"),
+            now=now_ts,
+        )
+        assert rc_a == 0
+        out_a = json.loads(capsys.readouterr().out)
+        assert out_a["created"] is True
+        assert out_a["to"] == "ses_wait_a"
+        assert out_a["wake"] == f"covered:{m1}"
+        assert out_a["key"] == "ring:ses_wait_a:shared-k"
+
+        rc_b = oc_ring.main(
+            ["--on", f"M-{m2}", "--key", "shared-k", "--json"],
+            store=store,
+            env=_env_oc("ses_wait_b"),
+            now=now_ts + 1.0,
+        )
+        assert rc_b == 0
+        out_b = json.loads(capsys.readouterr().out)
+        assert out_b["created"] is True
+        assert out_b["id"] != out_a["id"]
+        assert out_b["to"] == "ses_wait_b"
+        assert out_b["wake"] == f"covered:{m2}"
+        assert out_b["key"] == "ring:ses_wait_b:shared-k"
+
+        # Seated caller namespaces by its held seat waiter.
+        cond_res = oc_ring.ring_on(store, m1, key="shared-k", env=_env_oc("ses_cond_k"), now=now_ts + 2.0)
+        assert cond_res["created"] is True
+        assert cond_res["to"] == "program:[ap:PRGRK1]"
+        assert cond_res["key"] == "ring:program:[ap:PRGRK1]:shared-k"
+
+        # 2. Same waiter repeating identical (to, wake, delivery) with --key K deduplicates cleanly (exit 0).
+        rc_a_dup = oc_ring.main(
+            ["--on", f"M-{m1}", "--key", "shared-k", "--json"],
+            store=store,
+            env=_env_oc("ses_wait_a"),
+            now=now_ts + 3.0,
+        )
+        assert rc_a_dup == 0
+        out_a_dup = json.loads(capsys.readouterr().out)
+        assert out_a_dup["created"] is False
+        assert out_a_dup["id"] == out_a["id"]
+
+        # 3. Same waiter reusing --key K for a DIFFERENT target M-2 refuses key_envelope_mismatch (exit 4).
+        with pytest.raises(StateRefused) as err_on:
+            oc_ring.ring_on(store, m2, key="shared-k", env=_env_oc("ses_wait_a"), now=now_ts + 4.0)
+        assert err_on.value.code == "key_envelope_mismatch"
+
+        capsys.readouterr()
+        rc_mismatch_on = oc_ring.main(
+            ["--on", f"M-{m2}", "--key", "shared-k"],
+            store=store,
+            env=_env_oc("ses_wait_a"),
+            now=now_ts + 5.0,
+        )
+        assert rc_mismatch_on == oc_ring.EXIT_ATTENTION
+        assert "key_envelope_mismatch" in capsys.readouterr().err
+
+        # 4. Timer --at with explicit --key K: namespaced per waiter, matching retry ok, mismatched time refuses.
+        t_a = oc_ring.ring_at(store, "2026-12-15T18:00:00Z", key="t-shared", env=_env_oc("ses_wait_a"), now=now_ts)
+        t_b = oc_ring.ring_at(store, "2026-12-15T19:00:00Z", key="t-shared", env=_env_oc("ses_wait_b"), now=now_ts)
+        assert t_a["created"] is True and t_a["key"] == "timer:ses_wait_a:t-shared"
+        assert t_b["created"] is True and t_b["key"] == "timer:ses_wait_b:t-shared"
+        assert t_a["id"] != t_b["id"]
+
+        t_a_same = oc_ring.ring_at(
+            store, "2026-12-15T13:00:00-05:00", key="t-shared", env=_env_oc("ses_wait_a"), now=now_ts
+        )
+        assert t_a_same["created"] is False
+        assert t_a_same["id"] == t_a["id"]
+
+        capsys.readouterr()
+        rc_mismatch_at = oc_ring.main(
+            ["--at", "2026-12-15T20:00:00Z", "--key", "t-shared"],
+            store=store,
+            env=_env_oc("ses_wait_a"),
+            now=now_ts,
+        )
+        assert rc_mismatch_at == oc_ring.EXIT_ATTENTION
+        assert "key_envelope_mismatch" in capsys.readouterr().err
+
+        # 5. Pre-existing row under the namespaced key with wrong `to` or `delivery` refuses key_envelope_mismatch.
+        _insert_message(
+            store,
+            key="ring:ses_wait_a:wrong-to",
+            kind="ring",
+            sender="ses_wait_b",
+            to="ses_wait_b",
+            wake=f"covered:{m1}",
+        )
+        with pytest.raises(StateRefused) as err_to:
+            oc_ring.ring_on(store, m1, key="wrong-to", env=_env_oc("ses_wait_a"), now=now_ts)
+        assert err_to.value.code == "key_envelope_mismatch"
+
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO messages (
+                    key, kind, sender, "to", body, wake, delivery, created_at, state, claims
+                ) VALUES ('timer:ses_wait_a:wrong-deliv', 'ring', 'ses_wait_a', 'ses_wait_a',
+                          'x', 'at:2026-12-15T18:00:00Z', 'queue', 1100.0, 'waiting', 0)"""
+            )
+        with pytest.raises(StateRefused) as err_deliv:
+            oc_ring.ring_at(
+                store, "2026-12-15T18:00:00Z", key="wrong-deliv", env=_env_oc("ses_wait_a"), now=now_ts
+            )
+        assert err_deliv.value.code == "key_envelope_mismatch"
+    finally:
+        store.close()
