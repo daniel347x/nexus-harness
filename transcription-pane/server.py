@@ -3514,15 +3514,10 @@ class Handler(BaseHTTPRequestHandler):
         commit, separator, rel = path.removeprefix("/src/companion/").partition("/")
         if not separator or not re.fullmatch(r"[0-9a-f]{40}", commit) or not rel:
             raise ReaderError(404, "not_found", "companion asset not found")
-        is_shared = rel in ("tool-record-text.js", "tool-preview-core.js")
         is_v2 = rel.startswith("v2/")
         asset_rel = rel.removeprefix("v2/") if is_v2 else rel
 
         def locate(repo_root):
-            if is_shared:
-                base_root = (repo_root / "chrome-extension" / "codenomad-session-watcher").resolve()
-                target = (base_root / rel).resolve()
-                return target if base_root in target.parents else None
             package = "manager-v2" if is_v2 and asset_rel != "tag-filter.js" else "transcription-pane"
             base_root = (repo_root / package / "static").resolve()
             target = (base_root / asset_rel).resolve()
@@ -3539,15 +3534,12 @@ class Handler(BaseHTTPRequestHandler):
         if loaded is False:
             raise ReaderError(404, "not_found", "companion asset not found")
         target, data = loaded
-        if is_shared:
-            ctype = "text/javascript; charset=utf-8"
-        else:
-            ctype = mimetypes.guess_type(target.name)[0]
-            if ctype is None and target.suffix.lower() == ".webmanifest":
-                ctype = "application/manifest+json"
-            ctype = ctype or "application/octet-stream"
-            if ctype.startswith("text/") or ctype.endswith("javascript"):
-                ctype += "; charset=utf-8"
+        ctype = mimetypes.guess_type(target.name)[0]
+        if ctype is None and target.suffix.lower() == ".webmanifest":
+            ctype = "application/manifest+json"
+        ctype = ctype or "application/octet-stream"
+        if ctype.startswith("text/") or ctype.endswith("javascript"):
+            ctype += "; charset=utf-8"
         return self._send(200, data, ctype, cache_control=IMMUTABLE_CACHE_CONTROL)
 
     def _serve_html(self, parsed):

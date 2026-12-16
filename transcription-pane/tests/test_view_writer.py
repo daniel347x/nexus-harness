@@ -315,17 +315,166 @@ def test_a_live_read_error_is_named_and_never_answered_from_history():
             sources.writing(seat(), NODE)
 
 
-def test_claude_turns_use_the_host_facade_refs_and_one_events_page():
-    facade = Mock()
-    facade._inventory_call.return_value = [{'execution_id': CC, 'native_uuid': CC[3:], 'generation': 2}]
-    facade._ref.side_effect = ['opaque-session', 'opaque-scope']
-    facade.events.return_value = {'events': [{'seq': 7, 'uuid': 'r7'}, {'seq': 9, 'uuid': 'r9'}]}
-    turn, position = RoomWriterSources(claude=facade).turn(seat(CC, backend='claude'), None)
-    assert turn['seq'] == 9 and turn['uuid'] == 'r9' and position == 'newest-row' and turn['readOnly']
+def _write_jsonl(path: Path, records: list[dict]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(''.join(json.dumps(r) + '\n' for r in records), encoding='utf-8')
+    return path
+
+
+def _real_claude_facade(rows: dict[str, dict]):
+    import claude_live
+    from claude_reader import ClaudeReader
+
+    def _room_lookup(session_id: str) -> dict:
+        rec = rows.get(session_id)
+        if rec is None:
+            return {'ok': False, 'code': 'not_found', 'message': f'no row for {session_id}'}
+        return {'ok': True, 'data': dict(rec)}
+
+    return claude_live.ClaudeFacade(ClaudeReader(), room=_room_lookup, open_managers=lambda: [])
+
+
+def test_claude_live_candidate_uses_real_facade_live_address_and_events(tmp_path):
+    native_uuid = '22222222-2222-4222-8222-222222222222'  # intentionally distinct from CC[3:]
+    transcript = _write_jsonl(
+        tmp_path / 'claude.jsonl',
+        [
+            {
+                'sessionId': native_uuid,
+                'uuid': '00000000-0000-0000-0000-000000000001',
+                'parentUuid': None,
+                'type': 'user',
+                'timestamp': '2026-12-16T10:00:00Z',
+                'version': 'synthetic-v1',
+                'isSidechain': False,
+                'cwd': '/private-fixture',
+                'origin': {'kind': 'human'},
+                'message': {'role': 'user', 'content': 'Write the report.'},
+            },
+            {
+                'sessionId': native_uuid,
+                'uuid': '00000000-0000-0000-0000-000000000002',
+                'parentUuid': '00000000-0000-0000-0000-000000000001',
+                'type': 'assistant',
+                'timestamp': '2026-12-16T10:00:05Z',
+                'version': 'synthetic-v1',
+                'isSidechain': False,
+                'cwd': '/private-fixture',
+                'message': {
+                    'id': 'msg_0002',
+                    'role': 'assistant',
+                    'model': 'claude-opus-4-6',
+                    'content': [{'type': 'text', 'text': 'Done.'}],
+                },
+            },
+        ],
+    )
+    cc_row = {
+        'id': CC,
+        'engine': 'claude',
+        'generation': 2,
+        'role': 'worker',
+        'process': 'alive',
+        'close_requested_at': None,
+        'engine_session_id': native_uuid,
+        'transcript_path': str(transcript),
+        'socket': '[ap:G47T06]',
+        'label': 'claude-worker',
+        'started_at': 1_700_000_100.0,
+    }
+    facade = _real_claude_facade({CC: cc_row})
+    room = FakeRoom(sessions={CC: cc_row}, sockets={'[ap:G47T06]': [CC]})
+    sources = RoomWriterSources(claude=facade, room=room)
+
+    result = resolve_writer('[ap:3OXL1Q]', Client(chain('Root', '[ap:G47T06] Socket', '[ap:3OXL1Q] leaf')), sources)
+    assert result['found'] is True and result['position'] == 'newest-row'
+    turn = result['turn']
+    assert turn is not None and turn['readOnly'] is True
+    assert turn['seq'] == 1 and turn['uuid'] == 'msg_0002'
     d = turn['session']['descriptor']
-    assert (d['identity'], d['sessionRef'], d['scopeRef']) == ('host:' + CC, 'opaque-session', 'opaque-scope')
-    assert facade._ref.call_args_list[0].args == ('session', (CC, 2))
-    facade.events.assert_called_once_with(sessionRef='opaque-session', scopeRef='opaque-scope')
+    assert d['backend'] == 'claude'
+    assert d['identity'] == 'host:' + CC
+    assert d['executionId'] == CC
+    assert d['uuid'] == native_uuid
+    assert facade._get_live(d['sessionRef'], 'session') == (CC, 2)
+    assert facade._get_live(d['scopeRef'], 'scope') == (CC, 2, 'main')
+
+    # Missing live address (no transcript_path) raises explicit unavailable error.
+    unavailable_row = {**cc_row, 'transcript_path': None}
+    unavail_sources = RoomWriterSources(
+        claude=_real_claude_facade({CC: unavailable_row}),
+        room=FakeRoom(sessions={CC: unavailable_row}, sockets={'[ap:G47T06]': [CC]}),
+    )
+    with pytest.raises(ValueError, match='Claude conversation is not available live'):
+        unavail_sources.turn(unavail_sources.sessions_for_socket('[ap:G47T06]')[0], None)
+
+
+def test_antigravity_live_candidate_uses_real_facade_live_address_and_events(tmp_path):
+    agy_sid = 'agy-33333333-3333-4333-8333-333333333333'
+    native_uuid = '44444444-4444-4444-8444-444444444444'  # intentionally distinct from agy_sid[4:]
+    transcript = _write_jsonl(
+        tmp_path / 'neon.jsonl',
+        [
+            {
+                'step_index': 0,
+                'type': 'USER_INPUT',
+                'source': 'USER_EXPLICIT',
+                'created_at': '2026-12-16T10:00:00Z',
+                'content': [{'text': 'Check the pane.'}],
+            },
+            {
+                'step_index': 1,
+                'type': 'GENERIC',
+                'source': 'MODEL',
+                'status': 'DONE',
+                'created_at': '2026-12-16T10:00:02Z',
+                'content': [{'text': 'Checked and landed.'}],
+            },
+        ],
+    )
+    agy_row = {
+        'id': agy_sid,
+        'engine': 'antigravity',
+        'generation': 1,
+        'role': 'worker',
+        'process': 'alive',
+        'close_requested_at': None,
+        'engine_session_id': native_uuid,
+        'transcript_path': str(transcript),
+        'socket': '[ap:G47T06]',
+        'label': 'neon-worker',
+        'started_at': 1_700_000_200.0,
+    }
+    facade = _real_claude_facade({agy_sid: agy_row})
+    room = FakeRoom(sessions={agy_sid: agy_row}, sockets={'[ap:G47T06]': [agy_sid]})
+    sources = RoomWriterSources(claude=facade, room=room)
+
+    result = resolve_writer('[ap:3OXL1Q]', Client(chain('Root', '[ap:G47T06] Socket', '[ap:3OXL1Q] leaf')), sources)
+    assert result['found'] is True and result['position'] == 'newest-row'
+    turn = result['turn']
+    assert turn is not None and turn['readOnly'] is True
+    assert turn['seq'] == 1 and isinstance(turn['uuid'], str) and turn['uuid']
+    d = turn['session']['descriptor']
+    assert d['backend'] == 'antigravity'
+    assert d['identity'] == 'host:' + agy_sid
+    assert d['executionId'] == agy_sid
+    assert d['uuid'] == native_uuid
+    assert facade._get_live(d['sessionRef'], 'session') == (agy_sid, 1)
+    assert facade._get_live(d['scopeRef'], 'scope') == (agy_sid, 1, 'main')
+
+    # Candidate without recorded engine_session_id reports honest None (never strips agy_sid[4:]).
+    candidate_without_native = {k: v for k, v in sources.sessions_for_socket('[ap:G47T06]')[0].items() if k != 'engine_session_id'}
+    turn_no_native, _pos = sources.turn(candidate_without_native, None)
+    assert turn_no_native['session']['descriptor']['uuid'] is None
+
+    # Missing live address (no transcript_path) raises explicit unavailable error.
+    unavailable_row = {**agy_row, 'transcript_path': None}
+    unavail_sources = RoomWriterSources(
+        claude=_real_claude_facade({agy_sid: unavailable_row}),
+        room=FakeRoom(sessions={agy_sid: unavailable_row}, sockets={'[ap:G47T06]': [agy_sid]}),
+    )
+    with pytest.raises(ValueError, match='Antigravity conversation is not available live'):
+        unavail_sources.turn(unavail_sources.sessions_for_socket('[ap:G47T06]')[0], None)
 
 
 def test_a_writer_route_accepts_only_its_candidate_and_call_selection_and_keeps_the_dan_door_guard():

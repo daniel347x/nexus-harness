@@ -1,0 +1,119 @@
+"""WO-7 forcing checks for transcription-pane/static/help-content.js.
+
+Verifies that:
+1. Zero retired ask polling or Cut 1 answer-checker flags/phrases remain in help-content.js.
+2. Every `oc.sh ask ...` invocation printed anywhere in help-content.js (evaluated as real JS
+   data) parses cleanly against `scripts/oc_ask.py::build_parser()`.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+
+PANE_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = PANE_DIR.parent
+HELP_CONTENT = PANE_DIR / "static" / "help-content.js"
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import oc_ask  # noqa: E402
+
+BANNED_RE = re.compile(r"when-idle|check-answer|check-model|answer checker", re.IGNORECASE)
+ASK_CMD_RE = re.compile(r"oc\.sh ask(?:\s+[^\n`'\"]+?(?=\s*(?:<<|\s·|\)|`|$)))?")
+
+
+def _load_help_strings() -> list[str]:
+    script = f"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const sandbox = {{ globalThis: null, window: null }};
+sandbox.globalThis = sandbox;
+sandbox.window = sandbox;
+vm.runInNewContext(fs.readFileSync({json.dumps(str(HELP_CONTENT))}, 'utf8'), sandbox);
+const out = [];
+(function walk(v) {{
+  if (typeof v === 'string') out.push(v);
+  else if (Array.isArray(v)) v.forEach(walk);
+  else if (v && typeof v === 'object') Object.values(v).forEach(walk);
+}})(sandbox.opcHelpContent);
+console.log(JSON.stringify(out));
+"""
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True, timeout=15)
+    return json.loads(proc.stdout)
+
+
+def _extract_ask_invocations(strings: list[str]) -> list[str]:
+    found: list[str] = []
+    # Match either backticked `oc.sh ask ...` spans or standalone command strings starting with (bash .../scripts/)?oc.sh ask
+    backtick_re = re.compile(r"`([^`]*\boc\.sh ask[^`]*)`")
+    for text in strings:
+        if "oc.sh ask" not in text:
+            continue
+        matched_inline = False
+        for m in backtick_re.finditer(text):
+            matched_inline = True
+            snippet = m.group(1).strip()
+            idx = snippet.find("oc.sh ask")
+            found.append(snippet[idx:])
+        if not matched_inline:
+            for line in text.splitlines():
+                if "oc.sh ask" not in line:
+                    continue
+                idx = line.find("oc.sh ask")
+                cmd = line[idx:].strip()
+                # Strip engage-preview trailing ' · ‹note›' commentary.
+                if " · " in cmd:
+                    cmd = cmd.split(" · ", 1)[0].strip()
+                # Only treat strings that are actual CLI lines (not prose sentences mentioning `oc.sh ask`).
+                if cmd == "oc.sh ask" or cmd.startswith("oc.sh ask ") and not re.match(
+                    r"^oc\.sh ask (?:cannot|creates|puts|continues|refuses|always|observes|and|to|with)\b", cmd
+                ):
+                    found.append(cmd)
+    return found
+
+
+def _normalize_to_argv(cmd: str) -> list[str]:
+    # Strip shell heredoc trailer (<<'EOF' or <<EOF).
+    body = re.sub(r"\s*<<.*$", "", cmd).strip()
+    body = body.removeprefix("oc.sh ask").strip()
+    if not body:
+        return []
+    # Collapse alternation like `‹id› | "[ap:PROG]"` or `‹cc-… | ses_… | "[ap:SOCKET]" | "[ap:PROG]"›` to one token.
+    body = re.sub(r"‹[^›]*›(?:\s*\|\s*(?:\"[^\"]*\"|‹[^›]*›|\S+))*", "cc-11111111-1111-4111-8111-111111111111", body)
+    body = body.replace("M-cc-11111111-1111-4111-8111-111111111111", "M-42")
+    body = body.replace("cc-…", "cc-11111111-1111-4111-8111-111111111111")
+    return shlex.split(body)
+
+
+def test_help_content_has_zero_retired_ask_or_checker_mentions() -> None:
+    raw = HELP_CONTENT.read_text(encoding="utf-8")
+    hits = [
+        f"{lineno}: {line.strip()}"
+        for lineno, line in enumerate(raw.splitlines(), start=1)
+        if BANNED_RE.search(line)
+    ]
+    assert hits == [], "retired ask/checker mentions remain:\n" + "\n".join(hits)
+
+
+def test_every_help_content_ask_command_parses_against_oc_ask_parser() -> None:
+    strings = _load_help_strings()
+    invocations = _extract_ask_invocations(strings)
+    # Guard against empty extraction: help-content.js prints many `oc.sh ask ...` examples across tabs.
+    flagged = [cmd for cmd in invocations if " --" in cmd]
+    assert len(flagged) >= 15, f"expected >= 15 flagged oc.sh ask invocations, found {len(flagged)}: {flagged}"
+
+    parser = oc_ask.build_parser()
+    for cmd in invocations:
+        argv = _normalize_to_argv(cmd)
+        if not argv:
+            continue
+        parsed = parser.parse_args(argv)
+        if "--wait" in argv:
+            assert parsed.wait is True, f"--wait did not parse true for {cmd!r}"
+        if "--wait-on" in argv:
+            assert parsed.wait_on == "M-42", f"--wait-on did not parse for {cmd!r}"

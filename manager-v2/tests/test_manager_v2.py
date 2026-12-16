@@ -729,3 +729,100 @@ def test_neon_and_opencode_route_position_and_rev_protocol(tmp_path, monkeypatch
     assert v2server.dispatch(second_oc, f"/api/v2/sessions/{oc_sid}/turns", f"limit=500&rev={oc1['rev']}") is True
     _kind, code, oc2 = second_oc.answer
     assert code == 200 and oc2["changed"] is False and oc2["turns"] == []
+
+
+def test_opencode_rev_detects_token_partial_and_tool_preview_changes(monkeypatch):
+    """WO-3 forcing check: OpenCode rev covers every projected turn & tool field (tokens, partial,
+    tool previews/bytes) while truly identical turn lists still return changed: False."""
+    _ensure_store()
+    oc_sid = "ses_revfields0001"
+    _write_state(
+        "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
+        "VALUES (?, 'opencode', 'worker', 0, 0, 0)",
+        (oc_sid,),
+    )
+    state = {
+        "completed": None,
+        "tokens": {"input": 100, "output": 10, "cache": {"read": 20}},
+        "tool_input": {"cmd": "echo first"},
+        "tool_output": "first output",
+    }
+
+    def read_conv(_sid, **_kw):
+        clock = {"created": 1_800_000_001_000}
+        if state["completed"] is not None:
+            clock["completed"] = state["completed"]
+        return {
+            "messages": [
+                {"id": "msg_u", "type": "user", "time": {"created": 1_800_000_000_000}, "text": "q"},
+                {
+                    "id": "msg_a",
+                    "type": "assistant",
+                    "time": clock,
+                    "model": {"id": "gpt-6"},
+                    "tokens": dict(state["tokens"]),
+                    "content": [
+                        {"type": "text", "text": "steady prose"},
+                        {
+                            "type": "tool",
+                            "id": "call_1",
+                            "name": "bash",
+                            "state": {
+                                "status": "running",
+                                "input": dict(state["tool_input"]),
+                                "output": state["tool_output"],
+                            },
+                        },
+                    ],
+                },
+            ]
+        }
+
+    monkeypatch.setattr(reader.opencode_records, "read_conversation", read_conv)
+
+    def poll(rev: int):
+        h = FakeHandler()
+        assert v2server.dispatch(h, f"/api/v2/sessions/{oc_sid}/turns", f"limit=500&rev={rev}") is True
+        _kind, code, body = h.answer
+        assert code == 200
+        return body
+
+    initial = poll(0)
+    assert initial["changed"] is True and initial["turns"][1]["partial"] is True
+    assert initial["turns"][1]["input_tokens"] == 100
+    assert initial["turns"][1]["tools"][0]["out_preview"] == "first output"
+    rev1 = initial["rev"]
+
+    # Truly identical turns still answer changed: False.
+    same1 = poll(rev1)
+    assert same1["changed"] is False and same1["turns"] == [] and same1["rev"] == rev1
+
+    # (a) Token counts & partial change while prose and tool (id, status) stay identical -> changed: True.
+    state["tokens"] = {"input": 250, "output": 45, "cache": {"read": 80}}
+    state["completed"] = 1_800_000_005_000
+    after_usage = poll(rev1)
+    assert after_usage["changed"] is True and after_usage["rev"] != rev1
+    assert after_usage["turns"][1]["partial"] is False
+    assert after_usage["turns"][1]["input_tokens"] == 250
+    assert after_usage["turns"][1]["output_tokens"] == 45
+    assert after_usage["turns"][1]["cache_read_tokens"] == 80
+    rev2 = after_usage["rev"]
+
+    same2 = poll(rev2)
+    assert same2["changed"] is False and same2["turns"] == [] and same2["rev"] == rev2
+
+    # (b) Tool input/output preview & byte counts change while tool (id, status) and prose stay identical -> changed: True.
+    state["tool_input"] = {"cmd": "echo second longer command"}
+    state["tool_output"] = "first output\nsecond chunk appended"
+    after_tool = poll(rev2)
+    assert after_tool["changed"] is True and after_tool["rev"] != rev2
+    tool = after_tool["turns"][1]["tools"][0]
+    assert tool["id"] == "call_1" and tool["status"] == "running"
+    assert "second longer command" in tool["in_preview"]
+    assert "second chunk appended" in tool["out_preview"]
+    assert tool["in_bytes"] > initial["turns"][1]["tools"][0]["in_bytes"]
+    assert tool["out_bytes"] > initial["turns"][1]["tools"][0]["out_bytes"]
+    rev3 = after_tool["rev"]
+
+    same3 = poll(rev3)
+    assert same3["changed"] is False and same3["turns"] == [] and same3["rev"] == rev3

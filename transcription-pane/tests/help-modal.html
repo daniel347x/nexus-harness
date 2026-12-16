@@ -124,9 +124,9 @@
       /`large` 250K, the default/.test(said('tool-mode'))&&/About 15 minutes a question/.test(said('tool-mode'))&&/brings it up to date from the changes/.test(said('tool-mode'))&&/Nothing in the program's records has changed since this answer/.test(said('tool-mode'))&&!/never rebuilt on its own/.test(everything)&&
       /--refresh/.test(said('tool-mode'))&&/GMOCN3/.test(said('tool-mode')));
     check('content: --research is gone: no entry, no flag (the gatherer\'s --research-agent stays)',!ids.includes('research-boom')&&!/--research(?!-agent)/.test(everything));
-    check('content: ask never into a turn in progress: refused before anything is sent, --when-idle, every message labelled; no "first reply" anywhere',
-      /refused before anything is sent/.test(said('ask'))&&/--when-idle 300/.test(said('ask'))&&/assistant message final/.test(said('ask'))&&
-      !/first reply|Written along the way/i.test(everything));
+    check('content: ask queues through Mail (never into a turn in progress), --wait --max 540, every message labelled; no "first reply" or retired --when-idle anywhere',
+      /delivery='queue'/.test(said('ask'))&&/--wait --max 540/.test(said('ask'))&&/assistant message final/.test(said('ask'))&&
+      !/first reply|Written along the way|when-idle/i.test(everything));
     check('content: one boom, look or ask: no question shows the standing account, every question goes to tool mode; the stand-in is never another question\'s answer; the cost is measured; nothing left of a sealed answer to a question',
       /standing account/.test(said('verbose-boom'))&&/goes to tool mode/.test(said('verbose-boom'))&&!/gets an account of its own/.test(everything)&&
       /Every question to the boom is answered this way/.test(said('tool-mode'))&&/Never an unrelated question's answer/.test(said('tool-mode'))&&/nearly repeats an earlier one, that earlier answer, labelled/.test(said('tool-mode'))&&
@@ -143,7 +143,7 @@
     check('content: -v --no-summary has its own entry: no model and no agent, the check-in recipe, what it shows and from where, --no-summary winning over a question',
       /No model is called, no agent is started or asked/.test(said('no-summary-boom'))&&/-v --since 1h --no-summary/.test(said('no-summary-boom'))&&
       /handoff message/.test(said('no-summary-boom'))&&/never a live read/.test(said('no-summary-boom'))&&/starts nothing/.test(said('no-summary-boom'))&&
-      /summary\.status/.test(said('no-summary-boom'))&&/No-summary boom/.test(said('verbose-boom'))&&/raises `--max` to at least 540/.test(said('ask')));
+      /summary\.status/.test(said('no-summary-boom'))&&/No-summary boom/.test(said('verbose-boom'))&&/`--max` seconds \(default `540`\)/.test(said('ask')));
     check('content: the No-summary boom opens with the card (whole, short by design, not the root note), then the three ways to boom one program; its seats\' rule carries its reason',
       /the card/.test(all.find(e=>e.id==='no-summary-boom').brief[0].title)&&/not the program's root note, which can run to hundreds of KB/.test(said('no-summary-boom'))&&
       /`oc\.sh card`/.test(said('no-summary-boom'))&&/refused past 1,400/.test(said('no-summary-boom'))&&/Three ways to boom one program/.test(said('no-summary-boom'))&&
@@ -223,7 +223,7 @@
         /🏷️ Program phrases in use · Manager-Session-NNN/,/Add every program on its `Programs:` lines to your phrase table at once/)&&
       has(said('fork-bell'),/\*\*The fork launched nothing\*\* \(whatever its ROUTE\)/,/\*\*One full program:\*\* at its launch/,/`RING: AT END · why`/,/\*\*Two or more programs:\*\* once/,/exit 4/,/oc\.sh seat wait --fork ‹fork id› --max 3000/,/fork_wait/));
     check('content: again, or later: the Manager may hand a follow-on to the fork that handled something similar, by its Worker id, under about an hour idle; --find finds fork results as well as programs; a fork\'s page and its human account, read-only',
-      has(said('fork-again'),/oc\.sh ask ‹fork id, from its report's Worker: line› --max 540 --when-idle 300/,/idle under about an hour/,/ends its reply with its `Programs:` lines/)&&
+      has(said('fork-again'),/oc\.sh ask ‹fork id, from its report's Worker: line› --wait --max 540/,/idle under about an hour/,/ends its reply with its `Programs:` lines/)&&
       has(said('find'),/every fork's result page/,/`🍴 Result` or `🚜 Forklift`, live or archived/,/N programs and M fork results indexed/,/oc\.sh ask ‹fork id›/)&&!/It never returns a quick worker or a fork/.test(everything)&&
       has(said('fork-page'),/oc\.sh view \\"\[ap:RESULT\]\\"/,/oc\.sh human \\"\[ap:RESULT\]\\"/,/no model, nothing built, nothing written/,/run_result_pages/));
     check('content: a question from outside a program is filed in that program, with a pointer line in the asker\'s own record; the offer travels as an ask; the boom\'s own asks fall under the same rule; no line says they are recorded outside the program',
@@ -601,7 +601,7 @@
       has(cdEnt('cd-r-followup'),/`↪ Follow-up · ‹what›`/,/`follow-up \[ap:F\]: ‹your words›`/,/`⚖️ DECISION · follow-up · on \[ap:F\] · Dan via ‹Manager›`/,/never taken twice/,/it reopens the program/,/however close its subject/)&&
       (cdAll.find(e=>e.id==='cd-r-asks')||{}).cmd==='oc.sh steer --manager --asks --file …'&&
       has(cdEnt('cd-r-asks'),/A message, not a call that waits/,/THE SIDE CHANNEL \[ap:RIXJ62\], which owns the 1,500 characters/,/The 30 minutes are the quick page's/,/never sends the question twice/)&&
-      has(cdEnt('cd-r-worker'),/Question from worker on \[ap:S\] \(not Dan\)\./,/--max 540 --when-idle 300/)&&
+      has(cdEnt('cd-r-worker'),/Question from worker on \[ap:S\] \(not Dan\)\./,/--wait --max 540/)&&
       has(cdText,/\{\{messages\/steer\|/,/\{\{messages\/steer-manager\|/,/\{\{questions\/ask\|/,/\{\{jobs\/follow-up\|/,/\{\{ib-reaches\|/,/\{\{ib-relay\|/,/\{\{al-obeys\|/));
     check('conductors: who writes the prompts: three writers (a prompt author by default, the Conductor, the Manager) and your rule for skipping the author; the pre-pass reads once and holds only what its forks\' targets may see, its fixed message as the script sends it; a fork writes one prompt and never does the job, its message as sent; a full program\'s full assignment, a quick program\'s boom-fed author, a spec author',
       has(cdSec('cd-prompts').lead.join(' '),/three possible writers/,/\[\[pre-pass\]\]/,/done \*\*once\*\*/)&&(cdSec('cd-prompts').cards||[]).length===3&&

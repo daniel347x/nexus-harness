@@ -218,6 +218,9 @@ class RoomWriterSources:
             raise RuntimeError(f'the Engine Room has no row for session {sid}')
         cand = {'backend': row.get('engine'), 'id': sid, 'socket': row.get('socket'),
                 'title': row.get('label') or row.get('id') or sid, 'created': _seconds(row.get('started_at'))}
+        native_id = row.get('engine_session_id')
+        if isinstance(native_id, str) and native_id.strip():
+            cand['engine_session_id'] = native_id.strip()
         if cand['backend'] not in ('claude', 'opencode', 'antigravity'):
             raise RuntimeError(f"session {sid} has no recorded engine ({cand['backend']!r})")
         if self.history_copy(cand) is not None:
@@ -295,29 +298,21 @@ class RoomWriterSources:
                     return {'session': {'kind': 'viewer', 'title': title, 'descriptor': descriptor},
                             'seq': located['seq'], 'key': write['key'], 'call': write['call'],
                             'kind': 'tool', 'readOnly': True}, 'writing-call'
-        elif backend == 'antigravity':
-            refs = self.claude.live_address(sid[4:], backend='antigravity') if self.claude else None
+        elif backend in ('antigravity', 'claude'):
+            refs = self.claude.live_address(sid) if self.claude else None
             if not refs:
-                raise ValueError('Antigravity conversation is not available live')
-            descriptor = {'backend': 'antigravity', 'identity': 'host:' + sid, 'source': 'host',
-                          'executionId': sid, 'uuid': sid[4:], 'sessionRef': refs[0], 'scopeRef': refs[1],
-                          'scopeLabel': 'main'}
+                label = 'Antigravity' if backend == 'antigravity' else 'Claude'
+                raise ValueError(f'{label} conversation is not available live')
+            native_uuid = candidate.get('engine_session_id')
+            if not isinstance(native_uuid, str) or not native_uuid.strip():
+                native_uuid = None
+            descriptor = {'backend': backend, 'identity': 'host:' + sid, 'source': 'host',
+                          'executionId': sid, 'uuid': native_uuid,
+                          'sessionRef': refs[0], 'scopeRef': refs[1], 'scopeLabel': 'main'}
             page = self.claude.events(sessionRef=refs[0], scopeRef=refs[1])
             rows, epoch = page.get('events') or [], page.get('fileEpoch')
         else:
-            record = next((r for r in self.claude._inventory_call('list', execution_ids=[sid], summary=True)
-                           if r.get('execution_id') == sid), None) if self.claude else None
-            if not record or (record.get('archived') or {}).get('by') == 'forget':
-                raise ValueError('Claude conversation is not available live')
-            gen = record.get('generation')
-            # Mint through the facade's existing handle authority, exactly as its inventory does.
-            session = self.claude._ref('session', (sid, gen))
-            scope = self.claude._ref('scope', (sid, gen, 'main'))
-            descriptor = {'backend': 'claude', 'identity': 'host:' + sid, 'source': 'host',
-                          'executionId': sid, 'uuid': record.get('native_uuid') or sid[3:],
-                          'sessionRef': session, 'scopeRef': scope, 'scopeLabel': 'main'}
-            page = self.claude.events(sessionRef=session, scopeRef=scope)
-            rows, epoch = page.get('events') or [], page.get('fileEpoch')
+            raise ValueError(f'Unsupported conversation backend: {backend!r}')
         # End-of-turn receipts have positions but are folded away by both presenters.
         last = max((r for r in rows if type(r.get('seq')) is int and r.get('kind') != 'result'), key=lambda r: r['seq'], default=None)
         return {'session': {'kind': 'viewer', 'title': title, 'descriptor': descriptor},
