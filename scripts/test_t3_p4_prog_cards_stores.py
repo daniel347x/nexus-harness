@@ -42,13 +42,13 @@ def test_at_t3_08_actors_toml_additive_compat_with_msg_vocab_and_backup_decision
     with ACTORS_TOML.open("rb") as fh:
         raw = tomllib.load(fh)
 
-    # All 5 existing live tables preserved verbatim
+    # Retained live tables preserved verbatim (mailbox [sender_classes] & [policy_kinds] retired in Unit 4 M2)
     assert raw["authorities"]["order"] == ["dan", "manager", "desk", "conductor", "worker", "system"]
     assert "archive" in raw["actors"]["values"]
     assert "dan" in raw["actors"]["values"]
-    assert set(raw["sender_classes"]["values"]) >= {"human", "standing_role", "conductor", "worker", "desk", "system"}
     assert "dan" in raw["author_kinds"]["values"]
-    assert "steer" in raw["policy_kinds"]["values"]
+    assert "sender_classes" not in raw
+    assert "policy_kinds" not in raw
 
     # Additive [owed_actors] section added
     owed_cfg = raw["owed_actors"]
@@ -105,9 +105,7 @@ def test_at_t3_08_actors_vocab_stdlib_joint_ownership_and_fail_closed(tmp_path):
     bad_toml.write_text(
         '[authorities]\norder = ["dan"]\n'
         '[actors]\nvalues = ["dan"]\n'
-        '[sender_classes]\nvalues = ["human"]\n'
         '[author_kinds]\nvalues = ["dan"]\n'
-        '[policy_kinds]\nvalues = ["steer"]\n'
         '[owed_actors]\nvalues = ["dan", "ghost"]\nhuman_attention_actor = "dan"\n'
         '[owed_actors.display]\ndan = "Dan"\nghost = "Ghost"\n',
         encoding="utf-8",

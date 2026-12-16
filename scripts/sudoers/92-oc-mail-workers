@@ -1,6 +1,0 @@
-# oc.sh engine (opencode-companion scripts/oc_engine.py): the keeper's Mail.step Phase 5 and the engine check's alarm
-# path start one on-demand mail worker with `sudo -n /usr/bin/systemctl start --no-block oc-mail-<runtime>.service`;
-# these three literal commands and nothing else. The setup user is filled in at install.
-# Installed once per machine by the root bootstrap as /etc/sudoers.d/92-oc-mail-workers (no dot in the name, or sudo
-# ignores it), 0440 root:root, validated with `visudo -cf`; see docs/install.md step 11.
-@USER@ ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block oc-mail-claude.service, /usr/bin/systemctl start --no-block oc-mail-opencode.service, /usr/bin/systemctl start --no-block oc-mail-antigravity.service
