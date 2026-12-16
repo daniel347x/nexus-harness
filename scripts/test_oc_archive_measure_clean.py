@@ -6,9 +6,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
-import sys
 import time
-from types import SimpleNamespace
 
 import pytest
 
@@ -273,29 +271,51 @@ def test_cleanup_results_count_only_no_mtime_sweep(tmp_path):
     assert unrelated.exists()
 
 
-def test_owner_paths_reads_cache_dir_from_oc_telemetry_only(tmp_path, monkeypatch):
-    import oc_search
-    import oc_telemetry
+def test_owner_paths_reads_surviving_owners_and_drops_retired_telemetry_cache(tmp_path, monkeypatch):
+    from claude_headless import host
 
+    home = tmp_path / 'home'
+    state = home / '.local/state/opencode-companion'
     expected_host = tmp_path / 'host'
-    expected_db = tmp_path / 'opencode/opencode.db'
-    expected_cache = tmp_path / 'telemetry-owner'
-    # claude_headless.host is an untouched Unit 3 file at base 1c9d6cf80; stub only its module entry for STATE_ROOT.
-    host_stub = SimpleNamespace(STATE_ROOT=expected_host)
-    monkeypatch.setitem(sys.modules, 'claude_headless', SimpleNamespace(host=host_stub))
-    monkeypatch.setitem(sys.modules, 'claude_headless.host', host_stub)
-    monkeypatch.setattr(oc_search, 'DB', expected_db)
-    monkeypatch.setattr(oc_telemetry, 'CACHE_DIR', expected_cache)
+    expected_opencode_root = home / '.local/share/opencode'
+    expected_db = expected_opencode_root / 'opencode.db'
+    monkeypatch.setattr(host, 'STATE_ROOT', expected_host)
+    monkeypatch.setattr(a.Path, 'home', classmethod(lambda cls: home))
 
-    got_host, got_db, got_telemetry = a.owner_paths()
-    assert got_host == expected_host
-    assert got_db == expected_db
-    assert got_telemetry == expected_cache
+    assert a.owner_paths(home=home) == (expected_host, expected_db)
+    assert a.owner_paths() == (expected_host, expected_db)
 
     source_text = Path(a.__file__).read_text(encoding='utf-8')
-    attrs = set(re.findall(r'oc_telemetry\.([A-Za-z_]+)', source_text))
-    assert attrs == {'CACHE_DIR'}
-    assert 'telemetry-cache' not in source_text
+    assert re.findall(r'oc_telemetry|CACHE_DIR|telemetry-cache|oc_search', source_text) == []
+    assert source_text.count('.local/share/opencode') == 1
+    assert source_text.count('opencode.db') == 1
+
+    settings = make_settings(tmp_path, home)
+    # Non-SQLite bytes prove watch and trimming only stat opencode.db and never open it as a DB.
+    put(expected_db, b'not-a-sqlite-db-12345')
+    put(expected_opencode_root / 'tool-output/out.txt', b't' * 13)
+    put(state / 'telemetry-cache/pre-c7-leftover.json.gz', b'z' * 42)
+    monkeypatch.setattr(a, 'SCRY_DIR', tmp_path / 'scry')
+    monkeypatch.setattr(a, 'CLAUDE_TASK_OUTPUT_ROOT', tmp_path / 'tasks')
+
+    watch = a.measure_watch(settings, None, (state / 'claude-headless', expected_db), home=home)
+    by_name = {row['name']: row for row in watch['entries']}
+    assert len(watch['entries']) == 23
+    assert 'telemetry' not in by_name
+    assert '23 fixed locations' in watch['method']['text']
+    assert by_name['opencode_db']['owner'] == 'OpenCode native store'
+    assert by_name['opencode_db']['bytes'] == 21
+    assert by_name['opencode_tool_output']['bytes'] == 13
+    assert by_name['companion_state_other']['bytes'] == 42
+
+    trimming = a.measure_trimming(
+        settings, expected_host, engine_path=tmp_path / 'no-eng.sqlite3', opencode_db=None, home=home
+    )
+    opencode_store = trimming['native_stores']['stores']['opencode']
+    assert opencode_store['status'] == 'ok'
+    assert opencode_store['path'] == str(expected_opencode_root)
+    assert opencode_store['bytes'] == 21 + 13
+    assert opencode_store['files'] == 2
 
 
 def test_git_head_has_no_subprocess_timeout(tmp_path, monkeypatch):
@@ -309,7 +329,7 @@ def test_git_head_has_no_subprocess_timeout(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(argv, 0, 'abcdef1234567890\n', '')
 
     monkeypatch.setattr(a.subprocess, 'run', fake_run)
-    monkeypatch.setattr(a, 'owner_paths', lambda: (tmp_path / 'h', tmp_path / 'oc/opencode.db', tmp_path / 'tel'))
+    monkeypatch.setattr(a, 'owner_paths', lambda *_a, **_kw: (tmp_path / 'h', tmp_path / 'oc/opencode.db'))
     monkeypatch.setattr(a, 'SCRY_DIR', tmp_path / 'scry')
     monkeypatch.setattr(a, 'CLAUDE_TASK_OUTPUT_ROOT', tmp_path / 'tasks')
 
@@ -430,9 +450,11 @@ def test_measure_watch_observes_archive_paths_without_double_count_or_scry_env(t
     monkeypatch.setenv('OC_ARCHIVE_CUT_SCRY_DIR', str(env_scry))
     monkeypatch.setattr(a, 'CLAUDE_TASK_OUTPUT_ROOT', tmp_path / 'tasks')
 
-    owners = (state / 'claude-headless', home / '.local/share/opencode/opencode.db', state / 'telemetry')
+    owners = (state / 'claude-headless', home / '.local/share/opencode/opencode.db')
     watch = a.measure_watch(settings, None, owners, home=home)
     by_name = {row['name']: row for row in watch['entries']}
+    assert 'telemetry' not in by_name
+    assert len(watch['entries']) == 23
     assert by_name['archive_daily']['bytes'] == 100
     assert by_name['archive_carry']['bytes'] == 200
     assert by_name['archive_cuts_ledger']['bytes'] == 300
@@ -463,7 +485,7 @@ def test_write_result_atomic_publish_and_main_measure_end_to_end(tmp_path, monke
 
     monkeypatch.setattr(a.oc_history_settings, 'load', lambda: settings)
     monkeypatch.setattr(a, 'runtime_path', lambda: runtime)
-    monkeypatch.setattr(a, 'owner_paths', lambda: (state / 'claude-headless', home / '.local/share/opencode/opencode.db', state / 'telemetry'))
+    monkeypatch.setattr(a, 'owner_paths', lambda *_a, **_kw: (state / 'claude-headless', home / '.local/share/opencode/opencode.db'))
     monkeypatch.setattr(a, 'default_engine_path', lambda: eng_path)
     monkeypatch.setattr(a, 'SCRY_DIR', tmp_path / 'scry')
     monkeypatch.setattr(a, 'CLAUDE_TASK_OUTPUT_ROOT', tmp_path / 'tasks')
