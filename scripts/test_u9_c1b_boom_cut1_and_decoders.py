@@ -465,6 +465,293 @@ def test_wo6_decoder_parse_error_preserves_already_written_answer_md(
     assert "native usage unavailable" in header
 
 
+def test_wo6_neon_idless_planner_calls_fold_generic_clock_without_double_counting(tmp_path: Path) -> None:
+    """WO-6: real Neon transcripts whose PLANNER_RESPONSE tool_calls omit id never double-count GENERIC rows."""
+    oc_sh = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh"
+    transcript = tmp_path / "transcript_full.jsonl"
+    rows = [
+        {
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "status": "DONE",
+            "content": "<USER_REQUEST>\nCheck status.\n</USER_REQUEST>",
+            "created_at": _iso(T0),
+        },
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": "",
+            "input_tokens": 100,
+            "cache_read_tokens": 200,
+            "output_tokens": 20,
+            "created_at": _iso(T0 + 3),
+            "tool_calls": [
+                {"name": "read_file", "args": {"Path": "/tmp/a"}},
+                {"name": "run_command", "args": {"CommandLine": f"bash {oc_sh} ask \"[ap:PROG01]\" --wait --max 540"}},
+            ],
+        },
+        {
+            "step_index": 2,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": "file body",
+            "created_at": _iso(T0 + 7),
+        },
+        {
+            "step_index": 3,
+            "type": "GENERIC",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": "ask reply",
+            "created_at": _iso(T0 + 11),
+        },
+    ]
+    transcript.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    room = _MemRoom(
+        {
+            NEON_SID: {
+                "id": NEON_SID,
+                "engine": "antigravity",
+                "model": "gemini-4-neon",
+                "variant": "xhigh",
+                "transcript_path": str(transcript),
+                "engine_session_id": NEON_NATIVE_UUID,
+                "run_dir": str(tmp_path),
+            }
+        }
+    )
+
+    msgs = answering.read_conversation(NEON_SID, room=room)
+    assert len(msgs) == 2
+    spend = answering.seat_usage(msgs)
+    assert spend["modelCalls"] == 1
+    assert spend["toolCalls"] == 2  # never 4 from GENERIC placeholder calls
+    assert spend["asks"] == 1
+    assert answering._seconds(msgs, msgs[0]["id"], 99.0) == 11.0
+
+
+@pytest.mark.parametrize(
+    ("bad_timestamp", "bad_tool_input"),
+    [
+        (int(T0), None),
+        (int(T0 * 1000), None),
+        ("2026-12-15T01:00:00", None),
+        ("not-a-timestamp", None),
+        (None, '{"command": "echo hi"}'),
+    ],
+)
+def test_wo6_claude_outside_declared_shape_raises_decoder_error_and_preserves_answer_md(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    bad_timestamp: Any,
+    bad_tool_input: Any,
+) -> None:
+    """WO-6: Claude timestamps outside timezone-aware ISO-8601 or non-dict tool_use.input raise ClaudeReadError."""
+    import claude_records
+
+    transcript = tmp_path / "bad_claude.jsonl"
+    records = [
+        {
+            "type": "user",
+            "uuid": "u-1",
+            "timestamp": bad_timestamp if bad_timestamp is not None else _iso(T0),
+            "message": {"role": "user", "content": "Question"},
+        },
+        {
+            "type": "assistant",
+            "uuid": "a-1",
+            "timestamp": _iso(T0 + 5),
+            "message": {
+                "id": "msg_01",
+                "role": "assistant",
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "Bash",
+                        "input": bad_tool_input if bad_tool_input is not None else {"command": "echo ok"},
+                    }
+                ],
+            },
+        },
+    ]
+    transcript.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    room = _MemRoom(
+        {
+            CLAUDE_SID: {
+                "id": CLAUDE_SID,
+                "engine": "claude",
+                "model": "claude-opus-5-5",
+                "variant": "xhigh",
+                "login": "personal",
+                "context_window": 1_000_000,
+                "transcript_path": str(transcript),
+            }
+        }
+    )
+
+    with pytest.raises(claude_records.ClaudeReadError):
+        answering.read_conversation(CLAUDE_SID, room=room)
+
+    res = _run_answer_with_seat(
+        monkeypatch,
+        tmp_path,
+        room=room,
+        sid=CLAUDE_SID,
+        agent="quick-opus55-xhigh",
+        model="anthropic/claude-opus-5-5#xhigh",
+        answer_text="Preserved Claude answer.",
+    )
+    assert res["status"] == "ready"
+    assert res["text"] == "Preserved Claude answer."
+    assert res["timing"] == "not known"
+    assert res["message_count"] == "not known"
+    assert res["tool_count"] == "not known"
+    assert res["answerer"]["usageUnavailable"]
+
+
+@pytest.mark.parametrize(
+    ("bad_created_at", "bad_args"),
+    [
+        ("not-a-timestamp", None),
+        (None, '{"CommandLine": "echo hi"}'),
+    ],
+)
+def test_wo6_neon_outside_declared_shape_raises_decoder_error_and_preserves_answer_md(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    bad_created_at: Any,
+    bad_args: Any,
+) -> None:
+    """WO-6: Neon unparseable created_at or non-dict PLANNER_RESPONSE tool_calls[].args raise AgyReadError."""
+    import agy_records
+
+    transcript = tmp_path / "bad_neon.jsonl"
+    rows = [
+        {
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "status": "DONE",
+            "content": "<USER_REQUEST>\nQuestion\n</USER_REQUEST>",
+            "created_at": bad_created_at if bad_created_at is not None else _iso(T0),
+        },
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": "",
+            "input_tokens": 10,
+            "cache_read_tokens": 20,
+            "output_tokens": 5,
+            "created_at": _iso(T0 + 4),
+            "tool_calls": [
+                {
+                    "id": "call-1",
+                    "name": "run_command",
+                    "args": bad_args if bad_args is not None else {"CommandLine": "echo ok"},
+                }
+            ],
+        },
+    ]
+    transcript.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    room = _MemRoom(
+        {
+            NEON_SID: {
+                "id": NEON_SID,
+                "engine": "antigravity",
+                "model": "gemini-4-neon",
+                "variant": "xhigh",
+                "login": "dan@personal",
+                "context_window": 1_048_576,
+                "transcript_path": str(transcript),
+                "engine_session_id": NEON_NATIVE_UUID,
+                "run_dir": str(tmp_path),
+            }
+        }
+    )
+
+    with pytest.raises(agy_records.AgyReadError):
+        answering.read_conversation(NEON_SID, room=room)
+
+    res = _run_answer_with_seat(
+        monkeypatch,
+        tmp_path,
+        room=room,
+        sid=NEON_SID,
+        agent="quick-neon-xhigh",
+        model="antigravity/gemini-4-neon#xhigh",
+        answer_text="Preserved Neon answer.",
+    )
+    assert res["status"] == "ready"
+    assert res["text"] == "Preserved Neon answer."
+    assert res["timing"] == "not known"
+    assert res["message_count"] == "not known"
+    assert res["tool_count"] == "not known"
+    assert res["answerer"]["usageUnavailable"]
+
+
+def test_wo6_zero_key_fallback_on_neon_tool_input_and_shell_ask_keys(tmp_path: Path) -> None:
+    """WO-6: Neon never falls back from args to input, and _is_ask reads only each tool's declared command key."""
+    oc_sh = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh"
+    ask_cmd = f"bash {oc_sh} ask \"[ap:PROG01]\" --wait --max 540"
+    transcript = tmp_path / "neon_no_fallback.jsonl"
+    rows = [
+        {
+            "step_index": 0,
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "status": "DONE",
+            "content": "<USER_REQUEST>\nQuestion\n</USER_REQUEST>",
+            "created_at": _iso(T0),
+        },
+        {
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "status": "DONE",
+            "content": "",
+            "input_tokens": 10,
+            "cache_read_tokens": 20,
+            "output_tokens": 5,
+            "created_at": _iso(T0 + 2),
+            "tool_calls": [
+                {"id": "c-wrong-key", "name": "run_command", "input": {"CommandLine": ask_cmd}},
+                {"id": "c-wrong-cmd-key", "name": "run_command", "args": {"command": ask_cmd}},
+            ],
+        },
+    ]
+    transcript.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    room = _MemRoom(
+        {
+            NEON_SID: {
+                "id": NEON_SID,
+                "engine": "antigravity",
+                "model": "gemini-4-neon",
+                "variant": "xhigh",
+                "transcript_path": str(transcript),
+                "engine_session_id": NEON_NATIVE_UUID,
+                "run_dir": str(tmp_path),
+            }
+        }
+    )
+
+    msgs = answering.read_conversation(NEON_SID, room=room)
+    spend = answering.seat_usage(msgs)
+    assert spend["toolCalls"] == 2
+    assert spend["asks"] == 0
+    assert msgs[1]["content"][0]["state"]["input"] is None
+    assert answering._is_ask({"name": "Bash", "input": {"CommandLine": ask_cmd}}) is False
+    assert answering._is_ask({"name": "run_command", "input": {"command": ask_cmd}}) is False
+
+
 # --------------------------------------------------------------------------- WO-8: boom_seat_caller I-3 signature
 
 

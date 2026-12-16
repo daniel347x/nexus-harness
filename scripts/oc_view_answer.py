@@ -9,8 +9,7 @@ when conversation history is copy unavailable (timing, message_count, tool_count
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
-import json
+from datetime import datetime
 import re
 import shlex
 import time
@@ -43,7 +42,8 @@ _ASK_CALL = re.compile(
     r"(?:oc\.sh[\"']?\s+ask\b|oc_ask\.py\b)"
 )
 _SHELL_OPERATOR = re.compile(r"[|&;<>]")
-SHELL_TOOLS = {"bash", "shell", "run_command"}
+SHELL_COMMAND_KEYS = {"bash": "command", "shell": "command", "run_command": "CommandLine"}
+SHELL_TOOLS = set(SHELL_COMMAND_KEYS)
 _HANDLE = re.compile(r"\[ap:[A-Za-z0-9]+\]")
 
 
@@ -442,17 +442,20 @@ def _coalesced(messages) -> list[dict]:
 
 def _is_ask(tool: dict) -> bool:
     """A shell call that asks one of the program's agents (`oc.sh ask` being run), on any backend: Claude Code's
-    `Bash`, OpenCode's `shell`, or Neon's `run_command`. A --wait-on that collects an earlier ask, --help, or a
-    command that only reads oc_ask.py asks nothing; only the ask's own arguments are read for the flags, so a
-    question that mentions either flag in its heredoc still counts."""
+    `Bash` (`command`), OpenCode's `shell` (`command`), or Neon's `run_command` (`CommandLine`). A --wait-on that
+    collects an earlier ask, --help, or a command that only reads oc_ask.py asks nothing; only the ask's own
+    arguments are read for the flags, so a question that mentions either flag in its heredoc still counts."""
+    command_key = SHELL_COMMAND_KEYS.get(str(tool.get("name") or "").lower())
+    if command_key is None:
+        return False
     data = tool.get("input")
-    command = (
-        str(data.get("command") or data.get("CommandLine") or "")
-        if isinstance(data, dict)
-        else str(data or "")
-    )
+    if not isinstance(data, dict):
+        return False
+    command = data.get(command_key)
+    if not isinstance(command, str):
+        return False
     call = _ASK_CALL.search(command)
-    if str(tool.get("name") or "").lower() not in SHELL_TOOLS or not call:
+    if not call:
         return False
     words = _SHELL_OPERATOR.split(command[call.end():].split("\n", 1)[0], 1)[0].split()
     return not any(word in ("--help", "-h") or word.split("=", 1)[0] == "--wait-on" for word in words)
@@ -512,36 +515,39 @@ def _read_session_row(sid: str, *, room: Any = None) -> dict[str, Any]:
             active_room.store.close()
 
 
-def _stamp_ms(value: Any) -> int | None:
-    """Convert an ISO-8601 timestamp or numeric epoch (seconds or milliseconds) to epoch milliseconds."""
-    if type(value) in (int, float):
-        return int(value * 1000) if 0 < value < 1e11 else int(value)
-    if isinstance(value, str) and value.strip():
-        try:
-            at = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-            return int(at.replace(tzinfo=at.tzinfo or timezone.utc).timestamp() * 1000)
-        except ValueError:
-            return None
-    return None
+def _claude_iso_ms(value: Any) -> int | None:
+    """Convert Claude's declared timezone-aware ISO-8601 timestamp string to epoch milliseconds; None if absent."""
+    if value is None:
+        return None
+    import claude_records
 
-
-def _decode_tool_input(raw: Any) -> Any:
-    if isinstance(raw, str):
-        try:
-            return json.loads(raw)
-        except ValueError:
-            return raw
-    return raw
+    if not isinstance(value, str) or not value:
+        raise claude_records.ClaudeReadError(
+            f"invalid Claude timestamp: expected ISO-8601 string, got {type(value).__name__}",
+        )
+    try:
+        at = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise claude_records.ClaudeReadError(
+            f"invalid Claude timestamp {value!r}: {error}",
+        ) from error
+    if at.tzinfo is None:
+        raise claude_records.ClaudeReadError(
+            f"invalid Claude timestamp: missing timezone offset in {value!r}",
+        )
+    return int(at.timestamp() * 1000)
 
 
 def _claude_items_to_messages(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Normalize claude_records.read_conversation()['items'] into seat_usage/_seconds message shape."""
+    import claude_records
+
     out: list[dict[str, Any]] = []
     for item in items or ():
         if not isinstance(item, dict):
             continue
         kind = item.get("kind")
-        created = _stamp_ms(item.get("timestamp"))
+        created = _claude_iso_ms(item.get("timestamp"))
         if kind == "assistant":
             parts: list[dict[str, Any]] = []
             latest = created
@@ -549,7 +555,7 @@ def _claude_items_to_messages(items: list[dict[str, Any]]) -> list[dict[str, Any
                 if not isinstance(block, dict):
                     continue
                 for ts_key in ("timestamp", "result_timestamp"):
-                    ts_ms = _stamp_ms(block.get(ts_key))
+                    ts_ms = _claude_iso_ms(block.get(ts_key))
                     if ts_ms is not None and (latest is None or ts_ms > latest):
                         latest = ts_ms
                 btype = block.get("type")
@@ -558,6 +564,11 @@ def _claude_items_to_messages(items: list[dict[str, Any]]) -> list[dict[str, Any
                 elif btype in ("thinking", "redacted_thinking"):
                     parts.append({"type": "reasoning", "text": block.get("thinking") or ""})
                 elif btype == "tool_use":
+                    tool_input = block.get("input")
+                    if tool_input is not None and not isinstance(tool_input, dict):
+                        raise claude_records.ClaudeReadError(
+                            f"invalid Claude tool_use input: expected dict, got {type(tool_input).__name__}",
+                        )
                     status = block.get("status") or "pending"
                     tuid = block.get("tool_use_id")
                     parts.append(
@@ -568,7 +579,7 @@ def _claude_items_to_messages(items: list[dict[str, Any]]) -> list[dict[str, Any
                             "name": block.get("name") or "?",
                             "state": {
                                 "status": "running" if status == "pending" else status,
-                                "input": block.get("input"),
+                                "input": tool_input,
                             },
                         }
                     )
@@ -608,12 +619,13 @@ def _claude_items_to_messages(items: list[dict[str, Any]]) -> list[dict[str, Any
 def _agy_rows_to_messages(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Normalize agy_records.read_conversation()['rows'] into seat_usage/_seconds message shape.
 
-    Each PLANNER_RESPONSE/MODEL step is one assistant model call carrying its usage and planned
-    tool calls; following GENERIC/MODEL tool-execution steps fold completion timestamps (and any
-    unplanned tool calls) onto the preceding assistant call without fabricating extra model calls.
+    Reads only agy_records' declared millisecond timestamp (`created_at_ms`: int | None) and
+    PLANNER_RESPONSE/MODEL `tool_calls` (`args`: dict | None). Subsequent GENERIC/MODEL rows
+    advance the preceding assistant call's completion timestamp only.
     """
+    import agy_records
+
     out: list[dict[str, Any]] = []
-    planned_call_ids: set[str] = set()
     last_assistant: dict[str, Any] | None = None
 
     for row in rows or ():
@@ -622,9 +634,16 @@ def _agy_rows_to_messages(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         ntype = row.get("native_type")
         nsrc = row.get("native_source")
         nstatus = row.get("native_status")
-        at = row.get("created_at_ms")
-        if at is None:
-            at = _stamp_ms(row.get("time"))
+        raw_at = row.get("created_at_ms")
+        if raw_at is not None and type(raw_at) is not int:
+            raise agy_records.AgyReadError(
+                f"invalid Neon created_at_ms: expected int milliseconds, got {type(raw_at).__name__}",
+            )
+        if raw_at is None and row.get("created_at") is not None:
+            raise agy_records.AgyReadError(
+                f"invalid Neon created_at: decoder produced no created_at_ms for {row.get('created_at')!r}",
+            )
+        at: int | None = raw_at
 
         if (ntype, nsrc) == ("USER_INPUT", "USER_EXPLICIT"):
             if row.get("result_frame"):
@@ -675,9 +694,12 @@ def _agy_rows_to_messages(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             for tc in row.get("tool_calls") or ():
                 if not isinstance(tc, dict):
                     continue
+                tc_args = tc.get("args")
+                if tc_args is not None and not isinstance(tc_args, dict):
+                    raise agy_records.AgyReadError(
+                        f"invalid Neon tool_call args: expected dict, got {type(tc_args).__name__}",
+                    )
                 cid = tc.get("id")
-                if isinstance(cid, str) and cid:
-                    planned_call_ids.add(cid)
                 parts.append(
                     {
                         "type": "tool",
@@ -686,7 +708,7 @@ def _agy_rows_to_messages(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         "name": tc.get("name") or "?",
                         "state": {
                             "status": "completed" if nstatus == "DONE" else "error" if nstatus in ("ERROR", "INVALID", "CANCELED") else "running",
-                            "input": _decode_tool_input(tc.get("args", tc.get("input"))),
+                            "input": tc_args,
                         },
                     }
                 )
@@ -719,42 +741,10 @@ def _agy_rows_to_messages(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
 
         if (ntype, nsrc) == ("GENERIC", "MODEL"):
-            unplanned_parts: list[dict[str, Any]] = []
-            for call in row.get("calls") or ():
-                if not isinstance(call, dict):
-                    continue
-                native_cid = call.get("nativeCallId")
-                if isinstance(native_cid, str) and native_cid in planned_call_ids:
-                    continue
-                cid = native_cid or call.get("id")
-                unplanned_parts.append(
-                    {
-                        "type": "tool",
-                        "id": cid if isinstance(cid, str) and cid else None,
-                        "callID": call.get("id"),
-                        "name": call.get("name") or "?",
-                        "state": {
-                            "status": "completed" if call.get("status") == "stored" else str(call.get("status") or "pending"),
-                            "input": call.get("previewData"),
-                        },
-                    }
-                )
-            if last_assistant is not None:
-                if at is not None:
-                    prev_end = last_assistant["time"].get("completed") or last_assistant["time"].get("created")
-                    if prev_end is None or at > prev_end:
-                        last_assistant["time"]["completed"] = at
-                if unplanned_parts:
-                    last_assistant["content"].extend(unplanned_parts)
-            elif unplanned_parts:
-                msg = {
-                    "id": row.get("uuid"),
-                    "type": "assistant",
-                    "time": {"created": at, **({"completed": at} if at is not None else {})},
-                    "content": unplanned_parts,
-                }
-                out.append(msg)
-                last_assistant = msg
+            if last_assistant is not None and at is not None:
+                prev_end = last_assistant["time"].get("completed") or last_assistant["time"].get("created")
+                if prev_end is None or at > prev_end:
+                    last_assistant["time"]["completed"] = at
     return out
 
 
@@ -762,7 +752,7 @@ def _agy_rows_to_messages(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 #   id=oc-view-answer@read_conversation,
 #   slice_labels=opc-boom,opc-addressing,
 #   kind=ast,
-#   comment=Read an answerer seat's conversation strictly by Room.session(S).engine, transcript_path, and (for Neon) recorded engine_session_id via opencode_records, claude_records['items'], or agy_records['rows'], normalizing into seat_usage/_seconds message shape and raising CopyUnavailableError when copy or Neon engine_session_id is absent.,
+#   comment=Read an answerer seat's conversation strictly by Room.session(S).engine, transcript_path, and (for Neon) recorded engine_session_id via opencode_records, claude_records['items'] (ISO-8601 timestamp, dict input), or agy_records['rows'] (int created_at_ms, PLANNER_RESPONSE tool_calls dict args), failing with CopyUnavailableError or the decoder's ReadError outside each declared shape.,
 # ]
 def read_conversation(sid: str, *, room: Any = None, session: dict[str, Any] | None = None) -> list[dict]:
     """Read conversation strictly by (engine, transcript_path, engine_session_id) from Room.session(S) with zero prefix guessing."""
@@ -789,7 +779,7 @@ def read_conversation(sid: str, *, room: Any = None, session: dict[str, Any] | N
             conv = claude_records.read_conversation(transcript_path)
         except claude_records.CopyUnavailableError as error:
             raise CopyUnavailableError(str(error), code="copy_unavailable") from error
-        return _claude_items_to_messages(conv.get("items") or [])
+        return _claude_items_to_messages(conv["items"])
     if engine == "antigravity":
         import agy_records
 
@@ -809,7 +799,7 @@ def read_conversation(sid: str, *, room: Any = None, session: dict[str, Any] | N
             )
         except agy_records.CopyUnavailableError as error:
             raise CopyUnavailableError(str(error), code="copy_unavailable") from error
-        return _agy_rows_to_messages(conv.get("rows") or [])
+        return _agy_rows_to_messages(conv["rows"])
     raise AnswerError(f"unsupported_engine: {engine} ({sid})", code="unsupported_engine")
 
 
