@@ -581,6 +581,15 @@ def _compose_system_prompt(engine: str, *, mode: str, agent: str | None) -> str 
     )
 
 
+def _resolve_prompt_source() -> str | None:
+    """Return the published companion commit for prompt_source, or None when absent/unpublished."""
+    import published_source
+
+    ident = published_source.identity_from_file(__file__)
+    commit = ident.get("commit") if isinstance(ident, dict) else None
+    return commit if isinstance(commit, str) and commit.strip() else None
+
+
 def _resolve_fork_model_and_effort(
     engine: str,
     *,
@@ -863,6 +872,7 @@ def _start_engine_session(
     cwd: str | None = None,
     system_prompt: str | None = None,
     require_seat: str | None = None,
+    prompt_source: str | None = None,
 ) -> str:
     """Execute Tx 1 session birth on the resolved engine and return the new session id."""
     start_args: dict[str, Any] = {
@@ -1070,6 +1080,20 @@ def _start_engine_session(
         rpc_params["system_prompt"] = system_prompt
     if fork_base is not None:
         rpc_params["source_execution_id"] = fork_base
+    if attested_job_start:
+        if fork_base is not None:
+            raise oc_backend.SeatError(
+                "❌ invalid_argument: attested_job_start cannot be combined with fork_base",
+                oc_backend.EXIT_ERROR,
+                code="invalid_argument",
+            )
+        rpc_params["attested_job_start"] = True
+    if fork_base is None and system_prompt is not None:
+        eff_ps = prompt_source if prompt_source is not None else _resolve_prompt_source()
+        if eff_ps is not None:
+            rpc_params["prompt_source"] = eff_ps
+    elif fork_base is not None and prompt_source is not None:
+        rpc_params["prompt_source"] = prompt_source
 
     conn = host if host is not None else oc_backend.connect(require_seats=(engine == "claude"), wait=True)
     if engine == "claude":
@@ -1183,6 +1207,7 @@ def dispatch_two_tx(
     cwd: str | None = None,
     system_prompt: str | None = None,
     require_seat: str | None = None,
+    prompt_source: str | None = None,
 ) -> dict[str, Any]:
     """Two-transaction dispatch: check M1 key → Tx 1 session row → Tx 2 M1 + ring + X8 fillers → optional watch."""
     from engine.state import _write_modules_for, close_write_modules, seat_write_modules
@@ -1463,6 +1488,7 @@ def dispatch_two_tx(
         cwd=cwd,
         system_prompt=system_prompt,
         require_seat=require_seat,
+        prompt_source=prompt_source,
     )
 
     # Tx 2: insert M1 (or seat case 2 with M1 for standing_role) + dispatcher I-10 ring + registered X8 hooks.
@@ -1663,6 +1689,7 @@ def launch_manager_session(
     variant: str | None = None,
     cwd: str | None = None,
     system_prompt: str | None = None,
+    prompt_source: str | None = None,
     socket: str | None = None,
     title: str | None = None,
     agent: str | None = None,
@@ -1820,6 +1847,7 @@ def launch_manager_session(
         host=host,
         cwd=eff_cwd,
         system_prompt=eff_system_prompt,
+        prompt_source=prompt_source,
     )
 
     # Tx 2: Core I-6 case 4 seating with M1 first_input.
