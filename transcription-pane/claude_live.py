@@ -788,10 +788,12 @@ class ClaudeFacade:
             return [self._ref('session', (session_id, generation)),
                     self._ref('scope', (session_id, generation, 'main'))]
         if row.get('engine') == 'claude':
-            native = self._recorded_native(row)
-            if not isinstance(native, str):
+            if (agent is not None or not isinstance(row.get('transcript_path'), str)
+                    or not row['transcript_path'].strip()
+                    or not isinstance(self._recorded_native(row), str)):
                 return None
-            return self.history.live_address(native, agent)
+            return [self._ref('session', (session_id, generation)),
+                    self._ref('scope', (session_id, generation, 'main'))]
         return None
 
     # ---- native Claude and Neon conversation pages
@@ -800,17 +802,15 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.events,
     #   slice_labels=opc-pane,opc-host-callers,
     #   kind=ast,
-    #   comment=Read Claude conversation pages only from native JSONL through ClaudeReader while retaining Room's exact recorded generation as authority and native frozen cursors; a read addressed by targetRef settles the native index first, viewer pages take one step. Neon pages come from agy_records at the recorded transcript path.,
+    #   comment=Read Claude conversation pages only from native JSONL through ClaudeReader.events(recorded_session, ...) using Room's recorded generation, engine_session_id and transcript_path (zero retired live_address or sessionRef/scopeRef pass-through); Neon pages come from agy_records at the recorded transcript path.,
     # ]
     @shared_history_read
     @reader_operation
     def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None,
                targetRef=None, cursor=None, fromSeq=None):
         """Native Claude content and Room's control authority are independent sources."""
-        ref = targetRef or sessionRef
-        if not self._has_live(ref):
-            return self.reader.events(sessionRef=sessionRef, scopeRef=scopeRef, leafRef=leafRef,
-                                      fileEpoch=fileEpoch, targetRef=targetRef, cursor=cursor, fromSeq=fromSeq)
+        if targetRef is None and (sessionRef is None or scopeRef is None):
+            raise ReaderError(400, 'schema', 'sessionRef and scopeRef, or targetRef, are required')
         check_from_seq(fromSeq, targetRef, leafRef, cursor)
         addressed_to_target = bool(targetRef)
         if targetRef:
@@ -832,16 +832,23 @@ class ClaudeFacade:
                 state=state, targetRef=targetRef, archived=archived, leafRef=leafRef, fileEpoch=fileEpoch,
                 cursor=cursor, fromSeq=fromSeq)
         native = self._recorded_native(state)
-        address = self.reader.live_address(native, scope[6:] if scope.startswith('agent:') else None) if native else None
-        if address is None:
+        transcript_path = state.get('transcript_path')
+        if not isinstance(native, str) or not isinstance(transcript_path, str) or not transcript_path.strip():
             return envelope(**{**self._target_fields(targetRef, execution, generation, state, archived),
                 'events': [], 'branches': [], 'traces': [], 'diagnostics': [],
                 'status': 'no-transcript-yet', 'hasMore': False, 'nextCursor': None, 'deltaCursor': None,
                 'leafRef': None, 'fileEpoch': None, 'indexRevision': 0,
                 'rowSource': 'native-transcript', 'sourceComplete': False})
-        page = self.reader.events(sessionRef=address[0], scopeRef=address[1], leafRef=leafRef,
-                                  fileEpoch=fileEpoch, cursor=cursor, fromSeq=fromSeq,
-                                  settle=addressed_to_target)
+        recorded = {
+            'id': execution,
+            'engine_session_id': native,
+            'transcript_path': transcript_path,
+            'copy': 'live',
+        }
+        page = self.reader.events(recorded, scope=scope, cursor=cursor, from_seq=fromSeq,
+                                  leaf=leafRef, settle=addressed_to_target)
+        if fileEpoch is not None and page.get('fileEpoch') != fileEpoch:
+            raise ReaderError(409, 'stale-epoch', 'file epoch changed; reselect')
         native_target = page.get('targetRef')
         fields = self._target_fields(targetRef, execution, generation, state, archived)
         result = {**page, **fields, 'nativeTargetRef': native_target, 'rowSource': 'native-transcript',
@@ -1115,7 +1122,10 @@ class ClaudeFacade:
                 'leafUuid': canonical_leaf(result.get('events') or []), 'status': 'complete',
                 'contextIdentity': self._ref('context', (execution, generation, epoch, total, total))})
         leaf = result.get('leafRef')
-        leaf_uuid = self.reader._get(leaf, 'leaf')[3] if leaf is not None else None
+        if leaf is not None:
+            _, leaf_uuid = self.reader._get(leaf, 'leaf')
+        else:
+            leaf_uuid = None
         return envelope(**{**fields,
             'backend': state.get('engine'), 'sessionRef': result.get('sessionRef'),
             'scopeRef': result.get('scopeRef'), 'leafRef': result.get('leafRef'),
