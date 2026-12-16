@@ -559,6 +559,61 @@ def test_f1_x3_x4_x13_x15_fillers_and_renew_login_records_signin(tmp_path: Path)
         store.close()
 
 
+def test_f1_x13_distinct_spool_offsets_commit_distinct_rate_limit_notices(tmp_path: Path) -> None:
+    with _make_store(tmp_path) as store:
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO sessions(id, engine, role, holds_seat, covered_seq, close_on_done, "
+                "generation, spool, pid, pid_start, started_at) "
+                "VALUES ('cc-rate', 'claude', 'worker', 0, 0, 0, 1, '/tmp/rate.bin', 123, 1, 1)"
+            )
+        for offset in (120, 480):
+            with store.write("state") as tx:
+                result = state_sessions.record_output(
+                    tx, session="cc-rate", spool_generation=1, spool_path="/tmp/rate.bin", read_offset=offset,
+                    wire_refusal={
+                        "type": "rate_limit_event",
+                        "offset": 9,
+                        "rate_limit_info": {"status": "rejected", "rateLimitType": "seven_day", "resetsAt": offset + 1000},
+                    },
+                )
+                assert result["updated"] is True
+        notices = store.read("SELECT key, body FROM messages WHERE kind = 'notice' ORDER BY id")
+        assert [row["key"] for row in notices] == ["claude-refusal:cc-rate:1:120", "claude-refusal:cc-rate:1:480"]
+        for row, offset in zip(notices, (120, 480)):
+            assert f"(offset {offset})" in row["body"]
+            assert '"status": "rejected"' in row["body"]
+            assert '"rateLimitType": "seven_day"' in row["body"]
+            assert f'"resetsAt": {offset + 1000}' in row["body"]
+
+
+@pytest.mark.parametrize("offset", [0, 120])
+def test_f1_x13_accepts_real_wire_offset_and_deduplicates(tmp_path: Path, offset: int) -> None:
+    with _make_store(tmp_path) as store:
+        x13 = dict(identity.load_extension_fillers().hooks_for("X13"))["F1"]
+        with store.write("state") as tx:
+            first = x13(tx, session="cc-rate", generation=1, wire_refusal={"offset": offset, "summary": "Refused"})
+            second = x13(tx, session="cc-rate", generation=1, wire_refusal={"offset": offset, "summary": "Refused"})
+            assert first["sent"] is True and second["duplicate"] is True
+            assert first["key"] == second["key"] == f"claude-refusal:cc-rate:1:{offset}"
+
+
+@pytest.mark.parametrize("bad", [None, True, -1, 1.5, "120"])
+@pytest.mark.parametrize("source", ["read_offset", "wire_offset"])
+def test_f1_x13_missing_or_invalid_offset_refuses(tmp_path: Path, bad, source: str) -> None:
+    with _make_store(tmp_path) as store:
+        x13 = dict(identity.load_extension_fillers().hooks_for("X13"))["F1"]
+        wire_refusal = {"summary": "Refused", "event": 120}
+        kwargs = {"read_offset": bad} if source == "read_offset" else {}
+        if source == "wire_offset":
+            wire_refusal["offset"] = bad
+        with pytest.raises(StateRefused) as exc:
+            with store.write("state") as tx:
+                x13(tx, session="cc-rate", generation=1, wire_refusal=wire_refusal, **kwargs)
+        assert exc.value.code == "invalid_argument"
+        assert store.read("SELECT id FROM messages") == []
+
+
 def test_host_use_account_and_account_status_attestation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = _write_cfg(tmp_path)
     reg = _write_registry(tmp_path)

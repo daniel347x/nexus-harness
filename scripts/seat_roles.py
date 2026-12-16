@@ -91,10 +91,10 @@ def _version(document: dict[str, Any], invalid: type[ValueError]) -> None:
 #   id=seat-roles@load,
 #   slice_labels=opc-fork-lane,opc-claude-seats,opc-basic,
 #   kind=ast,
-#   comment=Pure stdlib loader for config/seat_roles.toml and config/launch_modes.toml (bare python3 -I safe, zero engine imports).,
+#   comment=Pure stdlib seat-role registry loader: capped roles must be known and disjoint from manager_only, while fork-only roles need not be script-launchable; unknown TOML tables remain inert (bare python3 -I safe, zero engine imports).,
 # ]
 def load_seat_roles(*, path: Path | str | None = None) -> dict[str, Any]:
-    """Read and validate config/seat_roles.toml; → its document, never a partial or default one."""
+    """Validate the single role registry, including known capped roles disjoint from manager-only roles."""
     document = _load("seat_roles", path, InvalidSeatRolesConfig)
     _version(document, InvalidSeatRolesConfig)
     roles = _table(document, "roles", InvalidSeatRolesConfig)
@@ -104,10 +104,13 @@ def load_seat_roles(*, path: Path | str | None = None) -> dict[str, Any]:
     capped = _strings(roles.get("concurrency_capped"), "[roles].concurrency_capped", InvalidSeatRolesConfig)
     manager_only = _strings(roles.get("manager_only"), "[roles].manager_only", InvalidSeatRolesConfig)
     known = set(all_roles)
-    if not set(capped) <= set(launchable):
+    if not set(capped) <= known:
         raise InvalidSeatRolesConfig(
-            f"[roles].concurrency_capped is not a subset of [roles].launchable_by_script: "
-            f"{sorted(set(capped) - set(launchable))} is launchable-capped but not script-launchable")
+            f"[roles].concurrency_capped is not a subset of [roles].all: {sorted(set(capped) - known)}")
+    if set(capped) & set(manager_only):
+        raise InvalidSeatRolesConfig(
+            f"[roles].manager_only and [roles].concurrency_capped overlap: "
+            f"{sorted(set(capped) & set(manager_only))}")
     if not set(launchable) <= known:
         raise InvalidSeatRolesConfig(
             f"[roles].launchable_by_script is not a subset of [roles].all: {sorted(set(launchable) - known)}")
@@ -118,15 +121,6 @@ def load_seat_roles(*, path: Path | str | None = None) -> dict[str, Any]:
         raise InvalidSeatRolesConfig(
             f"[roles].manager_only and [roles].launchable_by_script overlap: "
             f"{sorted(set(manager_only) & set(launchable))}")
-    exclusions = document.get("fork_exclusions", {})
-    if not isinstance(exclusions, dict):
-        raise InvalidSeatRolesConfig("[fork_exclusions] must be a TOML table, not "
-                                     f"{type(exclusions).__name__}")
-    excluded = _strings(exclusions.get("excluded_from_cap_fork_sources", []),
-                        "[fork_exclusions].excluded_from_cap_fork_sources", InvalidSeatRolesConfig)
-    if not set(excluded) <= known:
-        raise InvalidSeatRolesConfig(
-            f"[fork_exclusions].excluded_from_cap_fork_sources names unknown roles: {sorted(set(excluded) - known)}")
     return document
 
 
@@ -181,11 +175,6 @@ def launchable_roles(*, path: Path | str | None = None) -> tuple[str, ...]:
 def all_seat_roles(*, path: Path | str | None = None) -> tuple[str, ...]:
     """Every seat role the vocabulary admits, in registry order."""
     return tuple(load_seat_roles(path=path)["roles"]["all"])
-
-
-def excluded_from_cap_fork_sources(*, path: Path | str | None = None) -> tuple[str, ...]:
-    """Roles whose seats are never fork sources for the concurrency-capped fork lane."""
-    return tuple(load_seat_roles(path=path)["fork_exclusions"]["excluded_from_cap_fork_sources"])
 
 
 # @beacon[

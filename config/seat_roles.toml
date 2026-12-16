@@ -1,13 +1,10 @@
 schema_version = 1
 
 [roles]
-all = ["manager", "conductor", "worker", "helper", "base", "standing", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor"]
+all = ["manager", "conductor", "worker", "helper", "base", "standing", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork"]
 launchable_by_script = ["conductor", "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor"]
-concurrency_capped = ["worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor"]
+concurrency_capped = ["worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork"]
 manager_only = ["manager"]
-
-[fork_exclusions]
-excluded_from_cap_fork_sources = ["conductor"]
 
 [seat_cutoff]
 cutoff_s = 3600

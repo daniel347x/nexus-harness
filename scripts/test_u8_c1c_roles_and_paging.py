@@ -47,6 +47,10 @@ def test_wo6_relay_roles_registered_and_capped_in_fillers_and_room(tmp_path: Pat
     """WO-6: relay-leg and relay-auditor validate in seat_roles.toml, appear in counted roles, and hit Dan's Claude seat cap."""
     doc = seat_roles.load_seat_roles()
     assert isinstance(doc, dict)
+    assert login_fillers._counted_claude_roles() == seat_roles.concurrency_capped_roles() == tuple(doc["roles"]["concurrency_capped"])
+    assert "manager_fork" in seat_roles.all_seat_roles()
+    assert "manager_fork" in login_fillers._counted_claude_roles()
+    assert "manager_fork" not in seat_roles.launchable_roles()
 
     for role in ("relay-leg", "relay-auditor"):
         assert role in seat_roles.all_seat_roles()
@@ -103,6 +107,19 @@ def test_wo6_relay_roles_registered_and_capped_in_fillers_and_room(tmp_path: Pat
             )
         assert exc_info.value.code == "login_not_admitted"
     store.close()
+
+
+def test_f29_manager_fork_is_counted_by_room_and_f1_from_registry() -> None:
+    with Store.memory() as store:
+        ensure_state(store)
+        _seed_claude_session(store, "cc-fork-open", role="manager_fork")
+        _seed_claude_session(store, "cc-fork-closed", role="manager_fork", close_requested_at=time.time())
+        _seed_claude_session(store, "cc-manager", role="manager")
+        _seed_claude_session(store, "cc-conductor-fork", role="conductor_fork")
+        answer = Room(store).open_counted("claude")
+        assert answer["ok"] is True
+        assert [row["id"] for row in answer["items"]] == ["cc-fork-open"]
+        assert login_fillers._counted_claude_roles() == seat_roles.concurrency_capped_roles()
 
 
 def test_wo15_standing_list_all_program_waits_multipage() -> None:

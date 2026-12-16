@@ -7,6 +7,7 @@ from __future__ import annotations
 import errno
 import os
 from pathlib import Path
+import selectors
 import signal
 import subprocess
 import sys
@@ -17,6 +18,7 @@ import pytest
 
 from engine.room import Room, RoomWatchError
 from engine.state import schema as state_schema
+from engine.state import StateRefused, messages, sessions
 from engine.store import StateWakeSignalError, Store
 
 
@@ -180,3 +182,117 @@ def test_store_dir_delete_or_move_closes_fd_and_raises_room_watch_error(tmp_path
             watch_del.fileno()
     finally:
         watch_del.close()
+
+
+def _seed_passing(store: Store) -> None:
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO sessions(id, engine, role, holds_seat, covered_seq, close_on_done, started_at) "
+            "VALUES ('ses_waiter', 'opencode', 'worker', 0, 0, 0, 1)"
+        )
+        message, _ = messages.insert_message(
+            tx, key="wait-test", kind="steer", sender="ses_waiter", to="ses_waiter", body="Work", delivery="steer",
+        )
+        tx.execute("UPDATE messages SET state = 'passing', passed_to = 'ses_waiter' WHERE id = ?", (message["id"],))
+
+
+def test_wait_for_no_passing_wakes_on_commit_without_sleep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real selector blocks without a timeout until the private store's settling commit wakes it."""
+    waiting = threading.Event()
+    finished = threading.Event()
+    errors: list[BaseException] = []
+    selects: list[object] = []
+    real_selector = selectors.DefaultSelector
+
+    class ObservedSelector(real_selector):
+        def select(self, timeout=None):
+            selects.append(timeout)
+            waiting.set()
+            return super().select(timeout)
+
+    def no_sleep(*_args):
+        pytest.fail("wait_for_no_passing must never sleep")
+
+    monkeypatch.setattr(selectors, "DefaultSelector", ObservedSelector)
+    monkeypatch.setattr(time, "sleep", no_sleep)
+    with Store.open(tmp_path / "wait" / "engine.sqlite3", create=True) as store:
+        state_schema.ensure(store)
+        _seed_passing(store)
+
+        def wait() -> None:
+            try:
+                sessions.wait_for_no_passing(store, session="ses_waiter", poll_interval=0.01)
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                finished.set()
+                waiting.set()
+
+        thread = threading.Thread(target=wait, daemon=True)
+        thread.start()
+        waiting.wait()
+        assert not errors
+        assert not finished.is_set()
+        with store.write("state") as tx:
+            tx.execute("UPDATE messages SET state = 'passed', passed_seq = 1 WHERE key = 'wait-test'")
+        thread.join()
+        assert not errors
+        assert finished.is_set()
+        assert selects and all(timeout is None for timeout in selects)
+        assert Room(store).messages(passed_to="ses_waiter", state="passing", limit=1)["items"] == []
+
+
+def test_wait_for_no_passing_arms_before_read_and_keeps_between_read_and_wait_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A commit after the first level read is queued on the already armed watch, not lost."""
+    real_open = Room.open_state_watch
+    real_messages = Room.messages
+    watches = []
+    reads = []
+    with Store.open(tmp_path / "between" / "engine.sqlite3", create=True) as store:
+        state_schema.ensure(store)
+        _seed_passing(store)
+
+        def open_watch(room):
+            watch = real_open(room)
+            watches.append(watch)
+            return watch
+
+        def read(room, **kwargs):
+            assert watches and watches[0].fileno() >= 0
+            assert kwargs == {"passed_to": "ses_waiter", "state": "passing", "limit": 1}
+            answer = real_messages(room, **kwargs)
+            reads.append(answer["items"])
+            if len(reads) == 1:
+                with store.write("state") as tx:
+                    tx.execute("UPDATE messages SET state = 'passed', passed_seq = 1 WHERE key = 'wait-test'")
+            return answer
+
+        monkeypatch.setattr(Room, "open_state_watch", open_watch)
+        monkeypatch.setattr(Room, "messages", read)
+        sessions.wait_for_no_passing(store, session="ses_waiter")
+        assert len(reads) == 2 and reads[0] and reads[1] == []
+        with pytest.raises(RoomWatchError):
+            watches[0].fileno()
+
+
+def test_wait_for_no_passing_memory_clear_or_loud_watch_error() -> None:
+    with Store.memory() as store:
+        state_schema.ensure(store)
+        sessions.wait_for_no_passing(store, session="ses_waiter")
+        _seed_passing(store)
+        with pytest.raises(RoomWatchError, match="file-backed"):
+            sessions.wait_for_no_passing(store, session="ses_waiter")
+
+
+def test_wait_for_no_passing_surfaces_room_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    with Store.memory() as store:
+        state_schema.ensure(store)
+        monkeypatch.setattr(
+            Room, "messages",
+            lambda self, **kwargs: {"ok": False, "code": "unknown_coverage", "message": "Missing state schema"},
+        )
+        with pytest.raises(StateRefused, match="Missing state schema") as exc:
+            sessions.wait_for_no_passing(store, session="ses_waiter")
+        assert exc.value.code == "unknown_coverage"

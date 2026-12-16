@@ -1921,21 +1921,39 @@ def request_close(
     )
 
 
+# @beacon[
+#   id=engine.state.sessions@wait_for_no_passing,
+#   slice_labels=opc-room-api,opc-data-map,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=I-8 no-timeout level wait through Room.messages: arms the file-backed state watch before reading and blocks indefinitely on its selector; an in-memory store returns only when already clear, otherwise RoomWatchError; legacy poll_interval is accepted but unused.,
+# ]
 def wait_for_no_passing(
     store: Any,
     *,
     session: str,
     poll_interval: float = 0.02,
 ) -> None:
-    """No-timeout level wait until no message is `passing` to `session`."""
-    while True:
-        rows = store.read(
-            "SELECT 1 FROM messages WHERE passed_to = ? AND state = 'passing' LIMIT 1",
-            (session,),
-        )
-        if not rows:
-            return
-        time.sleep(poll_interval)
+    """Wait through Room's armed state watch; `poll_interval` is accepted but never used."""
+    import selectors
+
+    from ..room import Room
+
+    room = Room(store)
+
+    def passing() -> list[dict[str, Any]]:
+        answer = room.messages(passed_to=session, state="passing", limit=1)
+        if answer.get("ok") is not True:
+            raise StateRefused(answer["code"], f"Room.messages failed: {answer['message']}")
+        return answer["items"]
+
+    if store.path is None and not passing():
+        return
+    with room.open_state_watch() as watch:
+        with selectors.DefaultSelector() as selector:
+            selector.register(watch.fileno(), selectors.EVENT_READ)
+            while passing():
+                selector.select(timeout=None)
+                watch.drain()
 
 
 # @beacon[
@@ -2335,7 +2353,7 @@ def record_process(
 #   id=engine.state.sessions@record_output,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core host output-commit CAS enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context_tokens, context_window, context_at, Claude model, coupled Neon messages pinned by passed_to+generation, error notices, and bound X13 hooks (zero production host callers wired yet; Claude host still writes its legacy last_completed_model_call record).,
+#   comment=Core host output-commit CAS enforcing the symmetrical two-case generation fence (active k vs pre-spawn-drain k=g-1): 0-row match writes nothing; matched commit updates read_offset, context_tokens, context_window, context_at, Claude model, coupled Neon messages pinned by passed_to+generation and error notices, forwarding the exact spool read_offset and wire_refusal to every bound X13 hook.,
 # ]
 def record_output(
     tx: Any,
@@ -2352,7 +2370,7 @@ def record_output(
     wire_refusal: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Commit host-read spool progress, usage, and coupled Neon replies under R32-1's two-case CAS fence."""
+    """Commit spool progress, usage and Neon replies under R32-1, forwarding the exact offset to X13."""
     from . import messages
 
     set_clauses = ["read_offset = ?"]
@@ -2451,6 +2469,7 @@ def record_output(
             session=session,
             role=sess_row["role"],
             generation=spool_generation,
+            read_offset=read_offset,
             context_tokens=context_tokens,
             context_window=context_window,
             context_at=context_at,

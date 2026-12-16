@@ -43,8 +43,12 @@ def test_at_t3_07_seat_roles_identity_and_allocator_compile():
     import oc_claude
     from claude_headless.catalog import launch as catalog_launch
 
-    assert oc_backend.SEAT_ROLES == catalog_launch.SEAT_ROLES == seat_roles.SEAT_ROLES == ("worker", "helper", "base")
-    assert oc_backend.LAUNCH_ROLES == seat_roles.LAUNCH_ROLES == ("conductor", "worker", "helper", "base")
+    assert oc_backend.SEAT_ROLES == catalog_launch.SEAT_ROLES == seat_roles.SEAT_ROLES == (
+        "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork",
+    )
+    assert oc_backend.LAUNCH_ROLES == seat_roles.LAUNCH_ROLES == (
+        "conductor", "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor",
+    )
     assert oc_claude.SEAT_ROLES == seat_roles.SEAT_ROLES
     assert oc_claude.LAUNCH_ROLES == seat_roles.LAUNCH_ROLES
 
