@@ -293,7 +293,7 @@ def workers_of(look: Mapping[str, Any], *, limit: int | None = WORKERS_SHOWN) ->
         else:
             askable = False
             if status == "mid-turn":
-                why = f"{why}: --when-idle 300 waits up to 5 minutes for its turn to close"
+                why = f"{why}: `oc.sh ask` queues for delivery after its turn closes"
         out.append(
             {
                 "session": session["id"],
@@ -423,15 +423,15 @@ def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     if live and roomy:
         opened(
             "ask",
-            f"{OC_SH} ask {target} --max 540 --when-idle 300",
+            f"{OC_SH} ask {target} --wait --max 540",
             "the question on stdin with a quoted heredoc"
-            + ("; mid-turn: --when-idle waits up to 5 minutes for its turn to close" if status == "mid-turn" else "")
+            + ("; mid-turn: ask queues for delivery after its turn closes" if status == "mid-turn" else "")
             + worker_note,
         )
     elif askable:
         opened(
             "ask",
-            f"{OC_SH} ask ‹a worker's id from workers:› --max 540 --when-idle 300",
+            f"{OC_SH} ask ‹a worker's id from workers:› --wait --max 540",
             f"the question on stdin; {full_room if live else not_live}",
         )
     else:
@@ -485,7 +485,7 @@ def moves_of(card: Mapping[str, Any]) -> list[dict[str, Any]]:
     else:
         opened(
             "offer",
-            f"{OC_SH} ask {P} --max 540 --when-idle 300",
+            f"{OC_SH} ask {P} --wait --max 540",
             f"on stdin: Offer → TAKE/DECLINE to {who}",
         )
 

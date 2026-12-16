@@ -961,7 +961,6 @@ def request(
     tools: dict[str, Any] | None = None,
     answer_agent: str | None = None,
     helper_agent: str | None = None,
-    check_model: str | None = None,
     combiner_model: str | None = None,
     prompt_author: bool = False,
     keep_under: Sequence[str] | None = None,
@@ -1106,7 +1105,6 @@ def request(
                 "tools": tools,
                 "answerAgent": answer_agent,
                 "helperAgent": helper_agent,
-                "checkModel": check_model,
                 "combinerModel": combiner_model,
             }
         )
@@ -1581,7 +1579,6 @@ def observe(
     tools: dict[str, Any] | None = None,
     answer_agent: str | None = None,
     helper_agent: str | None = None,
-    check_model: str | None = None,
     combiner_model: str | None = None,
     collected: Mapping[str, str] | None = None,
     prompt_author: bool = False,
@@ -1700,7 +1697,6 @@ def observe(
                     "tools": tools,
                     "answer_agent": answer_agent,
                     "helper_agent": helper_agent,
-                    "check_model": check_model,
                     "combiner_model": combiner_model,
                     "base": base,
                 }

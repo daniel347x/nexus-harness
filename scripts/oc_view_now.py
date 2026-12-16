@@ -1620,7 +1620,6 @@ async def build_now(args) -> NowSnapshot:
             tools=getattr(args, "tools", None),
             answer_agent=getattr(args, "answer_agent", None),
             helper_agent=getattr(args, "helper_agent", None),
-            check_model=getattr(args, "check_model", None),
             combiner_model=getattr(args, "combiner_model", None),
             **({"collected": args.collected_standing} if getattr(args, "collected_standing", None) else {}),
             **({"prompt_author": True} if getattr(args, "prompt_author", False) else {}),

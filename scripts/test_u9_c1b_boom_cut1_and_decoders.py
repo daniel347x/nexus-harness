@@ -501,3 +501,213 @@ def test_wo8_boom_seat_caller_uses_i3_session_identity_and_room() -> None:
     # Non-not_found Room errors propagate visibly (zero swallow).
     with pytest.raises(RuntimeError, match="corrupt store"):
         oc_view.boom_seat_caller(env={"CC_CONTEXT_EXECUTION_ID": "cc-ans-1"}, room=_MemRoom({}, broken=True))
+
+
+# --------------------------------------------------------------------------- WO-5: Dan Cut 1 & retired flags
+
+
+def _extract_oc_commands(text: str) -> list[tuple[str, list[str]]]:
+    """Extract every `oc.sh <cmd> <args...>` invocation from generated prose/commands and tokenize argv."""
+    import re
+    import shlex
+
+    normalized = (
+        text.replace("‹id or \"[ap:PROG01]\"›", "\"[ap:PROG01]\"")
+        .replace("‹a worker's id from workers:›", "cc-worker-1")
+        .replace("‹id›", "cc-worker-1")
+        .replace("M-‹n›", "M-42")
+    )
+    found: list[tuple[str, list[str]]] = []
+    # Match `oc.sh <subcmd> ...` up to newline, backtick, semicolon, or heredoc/shell terminator.
+    pattern = re.compile(r"oc\.sh[\"']?\s+(ask|steer|ring)\b([^\n`';]*)")
+    for match in pattern.finditer(normalized):
+        subcmd = match.group(1)
+        tail = match.group(2)
+        # Strip trailing heredoc / prose punctuation outside command tokens.
+        tail = re.split(r"<<|\s+saying\b|\s+with\b|\s+on\b|\s+\(", tail, maxsplit=1)[0].rstrip(".,:)")
+        tokens = shlex.split(tail)
+        if tokens:
+            found.append((subcmd, tokens))
+    return found
+
+
+def _assert_all_commands_parse(text: str, *, require_subcmds: set[str]) -> list[tuple[str, list[str]]]:
+    import oc_ask
+    import oc_ring
+    import oc_steer
+
+    parsers = {
+        "ask": oc_ask.build_parser(),
+        "steer": oc_steer.build_parser(),
+        "ring": oc_ring.build_parser(),
+    }
+    commands = _extract_oc_commands(text)
+    seen = {sub for sub, _ in commands}
+    assert require_subcmds <= seen, f"missing expected subcommands {require_subcmds - seen} in {commands!r}"
+    for subcmd, argv in commands:
+        parsed = parsers[subcmd].parse_args(argv)
+        assert parsed is not None
+    return commands
+
+
+def test_wo5_view_answer_and_research_briefs_parse_cleanly_with_zero_cut_or_retired_flags(tmp_path: Path) -> None:
+    """WO-5: oc_view_answer and oc_view_research emit only currently accepted ask/steer/ring flags."""
+    from oc_view_cache import tool_numbers
+
+    run = {
+        "runId": "boom-run-wo5",
+        "target": "[ap:PROG01]",
+        "program": "[ap:PROG01]",
+        "title": "Cut 1 Test Program",
+        "hint": "What changed?",
+        "scratch": str(tmp_path / "ans"),
+        "route": "direct",
+        "job": "outside",
+        "tools": tool_numbers("large"),
+        # Even if a legacy receipt dict carries stale checkModel, generated briefs must ignore it.
+        "checkModel": "claude-haiku-5-5:xhigh",
+        "exclusions": [],
+    }
+    prepared_ans = answering.prepare_answer(run, "# Material\n## Dan's summary focus (JSON string)\n\"What changed?\"", clauses=[])
+    brief_ans = prepared_ans["brief"]
+
+    for forbidden in ("--check-model", "--check-answer", "--when-idle", "seat wait", "--force "):
+        assert forbidden not in brief_ans, f"forbidden {forbidden!r} found in answer brief"
+    _assert_all_commands_parse(brief_ans, require_subcmds={"ask", "steer", "ring"})
+
+    bundle = {
+        "text": "# Packet\nBody.",
+        "orientation": "SkyView.",
+        "items": [],
+        "currentText": "",
+    }
+    res_run = {**run, "scratch": str(tmp_path / "res")}
+    prepared_res = research._prepare_tool_research(res_run, bundle, tool_numbers("large"))
+    brief_res = prepared_res["prompt"]
+
+    for forbidden in ("--check-model", "--check-answer", "--when-idle", "seat wait", "--force "):
+        assert forbidden not in brief_res, f"forbidden {forbidden!r} found in research brief"
+    _assert_all_commands_parse(brief_res, require_subcmds={"ask", "steer", "ring"})
+
+
+def test_wo5_engage_moves_emit_valid_ask_and_steer_commands_and_keep_force_context() -> None:
+    """WO-5: oc_engage replaces --when-idle with queued delivery/--wait --max 540 while keeping --force-context."""
+    import oc_engage
+
+    card_mid_turn = {
+        "handle": "[ap:PROG01]",
+        "kind": "full",
+        "lifecycle": "open",
+        "excluded_families": [],
+        "state": {"word": "running", "text": "running"},
+        "conductor": {
+            "live": True,
+            "status": "mid-turn",
+            "number": 7,
+            "session": "cc-cond-7",
+            "model": "claude-opus-5-5",
+            "room": {"past": False, "land_by": 0.9},
+            "why": "mid-turn",
+        },
+        "workers": [{"session": "cc-wk-1", "askable": True, "status": "idle", "why": "idle"}],
+    }
+    moves = oc_engage.moves_of(card_mid_turn)
+    all_text = "\n".join(f"{m.get('command', '')}\n{m.get('note', '')}\n{m.get('why', '')}" for m in moves)
+    commands_only = "\n".join(m["command"] for m in moves if m.get("command"))
+    assert "--when-idle" not in all_text
+    assert "--check-answer" not in all_text
+    assert "--check-model" not in all_text
+    _assert_all_commands_parse(commands_only, require_subcmds={"ask", "steer"})
+
+    # Past land-by conductor with askable worker: keeps --force-context guidance intact and parses cleanly.
+    card_past = {
+        **card_mid_turn,
+        "conductor": {
+            **card_mid_turn["conductor"],
+            "status": "idle",
+            "room": {"past": True, "land_by": 0.9},
+        },
+    }
+    moves_past = oc_engage.moves_of(card_past)
+    ask_move = next(m for m in moves_past if m["move"] == "ask")
+    assert ask_move["open"] is True
+    assert "--when-idle" not in ask_move["command"]
+    assert "--force-context" in ask_move["note"]
+    _assert_all_commands_parse(ask_move["command"], require_subcmds={"ask"})
+
+
+def test_wo5_oc_view_drops_check_model_and_result_page_hint_parses_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WO-5: oc_view drops --check-model / helpers, signatures drop check_model, and fork-result ask parses cleanly."""
+    import inspect
+    from types import SimpleNamespace
+    import oc_view_run
+    import oc_view_summary
+
+    assert not hasattr(oc_view, "_default_check_model")
+    assert not hasattr(oc_view, "_check_model")
+    assert "check_model" not in inspect.signature(oc_view_run.request).parameters
+    assert "check_model" not in inspect.signature(oc_view_run.observe).parameters
+    assert "check_model" not in inspect.signature(oc_view_summary.summarize_rows).parameters
+
+    # CLI refuses cut --check-model flag cleanly with exit 2.
+    with pytest.raises(SystemExit) as raised:
+        oc_view.main(["[ap:PROG01]", "--tools", "--hint", "Q", "--check-model", "claude-haiku-5-5"])
+    assert raised.value.code == 2
+    assert "unrecognized arguments: --check-model" in capsys.readouterr().err
+
+    # Fork result page question advice emits accepted `oc.sh ask <fork> --wait --max 540` (zero --when-idle).
+    import oc_view_find
+
+    class _FakeResultWF:
+        def __init__(self, *, lightweight: bool = False) -> None:
+            del lightweight
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def read_note(self, handle: str) -> tuple[str, str]:
+            return (
+                f"[name: not editable] {handle} 🍴 RESULT · Fork check",
+                "Worker: cc-fork-1 · of Manager-Session-425\n## Result\nDone.",
+            )
+
+    monkeypatch.setattr(oc_view, "Workflowy", _FakeResultWF)
+    monkeypatch.setattr(oc_view, "last_words", lambda fork, room=None: (None, None))
+    monkeypatch.setattr(oc_view_find, "read_fork_dates", lambda forks: {})
+    rc = asyncio.run(
+        oc_view.run_result_pages(
+            SimpleNamespace(json=False, hint="Why did the fork stop?", no_workflowy=False),
+            ["[ap:FORK01]"],
+        )
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "--when-idle" not in out
+    assert "--wait --max 540" in out
+    _assert_all_commands_parse(out, require_subcmds={"ask"})
+
+
+def test_wo5_zero_cut_or_retired_flag_hits_across_all_seven_production_modules() -> None:
+    """WO-5 forcing-function grep across all 7 owned Boom and engage production files (including oc_view.py)."""
+    import re
+
+    forbidden = re.compile(r"checkModel|check_model|check-model|check-answer|when-idle|seat wait|--force(?!-context)")
+    targets = (
+        "oc_view.py",
+        "oc_view_answer.py",
+        "oc_view_research.py",
+        "oc_engage.py",
+        "oc_view_now.py",
+        "oc_view_run.py",
+        "oc_view_summary.py",
+    )
+    for name in targets:
+        src = (SCRIPTS / name).read_text(encoding="utf-8")
+        hit = forbidden.search(src)
+        assert hit is None, f"{name} still matches forbidden WO-5 token: {hit.group(0)!r}"

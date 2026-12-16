@@ -218,10 +218,8 @@ def waiting_paragraph(run: dict) -> str:
 def chained_ask_request(role: str, *, launcher: str, target: str, waiting=()) -> str:
     """Appendix C.2 of the specification: a boom agent's request that the Conductor pause a running agent, ask it and
     resume it, in its own foreground; `role` is "gatherer" or "answering agent". ‹id›, its row and title, why it is
-    best placed and the question are the asking agent's to fill in. The resume steer carries --force, which C.2's
-    text lacks: after the pause and the ask the agent is idle, and a steer to an idle worker is refused without it.
-    `waiting` (the session ids waiting_seats names) adds one line telling the Conductor to decline a pause of any of
-    them, a second guard beside the brief's own."""
+    best placed and the question are the asking agent's to fill in. `waiting` (the session ids waiting_seats names)
+    adds one line telling the Conductor to decline a pause of any of them, a second guard beside the brief's own."""
     program = _quoted(target)
     held = [str(session) for session in waiting if session]
     many = len(held) > 1
@@ -235,10 +233,11 @@ def chained_ask_request(role: str, *, launcher: str, target: str, waiting=()) ->
         ">",
         f"> If yes, in your foreground: pause it with `bash {launcher} steer {program} --sid ‹id› --rules --file -` "
         "saying *Pause: finish the tool call in hand, then end your turn with one line saying where you stopped; a "
-        f"question comes next, then the word to continue*; wait for it, `bash {launcher} seat wait ‹id› --max 540`; "
-        f"ask it, `bash {launcher} ask ‹id› --max 540 --check-answer` with the question in a heredoc; resume it with "
-        f"`bash {launcher} steer {program} --sid ‹id› --rules --force --file -` saying *Continue your task exactly "
-        "where you stopped*, and re-arm your own background wait on it as usual. Then reply here with its answer "
+        f"question comes next, then the word to continue*; wait for it to settle with "
+        f"`bash {launcher} ring --on M-‹n›` on that pause message id; "
+        f"ask it, `bash {launcher} ask ‹id› --wait --max 540` with the question in a heredoc; resume it with "
+        f"`bash {launcher} steer {program} --sid ‹id› --rules --file -` saying *Continue your task exactly "
+        f"where you stopped*, and arm `bash {launcher} ring --on M-‹n›` on its work as usual. Then reply here with its answer "
         "verbatim, labelled as its words, and add anything you know.",
         ">",
         "> If not: say why, and answer what you can yourself.",
@@ -334,8 +333,7 @@ def prepare_answer(run: dict, prompt: str, *, clauses) -> dict:
     launcher = shlex.quote(str(stable_entry("scripts/oc.sh", origin=__file__)))
     gathered = run.get("route") == "gathered"
     exclusions = tuple(run.get("exclusions") or ())
-    check = f" --check-model {shlex.quote(str(run['checkModel']))}" if run.get("checkModel") else ""
-    ask_flags = f"--max 540 --when-idle 300 --check-answer{check}"
+    ask_flags = "--wait --max 540"
 
     held = [("a selection the gatherer made for this question" if gathered else
              "the program's whole deterministic packet") + f" (about {opus_tokens(prompt):,} tokens)",

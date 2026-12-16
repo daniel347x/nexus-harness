@@ -856,7 +856,7 @@ def state_text(row, window) -> str:
 # ]
 def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None, refresh=False,
                    json_mode=False, research_agent=None, wait=False, standalone=False, tools=None,
-                   answer_agent=None, helper_agent=None, check_model=None, combiner_model=None, collected=None,
+                   answer_agent=None, helper_agent=None, combiner_model=None, collected=None,
                    prompt_author=False, keep_under=None, operation_id=None, programless=False,
                    exclusions=None) -> dict:
     """Delegate per-program Boom account observation to oc_view_run.observe without swallowing failures."""
@@ -879,7 +879,7 @@ def summarize_rows(rows, window, *, model=None, records=None, structured=False, 
         extra = {"tools": tools if isinstance(tools, dict) else tool_numbers(tools if tools and tools is not True else None),
                  "answer_agent": answer_agent,
                  "helper_agent": helper_agent_choice(helper_agent),
-                 "check_model": check_model, "combiner_model": combiner_model}
+                 "combiner_model": combiner_model}
     out = {}
     for row in rows:
         out[row.handle] = observe(row, window, model=model, effort=effort, hint=hint,
