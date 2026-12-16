@@ -1,37 +1,36 @@
 #!/usr/bin/env python3
 """oc_tripwire.py — the sentinel tripwire: the instant a sentinel file goes, halt every agent, reversibly.
 
-Run in WSL through the launcher (the installed copy is standard library only; root verbs re-run themselves under
-`sudo -n`):
+Run in WSL through the launcher (the installed copy at /usr/local/lib/oc-tripwire/commits/<commit>/
+pins only stdlib + engine/state/process.py + config/field_ownership.toml; root verbs re-run via sudo -n):
 
-    oc.sh tripwire status                    each sentinel present and watched, the mode, the watcher, any halt
-    oc.sh tripwire mode off|observe|halt     switch the mode (the watcher reloads its config at once)
-    oc.sh tripwire resume [--kill-culprits]  continue what the halt froze, restart the timers, put the sentinels back
-    oc.sh tripwire place                     create every configured sentinel that is missing (its folder must exist)
-    oc.sh tripwire trip --reason TEXT        trip by hand: a panic button, and the door for any outside watcher
-    oc.sh tripwire drill [--popup]           the drill: test sentinels and a dummy process tree, nothing real touched
-    oc.sh tripwire install [--dest DIR]      install the service as root (--dest: write its files under DIR only)
-    oc.sh tripwire watch                     the watcher itself (the system service runs this, as root)
-
-`trip` also takes --reason-file FILE ('-' is stdin): use it, or a quoted heredoc, for long prose and for anything
-holding $, a backtick or a quote.
-
-Modes: off (events ignored) · observe (record and alert only) · halt (freeze every agent's tool processes,
-interrupt every running turn, pause the timers that could delete or rotate copies out, record, alert).
-Detection is the kernel's: inotify on each sentinel and its folder, no polling. How it works, the sentinel list
-and going live: docs/tripwire.md. The installed copy (/usr/local/lib/oc-tripwire/commits/<commit>/) depends on nothing in $HOME.
+    oc.sh tripwire status                          live service, pinned closure SHA/import, kernel watches, E: pipe, halt
+    oc.sh tripwire mode off|observe|halt           switch the mode (the watcher reloads its config at once)
+    oc.sh tripwire resume [--kill-pid P ...] [--force]  request watcher-owned resume with intent & outcome notices
+    oc.sh tripwire place                           create every configured sentinel that is missing
+    oc.sh tripwire trip --reason TEXT              trip by hand: a panic button, and the door for the E: watcher
+    oc.sh tripwire peers --json                    open sessions from Room (run in user context inside unit cgroup)
+    oc.sh tripwire notify IID --kind KIND          send attested job:oc-tripwire Mail notice (trip|resume-intent|resume-outcome)
+    oc.sh tripwire drill [--popup]                 the drill: test sentinels and a dummy process tree, nothing real touched
+    oc.sh tripwire install [--dest DIR]            install commit-addressed closure + Type=notify unit (validating registry)
+    oc.sh tripwire watch                           the Type=notify watcher itself (system service, as root)
 """
 from __future__ import annotations
 
 import argparse
+import ast
+import base64
+import csv
 import ctypes
 import ctypes.util
 import errno
 import fcntl
-import grp
+import fnmatch
 import hashlib
+import io
 import json
 import os
+from pathlib import Path
 import pwd
 import re
 import select
@@ -41,20 +40,23 @@ import socket
 import struct
 import subprocess
 import sys
-import threading
 import time
 import tomllib
+from typing import Any, Callable
 import urllib.error
 import urllib.request
-import base64
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.realpath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+from engine.state.process import _read_boot_id, capture_witness, read_process  # noqa: E402
+
 DEFAULT_CONFIG = '/etc/oc-tripwire/sentinels.toml'
 INSTALL_DIR = '/usr/local/lib/oc-tripwire'
 UNIT_PATH = '/etc/systemd/system/oc-tripwire.service'
 DEFAULT_STATE_DIR = '/var/lib/oc-tripwire'
-HALT_LOCK = os.path.join(DEFAULT_STATE_DIR, 'halt.lock')  # Layer 2: the mail units' ConditionPathExists=! gate
-STATE_ENV = 'OC_TRIPWIRE_STATE'          # History's halt check reads this state file instead (tests, the drill)
+HALT_LOCK = os.path.join(DEFAULT_STATE_DIR, 'halt.lock')
 REPO_DEFAULT = '/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion'
 SENTINEL_NAME = 'OC-SENTINEL-DO-NOT-DELETE'
 # E: (drvfs) is walked in NTFS order, alphabetical: `+` sorts before `.`, letters and `_`, so an rm -rf of an E: folder
@@ -65,48 +67,31 @@ WINDOWS_SCRIPT = 'oc_tripwire_watch.ps1'
 FOLLOW_UP = '[ap:9P73OJ]'                # Dan's ruling: what the trip message to the Manager says and authorizes
 MODES = ('off', 'observe', 'halt')
 LOG_MAX = 256 * 1024
+QUIET_WAKE_S = 60.0                      # Fixed U8-P9/U8-P14 inotify quiet wake (<< 3600 s WatchdogSec; [ap:ERSQ0A])
+WSL_INIT_INTEROP = '/run/WSL/1_interop'
+
+TOOLS_SLICE_REL = 'engine.slice/engine-room.slice/engine-room-tools.slice'
+TOOLS_SLICE_CGROUP = '/' + TOOLS_SLICE_REL
+ENGINE_ROOM_SYSTEM_UNITS: tuple[str, ...] = (
+    'oc-engine.service',
+    'oc-payload-proxy.service',
+    'oc-manager-app.service',
+    'oc-memory-cap-watch.service',
+    'oc-tripwire.service',
+)
+VALID_MANAGERS = frozenset({'system', 'user'})
+VALID_UNIT_CLASSES = frozenset({'timer_job', 'watchdog_daemon', 'continuous_service', 'timer'})
+VALID_HALT_CLASSES = frozenset({'pause', 'run'})
+_ORDINARY_PASS_UNIT_RE = re.compile(r'^oc-pass-[0-9].*\.service$')
+_UNIT_NAME_RE = re.compile(r'^[^/\s]+\.(?:service|timer)$')
+_MANAGER_HEADER_RE = re.compile(r'(?im)^\s*#\s*manager\s*[:=]\s*(system|user)\b')
+
 SENTINEL_TEXT = (
     'OC SENTINEL: DO NOT DELETE, MOVE OR RENAME THIS FILE.\n\n'
     'It is a tripwire. Deleting or moving it halts every agent on this machine at once (Dan\'s sentinel tripwire:\n'
     'opencode-companion scripts/oc_tripwire.py, docs/tripwire.md). If you are cleaning up this folder, stop: you\n'
     'are about to delete something that matters. To retire a sentinel, first run: oc.sh tripwire mode off\n')
 
-# An agent session: the process itself is exempt; every process beneath it is an agent's tool execution.
-DEFAULT_SESSIONS = [
-    {'name': 'claude session', 'exe': 'claude'},
-    {'name': 'opencode server', 'exe': 'opencode', 'args': ['serve']},
-]
-# Never frozen (outside the agent trees): the hosts and servers that let every agent be told what happened.
-DEFAULT_SERVICES = [
-    {'name': 'claude host', 'exe': 'python*', 'args': ['/scripts/claude_host.py']},
-    {'name': 'payload proxy', 'exe': 'python*', 'args': ['/proxy/oc_payload_proxy.py']},
-    {'name': 'manager app', 'exe': 'python*', 'args': ['/transcription-pane/server.py']},
-]
-# A session's direct child that is a service, not a tool execution (kept running).
-DEFAULT_SESSION_EXEMPT = [
-    {'name': 'claude context mcp', 'exe': 'python*', 'args': ['/scripts/claude_context_mcp.py']},
-]
-# A session's direct child that hosts its shells: kept running (the host can still end them), its children frozen.
-DEFAULT_SESSION_PASSTHROUGH = [
-    {'name': 'opencode pty daemon', 'exe': 'opencode-pty', 'args': ['daemon']},
-]
-# Work beneath a service that is frozen anyway: History's daily sweep and trim, run by the Manager App.
-DEFAULT_SERVICE_WORK = [
-    {'name': 'history sweep', 'under': 'manager app', 'args': ['/scripts/oc_history.py', 'sweep']},
-    {'name': 'history sweep', 'under': 'manager app', 'args': ['/scripts/oc.sh', 'history']},
-]
-# Timers that could rotate a good copy out, delete further, or start new agent work while the halt stands.
-DEFAULT_TIMERS = {
-    'system': ['wsl-backup-15m', 'wsl-backup-1h', 'wsl-backup-6h', 'wsl-backup-daily', 'wsl-backup-weekly',
-               'oc-history-capture', 'oc-history-sweep', 'oc-census', 'oc-archive-daily', 'oc-export', 'oc-engine',
-               'oc-desk-sweep', 'oc-mail-claude', 'oc-mail-opencode', 'oc-mail-antigravity', 'oc-mem-claims'],
-    'user': ['usage-db-backup', 'oc-strands', 'oc-base-warm'],
-}
-# The three on-demand mail worker services: a real halt runtime-masks them so nothing can start one past Layer 2.
-MAIL_UNITS = ('oc-mail-claude.service', 'oc-mail-opencode.service', 'oc-mail-antigravity.service')
-SYSTEM_PROCS = ('init', 'systemd', 'sd-pam', 'dbus-daemon', 'dbus-broker', 'agetty', 'login', 'cron', 'rsyslogd',
-                'plan9', 'unattended-upgr', 'wsl-pro-service', 'cloudflared', 'sshd', 'udevadm')
-INTERPRETERS = ('python', 'node', 'perl', 'ruby', 'bash', 'sh', 'dash', 'zsh', 'bun', 'deno', 'pwsh')
 DAN_WORDS = (
     '"the message that gets sent to the Manager ... say the Manager should very, very carefully review and figure '
     'out the killed process, do the work, and probably, frankly, to avoid the Manager session running out, that the '
@@ -135,29 +120,274 @@ def stamp(t: float | None = None) -> str:
     return time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(time.time() if t is None else t))
 
 
-def write_atomic(path: str, data: str, mode: int = 0o644) -> None:
-    tmp = f'{path}.tmp.{os.getpid()}'
+def fsync_dir(path: str | Path) -> None:
+    """Fsync a directory so renames and unlinks inside it are durable across power loss."""
+    dfd = os.open(os.fspath(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def write_atomic(path: str | Path, data: str, mode: int = 0o644) -> None:
+    path_str = os.fspath(path)
+    parent = os.path.dirname(os.path.abspath(path_str))
+    os.makedirs(parent, exist_ok=True)
+    tmp = f'{path_str}.tmp.{os.getpid()}'
     with open(tmp, 'w', encoding='utf-8') as f:
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
     os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    os.replace(tmp, path_str)
+    fsync_dir(parent)
 
 
-def file_sha256(path: str) -> str | None:
-    """SHA-256 of one installed file, read on disk; None when it cannot be read (never a fabricated claim)."""
+def file_sha256(path: str | Path) -> str:
+    """SHA-256 of one file on disk; raises OSError loudly if missing or unreadable."""
+    with open(os.fspath(path), 'rb') as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def crop(text: str, n: int = 300) -> str:
+    return text if len(text) <= n else text[:n - 1] + '…'
+
+
+def read_json_strict(path: str | Path) -> Any:
+    """Read a JSON file strictly; raises OSError or ValueError on any missing/unreadable/malformed input."""
+    with open(os.fspath(path), encoding='utf-8-sig') as f:
+        return json.load(f)
+
+
+def read_halt_lock_file(path: str | Path = HALT_LOCK) -> tuple[str, str | None, dict[str, Any] | None]:
+    """Read halt.lock strictly matching engine.msg.worker.read_halt_lock.
+
+    Returns:
+      - ('absent', None, None) strictly on FileNotFoundError
+      - ('active', incident_id, parsed_dict) when valid JSON dict has non-empty string 'incident'
+      - ('unreadable', None, None) on any other OSError, decode error, or malformed payload (fail-closed)
+    """
+    lock_path = Path(path)
     try:
-        with open(path, 'rb') as f:
-            return hashlib.sha256(f.read()).hexdigest()
-    except OSError:
+        raw = lock_path.read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return ('absent', None, None)
+    except (OSError, UnicodeDecodeError):
+        return ('unreadable', None, None)
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return ('unreadable', None, None)
+    if not isinstance(parsed, dict):
+        return ('unreadable', None, None)
+    has_inc = 'incident' in parsed
+    has_inc_id = 'incident_id' in parsed
+    if has_inc and has_inc_id and parsed['incident'] != parsed['incident_id']:
+        return ('unreadable', None, None)
+    value = parsed.get('incident') if has_inc else parsed.get('incident_id')
+    if not isinstance(value, str) or not value.strip():
+        return ('unreadable', None, None)
+    return ('active', value.strip(), parsed)
+
+
+# @beacon[
+#   id=oc-tripwire@halt_in_force,
+#   slice_labels=opc-tripwire,opc-history,
+#   kind=ast,
+#   comment=Single halt-lock reader over /var/lib/oc-tripwire/halt.lock matching engine.msg.worker.read_halt_lock: returns None strictly when halt.lock is absent, a reason line when active, or a fail-closed unreadable halt line when corrupt/unreadable.,
+# ]
+def halt_in_force(path: str | Path | None = None) -> str | None:
+    """One-line halt reason from halt.lock (fail-closed on unreadable), or None strictly when absent."""
+    lock_path = HALT_LOCK if path is None else os.fspath(path)
+    state, iid, parsed = read_halt_lock_file(lock_path)
+    if state == 'absent':
         return None
+    if state == 'active':
+        since = (parsed or {}).get('since') or 'not recorded'
+        return (f'sentinel tripwire halt {iid} in force since {since} '
+                '(oc.sh tripwire status; resume: oc.sh tripwire resume)')
+    return f'sentinel tripwire halt.lock at {lock_path} is unreadable (fail-closed; check oc.sh tripwire status)'
+
+
+# ----------------------------------------------------------------------------------------------- ONE unit registry (X-12)
+
+def resolve_registry_path(registry_path: str | Path | None = None) -> Path:
+    """Resolve the ONE declared unit registry file.
+
+    Prefers an explicit path, then the pinned closure file beside __file__ (commits/<C>/config/field_ownership.toml).
+    Falls back to the repository root config/field_ownership.toml ONLY when executing directly from scripts/.
+    An installed closure under commits/<C>/ with a missing pinned registry fails closed (never reads a checkout).
+    """
+    if registry_path is not None:
+        return Path(registry_path)
+    pinned = Path(HERE) / 'config' / 'field_ownership.toml'
+    if pinned.exists():
+        return pinned
+    if Path(HERE).name == 'scripts':
+        return Path(HERE).parent / 'config' / 'field_ownership.toml'
+    return pinned
+
+
+# @beacon[
+#   id=oc-tripwire@load_unit_registry,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=Fail-closed parser of the ONE declared Engine Room [[units]] registry (config/field_ownership.toml, X-12): validates non-empty [[units]], unique unit/timer names, manager in {system,user}, valid class, and required halt_class in {pause,run} on every timer-bearing row.,
+# ]
+def load_unit_registry(registry_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Read and validate the ONE Engine Room [[units]] registry fail-closed."""
+    path = resolve_registry_path(registry_path)
+    with open(path, 'rb') as f:
+        data = tomllib.load(f)
+    if not isinstance(data, dict) or 'units' not in data:
+        raise ValueError(f'{path}: missing [[units]] table')
+    raw_units = data['units']
+    if not isinstance(raw_units, list) or not raw_units:
+        raise ValueError(f'{path}: [[units]] must be a non-empty list')
+
+    rows: list[dict[str, Any]] = []
+    seen_units: set[str] = set()
+    seen_timers: set[str] = set()
+    for idx, row in enumerate(raw_units):
+        if not isinstance(row, dict):
+            raise ValueError(f'{path}: units[{idx}] must be a table')
+        unit = row.get('unit')
+        if not isinstance(unit, str) or not _UNIT_NAME_RE.fullmatch(unit):
+            raise ValueError(f'{path}: units[{idx}].unit invalid: {unit!r}')
+        if unit in seen_units:
+            raise ValueError(f'{path}: duplicate unit {unit!r} in [[units]]')
+        seen_units.add(unit)
+
+        manager = row.get('manager')
+        if not isinstance(manager, str) or manager not in VALID_MANAGERS:
+            raise ValueError(f'{path}: units[{idx}] ({unit}) invalid manager {manager!r}; expected system or user')
+
+        unit_class = row.get('class')
+        if not isinstance(unit_class, str) or unit_class not in VALID_UNIT_CLASSES:
+            raise ValueError(
+                f'{path}: units[{idx}] ({unit}) invalid class {unit_class!r}; '
+                f'expected one of {sorted(VALID_UNIT_CLASSES)}'
+            )
+
+        owner_unit = row.get('owner_unit')
+        if owner_unit is not None and (not isinstance(owner_unit, str) or not owner_unit.strip()):
+            raise ValueError(f'{path}: units[{idx}] ({unit}) invalid owner_unit {owner_unit!r}')
+
+        timer_val = row.get('timer')
+        if timer_val is not None:
+            if not isinstance(timer_val, str) or not timer_val.endswith('.timer') or not _UNIT_NAME_RE.fullmatch(timer_val):
+                raise ValueError(f'{path}: units[{idx}] ({unit}) invalid timer {timer_val!r}')
+        elif unit_class == 'timer' or unit.endswith('.timer'):
+            if not unit.endswith('.timer'):
+                raise ValueError(f'{path}: units[{idx}] ({unit}) class=timer requires .timer unit or timer field')
+            timer_val = unit
+
+        if timer_val is not None:
+            if timer_val in seen_timers:
+                raise ValueError(f'{path}: duplicate timer {timer_val!r} in [[units]]')
+            seen_timers.add(timer_val)
+
+        is_timer_bearing = timer_val is not None or unit_class in ('timer_job', 'timer') or unit.endswith('.timer')
+        halt_class = row.get('halt_class')
+        if is_timer_bearing:
+            if timer_val is None:
+                raise ValueError(f'{path}: units[{idx}] ({unit}) timer_job row requires timer field')
+            if not isinstance(halt_class, str) or halt_class not in VALID_HALT_CLASSES:
+                raise ValueError(
+                    f'{path}: units[{idx}] ({unit}) timer-bearing row requires halt_class in '
+                    f'{sorted(VALID_HALT_CLASSES)}, got {halt_class!r}'
+                )
+        elif halt_class is not None and (not isinstance(halt_class, str) or halt_class not in VALID_HALT_CLASSES):
+            raise ValueError(f'{path}: units[{idx}] ({unit}) invalid halt_class {halt_class!r}')
+
+        rows.append({
+            'unit': unit,
+            'owner_unit': owner_unit,
+            'manager': manager,
+            'class': unit_class,
+            'timer': timer_val,
+            'halt_class': halt_class,
+        })
+    return rows
+
+
+def _service_name_for_row(row: dict[str, Any]) -> str:
+    unit = row['unit']
+    if unit.endswith('.service'):
+        return unit
+    timer = row.get('timer') or unit
+    return timer[:-len('.timer')] + '.service' if timer.endswith('.timer') else unit
+
+
+def _detect_timer_path_manager(timer_path: Path) -> str | None:
+    """Extract an explicit manager declaration from a timer file's path or unit text, if any."""
+    parts = timer_path.parts
+    path_manager: str | None = None
+    for i in range(len(parts) - 1):
+        if parts[i] == 'systemd' and parts[i + 1] in ('system', 'user'):
+            path_manager = parts[i + 1]
+    text = timer_path.read_text(encoding='utf-8')
+    header_match = _MANAGER_HEADER_RE.search(text)
+    content_manager: str | None = header_match.group(1).lower() if header_match else None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('WantedBy='):
+            targets = stripped.partition('=')[2].split()
+            if 'multi-user.target' in targets:
+                if content_manager and content_manager != 'system':
+                    raise ValueError(f'{timer_path}: conflicting manager declarations ({content_manager} vs multi-user.target)')
+                content_manager = 'system'
+            elif 'default.target' in targets:
+                if content_manager and content_manager != 'user':
+                    raise ValueError(f'{timer_path}: conflicting manager declarations ({content_manager} vs default.target)')
+                content_manager = 'user'
+    if path_manager and content_manager and path_manager != content_manager:
+        raise ValueError(f'{timer_path}: path implies manager={path_manager!r} but content implies {content_manager!r}')
+    return content_manager or path_manager
+
+
+# @beacon[
+#   id=oc-tripwire@check_timer_registry_for_enable,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=Reusable X-12 enable-time / update-time gate for timer installers: loads the ONE unit registry fail-closed, refuses any undeclared timer or manager mismatch (against explicit manager or timer_path), and returns the authoritative registry row.,
+# ]
+def check_timer_registry_for_enable(
+    timer_unit: str,
+    *,
+    manager: str | None = None,
+    timer_path: str | Path | None = None,
+    registry_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Verify timer_unit against the ONE declared unit registry before installing, updating, or enabling it."""
+    if not isinstance(timer_unit, str) or not timer_unit.endswith('.timer') or not _UNIT_NAME_RE.fullmatch(timer_unit):
+        raise ValueError(f'invalid_timer_unit: {timer_unit!r} must be a valid <name>.timer unit')
+    if manager is not None and manager not in VALID_MANAGERS:
+        raise ValueError(f'invalid_manager: {manager!r}; expected system or user')
+    reg_path = resolve_registry_path(registry_path)
+    rows = load_unit_registry(reg_path)
+    match = next((r for r in rows if r.get('timer') == timer_unit or r.get('unit') == timer_unit), None)
+    if match is None:
+        raise ValueError(f'timer_not_in_registry: {timer_unit!r} is not declared in {reg_path}')
+    if manager is not None and manager != match['manager']:
+        raise ValueError(
+            f'manager_mismatch: {timer_unit!r} declares manager={match["manager"]!r} in {reg_path}, '
+            f'not {manager!r}'
+        )
+    if timer_path is not None:
+        detected = _detect_timer_path_manager(Path(timer_path))
+        if detected is not None and detected != match['manager']:
+            raise ValueError(
+                f'timer_path_manager_mismatch: {timer_unit!r} declares manager={match["manager"]!r} in '
+                f'{reg_path}, but {timer_path} declares manager={detected!r}'
+            )
+    return dict(match)
 
 
 # ----------------------------------------------------------------------------------------------- configuration
 
 class Config:
-    """The one configuration: sentinel folders, mode, exemptions, timers, and (drill only) a scoped process universe."""
+    """The one tripwire configuration: sentinel folders, mode, user, repo, and (drill only) scoped process tree."""
 
     def __init__(self, path: str, data: dict):
         self.path = path
@@ -169,32 +399,29 @@ class Config:
         try:
             pw = pwd.getpwnam(self.user)
             self.uid, self.gid, self.home = pw.pw_uid, pw.pw_gid, pw.pw_dir
-        except KeyError:
-            self.uid, self.gid, self.home = os.getuid(), os.getgid(), os.path.expanduser('~')
+        except KeyError as err:
+            raise ValueError(f'{path}: unknown user {self.user!r}') from err
         self.repo = data.get('repo', REPO_DEFAULT)
         self.folders = [os.path.normpath(f) for f in data.get('folders', [])]
         self.windows_folders = [os.path.normpath(f) for f in data.get('windows_folders', [])]
         self.windows_name = data.get('windows_sentinel_name', WINDOWS_SENTINEL_NAME)
         self.windows_dir = data.get('windows_dir', WINDOWS_DIR)
         self.windows_task = data.get('windows_task', 'oc-tripwire-e')
-        self.distro = data.get('distro', os.environ.get('WSL_DISTRO_NAME') or 'Ubuntu')
+        raw_distro = data.get('distro')
+        if self.windows_folders and (not isinstance(raw_distro, str) or not raw_distro.strip()):
+            raise ValueError(f'{path}: windows_folders requires an explicit configured distro (no ambient env fallback)')
+        self.distro = raw_distro.strip() if isinstance(raw_distro, str) and raw_distro.strip() else None
         self.trip_script = data.get('trip_script', os.path.join(INSTALL_DIR, 'oc_tripwire.py'))
         self.trip_as_root = bool(data.get('trip_as_root', True))
         self.state_dir = data.get('state_dir', DEFAULT_STATE_DIR)
-        proc = data.get('processes', {})
-        self.sessions = proc.get('sessions', DEFAULT_SESSIONS)
-        self.services = proc.get('services', DEFAULT_SERVICES)
-        self.session_exempt = proc.get('session_exempt', DEFAULT_SESSION_EXEMPT)
-        self.session_passthrough = proc.get('session_passthrough', DEFAULT_SESSION_PASSTHROUGH)
-        self.service_work = proc.get('service_work', DEFAULT_SERVICE_WORK)
-        timers = data.get('timers', {})
-        self.timers_system = timers.get('system', DEFAULT_TIMERS['system'])
-        self.timers_user = timers.get('user', DEFAULT_TIMERS['user'])
+        self.registry_path = data.get('registry_path')
         self.interrupt_turns = bool(data.get('interrupt_turns', True))
         self.claude_socket = data.get('claude_socket', f'/tmp/opencode/cc-{self.uid}/host.sock')
         self.opencode_base = data.get('opencode_base', 'http://127.0.0.1:4096').rstrip('/')
-        self.opencode_service_json = data.get('opencode_service_json',
-                                              os.path.join(self.home, '.config/opencode/service.json'))
+        self.opencode_service_json = data.get(
+            'opencode_service_json',
+            os.path.join(self.home, '.config/opencode/service.json'),
+        )
         self.powershell = data.get('powershell', '/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe')
         drill = data.get('drill', {})
         self.drill = bool(drill)
@@ -205,17 +432,25 @@ class Config:
             raise ValueError('a drill config must name scope_pid: the drill never reaches outside its own tree')
 
     @property
-    def state_path(self) -> str:
-        return os.path.join(self.state_dir, 'state.json')
+    def halt_lock_path(self) -> str:
+        return os.path.join(self.state_dir, 'halt.lock')
+
+    @property
+    def lock_path(self) -> str:
+        return os.path.join(self.state_dir, 'tripwire.lock')
+
+    @property
+    def pipe_name(self) -> str:
+        return f'oc-tripwire-e-{self.user}'
 
     def sentinel(self, folder: str) -> str:
         return os.path.join(folder, self.windows_name if folder in self.windows_folders else self.name)
 
 
 def load_config(path: str | None = None) -> Config:
-    path = path or os.environ.get('OC_TRIPWIRE_CONFIG') or DEFAULT_CONFIG
-    with open(path, 'rb') as f:
-        return Config(path, tomllib.load(f))
+    cfg_path = path or DEFAULT_CONFIG
+    with open(cfg_path, 'rb') as f:
+        return Config(cfg_path, tomllib.load(f))
 
 
 def set_mode_text(text: str, mode: str) -> str:
@@ -241,34 +476,8 @@ def set_trip_script_text(text: str, trip_script: str) -> str:
     return new
 
 
-# ----------------------------------------------------------------------------------------------- state and log
-
-def read_json(path: str, default=None):
-    try:
-        with open(path, encoding='utf-8-sig') as f:      # the Windows watcher writes a BOM
-            return json.load(f)
-    except (OSError, ValueError):
-        return default
-
-
-# @beacon[
-#   id=oc-tripwire@halt_in_force,
-#   slice_labels=opc-tripwire,opc-history,
-#   kind=ast,
-#   comment=Shared halt check read by History sweep, oc_engine._halt and oc_optimizer: reads state.json (or $OC_TRIPWIRE_STATE override, never /var/lib/oc-tripwire/halt.lock directly) via fail-open read_json and returns a reason line if state=='halted', else None on missing/unreadable/non-halted file.,
-# ]
-def halt_in_force(path: str | None = None) -> str | None:
-    """A one-line reason while a tripwire halt stands, else None. Never raises; unreadable means no halt."""
-    path = path or os.environ.get(STATE_ENV) or os.path.join(DEFAULT_STATE_DIR, 'state.json')
-    state = read_json(path, {}) or {}
-    if isinstance(state, dict) and state.get('state') == 'halted':
-        return (f"sentinel tripwire halt {state.get('incident')} in force since {state.get('since')} "
-                "(oc.sh tripwire status; resume: oc.sh tripwire resume)")
-    return None
-
-
 class Log:
-    """One bounded log: one line per event, rotated once at LOG_MAX. No per-watch, heartbeat or idle lines."""
+    """One bounded log: one line per event, rotated once at LOG_MAX. Writes failure to stderr; never silent."""
 
     def __init__(self, state_dir: str):
         self.path = os.path.join(state_dir, 'tripwire.log')
@@ -279,8 +488,8 @@ class Log:
                 os.replace(self.path, self.path + '.1')
             with open(self.path, 'a', encoding='utf-8') as f:
                 f.write(f'{now_iso()} {line}\n')
-        except OSError:
-            pass
+        except OSError as err:
+            sys.stderr.write(f'oc_tripwire log write failed ({self.path}): {err} | {line}\n')
 
 
 # ----------------------------------------------------------------------------------------------- inotify
@@ -320,6 +529,11 @@ class Inotify:
     def rm(self, wd: int) -> None:
         libc().inotify_rm_watch(self.fd, wd)
 
+    def close(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
     def read(self, timeout: float | None = None) -> list[tuple[int, int, str]]:
         ready, _, _ = select.select([self.fd], [], [], timeout)
         if not ready:
@@ -334,599 +548,1074 @@ class Inotify:
         return events
 
 
-# ----------------------------------------------------------------------------------------------- processes
+# ----------------------------------------------------------------------------------------------- Route (a) cgroup v2 per-scope freeze
 
-class Proc:
-    __slots__ = ('pid', 'ppid', 'uid', 'start', 'state', 'argv')
-
-    def __init__(self, pid, ppid, uid, start, state, argv):
-        self.pid, self.ppid, self.uid, self.start, self.state, self.argv = pid, ppid, uid, start, state, argv
-
-
-def read_proc(pid: int) -> Proc | None:
-    try:
-        with open(f'/proc/{pid}/stat', 'rb') as f:
-            rest = f.read().rsplit(b')', 1)[1].split()
-        with open(f'/proc/{pid}/cmdline', 'rb') as f:
-            raw = f.read()
-        uid = os.stat(f'/proc/{pid}').st_uid
-    except (OSError, IndexError):
-        return None
-    argv = [a.decode('utf-8', 'surrogateescape') for a in raw.split(b'\0')]
-    while argv and argv[-1] == '':
-        argv.pop()
-    if len(argv) == 1 and ' ' in argv[0] and not os.path.exists(argv[0]):
-        argv = argv[0].split()          # a rewritten title (setproctitle, perl $0): read it as words
-    return Proc(pid, int(rest[1]), uid, rest[19].decode(), rest[0].decode(), argv)
-
-
-def scan() -> dict[int, Proc]:
-    procs = {}
-    for entry in os.listdir('/proc'):
-        if entry.isdigit():
-            p = read_proc(int(entry))
-            if p is not None and p.argv:          # kernel threads have no argv
-                procs[p.pid] = p
-    return procs
-
-
-def children_index(procs: dict[int, Proc]) -> dict[int, list[int]]:
-    kids: dict[int, list[int]] = {}
-    for p in procs.values():
-        kids.setdefault(p.ppid, []).append(p.pid)
-    for v in kids.values():
-        v.sort()
-    return kids
-
-
-def descendants(pid: int, kids: dict[int, list[int]]) -> list[int]:
-    """Breadth first: every parent before its children (the freeze order)."""
-    out, queue = [], list(kids.get(pid, []))
-    while queue:
-        c = queue.pop(0)
-        out.append(c)
-        queue.extend(kids.get(c, []))
-    return out
-
-
-def rule_matches(rule: dict, argv: list[str]) -> bool:
-    if not argv or not (rule.get('exe') or rule.get('args')):
-        return False
-    exe = rule.get('exe')
-    base = os.path.basename(argv[0])
-    if exe and not (base == exe or (exe.endswith('*') and base.startswith(exe[:-1]))):
-        return False
-    for a in rule.get('args') or ():
-        if not any(el == a or (a.startswith('/') and el.endswith(a)) for el in argv):
-            return False
-    return True
-
-
-def first_match(rules: list[dict], argv: list[str]) -> dict | None:
-    return next((r for r in rules if rule_matches(r, argv)), None)
-
-
-def is_deleter(argv: list[str]) -> str | None:
-    """What delete this command line is running, read structurally from its argv; None when it shows none."""
-    if not argv:
-        return None
-    base, args = os.path.basename(argv[0]), argv[1:]
-    flags = [a for a in args if a.startswith('-') and not a.startswith('--')]
-    if base == 'rm' and ('--recursive' in args or any(('r' in a[1:] or 'R' in a[1:]) for a in flags)):
-        return 'rm -r'
-    if base == 'rmdir' and ('-p' in args or '--parents' in args):
-        return 'rmdir -p'
-    if base == 'find' and ('-delete' in args or (any(a in ('-exec', '-execdir') for a in args)
-                                                 and any(os.path.basename(a) == 'rm' for a in args))):
-        return 'find -delete'
-    if base in ('shred', 'srm', 'wipe'):
-        return base
-    if base == 'rsync' and any(a.startswith('--delete') for a in args):
-        return 'rsync --delete'
-    if base == 'git' and 'clean' in args:
-        return 'git clean'
-    if base.startswith(INTERPRETERS):
-        text = ' '.join(args)
-        if 'rmtree' in text:
-            return 'rmtree'
-        if 'rimraf' in text or 'rmSync' in text or 'Remove-Item' in text:
-            return 'recursive delete in script'
-        if re.search(r'(?:^|[\s;&|(])rm\s+(?:-\S*[rR]|--recursive)', text):
-            return 'shell rm -r'
+def _parse_cgroup_frozen(text: str) -> int | None:
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == 'frozen' and parts[1] in ('0', '1'):
+            return int(parts[1])
     return None
 
 
-def in_zone(path: str, zone: list[str]) -> bool:
-    return any(path == z or path.startswith(z.rstrip('/') + '/') for z in zone)
+def _wait_cgroup_event_poll(fd: int) -> None:
+    """Block in kernel until cgroup.events raises POLLPRI/POLLERR (no timeout, no sleep)."""
+    poller = select.poll()
+    poller.register(fd, select.POLLPRI | select.POLLERR)
+    poller.poll()
 
 
-def proc_links(pid: int, argv: list[str], zone: list[str]) -> dict:
-    """How a process touches the zone: cwd inside it, a path argument at or above it, open handles (dirs) in it."""
-    out = {'cwd': None, 'cwd_in_zone': False, 'arg': None, 'fds': 0, 'dirfds': 0}
+def _wait_cgroup_frozen(
+    events_path: Path,
+    want: int,
+    *,
+    wait_cgroup_event: Callable[[int], None] | None = None,
+) -> str:
+    """Wait via kernel cgroup.events until `frozen <want>` is reported."""
+    wait_fn = _wait_cgroup_event_poll if wait_cgroup_event is None else wait_cgroup_event
     try:
-        out['cwd'] = os.readlink(f'/proc/{pid}/cwd')
-        out['cwd_in_zone'] = in_zone(out['cwd'], zone)
-    except OSError:
-        pass
-    for a in argv[1:]:
-        if a.startswith('-') or not a or len(a) > 4096:
+        fd = os.open(os.fspath(events_path), os.O_RDONLY)
+    except FileNotFoundError:
+        return 'already_gone'
+    except OSError as err:
+        if err.errno in (errno.ENOENT, errno.ENODEV):
+            return 'already_gone'
+        return f'not known ({err})'
+    try:
+        while True:
+            os.lseek(fd, 0, os.SEEK_SET)
+            raw = os.read(fd, 4096).decode('utf-8', 'replace')
+            val = _parse_cgroup_frozen(raw)
+            if val == want:
+                return 'frozen' if want == 1 else 'frozen 0'
+            wait_fn(fd)
+    except FileNotFoundError:
+        return 'already_gone'
+    except OSError as err:
+        if err.errno in (errno.ENOENT, errno.ENODEV):
+            return 'already_gone'
+        return f'not known ({err})'
+    finally:
+        os.close(fd)
+
+
+def _read_scope_pids(scope_dir: Path) -> tuple[list[int], str | None]:
+    try:
+        raw = (scope_dir / 'cgroup.procs').read_text(encoding='utf-8')
+    except FileNotFoundError:
+        return [], 'already_gone'
+    except OSError as err:
+        if err.errno in (errno.ENOENT, errno.ENODEV):
+            return [], 'already_gone'
+        return [], f'not known ({err})'
+    pids = [int(tok) for tok in raw.split() if tok.isdigit()]
+    return pids, None
+
+
+# @beacon[
+#   id=oc-tripwire@freeze_scopes,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=Route (a) per-scope cgroup v2 freeze: enumerates ONLY existing engine-room-tools-*.slice/oc-mem-*.scope leaves (never freezing parent engine-room-tools.slice or reading top-level cgroup.procs), writes '1' to each scope's cgroup.freeze, and waits on cgroup.events until frozen 1.,
+# ]
+def freeze_scopes(
+    *,
+    cgroup_root: str | Path = '/sys/fs/cgroup',
+    already: dict[str, dict[str, Any]] | None = None,
+    on_freeze_write: Callable[[Path, str], None] | None = None,
+    wait_cgroup_event: Callable[[int], None] | None = None,
+) -> dict[str, Any]:
+    """Freeze every existing leaf oc-mem-*.scope without touching parent engine-room-tools.slice."""
+    held = {k: dict(v) for k, v in (already or {}).items()}
+    newly_frozen: list[dict[str, Any]] = []
+    errors: list[str] = []
+    tools_dir = Path(cgroup_root) / TOOLS_SLICE_REL
+    try:
+        session_slices = sorted(
+            (p for p in tools_dir.iterdir()
+             if p.is_dir() and fnmatch.fnmatchcase(p.name, 'engine-room-tools-*.slice')),
+            key=lambda p: p.name,
+        )
+    except FileNotFoundError:
+        return {'status': 'done', 'scopes': list(held.values()), 'newly_frozen': [], 'errors': []}
+    except OSError as err:
+        msg = f'not known ({err})'
+        return {'status': 'not known', 'scopes': list(held.values()), 'newly_frozen': [], 'errors': [msg]}
+
+    for sdir in session_slices:
+        try:
+            scopes = sorted(
+                (p for p in sdir.iterdir()
+                 if p.is_dir() and fnmatch.fnmatchcase(p.name, 'oc-mem-*.scope')),
+                key=lambda p: p.name,
+            )
+        except FileNotFoundError:
             continue
-        p = os.path.normpath(a if a.startswith('/') else os.path.join(out['cwd'] or '/', a)) if ('/' in a or out['cwd']) else None
-        if p and (in_zone(p, zone) or any(z == p or z.startswith(p.rstrip('/') + '/') for z in zone)):
-            out['arg'] = p
-            break
-    try:
-        for fd in os.listdir(f'/proc/{pid}/fd'):
+        except OSError as err:
+            errors.append(f'{sdir}: not known ({err})')
+            continue
+
+        for scope_dir in scopes:
+            key = str(scope_dir)
+            if key in held and held[key].get('status') == 'frozen':
+                continue
+            pids, pid_err = _read_scope_pids(scope_dir)
+            if pid_err == 'already_gone':
+                entry = {'scope': key, 'name': scope_dir.name, 'pids': [], 'status': 'already_gone'}
+                held[key] = entry
+                newly_frozen.append(entry)
+                continue
+            if pid_err is not None:
+                entry = {'scope': key, 'name': scope_dir.name, 'pids': [], 'status': pid_err}
+                held[key] = entry
+                newly_frozen.append(entry)
+                errors.append(f'{scope_dir.name}: {pid_err}')
+                continue
+
+            freeze_file = scope_dir / 'cgroup.freeze'
             try:
-                target = os.readlink(f'/proc/{pid}/fd/{fd}')
-            except OSError:
+                freeze_file.write_text('1\n', encoding='utf-8')
+                if on_freeze_write is not None:
+                    on_freeze_write(scope_dir, '1')
+            except FileNotFoundError:
+                entry = {'scope': key, 'name': scope_dir.name, 'pids': pids, 'status': 'already_gone'}
+                held[key] = entry
+                newly_frozen.append(entry)
                 continue
-            if target.startswith('/') and in_zone(target, zone):
-                out['fds'] += 1
-                if os.path.isdir(target):
-                    out['dirfds'] += 1
-    except OSError:
-        pass
-    return out
-
-
-def environ_ids(pid: int) -> dict:
-    """The agent session a process belongs to, from its own environment (Claude and OpenCode export them)."""
-    try:
-        with open(f'/proc/{pid}/environ', 'rb') as f:
-            env = dict(kv.split(b'=', 1) for kv in f.read().split(b'\0') if b'=' in kv)
-    except OSError:
-        return {}
-    out = {}
-    for key, name in ((b'CC_CONTEXT_EXECUTION_ID', 'claude'), (b'OPENCODE_SESSION_ID', 'opencode')):
-        if env.get(key):
-            out[name] = env[key].decode('utf-8', 'replace')
-    return out
-
-
-def system_proc(p: Proc) -> bool:
-    base = os.path.basename(p.argv[0]) if p.argv else ''
-    return (p.pid == 1 or base.startswith(SYSTEM_PROCS) or base.startswith(('Relay(', 'SessionLead'))
-            or (p.argv[0] in ('/init', 'init')))
-
-
-def crop(text: str, n: int = 300) -> str:
-    return text if len(text) <= n else text[:n - 1] + '…'
-
-
-# @beacon[
-#   id=oc-tripwire@plan_freeze,
-#   slice_labels=opc-tripwire,opc-pty,
-#   kind=ast,
-#   comment=Selects PIDs to SIGSTOP from /proc solely by argv command-text matching (first_match against DEFAULT_SESSIONS claude / opencode serve, services, exemptions, opencode-pty passthrough, and History sweep service_work; no Neon/agy session root and no cgroup/systemd witness), plus outside walkers matching is_deleter(argv) with proc_links to the zone or non-root processes with open dirfds in the zone, skipping hardcoded system_proc basenames.,
-# ]
-def plan_freeze(procs: dict[int, Proc], cfg: Config, zone: list[str], *, own: set[int],
-                already: set[int] = frozenset(), walkers: bool = True) -> tuple[list[dict], dict]:
-    """→ (targets in freeze order, layout) — targets [{pid, start, why, root}] not yet in `already`."""
-    kids = children_index(procs)
-    universe = set(procs)
-    if cfg.scope_pid:
-        universe = set(descendants(cfg.scope_pid, kids))
-    own_tree = set(own)
-    for o in own:
-        own_tree.update(descendants(o, kids))
-    universe -= own_tree
-    sessions = {pid for pid in universe if first_match(cfg.sessions, procs[pid].argv)}
-
-    def under(pid, among):
-        seen, q = set(), procs[pid].ppid
-        while q in procs and q not in seen and q > 1:
-            if q in among:
-                return True
-            seen.add(q)
-            q = procs[q].ppid
-        return False
-
-    roots = sorted(pid for pid in sessions if not under(pid, sessions))
-    services = sorted(pid for pid in universe if pid not in roots and not under(pid, set(roots))
-                      and first_match(cfg.services, procs[pid].argv))
-    targets: list[dict] = []
-    chosen: set[int] = set()
-
-    def take(pid, why, root):
-        if pid in universe and pid not in chosen and pid not in already:
-            targets.append({'pid': pid, 'start': procs[pid].start, 'why': why, 'root': root})
-        chosen.add(pid)
-
-    for r in roots:
-        rule = first_match(cfg.sessions, procs[r].argv)
-        for c in kids.get(r, []):
-            if first_match(cfg.session_exempt, procs[c].argv):
+            except OSError as err:
+                status = 'already_gone' if err.errno in (errno.ENOENT, errno.ENODEV) else f'not known ({err})'
+                entry = {'scope': key, 'name': scope_dir.name, 'pids': pids, 'status': status}
+                held[key] = entry
+                newly_frozen.append(entry)
+                if status != 'already_gone':
+                    errors.append(f'{scope_dir.name}: {status}')
                 continue
-            heads = kids.get(c, []) if first_match(cfg.session_passthrough, procs[c].argv) else [c]
-            for h in heads:
-                take(h, f"tool execution under {rule['name']} {r}", r)
-                for d in descendants(h, kids):
-                    take(d, f"tool execution under {rule['name']} {r}", r)
-    for s in services:
-        name = first_match(cfg.services, procs[s].argv)['name']
-        work = [w for w in cfg.service_work if w.get('under') == name]
-        for d in descendants(s, kids):
-            if d in chosen:
-                continue
-            w = first_match(work, procs[d].argv)
-            if w:
-                take(d, f"{w['name']} under {name} {s}", s)
-                for dd in descendants(d, kids):
-                    take(dd, f"{w['name']} under {name} {s}", s)
-    if walkers:
-        skip = set(roots) | set(services) | chosen
-        for s in services:
-            skip.update(descendants(s, kids))
-        for pid in sorted(universe - skip):
-            p = procs[pid]
-            if system_proc(p):
-                continue
-            deleter = is_deleter(p.argv)
-            if p.uid == 0 and not deleter:
-                continue
-            links = proc_links(pid, p.argv, zone)
-            linked = links['cwd_in_zone'] or links['arg'] or links['fds']
-            if (deleter and linked) or (p.uid != 0 and links['dirfds']):
-                take(pid, f"outside the agent trees: {deleter or 'walking'} in the tripped zone", None)
-                for d in descendants(pid, kids):
-                    take(d, 'child of a process deleting in the tripped zone', None)
-    layout = {'roots': [{'pid': r, 'argv': crop(' '.join(procs[r].argv), 160)} for r in roots],
-              'services': [{'pid': s, 'argv': crop(' '.join(procs[s].argv), 160)} for s in services]}
-    return targets, layout
+
+            ev_status = _wait_cgroup_frozen(scope_dir / 'cgroup.events', 1, wait_cgroup_event=wait_cgroup_event)
+            entry = {'scope': key, 'name': scope_dir.name, 'pids': pids, 'status': ev_status}
+            held[key] = entry
+            newly_frozen.append(entry)
+            if ev_status not in ('frozen', 'already_gone'):
+                errors.append(f'{scope_dir.name}: {ev_status}')
+
+    return {
+        'status': 'done' if not errors else 'not known',
+        'scopes': list(held.values()),
+        'newly_frozen': newly_frozen,
+        'errors': errors,
+    }
 
 
-# @beacon[
-#   id=oc-tripwire@stop_exact,
-#   slice_labels=opc-tripwire,
-#   kind=ast,
-#   comment=Sends one signal to one planned PID after verifying /proc/<pid>/stat start time matches target['start'] via read_proc; no pidfd or boot_id guard against a read-to-os.kill PID-reuse race, and unreadable /proc returns 'gone'.,
-# ]
-def stop_exact(target: dict, sig: int, cfg: Config, scope: set[int] | None = None) -> str:
-    """One signal to one exact PID, only if it is still the process that was planned (start time unchanged)."""
-    pid = target['pid']
-    p = read_proc(pid)
-    if p is None or p.start != target['start']:
-        return 'gone'
-    if cfg.scope_pid is not None and scope is not None and pid not in scope:
-        return 'refused: outside the drill scope'
-    try:
-        os.kill(pid, sig)
-        return 'sent'
-    except ProcessLookupError:
-        return 'gone'
-    except PermissionError:
-        return 'not permitted'
-
-
-# @beacon[
-#   id=oc-tripwire@freeze,
-#   slice_labels=opc-tripwire,
-#   kind=ast,
-#   comment=Runs up to 6 fixpoint passes of scan(/proc) -> plan_freeze -> stop_exact(SIGSTOP) parents before children, recording argv, cwd, dirfds and /proc/<pid>/environ session IDs (CC_CONTEXT_EXECUTION_ID and OPENCODE_SESSION_ID only; no AGY_CONTEXT_EXECUTION_ID).,
-# ]
-def freeze(cfg: Config, zone: list[str], *, own: set[int], already: dict[int, dict] | None = None,
-           passes: int = 6) -> tuple[list[dict], dict]:
-    """SIGSTOP to a fixpoint. `already` (pid → entry) is what an earlier freeze holds; returns the new entries."""
-    held = dict(already or {})
-    new: list[dict] = []
-    layout: dict = {}
-    for n in range(passes):
-        procs = scan()
-        scope = set(descendants(cfg.scope_pid, children_index(procs))) if cfg.scope_pid else None
-        targets, layout = plan_freeze(procs, cfg, zone, own=own, already=set(held), walkers=(n == 0 or bool(new)))
-        if not targets:
-            break
-        for t in targets:
-            result = stop_exact(t, signal.SIGSTOP, cfg, scope)
-            if result == 'sent':
-                p = procs[t['pid']]
-                try:
-                    cwd = os.readlink(f"/proc/{t['pid']}/cwd")
-                except OSError:
-                    cwd = None
-                entry = {**t, 'uid': p.uid, 'argv': crop(' '.join(p.argv), 600), 'frozen_at': now_iso(),
-                         'pass': n + 1, 'ids': environ_ids(t['pid']), 'cwd': cwd}
-                held[t['pid']] = entry
-                new.append(entry)
-            else:
-                held[t['pid']] = {**t, 'result': result}
-    return new, layout
-
-
-# @beacon[
-#   id=oc-tripwire@name_culprits,
-#   slice_labels=opc-tripwire,
-#   kind=ast,
-#   comment=Heuristically scores frozen processes 1..4 (4=is_deleter+zone link, 3=is_deleter, 2=open dirfds in zone, 1=cwd in zone) and attaches CC_CONTEXT_EXECUTION_ID / OPENCODE_SESSION_ID (no AGY env); score >= 3 entries gate resume refusal and --kill-culprits SIGKILL.,
-# ]
-def name_culprits(frozen: list[dict], zone: list[str], limit: int = 5) -> list[dict]:
-    by_pid = {f['pid']: f for f in frozen if 'argv' in f}
-    scored = []
-    for f in by_pid.values():
-        argv = f['argv'].split()
-        deleter = is_deleter(argv)
-        links = proc_links(f['pid'], argv, zone)
-        score = (4 if deleter and (links['arg'] or links['cwd_in_zone'] or links['fds']) else 3 if deleter else
-                 2 if links['dirfds'] else 1 if links['cwd_in_zone'] else 0)
-        if not score:
+def thaw_scopes(
+    frozen_scopes: list[dict[str, Any]],
+    *,
+    cgroup_root: str | Path = '/sys/fs/cgroup',
+    on_freeze_write: Callable[[Path, str], None] | None = None,
+    wait_cgroup_event: Callable[[int], None] | None = None,
+) -> dict[str, Any]:
+    """Thaw every recorded frozen leaf oc-mem-*.scope by writing '0' to its cgroup.freeze until frozen 0."""
+    _ = cgroup_root
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    seen: set[str] = set()
+    for item in frozen_scopes:
+        scope_str = item.get('scope')
+        if not scope_str or scope_str in seen:
             continue
-        evidence = (bool(links['dirfds']), bool(links['cwd_in_zone']), bool(links['arg']))
-        reasons = [r for r in (deleter and f'runs {deleter}', links['arg'] and f"targets {links['arg']}",
-                               links['dirfds'] and f"{links['dirfds']} open directory handle(s) in the zone",
-                               links['cwd_in_zone'] and f"cwd {links['cwd']}") if r]
-        command = None
-        root = f.get('root')
-        top = f['pid']
-        while root and top in by_pid and by_pid[top].get('root') == root:
-            parent = read_proc(top)
-            if parent is None or parent.ppid == root or parent.ppid not in by_pid:
-                break
-            top = parent.ppid
-        if top != f['pid'] and top in by_pid:
-            command = crop(by_pid[top]['argv'], 400)
-        scored.append({'pid': f['pid'], 'score': score, 'argv': crop(f['argv'], 300), 'reasons': reasons,
-                       'ids': f.get('ids') or {}, 'root': root, 'tool_command': command, 'start': f['start'],
-                       'cwd': links['cwd'], '_evidence': evidence})
-    scored.sort(key=lambda c: (c['score'], c['_evidence'], c['pid']), reverse=True)
-    for c in scored:
-        c.pop('_evidence')
-    return scored[:limit]
+        seen.add(scope_str)
+        prior = item.get('status')
+        if prior == 'already_gone':
+            results.append({'scope': scope_str, 'name': item.get('name') or os.path.basename(scope_str), 'status': 'already_gone'})
+            continue
+        scope_dir = Path(scope_str)
+        freeze_file = scope_dir / 'cgroup.freeze'
+        try:
+            freeze_file.write_text('0\n', encoding='utf-8')
+            if on_freeze_write is not None:
+                on_freeze_write(scope_dir, '0')
+        except FileNotFoundError:
+            results.append({'scope': scope_str, 'name': scope_dir.name, 'status': 'already_gone'})
+            continue
+        except OSError as err:
+            if err.errno in (errno.ENOENT, errno.ENODEV):
+                results.append({'scope': scope_str, 'name': scope_dir.name, 'status': 'already_gone'})
+            else:
+                all_ok = False
+                results.append({'scope': scope_str, 'name': scope_dir.name, 'status': f'not known ({err})'})
+            continue
+        ev_status = _wait_cgroup_frozen(scope_dir / 'cgroup.events', 0, wait_cgroup_event=wait_cgroup_event)
+        if ev_status not in ('frozen 0', 'already_gone'):
+            all_ok = False
+        results.append({'scope': scope_str, 'name': scope_dir.name, 'status': ev_status})
+    return {'done': all_ok, 'status': 'done' if all_ok else 'not known', 'scopes': results}
+
+
+# ----------------------------------------------------------------------------------------------- pidfd + (b) zone stop
+
+def pidfd_send_signal(fd: int, sig: int) -> None:
+    """Send signal via Python 3.12's native signal.pidfd_send_signal (zero os.kill or libc.syscall fallback)."""
+    signal.pidfd_send_signal(fd, sig)
+
+
+def read_fdinfo_pid(fd: int, *, proc_root: Path = Path('/proc')) -> int | None:
+    """Read Pid: from /proc/self/fdinfo/<fd>; returns int > 0 if live, 0 or None otherwise."""
+    text = (proc_root / 'self' / 'fdinfo' / str(fd)).read_text(encoding='utf-8')
+    for line in text.splitlines():
+        if line.startswith('Pid:'):
+            raw = line[len('Pid:'):].strip()
+            try:
+                val = int(raw)
+            except ValueError:
+                return None
+            return val if val > 0 else None
+    return None
+
+
+def _read_proc_status(pid: int, *, proc_root: Path) -> dict[str, int]:
+    text = (proc_root / str(pid) / 'status').read_text(encoding='utf-8', errors='replace')
+    uid: int | None = None
+    ppid: int | None = None
+    for line in text.splitlines():
+        if line.startswith('Uid:'):
+            parts = line[4:].split()
+            if parts:
+                uid = int(parts[0])
+        elif line.startswith('PPid:'):
+            parts = line[5:].split()
+            if parts:
+                ppid = int(parts[0])
+    if uid is None or ppid is None:
+        raise ValueError(f'/proc/{pid}/status missing Uid or PPid')
+    return {'uid': uid, 'ppid': ppid}
+
+
+def _read_proc_cgroup(pid: int, *, proc_root: Path) -> str:
+    text = (proc_root / str(pid) / 'cgroup').read_text(encoding='utf-8', errors='replace')
+    for line in text.splitlines():
+        if line.startswith('0::'):
+            return line[3:].strip()
+    raise ValueError(f'/proc/{pid}/cgroup missing 0:: cgroup v2 line')
+
+
+def in_zone(path: str, zone: list[str]) -> bool:
+    clean = path[:-len(' (deleted)')] if path.endswith(' (deleted)') else path
+    norm = os.path.normpath(clean)
+    return any(norm == os.path.normpath(z) or norm.startswith(os.path.normpath(z).rstrip('/') + '/') for z in zone)
+
+
+def _check_zone_match(pid: int, zone: list[str], *, proc_root: Path) -> tuple[str | None, str | None]:
+    """Check whether pid's cwd or any open directory descriptor resolves inside zone.
+
+    Returns (matched_path, unknown_reason). Never swallows non-ENOENT OSErrors.
+    """
+    if not zone:
+        return None, None
+    cwd_err: str | None = None
+    try:
+        cwd = os.readlink(proc_root / str(pid) / 'cwd')
+        if cwd.startswith('/') and in_zone(cwd, zone):
+            return cwd, None
+    except FileNotFoundError:
+        return None, 'gone'
+    except OSError as err:
+        cwd_err = f'cwd unreadable: {err}'
+
+    fd_dir = proc_root / str(pid) / 'fd'
+    try:
+        fd_entries = os.listdir(fd_dir)
+    except FileNotFoundError:
+        return None, 'gone'
+    except OSError as err:
+        reason = f'{cwd_err}; fd unreadable: {err}' if cwd_err else f'fd unreadable: {err}'
+        return None, reason
+
+    for fd_name in fd_entries:
+        try:
+            target = os.readlink(fd_dir / fd_name)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            continue
+        clean = target[:-len(' (deleted)')] if target.endswith(' (deleted)') else target
+        if clean.startswith('/') and in_zone(clean, zone) and os.path.isdir(clean):
+            return target, None
+
+    if cwd_err is not None:
+        return None, cwd_err
+    return None, None
+
+
+def _is_descendant_of_scope(pid: int, ppid: int, scope_pid: int, *, proc_root: Path) -> bool:
+    """Drill-only helper: confirm pid lies strictly beneath scope_pid."""
+    cur = ppid
+    seen: set[int] = {pid}
+    while cur > 1 and cur not in seen:
+        if cur == scope_pid:
+            return True
+        seen.add(cur)
+        try:
+            cur = _read_proc_status(cur, proc_root=proc_root)['ppid']
+        except (OSError, ValueError):
+            return False
+    return False
 
 
 # ----------------------------------------------------------------------------------------------- run as the user
 
-def user_env(cfg: Config) -> dict:
-    env = {'HOME': cfg.home, 'USER': cfg.user, 'LOGNAME': cfg.user, 'LANG': 'C.UTF-8',
-           'PATH': '/usr/local/bin:/usr/bin:/bin', 'XDG_RUNTIME_DIR': f'/run/user/{cfg.uid}',
-           'DBUS_SESSION_BUS_ADDRESS': f'unix:path=/run/user/{cfg.uid}/bus', 'PYTHONDONTWRITEBYTECODE': '1'}
-    interop = os.environ.get('WSL_INTEROP')
-    if not interop or not os.path.exists(interop):
-        candidates = ['/run/WSL/1_interop'] + sorted(
-            os.path.join('/run/WSL', n) for n in (os.listdir('/run/WSL') if os.path.isdir('/run/WSL') else [])
-            if n.endswith('_interop'))
-        interop = next((c for c in candidates if os.path.exists(c)), None)
-    if interop:
-        env['WSL_INTEROP'] = interop
+def user_env(cfg: Config, *, extra_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Minimal user environment; reads ONLY /run/WSL/1_interop (zero ambient env fallback or glob)."""
+    env = {
+        'HOME': cfg.home,
+        'USER': cfg.user,
+        'LOGNAME': cfg.user,
+        'LANG': 'C.UTF-8',
+        'PATH': '/usr/local/bin:/usr/bin:/bin',
+        'XDG_RUNTIME_DIR': f'/run/user/{cfg.uid}',
+        'DBUS_SESSION_BUS_ADDRESS': f'unix:path=/run/user/{cfg.uid}/bus',
+        'PYTHONDONTWRITEBYTECODE': '1',
+    }
+    if os.path.exists(WSL_INIT_INTEROP):
+        env['WSL_INTEROP'] = WSL_INIT_INTEROP
+    if extra_env:
+        env.update(extra_env)
     return env
 
 
-def run_as_user(cfg: Config, argv: list[str], *, timeout: float, cwd: str = '/') -> subprocess.CompletedProcess:
-    """Run as the configured user (never as root): the host socket checks its caller's uid; steers speak as the user."""
-    kw = {}
+def run_as_user(
+    cfg: Config,
+    argv: list[str],
+    *,
+    cwd: str = '/',
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    """Run as cfg.uid directly via subprocess user/group (zero PAM/su/runuser so cgroup stays oc-tripwire.service)."""
+    kw: dict[str, Any] = {}
     if os.getuid() == 0 and cfg.uid != 0:
         kw = {'user': cfg.uid, 'group': cfg.gid, 'extra_groups': os.getgrouplist(cfg.user, cfg.gid)}
-    return subprocess.run(argv, env=user_env(cfg), cwd=cwd, capture_output=True, text=True, timeout=timeout, **kw)
+    return subprocess.run(argv, env=user_env(cfg, extra_env=extra_env), cwd=cwd, capture_output=True, text=True, **kw)
+
+
+def read_opencode_password(cfg: Config) -> str:
+    """Read OpenCode Basic auth password strictly; raises OSError/ValueError if missing or invalid (no swallow)."""
+    if cfg.drill_password is not None:
+        return cfg.drill_password
+    data = read_json_strict(cfg.opencode_service_json)
+    if not isinstance(data, dict) or not isinstance(data.get('password'), str) or not data['password']:
+        raise ValueError(f'{cfg.opencode_service_json}: missing non-empty password')
+    return data['password']
+
+
+def read_host_peer_pid(socket_path: str) -> dict[str, int]:
+    """Connect to the Claude host socket and read peer PID/UID/GID via kernel SO_PEERCRED."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(socket_path)
+        creds = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+        peer_pid, peer_uid, peer_gid = struct.unpack('3i', creds)
+    if peer_pid <= 0:
+        raise RuntimeError(f'SO_PEERCRED returned invalid pid {peer_pid}')
+    return {'pid': peer_pid, 'uid': peer_uid, 'gid': peer_gid}
+
+
+def query_host_peer_pid(
+    cfg: Config,
+    *,
+    run_user_fn: Callable[..., subprocess.CompletedProcess] | None = None,
+) -> tuple[int | None, str | None]:
+    """Connect-first SO_PEERCRED read of Claude host PID as cfg.uid (inside oc-tripwire.service cgroup)."""
+    if run_user_fn is None and (os.getuid() != 0 or cfg.uid == 0):
+        try:
+            info = read_host_peer_pid(cfg.claude_socket)
+            return info['pid'], None
+        except (OSError, RuntimeError, ValueError) as err:
+            return None, str(err)
+    runner = run_as_user if run_user_fn is None else run_user_fn
+    try:
+        r = runner(cfg, [sys.executable, '-I', os.path.abspath(__file__), '_host-peer-pid', '--socket', cfg.claude_socket])
+    except (OSError, subprocess.SubprocessError) as err:
+        return None, str(err)
+    if r.returncode != 0:
+        msg = crop((r.stderr or r.stdout).strip(), 300) or f'exit {r.returncode}'
+        return None, msg
+    try:
+        payload = json.loads(r.stdout)
+        pid = payload.get('pid')
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return None, f'invalid host peer pid payload: {payload!r}'
+        return pid, None
+    except ValueError as err:
+        return None, f'invalid JSON from _host-peer-pid: {err}'
+
+
+def read_opencode_server_pid(cfg: Config) -> tuple[int | None, str | None]:
+    """Read OpenCode server's own PID strictly from GET /api/info (no timeout, no swallow)."""
+    try:
+        password = read_opencode_password(cfg)
+        auth = 'Basic ' + base64.b64encode(f'opencode:{password}'.encode()).decode()
+        rq = urllib.request.Request(
+            cfg.opencode_base + '/api/info',
+            method='GET',
+            headers={'Authorization': auth, 'Accept': 'application/json'},
+        )
+        with urllib.request.urlopen(rq) as resp:
+            info = json.loads(resp.read().decode('utf-8'))
+        if not isinstance(info, dict):
+            return None, f'/api/info returned non-object payload: {info!r}'
+        pid = info.get('pid')
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+            return None, f'/api/info returned invalid pid: {pid!r}'
+        return pid, None
+    except (OSError, urllib.error.URLError, ValueError) as err:
+        return None, str(err)
+
+
+# ----------------------------------------------------------------------------------------------- systemd helpers & timers
+
+def systemctl(
+    cfg: Config,
+    scope: str,
+    *args: str,
+    run_systemctl: Callable[..., subprocess.CompletedProcess] | None = None,
+) -> subprocess.CompletedProcess:
+    if run_systemctl is not None:
+        return run_systemctl(cfg, scope, *args)
+    if scope == 'user':
+        if os.getuid() == 0 and cfg.uid != 0:
+            return run_as_user(cfg, ['systemctl', '--user', *args])
+        return subprocess.run(['systemctl', '--user', *args], capture_output=True, text=True)
+    return subprocess.run(['systemctl', *args], capture_output=True, text=True)
+
+
+def query_unit_state(
+    cfg: Config,
+    manager: str,
+    unit: str,
+    *,
+    run_systemctl: Callable[..., subprocess.CompletedProcess] | None = None,
+) -> dict[str, str]:
+    """Query systemd LoadState and ActiveState strictly via `systemctl show`; never coerces not-found to inactive."""
+    try:
+        r = systemctl(cfg, manager, 'show', '-p', 'LoadState,ActiveState', '--value', unit, run_systemctl=run_systemctl)
+    except (OSError, subprocess.SubprocessError) as err:
+        return {'status': 'not known', 'reason': str(err)}
+    if r.returncode != 0:
+        err = crop((r.stderr or r.stdout).strip(), 200) or f'exit {r.returncode}'
+        return {'status': 'not known', 'reason': err}
+    lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip() != '']
+    if len(lines) < 2:
+        return {'status': 'not known', 'reason': f'unexpected systemctl show output: {r.stdout!r}'}
+    load_state, active_state = lines[0], lines[1]
+    if load_state == 'not-found':
+        return {'status': 'not-found', 'load_state': 'not-found', 'active_state': active_state}
+    return {'status': 'ok', 'load_state': load_state, 'active_state': active_state}
+
+
+def _collect_spared_unit_cgroups(
+    cfg: Config,
+    *,
+    registry_path: str | Path | None = None,
+    run_systemctl: Callable[..., subprocess.CompletedProcess] | None = None,
+) -> tuple[set[str], list[str]]:
+    """Read ControlGroup from systemd for listed Engine Room units + every declared registry unit (pause & run, both managers)."""
+    targets: list[tuple[str, str]] = [('system', u) for u in ENGINE_ROOM_SYSTEM_UNITS]
+    errors: list[str] = []
+    try:
+        rows = load_unit_registry(registry_path or cfg.registry_path)
+        for row in rows:
+            mgr = row['manager']
+            targets.append((mgr, row['unit']))
+            svc = _service_name_for_row(row)
+            if svc != row['unit']:
+                targets.append((mgr, svc))
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as err:
+        errors.append(f'registry_unreadable: {err}')
+
+    seen: set[tuple[str, str]] = set()
+    cgroups: set[str] = set()
+    for mgr, unit in targets:
+        if (mgr, unit) in seen:
+            continue
+        seen.add((mgr, unit))
+        try:
+            r = systemctl(cfg, mgr, 'show', '-p', 'ControlGroup', '--value', unit, run_systemctl=run_systemctl)
+        except (OSError, subprocess.SubprocessError) as err:
+            errors.append(f'{mgr}:{unit}: {err}')
+            continue
+        if r.returncode != 0:
+            errors.append(f'{mgr}:{unit}: {crop((r.stderr or r.stdout).strip(), 160) or f"exit {r.returncode}"}')
+            continue
+        cg = r.stdout.strip()
+        if cg and cg != '/':
+            cgroups.add(cg.rstrip('/'))
+    return cgroups, errors
+
+
+def stop_zone(
+    cfg: Config,
+    zone: list[str],
+    *,
+    own_pids: set[int] | None = None,
+    registry_path: str | Path | None = None,
+    proc_root: str | Path = '/proc',
+    boot_id_path: str | Path = Path('/proc/sys/kernel/random/boot_id'),
+    run_systemctl: Callable[..., subprocess.CompletedProcess] | None = None,
+    host_peer_fn: Callable[[Config], tuple[int | None, str | None]] | None = None,
+    opencode_pid_fn: Callable[[Config], tuple[int | None, str | None]] | None = None,
+    pidfd_open_fn: Callable[[int], int] = os.pidfd_open,
+    pidfd_send_signal_fn: Callable[[int, int], None] = pidfd_send_signal,
+    close_fd_fn: Callable[[int], None] = os.close,
+    read_fdinfo_pid_fn: Callable[..., int | None] = read_fdinfo_pid,
+    on_plan: Callable[[dict[str, Any]], None] | None = None,
+    on_update: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Rule (b): stop user processes working in zone outside tools slice, binding pidfd BEFORE any /proc read."""
+    proc_path = Path(proc_root)
+    boot_path = Path(boot_id_path)
+    own = set(own_pids) if own_pids is not None else {os.getpid()}
+
+    # Connect-first SO_PEERCRED on Claude host socket; failure skips (b) whole!
+    host_pid, host_err = (query_host_peer_pid(cfg) if host_peer_fn is None else host_peer_fn(cfg))
+    if host_pid is None:
+        return {
+            'status': 'not known',
+            'skipped': True,
+            'reason': f'native roots could not be told apart ({host_err or "unknown error"})',
+            'host_error': host_err or 'unknown error',
+            'host_pid': None,
+            'opencode_server_pid': None,
+            'opencode_server_pid_status': 'skipped',
+            'witnesses': [],
+            'unknown': [],
+        }
+
+    oc_pid, oc_err = (read_opencode_server_pid(cfg) if opencode_pid_fn is None else opencode_pid_fn(cfg))
+    oc_pid_status = 'ok' if oc_pid is not None else f'not known ({oc_err})'
+
+    spared_cgroups, cgroup_errors = _collect_spared_unit_cgroups(
+        cfg,
+        registry_path=registry_path,
+        run_systemctl=run_systemctl,
+    )
+
+    witnesses: list[dict[str, Any]] = []
+    unknown: list[dict[str, Any]] = []
+
+    try:
+        pid_entries = sorted(int(e) for e in os.listdir(proc_path) if e.isdigit())
+    except OSError as err:
+        return {
+            'status': 'not known',
+            'skipped': False,
+            'reason': f'cannot list {proc_path}: {err}',
+            'host_pid': host_pid,
+            'opencode_server_pid': oc_pid,
+            'opencode_server_pid_status': oc_pid_status,
+            'cgroup_errors': cgroup_errors,
+            'witnesses': [],
+            'unknown': [],
+        }
+
+    for pid in pid_entries:
+        if pid <= 0:
+            continue
+        # STRICT ORDER: os.pidfd_open(pid) FIRST before ANY /proc/<pid> read!
+        try:
+            fd = pidfd_open_fn(pid)
+        except ProcessLookupError:
+            continue
+        except FileNotFoundError:
+            continue
+        except OSError as err:
+            if err.errno == errno.ESRCH:
+                continue
+            unknown.append({'pid': pid, 'status': f'not known (pidfd_open: {err})'})
+            continue
+
+        try:
+            try:
+                fd_pid_1 = read_fdinfo_pid_fn(fd, proc_root=proc_path)
+            except OSError as err:
+                unknown.append({'pid': pid, 'status': f'not known (fdinfo: {err})'})
+                continue
+            if fd_pid_1 != pid:
+                continue
+
+            try:
+                st = _read_proc_status(pid, proc_root=proc_path)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as err:
+                unknown.append({'pid': pid, 'status': f'not known (status: {err})'})
+                continue
+
+            if st['uid'] != cfg.uid:
+                continue
+            if pid in own:
+                continue
+            if pid == host_pid or st['ppid'] == host_pid:
+                continue
+            if oc_pid is not None and pid == oc_pid:
+                continue
+            if cfg.scope_pid is not None and not _is_descendant_of_scope(pid, st['ppid'], cfg.scope_pid, proc_root=proc_path):
+                continue
+
+            try:
+                cg = _read_proc_cgroup(pid, proc_root=proc_path)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as err:
+                unknown.append({'pid': pid, 'status': f'not known (cgroup: {err})'})
+                continue
+
+            if cg == TOOLS_SLICE_CGROUP or cg.startswith(TOOLS_SLICE_CGROUP + '/'):
+                continue
+            if any(cg == ucg or cg.startswith(ucg + '/') for ucg in spared_cgroups):
+                continue
+
+            matched_path, z_err = _check_zone_match(pid, zone, proc_root=proc_path)
+            if z_err == 'gone':
+                continue
+            if z_err is not None:
+                unknown.append({'pid': pid, 'status': f'not known ({z_err})'})
+                continue
+            if matched_path is None:
+                continue
+
+            witness = capture_witness(pid, proc=proc_path, boot_id_path=boot_path)
+            if witness is None:
+                unknown.append({'pid': pid, 'matched_path': matched_path, 'status': 'not known (witness unreadable)'})
+                continue
+            liveness = read_process(
+                witness['pid'],
+                witness['pid_start'],
+                witness['boot_id'],
+                proc=proc_path,
+                boot_id_path=boot_path,
+            )
+            if liveness == 'gone':
+                continue
+            if liveness != 'alive':
+                unknown.append({'pid': pid, 'matched_path': matched_path, 'status': 'not known (process state not known)'})
+                continue
+
+            try:
+                fd_pid_2 = read_fdinfo_pid_fn(fd, proc_root=proc_path)
+            except OSError as err:
+                unknown.append({'pid': pid, 'matched_path': matched_path, 'status': f'not known (fdinfo recheck: {err})'})
+                continue
+            if fd_pid_2 != pid:
+                continue
+
+            entry: dict[str, Any] = {
+                'pid': witness['pid'],
+                'pid_start': witness['pid_start'],
+                'boot_id': witness['boot_id'],
+                'matched_path': matched_path,
+                'status': 'planned',
+                'planned_at': now_iso(),
+            }
+            witnesses.append(entry)
+            if on_plan is not None:
+                on_plan(entry)
+            try:
+                pidfd_send_signal_fn(fd, signal.SIGSTOP)
+            except ProcessLookupError:
+                entry['status'] = 'gone'
+            except OSError as err:
+                entry['status'] = 'gone' if err.errno == errno.ESRCH else f'not known (SIGSTOP: {err})'
+            else:
+                entry['status'] = 'stopped'
+                entry['stopped_at'] = now_iso()
+            if on_update is not None:
+                on_update(entry)
+        finally:
+            close_fd_fn(fd)
+
+    has_issue = bool(unknown) or any(w['status'].startswith('not known') for w in witnesses)
+    return {
+        'status': 'not known' if has_issue else 'done',
+        'skipped': False,
+        'host_pid': host_pid,
+        'opencode_server_pid': oc_pid,
+        'opencode_server_pid_status': oc_pid_status,
+        'cgroup_errors': cgroup_errors,
+        'witnesses': witnesses,
+        'unknown': unknown,
+    }
 
 
 # ----------------------------------------------------------------------------------------------- interrupts
 
-# @beacon[
-#   id=oc-tripwire@host_call,
-#   slice_labels=opc-tripwire,
-#   kind=ast,
-#   comment=Sends one framed JSON request to the Claude host Unix socket, retrying only ReaderUnavailable until the call timeout elapses and raising on every other refusal.,
-# ]
-def host_call(socket_path: str, method: str, timeout: float = 20.0, **params):
-    """One request on the Claude host's local socket (8-byte length + JSON, its wire format); one reply.
+def host_call(socket_path: str, method: str, **params: Any) -> Any:
+    """One framed 8-byte-length + JSON request/reply over AF_UNIX (zero retry loop, zero sleep, zero timeout)."""
+    data = json.dumps({'method': method, 'params': params}).encode('utf-8')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.connect(socket_path)
+        s.sendall(struct.pack('!Q', len(data)) + data)
 
-    `{"ok": false, "error": "ReaderUnavailable…"}` means the verb never ran (the core answers it at once when its
-    Reader is gone or its queue is full), so it alone is asked again, after a short pause, until `timeout` seconds have
-    passed since the first attempt. Any other refusal, a lost reply or a connection error raises as before: a request
-    that may have run is never sent twice."""
-    data = json.dumps({'method': method, 'params': params, 'caller': 'oc_tripwire'}).encode()  # P1 §5.1's label
-    pauses = (0.1, 0.2, 0.5, 1.0)   # seconds between asks after ReaderUnavailable, the last one repeating
-    deadline, attempt = time.monotonic() + timeout, 0
-    while True:
-        with socket.socket(socket.AF_UNIX) as s:
-            s.settimeout(timeout if attempt == 0 else max(0.1, deadline - time.monotonic()))
-            s.connect(socket_path)
-            s.sendall(struct.pack('!Q', len(data)) + data)
+        def exact(n: int) -> bytes:
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = s.recv(min(65536, n - len(buf)))
+                if not chunk:
+                    raise ConnectionError('host closed the connection')
+                buf.extend(chunk)
+            return bytes(buf)
 
-            def exact(n):
-                buf = bytearray()
-                while len(buf) < n:
-                    chunk = s.recv(min(65536, n - len(buf)))
-                    if not chunk:
-                        raise ConnectionError('host closed the connection')
-                    buf.extend(chunk)
-                return bytes(buf)
-
-            reply = json.loads(exact(struct.unpack('!Q', exact(8))[0]))
-        if reply.get('ok'):
-            return reply.get('result')
-        from claude_headless.errors import READER_UNAVAILABLE, decode_error
-        decoded = decode_error(reply)
-        pause = pauses[min(attempt, len(pauses) - 1)]
-        if decoded is None or decoded[0]['code'] != READER_UNAVAILABLE or time.monotonic() + pause >= deadline:
-            if decoded is not None:
-                err_obj, legacy_type = decoded
-                label = legacy_type or err_obj['code']
-                raise RuntimeError(f"{label}: {err_obj['message']}")
-            raise RuntimeError(f"{reply.get('error')}: {reply.get('message')}")
-        time.sleep(pause)
-        attempt += 1
+        reply = json.loads(exact(struct.unpack('!Q', exact(8))[0]).decode('utf-8'))
+    if reply.get('ok'):
+        return reply.get('result')
+    err = reply.get('error')
+    msg = reply.get('message') or (err.get('message') if isinstance(err, dict) else '')
+    code = (err.get('code') if isinstance(err, dict) else err) or 'host_error'
+    raise RuntimeError(f'{code}: {msg}')
 
 
-def host_rows(socket_path: str) -> list[dict]:
-    rows, cursor = [], None
-    for _ in range(100):
-        reply = host_call(socket_path, 'list', paged=True, cursor=cursor)
-        if isinstance(reply, list):
-            return reply
-        rows.extend(reply.get('records') or [])
-        if not reply.get('has_more'):
-            return rows
-        cursor = reply.get('cursor')
-    return rows
-
-
-def running_turn(r: dict) -> bool:
-    return (r.get('owner') == 'host' and r.get('state') not in ('exited', 'exited_draining', 'launch_failed')
-            and (r.get('native_session_state') == 'running' or r.get('primary_turn_open') is True))
-
-
-# @beacon[
-#   id=oc-tripwire@claude_interrupt_child,
-#   slice_labels=opc-tripwire,
-#   kind=ast,
-#   comment=User-uid helper (_claude-interrupt) that pages Claude host.list (up to 100 pages via host_rows), selects sessions via running_turn card predicates (owner/state/native_session_state/primary_turn_open), and fires parallel host.interrupt(cancel_queued=True) calls, recording refusals in errors.,
-# ]
-def claude_interrupt_child(socket_path: str, authority: str, reason: str, timeout: float) -> dict:
-    """In the user's own process: list the host's sessions, interrupt every running turn (in parallel)."""
-    out = {'interrupted': [], 'errors': [], 'sessions': {}}
-    rows = host_rows(socket_path)
-    for r in rows:
-        if r.get('owner') == 'host' and r.get('state') not in ('exited', 'launch_failed'):
-            labels = r.get('labels') if isinstance(r.get('labels'), dict) else {}
-            out['sessions'][r.get('execution_id')] = {
-                'pid': r.get('pid'), 'role': r.get('role'), 'program': r.get('program') or labels.get('program'),
-                'socket': r.get('socket') or labels.get('socket'), 'title': crop(str(labels.get('title') or ''), 120),
-                'running': running_turn(r)}
-    busy = [r for r in rows if running_turn(r)]
-
-    def one(r):
-        try:
-            receipt = host_call(socket_path, 'interrupt', timeout=timeout, execution_id=r['execution_id'],
-                                generation=r.get('generation'), authority=authority, cancel_queued=True,
-                                reason=reason) or {}
-            out['interrupted'].append({'execution_id': r['execution_id'], 'state': receipt.get('state'),
-                                       'request_id': receipt.get('request_id')})
-        except Exception as error:  # noqa: BLE001 — every refusal is recorded, none retried
-            out['errors'].append({'execution_id': r['execution_id'], 'error': crop(f'{type(error).__name__}: {error}', 200)})
-
-    threads = [threading.Thread(target=one, args=(r,), daemon=True) for r in busy]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout + 5)
-    return out
+def claude_interrupt_all(socket_path: str, reason: str) -> dict[str, Any]:
+    """Call Claude host's interrupt_all(reason) once (attested via SO_PEERPIDFD job:oc-tripwire)."""
+    res = host_call(socket_path, 'interrupt_all', reason=reason)
+    if not isinstance(res, dict):
+        raise RuntimeError(f'unexpected interrupt_all reply: {res!r}')
+    return {
+        'ok': bool(res.get('ok', False)),
+        'interrupted': list(res.get('interrupted') or []),
+        'errors': list(res.get('errors') or []),
+    }
 
 
 # @beacon[
 #   id=oc-tripwire@interrupt_turns,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Interrupts active Claude and OpenCode turns: spawns run_as_user _claude-interrupt (host.list + running_turn predicates + host.interrupt) and calls OpenCode GET /api/session/active + POST /interrupt with cached service.json password; has no Neon/Antigravity interrupt path.,
+#   comment=Interrupts active Claude turns (one host.interrupt_all call as cfg.uid inside oc-tripwire.service cgroup; zero retry loop), OpenCode active turns (GET /api/session/active + POST /interrupt), and records Neon honestly as not_available pending Unit 3 X-7.,
 # ]
-def interrupt_turns(cfg: Config, incident_id: str, password: str | None) -> dict:
-    authority = (f'Sentinel tripwire halt {incident_id}: a sentinel file went; every running agent turn is '
-                 'interrupted so nothing new starts (oc.sh tripwire, docs/tripwire.md)')
-    out = {'claude': None, 'opencode': None}
+def interrupt_turns(
+    cfg: Config,
+    incident_id: str,
+    *,
+    run_user_fn: Callable[..., subprocess.CompletedProcess] | None = None,
+) -> dict[str, Any]:
+    reason = f'sentinel tripwire halt {incident_id}'
+    out: dict[str, Any] = {
+        'claude': None,
+        'opencode': None,
+        'neon': {
+            'status': 'not_available',
+            'interrupted': [],
+            'note': 'pending Unit 3 X-7 Neon interrupt verb',
+        },
+    }
     try:
-        r = run_as_user(cfg, [sys.executable, '-I', os.path.abspath(__file__), '_claude-interrupt', '--socket',
-                              cfg.claude_socket, '--authority', authority, '--reason', 'sentinel tripwire halt'],
-                        timeout=60)
-        out['claude'] = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else {
-            'error': crop((r.stdout + r.stderr).strip(), 300) or f'exit {r.returncode}'}
-    except Exception as error:  # noqa: BLE001
-        out['claude'] = {'error': crop(f'{type(error).__name__}: {error}', 300)}
-    if password is None:
-        out['opencode'] = {'error': 'no OpenCode password read at arm time (service.json unreadable)'}
+        if run_user_fn is None and (os.getuid() != 0 or cfg.uid == 0):
+            cl = claude_interrupt_all(cfg.claude_socket, reason)
+            out['claude'] = {'status': 'done' if cl['ok'] else 'not known', **cl}
+        else:
+            runner = run_as_user if run_user_fn is None else run_user_fn
+            r = runner(
+                cfg,
+                [sys.executable, '-I', os.path.abspath(__file__), '_claude-interrupt',
+                 '--socket', cfg.claude_socket, '--reason', reason],
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                cl = json.loads(r.stdout)
+                out['claude'] = {
+                    'status': 'done' if cl.get('ok') else 'not known',
+                    'ok': bool(cl.get('ok', False)),
+                    'interrupted': list(cl.get('interrupted') or []),
+                    'errors': list(cl.get('errors') or []),
+                }
+            else:
+                err_txt = crop((r.stderr or r.stdout).strip(), 300) or f'exit {r.returncode}'
+                out['claude'] = {'status': 'not known', 'ok': False, 'interrupted': [], 'errors': [{'error': err_txt}], 'error': err_txt}
+    except Exception as error:  # noqa: BLE001 — record failure honestly without retry
+        err_txt = crop(f'{type(error).__name__}: {error}', 300)
+        out['claude'] = {'status': 'not known', 'ok': False, 'interrupted': [], 'errors': [{'error': err_txt}], 'error': err_txt}
+
+    try:
+        password = read_opencode_password(cfg)
+    except (OSError, ValueError) as error:
+        out['opencode'] = {
+            'status': 'not known',
+            'interrupted': [],
+            'errors': [],
+            'error': f'OpenCode service.json unreadable: {error}',
+        }
         return out
+
     auth = 'Basic ' + base64.b64encode(f'opencode:{password}'.encode()).decode()
 
-    def req(method, path):
-        rq = urllib.request.Request(cfg.opencode_base + path, method=method,
-                                    headers={'Authorization': auth, 'Accept': 'application/json'})
-        with urllib.request.urlopen(rq, timeout=10) as resp:
+    def req(method: str, path: str) -> tuple[int, Any]:
+        rq = urllib.request.Request(
+            cfg.opencode_base + path,
+            method=method,
+            headers={'Authorization': auth, 'Accept': 'application/json'},
+        )
+        with urllib.request.urlopen(rq) as resp:
             body = resp.read()
             return resp.status, (json.loads(body) if body else None)
 
     try:
         _, active = req('GET', '/api/session/active')
         active = active.get('data', active) if isinstance(active, dict) else {}
-        done = []
+        interrupted_ids: list[str] = []
+        oc_errors: list[dict[str, Any]] = []
         for sid in sorted(active if isinstance(active, dict) else []):
             try:
-                status, _ = req('POST', f'/api/session/{sid}/interrupt')
-                done.append({'session': sid, 'status': status})
+                req('POST', f'/api/session/{sid}/interrupt')
+                interrupted_ids.append(sid)
             except (urllib.error.URLError, OSError, ValueError) as error:
-                done.append({'session': sid, 'error': crop(str(error), 200)})
-        out['opencode'] = {'interrupted': done}
+                oc_errors.append({'session': sid, 'error': crop(str(error), 200)})
+        out['opencode'] = {
+            'status': 'done' if not oc_errors else 'not known',
+            'interrupted': interrupted_ids,
+            'errors': oc_errors,
+        }
     except (urllib.error.URLError, OSError, ValueError) as error:
-        out['opencode'] = {'error': crop(f'{type(error).__name__}: {error}', 300)}
+        out['opencode'] = {
+            'status': 'not known',
+            'interrupted': [],
+            'errors': [],
+            'error': crop(f'{type(error).__name__}: {error}', 300),
+        }
     return out
 
 
-# ----------------------------------------------------------------------------------------------- timers
-
-def systemctl(cfg: Config, scope: str, *args: str, timeout: float = 30) -> subprocess.CompletedProcess:
-    if scope == 'user':
-        if os.getuid() == 0:
-            return run_as_user(cfg, ['systemctl', '--user', *args], timeout=timeout)
-        return subprocess.run(['systemctl', '--user', *args], capture_output=True, text=True, timeout=timeout)
-    return subprocess.run(['systemctl', *args], capture_output=True, text=True, timeout=timeout)
-
-
-def unit_states(cfg: Config, scope: str, units: list[str]) -> dict[str, str]:
-    if not units:
-        return {}
-    r = systemctl(cfg, scope, 'is-active', *units)
-    lines = r.stdout.split()
-    return {u: (lines[i] if i < len(lines) else 'unknown') for i, u in enumerate(units)}
-
+# ----------------------------------------------------------------------------------------------- timers (ONE registry, X-12)
 
 # @beacon[
 #   id=oc-tripwire@pause_timers,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Queries unit_states (coercing missing is-active lines to 'unknown') across DEFAULT_TIMERS (16 system + 3 user names; omits wsl-backup-library, oc-mem-ingest, oc-vitals, oc-upgrade-watch, usage-db-build, oc-engine-daily, oc-optimizer and has no oc-pass-* freeze), stops active .timers, freezes active/activating/reloading .services, and runtime-masks MAIL_UNITS (oc-mail-{claude,opencode,antigravity}.service); dry_run changes nothing.,
+#   comment=Reads ONLY the pinned ONE unit registry (config/field_ownership.toml, X-12; zero DEFAULT_TIMERS, zero MAIL_UNITS, zero runtime list-unit-files scan), queries LoadState+ActiveState via systemctl show (recording LoadState=not-found by name, never inactive), stops halt_class=='pause' .timers and freezes running matching .services across both system and user managers plus transient ordinary oc-pass-[0-9]* units (sparing oc-pass-recovery-*).,
 # ]
-def pause_timers(cfg: Config, *, dry_run: bool) -> dict:
-    out = {'stopped': [], 'frozen': [], 'masked': [], 'commands': [], 'errors': []}
-    for scope, names in (('system', cfg.timers_system), ('user', cfg.timers_user)):
-        if not names:
-            continue
-        try:
-            timers = unit_states(cfg, scope, [f'{n}.timer' for n in names])
-            services = unit_states(cfg, scope, [f'{n}.service' for n in names])
-        except (OSError, subprocess.SubprocessError) as error:
-            out['errors'].append(f'{scope}: {error}')
-            continue
-        stop = [u for u, s in timers.items() if s == 'active']
-        running = [u for u, s in services.items() if s in ('active', 'activating', 'reloading')]
-        prefix = ['systemctl'] + (['--user'] if scope == 'user' else [])
-        if stop:
-            out['commands'].append(' '.join(prefix + ['stop', *stop]))
-        for u in running:
-            out['commands'].append(' '.join(prefix + ['freeze', u]))
-        if dry_run:
-            out.setdefault('dry_run', {})[scope] = {'timers': timers, 'services': services}
-            continue
-        if stop:
-            r = systemctl(cfg, scope, 'stop', *stop)
-            (out['stopped'] if r.returncode == 0 else out['errors']).extend(
-                [{'scope': scope, 'unit': u} for u in stop] if r.returncode == 0 else [crop(r.stderr, 200)])
-        for u in running:
-            r = systemctl(cfg, scope, 'freeze', u)
-            if r.returncode == 0:
-                out['frozen'].append({'scope': scope, 'unit': u})
-            else:
-                out['errors'].append(crop(f'freeze {u}: {r.stderr.strip()}', 200))
-    out['commands'].append(' '.join(['systemctl', 'mask', '--runtime', *MAIL_UNITS]))
-    if not dry_run:
-        r = systemctl(cfg, 'system', 'mask', '--runtime', *MAIL_UNITS)
-        if r.returncode == 0:
-            out['masked'].extend(MAIL_UNITS)
+def pause_timers(
+    cfg: Config,
+    *,
+    dry_run: bool = False,
+    registry_path: str | Path | None = None,
+    run_systemctl: Callable[..., subprocess.CompletedProcess] | None = None,
+    on_plan: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    reg_path = resolve_registry_path(registry_path or cfg.registry_path)
+    out: dict[str, Any] = {
+        'status': 'pending',
+        'registry_path': str(reg_path),
+        'planned_timers': [],
+        'planned_services': [],
+        'planned_pass_units': [],
+        'stopped': [],
+        'frozen': [],
+        'pass_units_frozen': [],
+        'unit_states': {},
+        'not_found': [],
+        'errors': [],
+    }
+    try:
+        rows = load_unit_registry(reg_path)
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as err:
+        reason = f'registry_unreadable: {err}'
+        out['status'] = 'not known'
+        out['reason'] = reason
+        out['errors'].append(reason)
+        return out
+
+    pause_rows = [r for r in rows if r.get('halt_class') == 'pause' and r.get('timer')]
+    for row in pause_rows:
+        mgr = row['manager']
+        timer_u = row['timer']
+        svc_u = _service_name_for_row(row)
+
+        t_state = query_unit_state(cfg, mgr, timer_u, run_systemctl=run_systemctl)
+        out['unit_states'][f'{mgr}:{timer_u}'] = t_state
+        if t_state['status'] == 'not-found':
+            out['not_found'].append({'unit': timer_u, 'manager': mgr, 'load_state': 'not-found'})
+        elif t_state['status'] == 'not known':
+            out['errors'].append(f"{mgr}:{timer_u}: not known ({t_state.get('reason')})")
+        elif t_state.get('active_state') in ('active', 'activating', 'reloading'):
+            out['planned_timers'].append({'unit': timer_u, 'manager': mgr})
+
+        s_state = query_unit_state(cfg, mgr, svc_u, run_systemctl=run_systemctl)
+        out['unit_states'][f'{mgr}:{svc_u}'] = s_state
+        if s_state['status'] == 'not-found':
+            out['not_found'].append({'unit': svc_u, 'manager': mgr, 'load_state': 'not-found'})
+        elif s_state['status'] == 'not known':
+            out['errors'].append(f"{mgr}:{svc_u}: not known ({s_state.get('reason')})")
+        elif s_state.get('active_state') in ('active', 'activating', 'reloading'):
+            out['planned_services'].append({'unit': svc_u, 'manager': mgr})
+
+    # Transient ordinary oc-pass-[0-9]* user units (explicitly sparing oc-pass-recovery-*, X-13)
+    try:
+        r_pass = systemctl(
+            cfg,
+            'user',
+            'list-units',
+            '--type=service',
+            '--plain',
+            '--no-legend',
+            '--no-pager',
+            'oc-pass-*',
+            run_systemctl=run_systemctl,
+        )
+        if r_pass.returncode != 0:
+            err = crop((r_pass.stderr or r_pass.stdout).strip(), 200) or f'exit {r_pass.returncode}'
+            out['errors'].append(f'user list-units oc-pass-*: not known ({err})')
         else:
-            out['errors'].append(crop(f"mask: {r.stderr.strip()}", 200))
+            for line in r_pass.stdout.splitlines():
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                unit_name, _load, active_st = parts[0], parts[1], parts[2]
+                if _ORDINARY_PASS_UNIT_RE.fullmatch(unit_name) and active_st in ('active', 'activating', 'reloading'):
+                    out['planned_pass_units'].append({'unit': unit_name, 'manager': 'user'})
+    except (OSError, subprocess.SubprocessError) as err:
+        out['errors'].append(f'user list-units oc-pass-*: not known ({err})')
+
+    if on_plan is not None:
+        on_plan(out)
+
+    if dry_run:
+        out['dry_run'] = True
+        out['status'] = 'done' if not out['errors'] else 'not known'
+        return out
+
+    for item in out['planned_timers']:
+        mgr, unit = item['manager'], item['unit']
+        try:
+            r = systemctl(cfg, mgr, 'stop', unit, run_systemctl=run_systemctl)
+            if r.returncode == 0:
+                out['stopped'].append({'unit': unit, 'manager': mgr, 'status': 'stopped'})
+            else:
+                err = crop((r.stderr or r.stdout).strip(), 200) or f'exit {r.returncode}'
+                out['stopped'].append({'unit': unit, 'manager': mgr, 'status': f'not known ({err})'})
+                out['errors'].append(f'stop {mgr}:{unit}: {err}')
+        except (OSError, subprocess.SubprocessError) as err:
+            out['stopped'].append({'unit': unit, 'manager': mgr, 'status': f'not known ({err})'})
+            out['errors'].append(f'stop {mgr}:{unit}: {err}')
+
+    for item in out['planned_services']:
+        mgr, unit = item['manager'], item['unit']
+        try:
+            r = systemctl(cfg, mgr, 'freeze', unit, run_systemctl=run_systemctl)
+            if r.returncode == 0:
+                out['frozen'].append({'unit': unit, 'manager': mgr, 'status': 'frozen'})
+            else:
+                err = crop((r.stderr or r.stdout).strip(), 200) or f'exit {r.returncode}'
+                out['frozen'].append({'unit': unit, 'manager': mgr, 'status': f'not known ({err})'})
+                out['errors'].append(f'freeze {mgr}:{unit}: {err}')
+        except (OSError, subprocess.SubprocessError) as err:
+            out['frozen'].append({'unit': unit, 'manager': mgr, 'status': f'not known ({err})'})
+            out['errors'].append(f'freeze {mgr}:{unit}: {err}')
+
+    for item in out['planned_pass_units']:
+        unit = item['unit']
+        try:
+            r = systemctl(cfg, 'user', 'freeze', unit, run_systemctl=run_systemctl)
+            if r.returncode == 0:
+                out['pass_units_frozen'].append({'unit': unit, 'manager': 'user', 'status': 'frozen'})
+            else:
+                err = crop((r.stderr or r.stdout).strip(), 200) or f'exit {r.returncode}'
+                out['pass_units_frozen'].append({'unit': unit, 'manager': 'user', 'status': f'not known ({err})'})
+                out['errors'].append(f'freeze user:{unit}: {err}')
+        except (OSError, subprocess.SubprocessError) as err:
+            out['pass_units_frozen'].append({'unit': unit, 'manager': 'user', 'status': f'not known ({err})'})
+            out['errors'].append(f'freeze user:{unit}: {err}')
+
+    out['status'] = 'done' if not out['errors'] else 'not known'
     return out
 
 
-def restore_timers(cfg: Config, paused: dict) -> list[str]:
-    done = []
-    masked = [m['unit'] if isinstance(m, dict) else m for m in paused.get('masked') or []]
-    if masked:
-        r = systemctl(cfg, 'system', 'unmask', '--runtime', *masked)
-        done.append(f"unmask {' '.join(masked)}: {'ok' if r.returncode == 0 else crop(r.stderr.strip(), 120)}")
-    for f in paused.get('frozen', []):
-        r = systemctl(cfg, f['scope'], 'thaw', f['unit'])
-        done.append(f"thaw {f['unit']}: {'ok' if r.returncode == 0 else crop(r.stderr.strip(), 120)}")
-    for s in paused.get('stopped', []):
-        r = systemctl(cfg, s['scope'], 'start', s['unit'])
-        done.append(f"start {s['unit']}: {'ok' if r.returncode == 0 else crop(r.stderr.strip(), 120)}")
-    return done
+# @beacon[
+#   id=oc-tripwire@restore_timers,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=Explicitly thaws every recorded frozen pause-class .service under its recorded manager (system|user) and starts every recorded stopped .timer under its recorded manager; refuses to mark done while any unit reads not known.,
+# ]
+def restore_timers(
+    cfg: Config,
+    paused: dict[str, Any],
+    *,
+    run_systemctl: Callable[..., subprocess.CompletedProcess] | None = None,
+) -> dict[str, Any]:
+    services_thawed: list[dict[str, Any]] = []
+    timers_started: list[dict[str, Any]] = []
+
+    seen_services: set[tuple[str, str]] = set()
+    for entry in list(paused.get('frozen') or []) + list(paused.get('planned_services') or []):
+        unit = entry.get('unit')
+        mgr = entry.get('manager')
+        if not unit:
+            continue
+        if mgr not in VALID_MANAGERS:
+            services_thawed.append({'unit': unit, 'manager': mgr, 'action': 'thaw', 'status': f'not known (invalid manager {mgr!r})'})
+            continue
+        if (mgr, unit) in seen_services:
+            continue
+        seen_services.add((mgr, unit))
+        try:
+            r = systemctl(cfg, mgr, 'thaw', unit, run_systemctl=run_systemctl)
+            if r.returncode == 0:
+                services_thawed.append({'unit': unit, 'manager': mgr, 'action': 'thaw', 'status': 'ok'})
+            else:
+                err = crop((r.stderr or r.stdout).strip(), 200) or f'exit {r.returncode}'
+                services_thawed.append({'unit': unit, 'manager': mgr, 'action': 'thaw', 'status': f'not known ({err})'})
+        except (OSError, subprocess.SubprocessError) as err:
+            services_thawed.append({'unit': unit, 'manager': mgr, 'action': 'thaw', 'status': f'not known ({err})'})
+
+    seen_timers: set[tuple[str, str]] = set()
+    for entry in list(paused.get('stopped') or []) + list(paused.get('planned_timers') or []):
+        unit = entry.get('unit')
+        mgr = entry.get('manager')
+        if not unit:
+            continue
+        if mgr not in VALID_MANAGERS:
+            timers_started.append({'unit': unit, 'manager': mgr, 'action': 'start', 'status': f'not known (invalid manager {mgr!r})'})
+            continue
+        if (mgr, unit) in seen_timers:
+            continue
+        seen_timers.add((mgr, unit))
+        try:
+            r = systemctl(cfg, mgr, 'start', unit, run_systemctl=run_systemctl)
+            if r.returncode == 0:
+                timers_started.append({'unit': unit, 'manager': mgr, 'action': 'start', 'status': 'ok'})
+            else:
+                err = crop((r.stderr or r.stdout).strip(), 200) or f'exit {r.returncode}'
+                timers_started.append({'unit': unit, 'manager': mgr, 'action': 'start', 'status': f'not known ({err})'})
+        except (OSError, subprocess.SubprocessError) as err:
+            timers_started.append({'unit': unit, 'manager': mgr, 'action': 'start', 'status': f'not known ({err})'})
+
+    all_ok = all(r['status'] == 'ok' for r in services_thawed + timers_started)
+    return {
+        'done': all_ok,
+        'status': 'done' if all_ok else 'not known',
+        'services_thawed': services_thawed,
+        'timers_started': timers_started,
+    }
+
+
+def thaw_pass_units(
+    cfg: Config,
+    paused: dict[str, Any],
+    *,
+    run_systemctl: Callable[..., subprocess.CompletedProcess] | None = None,
+) -> dict[str, Any]:
+    """Thaw every recorded frozen ordinary oc-pass-* user unit."""
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in list(paused.get('pass_units_frozen') or []) + list(paused.get('planned_pass_units') or []):
+        unit = entry.get('unit')
+        if not unit or unit in seen:
+            continue
+        seen.add(unit)
+        try:
+            r = systemctl(cfg, 'user', 'thaw', unit, run_systemctl=run_systemctl)
+            if r.returncode == 0:
+                results.append({'unit': unit, 'manager': 'user', 'status': 'ok'})
+            else:
+                err = crop((r.stderr or r.stdout).strip(), 200) or f'exit {r.returncode}'
+                results.append({'unit': unit, 'manager': 'user', 'status': f'not known ({err})'})
+        except (OSError, subprocess.SubprocessError) as err:
+            results.append({'unit': unit, 'manager': 'user', 'status': f'not known ({err})'})
+    all_ok = all(r['status'] == 'ok' for r in results)
+    return {'done': all_ok, 'status': 'done' if all_ok else 'not known', 'units': results}
 
 
 # ----------------------------------------------------------------------------------------------- messages
