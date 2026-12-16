@@ -1,0 +1,21 @@
+[Unit]
+Description=Engine store retention (message bodies, proxy exchanges, refusals) (opencode-companion)
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target
+ConditionPathExists=!/var/lib/oc-tripwire/halt.lock
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" engine_retention
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# 2026-12-15: no measured runs yet; 3600 s floor; Dan [ap:ERSQ0A]
+TimeoutStartSec=3600
+# 2026-12-15: no measured runs yet; 3600 s floor; Dan [ap:ERSQ0A]
+TimeoutStopSec=3600
+Nice=19
+IOSchedulingClass=idle
+ProtectSystem=full
