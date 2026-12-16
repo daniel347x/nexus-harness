@@ -295,6 +295,8 @@ def test_clock_tower_and_veto_prompt_wording():
     tower_prompt = O.compose_prompt(program=P, records=full_rec, closed=set(), note="grill rev 1", mode="tower")
     assert "Tower mode" in tower_prompt
     assert "Your primary purpose is correct architecture: your absolute first priority, with no exceptions" in tower_prompt
+    assert "never hold clearance for an edge case Dan would not care about" in tower_prompt
+    assert "Veto the vetoes." in tower_prompt
     assert "SkyView: [ap:SKYVW1] (the program's engine record): read it in full before your first round" in tower_prompt
     assert "never call `oc.sh optimizer done`" in tower_prompt
     assert "oc.sh card --done" not in tower_prompt

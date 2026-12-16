@@ -583,8 +583,8 @@ host for the viewer change, and save unsaved dictation before reloading.
 
 The terminal cockpit remains removed—controller, tmux launch, Arm/Send/control,
 qualification and generation-specific hooks. The headless host is separate;
-Manager launch/resume remains an explicit operator action. Refine keeps its existing
-independent provider/API billing, not the native Max subscription.
+Manager launch/resume remains an explicit operator action. Refine's Claude calls run on the native Max
+subscription through the pane server's note writer; OpenRouter and DeepInfra keep their independent keyed API billing.
 
 Transcripts of **any Claude Code version** are read by each record's own shape, never by a
 list of releases, so an update never switches history, prose or Refine context off. Fixtures:
@@ -1873,8 +1873,9 @@ records carry neither, and no reconnect is offered while the old owner is unprov
 
 Select a validated main history target (the backend/target pill is routing
 authority; saved targets are revalidated on reload and never trusted). ✨ Refine
-(Alt+R) uses the reader's genuine human/assistant prose with your existing
-independent provider/API-key/model/prompts — never tools or thinking text; native Claude
+(Alt+R) uses the reader's genuine human/assistant prose with your saved
+provider, model and prompts — never tools or thinking text. Claude runs on the Max subscription with no browser
+key; OpenRouter and DeepInfra keep their API key. Native Claude
 targets never borrow OpenCode records. Backend, full target/main path, FileEpoch, target/draft/page
 revisions and selection are frozen before awaits and revalidated before the
 provider call, after inference and after clipboard completion; a file replacement
@@ -1886,7 +1887,7 @@ Refine context defaults to **Whole conversation**. The desktop settings' **Refin
 can switch to **Budgeted history**, which retains the saved 5–400 KiB budget (default 50 KiB;
 outside values are refused, never clamped). Whole mode does not consult that budget.
 The native conversation cache row is `—`, not OpenCode tokens; Refine's own per-call cache
-result appears with its cost instead. Refine/provider settings and OpenCode routing are independent. Historical/worker targets
+counts appear beside it, with no dollar estimate on the subscription route. Refine/provider settings and OpenCode routing are independent. Historical/worker targets
 stay view-only; registered Manager Send is the separately guarded native path below.
 Host sessions freeze Refine's own context path at the context read, separately
 from Send authority; `leafRef`/`fileEpoch`/`contextIdentity` pin that path during provider/clipboard
@@ -2477,6 +2478,14 @@ to that Manager instead of stopping. Until that migration, a desktop Reply to a 
 follow/manual session transfers its joined words to the legacy owner after accepted staging, with no
 retained-id guarantee, and the desktop Recent-root inline note keeps its old owner. The phone writes none of
 the old `pane_m_v1:drafts` keys. Activation for every composer surface: a guarded pane-server restart, then a desktop and `/m` page reload. The ElevenLabs Scribe tooltip is kept on the Reply and launch microphones.
+
+Desktop Delete also clears an identical stored copy from another tab; an idle tab no longer writes its
+deleted active pill back. Actual local Refine jobs, recordings and unsaved words keep their words during
+storage sync; a stored `refining` mark alone holds nothing and is repaired on reload and sync, with the
+words kept. An old deletion's Restore slot has no draft id, so reload cannot identify a previously
+deleted draft from similar words, colour or time. Independently changed words are not that deletion.
+After a failed version write or readback, Delete also settles the draft's own memory-only edit tuples
+through that same recovery hand-off, so publishing the replacement empty draft cannot save them back.
 
 ### The banner on an older Manager (desktop and phone)
 
@@ -3130,8 +3139,9 @@ Browser assets require a guarded pane-server restart (`transcription-pane/start.
 
 Ported from the TypingMind widget (`deepgram-typingmind-extension.js`, the "Transcription Control" widget):
 the four editable prompt parts with their anti-injection order (`static/refine-defaults.js`, now the source of truth, edited
-directly; it began as a verbatim copy of the widget's prompts), Anthropic / OpenRouter / DeepInfra, thinking
-levels, retry, cancel and +30 s. Settings keep the widget's localStorage key names; there is no settings import
+directly; it began as a verbatim copy of the widget's prompts), Anthropic (a subscription call through the
+pane server), OpenRouter / DeepInfra, thinking levels, cancel and +30 s, with the existing bounded retry on each route. Settings
+keep the widget's localStorage key names; there is no settings import
 (removed 2026-11-26, Manager-Session-331). The shared
 provider/request engine is `static/refine-core.js` (`opcRefineCore`); `index.html` loads it after the defaults
 and before the PC page adapter, `app.js`, and other pages can load defaults + core without the PC page.
@@ -3259,56 +3269,57 @@ quiet pane-server restart through `start.sh restart`, then a pane page reload; n
 
 The `cache` row shows the last assistant turn's tokens and cache reads, straight from OpenCode's records.
 
-**Anthropic Refine prompt caching** is independent of that conversation metric. Direct API requests use
-one-hour cache breakpoints on the system prompt and the current history end; a small in-memory per-target
-memo also marks the previous Refine's history end, so it stays findable after more than 20 new prose blocks.
-Equal boundaries are deduplicated (at most three breakpoints). The history closing wrapper and changing
-draft, transcription and final fence remain uncached at the end. Full prompt still
-shows exactly the concatenated system/user text. The memo stores a boundary/checksum, not prose or keys;
-reload, expiry, edited history or changed model/thinking/prompts may cause a normal cache miss, never an
-automatic crop, extra paid request or refusal. OpenRouter/DeepInfra retain their string-message request shapes
-without these Anthropic cache controls.
+**Claude prompt caching** is the CLI's own and independent of that conversation metric. A Refine request is
+one exact system/user prompt posted to `POST /api/note-writer`; the pane server runs an admitted Claude Code session
+through U2-P5 (`Host.launch`) on the login selected for new work, so its native prefix caching applies with no cache-control markers,
+per-target memo or breakpoint bookkeeping in the browser. Full prompt still shows exactly the concatenated
+system/user text. Nothing is cached in the page, so a reload, edited history or changed model/thinking/prompts
+can only cause a normal cache miss, never an automatic crop, extra paid request or refusal.
+OpenRouter/DeepInfra retain their string-message request shapes; Read Aloud's OpenRouter Claude calls still
+carry their one-hour breakpoints.
 
-The desktop's existing cost line now includes the call's measured **`cache: read 31K · wrote 1.4K`**; the phone
-includes it in Refine's completion status. A cold call normally writes, the next warm call reads the stable
-prefix and writes only new history. Zero means the API reported zero; `—` means no counter was supplied.
-Prefixes below a model's cache minimum are simply not cached. Cost estimates use direct-model list prices,
-separate cache reads and five-minute/one-hour write buckets (1.25×/2× base input; never charge their aggregate
-again). In particular Opus 5.5 uses $4/$20/$0.20 per million input/output/cache-read tokens, Sonnet 5 $2/$10/$0.20.
-The estimate is not an invoice; thinking/output and cold one-hour writes can dominate an individual call.
+The desktop's cost line shows the call's measured **`cache: read 31K · wrote 1.4K`** from the subscription
+reply's own usage; the phone includes it in Refine's completion status. A cold call normally writes, the next
+warm call reads the stable prefix and writes only new history. Zero means the reply reported zero; `—` means no
+counter was supplied. Prefixes below a model's cache minimum are simply not cached. A subscription call reports
+**no dollar cost** — the line shows `—` — so no list-price estimator runs for Claude. OpenRouter/DeepInfra
+report their provider's own cost in dollars when it supplies one.
 
-**The grand total** at the end of that line (`total: $…`, `refine_total_cost` in this browser) counts every billed
-Refine call on the desktop once: the main box's, the Reply view's (each of RA&B's pills its own) and the Edit Note
-windows' (an item's, a View note's and a session's, a background Refine & Save too: `note-editor.js` `spent` onto
-`app.js` `opcRefineTotal`). Those windows show their call's cost and cache counts on their own completion line. A
-call that failed or was retried has no reported cost, so it adds nothing, as in the main box. Read Aloud's passes
-(priced on their saved reading) and ✍️ Claude's note writer (Dan's subscription) are not in it; the phone keeps no total.
+**The grand total** at the end of that line (`total: $…`, `refine_total_cost` in this browser) counts every Refine
+call on the desktop that reports a dollar cost — OpenRouter and DeepInfra — once: the main box's, the Reply
+view's (each of RA&B's pills its own) and the Edit Note windows' (an item's, a View note's and a session's, a
+background Refine & Save too: `note-editor.js` `spent` onto `app.js` `opcRefineTotal`). Those windows show their
+call's cache counts and its cost when the provider reports one. A subscription call adds nothing, having no dollar
+cost; a call that failed has no reported cost either. Read Aloud's passes (their saved reading totals them
+separately) and ✍️ Claude's note writer are not in it; the phone keeps no total.
 
 ### Long inputs and Refine completion safety
 
-Refine now **requires a complete provider response before replacing any text**: Anthropic `stop_reason=end_turn`,
-OpenRouter/DeepInfra `finish_reason=stop`. Limit stops (`max_tokens`/`length`), incomplete/cancelled/refusal/tool
-responses, empty output, and missing/unknown completion statuses fail visibly with the original intact. These
-semantic failures are **not automatically retried** (they are not network errors). All Anthropic text blocks are
-concatenated in order; thinking is not treated as transcription. A provider can still omit material while claiming
-a normal stop: completion status is not proof of semantic fidelity. Keep/check the recovered original.
+Refine **requires a complete provider response before replacing any text**: a Claude reply must be a completed
+`/api/note-writer` result (schemaVersion 1) carrying non-empty text, and OpenRouter/DeepInfra must end
+`finish_reason=stop`. Limit stops (`max_tokens`/`length`), incomplete/cancelled/refusal/tool responses, empty
+output, and missing/unknown completion statuses fail visibly with the original intact. These semantic failures
+are **not automatically retried** (they are not network errors). A provider can still omit material while
+reporting a normal stop: completion status is not proof of semantic fidelity. Keep/check the recovered original.
 
-**Output cap** is model-specific: **Anthropic direct `claude-opus-5-5` defaults to its supported 128,000 tokens**
-(Manager verified 1,000,000 context / 128,000 output in the live catalogue). Medium adaptive thinking is unchanged.
-Its input accepts 1024–128000, not the former artificial 65536 ceiling. Other providers/models keep the existing
-8192 default / 65536 editable ceiling; no inference that aliases/routed models support the same allowance.
+**Output cap** is model-specific and travels to the subscription call as `outputTokens`, which the pane server
+sets as `CLAUDE_CODE_MAX_OUTPUT_TOKENS` on the admitted session: **`claude-opus-5-5` defaults to its supported
+128,000 tokens** (Manager verified 1,000,000 context / 128,000 output in the live catalogue). Medium adaptive
+thinking is unchanged. Its input accepts 1024–128000, not the former artificial 65536 ceiling. Other
+providers/models keep the existing 8192 default / 65536 editable ceiling; no inference that aliases/routed models
+support the same allowance.
 An **explicit saved override is preserved**, even an old 8192 value. Click **Use model default** to remove it;
 changing provider/model updates the displayed default and allowed maximum, not the override. An override outside
 the newly selected model's allowed range fails visibly, never silently clamps or changes the model.
 
-The cap is a maximum, not a request to generate that many tokens; actual generated tokens cost money. It is not
-guaranteed usable text: adaptive Claude/OpenRouter/DeepInfra reasoning can share it. For
-older fixed-budget Claude thinking, the selected text allowance is added to the existing thinking budget
-(4096/10240/20480/32768/49152 for low…max). Providers may reject unsupported budgets; that preserves the original. There is no automatic
-limit-escalation/retry/continuation spending. Rejected/incomplete provider output can still incur a charge.
+The cap is a maximum, not a request to generate that many tokens; output uses subscription room or a router's billed tokens. It is not
+guaranteed usable text: adaptive Claude/OpenRouter/DeepInfra reasoning can share it. For older fixed-budget Claude
+models the CLI owns the thinking budget. A rejected model, effort or allowance preserves the original. There is no
+automatic limit-escalation/retry/continuation spending; rejected or incomplete output can still consume the
+subscription's allowance or a router's charge.
 
 **Thinking levels** (desktop ⚙ `thinking`, phone Setup `Thinking`) are the API's names: low, medium, high, xhigh,
-max; the default stays medium. Anthropic adaptive models get `output_config.effort` as chosen (Opus/Sonnet 4.6 have
+max; the default stays medium. Claude gets that level as the writer's `--effort` (Opus/Sonnet 4.6 have
 no xhigh, so it is sent as high). OpenRouter `reasoning.effort` and DeepInfra `reasoning_effort` both accept xhigh and
 max (OpenRouter maps a level a model lacks to its nearest); the per-family clamp only reshapes low/medium/high. On
 OpenRouter, xhigh/max reserve about 95% of the output cap for reasoning, so raise the cap there or expect a visible
@@ -3323,23 +3334,19 @@ look as before. This also covers After ---, the Send/Save/Blocks chains and sess
 block writer buttons use the writer's own level, Read Aloud uses its rewrite setting (Same as Refine by default),
 and Refine & Blocks shows the higher level of its two calls. The warning never stops or delays a click.
 
-**Anthropic direct now requests `stream: true` internally**, including older Claude models. SSE is buffered in
-memory, **never streamed into the box or result clipboard**. Only a completed message with closed content blocks,
-final `stop_reason=end_turn`, cumulative usage, terminal `message_stop`, and clean stream end can replace input.
-The parser handles UTF-8 split boundaries, LF/CRLF/CR framing, multi-line data, comments/pings, and multiple indexed
-text blocks; thinking/signatures/citations are not transcription text. It merges usage by overwriting cumulative
-counters, not summing them, for the existing cost estimate. Unknown future event names are ignored; unsupported
-content/deltas, malformed known events, refusals/tools, stream errors, read failure, EOF without completion,
-max_tokens, empty output, or cancel/timeout leave the original intact. A started stream failure is not automatically
-retried or continued. HTTP pre-stream/network retry behavior remains as before. OpenRouter/DeepInfra remain JSON
-completion calls with their existing finish checks, not Anthropic SSE.
+**Each Claude Refine attempt uses the shared subscription call, not a browser stream.** The exact system and user strings, model,
+effort and output allowance go to `POST /api/note-writer`; the pane server runs the same admitted sealed writer session
+as ✍️ Claude writes it (U2-P5 / `Host.launch`, no unrowed `claude -p` child and no 300 s writer timeout), on the login selected for new work, and returns only a completed result's text, never
+a partial stream. Nothing reaches the box or the result clipboard until that complete answer arrives. There is
+**no browser Claude key, no API fallback and no second inference route**. Today's bounded network/HTTP retry
+wraps the subscription request unchanged; semantic failures and cancellation are not retried. An exhausted call
+reports its error with the original intact. OpenRouter/DeepInfra keep their existing finish checks and retry.
 
-Cancel / **+30s** remain active during stream reads. The existing two-minute deadline still applies; extend it for
-slow/long generations or a timeout will safely retain the original. Native limits can still be exhausted and the
-provider can still reject unsupported allowances. No automatic chunking, continuation or extra paid requests.
-Protocol references: [Anthropic streaming](https://docs.anthropic.com/en/api/messages-streaming), and the official
-`anthropics/anthropic-sdk-typescript` `src/core/streaming.ts`, `src/lib/MessageStream.ts`, and
-`src/resources/messages/messages.ts` (SSE events, block deltas, cumulative usage and terminal message_stop).
+Cancel remains active while the subscription call runs: Cancel aborts the request, and the server closes
+the writer session when the page's connection closes (no browser auto-abort deadline and no 300 s writer limit).
+A call stopped by Cancel, or by the CLI refusing an unsupported
+model or allowance, keeps the original. The subscription's own limits can still be exhausted. No automatic chunking,
+continuation or extra paid requests.
 
 Conversation context is whole by default (user/assistant prose only, no tools). Selection Refine sends the same
 chat history beside its separately bounded draft blocks. Explicit Budgeted history retains the UTF-8-safe
@@ -3726,19 +3733,19 @@ the read-only blocks in reading order: `<chat-history>` (the item's conversation
 AFTER THE NOTED ITEM** · **NOTE MODE** · the note before the selection · `<transcription>` · the note after the
 selection · the final fence (`opcRefineCore.noteContext`; fixed wrappers in `refine-defaults.js`, not editable parts);
 a session's note: `<chat-history>` (its whole conversation) · **NOTE MODE** · the note before · `<transcription>` · the note
-after · the fence, its one cache breakpoint at the end of the conversation exactly as the main Refine's.
+after · the fence.
 NOTE MODE, sent with every note, says the text is a note Dan writes for himself, not a message to another agent; the
 emoji line stays (his side channel), so does a formatting directive (one about formatting the note itself can only be
 meant for the cleanup, and it outranks the note heading guidance), and its heading guidance for notes (a topic heading when a note is long or its topic
 not clear at a glance, section headings rarely, none when formatting already does the job; best effort) takes the place
-of the lead-heading rule. The one-hour cache breakpoint sits at the end of the noted item, so a second Refine of the same
-note reads the history and the item from the cache. Then `callWithRetry` with the saved provider, model, key and thinking (the
-desktop editor's own settings when the page has them, `opcRefineSettings`). The pressed button reads **Cancel Refine**;
+of the lead-heading rule. Then `callWithRetry` with the saved provider, model and thinking (the desktop editor's own
+settings when the page has them, `opcRefineSettings`); Claude needs no browser key and goes through the subscription
+writer, while the routers keep their key; the same existing bounded retry wraps every route. The pressed button reads **Cancel Refine**;
 one **Undo** swaps with the preceding whole text in the same snapshot, including after reopening.
 If later words prevent application, the result is dropped and those words stay; there is no parked copy.
 Only explicit Finish runs the final structure pass. Nothing is saved until Save (or RA&S), and there is no Manager
-Send. With no key it says plainly that Refine is not set up and where the key goes (phone: Chat → Refine setup; desktop:
-the editor's ⚙ Refine settings).
+Send. On a router with no key it says plainly that Refine is not set up and where the key goes (phone: Chat → Refine
+setup; desktop: the editor's ⚙ Refine settings); Claude needs none.
 
 **✍️ Claude writes it** (`writeNote`, at the top of the window wherever the note has a subject Claude can read: a starred or
 retained item's note, from the conversation, the ★ list, the rounds list or its full view, and a session's note in Programs;
@@ -4138,8 +4145,8 @@ and read by ElevenLabs in a pop-over player.
   words/times or automatically regenerates. A failed refill cannot make the retained tail count as a completed reading.
   Deleted old MP3s are not retained on the server. Late obsolete loads cannot take playback or accumulate URLs;
   closing releases the remaining player URLs.
-- **The rewrite is Refine's call** (`refine-core.js`: provider, model, key, thinking, output cap, retry, Anthropic prompt
-  caching under its own cache key `read-aloud:<backend>:<conversation>`), with the one resolver's effective Refine
+- **The rewrite is Refine's call** (`refine-core.js`: provider, model, thinking and output cap; Claude through the
+  subscription writer with no key, the routers with their key, all with the existing bounded retry), with the one resolver's effective Refine
   settings (`opcRefineResolver` everywhere; the desktop conversation frame passes the editor's own `opcRefineSettings`,
   itself a delegate) and the same whole/budgeted history choice. **Context:** the
   conversation's prose **before** the clicked message (`GET /api/read-aloud/context`: Refine's own context readers with
@@ -4151,7 +4158,8 @@ and read by ElevenLabs in a pop-over player.
   characters first, then about 2,000, doubling up to 6,000, cut between Markdown blocks (never inside a fenced code
   block, a table or a list item; a heading or a line ending in a colon stays with what follows; an over-long unit is cut
   only between list items or at a sentence end; a short tail joins the pass before it). Each pass is one provider call:
-  the same chat history first (its cache breakpoint, so every later pass reads it from the cache), then **what was
+  the same chat history first (on an OpenRouter Claude model its one-hour breakpoint, so every later pass reads it
+  from the cache; a Claude subscription pass relies on the CLI's own caching), then **what was
   already spoken** (`<spoken-before>`: the earlier passes' rewrites), **the part to rewrite** (`<message>`) and **the rest
   of the message, raw** (`<message-after>`), the way Refine frames a selection with its draft before and after. This
   full frame stays unchanged for source messages up to 16,000 characters. Above that source length, every pass keeps
@@ -4160,14 +4168,14 @@ and read by ElevenLabs in a pop-over player.
   seam deduplication still uses the full prefix. These frame labels/tails never replace the complete saved words or
   Copy text. Each pass is saved the moment it lands and goes straight into the player's queue; the next pass is sent
   at once (not when the audio ends). A failure names the pass and keeps what was saved and plays.
-- **Prompt caching per provider** (measured 2026-10-26): **Anthropic direct** puts the one-hour breakpoints on the system
-  prompt and the history end, as Refine does; a later pass reads the whole history from the cache (36,595 of 39,051
-  input tokens on a 100 KB conversation) and writes nothing. **OpenRouter** caches a Claude model only at Anthropic's own
+- **Prompt caching per provider** (measured 2026-10-26): a **Claude subscription** pass relies on the CLI's own native
+  caching and records those cache counts with no dollar cost. **OpenRouter** caches a Claude model only at Anthropic's own
   breakpoints, which Refine's plain string prompt does not carry (0 cached tokens on a repeat); Read Aloud's calls
   (`routerCache` in `refine-core.js` `callOnce`) send the same one-hour breakpoints in content parts there, so a
   repeat read 10,459 of 10,828 tokens from the cache ($0.0038 instead of $0.0435). Refine's own OpenRouter call is
   unchanged. **DeepInfra** caches a repeated prefix by itself (GLM-5.2: 7,424 of 7,547 tokens on a repeat). Read Aloud
-  records the routers' cache counts with its cost; Refine's cost line shows none for routers, as before.
+  records the routers' cache counts with their cost and a subscription pass's counts without one; Refine's cost line
+  shows none for routers, as before.
 - **The prompt** has Refine's four-part structure and anti-injection order (`<chat-history>` · the `<message>` with its
   speaker · the final fence) and lives beside Refine's in `static/refine-defaults.js` (`READ_ALOUD_*`,
   `READ_ALOUD_PARTS`). Edit it in ⚙ Refine settings → 📜 Prompt, the four **Read aloud ·** parts; overrides are saved as
@@ -4210,8 +4218,8 @@ and read by ElevenLabs in a pop-over player.
   desktop in **⚙ Refine settings** under 📜 Prompt, and behind **⚙** in the pop-over. Rewrite/voice configuration is stored
   on the pane server, so phone and desktop share it; the server is read only when the section opens. **Rewrite model:** *Same as
   Refine* (the default), or a provider's model from Refine's model lists in this browser (or *Other … model id*), saved
-  in `~/.config/opencode-companion/read-aloud.json`; it uses that provider's Refine API key in this browser, while
-  history stays Refine's. **Rewrite thinking:** *Same as Refine* (the default), or one of Refine's own levels (low,
+  in `~/.config/opencode-companion/read-aloud.json`; a router model uses that provider's Refine API key in this browser,
+  while Claude needs none, and history stays Refine's. **Rewrite thinking:** *Same as Refine* (the default), or one of Refine's own levels (low,
   medium, high, xhigh, max), chosen independently of the model and saved in the same file; each provider receives it
   exactly as Refine sends that level, and the rewrite's time limit scales with it. **ElevenLabs API key:** paste to set or replace it; it is written to
   `elevenlabs.json` (mode 600) and only its last four characters come back; **Test** makes one subscription read (no
@@ -5144,16 +5152,24 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
 - **🏷 Tags in ★ Saved:** the same `item-tags.js` bar, chips, editor and partial bulk commands used by
   ★ Starred and Rounds, not another metadata channel. Each saved card's new **⋯ → 🏷 Tags**, or its coloured chips,
   tags that view immediately on desktop and phone; tagging never opens it or changes its frozen trail, note, versions
-  or ★. The bar's positive chips OR together; right-click a chip on desktop, or press and hold one on the phone,
-  then **− NOT** excludes any view carrying it, even while its editor is open. **Untagged** is another positive
-  alternative; **All** clears positive and NOT choices. Counts follow this saved list's text filter, before tag filtering.
+  or ★. View and the unified Rounds / Starred pane dynamically load one shared core, `static/tag-filter.js`, on desktop
+  and `/m`. Click chips for **OR**; right-click on desktop or press and hold on `/m` for **+ AND** beside **− NOT**.
+  An item must carry any OR tag (when selected), every AND tag, and no NOT tag. With no OR selection, AND and NOT
+  filter the whole list. AND has a solid green edge and **+ AND** prefix; NOT keeps its dashed red edge. Choose the
+  active menu option again to clear it, or click the chip normally to make it OR. **Untagged** is another OR alternative;
+  **All** clears every mode. NOT still excludes a view while its tag editor is open; AND requirements also stay in force.
+  Counts follow this saved list's text filter, before tag filtering.
   Views and turns share definitions: create, rename, recolour and delete here affect the same vocabulary elsewhere,
   and zero-count definitions remain visible in name order. The delete confirmation counts both kinds separately.
   **☑ Select** picks saved cards for the existing shown/picked bulk path and inverse Undo; unrelated tags survive
   concurrent device edits. Picks hidden by filters remain counted, and closing Saved forgets picks. The desktop card's
   top-right **🏷** opens the editor on click; hovering opens nothing. Close or Escape closes the editor alone.
-  On the phone use ⋯ or chips; card holds gain no new behavior. View's positive / NOT choices are remembered in
+  On the phone use ⋯ or chips; card holds gain no new behavior. View's OR / AND / NOT choices are remembered in
   `pane_view_tags_v1:<device>`, independent of the ★ list's `pane_stars_tags_v1`; reopening or reloading restores them.
+  Rounds keeps its `v2_rounds_tags` array. Existing plain ids, `!<id>` exclusions and each pane's Untagged token load
+  unchanged; new `+<id>` requirements remain browser preferences only, never saved-view descriptors or tag assignments.
+  The in-process Manager App asset handler serves that same file for `/tag-filter.js` and `/v2/tag-filter.js`, not a second copy.
+  Activation of the shared filter requires a guarded Manager App restart (`oc-manager-app.service`), then desktop and `/m` reloads.
   Recent roots are not tag-filtered. Assignments use `view:<root key>` in `app-marks/item-tags.json`, independently of
   `view-saved.json`, and survive Unstar, Undo, Save again and note/version edits. An unfiltered tag arrival patches
   only matching chips; an unchanged saved-card projection keeps its existing nodes and notes. No per-row request,
@@ -6462,10 +6478,10 @@ If every later write fails through acknowledged delivery, reload can restore old
 their send id, and a later explicit Send can duplicate them. No persistence gate or alternate store
 closes that accepted limitation.
 
-**Refine's key and model on the phone:** enter the provider, key and model in **Refine setup**; fields
+**Refine's key and model on the phone:** enter the provider, model and, for a router, the key in **Refine setup**; fields
     save when changed (there is no settings import, since 2026-11-26). With no saved choice the default is Anthropic `claude-opus-5-5`, medium
-    thinking, model-default output allowance — the same shared default as the desktop. A rejected key can be replaced there without
-    clearing other settings. Reading and Send already work before any of this.
+    thinking, model-default output allowance — the same shared default as the desktop, and Claude needs no key on either device. A rejected
+    router key can be replaced there without clearing other settings. Reading and Send already work before any of this.
 
 To switch off, use **Turn guarded remote access OFF** and the exact Serve-off command above.
 The remote switch covers the guarded APIs, not generic static files; it is not an all-path firewall.
@@ -6589,6 +6605,10 @@ suite uses real frames too, keeping its desktop half after the phone sequence ra
 commands, shared definitions and zero-count chips, OR / NOT and phone holds, catalogue-local preferences across reloads,
 chips and menus that never open a view, picked bulk tagging and concurrent partial Undo, Unstar / Undo, unchanged
   card and note nodes, desktop click-only tagging, phone geometry, external definition deletion, last-good and 404 behavior.
+`--suite tag-filter-and` checks the shared predicate's full three-tag truth table and the actual desktop and `/m`
+Rounds (both scopes) and View Saved controls: OR, AND and NOT alone and combined, AND-only selections, menu clearing,
+legacy stored selections, remembered AND choices, distinct chip states, viewport containment and no server writes.
+It uses the same headless browser runner and inert transports, not a physical iPhone or WebKit.
 `--suite view-tags-scale-3000` is opt-in real-frame evidence with 3,000 saved views and 10,000 unrelated tagged turns:
 with and without the module, first / unchanged paint, one changed assignment and filtering. Counts and exact node
 preservation are assertions; times are observations on this desktop, not native iPhone / WebKit latency thresholds.
@@ -7678,9 +7698,9 @@ Python tests mock OpenCode or use ephemeral loopback HTTP stub servers; no live 
 are involved. Node tests run offline VM/DOM doubles, not a live browser. Provider safety tests cover limit/incomplete/
 refusal/empty/missing statuses, cancellation, full-original retention with denied clipboard and quota failures,
 multi-block/normal output, model-specific budgets/explicit overrides, recovery restore/eviction, and Send
-text/target/queue/thinking regressions. Anthropic stream fixtures cover output beyond both former caps (70,000 mock
-output tokens / over 420K characters), split Unicode/SSE framing, errors/EOF/malformed streams, cumulative usage,
-terminal completion, cancellation/pending reads/+30s, and no partial input or result-clipboard replacement.
+text/target/queue/thinking regressions. Subscription-route tests cover the exact `/api/note-writer` body with
+its optional output allowance, the existing bounded network/HTTP retry without an API fallback, no browser key,
+and completion-only text with no partial input or result-clipboard replacement.
 The extension's `tests/watcher.html` checks the installed-version selector structure in isolated headless Chrome.
 
 Selection-context regressions: `tests/refine-context.test.cjs` covers all three providers, real OpenCode/native

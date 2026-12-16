@@ -1,7 +1,8 @@
 // The grand total under the Refine tab (refine_total_cost, shown in #cost-info) counts every billed Refine on the desktop:
 // the main box's through showCost, the Reply view's and the note windows' through note-editor.js spent onto app.js
-// opcRefineTotal (a session note's window in the sessions frame reaches it as its parent's; the phone keeps none). Also the
-// windows' shared Refine key. Offline VMs; the actual pages run the same in note-editor.html, reply.html and reply-desktop.html.
+// opcRefineTotal (a session note's window in the sessions frame reaches it as its parent's; the phone keeps none). A
+// Claude Max subscription Refine reports no API charge, so it adds nothing. Also the windows' shared Refine key. Offline
+// VMs; the actual pages run the same in note-editor.html, reply.html and reply-desktop.html.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');

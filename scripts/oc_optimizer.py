@@ -880,7 +880,10 @@ def compose_prompt(
                 "second path to a fact, no inferred, guessed or pieced-together state, no brittle heuristics (timeouts, "
                 "scans, leftovers, events that must arrive), no unnecessary non-first-class rows or data types. Nor clear "
                 "a delta that cuts a feature to reach that bar: \"Don't remove features. Instead, ask whether or not the "
-                "feature can be supported or not.\" (Dan; manual §6). The program's SkyView (the `SkyView:` line below), "
+                "feature can be supported or not.\" (Dan; manual §6). "
+                "And never hold clearance for an edge case Dan would not care about (never happened in the records, tiny, or only he could cause by hand): "
+                "the simple behavior stands with one line under Tolerated (Dan: \"Veto the vetoes. If they're addressing unnecessary, irrelevant edge cases that I don't care a whit about, just say no.\"; manual §6). "
+                "The program's SkyView (the `SkyView:` line below), "
                 "read in full first, says what correct architecture means for this program."
             ),
             "",

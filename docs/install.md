@@ -240,7 +240,8 @@ runbooks; [ap:813C0E] is the fuller operational check after setup.
       `oc export timer --install` writes `oc-export.{service,timer}` **off**
       (enabled by `oc export timer --on` on Dan's word).
     - `oc mem timers --install` writes `oc-mem-ingest.{service,timer}` and
-      `oc-mem-claims.{service,timer}` without enabling them. Verify
+      `oc-mem-claims.{service,timer}` (hourly at :30 UTC; one finished run a
+      claims day, from 12:30 UTC) without enabling them. Verify
       `config/memory.json` and `~/.config/opencode-companion/memory.json`, run
       the first `oc mem ingest`, then enable with `oc mem timers --on` (`--off`
       stops both; see [Manager memory](memory.md#the-two-timers)).

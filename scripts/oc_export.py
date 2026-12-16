@@ -2306,7 +2306,7 @@ async def with_source(repo: Repo, settings: Settings, body, *, store=None, room=
 #   id=oc-export@cmd_run,
 #   slice_labels=opc-export,
 #   kind=ast,
-#   comment=The timer's entry (oc-export.service): takes run.lock non-blocking (skips on Busy), drains pending foreground memory requests, runs tick() or due sweep() over exportable_units(), publishes the read-only E: clone when configured, sends act-2 failure notice on error, writes status.json loudly (raising on write failure so ExecStopPost fires), releases run.lock, and runs synchronous idle-priority git gc after sweep outside both locks.,
+#   comment=The timer's entry (oc-export.service): takes run.lock non-blocking (skips on Busy), drains pending foreground memory requests, runs tick() or due sweep() over exportable_units(), publishes the read-only E: clone when configured, sends act-2 failure notice on error, writes status.json loudly (raising on write failure so ExecStopPost fires), releases run.lock, and runs synchronous idle-priority git gc after sweep outside both locks (--auto for the writable repo and plain gc for the configured view clone).,
 # ]
 def cmd_run(args, *, settings_file: Path | None = None, status_file: Path | None = None,
             store=None, room=None, memory_state_dir: Path | None = None,
@@ -2371,6 +2371,11 @@ def cmd_run(args, *, settings_file: Path | None = None, status_file: Path | None
                 repo.housekeeping()
             except Exception as error:  # noqa: BLE001
                 print(f"housekeeping: {error}", file=sys.stderr)
+            if settings.view_repository is not None:
+                try:
+                    Repo(settings.view_repository).housekeeping(auto=False)
+                except Exception as error:  # noqa: BLE001
+                    print(f"view housekeeping: {error}", file=sys.stderr)
 
 
 def cmd_now(args, *, settings_file: Path | None = None, store=None, room=None,

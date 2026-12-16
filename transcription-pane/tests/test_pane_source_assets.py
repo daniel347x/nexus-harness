@@ -180,6 +180,30 @@ def test_companion_and_nexus_commit_assets_200(tmp_path: Path) -> None:
         httpd.server_close()
 
 
+def test_pinned_v2_asset_comes_from_requested_snapshot(tmp_path: Path) -> None:
+    """The V2 asset is the requested commit's manager-v2/static file, not a pane static file."""
+    expected = b"/* snapshot-owned V2 stylesheet */\n.v2-mount{color:#123456}\n"
+    harness = build_published_source_harness(
+        tmp_path,
+        extra_companion_files={"manager-v2/static/v2-widgets.css": expected},
+    )
+    store = published_source.SourceStore(
+        {"opencode-companion": harness.primary, "workflowy-nexus-mcp-tools": harness.nexus_primary},
+        root=harness.runtime_root,
+    )
+    companion = store.materialize("opencode-companion", harness.initial_commit)
+    nexus = store.materialize("workflowy-nexus-mcp-tools", harness.initial_nexus_commit)
+    httpd, port = _start_server(store, companion.to_dict(), nexus.to_dict())
+    try:
+        status, _headers, body = _http_req(
+            port, "GET", f"/src/companion/{companion.commit}/v2/v2-widgets.css",
+        )
+        assert (status, body) == (200, expected)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_retained_prior_commit_lazy_worklet_and_katex_fonts_served_immutably(tmp_path: Path) -> None:
     """Server pinned to C2/N2 still serves retained materialized C1 worklet and N1 KaTeX fonts (never 409, never mixing C2/N2)."""
     _harness, store, c1, c2, n1, n2 = _build_pane_snapshots(tmp_path)
