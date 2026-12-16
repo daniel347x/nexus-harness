@@ -177,11 +177,15 @@ def test_windows_watchdog_task_limit_is_its_literal_and_basis():
     assert not re.search(r"-ExecutionTimeLimit\s*\(New-TimeSpan\s*-(?:Seconds\s+[1-9]|Minutes|Hours)", tripwire_ps1)
 
 
-def _enclosing_func_name(tree: ast.AST, target_node: ast.AST) -> str | None:
+def _build_parent_map(tree: ast.AST) -> dict[ast.AST, ast.AST]:
     parents: dict[ast.AST, ast.AST] = {}
     for parent in ast.walk(tree):
         for child in ast.iter_child_nodes(parent):
             parents[child] = parent
+    return parents
+
+
+def _enclosing_func_name(parents: dict[ast.AST, ast.AST], target_node: ast.AST) -> str | None:
     cur: ast.AST | None = target_node
     while cur is not None:
         if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -223,10 +227,11 @@ def test_no_limit_outside_listed_units():
     ):
         path = REPO_ROOT / rel
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        parents = _build_parent_map(tree)
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
-            fn_name = _enclosing_func_name(tree, node)
+            fn_name = _enclosing_func_name(parents, node)
             # Check time.sleep(...)
             if (
                 isinstance(node.func, ast.Attribute)

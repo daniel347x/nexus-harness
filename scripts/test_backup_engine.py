@@ -1488,8 +1488,7 @@ def test_walk_tree_and_git_overlay_never_fabricate_empty_symlink_on_readlink_err
 
     cat, *_ = _make_engine_fixture(tmp_path / "git-fixture")
     ws = tmp_path / "ws"
-    (ws / "git").mkdir(parents=True)
-    shutil.copy2(repo / ".git" / "index", ws / "git" / "index")
+    shutil.copytree(repo / ".git", ws / "git")
     with pytest.raises(vault.SnapshotError, match="cannot read symlink target"):
         engine._git_worktree_changes(cat, {}, repo, repo, ".", ws, [repo], [], {}, 0)
 
@@ -1509,7 +1508,9 @@ def test_inspect_dir_hints_discloses_unreadable_subdirs_and_witness_errors(tmp_p
 
     real_scandir = os.scandir
     real_capture_witness = engine.capture_witness
+    real_check_live_holders = engine.check_live_holders
     mystery_witness = real_capture_witness(str(mystery))
+    mystery_holders = real_check_live_holders(str(mystery))
 
     def fake_scandir(path):
         if Path(path) == bad_sub:
@@ -1523,8 +1524,14 @@ def test_inspect_dir_hints_discloses_unreadable_subdirs_and_witness_errors(tmp_p
             raise decisions.GuardError("witness unreadable for test")
         return real_capture_witness(path)
 
+    def fake_check_live_holders(path):
+        if Path(path) == mystery:
+            return mystery_holders
+        return real_check_live_holders(path)
+
     monkeypatch.setattr(os, "scandir", fake_scandir)
     monkeypatch.setattr(engine, "capture_witness", fake_capture_witness)
+    monkeypatch.setattr(engine, "check_live_holders", fake_check_live_holders)
 
     dir_count, _journals, sample_children, unreadable_errors = engine._inspect_dir_hints(str(mystery))
     assert dir_count >= 1
