@@ -8,10 +8,12 @@ import time
 import pytest
 
 from engine.login import fillers as login_fillers
+from engine.operations.schema import ensure as ensure_operations
 from engine.room import Room
 from engine.state import StateRefused
 from engine.state.schema import ensure as ensure_state
 from engine.store import Store
+import oc_standing
 import seat_roles
 
 
@@ -100,4 +102,48 @@ def test_wo6_relay_roles_registered_and_capped_in_fillers_and_room(tmp_path: Pat
                 config_path=cfg_path,
             )
         assert exc_info.value.code == "login_not_admitted"
+    store.close()
+
+
+def test_wo15_standing_list_all_program_waits_multipage() -> None:
+    """WO-15 (standing hunk): oc_standing._list_all_program_waits pages >200 rows via has_more/next_cursor and fails loudly on missing cursor."""
+    store = Store.memory()
+    ensure_state(store)
+    ensure_operations(store)
+    now = time.time()
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO sessions("
+            "id, engine, role, seat, seat_number, holds_seat, covered_seq, close_on_done, generation, started_at"
+            ") VALUES ('cc-primary', 'claude', 'manager', 'role:primary', 421, 1, 0, 0, 1, ?)",
+            (now,),
+        )
+        for idx in range(205):
+            prog = f"[ap:S{idx:05d}]"
+            tx.execute(
+                "INSERT INTO programs(id, kind, title, started_at, started_by, excluded_families, lifecycle) "
+                "VALUES (?, 'full', ?, ?, 'cc-primary', '[]', 'open')",
+                (prog, f"Standing Program {idx}", now - 500 + idx),
+            )
+    with store.write("operations") as tx:
+        for idx in range(205):
+            prog = f"[ap:S{idx:05d}]"
+            tx.execute(
+                "INSERT INTO program_waits(program, waited_on_at, waited_on_by) VALUES (?, ?, 'cc-primary')",
+                (prog, now - 300 + idx),
+            )
+
+    room = Room.over(store)
+    rows = oc_standing._list_all_program_waits(room)
+    assert len(rows) == 205
+    assert rows[0]["program"] == "[ap:S00000]"
+    assert rows[-1]["program"] == "[ap:S00204]"
+
+    class _BrokenRoom:
+        def program_waits(self, **_kwargs):
+            return {"ok": True, "items": [{"program": "[ap:S00000]"}], "has_more": True, "next_cursor": None}
+
+    with pytest.raises(oc_standing.StandingError, match="has_more without next_cursor") as exc_info:
+        oc_standing._list_all_program_waits(_BrokenRoom())  # type: ignore[arg-type]
+    assert exc_info.value.code == "room_error"
     store.close()

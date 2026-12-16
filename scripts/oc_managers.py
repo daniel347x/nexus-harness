@@ -8,8 +8,8 @@ Every section is one authoritative owner's read:
   - Standing seats (primary, inbox, desk, allocator): Room.seat, Room.session, Room.deadline,
     Room.standing_stand_down (N-1), Room.seat_latest_number.
   - Dan waits on: keyset-paged Room.program_waits formatted by oc_standing.waits_line (N-2).
-  - Sub-sessions: Room.open_sessions(parent=primary, role="manager_fork") + Room.deadline,
-    surfacing closed sub-sessions honestly as not known until C0 lands its indexed Room reader.
+  - Sub-sessions: keyset-paged Room.sessions_by_parent(primary, role="manager_fork") + Room.deadline,
+    returning both open and closed manager_fork children of role:primary.
   - You may steer: Unit 4's sole predicate oc_steer.manager_admission(room, caller_id, target)
     called directly once per listed Manager target (S1 self-send admitted; zero local rule).
   - Open: Room.open_sessions grouped by (role, engine) with `oc.sh seat close <id>`.
@@ -18,7 +18,7 @@ Every section is one authoritative owner's read:
   - Archive: oc_archive_daily.systemd_status() + newest daily-*.json in oc_archive_daily.report_dir().
   - Sign-in: Room.login_selection() + claude_headless.accounts live auth_status / validate_engine_auth
     (zero Mail read).
-  - Jobs: live `systemctl show` on the 12 Unit 8 Linux units and `schtasks.exe /Query /TN <task> /V /FO CSV`
+  - Jobs: live `systemctl show` on the 11 Unit 8 Linux units and `schtasks.exe /Query /TN <task> /V /FO CSV`
     on the 2 Windows tasks (display only, zero unapproved time limits).
 
 Strictly read-only (Store.reader): zero writes, zero Workflowy scraping, zero swallowed errors.
@@ -66,7 +66,6 @@ UNIT8_LINUX_UNITS: tuple[str, ...] = (
     "oc-boom",
     "oc-standing-recover",
     "oc-check-in",
-    "oc-context-line",
     "oc-memory-cap-watch",
     "oc-tripwire",
     "wsl-backup-15m",
@@ -98,10 +97,6 @@ WINDOWS_TASKS: tuple[str, ...] = (
 _WINDOWS_TIME_LIMIT_COLUMNS: tuple[str, ...] = (
     "Stop Task If Runs X Hours and X Mins",
     "Execution Time Limit",
-)
-
-_CLOSED_SUBSESSIONS_NOTE = (
-    "closed sub-sessions: not known (pending C0 indexed open+closed parent/role Room reader & D4-24 (b))"
 )
 
 _READ_ERRORS: tuple[type[BaseException], ...] = (
@@ -463,11 +458,11 @@ def read_dan_waits(room: Room) -> dict[str, Any]:
                 return {"ok": False, "items": [], "error": reason, "line": f"Dan waits on: {reason}"}
             page_items = ans.get("items") or []
             items.extend(dict(r) for r in page_items if isinstance(r, Mapping))
-            if not ans.get("more"):
+            if not ans.get("has_more"):
                 break
-            next_cursor = ans.get("cursor")
+            next_cursor = ans.get("next_cursor")
             if not next_cursor:
-                reason = "not known (room_error: Room.program_waits signalled more without cursor)"
+                reason = "not known (room_error: Room.program_waits signalled has_more without next_cursor)"
                 return {"ok": False, "items": [], "error": reason, "line": f"Dan waits on: {reason}"}
             cursor = str(next_cursor)
         line = oc_standing.waits_line(items)
@@ -483,7 +478,7 @@ def read_dan_waits(room: Room) -> dict[str, Any]:
 #   id=oc-managers@read_sub_sessions,
 #   slice_labels=opc-manager,
 #   kind=ast,
-#   comment=Read role:primary's open manager_fork rows via indexed Room.open_sessions(parent=primary_id, role='manager_fork') plus Room.deadline per row, honestly surfacing closed sub-sessions as not known pending C0's indexed open+closed Room reader (accepting injectable sub_sessions_fn for tests and future C0 wiring; zero SQL scan or Workflowy scrape).,
+#   comment=Read role:primary's open and closed manager_fork rows by paging indexed Room.sessions_by_parent(primary_id, role='manager_fork') to exhaustion via has_more/next_cursor plus Room.deadline per row (accepting injectable sub_sessions_fn for tests; zero SQL scan or Workflowy scrape).,
 # ]
 def read_sub_sessions(
     room: Room,
@@ -493,7 +488,7 @@ def read_sub_sessions(
     live: bool = True,
     sub_sessions_fn: Callable[[Room, str], Any] | None = None,
 ) -> dict[str, Any]:
-    """Read sub-sessions/forks of the primary Manager without raw SQL scans or Workflowy scraping."""
+    """Read open and closed sub-sessions/forks of the primary Manager without raw SQL scans or Workflowy scraping."""
     if primary_id is None:
         if primary_error is not None:
             return {
@@ -505,7 +500,6 @@ def read_sub_sessions(
         return {"ok": True, "items": [], "closed_note": None, "error": None}
 
     raw_rows: list[Mapping[str, Any]]
-    closed_note: str | None
     try:
         if sub_sessions_fn is not None:
             supplied = sub_sessions_fn(room, primary_id)
@@ -518,14 +512,28 @@ def read_sub_sessions(
                 raw_rows = [dict(r) for r in supplied if isinstance(r, Mapping)]
             else:
                 raise TypeError(f"sub_sessions_fn returned {type(supplied).__name__}")
-            closed_note = None
         else:
-            ans = room.open_sessions(parent=primary_id, role="manager_fork", live=live)
-            if not isinstance(ans, Mapping) or ans.get("ok") is not True:
-                reason = _format_room_error(ans, label="Room.open_sessions(parent, role='manager_fork')")
-                return {"ok": False, "items": [], "closed_note": None, "error": reason}
-            raw_rows = [dict(r) for r in (ans.get("items") or []) if isinstance(r, Mapping)]
-            closed_note = _CLOSED_SUBSESSIONS_NOTE
+            raw_rows = []
+            cursor: str | None = None
+            while True:
+                ans = room.sessions_by_parent(
+                    primary_id,
+                    role="manager_fork",
+                    limit=200,
+                    cursor=cursor,
+                    live=live,
+                )
+                if not isinstance(ans, Mapping) or ans.get("ok") is not True:
+                    reason = _format_room_error(ans, label="Room.sessions_by_parent")
+                    return {"ok": False, "items": [], "closed_note": None, "error": reason}
+                raw_rows.extend(dict(r) for r in (ans.get("items") or []) if isinstance(r, Mapping))
+                if not ans.get("has_more"):
+                    break
+                next_cursor = ans.get("next_cursor")
+                if not next_cursor:
+                    reason = "not known (room_error: Room.sessions_by_parent signalled has_more without next_cursor)"
+                    return {"ok": False, "items": [], "closed_note": None, "error": reason}
+                cursor = str(next_cursor)
 
         projected: list[dict[str, Any]] = []
         for row in raw_rows:
@@ -553,7 +561,7 @@ def read_sub_sessions(
     except _READ_ERRORS as exc:
         return {"ok": False, "items": [], "closed_note": None, "error": _format_exc(exc)}
 
-    return {"ok": True, "items": projected, "closed_note": closed_note, "error": None}
+    return {"ok": True, "items": projected, "closed_note": None, "error": None}
 
 
 # @beacon[
@@ -1169,10 +1177,10 @@ def render(view: Mapping[str, Any]) -> str:
         lines.append(f"Sub-sessions: {subs.get('error') or 'not known'}")
     else:
         sub_items = subs.get("items") or []
-        if not sub_items and not subs.get("closed_note"):
+        if not sub_items:
             lines.append("Sub-sessions: none")
         else:
-            lines.append("Sub-sessions:" if sub_items else "Sub-sessions: none open")
+            lines.append("Sub-sessions:")
             for row in sub_items:
                 lbl = row["label"] if row.get("label") is not None else "not known"
                 sock = row["socket"] if row.get("socket") is not None else "not recorded"
@@ -1187,8 +1195,6 @@ def render(view: Mapping[str, Any]) -> str:
                     f"  {row['id']} · label={lbl} · socket={sock} · "
                     f"process={row.get('process') or 'not known'} · deadline={dl_text}{closed_part}"
                 )
-            if subs.get("closed_note"):
-                lines.append(f"  {subs['closed_note']}")
 
     steer = view["you_may_steer"]
     if steer.get("error"):

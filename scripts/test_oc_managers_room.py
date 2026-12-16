@@ -622,23 +622,27 @@ def test_sub_sessions_from_forks_read(monkeypatch: pytest.MonkeyPatch, tmp_path:
     room = Room(store)
     subs = oc_managers.read_sub_sessions(room, "cc-primary", live=True)
     assert subs["ok"] is True
-    assert [r["id"] for r in subs["items"]] == ["cc-fork-a", "cc-fork-b"]
+    assert subs["closed_note"] is None
+    assert [r["id"] for r in subs["items"]] == ["cc-fork-a", "cc-fork-b", "cc-fork-closed"]
     assert subs["items"][0]["label"] == "417-a"
     assert subs["items"][0]["socket"] == "[ap:FKA111]"
     assert subs["items"][0]["process"] == "alive"
     assert subs["items"][0]["deadline"]["passed"] is False
+    assert subs["items"][0]["close_requested_at"] is None
     assert subs["items"][1]["label"] is None
     assert subs["items"][1]["socket"] is None
     assert subs["items"][1]["process"] == "gone"
     assert subs["items"][1]["deadline"]["passed"] is True
-    assert subs["closed_note"] is not None
-    assert "closed sub-sessions: not known (pending C0" in subs["closed_note"]
+    assert subs["items"][1]["close_requested_at"] is None
+    assert subs["items"][2]["label"] == "417-c"
+    assert subs["items"][2]["socket"] == "[ap:FKC333]"
+    assert subs["items"][2]["close_requested_at"] == _NOW - 600
 
+    # Use real oc_steer.manager_admission so closed forks flow into You may steer with refusal reason.
     view = oc_managers.collect_view(
         room=room,
         env={"CC_CONTEXT_EXECUTION_ID": "cc-primary"},
         live=True,
-        admission_fn=_allow_admission,
         wfsize_fn=lambda: {"line": "Workflowy: ok"},
         census_fn=lambda: {"line": "Stores: ok", "lines": [], "items": []},
         archive_dir=tmp_path,
@@ -647,25 +651,50 @@ def test_sub_sessions_from_forks_read(monkeypatch: pytest.MonkeyPatch, tmp_path:
         auth_runner=_ok_auth_runner,
         jobs_runner=_ok_jobs_runner,
     )
+    assert "cc-fork-closed" in view["you_may_steer"]["targets"]
+    steer_by_target = {item["target"]: item for item in view["you_may_steer"]["items"]}
+    assert steer_by_target["cc-fork-closed"]["status"] == "refused"
+    assert steer_by_target["cc-fork-closed"]["code"] == "target_closed"
+
     rendered = oc_managers.render(view)
     assert "cc-fork-a · label=417-a · socket=[ap:FKA111] · process=alive · deadline=live" in rendered
     assert "cc-fork-b · label=not known · socket=not recorded · process=gone · deadline=passed" in rendered
+    assert "cc-fork-closed · label=417-c · socket=[ap:FKC333] · process=not known · deadline=not recorded · closed at " in rendered
+    assert "cc-fork-closed: refused (target_closed" in rendered
     assert "cc-worker" not in rendered.split("Open (")[0]
-    assert "closed sub-sessions: not known (pending C0" in rendered
+    assert "closed sub-sessions: not known (pending C0" not in rendered
 
-    # When future C0 reader / injected sub_sessions_fn supplies open+closed rows, closed rows render `closed at <T>`.
-    def _c0_open_and_closed(_room: Room, _primary: str) -> list[dict[str, Any]]:
-        return [
-            {"id": "cc-fork-a", "role": "manager_fork", "engine": "claude", "label": "417-a", "socket": "[ap:FKA111]", "parent": "cc-primary", "process": "alive", "close_requested_at": None},
-            {"id": "cc-fork-closed", "role": "manager_fork", "engine": "claude", "label": "417-c", "socket": "[ap:FKC333]", "parent": "cc-primary", "process": "gone", "close_requested_at": _NOW - 600},
-        ]
+    # Multi-page exhaustion through real Room.sessions_by_parent (>200 forks, open + closed).
+    paged_store = _make_store()
+    _seed_session(paged_store, "cc-primary", engine="claude", role="manager", seat="role:primary", seat_number=418, holds_seat=1)
+    for idx in range(205):
+        _seed_session(
+            paged_store,
+            f"cc-fork-{idx:04d}",
+            engine="claude",
+            role="manager_fork",
+            parent="cc-primary",
+            label=f"418-{idx:04d}",
+            close_requested_at=(_NOW - idx) if idx % 2 == 1 else None,
+            close_requested_by="cc-primary" if idx % 2 == 1 else None,
+        )
+    paged_room = Room(paged_store)
+    paged_subs = oc_managers.read_sub_sessions(paged_room, "cc-primary", live=False)
+    assert paged_subs["ok"] is True
+    assert len(paged_subs["items"]) == 205
+    assert paged_subs["items"][0]["id"] == "cc-fork-0000"
+    assert paged_subs["items"][-1]["id"] == "cc-fork-0204"
+    assert sum(1 for r in paged_subs["items"] if r["close_requested_at"] is not None) == 102
 
-    subs_c0 = oc_managers.read_sub_sessions(room, "cc-primary", sub_sessions_fn=_c0_open_and_closed)
-    assert subs_c0["closed_note"] is None
-    assert [r["id"] for r in subs_c0["items"]] == ["cc-fork-a", "cc-fork-closed"]
-    rendered_c0 = oc_managers.render({**view, "sub_sessions": subs_c0})
-    assert "cc-fork-closed · label=417-c · socket=[ap:FKC333] · process=gone · deadline=not recorded · closed at " in rendered_c0
-    assert "closed sub-sessions: not known (pending C0" not in rendered_c0
+    # Loud failure if Room.sessions_by_parent signals has_more without next_cursor.
+    monkeypatch.setattr(
+        paged_room,
+        "sessions_by_parent",
+        lambda *_a, **_kw: {"ok": True, "items": [{"id": "cc-fork-0000"}], "has_more": True, "next_cursor": None},
+    )
+    bad_subs = oc_managers.read_sub_sessions(paged_room, "cc-primary", live=False)
+    assert bad_subs["ok"] is False
+    assert "has_more without next_cursor" in (bad_subs["error"] or "")
 
 
 # ------------------------------------------------------------------ Locked test 5
@@ -834,15 +863,16 @@ def test_jobs_line_reads_windows_tasks_and_stop_deadlines() -> None:
         raise AssertionError(f"unexpected command {cmd!r}")
 
     jobs = oc_managers.read_jobs(runner=_runner)
-    assert len(jobs["linux"]) == 12
+    assert len(jobs["linux"]) == 11
     assert [u["unit"] for u in jobs["linux"]] == list(oc_managers.UNIT8_LINUX_UNITS)
+    assert "oc-context-line" not in [u["unit"] for u in jobs["linux"]]
     assert [t["task"] for t in jobs["windows"]] == ["oc-tripwire-e", "wsl-backup-watchdog"]
     assert jobs["ok"] is False  # oc-tripwire failed
 
     expected_props = ",".join(oc_managers.SYSTEMD_JOB_PROPERTIES)
     linux_cmds = [c for c in seen_cmds if c[0] == "systemctl"]
     win_cmds = [c for c in seen_cmds if c[0] == "schtasks.exe"]
-    assert len(linux_cmds) == 12
+    assert len(linux_cmds) == 11
     assert all(c[:5] == ["systemctl", "show", "-p", expected_props, "--no-pager"] for c in linux_cmds)
     assert win_cmds == [
         ["schtasks.exe", "/Query", "/TN", "oc-tripwire-e", "/V", "/FO", "CSV"],
@@ -917,6 +947,42 @@ def test_dan_waits_and_standing_stand_down(monkeypatch: pytest.MonkeyPatch) -> N
     seats_err = oc_managers.read_standing_seats(room, live=False)
     assert seats_err["desk"]["stood_down"] is False
     assert "not known (" in (seats_err["desk"]["stand_down_error"] or "")
+
+
+def test_read_dan_waits_multipage_has_more_and_missing_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WO-15 (managers hunk): read_dan_waits pages >200 program_waits rows via has_more/next_cursor and fails loudly on missing cursor."""
+    store = _make_store()
+    _seed_session(store, "cc-primary", engine="claude", role="manager", seat="role:primary", seat_number=421, holds_seat=1)
+    with store.write("state") as tx:
+        for idx in range(205):
+            prog = f"[ap:P{idx:05d}]"
+            tx.execute(
+                "INSERT INTO programs(id, kind, title, started_at, started_by, excluded_families, lifecycle) "
+                "VALUES (?, 'full', ?, ?, 'cc-primary', '[]', 'open')",
+                (prog, f"Program {idx}", _NOW - 500 + idx),
+            )
+    with store.write("operations") as tx:
+        for idx in range(205):
+            prog = f"[ap:P{idx:05d}]"
+            tx.execute(
+                "INSERT INTO program_waits(program, waited_on_at, waited_on_by) VALUES (?, ?, 'cc-primary')",
+                (prog, _NOW - 300 + idx),
+            )
+    room = Room(store)
+    waits = oc_managers.read_dan_waits(room)
+    assert waits["ok"] is True
+    assert len(waits["items"]) == 205
+    assert waits["items"][0]["program"] == "[ap:P00000]"
+    assert waits["items"][-1]["program"] == "[ap:P00204]"
+
+    monkeypatch.setattr(
+        room,
+        "program_waits",
+        lambda **_kw: {"ok": True, "items": [{"program": "[ap:P00000]"}], "has_more": True, "next_cursor": None},
+    )
+    bad = oc_managers.read_dan_waits(room)
+    assert bad["ok"] is False
+    assert "has_more without next_cursor" in (bad["error"] or "")
 
 
 def test_workflowy_stores_and_archive_reads(tmp_path: Path) -> None:
