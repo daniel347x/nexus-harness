@@ -997,10 +997,10 @@ def _reclaim_folder(offer_dir: Path | None) -> None:
 #   id=engine-seats-batch@_host_receipt,
 #   slice_labels=opc-desk-delivery,
 #   kind=ast,
-#   comment=Reconcile the claimed Desk offer by its exact Claude or OpenCode input receipt; pending or delivered native evidence accepts the offer while only positive absence permits withdrawal and read failures remain errors.,
+#   comment=Reconcile the claimed Desk offer by its exact Claude OpenCode or Antigravity input receipt through the existing native readers; pending delivered or consumed evidence accepts the offer while only positive absence permits withdrawal and read failures remain errors.,
 # ]
 def _host_receipt(session: str | None, first_input_uuid: str | None) -> str:
-    """Read the exact native input receipt on Claude or OpenCode; unread is never positive absence."""
+    """Read the exact input receipt through its existing backend owner; unread is never positive absence."""
     if not session or not first_input_uuid:
         return "absent"
     try:
@@ -1008,11 +1008,16 @@ def _host_receipt(session: str | None, first_input_uuid: str | None) -> str:
             from oc_client import prompt_evidence
             state, _ = prompt_evidence(session, first_input_uuid)
             return "accepted" if state in ("pending", "delivered") else "absent" if state == "missing" else "error"
-        import oc_claude
-        from oc_backend import SeatError
-        from claude_headless.errors import EXECUTION_NOT_FOUND
-        host = oc_claude.connect(require_seats=False, wait=False)
-        receipt = host.call("receipt", execution_id=session, message_uuid=first_input_uuid, wait=False)
+        if session.startswith("agy-"):
+            import oc_agy
+            host = oc_agy.connect(wait=False)
+            receipt = oc_agy.call(host, "receipt", execution_id=session, message_uuid=first_input_uuid)
+        else:
+            import oc_claude
+            from oc_backend import SeatError
+            from claude_headless.errors import EXECUTION_NOT_FOUND
+            host = oc_claude.connect(require_seats=False, wait=False)
+            receipt = host.call("receipt", execution_id=session, message_uuid=first_input_uuid, wait=False)
     except Exception as error:  # noqa: BLE001
         try:
             from oc_backend import SeatError
@@ -1026,7 +1031,7 @@ def _host_receipt(session: str | None, first_input_uuid: str | None) -> str:
         return "absent"
     if isinstance(receipt, dict):
         if (receipt.get("withheld") or receipt.get("status") in ("withheld", "cancelled")) and not any(
-                receipt.get(k) for k in ("acknowledged", "delivered", "started", "completed")):
+                receipt.get(k) for k in ("acknowledged", "delivered", "started", "completed", "consumed")):
             return "absent"
         return "accepted"
     return "error"
