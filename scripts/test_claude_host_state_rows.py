@@ -634,36 +634,32 @@ def test_neon_scoped_spawn_no_busctl_timeout_job_removed_and_static_slice(tmp_pa
             os.close(fd)
 
 
-@pytest.mark.parametrize("wait_fails", [False, True], ids=["reaped", "wait-error"])
-def test_job_removed_monitor_reap_has_no_deadline_or_error_swallow(tmp_path, wait_fails):
+@pytest.mark.parametrize("close_fails", [False, True], ids=["closed", "close-error"])
+def test_job_removed_monitor_reap_has_no_deadline_or_error_swallow(close_fails):
     job_path = "/org/freedesktop/systemd1/job/4242"
-    signal_path = tmp_path / "job-removed.jsonl"
-    signal_path.write_text(
-        json.dumps({"payload": {"data": [4242, job_path, "test.scope", "done"]}}) + "\n",
-        encoding="utf-8",
-    )
-    events = []
-    wait_error = OSError("monitor wait failed")
+    events: list[str] = []
+    close_error = OSError("subscriber close failed")
 
-    def wait():
-        events.append("wait")
-        if wait_fails:
-            raise wait_error
-        return 0
+    class _FakeSubscriber:
+        def subscribe(self) -> None:
+            events.append("subscribe")
 
-    with signal_path.open(encoding="utf-8") as output:
-        monitor = types.SimpleNamespace(
-            stdout=output,
-            terminate=lambda: events.append("terminate"),
-            wait=wait,
-        )
-        if wait_fails:
-            with pytest.raises(OSError, match="monitor wait failed") as caught:
-                antigravity.wait_job_removed(job_path, monitor_popen=lambda *a, **kw: monitor)
-            assert caught.value is wait_error
-        else:
-            assert antigravity.wait_job_removed(job_path, monitor_popen=lambda *a, **kw: monitor) == "done"
-    assert events == ["terminate", "wait"]
+        def wait_for_job(self, path: str) -> str:
+            events.append(f"wait:{path}")
+            return "done"
+
+        def close(self) -> None:
+            events.append("close")
+            if close_fails:
+                raise close_error
+
+    if close_fails:
+        with pytest.raises(OSError, match="subscriber close failed") as caught:
+            antigravity.wait_job_removed(job_path, subscriber_factory=_FakeSubscriber)
+        assert caught.value is close_error
+    else:
+        assert antigravity.wait_job_removed(job_path, subscriber_factory=_FakeSubscriber) == "done"
+    assert events == ["subscribe", f"wait:{job_path}", "close"]
 
 
 @pytest.mark.parametrize("wait_fails", [False, True], ids=["reaped", "wait-error"])
