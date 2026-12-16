@@ -39,8 +39,10 @@ import oc_engine  # noqa: E402
 import oc_tripwire as tw  # noqa: E402
 from engine import identity  # noqa: E402
 from engine.operations import ensure as operations_ensure  # noqa: E402
+from engine.room import Room  # noqa: E402
 from engine.state import schema as state_schema  # noqa: E402
 from engine.store import Store  # noqa: E402
+from engine.supervision import UnitNotices, schema as supervision_schema  # noqa: E402
 
 _REAL_POPUP = tw.popup
 _CURRENT_USER = pwd.getpwuid(os.getuid()).pw_name
@@ -273,10 +275,11 @@ def _fake_systemctl_factory(
 
 
 def _attested_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Store:
-    """Create Store.memory() with core+operations schemas and synthetic job:oc-tripwire cgroup attestation."""
+    """Create Store.memory() with core+operations+supervision schemas and synthetic job:oc-tripwire cgroup attestation."""
     store = Store.memory()
     state_schema.ensure(store)
     operations_ensure(store)
+    supervision_schema.ensure(store)
     cg = tmp_path / "self_cgroup"
     cg.write_text("0::/system.slice/oc-tripwire.service\n", encoding="utf-8")
     ns = tmp_path / "self_ns_cgroup"
@@ -1336,6 +1339,7 @@ def test_tripwire_quiet_wake_notifies(tmp_path: Path) -> None:
     fp = _FakeProc(tmp_path)
 
     notifies: list[str] = []
+    completed_pass_calls: list[str] = []
     read_timeouts: list[float | None] = []
     run_sys, _ = _fake_systemctl_factory()
     w = tw.Watcher(
@@ -1344,6 +1348,7 @@ def test_tripwire_quiet_wake_notifies(tmp_path: Path) -> None:
         proc_root=fp.root,
         boot_id_path=fp.boot_id_path,
         run_systemctl=run_sys,
+        completed_pass_cmd_fn=lambda _c: (completed_pass_calls.append("called"), {"ok": True, "published": False, "action": "noop"})[1],
         sd_notify_fn=lambda state: notifies.append(state),
     )
 
@@ -1359,6 +1364,7 @@ def test_tripwire_quiet_wake_notifies(tmp_path: Path) -> None:
 
     assert tw.QUIET_WAKE_S == 60.0
     assert read_timeouts == [60.0, 60.0]
+    assert completed_pass_calls == ["called"]
     assert notifies == ["READY=1", "WATCHDOG=1", "WATCHDOG=1"]
     assert list((Path(cfg.state_dir) / "incidents").glob("*.json")) == []
 
@@ -2743,3 +2749,260 @@ def test_wo7_resume_gates_outcome_and_halt_lock_on_release_phases(tmp_path: Path
         ]
     finally:
         w3.close()
+
+
+# ------------------------------------------------------------------------------ WO-1 (Unit 8 Chain 3 r1)
+
+
+def test_completed_pass_user_verb_clears_open_fault_and_noops(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WO-1 (Design §3.15.4 / D4-22 (iv)): _completed-pass attests job:oc-tripwire (act 'notice'), clears open fault head via UnitNotices.completed_pass, no-ops cleanly without fault, and refuses unattested callers."""
+    cfg = _make_cfg(tmp_path)
+    store = _attested_store(tmp_path, monkeypatch)
+    try:
+        # 1. Seed open fault head via real UnitNotices.stopped; completed_pass_notice commits superseding all-clear.
+        with store.write(("state", "supervision")) as tx:
+            fault = UnitNotices.stopped(
+                tx,
+                {
+                    "manager": "system",
+                    "unit": "oc-tripwire.service",
+                    "meaning": "fault",
+                    "reason": "execution_failed",
+                    "source": "stop",
+                    "sender": "job:oc-tripwire",
+                    "invocation_id": "inv-tw-fail-1",
+                    "service_result": "watchdog",
+                    "exit_code": "killed",
+                    "exit_status": 6,
+                    "observed_at": 1000.0,
+                },
+            )
+        fault_msg_id = fault["message_id"]
+        assert Room.over(store).unit_notice("system", "oc-tripwire.service")["data"]["meaning"] == "fault"
+
+        res = tw.completed_pass_notice(cfg, store=store, env={"INVOCATION_ID": "inv-tw-ok-2"})
+        assert res["ok"] is True
+        assert res["published"] is True
+        assert res["meaning"] == "all_clear"
+        assert res["supersedes"] == fault_msg_id
+
+        head_ans = Room.over(store).unit_notice("system", "oc-tripwire.service")
+        assert head_ans["ok"] is True
+        head = head_ans["data"]
+        assert head["meaning"] == "all_clear"
+        assert head["reason"] == "completed_pass"
+        assert head["source"] == "completed_pass"
+        assert head["invocation_id"] == "inv-tw-ok-2"
+
+        msg_ans = Room.over(store).message_by_key(f"unit-notice:system:oc-tripwire.service:clear:{fault_msg_id}")
+        assert msg_ans["ok"] is True
+        msg = msg_ans["data"]
+        assert msg["id"] == head["message_id"]
+        assert msg["sender"] == "job:oc-tripwire"
+        assert msg["to"] == "role:primary"
+        assert msg["kind"] == "notice"
+        assert msg["delivery"] == "steer"
+        assert msg["wake"] == "now"
+        assert msg["supersedes"] == fault_msg_id
+
+        # Second call after all_clear is a clean no-op with zero extra Mail rows.
+        res2 = tw.completed_pass_notice(cfg, store=store, env={"INVOCATION_ID": "inv-tw-ok-2"})
+        assert res2 == {"ok": True, "published": False, "action": "noop", "unit": "oc-tripwire.service"}
+        with store.read_snapshot() as snap:
+            assert snap.read("SELECT count(*) AS c FROM messages")[0]["c"] == 2
+    finally:
+        store.close()
+
+    # 2. Clean no-op (zero Mail message) when no fault head is open.
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    clean_store = _attested_store(clean_dir, monkeypatch)
+    try:
+        res_clean = tw.completed_pass_notice(cfg, store=clean_store, env={})
+        assert res_clean == {"ok": True, "published": False, "action": "noop", "unit": "oc-tripwire.service"}
+        assert Room.over(clean_store).unit_notice("system", "oc-tripwire.service")["code"] == "not_found"
+        with clean_store.read_snapshot() as snap:
+            assert snap.read("SELECT count(*) AS c FROM messages")[0]["c"] == 0
+    finally:
+        clean_store.close()
+
+    # 3. CLI _completed-pass round-trip over a real file-backed private Store.
+    db_path = tmp_path / "cli_engine.sqlite3"
+    cli_store = Store.open(db_path, create=True)
+    try:
+        state_schema.ensure(cli_store)
+        supervision_schema.ensure(cli_store)
+        with cli_store.write(("state", "supervision")) as tx:
+            cli_fault = UnitNotices.stopped(
+                tx,
+                {
+                    "manager": "system",
+                    "unit": "oc-tripwire.service",
+                    "meaning": "fault",
+                    "reason": "execution_failed",
+                    "source": "stop",
+                    "sender": "job:oc-tripwire",
+                    "invocation_id": "inv-tw-cli-fail",
+                    "service_result": "exit-code",
+                    "exit_code": "exited",
+                    "exit_status": 1,
+                    "observed_at": 1100.0,
+                },
+            )
+    finally:
+        cli_store.close()
+
+    monkeypatch.setenv("INVOCATION_ID", "inv-tw-cli-ok")
+    for sess_var in identity.SESSION_ENV_VARS:
+        monkeypatch.delenv(sess_var, raising=False)
+    capsys.readouterr()
+    rc = tw.main(["--config", cfg.path, "_completed-pass", "--store", str(db_path)])
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["ok"] is True and cli_out["published"] is True and cli_out["supersedes"] == cli_fault["message_id"]
+    verify_store = Store.open(db_path)
+    try:
+        cli_head = Room.over(verify_store).unit_notice("system", "oc-tripwire.service")["data"]
+        assert cli_head["meaning"] == "all_clear"
+        assert cli_head["source"] == "completed_pass"
+        assert cli_head["invocation_id"] == "inv-tw-cli-ok"
+    finally:
+        verify_store.close()
+
+    # 4. Strict I-3 attestation refuses wrong unit or session env var before touching any Store.
+    wrong_cg = tmp_path / "wrong_cgroup"
+    wrong_cg.write_text("0::/system.slice/oc-boom.service\n", encoding="utf-8")
+    monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", wrong_cg)
+    with pytest.raises(identity.IdentityRefused) as err_wrong:
+        tw.completed_pass_notice(cfg, store_path=tmp_path / "never_opened.sqlite3", env={})
+    assert err_wrong.value.code == "not_attested"
+
+    right_cg = tmp_path / "right_cgroup"
+    right_cg.write_text("0::/system.slice/oc-tripwire.service\n", encoding="utf-8")
+    monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", right_cg)
+    with pytest.raises(identity.IdentityRefused) as err_sess:
+        tw.completed_pass_notice(cfg, store_path=tmp_path / "never_opened.sqlite3", env={"OPENCODE_SESSION_ID": "ses_bad"})
+    assert err_sess.value.code == "not_attested"
+
+
+def test_watcher_run_completed_pass_once_retry_on_failure_and_closure_clean(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO-1: Watcher.run invokes user-context _completed-pass once after pass 1 before WATCHDOG=1 (not on pass 2), withholds WATCHDOG=1 & retries on failure, skips in drill mode, and preserves zero-Store top-level closure."""
+    zone = tmp_path / "zone"
+    zone.mkdir()
+    (zone / tw.SENTINEL_NAME).write_text("x", encoding="utf-8")
+    cfg = _make_cfg(tmp_path, folders=[str(zone)])
+    cg = _FakeCgroupRoot(tmp_path)
+    fp = _FakeProc(tmp_path)
+    run_sys, _ = _fake_systemctl_factory()
+
+    # (a) Normal mode: invoked ONCE after pass 1 BEFORE WATCHDOG=1, forwarding INVOCATION_ID, and NOT on pass 2.
+    monkeypatch.setenv("INVOCATION_ID", "inv-tw-run-7")
+    events: list[str] = []
+    seen_calls: list[tuple[list[str], dict[str, str] | None]] = []
+
+    def _run_user_ok(_c: tw.Config, argv: list[str], **kw: Any) -> subprocess.CompletedProcess:
+        seen_calls.append((list(argv), kw.get("extra_env")))
+        events.append("completed_pass")
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "published": False, "action": "noop"}) + "\n", "")
+
+    w = tw.Watcher(
+        cfg,
+        cgroup_root=cg.root,
+        proc_root=fp.root,
+        boot_id_path=fp.boot_id_path,
+        run_systemctl=run_sys,
+        run_user_fn=_run_user_ok,
+        sd_notify_fn=events.append,
+    )
+    w.ino.read = lambda timeout=None: []  # type: ignore[method-assign]
+    try:
+        w.run(max_passes=2)
+    finally:
+        w.close()
+
+    assert events == ["READY=1", "completed_pass", "WATCHDOG=1", "WATCHDOG=1"]
+    assert len(seen_calls) == 1
+    assert seen_calls[0][0][2:] == ["tripwire", "--config", cfg.path, "_completed-pass"]
+    assert seen_calls[0][1] == {"INVOCATION_ID": "inv-tw-run-7"}
+
+    # (b) Failure on pass 1 logs loudly, does NOT mark all_clear_checked, withholds WATCHDOG=1, and retries on pass 2.
+    events_fail: list[str] = []
+    attempt = 0
+
+    def _run_user_flaky(_c: tw.Config, argv: list[str], **_kw: Any) -> subprocess.CompletedProcess:
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            events_fail.append("completed_pass_fail")
+            return subprocess.CompletedProcess(argv, 1, "", "not_attested: synthetic error\n")
+        events_fail.append("completed_pass_ok")
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "published": True}) + "\n", "")
+
+    w_fail = tw.Watcher(
+        cfg,
+        cgroup_root=cg.root,
+        proc_root=fp.root,
+        boot_id_path=fp.boot_id_path,
+        run_systemctl=run_sys,
+        run_user_fn=_run_user_flaky,
+        sd_notify_fn=events_fail.append,
+    )
+    w_fail.ino.read = lambda timeout=None: []  # type: ignore[method-assign]
+    try:
+        w_fail.run(max_passes=2)
+    finally:
+        w_fail.close()
+
+    assert events_fail == ["READY=1", "completed_pass_fail", "completed_pass_ok", "WATCHDOG=1"]
+    assert attempt == 2
+    assert "completed-pass all-clear check failed" in Path(cfg.state_dir, "tripwire.log").read_text(encoding="utf-8")
+
+    # (c) Drill mode skips _completed-pass completely.
+    drill_dir = tmp_path / "drill"
+    drill_dir.mkdir()
+    drill_cfg = _make_cfg(drill_dir, folders=[str(zone)], drill={"scope_pid": 99999})
+    drill_events: list[str] = []
+    drill_calls = 0
+
+    def _run_user_never(_c: tw.Config, argv: list[str], **_kw: Any) -> subprocess.CompletedProcess:
+        nonlocal drill_calls
+        drill_calls += 1
+        return subprocess.CompletedProcess(argv, 0, "{}\n", "")
+
+    w_drill = tw.Watcher(
+        drill_cfg,
+        cgroup_root=cg.root,
+        proc_root=fp.root,
+        boot_id_path=fp.boot_id_path,
+        run_systemctl=run_sys,
+        run_user_fn=_run_user_never,
+        sd_notify_fn=drill_events.append,
+    )
+    w_drill.ino.read = lambda timeout=None: []  # type: ignore[method-assign]
+    try:
+        w_drill.run(max_passes=2)
+    finally:
+        w_drill.close()
+
+    assert drill_calls == 0
+    assert drill_events == ["READY=1", "WATCHDOG=1", "WATCHDOG=1"]
+
+    # (d) Root watcher closure stays 100% clean (zero Room/Store/Mail/supervision imports at module top level).
+    tw.verify_closure_top_imports(SCRIPTS_DIR / "oc_tripwire.py")
+    iso_dir = tmp_path / "iso_commit"
+    (iso_dir / "engine" / "state").mkdir(parents=True)
+    (iso_dir / "config").mkdir(parents=True)
+    (iso_dir / "oc_tripwire.py").write_bytes((SCRIPTS_DIR / "oc_tripwire.py").read_bytes())
+    (iso_dir / "engine" / "__init__.py").write_text('"""Pinned stdlib-only package."""\n', encoding="utf-8")
+    (iso_dir / "engine" / "state" / "__init__.py").write_text('"""Pinned stdlib-only package."""\n', encoding="utf-8")
+    (iso_dir / "engine" / "state" / "process.py").write_bytes((SCRIPTS_DIR / "engine" / "state" / "process.py").read_bytes())
+    (iso_dir / "config" / "field_ownership.toml").write_bytes((REPO_ROOT / "config" / "field_ownership.toml").read_bytes())
+    ok_iso, iso_msg = tw.verify_closure_isolated_import(iso_dir)
+    assert ok_iso is True, iso_msg

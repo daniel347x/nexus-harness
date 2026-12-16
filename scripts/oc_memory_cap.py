@@ -566,11 +566,49 @@ def _handle_journal_line(
     return str(record.get("scope_unit") or f"oc-mem-{key}.scope")
 
 
+def _clear_open_fault_on_completed_pass(
+    store: Any,
+    *,
+    env: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Clear an open unit_notices fault head for oc-memory-cap-watch.service via UnitNotices.completed_pass."""
+    from engine.room import Room
+    from engine.supervision import UnitNotices
+
+    notice_ans = Room.over(store).unit_notice("system", WATCH)
+    if not notice_ans.get("ok"):
+        if notice_ans.get("code") == "not_found":
+            return None
+        raise RuntimeError(
+            f"supervision unit_notice read failed: "
+            f"{notice_ans.get('code')}: {notice_ans.get('message')}"
+        )
+    if (notice_ans.get("data") or {}).get("meaning") != "fault":
+        return None
+    eff_env = os.environ if env is None else env
+    raw_inv = eff_env.get("INVOCATION_ID")
+    invocation_id = raw_inv.strip() if isinstance(raw_inv, str) and raw_inv.strip() else None
+    with store.write(("state", "supervision")) as tx:
+        return UnitNotices.completed_pass(
+            tx,
+            {
+                "manager": "system",
+                "unit": WATCH,
+                "meaning": "all_clear",
+                "reason": "completed_pass",
+                "source": "completed_pass",
+                "sender": "job:oc-memory-cap-watch",
+                "invocation_id": invocation_id,
+                "observed_at": time.time(),
+            },
+        )
+
+
 # @beacon[
 #   id=oc-memory-cap@watch,
 #   slice_labels=opc-basic,opc-runtime-code,opc-stores,
 #   kind=ast,
-#   comment=Type=notify OOM watcher: initializes commands-only DB, sends READY=1 before replaying every journald-retained boot over kernel and PID 1 OOM match sets, commits idempotent act-2 Mail.send notices (exiting non-zero on any Mail or journal failure), and tails the current boot with a 60 s quiet wake sending WATCHDOG=1 from the main thread.,
+#   comment=Type=notify OOM watcher: initializes commands-only DB, sends READY=1 before replaying every journald-retained boot over kernel and PID 1 OOM match sets, commits idempotent act-2 Mail.send notices, clears any open oc-memory-cap-watch.service unit_notices fault head strictly via UnitNotices.completed_pass after a clean pass (propagating read/write errors loudly without sending WATCHDOG=1), and tails the current boot with a 60 s quiet wake sending WATCHDOG=1 from the main thread.,
 # ]
 def watch(
     config: cap.Profile,
@@ -608,6 +646,7 @@ def watch(
                     committed += 1
                     if sent_scopes is not None:
                         sent_scopes.append(scope_unit)
+            _clear_open_fault_on_completed_pass(active_store, env=env)
             notify("WATCHDOG=1")
             if once and committed > 0:
                 return 0
@@ -633,10 +672,12 @@ def watch(
                         committed += 1
                         if sent_scopes is not None:
                             sent_scopes.append(scope_unit)
+                _clear_open_fault_on_completed_pass(active_store, env=env)
                 notify("WATCHDOG=1")
                 if once and committed > 0:
                     return 0
             else:
+                _clear_open_fault_on_completed_pass(active_store, env=env)
                 notify("WATCHDOG=1")
 
             if time.monotonic() >= next_prune:
