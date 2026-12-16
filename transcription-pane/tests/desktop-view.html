@@ -86,7 +86,7 @@
     fx.viewPage=viewPage;
     const frame=document.getElementById('pane');
     // The editor account controls use the actual wire path, without starting unrelated provider/host services.
-    frame.srcdoc=assets['index.html'].replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,'')
+    frame.srcdoc=assets['index.html'].replace('<head>',()=>'<head><base href="'+base.href+'">').replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,'')
       .replace(/<template data-opc-defer>|<\/template>/g,'')
       .replace(/(src|href)="\/(?!nexus-md\/)([^"]+)"/g,(_,a,p)=>a+'="'+assetUrl('/'+p)+'"')
       .replace('</body>',()=>[mock('editor'),assets['app-metadata.js'],...['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','account-switch.js'].map(n=>assets[n]),

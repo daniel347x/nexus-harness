@@ -61,6 +61,8 @@
       }
       if(u.pathname==='/api/chatgpt/accounts')return json({schemaVersion:1,backend:'chatgpt-accounts',available:true,
         active:{known:true,credential_id:'fixture-gpt',credential_label:'Fixture GPT'},accounts:[],operation:null});
+      if(u.pathname==='/api/chatgpt/usage')return json({schemaVersion:1,backend:'chatgpt-usage',credentialId:q.credentialId,
+        quotaState:'unavailable',now:phoneFixture.now/1000,ageSeconds:null,refreshing:false,chatgpt:{ok:false,error:'Fixture quota is not enrolled'}});
       if(u.pathname==='/api/usage'){
         const now=phoneFixture.now/1000,work=q.account==='work';
         if(q.account){
@@ -142,8 +144,9 @@
       const fx=top.phoneFixture;window.fetch=(...args)=>fx.transport(...args);
       Object.defineProperty(window,'localStorage',{configurable:true,value:{getItem:k=>fx.store.get(k)??null,setItem:(k,v)=>fx.store.set(k,String(v)),removeItem:k=>fx.store.delete(k)}});`)+'<\/script>');
     const frame=document.getElementById('phone');frame.srcdoc=page;await new Promise(r=>frame.onload=r);
-    await until(()=>phoneFixture.api?.state.target&&!phoneFixture.api.state.pollBusy,'current phone shell');
+    await until(()=>phoneFixture.api?.state.managers.length&&!phoneFixture.api.state.pollBusy,'current phone shell');
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),box=el('draft');
+    await api.selectManager(sid);
     const edit=text=>{box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));};
     const meters=id=>[...el(id).querySelectorAll('.m-meter')];
     await until(()=>el('account').querySelectorAll('.account-quota').length===2,'account quotas');

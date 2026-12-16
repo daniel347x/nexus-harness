@@ -212,7 +212,8 @@ test('the caption and About say the window, mode, bucket, as-of and what the led
   const said=C.honesty(A.all).join('\n');
   assert.match(said,/same rule as oc\.sh view --usage/);assert.match(said,/1 had no recorded start/);assert.match(said,/1 ran over 15 minutes/);
   assert.match(said,/Claude counts its thinking inside its output/);assert.match(said,/1 round trips have unknown usage .* and 1 have neither an API price nor GLM credits/);
-  assert.match(said,/A subscription without a rate shows dollars or credits, never points/);assert.match(said,/neither is guessed into a line/);
+  assert.deepEqual(A.all.rates,{},'v7 does not manufacture subscription point rates');
+  assert.match(said,/No meter readings calibrate this window’s end, so nothing is shown in points/);assert.match(said,/neither is guessed into a line/);
   assert.match(C.honesty(A.pieces).join('\n'),/never a whole program\. \d+ round trips \(.*\) are from before the window/);
   assert.match(C.honesty({...A.all,linesAvailable:false,linesNote:'this ledger has no line labels (no session_lines table)',rates:{}}).join('\n'),/nothing is shown in points[\s\S]*Lines are not shown: this ledger has no line labels/);
 });
