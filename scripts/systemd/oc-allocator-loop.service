@@ -13,5 +13,6 @@ ExecStart=/bin/bash "@OC_SH@" allocator keep
 ExecStopPost=/bin/bash "@OC_SH@" engine stopped
 # deadline basis: Dan's approved background-job hung-run floor [ap:ERSQ0A] (max(3600s, 2x longest healthy run), re-measured pre-C7 on integration runs)
 TimeoutStartSec=3600
+TimeoutStopSec=3600
 Nice=10
 ProtectSystem=full

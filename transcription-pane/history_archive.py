@@ -38,6 +38,7 @@ import zlib
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
+import oc_history  # noqa: E402  (SCHEMA_VERSION: the one declared archive schema authority)
 import oc_history_settings  # noqa: E402  (the one settings loader: archive_path)
 
 import claude_launch  # noqa: E402  (apply_names: the one chosen-name rule)
@@ -49,7 +50,6 @@ from claude_reader import ReaderError, folder_role  # noqa: E402
 from opencode_conversation import encoded, text_bytes  # noqa: E402
 from opencode_programs import GLANCE_MESSAGES, SESSION_ID, glance_messages, opencode_row  # noqa: E402
 
-TABLES = ('meta', 'sessions', 'bodies', 'units')   # §3.3; later schema versions only add (§3.7)
 PAGE_UNITS, MAX_UNITS = 24, 100
 MAX_KEYS = 80
 PARAM_LIMIT = 4096
@@ -619,7 +619,7 @@ def _integer(value, name, low, high):
 #   id=opc-history@HistoryArchive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Read stored History for all three runtimes through one locked read-only connection and one transaction per answer; absent archives are empty and unreadable or incomplete schemas return unavailable. Lists use stored columns and telemetry; glance and events decode reduced bodies without live reads or Send authority.,
+#   comment=Read stored History for all three runtimes through one locked read-only connection and one transaction per answer; absent archives are empty and missing-meta, unreadable, or schema-mismatched archives return unavailable by checking declared meta.schema_version without schema probes. Lists use fixed declared columns and telemetry; glance and events decode reduced bodies without live reads or Send authority.,
 # ]
 class HistoryArchive:
     """The pane's one History reader. Nothing is opened until a /api/history/* request asks."""
@@ -694,8 +694,8 @@ class HistoryArchive:
     def _open(self):
         """The read-only connection to the configured archive, (re)opened when the file changed; None when absent.
 
-        The archive's own declared tables must exist; later schema versions only add columns (§3.7), so the session
-        columns read are the stored names this archive actually carries.
+        Verifies the archive's declared meta.schema_version matches oc_history.SCHEMA_VERSION (4) directly without
+        live schema probes; missing, unreadable, or mismatched archives answer 503 unavailable.
         """
         path = self._settings().archive_path
         try:
@@ -719,17 +719,29 @@ class HistoryArchive:
             raise ReaderError(503, 'unavailable', 'the History archive cannot be read: ' + str(error)[:160]) from None
         connection.row_factory = sqlite3.Row
         try:
-            names = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-            missing = [name for name in TABLES if name not in names]
-            if missing:
-                connection.close()
-                raise ReaderError(503, 'unavailable', 'the History archive lacks its tables: ' + ', '.join(missing))
-            available = {row['name'] for row in connection.execute('PRAGMA table_info(sessions)')}
+            row = connection.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
         except sqlite3.Error as error:
             connection.close()
             raise ReaderError(503, 'unavailable', 'the History archive cannot be read: ' + str(error)[:160]) from None
-        self._session_columns = ', '.join(name for name in SESSION_STORED_COLUMNS + SESSION_TYPED_COLUMNS
-                                          if name in available)
+        if row is None:
+            connection.close()
+            raise ReaderError(503, 'unavailable', 'the History archive lacks a declared schema_version')
+        try:
+            version = int(row['value'])
+        except (TypeError, ValueError):
+            connection.close()
+            raise ReaderError(
+                503, 'unavailable', f"the History archive has an invalid schema_version: {row['value']!r}"
+            ) from None
+        if version != oc_history.SCHEMA_VERSION:
+            connection.close()
+            raise ReaderError(
+                503,
+                'unavailable',
+                f'the History archive schema_version is {version}; expected {oc_history.SCHEMA_VERSION} '
+                '(run oc.sh history migrate)',
+            )
+        self._session_columns = SESSION_COLUMNS
         self.connection, self.opened = connection, identity
         self.stats['opens'] += 1
         return connection

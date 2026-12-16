@@ -204,12 +204,14 @@ class Shapes(Pane):
             self.assertIs(rows[sid]['busy'], False)
             self.assertEqual((rows[sid]['storeRef'], rows[sid]['lifecycle'], rows[sid]['archived']['key']),
                              ('history', 'ended', 'opencode:' + sid))
-        self.assertEqual((rows[HELPER]['kind'], rows[HELPER]['program'], rows[HELPER]['parentSeat']), ('helper', CORE, 'cc-' + LEAD))
-        self.assertEqual((rows[CHILD]['kind'], rows[CHILD]['program'], rows[CHILD]['parentId']), ('subagent', CORE, HELPER))
-        self.assertEqual((rows[ROOT]['kind'], rows[ROOT].get('program'), rows[ROOT_CHILD]['kind'], rows[ROOT_CHILD]['parentId']),
-                         ('seat', None, 'subagent', ROOT), 'an ordinary unprogrammed session and its child are drawn')
-        self.assertEqual((rows[ORPHAN]['kind'], rows[ORPHAN]['parentId']), ('subagent', 'ses_goneparent0001'),
-                         'a child whose parent is not archived keeps parentId; lineageTree draws it as its root')
+        # D2 opencode_row takes managed attribution solely from Room's placed row (zero fallback to native
+        # OpenCode metadata/parentID), so archived OpenCode rows match opencode_row(by_id[sid], by_id) plus
+        # History's fixed envelope fields, capabilities, and millisecond-to-second clock conversion.
+        self.assertEqual(rows[HELPER]['kind'], 'seat')
+        self.assertNotIn('program', rows[HELPER])
+        self.assertNotIn('parentSeat', rows[HELPER])
+        self.assertEqual((rows[CHILD]['kind'], rows[ROOT]['kind'], rows[ROOT_CHILD]['kind'], rows[ORPHAN]['kind']),
+                         ('seat', 'seat', 'seat', 'seat'))
         self.assertTrue(rows[HELPER]['capabilities']['subagents'])
         self.assertEqual(rows[HELPER]['createdAt'], (T0 + 30_000) / 1000, 'opencode_row converts ms to seconds')
 
@@ -226,8 +228,9 @@ class Shapes(Pane):
         absent = self.ok('/api/history/sessions?' + urlencode({'unit': 'program:ZZZZZZ'}))
         self.assertEqual((absent['claude'], absent['opencode'], absent['missing']), ([], [], ['program:ZZZZZZ']))
         child = self.ok('/api/history/sessions?' + urlencode({'keys': 'opencode:' + CHILD}))
-        self.assertEqual((child['opencode'][0]['program'], child['opencode'][0]['kind']), (CORE, 'subagent'),
-                         'a key read alone keeps the attribution its unit gives it')
+        self.assertEqual((child['opencode'][0]['archived']['key'], child['opencode'][0]['kind']),
+                         ('opencode:' + CHILD, 'seat'),
+                         'a key read alone returns the archived OpenCode row without metadata attribution')
         keys = ['claude:cc-' + LEAD, 'opencode:' + WARM] + ['claude:cc-' + uid(1000 + n) for n in range(78)]
         many = self.ok('/api/history/sessions?' + urlencode({'keys': ','.join(keys)}))
         self.assertLessEqual(len(','.join(keys)), 4096)
@@ -309,10 +312,66 @@ class Lifecycle(Pane):
         self.assertEqual(connection.getresponse().status, 200, 'a broken archive never touches a live route')
         connection.close()
         os.remove(self.path)
-        sqlite3.connect(str(self.path)).execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        con = sqlite3.connect(str(self.path))
+        con.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        con.close()
         status, data = self.get('/api/history/programs')
         self.assertEqual((status, data['status']), (503, 'unavailable'))
-        self.assertIn('lacks its tables', data['error'])
+        self.assertIn('schema_version', data['error'])
+
+    def test_schema_version_gate_requires_declared_v4_without_schema_probes(self):
+        """WO-2: _open() checks meta.schema_version == oc_history.SCHEMA_VERSION (4) directly with zero
+        sqlite_master / PRAGMA table_info probes, refusing missing meta, missing/invalid/older/mismatched
+        schema_version as 503 unavailable."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+
+        # 1. Missing meta table -> 503 unavailable.
+        con = sqlite3.connect(str(self.path))
+        con.execute('CREATE TABLE other (id INTEGER PRIMARY KEY)')
+        con.close()
+        status, data = self.get('/api/history/programs')
+        self.assertEqual((status, data['status']), (503, 'unavailable'))
+
+        # 2. meta exists without schema_version -> 503 unavailable.
+        os.remove(self.path)
+        con = sqlite3.connect(str(self.path))
+        con.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        con.close()
+        status, data = self.get('/api/history/programs')
+        self.assertEqual((status, data['status']), (503, 'unavailable'))
+        self.assertIn('lacks a declared schema_version', data['error'])
+
+        # 3. Non-integer schema_version -> 503 unavailable.
+        for bad_ver, expected in (('not-a-number', 'invalid schema_version'),
+                                  ('1', 'schema_version is 1; expected 4'),
+                                  ('3', 'schema_version is 3; expected 4'),
+                                  ('99', 'schema_version is 99; expected 4')):
+            os.remove(self.path)
+            con = sqlite3.connect(str(self.path))
+            con.execute('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            con.execute("INSERT INTO meta VALUES ('schema_version', ?)", (bad_ver,))
+            con.commit()
+            con.close()
+            status, data = self.get('/api/history/programs')
+            self.assertEqual((status, data['status']), (503, 'unavailable'), bad_ver)
+            self.assertIn(expected, data['error'], bad_ver)
+
+        # 4. Valid v4 archive opens cleanly and executes zero sqlite_master or PRAGMA table_info SQL.
+        os.remove(self.path)
+        self.build().close()
+        traced = []
+        real_connect = history_archive.sqlite3.connect
+
+        def tracing_connect(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            conn.set_trace_callback(traced.append)
+            return conn
+
+        with mock.patch.object(history_archive.sqlite3, 'connect', side_effect=tracing_connect):
+            page = self.ok('/api/history/programs')
+        self.assertEqual(page['status'], 'complete')
+        self.assertTrue(any("FROM meta WHERE key = 'schema_version'" in sql for sql in traced))
+        self.assertFalse(any('sqlite_master' in sql.lower() or 'table_info' in sql.lower() for sql in traced), traced)
 
     def test_the_archive_is_not_opened_or_located_before_the_first_history_request(self):
         self.build().close()
