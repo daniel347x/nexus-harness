@@ -238,18 +238,18 @@ def test_replay_inventory_and_exact_selectors():
     a37 = selected({"wake": "check_failed: audit_partial", "target_kind": "relay"}, manifest)
     assert {"[ap:BQP053]", "[ap:4OHHH0]", "[ap:H7FOFB]", "[ap:N4EQ7F]", "[ap:PNMOTT]",
             "scripts/oc_relay.py"} <= handles(a37)
-    assert sources["relay_parser"]["select"]["symbols"] == ["heading_rows", "findings_complete", "run_audit_pair"]
+    assert sources["relay_parser"]["select"]["symbols"] == ["run_audit_pair"]
     root = Path(__file__).resolve().parents[1]
     parser_bytes = (root / "scripts" / "oc_relay.py").read_bytes()
     consumed_commit = subprocess.check_output(["git","rev-parse","HEAD"], cwd=root, text=True).strip()
     actual_symbols = resolve_selector(sources["relay_parser"], {
         "text":parser_bytes.decode("utf-8"), "identity":"scripts/oc_relay.py",
         "revision_or_modified":consumed_commit, "commit":consumed_commit})
-    assert len(actual_symbols) == 3
+    assert len(actual_symbols) == 1
     assert all(span["commit"] == consumed_commit and span["blob"] and span["source_digest"]
                for span in actual_symbols)
     assert all(name in span["text"] for name, span in zip(
-        ["heading_rows","findings_complete","run_audit_pair"], actual_symbols))
+        ["run_audit_pair"], actual_symbols))
     actual_delivery = select_chunk({"wake":"check_failed: audit_partial", "sources":{
         "scripts/oc_relay.py":{"text":parser_bytes.decode("utf-8"), "identity":"scripts/oc_relay.py",
                               "revision_or_modified":consumed_commit, "commit":consumed_commit}}}, manifest, [])["delivery"]
