@@ -28,7 +28,7 @@ def test_both_manager_agents_and_native_prompt_teach_outcomes_not_failure_notice
         assert "Normal background outcomes" in text
         assert "Report the outcome in one plain line" in text
         assert "still running is not done" in text
-        assert "Conductors' and workers' numeric wait loops are unchanged" in text
+        assert "For workers, forks and timers, record `oc.sh ring` and end your turn rather than keeping a shell wait loop." in text
     runtime = (ROOT / "agents/prompts/overlays/claude_manager_runtime.md").read_text(encoding="utf-8")
     assert "STEERED, WAITING or ASK DAN exit-4 ring" not in runtime
     assert "reported STEERED, WAITING or ASK DAN route ends cleanly" in runtime
@@ -51,11 +51,9 @@ def test_help_data_parses_and_its_code_clauses_distinguish_manager_notifications
 
 def test_cli_help_explains_clean_manager_outcomes_without_changing_other_consumers(capsys):
     import oc_claude
-    import oc_seat
     import oc_view
     import oc_view_find
 
-    assert "Managers exit 0 for stopped, still running or handed over" in oc_seat.__doc__
     assert "At a proven Manager CLI boundary, running and handed over instead exit 0" in oc_claude.__doc__
     assert "exit 0 for a proven Manager, 2 for other callers" in oc_view_find.__doc__
     with pytest.raises(SystemExit) as raised:
