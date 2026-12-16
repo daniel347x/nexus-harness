@@ -438,11 +438,12 @@ def test_engine_stopped_hook_offers_non_success_through_d4_22_and_launches_its_o
 
 
 def test_timer_job_all_clear_written_by_its_own_exit_zero_stop_report_never_state_reads(tmp_path: Path) -> None:
-    """Live UnitNotices persistence check — named expected-red owned by next checkpoint 4c-f5 (scripts/engine/supervision/)."""
+    """WO 11 (F17): timer-job exit-0 returns noop when no fault is open, and all_clear when clearing an open fault."""
     store = _open_store(tmp_path)
     cg, ns = _make_cgroup_files(tmp_path, "oc-engine-daily.service")
     try:
-        res = oc_engine.stopped(
+        # 1. No open fault -> completed_run publishes nothing -> stopped() reports action="noop" (never "all_clear").
+        r_noop = oc_engine.stopped(
             store,
             env={
                 "SERVICE_RESULT": "success",
@@ -453,8 +454,131 @@ def test_timer_job_all_clear_written_by_its_own_exit_zero_stop_report_never_stat
             cgroup_file=cg,
             ns_link=ns,
         )
-        assert res["ok"] is True
-        assert res["action"] == "all_clear"
+        assert r_noop["ok"] is True
+        assert r_noop["action"] == "noop"
+        assert r_noop["result"]["published"] is False
+
+        # 2. Open a fault via non-success stop, then clean exit-0 publishes all_clear.
+        r_fault = oc_engine.stopped(
+            store,
+            env={
+                "SERVICE_RESULT": "exit-code",
+                "EXIT_CODE": "1",
+                "EXIT_STATUS": "1",
+                "INVOCATION_ID": "inv-daily-fail-1",
+            },
+            cgroup_file=cg,
+            ns_link=ns,
+        )
+        assert r_fault["ok"] is True and r_fault["action"] == "fault"
+
+        r_clear = oc_engine.stopped(
+            store,
+            env={
+                "SERVICE_RESULT": "success",
+                "EXIT_CODE": "exited",
+                "EXIT_STATUS": "0",
+                "INVOCATION_ID": "inv-daily-ok-2",
+            },
+            cgroup_file=cg,
+            ns_link=ns,
+        )
+        assert r_clear["ok"] is True
+        assert r_clear["action"] == "all_clear"
+        assert r_clear["result"]["published"] is True
+        assert r_clear["result"]["meaning"] == "all_clear"
+    finally:
+        store.close()
+
+
+def test_stopped_continuous_service_exit_zero_never_clears_fault_and_cli_prints_noop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WO 11 (F17): continuous_service (oc-phone-links.service) clean exit-0 returns noop leaving open faults intact;
+    timer_job including oc-infra-watch.service clears open faults; CLI prints noop when completed_run does not publish."""
+    from engine.room import Room
+
+    store = _open_store(tmp_path)
+    cg_pl, ns = _make_cgroup_files(tmp_path, "oc-phone-links.service")
+    cg_iw = tmp_path / "cgroup_iw"
+    cg_iw.write_text("0::/system.slice/oc-infra-watch.service\n", encoding="utf-8")
+    cg_daily = tmp_path / "cgroup_daily"
+    cg_daily.write_text("0::/system.slice/oc-engine-daily.service\n", encoding="utf-8")
+    try:
+        # 1. Open fault on continuous_service oc-phone-links.service.
+        r_pl_fault = oc_engine.stopped(
+            store,
+            env={"SERVICE_RESULT": "exit-code", "EXIT_CODE": "1", "EXIT_STATUS": "1", "INVOCATION_ID": "inv-pl-f1"},
+            cgroup_file=cg_pl,
+            ns_link=ns,
+        )
+        assert r_pl_fault["ok"] is True and r_pl_fault["action"] == "fault"
+        assert Room.over(store).unit_notice("system", "oc-phone-links.service")["data"]["meaning"] == "fault"
+
+        # 2. Clean exit-0 on continuous_service MUST return noop and MUST NOT clear the open fault!
+        notices = _RecordingNotices()
+        r_pl_stop0_spy = oc_engine.stopped(
+            store,
+            env={"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0", "INVOCATION_ID": "inv-pl-s0"},
+            cgroup_file=cg_pl,
+            ns_link=ns,
+            unit_notices=notices,
+        )
+        assert r_pl_stop0_spy["action"] == "noop"
+        assert notices.completed_calls == []
+
+        r_pl_stop0_real = oc_engine.stopped(
+            store,
+            env={"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0", "INVOCATION_ID": "inv-pl-s1"},
+            cgroup_file=cg_pl,
+            ns_link=ns,
+        )
+        assert r_pl_stop0_real["action"] == "noop"
+        assert Room.over(store).unit_notice("system", "oc-phone-links.service")["data"]["meaning"] == "fault"
+
+        # 3. oc-infra-watch.service (class="timer_job" in config/field_ownership.toml, excluded from load_watched_units)
+        #    DOES clear its own open fault on clean exit-0 and returns noop when no fault is open.
+        assert oc_engine.stopped(
+            store,
+            env={"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0", "INVOCATION_ID": "inv-iw-0"},
+            cgroup_file=cg_iw,
+            ns_link=ns,
+        )["action"] == "noop"
+        assert oc_engine.stopped(
+            store,
+            env={"SERVICE_RESULT": "exit-code", "EXIT_CODE": "1", "EXIT_STATUS": "1", "INVOCATION_ID": "inv-iw-f"},
+            cgroup_file=cg_iw,
+            ns_link=ns,
+        )["action"] == "fault"
+        r_iw_clear = oc_engine.stopped(
+            store,
+            env={"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0", "INVOCATION_ID": "inv-iw-ok"},
+            cgroup_file=cg_iw,
+            ns_link=ns,
+        )
+        assert r_iw_clear["action"] == "all_clear"
+        assert r_iw_clear["result"]["published"] is True
+        assert Room.over(store).unit_notice("system", "oc-infra-watch.service")["data"]["meaning"] == "all_clear"
+
+        # 4. Production CLI `oc_engine.main(["stopped"])` prints `noop` (never `all_clear`) when no fault is open.
+        monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", cg_daily)
+        monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns)
+        monkeypatch.setenv("SERVICE_RESULT", "success")
+        monkeypatch.setenv("EXIT_CODE", "exited")
+        monkeypatch.setenv("EXIT_STATUS", "0")
+        monkeypatch.setenv("INVOCATION_ID", "inv-cli-noop")
+        for var in identity.SESSION_ENV_VARS:
+            monkeypatch.delenv(var, raising=False)
+        orig_store_open = Store.open
+        monkeypatch.setattr(Store, "open", classmethod(lambda cls, *a, **k: orig_store_open(tmp_path / "engine.sqlite3")))
+
+        rc = oc_engine.main(["stopped"])
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "stopped oc-engine-daily.service: noop (ok=True)" in out
+        assert "all_clear" not in out
     finally:
         store.close()
 

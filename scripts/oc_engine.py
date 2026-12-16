@@ -669,7 +669,7 @@ def _attest_stopped_unit(
 #   id=oc-engine@stopped,
 #   slice_labels=opc-mail,opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=ExecStopPost= stop report hook (Design §3.15.3/§3.15.4 r18): reads SERVICE_RESULT, EXIT_CODE, EXIT_STATUS, INVOCATION_ID from env and cgroup-attested unit only (zero systemctl show, zero boot id), publishes non-success stops unconditionally and timer-job clean exit-0 all-clears directly through locked engine.supervision.UnitNotices (zero refusing seam), and launches oc-engine.service notice pass unit explicitly.,
+#   comment=ExecStopPost= stop report hook (Design §3.15.3/§3.15.4 r18): reads SERVICE_RESULT, EXIT_CODE, EXIT_STATUS, INVOCATION_ID from env and cgroup-attested unit only (zero systemctl show, zero boot id), publishes non-success stops unconditionally, publishes clean exit-0 completed_run all-clears strictly for units declared class='timer_job' in config/field_ownership.toml (never watchdog_daemon or continuous_service), returns action='noop' when completed_run does not publish, and launches oc-engine.service notice pass unit explicitly.,
 # ]
 def stopped(
     store: Any,
@@ -705,12 +705,13 @@ def stopped(
         notices = UnitNotices
 
     if svc_result == "success":
-        # Watchdog-supervised continuous daemons NEVER clear from stop hooks (only own first completed pass).
-        # Signal kills (EXIT_CODE killed/dumped) or no main process started (EXIT_CODE/EXIT_STATUS absent) NEVER clear.
-        watchdog_names = frozenset(
-            u.name for u in load_watched_units(config_path=config_path) if u.kind == "continuous_watchdog"
+        # Only units declared class = "timer_job" in config/field_ownership.toml [[units]] may clear
+        # an open fault from ExecStopPost= clean exit-0. Both watchdog_daemon and continuous_service
+        # (including oc-phone-links.service) NEVER clear on stop; signal kills or absent exit facts NEVER clear.
+        timer_job_names = frozenset(
+            row["unit"] for row in _load_unit_registry_rows(config_path=config_path) if row["class"] == "timer_job"
         )
-        if unit_name in watchdog_names or exit_code != "exited" or exit_status != 0:
+        if unit_name not in timer_job_names or exit_code != "exited" or exit_status != 0:
             return {
                 "ok": True,
                 "code": 0,
@@ -722,7 +723,7 @@ def stopped(
                 "exit_status": exit_status,
                 "invocation_id": invocation_id,
             }
-        # Timer-driven job clean exit 0 writes all-clear if a fault is open (r18 D4-21 (s);
+        # Timer-driven job clean exit 0 writes all-clear strictly if a fault is open (r18 D4-21 (s);
         # Tolerated: a script that traps SIGTERM and exits 0 records an all-clear · accepted under [ap:95BZJ7]).
         fact: dict[str, Any] = {
             "manager": "system",
@@ -743,12 +744,13 @@ def stopped(
         }
         with store.write(("state", "supervision")) as tx:
             res = notices.completed_run(tx, fact)
+        published = bool(res.get("published")) if isinstance(res, Mapping) else False
         return {
             "ok": True,
             "code": 0,
             "unit": unit_name,
             "sender": sender,
-            "action": "all_clear",
+            "action": "all_clear" if published else "noop",
             "result": res,
         }
 
