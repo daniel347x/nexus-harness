@@ -4,7 +4,10 @@
  * A shell command holding a delete token (`PREFILTER`) gathers the session's own `parentID` chain
  * nearest-first via `ctx.session.get` (cycle-checked, zero launch-metadata reads) and runs
  * `scripts/oc_delete_guard.py bridge` through `plugins/index.ts`'s Effect-native `runScopedJSON`
- * (zero local subprocess deadlines; fiber interruption kills `-pgid` and reaps uninterruptibly).
+ * with a clean single-identity `OPENCODE_SESSION_ID = event.sessionID` child env (locked O21 route,
+ * Desk D-899 rev 1 / packet-so-r22; zero local subprocess deadlines; fiber interruption kills `-pgid`
+ * and reaps uninterruptibly) and native `call_id` (`event.id ?? event.callID`) forwarding so denied
+ * operations commit one `delete-guard:<session>:<call_id>` notice to `role:desk` via existing I-3.
  *
  * Live mode (`off` | `shadow` | `enforce`, or `not known` enforcing fail-closed) is read strictly
  * through the bridge via O0's `Room.delete_guard_mode()` (single pipeline; zero local mode file).
@@ -45,13 +48,31 @@ export function startFolder(workdir: unknown, base: unknown): string | null {
   return workdir === undefined || workdir === null || workdir === "" ? root : folder(workdir, root)
 }
 
-function invokeScopedJSON(command: string, args: readonly string[], stdinPayload?: unknown): Effect.Effect<any, Error> {
+function invokeScopedJSON(
+  command: string,
+  args: readonly string[],
+  stdinPayload?: unknown,
+  env?: NodeJS.ProcessEnv,
+): Effect.Effect<any, Error> {
   return Effect.gen(function* () {
     const mod = yield* Effect.tryPromise({
       try: () => import("./index.ts"),
       catch: (err) => (err instanceof Error ? err : new Error(String(err))),
     })
-    return yield* mod.runScopedJSON(command, args, stdinPayload)
+    return yield* mod.runScopedJSON(command, args, stdinPayload, env)
+  })
+}
+
+function buildHookSessionEnv(
+  sessionID: unknown,
+  baseEnv?: NodeJS.ProcessEnv,
+): Effect.Effect<NodeJS.ProcessEnv, Error> {
+  return Effect.gen(function* () {
+    const mod = yield* Effect.tryPromise({
+      try: () => import("./index.ts"),
+      catch: (err) => (err instanceof Error ? err : new Error(String(err))),
+    })
+    return mod.opencodeSessionEnv(sessionID, baseEnv)
   })
 }
 
@@ -111,20 +132,25 @@ export function gatherSessionChain(
   })
 }
 
-export function bridge(request: unknown, options: { run?: typeof invokeScopedJSON; scriptPath?: string } = {}): Effect.Effect<any, Error> {
+export function bridge(
+  request: unknown,
+  options: { run?: typeof invokeScopedJSON; scriptPath?: string; env?: NodeJS.ProcessEnv } = {},
+): Effect.Effect<any, Error> {
   const run = options.run ?? invokeScopedJSON
   const scriptPath = options.scriptPath ?? join(sourceRoot(), "scripts", "oc_delete_guard.py")
-  return asEffect<any>(() => run("python3", [scriptPath, "bridge"], request))
+  return asEffect<any>(() => run("python3", [scriptPath, "bridge"], request, options.env))
 }
 
 // @beacon[
 //   id=delete-guard@effectDeleteGuard,
 //   slice_labels=opc-claude-seats,opc-delete-guard,opc-opencode-sessions,
 //   kind=ast,
-//   comment=Effect-native execute.before direct Tool.Error delete guard: checks PREFILTER on shell calls, gathers OpenCode's first-class parentID chain via ctx.session.get, forwards command/cwd/session/chain/call_id (and unknown_coverage context on chain failure) to scripts/oc_delete_guard.py bridge through runScopedJSON so O0 N-3 Room.delete_guard_mode() governs every check in one pipeline, fails closed with Tool.Error on deny or bridge failure, and logs visibly on non-pass outcomes.,
+//   comment=Effect-native execute.before direct Tool.Error delete guard: checks PREFILTER on shell calls, gathers OpenCode's first-class parentID chain via ctx.session.get, forwards command/cwd/session/chain/call_id (and unknown_coverage context on chain failure) with a clean single-identity OPENCODE_SESSION_ID child env (locked O21 route, Desk D-899 rev 1) to scripts/oc_delete_guard.py bridge through runScopedJSON so O0 N-3 Room.delete_guard_mode() and I-3 call-ID denial notices run in one pipeline, fails closed with Tool.Error on deny or bridge failure, and logs visibly on non-pass or unsent-notice outcomes.,
 // ]
 export function effectDeleteGuard(ctx: any, options: any = {}) {
-  const callBridge = options.bridge ?? ((request: unknown) => bridge(request, options))
+  const callBridge =
+    options.bridge ??
+    ((request: unknown, env?: NodeJS.ProcessEnv) => bridge(request, { ...options, env }))
 
   return Effect.gen(function* () {
     yield* ctx.tool.hook("execute.before", (event: any) =>
@@ -134,8 +160,21 @@ export function effectDeleteGuard(ctx: any, options: any = {}) {
         const command = input.command ?? input.cmd
         if (typeof command !== "string" || !PREFILTER.test(command)) return
 
-        const rawCallId = event.id ?? event.callID
-        const callId = typeof rawCallId === "string" && rawCallId.trim() ? rawCallId.trim() : null
+        const callId =
+          typeof event.id === "string" && event.id.trim()
+            ? event.id.trim()
+            : typeof event.callID === "string" && event.callID.trim()
+              ? event.callID.trim()
+              : null
+
+        const envResult = yield* buildHookSessionEnv(event.sessionID, options.baseEnv).pipe(
+          Effect.map((env) => ({ ok: true as const, env })),
+          Effect.catch((err) => Effect.succeed({ ok: false as const, reason: errorText(err) })),
+        )
+        if (!envResult.ok) {
+          console.warn(`delete-guard [not known]: session env setup failed (${envResult.reason})`)
+          return yield* Effect.fail(new Tool.Error({ message: `${BRIDGE_FAILED} (${envResult.reason})` }))
+        }
 
         const sessionResult = yield* gatherSessionChain(ctx, event.sessionID).pipe(
           Effect.map((info) => ({ ok: true as const, info })),
@@ -167,7 +206,7 @@ export function effectDeleteGuard(ctx: any, options: any = {}) {
           }
         }
 
-        const bridgeResult = yield* asEffect<any>(() => callBridge(request)).pipe(
+        const bridgeResult = yield* asEffect<any>(() => callBridge(request, envResult.env)).pipe(
           Effect.map((answer) => ({ ok: true as const, answer })),
           Effect.catch((err) => Effect.succeed({ ok: false as const, reason: errorText(err) })),
         )
@@ -181,6 +220,12 @@ export function effectDeleteGuard(ctx: any, options: any = {}) {
         const modeLabel = typeof answer.mode === "string" && answer.mode ? answer.mode : "not known"
         if (answer.deny === true) {
           const message = typeof answer.message === "string" && answer.message ? answer.message : BRIDGE_FAILED
+          if (record(answer.notice) && answer.notice.sent === false) {
+            const detail = [answer.notice.status, answer.notice.code, answer.notice.message]
+              .filter((part) => typeof part === "string" && part.trim())
+              .join(": ")
+            console.warn(`delete-guard [${modeLabel}]: denial notice not sent (${detail || "unknown"})`)
+          }
           console.warn(`delete-guard [${modeLabel}]: ${answer.outcome ?? "refused"}: ${message}`)
           return yield* Effect.fail(new Tool.Error({ message }))
         }

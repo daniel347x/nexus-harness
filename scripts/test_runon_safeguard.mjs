@@ -106,6 +106,19 @@ export const Effect = {
 }
 `
 
+const pluginEffectSource = `
+export const Tool = {
+  Error: class ToolError extends Error {
+    constructor({ message, error } = {}) {
+      super(message)
+      this._tag = "Tool.Error"
+      this.name = "Tool.Error"
+      this.error = error
+    }
+  },
+}
+`
+
 const adapterSource = `
 import { Effect } from "effect"
 export function fromPromise(plugin) {
@@ -122,11 +135,13 @@ export function fromPromise(plugin) {
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "effect") return { shortCircuit: true, url: "virtual:effect" }
+    if (specifier === "@opencode/plugin/effect") return { shortCircuit: true, url: "virtual:plugin-effect" }
     if (specifier === "@opencode/plugin/promise/adapter") return { shortCircuit: true, url: "virtual:plugin-adapter" }
     return nextResolve(specifier, context)
   },
   load(url, context, nextLoad) {
     if (url === "virtual:effect") return { shortCircuit: true, format: "module", source: effectSource }
+    if (url === "virtual:plugin-effect") return { shortCircuit: true, format: "module", source: pluginEffectSource }
     if (url === "virtual:plugin-adapter") return { shortCircuit: true, format: "module", source: adapterSource }
     return nextLoad(url, context)
   },
@@ -174,6 +189,8 @@ const {
   localPath,
   vocabularyPath,
   shortJoinsOnly,
+  aggregateRepairStatus,
+  alertArgs,
   proxyOpenAIResponsesUrl,
   cleanupPrompt,
   cleanupText,
@@ -241,7 +258,10 @@ async function fixture(options = {}) {
                 })),
               },
         )
-  const alert = options.alert ? asTestEffect(options.alert) : (payload) => Effect.sync(() => { alerts.push(payload) })
+  const alertContexts = []
+  const alert = options.alert
+    ? asTestEffect(options.alert)
+    : (payload, context) => Effect.sync(() => { alerts.push(payload); alertContexts.push(context) })
   await Effect.runPromise(
     setupSafeguard(ctx, {
       cleanup: false,
@@ -253,7 +273,7 @@ async function fixture(options = {}) {
     }),
   )
   const runBefore = (ev, opts) => Effect.runPromise(toolHooks["execute.before"](ev), opts)
-  return { before: runBefore, toolHooks, sessionHooks, alerts, calls, warnings, gated, contextCalls, ctx }
+  return { before: runBefore, toolHooks, sessionHooks, alerts, alertContexts, calls, warnings, gated, contextCalls, ctx }
 }
 
 test("Effect-native default export; tracked vocabulary path; no setup or legacy caches", () => {
@@ -433,8 +453,10 @@ test("cleanup repairs flagged fields in parallel, validates with --full, and awa
   assert.equal(nodes[0].note, "first scheduleddesktop note", "raw saved tool input stays untouched")
   assert.equal(order.at(-1), "alert", "capture/alert runs in execute.before AFTER repair returns")
   assert.equal(f.alerts.length, 1)
+  assert.equal(f.alerts[0].repair_status, "repaired")
   assert.deepEqual(f.alerts[0].hits.map((h) => h.repair), ["repaired", "repaired"])
   assert.equal(f.alerts[0].short_joins_only, false)
+  assert.equal(f.alertContexts.length, 0)
   assert.ok(CLEANUP_INSTRUCTION.includes("Return the COMPLETE repaired field"))
   assert.equal(CLEANUP_MODEL.id, "gpt-6.1-sol")
   assert.equal(CLEANUP_MODEL.effort, "xhigh")
@@ -452,11 +474,11 @@ test("short_joins_only is true only when every hit has glue === false", async ()
   assert.equal(shortOnly.alerts[0].hits[0].glue, false)
 })
 
-test("repair errors, validation rejection, and REPAIR_BOUND_MS leave original unchanged and record repair: failed (<error>)", async () => {
-  for (const [label, generate] of [
-    ["provider error", async () => { throw new Error("Provider refused 429") }],
-    ["non-space change", async () => ({ text: "The scheduled desktop check is still to verify!" })],
-    ["fenced output", async () => ({ text: "```\n" + fixed + "\n```" })],
+test("repair errors, validation rejection, and REPAIR_BOUND_MS leave original unchanged and record repair_status honestly", async () => {
+  for (const [label, expectedStatus, generate] of [
+    ["provider error", "failed", async () => { throw new Error("Provider refused 429") }],
+    ["non-space change", "refused", async () => ({ text: "The scheduled desktop check is still to verify!" })],
+    ["fenced output", "refused", async () => ({ text: "```\n" + fixed + "\n```" })],
   ]) {
     const f = await fixture({ cleanup: true, generate })
     const value = input("append_note", { text: original })
@@ -464,6 +486,7 @@ test("repair errors, validation rejection, and REPAIR_BOUND_MS leave original un
     await f.before(e)
     assert.equal(e.input, value, label)
     assert.equal(f.alerts.length, 1, label)
+    assert.equal(f.alerts[0].repair_status, expectedStatus, label)
     assert.match(f.alerts[0].hits[0].repair, /^failed \(/, label)
     assert.ok(f.warnings.length >= 1, `${label} must log visibly`)
   }
@@ -480,11 +503,90 @@ test("repair errors, validation rejection, and REPAIR_BOUND_MS leave original un
   await bounded.before(e)
   assert.equal(e.input, value)
   assert.equal(bounded.calls[0].signal.aborted, true, "repair bound aborts in-flight HTTP request")
+  assert.equal(bounded.alerts[0].repair_status, "failed")
   assert.match(bounded.alerts[0].hits[0].repair, /^failed \(/)
   assert.ok(bounded.warnings.length >= 1)
   release({ text: fixed })
   await tick()
   assert.equal(e.input, value)
+})
+
+test("aggregateRepairStatus and mixed multi-field outcomes never claim repaired on partial failure or refusal", async () => {
+  assert.equal(aggregateRepairStatus(false, ["none"]), "none")
+  assert.equal(aggregateRepairStatus(true, ["unchanged"]), "none")
+  assert.equal(aggregateRepairStatus(true, ["repaired", "unchanged"]), "repaired")
+  assert.equal(aggregateRepairStatus(true, ["repaired", "refused"]), "refused")
+  assert.equal(aggregateRepairStatus(true, ["repaired", "failed"]), "failed")
+  assert.equal(aggregateRepairStatus(true, ["refused", "failed"]), "failed")
+  assert.deepEqual(alertArgs("call_99", "/fake/oc.sh"), ["/fake/oc.sh", "runon_alert", "--parent", "[ap:ELHX6D]", "--key", "call_99"])
+  assert.deepEqual(alertArgs(undefined, "/fake/oc.sh"), ["/fake/oc.sh", "runon_alert", "--parent", "[ap:ELHX6D]"])
+
+  // Mixed fields: first succeeds, second fails -> top-level repair_status="failed", per-field outcomes kept.
+  let idx = 0
+  const mixedFail = await fixture({
+    cleanup: true,
+    generate: async (prompt) => {
+      idx++
+      if (idx === 1) return { text: JSON.parse(prompt).field.replace("scheduleddesktop", "scheduled desktop") }
+      throw new Error("second field HTTP 500")
+    },
+  })
+  const evMixed = makeEvent(
+    input("point.capture", {
+      parent_handle: "p",
+      nodes: [
+        { name: "Clean", note: "first scheduleddesktop note" },
+        { name: "Clean", note: "second scheduleddesktop note" },
+      ],
+    }),
+    "workflowy_anchor",
+  )
+  await mixedFail.before(evMixed)
+  assert.equal(mixedFail.alerts[0].repair_status, "failed")
+  assert.equal(mixedFail.alerts[0].hits[0].repair, "repaired")
+  assert.match(mixedFail.alerts[0].hits[1].repair, /^failed \(second field HTTP 500\)/)
+
+  // Mixed fields: first succeeds, second rejected by validator -> top-level repair_status="refused".
+  let idxRef = 0
+  const mixedRefuse = await fixture({
+    cleanup: true,
+    generate: async (prompt) => {
+      idxRef++
+      if (idxRef === 1) return { text: JSON.parse(prompt).field.replace("scheduleddesktop", "scheduled desktop") }
+      return { text: JSON.parse(prompt).field + "!" }
+    },
+  })
+  await mixedRefuse.before(
+    makeEvent(
+      input("point.capture", {
+        parent_handle: "p",
+        nodes: [
+          { name: "Clean", note: "first scheduleddesktop note" },
+          { name: "Clean", note: "second scheduleddesktop note" },
+        ],
+      }),
+      "workflowy_anchor",
+    ),
+  )
+  assert.equal(mixedRefuse.alerts[0].repair_status, "refused")
+  assert.equal(mixedRefuse.alerts[0].hits[0].repair, "repaired")
+  assert.match(mixedRefuse.alerts[0].hits[1].repair, /^failed \(validation rejected/)
+
+  // Valid unchanged repair -> top-level repair_status="none".
+  const unchanged = await fixture({
+    cleanup: true,
+    generate: async (prompt) => ({ text: JSON.parse(prompt).field }),
+  })
+  await unchanged.before(makeEvent(input("append_note", { text: original })))
+  assert.equal(unchanged.alerts[0].repair_status, "none")
+  assert.equal(unchanged.alerts[0].hits[0].repair, "unchanged")
+
+  // Disabled cleanup -> top-level repair_status="none" and alertContext carries native call_id + sessionID.
+  const disabled = await fixture({ cleanup: false })
+  await disabled.before(makeEvent(input("append_note", { text: original })))
+  assert.equal(disabled.alerts[0].repair_status, "none")
+  assert.equal(disabled.alertContexts[0].key, "call_one")
+  assert.equal(disabled.alertContexts[0].sessionID, "ses_hook_test")
 })
 
 test("fiber interruption aborts in-flight repair immediately and propagates without capture or mutation", async () => {
@@ -644,6 +746,352 @@ test("actual Python detector bridge and --full validator with Unicode offsets an
     assert.equal(gate[1].dropped, 1)
     assert.deepEqual([gate[2].valid, gate[2].text], [false, "Plain text"])
     assert.deepEqual([gate[3].valid, gate[3].text], [false, "Plain text\n"])
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test("joined real producer/consumer: plugins/runon-safeguard.ts -> runScopedJSON (O21 clean env) -> real scripts/oc_runon_alert.py + SQLite", async () => {
+  const root = mkdtempSync(join(tmpdir(), "runon-joined-e2e-"))
+  try {
+    const dbPath = join(root, "engine.sqlite3")
+    const receiptsDir = join(root, "receipts")
+    const capturesLog = join(root, "captures.jsonl")
+    const envLog = join(root, "env-seen.jsonl")
+    const closeMidFlag = join(root, "close-mid.flag")
+    const ocWrapper = join(root, "oc-alert-wrapper.sh")
+
+    // Seed private tmp SQLite store with open and closed OpenCode sessions.
+    execFileSync(
+      "python3",
+      [
+        "-c",
+        `
+import sys
+sys.path.insert(0, ${JSON.stringify(SCRIPTS_DIR)})
+from engine.state import schema as state_schema
+from engine.store import Store
+store = Store.open(${JSON.stringify(dbPath)}, create=True)
+try:
+    state_schema.ensure(store)
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, started_at, close_requested_at, program_kind, close_on_done) "
+            "VALUES ('ses_joined_open', 'opencode', 'worker', 0, 0, 1000.0, NULL, 'freestanding', 0)"
+        )
+        tx.execute(
+            "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, started_at, close_requested_at, program_kind, close_on_done) "
+            "VALUES ('ses_joined_closed', 'opencode', 'worker', 0, 0, 1000.0, 1500.0, 'freestanding', 0)"
+        )
+        tx.execute(
+            "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, started_at, close_requested_at, program_kind, close_on_done) "
+            "VALUES ('ses_joined_mid', 'opencode', 'worker', 0, 0, 1000.0, NULL, 'freestanding', 0)"
+        )
+finally:
+    store.close()
+`,
+      ],
+      { encoding: "utf8" },
+    )
+
+    // Wrapper runs REAL oc_runon_alert.main with injected tmp Store, fake capture, and tmp receipts,
+    // preserving stdin pipe straight from plugins/index.ts::runScopedJSON.
+    const alertRunnerPy = join(root, "run_alert_joined.py")
+    writeFileSync(
+      alertRunnerPy,
+      `import json, os, sys
+from pathlib import Path
+sys.path.insert(0, ${JSON.stringify(SCRIPTS_DIR)})
+import oc_runon_alert as mod
+from engine.store import Store
+
+env_record = {
+    k: os.environ.get(k)
+    for k in (
+        "OPENCODE_SESSION_ID",
+        "CC_CONTEXT_EXECUTION_ID",
+        "CC_CONTEXT_GENERATION",
+        "CC_CONTEXT_BINDING",
+        "AGY_CONTEXT_EXECUTION_ID",
+        "AGY_CONTEXT_GENERATION",
+        "AGY_CONTEXT_BINDING",
+    )
+}
+with open(${JSON.stringify(envLog)}, "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"argv": sys.argv[1:], "env": env_record}) + "\\n")
+
+store = Store.open(${JSON.stringify(dbPath)})
+try:
+    async def fake_capture(parent, text, label):
+        with open(${JSON.stringify(capturesLog)}, "a", encoding="utf-8") as cf:
+            cf.write(json.dumps({"parent": parent, "label": label, "text": text}) + "\\n")
+        if Path(${JSON.stringify(closeMidFlag)}).exists():
+            with store.write("state") as tx:
+                tx.execute(
+                    "UPDATE sessions SET close_requested_at = 2500.0 WHERE id = ?",
+                    ("ses_joined_mid",),
+                )
+        return "[ap:CAPJOIN1]"
+
+    rc = mod.main(
+        sys.argv[1:],
+        stdin=sys.stdin,
+        store=store,
+        env=dict(os.environ),
+        root=Path(${JSON.stringify(receiptsDir)}),
+        capture_fn=fake_capture,
+    )
+finally:
+    store.close()
+raise SystemExit(rc)
+`,
+      { encoding: "utf8" },
+    )
+    writeFileSync(
+      ocWrapper,
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "runon_alert" ]; then shift; fi
+exec python3 ${JSON.stringify(alertRunnerPy)} "$@"
+`,
+      { encoding: "utf8", mode: 0o755 },
+    )
+
+    const queryMessages = () =>
+      JSON.parse(
+        execFileSync(
+          "python3",
+          [
+            "-c",
+            `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(SCRIPTS_DIR)})
+from engine.store import Store
+store = Store.reader(${JSON.stringify(dbPath)})
+try:
+    rows = [dict(r) for r in store.read("SELECT id, kind, sender, \\"to\\", key, body, record FROM messages ORDER BY id ASC")]
+    print(json.dumps(rows))
+finally:
+    store.close()
+`,
+          ],
+          { encoding: "utf8" },
+        ),
+      )
+
+    const readJsonl = (path) =>
+      (() => {
+        try {
+          return readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line))
+        } catch {
+          return []
+        }
+      })()
+
+    const poisonedBaseEnv = {
+      ...process.env,
+      CC_CONTEXT_EXECUTION_ID: "cc-poison-stale",
+      CC_CONTEXT_GENERATION: "9",
+      CC_CONTEXT_BINDING: "secret-poison",
+      AGY_CONTEXT_EXECUTION_ID: "agy-poison-stale",
+      AGY_CONTEXT_GENERATION: "4",
+      AGY_CONTEXT_BINDING: "agy-poison",
+      OPENCODE_SESSION_ID: "ses_poison_stale",
+    }
+
+    let beforeHook
+    const warnings = []
+    let mode = "repair"
+    const ctx = {
+      session: {
+        context: () => Effect.succeed([{ id: "msg_j", model: { providerID: "openai", id: "gpt-6.1-sol" } }]),
+      },
+      tool: { hook: (_n, cb) => Effect.sync(() => { beforeHook = cb }) },
+    }
+    await Effect.runPromise(
+      setupSafeguard(ctx, {
+        cleanup: true,
+        ocSh: ocWrapper,
+        baseEnv: poisonedBaseEnv,
+        warn: (m) => warnings.push(m),
+        bridge: (req) =>
+          Effect.sync(() =>
+            "full" in req
+              ? {
+                  results: req.full.map(([before, after]) =>
+                    spacesOnly(before, after) ? { valid: true, text: after } : { valid: false, text: before },
+                  ),
+                }
+              : {
+                  results: req.texts.map((text) => ({
+                    triggered: text.includes("scheduleddesktop") || text.includes("at20"),
+                    glue: text.includes("scheduleddesktop"),
+                    excerpt: text,
+                  })),
+                },
+          ),
+        generate: async (prompt) => {
+          if (mode === "fail") throw new Error("upstream 503")
+          if (mode === "refuse") return { text: JSON.parse(prompt).field + "!" }
+          return { text: JSON.parse(prompt).field.replace("scheduleddesktop", "scheduled desktop") }
+        },
+      }),
+    )
+
+    // 1. Successful repair: clean O21 env strips CC/AGY/stale vars, passes --key call_ok_1, commits Mail notice.
+    const ev1 = {
+      tool: "workflowy_node",
+      input: input("append_note", { text: original }),
+      sessionID: "ses_joined_open",
+      messageID: "msg_j",
+      id: "call_ok_1",
+      agent: "quick-sol61-xhigh",
+    }
+    await Effect.runPromise(beforeHook(ev1))
+    assert.equal(ev1.input.params.text, "The scheduled desktop check is stilltoverify.")
+    assert.equal(warnings.length, 0, `unexpected warnings: ${warnings.join("; ")}`)
+
+    const seen1 = readJsonl(envLog)
+    assert.equal(seen1.length, 1)
+    assert.deepEqual(seen1[0].argv, ["--parent", "[ap:ELHX6D]", "--key", "call_ok_1"])
+    assert.equal(seen1[0].env.OPENCODE_SESSION_ID, "ses_joined_open")
+    assert.equal(seen1[0].env.CC_CONTEXT_EXECUTION_ID, null)
+    assert.equal(seen1[0].env.CC_CONTEXT_GENERATION, null)
+    assert.equal(seen1[0].env.CC_CONTEXT_BINDING, null)
+    assert.equal(seen1[0].env.AGY_CONTEXT_EXECUTION_ID, null)
+    assert.equal(seen1[0].env.AGY_CONTEXT_GENERATION, null)
+    assert.equal(seen1[0].env.AGY_CONTEXT_BINDING, null)
+
+    let msgs = queryMessages()
+    assert.equal(msgs.length, 1)
+    assert.equal(msgs[0].key, "runon:ses_joined_open:call_ok_1")
+    assert.equal(msgs[0].sender, "ses_joined_open")
+    assert.equal(msgs[0].to, "role:primary")
+    assert.match(msgs[0].body, /Repair status: repaired/)
+    assert.equal(readJsonl(capturesLog).length, 1)
+
+    // 2. Same-key dedup (Window B): same session + call_ok_1 skips second capture and commits zero second notice.
+    await Effect.runPromise(
+      beforeHook({
+        tool: "workflowy_node",
+        input: input("append_note", { text: original }),
+        sessionID: "ses_joined_open",
+        messageID: "msg_j",
+        id: "call_ok_1",
+        agent: "quick-sol61-xhigh",
+      }),
+    )
+    assert.equal(readJsonl(capturesLog).length, 1, "Window B key pre-check skips duplicate capture")
+    assert.equal(queryMessages().length, 1, "same-key dedup keeps one notice row")
+
+    // 3. Repair failure preserved verbatim as repair_status="failed" (never "repaired").
+    mode = "fail"
+    const rawFail = input("append_note", { text: original })
+    const evFail = {
+      tool: "workflowy_node",
+      input: rawFail,
+      sessionID: "ses_joined_open",
+      messageID: "msg_j",
+      id: "call_fail_1",
+      agent: "quick-sol61-xhigh",
+    }
+    await Effect.runPromise(beforeHook(evFail))
+    assert.equal(evFail.input, rawFail, "failed repair lets original write proceed unchanged")
+    msgs = queryMessages()
+    assert.equal(msgs.length, 2)
+    assert.equal(msgs[1].key, "runon:ses_joined_open:call_fail_1")
+    assert.match(msgs[1].body, /Repair status: failed/)
+    assert.doesNotMatch(msgs[1].body, /Repair status: repaired/)
+
+    // 4. Validator rejection preserved verbatim as repair_status="refused".
+    mode = "refuse"
+    await Effect.runPromise(
+      beforeHook({
+        tool: "workflowy_node",
+        input: input("append_note", { text: original }),
+        sessionID: "ses_joined_open",
+        messageID: "msg_j",
+        id: "call_refuse_1",
+        agent: "quick-sol61-xhigh",
+      }),
+    )
+    msgs = queryMessages()
+    assert.equal(msgs.length, 3)
+    assert.equal(msgs[2].key, "runon:ses_joined_open:call_refuse_1")
+    assert.match(msgs[2].body, /Repair status: refused/)
+
+    // 5. Short-join silence (non-TEST captures silently, zero Mail row); labelled TEST short join notifies!
+    mode = "repair"
+    const capCountBeforeShort = readJsonl(capturesLog).length
+    await Effect.runPromise(
+      beforeHook({
+        tool: "workflowy_node",
+        input: input("append_note", { text: "count at20 rows" }),
+        sessionID: "ses_joined_open",
+        messageID: "msg_j",
+        id: "call_short_silent",
+        agent: "quick-sol61-xhigh",
+      }),
+    )
+    assert.equal(readJsonl(capturesLog).length, capCountBeforeShort + 1, "short join still captures")
+    assert.equal(queryMessages().length, 3, "non-TEST short join sends zero Mail notice")
+
+    await Effect.runPromise(
+      beforeHook({
+        tool: "workflowy_node",
+        input: input("append_note", { text: "TEST count at20 rows" }),
+        sessionID: "ses_joined_open",
+        messageID: "msg_j",
+        id: "call_short_test",
+        agent: "quick-sol61-xhigh",
+      }),
+    )
+    msgs = queryMessages()
+    assert.equal(msgs.length, 4, "TEST short join sends Mail notice")
+    assert.equal(msgs[3].key, "runon:ses_joined_open:call_short_test")
+
+    // 6. Subject already closed before capture -> zero capture, zero Mail (both short-join and glued).
+    const capBeforeClosed = readJsonl(capturesLog).length
+    await Effect.runPromise(
+      beforeHook({
+        tool: "workflowy_node",
+        input: input("append_note", { text: "count at20 rows" }),
+        sessionID: "ses_joined_closed",
+        messageID: "msg_j",
+        id: "call_closed_short",
+        agent: "quick-sol61-xhigh",
+      }),
+    )
+    await Effect.runPromise(
+      beforeHook({
+        tool: "workflowy_node",
+        input: input("append_note", { text: original }),
+        sessionID: "ses_joined_closed",
+        messageID: "msg_j",
+        id: "call_closed_glue",
+        agent: "quick-sol61-xhigh",
+      }),
+    )
+    assert.equal(readJsonl(capturesLog).length, capBeforeClosed, "closed subject must never capture")
+    assert.equal(queryMessages().length, 4, "closed subject must never send Mail")
+
+    // 7. Subject closes BETWEEN capture and Mail -> capture lands, Mail skipped cleanly!
+    writeFileSync(closeMidFlag, "1\n", "utf8")
+    const capBeforeMid = readJsonl(capturesLog).length
+    const warningsBeforeMid = warnings.length
+    await Effect.runPromise(
+      beforeHook({
+        tool: "workflowy_node",
+        input: input("append_note", { text: original }),
+        sessionID: "ses_joined_mid",
+        messageID: "msg_j",
+        id: "call_close_mid",
+        agent: "quick-sol61-xhigh",
+      }),
+    )
+    assert.equal(readJsonl(capturesLog).length, capBeforeMid + 1, "capture ran before subject closed")
+    assert.equal(queryMessages().length, 4, "pre-Mail subject close fence must skip Mail.send")
+    assert.equal(warnings.length, warningsBeforeMid, "clean fence skip exits 0 without false alert failure warning")
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

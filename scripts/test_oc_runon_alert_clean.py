@@ -54,6 +54,25 @@ def _seed_session(store: Store, sid: str) -> dict[str, str]:
     }
 
 
+def _seed_opencode_session(
+    store: Store,
+    sid: str,
+    *,
+    close_requested_at: float | None = None,
+) -> dict[str, str]:
+    with store.write("state") as tx:
+        tx.execute(
+            """INSERT INTO sessions (
+                id, engine, program, socket, parent, role,
+                seat, seat_number, holds_seat, covered_seq,
+                started_at, close_requested_at, program_kind, close_on_done
+            ) VALUES (?, 'opencode', NULL, NULL, NULL, 'worker',
+                      NULL, NULL, 0, 0, 1000.0, ?, 'freestanding', 0)""",
+            (sid, close_requested_at),
+        )
+    return {"OPENCODE_SESSION_ID": sid}
+
+
 def _patch_attested_unit(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -216,7 +235,9 @@ def test_missing_writer_refuses_loudly_unless_no_notify(
         assert captures == []
         assert list((tmp_path / "receipts").glob("*.json")) == []
 
-        # With --no-notify: local operator escape captures and writes receipt without Mail.send.
+        # With --no-notify: local operator escape captures and writes receipt without Mail.send
+        # once the subject session is positively known open in Room.
+        _seed_opencode_session(store, "ses_worker_1")
         rc_ok = mod.main(
             ["--parent", "[ap:PAR001]", "--no-notify"],
             stdin=io.StringIO(json.dumps(_payload())),
@@ -245,6 +266,7 @@ def test_repair_status_recorded_verbatim_never_claims_repaired_on_failed(
     store = _open_store(tmp_path)
     try:
         sess_env = _seed_session(store, "cc-worker-rs")
+        _seed_opencode_session(store, "ses_worker_1")
         captured_texts: list[str] = []
 
         async def fake_capture(parent: str, text: str, label: str) -> str:
@@ -307,6 +329,7 @@ def test_key_precheck_skips_window_b_capture(tmp_path: Path) -> None:
     store = _open_store(tmp_path)
     try:
         sess_env = _seed_session(store, "cc-worker-wb")
+        _seed_opencode_session(store, "ses_worker_1")
         captures: list[str] = []
 
         async def fake_capture(parent: str, text: str, label: str) -> str:
@@ -353,6 +376,7 @@ def test_capture_failure_exits_nonzero_no_swallow(
     store = _open_store(tmp_path)
     try:
         sess_env = _seed_session(store, "cc-worker-cf")
+        _seed_opencode_session(store, "ses_worker_1")
 
         async def failing_capture(parent: str, text: str, label: str) -> str:
             raise RuntimeError("daemon unreachable on point.capture")
@@ -385,6 +409,7 @@ def test_receipt_has_no_delivery_status_or_xdg_env(
     store = _open_store(tmp_path)
     try:
         sess_env = _seed_session(store, "cc-worker-rcpt")
+        _seed_opencode_session(store, "ses_worker_1")
 
         async def fake_capture(parent: str, text: str, label: str) -> str:
             return "[ap:CAPRC1]"
@@ -437,6 +462,7 @@ def test_short_joins_only_non_test_skips_notice_cleanly(
     store = _open_store(tmp_path)
     try:
         _patch_no_attested_unit(monkeypatch, tmp_path)
+        _seed_opencode_session(store, "ses_worker_1")
         captures: list[str] = []
 
         async def fake_capture(parent: str, text: str, label: str) -> str:
@@ -461,6 +487,195 @@ def test_short_joins_only_non_test_skips_notice_cleanly(
         )
         assert captures == ["detection"]
         assert res["message_id"] is None
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+    finally:
+        store.close()
+
+
+def test_o21_opencode_session_env_admitted_and_conflicting_identities_refused(
+    tmp_path: Path,
+) -> None:
+    """Locked O21 route: clean OPENCODE_SESSION_ID passes existing I-3; mixed identity vars refuse several_identities."""
+    store = _open_store(tmp_path)
+    try:
+        oc_env = _seed_opencode_session(store, "ses_oc_hook_1")
+        cc_env = _seed_session(store, "cc-other-1")
+        captures: list[str] = []
+
+        async def fake_capture(parent: str, text: str, label: str) -> str:
+            captures.append(label)
+            return "[ap:CAPOC1]"
+
+        res = asyncio.run(
+            mod.publish_alert(
+                _payload(session="ses_oc_hook_1", call="call_oc_1", repair_status="repaired"),
+                "[ap:ELHX6D]",
+                tmp_path / "receipts",
+                key="call_oc_1",
+                store=store,
+                env=oc_env,
+                capture_fn=fake_capture,
+            )
+        )
+        assert captures == ["detection"]
+        assert isinstance(res["message_id"], int)
+        row = Room.over(store).message_by_key("runon:ses_oc_hook_1:call_oc_1")["data"]
+        assert row["sender"] == "ses_oc_hook_1"
+        assert row["to"] == "role:primary"
+        assert row["kind"] == "notice"
+        assert "Repair status: repaired" in (row["body"] or "")
+
+        # Conflicting Claude + OpenCode identity vars in env must refuse loudly before capture.
+        mixed_env = {**cc_env, **oc_env}
+        with pytest.raises(mod.AlertRefused, match="several_identities"):
+            asyncio.run(
+                mod.publish_alert(
+                    _payload(session="ses_oc_hook_1", call="call_oc_2", repair_status="repaired"),
+                    "[ap:ELHX6D]",
+                    tmp_path / "receipts",
+                    key="call_oc_2",
+                    store=store,
+                    env=mixed_env,
+                    capture_fn=fake_capture,
+                )
+            )
+        assert len(captures) == 1
+    finally:
+        store.close()
+
+
+def test_subject_close_fence_before_capture_and_between_capture_and_mail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Subject Room.session(subject, live=False).close_requested_at IS NULL fence runs before capture AND before Mail."""
+    store = _open_store(tmp_path)
+    try:
+        # 1. Distinct open writer (job:oc-upgrade-watch) reporting on a CLOSED subject -> fenced BEFORE capture.
+        _patch_attested_unit(monkeypatch, tmp_path, unit="oc-upgrade-watch.service")
+        _seed_opencode_session(store, "ses_closed_before", close_requested_at=1500.0)
+        captures: list[str] = []
+
+        async def fake_capture(parent: str, text: str, label: str) -> str:
+            captures.append(label)
+            return "[ap:CAPFENCE1]"
+
+        rc_before = mod.main(
+            ["--parent", "[ap:ELHX6D]", "--key", "call_closed_before"],
+            stdin=io.StringIO(json.dumps(_payload(session="ses_closed_before", repair_status="failed"))),
+            store=store,
+            env={},
+            root=tmp_path / "receipts",
+            capture_fn=fake_capture,
+        )
+        out_before = json.loads(capsys.readouterr().out)
+        assert rc_before == 0
+        assert out_before["skipped"] is True
+        assert out_before["skip_reason"] == "subject_close_requested"
+        assert out_before["stage"] == "before_capture"
+        assert out_before["anchor"] is None
+        assert out_before["message_id"] is None
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+        assert list((tmp_path / "receipts").glob("*.json")) == []
+
+        # 2. Short-joins-only (needs_notice=False) on a closed subject -> STILL fenced before capture.
+        res_short_closed = asyncio.run(
+            mod.publish_alert(
+                _payload(
+                    session="ses_closed_before",
+                    repair_status="none",
+                    hits=[{"field": "text", "glue": False, "excerpt": "at20"}],
+                ),
+                "[ap:ELHX6D]",
+                tmp_path / "receipts",
+                store=store,
+                env={},
+                capture_fn=fake_capture,
+            )
+        )
+        assert res_short_closed["skipped"] is True
+        assert res_short_closed["stage"] == "before_capture"
+        assert captures == []
+
+        # 3. Subject closes BETWEEN capture and Mail.send -> capture landed, Mail.send skipped!
+        oc_env = _seed_opencode_session(store, "ses_close_mid", close_requested_at=None)
+
+        async def closing_capture(parent: str, text: str, label: str) -> str:
+            captures.append(label)
+            with store.write("state") as tx:
+                tx.execute(
+                    "UPDATE sessions SET close_requested_at = 2500.0 WHERE id = ?",
+                    ("ses_close_mid",),
+                )
+            return "[ap:CAPMID1]"
+
+        rc_mid = mod.main(
+            ["--parent", "[ap:ELHX6D]", "--key", "call_close_mid"],
+            stdin=io.StringIO(json.dumps(_payload(session="ses_close_mid", repair_status="repaired"))),
+            store=store,
+            env=oc_env,
+            root=tmp_path / "receipts",
+            capture_fn=closing_capture,
+        )
+        out_mid = json.loads(capsys.readouterr().out)
+        assert rc_mid == 0
+        assert out_mid["skipped"] is True
+        assert out_mid["skip_reason"] == "subject_close_requested"
+        assert out_mid["stage"] == "before_mail"
+        assert out_mid["anchor"] == "[ap:CAPMID1]"
+        assert out_mid["message_id"] is None
+        assert captures == ["detection"]
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+        assert list((tmp_path / "receipts").glob("*.json")) == []
+    finally:
+        store.close()
+
+
+def test_subject_unknown_never_decided_as_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing, blank, or unrowed subject sessions refuse loudly instead of treating unknown as open."""
+    store = _open_store(tmp_path)
+    try:
+        _patch_attested_unit(monkeypatch, tmp_path, unit="oc-upgrade-watch.service")
+        captures: list[str] = []
+
+        async def fake_capture(parent: str, text: str, label: str) -> str:
+            captures.append(label)
+            return "[ap:CAPUNK]"
+
+        # Unrowed subject session -> subject_not_found (even with --no-notify or attested writer).
+        with pytest.raises(mod.AlertRefused, match="subject_not_found"):
+            asyncio.run(
+                mod.publish_alert(
+                    _payload(session="ses_does_not_exist"),
+                    "[ap:ELHX6D]",
+                    tmp_path / "receipts",
+                    no_notify=True,
+                    store=store,
+                    env={},
+                    capture_fn=fake_capture,
+                )
+            )
+
+        # Missing or blank payload.session -> subject_session_unknown.
+        for bad_session in (None, "", "   "):
+            with pytest.raises(mod.AlertRefused, match="subject_session_unknown"):
+                asyncio.run(
+                    mod.publish_alert(
+                        _payload(session=bad_session),
+                        "[ap:ELHX6D]",
+                        tmp_path / "receipts",
+                        store=store,
+                        env={},
+                        capture_fn=fake_capture,
+                    )
+                )
+
+        assert captures == []
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
     finally:
         store.close()

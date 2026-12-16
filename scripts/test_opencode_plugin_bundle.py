@@ -303,7 +303,7 @@ registerHooks({{
 }})
 
 const {{ Effect }} = await import("effect")
-const {{ default: Bundle, SOURCE_RPC, COMPANION_PLUGIN_IDS, runScopedJSON }} = await import({json.dumps(str(snap_root / "plugins" / "index.ts"))})
+const {{ default: Bundle, SOURCE_RPC, COMPANION_PLUGIN_IDS, runScopedJSON, opencodeSessionEnv }} = await import({json.dumps(str(snap_root / "plugins" / "index.ts"))})
 
 assert.equal(Bundle.id, "opencode-companion.bundle")
 assert.equal(typeof Bundle.effect, "function")
@@ -362,11 +362,32 @@ await Effect.runPromise(Effect.scoped(Bundle.effect(happyCtx)))
 assert.equal(happyRpcRegistered, true, "SOURCE_RPC must register when all 10 children succeed")
 assert.ok(happyToolHooks >= 5, "all tool-hooking plugins (Effect-native and Promise-adapted) must register")
 
-// 2. runScopedJSON: normal JSON success with stdin payload, and visible failures on non-zero / invalid JSON.
+// 2. runScopedJSON: normal JSON success with stdin payload, explicit O21 env forwarding, and visible failures.
 const echoed = await Effect.runPromise(
   runScopedJSON(process.execPath, ["-e", "let d=''; process.stdin.on('data',c=>d+=c); process.stdin.on('end',()=>console.log(JSON.stringify({{ got: JSON.parse(d) }})))"], {{ hello: 42 }})
 )
 assert.deepEqual(echoed, {{ got: {{ hello: 42 }} }})
+const cleanEnv = opencodeSessionEnv("ses_o21_bundle", {{
+  ...process.env,
+  CC_CONTEXT_EXECUTION_ID: "cc-stale",
+  CC_CONTEXT_GENERATION: "2",
+  CC_CONTEXT_BINDING: "secret",
+  AGY_CONTEXT_EXECUTION_ID: "agy-stale",
+  AGY_CONTEXT_GENERATION: "1",
+  AGY_CONTEXT_BINDING: "secret2",
+  OPENCODE_SESSION_ID: "ses_stale",
+}})
+const seenEnv = await Effect.runPromise(
+  runScopedJSON(
+    process.execPath,
+    ["-e", "console.log(JSON.stringify({{ oc: process.env.OPENCODE_SESSION_ID ?? null, cc: process.env.CC_CONTEXT_EXECUTION_ID ?? null, agy: process.env.AGY_CONTEXT_EXECUTION_ID ?? null }}))"],
+    undefined,
+    cleanEnv,
+  )
+)
+assert.deepEqual(seenEnv, {{ oc: "ses_o21_bundle", cc: null, agy: null }})
+const emptyEnv = opencodeSessionEnv("", cleanEnv)
+assert.equal(emptyEnv.OPENCODE_SESSION_ID, undefined)
 await assert.rejects(() => Effect.runPromise(runScopedJSON(process.execPath, ["-e", "process.stderr.write('boom'); process.exit(3)"])), /boom/)
 await assert.rejects(() => Effect.runPromise(runScopedJSON(process.execPath, ["-e", "console.log('not-json')"])), /invalid JSON/)
 
@@ -445,7 +466,6 @@ def test_failed_candidate_fallback_keeps_old_rpc_and_fails_verification(tmp_path
             s.verify_active_plugin_source(
                 expected_commit=new_commit,
                 expected_plugin_dir=new_dir,
-                wait_seconds=0.0,
             )
 
 
