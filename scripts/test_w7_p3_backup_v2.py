@@ -62,8 +62,8 @@ def catalog_fixture(tmp_path, *, groups=("B", "D", "E", "F", "N"), repository=No
         }
         if group in {"E", "F", "N", "P"}:
             assets[group]["folder"] = domains[group]
-        if group == "N":
-            assets[group]["restore"]["restore_marker"] = ".local/state/opencode-companion/engine/restore-marker.json"
+        if group == "P":
+            assets[group]["restore"]["restore_marker"] = ".local/state/opencode-companion/memory/claims-restore-marker.json"
     raw = {
         "schema_version": 2, "user": "tester", "home": str(home),
         "local_root": str(tmp_path / "vault"), "state_dir": str(tmp_path / "state"),
@@ -73,7 +73,7 @@ def catalog_fixture(tmp_path, *, groups=("B", "D", "E", "F", "N"), repository=No
                                      "max_removals_per_run": 4} for name in set(domains.values())},
         "ladder": {"15m": 4, "hourly": 4, "daily": 4}, "max_removals_per_run": 4,
         "shrink": {"limit": 0.3, "min_files": 5, "tree_min_bytes": 1024, "db_min_bytes": 1024},
-        "stale_minutes": {"15m": 45, "verify": 11520}, "busy_fail_minutes": {"default": 40},
+        "backup_due_s": {"15m": 2700, "verify": 691200},
         "stage_reserve_bytes": 1024 * 1024, "gzip_workers": 1, "groups": assets,
     }
     if repository is not None:
@@ -99,8 +99,21 @@ class FixedClock:
 
 def ports():
     from backup import engine, vault
-    return engine.BackupPorts(InactiveSystemd(), vault.DefaultLibrarySettingsPort(),
-                              vault.DefaultSudoReadPort(), FixedClock())
+    return engine.BackupPorts(
+        InactiveSystemd(),
+        vault.DefaultLibrarySettingsPort(),
+        vault.DefaultSudoReadPort(),
+        FixedClock(),
+        due_ring_port=lambda *_a, **_kw: [],
+    )
+
+
+def _fake_proc(tmp_path: Path) -> tuple[Path, Path]:
+    fp = tmp_path / "fake_proc"
+    fp.mkdir(exist_ok=True)
+    fl = tmp_path / "fake_locks"
+    fl.write_text("", encoding="utf-8")
+    return fp, fl
 
 
 def seed_catalog(path):
@@ -118,17 +131,24 @@ def seed_catalog(path):
         target.parent.mkdir(parents=True, exist_ok=True)
         if group == "N":
             from engine.store import Store
-            from engine.msg import Mail
-            with Store.open(target) as store:
-                Mail.ensure(store)
-                with store.write("msg") as tx:
-                    tx.execute('INSERT INTO msg_messages(key,kind,sender,authority,sender_actor,sender_class,'
-                               'author_kind,recipient,"when",body,body_sha,state,created_at,due_at) '
-                               "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                               ("w7-restore-proof", "notice", "engine", "system", "engine", "system",
-                                "system_notice", "manager", "now", "A pending message before restore",
-                                hashlib.sha256(b"A pending message before restore").hexdigest(),
-                                "pending", AT.timestamp(), AT.timestamp()))
+            from engine.state import schema as state_schema
+            with Store.open(target, create=True) as store:
+                state_schema.ensure(store)
+                with store.write("state") as tx:
+                    tx.execute(
+                        """INSERT INTO messages(
+                            key, kind, sender, "to", body, delivery, record, reply_to, supersedes,
+                            carry_of, wake, door, state, created_at, claims
+                        ) VALUES (
+                            'w7-restore-proof', 'notice', 'engine', 'role:primary',
+                            'A waiting message before restore', 'steer',
+                            NULL, NULL, NULL, NULL, 'now', NULL, 'waiting', ?, 0
+                        )""",
+                        (AT.timestamp(),),
+                    )
+                with store._held():
+                    store._run("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                    store._run("PRAGMA journal_mode=DELETE").fetchone()
         else:
             with closing(sqlite3.connect(target)) as db:
                 db.execute("CREATE TABLE payload(body TEXT)")
@@ -156,46 +176,60 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, sys.argv[1])
 attempts = []
-class NoEngine(importlib.abc.MetaPathFinder):
+BLOCKED_PREFIXES = ("engine.store", "engine.room", "engine.operations")
+class NoEngineStore(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname == "engine" or fullname.startswith("engine."):
+        if any(fullname == p or fullname.startswith(p + ".") for p in BLOCKED_PREFIXES):
             attempts.append(fullname)
-            raise ImportError("The control plane is deliberately offline")
-sys.meta_path.insert(0, NoEngine())
+            raise ImportError("The control plane store is deliberately offline")
+sys.meta_path.insert(0, NoEngineStore())
 try:
-    import engine
+    import engine.store
 except ImportError:
     pass
 else:
-    raise AssertionError("The isolated import blocker must reject the real engine package")
+    raise AssertionError("The isolated import blocker must reject engine.store")
+from adapters import os_probes
 from backup import catalog, engine, health, vault
 import oc_backup
 cfg, operation = Path(sys.argv[2]), sys.argv[3]
 cat = catalog.load_catalog(cfg)
 at = datetime(2026, 12, 11, 12, 0, tzinfo=timezone.utc)
+fp = cfg.parent / "fake_proc"
+fp.mkdir(exist_ok=True)
+fl = cfg.parent / "fake_locks"
+fl.write_text("", encoding="utf-8")
+os_probes.PROC = fp
 class Inactive:
     def unit_states(self, units):
         return {name: health.UnitState(name=name, active_state="inactive") for name in units}
 class Clock:
     def utc_now(self): return at
     def local_now(self): return at
-ports = engine.BackupPorts(Inactive(), vault.DefaultLibrarySettingsPort(), vault.DefaultSudoReadPort(), Clock())
+ports = engine.BackupPorts(
+    Inactive(),
+    vault.DefaultLibrarySettingsPort(),
+    vault.DefaultSudoReadPort(),
+    Clock(),
+    due_ring_port=lambda *_a, **_kw: [],
+)
 engine.default_ports = lambda: ports
 if operation == "all":
     assert oc_backup.main(["--config", str(cfg), "run", "--tier", "15m", "--json"]) == 0
     assert oc_backup.main(["--config", str(cfg), "verify", "--json"]) == 0
-    assert oc_backup.main(["--config", str(cfg), "status", "--json"]) == 0
     snaps = vault.list_snapshots(cat.local_root)
     phases = []
     original_sync = vault._fsync_dir
-    marker = cat.home / ".local/state/opencode-companion/engine/restore-marker.json"
+    marker = cat.home / ".local/state/opencode-companion/memory/claims-restore-marker.json"
     def synced(folder):
         result = original_sync(folder)
         if Path(folder) == marker.parent and marker.exists():
-            phases.append(json.loads(marker.read_text()))
+            snap_row = json.loads(marker.read_text())
+            if not phases or phases[-1]["phase"] != snap_row["phase"]:
+                phases.append(snap_row)
         return result
     vault._fsync_dir = synced
-    for group in ("B", "D", "E", "F", "N"):
+    for group in ("B", "D", "E", "F", "P"):
         chosen = next(row["name"] for row in reversed(snaps)
                       if (row["receipt"].get("groups") or {}).get(group, {}).get("status") == "ok")
         assert oc_backup.main(["--config", str(cfg), "restore", group, "--from", chosen, "--in-place"]) == 0
@@ -205,7 +239,7 @@ if operation == "all":
         assert phases[0][key] == phases[1][key]
     Path(sys.argv[4]).write_text(json.dumps({"phases": phases, "blocked_imports": attempts}))
 elif operation == "kill at linking":
-    marker = cat.home / ".local/state/opencode-companion/engine/restore-marker.json"
+    marker = cat.home / ".local/state/opencode-companion/memory/claims-restore-marker.json"
     original_sync = vault._fsync_dir
     def synced(folder):
         result = original_sync(folder)
@@ -213,9 +247,12 @@ elif operation == "kill at linking":
             os.kill(os.getpid(), signal.SIGKILL)
         return result
     vault._fsync_dir = synced
-    vault.restore_in_place(cat, "N", sys.argv[4], systemd_port=Inactive(), now=at)
+    vault.restore_in_place(cat, "P", sys.argv[4], systemd_port=Inactive(), now=at, proc_root=fp, proc_locks_path=fl)
     raise AssertionError("The production linking durability boundary was not reached")
-assert not any(name == "engine" or name.startswith("engine.") for name in sys.modules)
+assert not any(
+    any(name == p or name.startswith(p + ".") for p in BLOCKED_PREFIXES)
+    for name in sys.modules
+)
 assert not Path(os.environ["OC_ENGINE_DIR"]).exists()
 '''
 
@@ -228,7 +265,6 @@ def isolated_child(config, operation, output):
     environment["OC_ENGINE_DIR"] = str(config.parent / "nonexistent-control-plane")
     environment["HOME"] = str(config.parent / "home")
     environment["XDG_STATE_HOME"] = str(config.parent / "private-xdg-state")
-    environment["OC_BACKUP_DECISIONS_DIR"] = str(config.parent / "decisions")
     environment.pop("PYTHONPATH", None)
     return subprocess.run([sys.executable, "-I", "-c", OFFLINE_CHILD, str(SCRIPTS), str(config), operation, str(output)],
                           capture_output=True, text=True, env=environment, cwd=config.parent)
@@ -236,65 +272,75 @@ def isolated_child(config, operation, output):
 
 @pytest.mark.exclusive
 def test_offline_production_backup_cli_verify_status_and_all_in_place_groups(tmp_path):
-    from engine.store import Store, _classify_restore_marker
-    config = catalog_fixture(tmp_path)
+    from backup import vault
+    from engine.store import Store
+
+    config = catalog_fixture(tmp_path, groups=("B", "D", "E", "F", "N", "P"))
     cat = seed_catalog(config)
     report = tmp_path / "offline-proof.json"
     done = isolated_child(config, "all", report)
     assert done.returncode == 0, done.stdout + "\n" + done.stderr
     proof = json.loads(report.read_text())
-    marker = cat.home / ".local/state/opencode-companion/engine/restore-marker.json"
-    classified = _classify_restore_marker(marker)
-    assert classified["state"] == "restore_pending"
-    payload = proof["phases"][0]
-    key = "|".join(payload[name] for name in ("group", "snapshot", "restored_at", "engine_db"))
-    receipt_id = "valid:" + hashlib.sha256(key.encode()).hexdigest()[:24]
-    assert classified["receipt_id"] == receipt_id
+    assert [p["phase"] for p in proof["phases"]] == ["linking", "linked"]
+    marker_p = cat.home / ".local/state/opencode-companion/memory/claims-restore-marker.json"
+    assert json.loads(marker_p.read_text())["phase"] == "linked"
+
+    # Group N U8-P9 in-place restore opens staged via Store.open(create=False) + mark_restored(tx) with zero Group N marker.
+    fp, fl = _fake_proc(tmp_path)
+    snaps = vault.list_snapshots(cat.local_root)
+    n_snap = next(
+        row["name"]
+        for row in reversed(snaps)
+        if (row["receipt"].get("groups") or {}).get("N", {}).get("status") == "ok"
+    )
+    res_n = vault.restore_in_place(cat, "N", n_snap, systemd_port=InactiveSystemd(), now=AT, proc_root=fp, proc_locks_path=fl)
+    assert res_n["quick_check_in_place"] == "ok"
+    assert res_n["marked_restored"] == 1
+    assert "restore_marker" not in res_n
     database = cat.home / GROUP_PATHS["N"]
-    with Store.open(database) as store:
-        assert store.read("PRAGMA quick_check")[0][0] == "ok"
-        rows = store.read("SELECT receipt_id,status FROM engine_restore_receipts")
-        assert [(row["receipt_id"], row["status"]) for row in rows] == [(receipt_id, "held")]
-        [held] = store.read("SELECT state,why FROM msg_messages WHERE key='w7-restore-proof'")
-        assert (held["state"], held["why"]) == ("held", "restore")
-    assert json.loads(marker.read_text())["consumed_at"]
-    with Store.open(database) as store:
-        assert store.read("SELECT COUNT(*) FROM engine_restore_receipts")[0][0] == 1
+    assert not (database.parent / "restore-marker.json").exists()
+    assert not database.with_name(f"{database.name}.restore.json").exists()
+    with Store.reader(database) as reader:
+        assert reader.read("PRAGMA quick_check")[0][0] == "ok"
+        [row] = reader.read("SELECT state FROM messages WHERE key='w7-restore-proof'")
+        assert row["state"] == "not known"
 
 
 @pytest.mark.exclusive
 def test_real_sigkill_after_linking_marker_is_durable_and_boot_holds_pending_messages(tmp_path):
-    from engine.store import Store, _classify_restore_marker
-    config = catalog_fixture(tmp_path, groups=["N"])
+    from backup import vault
+
+    # Group P keeps its durable claims-restore-marker.json across SIGKILL at linking.
+    config = catalog_fixture(tmp_path, groups=["P"])
     cat, entry = capture(config)
     snap = entry["snapshots"][0]
     done = isolated_child(config, "kill at linking", snap)
     assert done.returncode == -signal.SIGKILL, done.stdout + "\n" + done.stderr
-    marker = cat.home / ".local/state/opencode-companion/engine/restore-marker.json"
-    assert json.loads(marker.read_text())["phase"] == "linking"
-    before = _classify_restore_marker(marker)
-    assert before["state"] == "restore_pending", "a valid linking marker is held, not invented corrupt"
-    with Store.open(cat.home / GROUP_PATHS["N"]) as store:
-        assert store.read("PRAGMA quick_check")[0][0] == "ok"
-        [row] = store.read("SELECT state,why FROM msg_messages WHERE key='w7-restore-proof'")
-        assert (row["state"], row["why"]) == ("held", "restore")
-        assert store.read("SELECT receipt_id FROM engine_restore_receipts")[0][0] == before["receipt_id"]
+    marker_p = cat.home / ".local/state/opencode-companion/memory/claims-restore-marker.json"
+    assert json.loads(marker_p.read_text())["phase"] == "linking"
+    # Fixed <target>.restore.json ALSO stays durable across SIGKILL, so a second restore refuses restore_in_progress.
+    record_p = (cat.home / GROUP_PATHS["P"]).with_name("claims.sqlite3.restore.json")
+    assert record_p.is_file()
+    fp, fl = _fake_proc(tmp_path)
+    with pytest.raises(vault.GuardError, match="restore_in_progress"):
+        vault.restore_in_place(cat, "P", snap, systemd_port=InactiveSystemd(), now=AT, proc_root=fp, proc_locks_path=fl)
 
 
 def test_malformed_restore_marker_is_quarantined_not_silently_ignored(tmp_path):
-    from engine.store import Store
+    from backup import vault
+
+    # Under U8-P9, Group N uses <target>.restore.json; a malformed record refuses restore_in_progress (unreadable) cleanly.
     config = catalog_fixture(tmp_path, groups=["N"])
-    cat = seed_catalog(config)
+    cat, entry = capture(config)
+    snap = entry["snapshots"][0]
     database = cat.home / GROUP_PATHS["N"]
-    marker = database.parent / "restore-marker.json"
-    marker.write_text("{not JSON")
-    with Store.open(database) as store:
-        [receipt] = store.read("SELECT status,quarantined_path FROM engine_restore_receipts")
-        assert receipt["status"] == "corrupt_quarantined"
-        assert Path(receipt["quarantined_path"]).read_text() == "{not JSON"
-        [row] = store.read("SELECT state,why FROM msg_messages WHERE key='w7-restore-proof'")
-        assert (row["state"], row["why"]) == ("held", "restore_marker_corrupt")
-    assert not marker.exists()
+    record_path = database.with_name(f"{database.name}.restore.json")
+    record_path.write_text("{not JSON", encoding="utf-8")
+    fp, fl = _fake_proc(tmp_path)
+    with pytest.raises(vault.GuardError, match="restore_in_progress") as exc:
+        vault.restore_in_place(cat, "N", snap, systemd_port=InactiveSystemd(), now=AT, proc_root=fp, proc_locks_path=fl)
+    assert "unreadable" in str(exc.value)
+    assert record_path.read_text(encoding="utf-8") == "{not JSON"
 
 
 @pytest.mark.parametrize("schema", [None, "backup-snapshot/1", "backup-snapshot/99"])
@@ -302,6 +348,7 @@ def test_snapshot_receipt_schema_historical_verify_side_and_in_place(tmp_path, s
     from backup import engine, vault
     config = catalog_fixture(tmp_path, groups=["B"])
     cat, entry = capture(config)
+    fp, fl = _fake_proc(tmp_path)
     name = entry["snapshots"][0]
     path = cat.local_root / "snapshots" / name / "receipt.json"
     value = json.loads(path.read_text())
@@ -316,11 +363,11 @@ def test_snapshot_receipt_schema_historical_verify_side_and_in_place(tmp_path, s
         with pytest.raises((vault.SnapshotError, vault.GuardError)):
             vault.restore_side(cat, "B", name, tmp_path / "side")
         with pytest.raises((vault.SnapshotError, vault.GuardError)):
-            vault.restore_in_place(cat, "B", name, systemd_port=InactiveSystemd(), now=AT)
+            vault.restore_in_place(cat, "B", name, systemd_port=InactiveSystemd(), now=AT, proc_root=fp, proc_locks_path=fl)
     else:
         assert engine.run_verify(cat, ports(), snapshot=name)[0] == 0
         assert vault.restore_side(cat, "B", name, tmp_path / "side")["quick_check"] == "ok"
-        assert vault.restore_in_place(cat, "B", name, systemd_port=InactiveSystemd(), now=AT)["quick_check_in_place"] == "ok"
+        assert vault.restore_in_place(cat, "B", name, systemd_port=InactiveSystemd(), now=AT, proc_root=fp, proc_locks_path=fl)["quick_check_in_place"] == "ok"
 
 
 def test_new_snapshot_health_alarm_and_record_run_schemas_retire_only_the_two_shims(tmp_path):

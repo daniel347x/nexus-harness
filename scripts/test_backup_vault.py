@@ -67,8 +67,7 @@ def _make_config(tmp_path: Path, *, in_place_n: bool = False) -> tuple[Path, Pat
         "ladder": {"15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 2, "monthly": 2},
         "max_removals_per_run": 4,
         "shrink": {"limit": 0.3, "min_files": 5, "tree_min_bytes": 1024, "db_min_bytes": 1024},
-        "stale_minutes": {"15m": 45, "daily": 1560, "verify": 11520},
-        "busy_fail_minutes": {"default": 40, "daily": 60},
+        "backup_due_s": {"15m": 2700, "daily": 93600, "verify": 691200},
         "stage_reserve_bytes": 1024 * 1024,
         "gzip_workers": 2,
         "groups": {
@@ -97,7 +96,6 @@ def _make_config(tmp_path: Path, *, in_place_n: bool = False) -> tuple[Path, Pat
                 "restore": {
                     "in_place_enabled": in_place_n,
                     "units": ["oc-engine.service"],
-                    "restore_marker": ".local/state/opencode-companion/engine/restore-marker.json",
                     "stop": "oc-engine.service",
                     "start": "oc.sh engine start",
                 },
@@ -390,15 +388,43 @@ def test_restore_group_n_in_place_gate_owner_running_and_l1_marker(tmp_path):
         def local_now(self) -> datetime:
             return self._dt.astimezone()
 
-    # Seed Group N DB & run 15m backup with default in_place_enabled=False.
+    # Seed real Group N Store with a waiting message & run 15m backup with default in_place_enabled=False.
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    fake_proc = tmp_path / "fake_proc"
+    fake_proc.mkdir()
+    fake_locks = tmp_path / "fake_locks"
+    fake_locks.write_text("", encoding="utf-8")
+
     cfg_path, home, local_root, state_dir, dec_dir = _make_config(tmp_path, in_place_n=False)
     engine_db = home / ".local" / "state" / "opencode-companion" / "engine" / "engine.sqlite3"
-    _create_sqlite(engine_db, [(1, "snapshot-truth")], wal=True)
+    s0 = Store.open(engine_db, create=True)
+    try:
+        state_schema.ensure(s0)
+        with s0.write("state") as tx:
+            tx.execute(
+                """INSERT INTO messages (
+                    key, kind, sender, "to", body, delivery, record, reply_to, supersedes,
+                    carry_of, wake, door, state, created_at, claims
+                ) VALUES (
+                    'v:wait:1', 'steer', 'engine', 'role:primary', 'snapshot truth', 'steer',
+                    NULL, NULL, NULL, NULL, 'now', NULL, 'waiting', 1000.0, 0
+                )"""
+            )
+    finally:
+        s0.close()
     cat = catalog.load_catalog(cfg_path, dec_dir)
     init_vaults(cat)
 
     t0 = datetime(2026, 12, 9, 10, 15, tzinfo=timezone.utc)
-    ports = engine.BackupPorts(_FakeSystemd(False), vault.DefaultLibrarySettingsPort(), vault.DefaultSudoReadPort(), _FakeClock(t0))
+    ports = engine.BackupPorts(
+        _FakeSystemd(False),
+        vault.DefaultLibrarySettingsPort(),
+        vault.DefaultSudoReadPort(),
+        _FakeClock(t0),
+        due_ring_port=lambda *_a, **_kw: [],
+    )
     code, entry = engine.run_tier(cat, "15m", ports)
     assert code == 0, entry
     n_snap = next(s for s in entry["snapshots"] if s.endswith("-engine"))
@@ -409,33 +435,37 @@ def test_restore_group_n_in_place_gate_owner_running_and_l1_marker(tmp_path):
     assert side_res["quick_check"] == "ok"
     assert Path(side_res["path"]).is_file()
 
-    # 2. In-place restore MUST refuse with w2a_reader_not_landed while in_place_enabled=False!
-    with pytest.raises(GuardError, match="w2a_reader_not_landed"):
-        restore_in_place(cat, "N", n_snap, systemd_port=_FakeSystemd(False))
+    # 2. In-place restore MUST refuse with in_place_disabled while in_place_enabled=False!
+    with pytest.raises(GuardError, match="in_place_disabled"):
+        restore_in_place(cat, "N", n_snap, systemd_port=_FakeSystemd(False), proc_root=fake_proc, proc_locks_path=fake_locks)
 
-    # 3. Flip in_place_enabled=True (as W2-A commit will do atomically): refuses if oc-engine.service active!
+    # 3. Flip in_place_enabled=True: refuses if oc-engine.service active!
     cfg_enabled, _, _, _, _ = _make_config(tmp_path, in_place_n=True)
     cat_on = catalog.load_catalog(cfg_enabled, dec_dir)
     with pytest.raises(GuardError, match="owner_running"):
-        restore_in_place(cat_on, "N", n_snap, systemd_port=_FakeSystemd(True))
+        restore_in_place(cat_on, "N", n_snap, systemd_port=_FakeSystemd(True), proc_root=fake_proc, proc_locks_path=fake_locks)
 
-    # 4. Mutate live DB, stop oc-engine.service, run restore_in_place -> moves old aside, restores DB, writes L1 marker!
-    _create_sqlite(engine_db, [(1, "corrupted-later")], wal=True)
-    res = restore_in_place(cat_on, "N", n_snap, systemd_port=_FakeSystemd(False), now=t0)
+    # 4. Mutate live DB, stop oc-engine.service, run restore_in_place -> U8-P9 moves old aside, marks restored on staged, zero Group N marker!
+    s_mut = Store.open(engine_db, create=False)
+    try:
+        with s_mut.write("state") as tx:
+            tx.execute("UPDATE messages SET body = 'corrupted-later' WHERE key = 'v:wait:1'")
+    finally:
+        s_mut.close()
+    res = restore_in_place(cat_on, "N", n_snap, systemd_port=_FakeSystemd(False), now=t0, proc_root=fake_proc, proc_locks_path=fake_locks)
     assert res["quick_check_in_place"] == "ok"
-    with sqlite3.connect(f"file:{engine_db}?mode=ro", uri=True) as con:
-        assert con.execute("SELECT id, val FROM items").fetchall() == [(1, "snapshot-truth")]
-
-    marker_path = Path(res["restore_marker"])
-    assert marker_path.is_file()
-    assert (marker_path.stat().st_mode & 0o777) == 0o600
-    marker = json.loads(marker_path.read_text(encoding="utf-8"))
-    assert marker["schema_version"] == 1
-    assert marker["group"] == "N"
-    assert marker["snapshot"] == n_snap
-    assert marker["engine_db"] == str(engine_db)
-    assert marker["consumed_at"] is None
-    assert "db" in marker["moved_aside"] and Path(marker["moved_aside"]["db"]).is_file()
+    assert res["marked_restored"] == 1
+    assert "restore_marker" not in res
+    assert not (engine_db.parent / "restore-marker.json").exists()
+    assert not engine_db.with_name(f"{engine_db.name}.restore.json").exists()
+    assert "engine.sqlite3" in res["moved_aside"]
+    assert (engine_db.parent / res["moved_aside"]["engine.sqlite3"]).is_file()
+    r = Store.reader(engine_db)
+    try:
+        row = r.read("SELECT body, state FROM messages WHERE key = 'v:wait:1'")[0]
+        assert (row["body"], row["state"]) == ("snapshot truth", "not known")
+    finally:
+        r.close()
 
 
 def test_syncback_window_typed_guard():
@@ -466,13 +496,23 @@ def test_restore_gates_win_and_legacy_ok_missing_required_is_refused(tmp_path):
         def local_now(self) -> datetime:
             return self._dt.astimezone()
 
+    fake_proc = tmp_path / "fake_proc"
+    fake_proc.mkdir()
+    fake_locks = tmp_path / "fake_locks"
+    fake_locks.write_text("", encoding="utf-8")
     cfg_path, home, local_root, _state, dec_dir = _make_config(tmp_path, in_place_n=False)
     engine_db = home / ".local" / "state" / "opencode-companion" / "engine" / "engine.sqlite3"
     _create_sqlite(engine_db, [(1, "snapshot-truth")], wal=True)
     cat = catalog.load_catalog(cfg_path, dec_dir)
     init_vaults(cat)
     t0 = datetime(2026, 12, 9, 10, 15, tzinfo=timezone.utc)
-    ports = engine.BackupPorts(_FakeSystemd(False), vault.DefaultLibrarySettingsPort(), vault.DefaultSudoReadPort(), _FakeClock(t0))
+    ports = engine.BackupPorts(
+        _FakeSystemd(False),
+        vault.DefaultLibrarySettingsPort(),
+        vault.DefaultSudoReadPort(),
+        _FakeClock(t0),
+        due_ring_port=lambda *_a, **_kw: [],
+    )
     code, entry = engine.run_tier(cat, "15m", ports)
     assert code == 0, entry
     n_snap = next(s for s in entry["snapshots"] if s.endswith("-engine"))
@@ -500,19 +540,19 @@ def test_restore_gates_win_and_legacy_ok_missing_required_is_refused(tmp_path):
         encoding="utf-8",
     )
 
-    # The W2-A gate still answers first, for a legacy-shaped snapshot exactly as for a clean one.
-    with pytest.raises(GuardError, match="w2a_reader_not_landed"):
-        restore_in_place(cat, "N", legacy, systemd_port=_FakeSystemd(False))
+    # The in_place_disabled gate answers first, for a legacy-shaped snapshot exactly as for a clean one.
+    with pytest.raises(GuardError, match="in_place_disabled"):
+        restore_in_place(cat, "N", legacy, systemd_port=_FakeSystemd(False), proc_root=fake_proc, proc_locks_path=fake_locks)
 
-    # The owner gate still answers next when in-place restore is enabled.
+    # The owner gate answers next when in-place restore is enabled.
     cfg_enabled, _home2, _local2, _state2, _dec2 = _make_config(tmp_path, in_place_n=True)
     cat_on = catalog.load_catalog(cfg_enabled, dec_dir)
     with pytest.raises(GuardError, match="owner_running"):
-        restore_in_place(cat_on, "N", legacy, systemd_port=_FakeSystemd(True))
+        restore_in_place(cat_on, "N", legacy, systemd_port=_FakeSystemd(True), proc_root=fake_proc, proc_locks_path=fake_locks)
 
     # With both gates satisfied, the defensive clean-copy rule refuses the legacy receipt.
     with pytest.raises(SnapshotError, match="no good copy"):
-        restore_in_place(cat_on, "N", legacy, systemd_port=_FakeSystemd(False))
+        restore_in_place(cat_on, "N", legacy, systemd_port=_FakeSystemd(False), proc_root=fake_proc, proc_locks_path=fake_locks)
 
     # Side-folder restore applies the same rule, and the earlier clean copy still restores.
     with pytest.raises(SnapshotError, match="no good copy"):

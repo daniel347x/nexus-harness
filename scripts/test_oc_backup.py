@@ -51,8 +51,7 @@ def _make_cli_env(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
         "ladder": {"15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 2, "monthly": 2},
         "max_removals_per_run": 4,
         "shrink": {"limit": 0.3, "min_files": 5, "tree_min_bytes": 1024, "db_min_bytes": 1024},
-        "stale_minutes": {"15m": 45, "daily": 1560, "verify": 11520},
-        "busy_fail_minutes": {"default": 40, "daily": 60},
+        "backup_due_s": {"15m": 2700, "daily": 93600, "verify": 691200},
         "stage_reserve_bytes": 1024 * 1024,
         "gzip_workers": 2,
         "groups": {
@@ -174,8 +173,18 @@ def test_dynamic_systemd_unit_discovery_covers_all_6_pairs_including_library_tim
 def test_cli_end_to_end_init_run_status_unaccounted_decide_apply_restore_verify(tmp_path, monkeypatch, capsys):
     cfg_path, home, local_root, _state, dec_dir = _make_cli_env(tmp_path)
 
-    # Stub SystemdPort to offline fake so tests never depend on host systemd state.
+    # Stub SystemdPort and inject a private in-memory Store so CLI status/run never touch live stores or host systemd.
+    from engine.operations import ensure as operations_ensure
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    mem_store = Store.memory()
+    state_schema.ensure(mem_store)
+    operations_ensure(mem_store)
+
     class _FakeSD:
+        last_error = None
+
         def unit_states(self, units):
             return {}
 
@@ -183,90 +192,101 @@ def test_cli_end_to_end_init_run_status_unaccounted_decide_apply_restore_verify(
     monkeypatch.setattr(
         engine,
         "default_ports",
-        lambda: engine.BackupPorts(_FakeSD(), real_default().library_settings, real_default().sudo_read, real_default().clock),
+        lambda: engine.BackupPorts(
+            _FakeSD(),
+            real_default().library_settings,
+            real_default().sudo_read,
+            real_default().clock,
+            store=mem_store,
+            due_ring_port=lambda *_a, **_kw: [],
+        ),
     )
 
-    assert ob.main(["--config", str(cfg_path), "init"]) == 0
-    capsys.readouterr()
+    try:
+        assert ob.main(["--config", str(cfg_path), "init"]) == 0
+        capsys.readouterr()
 
-    # Before first run, status MUST exit 1 (red) and MUST NOT create health.json!
-    assert ob.main(["--config", str(cfg_path), "status", "--json"]) == 1
-    status_before = json.loads(capsys.readouterr().out)
-    assert status_before["state"] == "red"
-    assert not (local_root / "receipts" / "health.json").exists()
+        # Before first run, clock-free health stays ok (never red by age) and MUST NOT create health.json!
+        assert ob.main(["--config", str(cfg_path), "status", "--json"]) == 0
+        status_before = json.loads(capsys.readouterr().out)
+        assert status_before["state"] == "ok"
+        assert status_before["due"]["15m"]["state"] == "not_recorded"
+        assert not (local_root / "receipts" / "health.json").exists()
 
-    # Daily run succeeds (exit 0) and publishes health.json.
-    assert ob.main(["--config", str(cfg_path), "run", "--tier", "daily", "--json"]) == 0
-    run_out = json.loads(capsys.readouterr().out.split("\n", 1)[1])
-    assert run_out["outcome"] == "ok"
-    n_snap = next(s for s in run_out["snapshots"] if s.endswith("-engine"))
+        # Daily run succeeds (exit 0) and publishes health.json.
+        assert ob.main(["--config", str(cfg_path), "run", "--tier", "daily", "--json"]) == 0
+        run_out = json.loads(capsys.readouterr().out.split("\n", 1)[1])
+        assert run_out["outcome"] == "ok"
+        n_snap = next(s for s in run_out["snapshots"] if s.endswith("-engine"))
 
-    # Status exits 0 on ok and never rewrites health.json mtime.
-    h_path = local_root / "receipts" / "health.json"
-    mtime_before = h_path.stat().st_mtime_ns
-    assert ob.main(["--config", str(cfg_path), "status", "--json"]) == 0
-    st_ok = json.loads(capsys.readouterr().out)
-    assert st_ok["state"] == "ok"
-    assert h_path.stat().st_mtime_ns == mtime_before
+        # Status exits 0 on ok and never rewrites health.json mtime.
+        h_path = local_root / "receipts" / "health.json"
+        mtime_before = h_path.stat().st_mtime_ns
+        assert ob.main(["--config", str(cfg_path), "status", "--json"]) == 0
+        st_ok = json.loads(capsys.readouterr().out)
+        assert st_ok["state"] == "ok"
+        assert h_path.stat().st_mtime_ns == mtime_before
 
-    # Status ALSO exits 0 on degraded!
-    bad_db = home / ".config" / "opencode" / "corrupt.sqlite3"
-    bad_db.write_bytes(b"SQLite format 3\x00" + b"\xff" * 2048)
-    assert ob.main(["--config", str(cfg_path), "run", "--tier", "15m"]) == 0
-    capsys.readouterr()
-    assert ob.main(["--config", str(cfg_path), "status", "--json"]) == 0
-    st_deg = json.loads(capsys.readouterr().out)
-    assert st_deg["state"] == "degraded"
-    bad_db.unlink()
+        # Status ALSO exits 0 on degraded!
+        bad_db = home / ".config" / "opencode" / "corrupt.sqlite3"
+        bad_db.write_bytes(b"SQLite format 3\x00" + b"\xff" * 2048)
+        assert ob.main(["--config", str(cfg_path), "run", "--tier", "15m"]) == 0
+        capsys.readouterr()
+        assert ob.main(["--config", str(cfg_path), "status", "--json"]) == 0
+        st_deg = json.loads(capsys.readouterr().out)
+        assert st_deg["state"] == "degraded"
+        bad_db.unlink()
 
-    # list & prune --dry-run work cleanly.
-    assert ob.main(["--config", str(cfg_path), "list", "--json"]) == 0
-    listed = json.loads(capsys.readouterr().out)
-    assert len(listed) >= 2
-    assert ob.main(["--config", str(cfg_path), "prune", "--dry-run", "--json"]) == 0
-    assert "keep" in json.loads(capsys.readouterr().out)
+        # list & prune --dry-run work cleanly.
+        assert ob.main(["--config", str(cfg_path), "list", "--json"]) == 0
+        listed = json.loads(capsys.readouterr().out)
+        assert len(listed) >= 2
+        assert ob.main(["--config", str(cfg_path), "prune", "--dry-run", "--json"]) == 0
+        assert "keep" in json.loads(capsys.readouterr().out)
 
-    # unaccounted -> decide --action delete --apply -> deleted + mirrored receipt + verify passes!
-    rogue = home / ".config" / "leftover-profile"
-    rogue.mkdir()
-    (rogue / "junk.dat").write_text("leftover", encoding="utf-8")
-    assert ob.main(["--config", str(cfg_path), "unaccounted", "--json"]) == 0
-    ua = json.loads(capsys.readouterr().out)
-    assert any(item["canonical_path"] == str(rogue.resolve()) for item in ua)
+        # unaccounted -> decide --action delete --apply -> deleted + mirrored receipt + verify passes!
+        rogue = home / ".config" / "leftover-profile"
+        rogue.mkdir()
+        (rogue / "junk.dat").write_text("leftover", encoding="utf-8")
+        assert ob.main(["--config", str(cfg_path), "unaccounted", "--json"]) == 0
+        ua = json.loads(capsys.readouterr().out)
+        assert any(item["canonical_path"] == str(rogue.resolve()) for item in ua)
 
-    assert (
-        ob.main(
-            [
-                "--config",
-                str(cfg_path),
-                "decide",
-                "--action",
-                "delete",
-                "--by-role",
-                "dan",
-                "--by-ref",
-                "[ap:3JKKW6]",
-                "--reason",
-                "remove leftover profile",
-                "--apply",
-                "--json",
-                str(rogue),
-            ]
+        assert (
+            ob.main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "decide",
+                    "--action",
+                    "delete",
+                    "--by-role",
+                    "dan",
+                    "--by-ref",
+                    "[ap:3JKKW6]",
+                    "--reason",
+                    "remove leftover profile",
+                    "--apply",
+                    "--json",
+                    str(rogue),
+                ]
+            )
+            == 0
         )
-        == 0
-    )
-    dec_out = json.loads(capsys.readouterr().out)
-    assert dec_out["receipts"][0]["targets"][0]["post_state"] == "deleted"
-    assert not rogue.exists()
+        dec_out = json.loads(capsys.readouterr().out)
+        assert dec_out["receipts"][0]["targets"][0]["post_state"] == "deleted"
+        assert not rogue.exists()
 
-    # restore N --in-place refused (in_place_enabled=false), while restore N --to succeeds!
-    assert ob.main(["--config", str(cfg_path), "restore", "N", "--from", n_snap, "--in-place"]) == 1
-    assert "w2a_reader_not_landed" in capsys.readouterr().err
-    side = tmp_path / "n-side"
-    assert ob.main(["--config", str(cfg_path), "restore", "N", "--from", n_snap, "--to", str(side)]) == 0
-    assert json.loads(capsys.readouterr().out)["quick_check"] == "ok"
+        # restore N --in-place refused (in_place_enabled=false), while restore N --to succeeds!
+        assert ob.main(["--config", str(cfg_path), "restore", "N", "--from", n_snap, "--in-place"]) == 1
+        assert "in_place_disabled" in capsys.readouterr().err
+        side = tmp_path / "n-side"
+        assert ob.main(["--config", str(cfg_path), "restore", "N", "--from", n_snap, "--to", str(side)]) == 0
+        assert json.loads(capsys.readouterr().out)["quick_check"] == "ok"
 
-    # verify passes!
-    assert ob.main(["--config", str(cfg_path), "verify", "--json"]) == 0
-    v_out = json.loads(capsys.readouterr().out.split("\n", 1)[1])
-    assert v_out["outcome"] == "ok"
+        # verify passes!
+        assert ob.main(["--config", str(cfg_path), "verify", "--json"]) == 0
+        v_out = json.loads(capsys.readouterr().out.split("\n", 1)[1])
+        assert v_out["outcome"] == "ok"
+    finally:
+        mem_store.close()

@@ -508,3 +508,251 @@ def test_passed_ring_states_no_renewal_never_no_backup(tmp_path, monkeypatch):
         assert "no successful backup" not in low
     finally:
         store.close()
+
+
+# ------------------------------------------------------------------ Unit 8 O8: oc.sh backup due --first
+
+
+def _seed_worker(store: Store, sid: str = "worker-non-primary-1") -> None:
+    with store.write("state") as tx:
+        tx.execute(
+            """INSERT INTO sessions (
+                id, engine, program, socket, parent, role,
+                model, requested_model, requested_ladder, requested_rung,
+                generation, pid, pid_start, boot_id, binding_sha256,
+                spool, read_offset, seat, seat_number, holds_seat, seat_input,
+                covered_seq, stop_kind, stopped_at,
+                context_tokens, context_window, context_at,
+                started_at, started_by_job, close_requested_at, close_requested_by,
+                engine_session_id, program_kind, transcript_path, run_dir, cwd, effort, run_scope,
+                drained_generation, close_on_done, label, excluded_families, prompt_source
+            ) VALUES (
+                ?, 'opencode', NULL, NULL, NULL, 'worker',
+                'openai/gpt-6-sol', 'openai/gpt-6-sol', NULL, NULL,
+                NULL, NULL, NULL, NULL, NULL,
+                NULL, NULL, NULL, NULL, 0, NULL,
+                0, NULL, NULL,
+                1000, 200000, 100.0,
+                100.0, NULL, NULL, NULL,
+                NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                NULL, 0, NULL, NULL, NULL
+            )""",
+            (sid,),
+        )
+
+
+def _make_first_catalog(tmp_path: Path, *, due_override: dict[str, int] | None = None) -> tuple[catalog.Catalog, Path]:
+    home = tmp_path / "home"
+    local_root = tmp_path / "vault"
+    state_dir = tmp_path / "state"
+    dec_dir = tmp_path / "decisions"
+    (home / ".config" / "opencode").mkdir(parents=True, exist_ok=True)
+    (home / ".config" / "opencode" / "cfg.json").write_text('{"ok": true}\n', encoding="utf-8")
+
+    cfg = {
+        "schema_version": 2,
+        "user": "tester",
+        "home": str(home),
+        "local_root": str(local_root),
+        "library_root": None,
+        "state_dir": str(state_dir),
+        "decisions_dir": str(dec_dir),
+        "universal_excludes": ["*.lock", "*.pid", "*.tmp", "*.part"],
+        "watched_roots": [".config"],
+        "known_unbacked": {},
+        "known_ephemeral": {},
+        "ladder": {"15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 0, "monthly": 0},
+        "retention_domains": {
+            "ladder": {"keep": {"15m": 4, "hourly": 4, "6h": 4, "daily": 4, "weekly": 0, "monthly": 0}, "max_removals_per_run": 4},
+        },
+        "shrink": {"limit": 0.3, "min_files": 5, "tree_min_bytes": 100, "db_min_bytes": 100},
+        "backup_due_s": due_override if due_override is not None else {"15m": 2700, "daily": 93600, "verify": 691200},
+        "stage_reserve_bytes": 0,
+        "gzip_workers": 1,
+        "groups": {
+            "A": {
+                "title": "config allowlist",
+                "kind": "tree",
+                "criticality": "critical",
+                "retention_domain": "ladder",
+                "shrink_policy": "strict",
+                "sources": [".config/opencode"],
+                "required": [".config/opencode"],
+                "exclude": [],
+                "tiers": ["15m", "daily"],
+            },
+        },
+    }
+    cfg_path = tmp_path / "backup.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    cat = catalog.load_catalog(cfg_path, dec_dir)
+    vault.init_vaults(cat, now=datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc))
+    return cat, cfg_path
+
+
+def test_first_rings_by_primary_only_for_keys_holding_none(tmp_path, monkeypatch, capsys):
+    """N-10 / U8-P9: `oc.sh backup due --first` admits only role:primary, issues rings ONLY for keys holding none, and feeds health.due."""
+    import oc_backup
+    from backup import health
+
+    store = _make_full_store()
+    room = Room.over(store)
+    cat, cfg_path = _make_first_catalog(tmp_path)
+    try:
+        _seed_primary(store, "mgr-primary-1")
+        _seed_worker(store, "worker-non-primary-1")
+        t0 = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+
+        # 1. Non-primary caller is refused loudly (zero rings written).
+        with pytest.raises(StateRefused) as exc_worker:
+            health.due_first(cat, store=store, caller="worker-non-primary-1", env={}, now=t0.timestamp())
+        assert exc_worker.value.code == "no_authority"
+        assert room.backup_deadline("15m")["code"] == "not_found"
+
+        # 2. Seed '15m' already at n=1 before running CLI `due --first`.
+        existing_15m = issue_first_backup_deadline(
+            store, key="15m", due_s=2700, caller="mgr-primary-1", env={}, now=t0.timestamp()
+        )
+        assert existing_15m["n"] == 1
+
+        # 3. CLI `due --first --json` under non-primary env exits non-zero.
+        monkeypatch.setattr(
+            engine,
+            "default_ports",
+            lambda: engine.BackupPorts(
+                _FakeSystemd(),
+                vault.DefaultLibrarySettingsPort(),
+                vault.DefaultSudoReadPort(),
+                _FixedClock(t0 + timedelta(minutes=5)),
+                store=store,
+                env={"OPENCODE_SESSION_ID": "worker-non-primary-1"},
+            ),
+        )
+        assert oc_backup.main(["--config", str(cfg_path), "due", "--first", "--json"]) == vault.EXIT_FAILED
+        capsys.readouterr()
+
+        # 4. CLI `due --first --json` under role:primary skips '15m' and issues ONLY 'daily' and 'verify'.
+        monkeypatch.setattr(
+            engine,
+            "default_ports",
+            lambda: engine.BackupPorts(
+                _FakeSystemd(),
+                vault.DefaultLibrarySettingsPort(),
+                vault.DefaultSudoReadPort(),
+                _FixedClock(t0 + timedelta(minutes=5)),
+                store=store,
+                env={"OPENCODE_SESSION_ID": "mgr-primary-1"},
+            ),
+        )
+        rc = oc_backup.main(["--config", str(cfg_path), "due", "--first", "--json"])
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["already_present"] == ["15m"]
+        assert [row["key"] for row in payload["issued"]] == ["daily", "verify"]
+        # Pre-existing '15m' ring was NOT superseded or touched.
+        assert room.backup_deadline("15m")["data"]["message_id"] == existing_15m["message_id"]
+        assert room.backup_deadline("daily")["data"]["n"] == 1
+        assert room.backup_deadline("verify")["data"]["n"] == 1
+
+        # 5. Re-running `due --first` is idempotent: every key is already_present.
+        rc2 = oc_backup.main(["--config", str(cfg_path), "due", "--first", "--json"])
+        assert rc2 == 0
+        payload2 = json.loads(capsys.readouterr().out)
+        assert payload2["issued"] == []
+        assert payload2["already_present"] == ["15m", "daily", "verify"]
+
+        # 6. `health.evaluate_health` reads due rings via Room, formats passed_at ISO-8601 when passed, and turns red.
+        v_waiting = health.evaluate_health(cat, cat.local_root, _FakeSystemd(), t0, decisions_dir=cat.decisions_dir, room=room)
+        assert v_waiting.state == "ok"
+        assert v_waiting.due["15m"]["state"] == "waiting"
+        assert v_waiting.due["15m"]["passed_at"] is None
+
+        passed_ts = datetime(2026, 12, 15, 10, 45, 0, tzinfo=timezone.utc).timestamp()
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_at = ? WHERE id = ?",
+                (passed_ts, existing_15m["message_id"]),
+            )
+        v_passed = health.evaluate_health(cat, cat.local_root, _FakeSystemd(), t0, decisions_dir=cat.decisions_dir, room=room)
+        assert v_passed.state == "red"
+        assert v_passed.due["15m"]["state"] == "passed"
+        assert v_passed.due["15m"]["passed_at"] == "2026-12-15T10:45:00Z"
+        assert any("15m" in p and "2026-12-15T10:45:00Z" in p for p in v_passed.problems), v_passed.problems
+    finally:
+        store.close()
+
+
+def test_first_refuses_due_key_mismatch(tmp_path, monkeypatch, capsys):
+    """N-10 / U8-P9: `due --first` refuses by name any configured key missing from backup_due_s OR any due for an unconfigured key."""
+    import oc_backup
+    from backup import health
+    from backup.decisions import GuardError
+
+    store = _make_full_store()
+    room = Room.over(store)
+    try:
+        _seed_primary(store, "mgr-primary-1")
+        t0 = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+
+        # Case 1: configured key 'verify' missing from backup_due_s -> refuses by name with zero rings written.
+        cat_missing, cfg_missing = _make_first_catalog(tmp_path / "missing", due_override={"15m": 2700, "daily": 93600})
+        with pytest.raises(GuardError, match="verify"):
+            health.due_first(cat_missing, store=store, caller="mgr-primary-1", env={}, now=t0.timestamp())
+        assert room.backup_deadline("15m")["code"] == "not_found"
+
+        # Case 2: unconfigured key 'library-daily' present in backup_due_s (library_root is None) -> refuses by name.
+        cat_extra, cfg_extra = _make_first_catalog(
+            tmp_path / "extra",
+            due_override={"15m": 2700, "daily": 93600, "verify": 691200, "library-daily": 93600},
+        )
+        with pytest.raises(GuardError, match="library-daily"):
+            health.due_first(cat_extra, store=store, caller="mgr-primary-1", env={}, now=t0.timestamp())
+        assert room.backup_deadline("15m")["code"] == "not_found"
+
+        # CLI also exits non-zero naming the mismatched key on stderr.
+        monkeypatch.setattr(
+            engine,
+            "default_ports",
+            lambda: engine.BackupPorts(
+                _FakeSystemd(),
+                vault.DefaultLibrarySettingsPort(),
+                vault.DefaultSudoReadPort(),
+                _FixedClock(t0),
+                store=store,
+                env={"OPENCODE_SESSION_ID": "mgr-primary-1"},
+            ),
+        )
+        assert oc_backup.main(["--config", str(cfg_missing), "due", "--first"]) == vault.EXIT_FAILED
+        assert "verify" in capsys.readouterr().err
+        assert oc_backup.main(["--config", str(cfg_extra), "due", "--first"]) == vault.EXIT_FAILED
+        assert "library-daily" in capsys.readouterr().err
+    finally:
+        store.close()
+
+
+def test_first_ring_names_its_caller_not_a_unit(tmp_path):
+    """N-10 / U8-P9: first ring's sender and body name the role:primary caller and act time, never a systemd unit or backup run."""
+    from backup import health
+
+    store = _make_full_store()
+    room = Room.over(store)
+    cat, _cfg_path = _make_first_catalog(tmp_path)
+    try:
+        _seed_primary(store, "mgr-primary-42")
+        t0 = datetime(2026, 12, 15, 11, 0, tzinfo=timezone.utc)
+        res = health.due_first(cat, store=store, caller="mgr-primary-42", env={}, now=t0.timestamp())
+        assert [row["key"] for row in res["issued"]] == ["15m", "daily", "verify"]
+
+        for key in ("15m", "daily", "verify"):
+            msg = room.backup_deadline(key)["data"]["message"]
+            assert msg["sender"] == "mgr-primary-42"
+            assert msg["to"] == "role:primary"
+            assert msg["key"] == f"backup-due:{key}:1"
+            body = msg["body"]
+            assert "mgr-primary-42" in body
+            assert "2026-12-15T11:00:00Z" in body
+            assert "wsl-backup-" not in body
+            assert "job:" not in body
+            assert "snapshot:" not in body
+    finally:
+        store.close()
