@@ -1531,7 +1531,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=D-3/B2/U1/O1/H6/F1 Claude generation-1 launch: mints or validates native_uuid, requires canonical anthropic/<native> model (translated once via oc_backend.native_model_arg for launch.build_launch), required canonical effort and absolute cwd, computes F1 bound-login and quota preflight strictly outside launch_lock and SQLite via accounts.prepare_claude_preflight (one path, zero caller-supplied preflight/account), enforces kernel-attested job peer when attested_job_start=True, supports sealed_writer=True, writes birth snapshot directly under session_dir, commits sessions.start under start_write_modules(), spawns g000001 FIFO with that exact admitted account and pre-exec vs post-spawn close_failed_start distinction, and runs host-owned _initialize_session.,
+    #   comment=Launch Claude generation 1 with canonical model/effort/cwd and host-owned F1 preflight outside launch_lock and SQLite; forward caller_check and require_seat into the atomic sessions.start transaction, preserving exclusive kernel-attested job starts, sealed writers, root birth snapshots, exact admitted account, FIFO spawn, failed-start distinction and host-owned initialization.,
     # ]
     async def launch(
         self,
@@ -1997,7 +1997,7 @@ class Host:
     #   id=claude-headless@Host.fork,
     #   slice_labels=opc-claude-host-sessions,opc-host-core,
     #   kind=ast,
-    #   comment=D-3/B2/U1/F1 Claude native fork: reads base via Room.session(live=False), verifies root birth snapshot (snapshot_missing), inherits canonical model/effort/cwd/prompt, computes F1 fork-affinity and quota preflight strictly outside launch_lock and SQLite via accounts.prepare_claude_preflight (one path, surfacing parent_login_not_kept on fallback), commits sessions.start with X12 native_source under start_write_modules(), materializes birth snapshot under child session_dir, executes launch.build_launch(--resume base --fork-session --session-id child) with that exact admitted account and U1 pre-exec vs post-spawn close_failed_start, and runs host-owned _initialize_session.,
+    #   comment=Fork Claude from Room.session and the verified root birth snapshot, inheriting model/effort/cwd/prompt and computing host-owned F1 affinity/quota preflight outside launch_lock and SQLite; pass caller_check, require_seat and X12 native_source into sessions.start, then preserve the child snapshot, admitted account, native fork flags, failed-start distinction and initialization.,
     # ]
     async def fork(
         self,
@@ -2409,7 +2409,7 @@ class Host:
     #   id=opc@Host.resume,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Narrow D-3/B2/CH-R/F1 Claude resume: requires execution_id and expect_generation only (zero caller cwd/system_prompt/effort/preflight/account), verifies root run_dir birth snapshot and computes F1 bound-login/quota preflight (applying fork affinity on fork sessions) strictly outside launch_lock and SQLite via accounts.prepare_claude_preflight, enforces CH-R attested_peer on recovery=True, commits next_generation with that preflight under resume_write_modules(), drains prior generation under drain_write_modules(), passes that exact admitted account to launch.build_launch, and runs host-owned _initialize_session.,
+    #   comment=Resume Claude with expected generation, verified birth snapshot and host-owned F1 preflight outside launch_lock and SQLite; preserve CH-R recovery attestation and next_generation ordering, require successful resident drain or replay every nonresident spool frame under R32-1 before record_drained releases X12, then spawn with the admitted account and initialize the new generation.,
     # ]
     async def resume(
         self,

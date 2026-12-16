@@ -1864,7 +1864,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.launch,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=D-3/B2/U1/F3/O1/CQ-3 Neon generation-1 launch: requires canonical antigravity/<native> model (translated once via oc_backend.native_model_arg) and canonical effort (zero xhigh default), enforces kernel-attested job peer when attested_job_start=True (forwarding attested_peer into sessions.start instead of attested_job_start), creates session_dir/workspace and materializes .agents/hooks.json strictly inside it when cwd omitted (a Neon session started with an explicit --cwd runs without the delete-guard hook), writes immutable system-prompt.txt directly under session_dir (sessions.run_dir), enforces fail-closed neon_gate.require_open inside BEGIN IMMEDIATE before sessions.start under start_write_modules(), spawns in transient scope with pre-exec vs post-spawn close_failed_start distinction, and runs synchronous setup_acp by default (auto_setup=True; setup failure stops child and closes failed start with before_process_ran=False under close_write_modules()).,
+    #   comment=Launch Neon generation 1 with canonical model/effort, private root prompt and workspace-only hooks; check neon_gate and forward caller_check/require_seat into sessions.start in one transaction, preserving exclusive kernel-attested job starts, transient-scope spawn, pre-exec versus post-spawn failed-start handling, synchronous ACP setup and cleanup.,
     # ]
     async def launch(
         self,

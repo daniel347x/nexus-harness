@@ -252,6 +252,152 @@ def test_exit_waits_for_started_frames_without_time_bound(tmp_path, monkeypatch)
         eng.close()
 
 
+def test_reader_failure_does_not_record_drain_or_release_x12(tmp_path, monkeypatch, caplog):
+    """A failing real stdout task finishes cleanup without manufacturing the X12 drain fact."""
+    from engine.purge.fillers import on_purge_fence
+    from test_u23_c1a_host_and_mcp import _offline_world, _seed_row
+
+    eng, h = _offline_world(tmp_path, monkeypatch)
+
+    async def scenario():
+        directory = tmp_path / "failed-reader"
+        process = channels.spawn(
+            [sys.executable, "-c", "pass"],
+            run_dir=directory,
+            cwd=str(tmp_path),
+            env={"PATH": os.environ.get("PATH", "")},
+        )
+        proof = process.proof
+        execution_id = _seed_row(
+            eng, tmp_path, pid=proof["pid"], pid_start=proof["pid_start"],
+            boot_id=proof["boot_id"], spool=str(directory / "stdout.bin"), read_offset=0,
+        )
+        with eng.write(("state", "purge")) as tx:
+            on_purge_fence(
+                tx, phase="start", session=execution_id, engine="claude",
+                source="cc-private-source", generation=1,
+            )
+
+        async def failed_stdout(self):
+            raise OSError("Injected private stdout failure.")
+
+        monkeypatch.setattr(host_mod.NativeSession, "stdout", failed_stdout)
+        session = host_mod.NativeSession(
+            h, sid=execution_id[3:], execution_id=execution_id, generation=1,
+            process=process, spool_path=str(directory / "stdout.bin"), run_dir=str(directory),
+        )
+        h.sessions[session.sid] = session
+        session.start()
+        await asyncio.gather(*session.tasks, return_exceptions=True)
+        assert session.drained_event.is_set()
+        assert session.sid not in h.sessions
+        assert eng.read("SELECT drained_generation FROM sessions WHERE id = ?", (execution_id,))[0][0] is None
+        hold = eng.read("SELECT state, ended_why FROM purge_uses WHERE started_session = ?", (execution_id,))[0]
+        assert hold["state"] == "active" and hold["ended_why"] is None
+        assert "stdout reader failed" in caplog.text
+        process.close_readers()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+@pytest.mark.parametrize("missing_spool", [False, True])
+def test_nonresident_resume_projects_spool_before_recording_drain(tmp_path, monkeypatch, missing_spool):
+    """Real resume and R32-1 writers replay private frames before X12 can release a generation."""
+    from engine.purge.fillers import on_purge_fence
+    from test_u23_c1a_host_and_mcp import _birth_snapshot, _offline_world, _seed_row
+
+    eng, h = _offline_world(tmp_path, monkeypatch)
+    spool = tmp_path / "old-stdout.bin"
+    frames = [
+        {"type": "assistant", "message": {"model": "claude-sonnet-4-6", "usage": {
+            "input_tokens": 17, "cache_read_input_tokens": 3, "cache_creation_input_tokens": 2,
+        }}},
+        {"type": "result", "modelUsage": {"claude-sonnet-4-6": {"contextWindow": 1000000}}},
+        {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "rateLimitType": "seven_day"}},
+    ]
+    encoded = [(json.dumps(frame) + "\n").encode("utf-8") for frame in frames]
+    if not missing_spool:
+        spool.write_bytes(b"".join(encoded))
+    execution_id = _seed_row(
+        eng, tmp_path, pid=123, pid_start=1, boot_id=h.own_witness["boot_id"],
+        spool=str(spool), read_offset=0, run_dir=str(_birth_snapshot(tmp_path)),
+    )
+    with eng.write(("state", "purge")) as tx:
+        on_purge_fence(
+            tx, phase="start", session=execution_id, engine="claude",
+            source="cc-private-source", generation=1,
+        )
+    monkeypatch.setattr(host_mod, "read_process", lambda *args, **kwargs: "alive")
+
+    async def stopped(*args, **kwargs):
+        return {"status": "already_absent"}
+
+    monkeypatch.setattr(host_mod.close_task, "stop_generation", stopped)
+    output_calls = []
+    real_output = session_writers.record_output
+
+    def observed_output(tx, **kwargs):
+        result = real_output(tx, **kwargs)
+        output_calls.append((kwargs, result))
+        return result
+
+    monkeypatch.setattr(session_writers, "record_output", observed_output)
+    drains = []
+    real_drained = session_writers.record_drained
+
+    def observed_drained(tx, **kwargs):
+        row = tx.execute("SELECT * FROM sessions WHERE id = ?", (execution_id,)).fetchone()
+        assert row["context_tokens"] == 22
+        assert row["context_window"] == 1000000
+        assert row["context_at"] is not None
+        assert row["model"] is None
+        assert row["read_offset"] == sum(map(len, encoded))
+        drains.append(kwargs)
+        return real_drained(tx, **kwargs)
+
+    monkeypatch.setattr(session_writers, "record_drained", observed_drained)
+
+    class AfterDrain(Exception):
+        pass
+
+    def stop_before_spawn(*args, **kwargs):
+        raise AfterDrain
+
+    h.launch_builder = stop_before_spawn
+
+    async def scenario():
+        expected = FileNotFoundError if missing_spool else AfterDrain
+        with pytest.raises(expected):
+            await h.resume(execution_id=execution_id, expect_generation=1, live_replacement=True)
+
+    try:
+        asyncio.run(scenario())
+        row = eng.read("SELECT * FROM sessions WHERE id = ?", (execution_id,))[0]
+        hold = eng.read("SELECT state FROM purge_uses WHERE started_session = ?", (execution_id,))[0]
+        if missing_spool:
+            assert not drains and not output_calls
+            assert row["drained_generation"] is None and row["read_offset"] == 0
+            assert hold["state"] == "active"
+        else:
+            assert len(drains) == 1
+            assert row["drained_generation"] == 1 and hold["state"] == "ended"
+            assert all(result["updated"] for _, result in output_calls)
+            offsets = [len(encoded[0]), len(encoded[0]) + len(encoded[1]), sum(map(len, encoded))]
+            assert [kwargs["read_offset"] for kwargs, _ in output_calls] == offsets
+            assert output_calls[0][0]["clear_claude_model"] is True
+            assert output_calls[-1][0]["wire_refusal"] == {
+                "kind": "rate_limit_rejected", "offset": offsets[-1],
+                "rate_limit_info": frames[-1]["rate_limit_info"],
+            }
+    finally:
+        h.close_stores()
+        eng.close()
+
+
 def test_queued_writes_answered_not_written(tmp_path, monkeypatch):
     _bind_f1_x1(tmp_path, monkeypatch, "_f1_drain_queued")
     eng = _open_engine(tmp_path)
