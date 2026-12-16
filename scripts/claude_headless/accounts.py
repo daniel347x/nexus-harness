@@ -835,7 +835,7 @@ def _read_login_preflight_candidate(
 #   id=opc@prepare_claude_preflight,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Single host-side F1 preflight builder for Claude launch/fork/resume strictly outside SQLite: reads Room.login_selection() once, runs claude auth status + one-read bound profile/usage (at most 2 reads on fork fallback, reusing when selected==parent), enforces §3.7 fork subscription-room affinity with explicit parent_login_not_kept, sets Manager account/scope mismatch flags, and returns (preflight, account, parent_login_not_kept).,
+#   comment=Single host-side F1 preflight builder for Claude launch/fork/resume strictly outside SQLite: reads Room.login_selection() once, runs claude auth status + one-read bound profile/usage (at most 2 reads on fork fallback, reusing when selected==parent), enforces §3.7 fork subscription-room affinity (one-path model normalization via native_model_arg with explicit parent_login_not_kept when refused or mismatched), sets Manager account/scope mismatch flags, and returns (preflight, account, parent_login_not_kept).,
 # ]
 def prepare_claude_preflight(
     engine_store: Any,
@@ -918,10 +918,11 @@ def prepare_claude_preflight(
         req_bare = oc_backend.native_model_arg("claude", canonical_model) if canonical_model else ""
         try:
             parent_bare = oc_backend.native_model_arg("claude", raw_p_model)
-        except oc_backend.SeatError:
-            parent_bare = raw_p_model.strip()
-        if controls.compare_model(req_bare, parent_bare) != "match":
-            not_kept_why = "different model"
+        except oc_backend.SeatError as exc:
+            not_kept_why = f"parent model not known: {exc}"
+        else:
+            if controls.compare_model(req_bare, parent_bare) != "match":
+                not_kept_why = "different model"
 
     if not_kept_why is None:
         assert isinstance(raw_p_login, str) and isinstance(raw_p_dir, str) and isinstance(raw_p_scope, str)

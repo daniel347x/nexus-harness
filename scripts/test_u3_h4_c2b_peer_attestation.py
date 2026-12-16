@@ -23,16 +23,57 @@ _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-from claude_headless import antigravity, channels, host as host_mod, wire
+from claude_headless import accounts, antigravity, channels, host as host_mod, wire
 from engine import identity
 from engine.identity import INIT_CGROUP_NS
+from engine.login import schema as login_schema
 from engine.state import schema as state_schema, sessions as session_writers
 from engine.store import Store as EngineStore
+
+
+_C2B_EMAIL = "c2b@example.invalid"
+_C2B_ID = accounts.email_identity(_C2B_EMAIL)
+_C2B_SCOPE = "acct-uuid-c2b/org-uuid-c2b"
+
+
+def _c2b_auth_reader(_config_dir: str | None) -> dict[str, Any]:
+    return {
+        "loggedIn": True,
+        "authMethod": "claude.ai",
+        "apiProvider": "firstParty",
+        "email": _C2B_EMAIL,
+        "accountId": "acct-uuid-c2b",
+        "subscriptionType": "max",
+        "loginExpiresAt": None,
+    }
+
+
+def _c2b_bound_usage_reader(_config_dir: str | None) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "auth_refused": False,
+        "profile_ok": True,
+        "usage_ok": True,
+        "scope": _C2B_SCOPE,
+        "profile_email": _C2B_EMAIL,
+        "profile_identity": _C2B_ID,
+        "usage": {"seven_day": {"utilization": 0.12}, "five_hour": {"utilization": 0.05}},
+        "profile_error": None,
+        "usage_error": None,
+    }
 
 
 def _open_engine(tmp_path: Path) -> EngineStore:
     store = EngineStore.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
+    login_schema.ensure(store)
+    with store.write("login") as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO login_selection "
+            "(engine, label, config_dir, identity, scope, version, selected_at, selected_by) "
+            "VALUES ('claude', 'c2b-login', 'default', ?, ?, 1, '2026-12-16T00:00:00Z', 'cc-test-seed')",
+            (_C2B_ID, _C2B_SCOPE),
+        )
     from engine.neon_gate import schema as neon_gate_schema
 
     neon_gate_schema.ensure(store)
@@ -229,6 +270,8 @@ def test_claude_launch_attested_job_start_over_socketpair(
         root=tmp_path / "host",
         socket_path=tmp_path / "h.sock",
         engine_store=eng,
+        auth_reader=_c2b_auth_reader,
+        bound_usage_reader=_c2b_bound_usage_reader,
         launch_builder=lambda gen_dir, **kw: {
             "argv": [sys.executable, "-u", str(script)],
             "env": dict(os.environ),
@@ -399,6 +442,8 @@ def test_attested_job_launch_refusals_before_store_or_spawn(
         root=tmp_path / "host",
         socket_path=tmp_path / "h.sock",
         engine_store=eng,
+        auth_reader=_c2b_auth_reader,
+        bound_usage_reader=_c2b_bound_usage_reader,
         launch_builder=claude_builder,
         agy_launch_builder=neon_builder,
         agy_scope_spawner=_plain_scope_spawner,
@@ -507,6 +552,8 @@ def test_ipc_attested_peer_spoofing_direct_dispatch_mutual_exclusion_and_ordinar
         root=tmp_path / "host",
         socket_path=tmp_path / "h.sock",
         engine_store=eng,
+        auth_reader=_c2b_auth_reader,
+        bound_usage_reader=_c2b_bound_usage_reader,
         launch_builder=claude_builder,
         agy_launch_builder=neon_builder,
         agy_scope_spawner=_plain_scope_spawner,

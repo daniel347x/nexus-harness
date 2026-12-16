@@ -199,7 +199,7 @@ def _stage_f1_login_and_config(
     store: EngineStore,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> tuple[Path, Any, Any]:
     cfg_path = tmp_path / ".oc_config.json"
     cfg_path.write_text(
         json.dumps(
@@ -213,24 +213,46 @@ def _stage_f1_login_and_config(
         encoding="utf-8",
     )
     monkeypatch.setattr(login_fillers, "DEFAULT_OC_CONFIG_PATH", cfg_path)
+    primary_email = "primary@example.invalid"
+    primary_id = login_fillers.email_identity(primary_email)
+    primary_scope = "acct-uuid-1/org-uuid-1"
     with store.write("login") as tx:
         tx.execute(
             "INSERT INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at, selected_by) "
-            "VALUES ('claude', 'primary-login', '/tmp/claude-primary', 'id-primary', 'acct-uuid-1/org-uuid-1', 1, '2026-12-15T00:00:00Z', 'cc-seed')"
+            "VALUES ('claude', 'primary-login', 'default', ?, ?, 1, '2026-12-15T00:00:00Z', 'cc-seed')",
+            (primary_id, primary_scope),
         )
         tx.execute(
             "INSERT INTO login_watch_health (label, status, checked_at, login_expires_at, detail) "
             "VALUES ('primary-login', 'ready', '2026-12-15T00:00:00Z', NULL, NULL)"
         )
-    return {
-        "label": "primary-login",
-        "identity": "id-primary",
-        "config_dir": "/tmp/claude-primary",
-        "scope": "acct-uuid-1/org-uuid-1",
-        "observed_scope": "acct-uuid-1/org-uuid-1",
-        "profile_ok": True,
-        "usage": {"seven_day": {"utilization": 10.0}, "five_hour": {"utilization": 5.0}},
-    }
+
+    def _auth_reader(_config_dir: str | None) -> dict[str, Any]:
+        return {
+            "loggedIn": True,
+            "authMethod": "claude.ai",
+            "apiProvider": "firstParty",
+            "email": primary_email,
+            "accountId": "acct-uuid-1",
+            "subscriptionType": "max",
+            "loginExpiresAt": None,
+        }
+
+    def _bound_usage_reader(_config_dir: str | None) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "auth_refused": False,
+            "profile_ok": True,
+            "usage_ok": True,
+            "scope": primary_scope,
+            "profile_email": primary_email,
+            "profile_identity": primary_id,
+            "usage": {"seven_day": {"utilization": 0.10}, "five_hour": {"utilization": 0.05}},
+            "profile_error": None,
+            "usage_error": None,
+        }
+
+    return cfg_path, _auth_reader, _bound_usage_reader
 
 
 def _fake_claude_script(tmp_path: Path, *, applied_model: str = "claude-opus-5-5", effort: str = "high") -> Path:
@@ -463,7 +485,7 @@ def test_c2a_host_and_neon_fork_prompt_source_inheritance(
 ) -> None:
     """C2a: Host.fork and Runtime.fork inherit base prompt_source only when keeping base bytes; fresh prompt records None."""
     store = _make_union_store(tmp_path / "engine.sqlite3")
-    f1_preflight = _stage_f1_login_and_config(store, tmp_path, monkeypatch)
+    f1_cfg_path, f1_auth_reader, f1_bound_usage_reader = _stage_f1_login_and_config(store, tmp_path, monkeypatch)
     claude_script = _fake_claude_script(tmp_path)
     neon_script = _fake_neon_script(tmp_path)
     cwd_dir = tmp_path / "work"
@@ -518,6 +540,9 @@ def test_c2a_host_and_neon_fork_prompt_source_inheritance(
         root=tmp_path / "host",
         socket_path=tmp_path / "host.sock",
         engine_store=store,
+        auth_reader=f1_auth_reader,
+        bound_usage_reader=f1_bound_usage_reader,
+        f1_config_path=f1_cfg_path,
         launch_builder=lambda _dir, **_kw: {"argv": [sys.executable, "-u", str(claude_script)], "env": dict(os.environ)},
         agy_launch_builder=lambda **_kw: {
             "argv": [sys.executable, "-u", str(neon_script)],
@@ -534,8 +559,6 @@ def test_c2a_host_and_neon_fork_prompt_source_inheritance(
             c_keep = await h.fork(
                 source_execution_id=c_base_id,
                 auto_initialize=False,
-                account={"label": "primary-login", "config_dir": None},
-                preflight=f1_preflight,
             )
             c_keep_row = Room.over(store).session(c_keep["execution_id"], live=False)["data"]
             assert c_keep_row["prompt_source"] == "base-claude-sha"
@@ -545,8 +568,6 @@ def test_c2a_host_and_neon_fork_prompt_source_inheritance(
                 source_execution_id=c_base_id,
                 system_prompt="brand new prompt\n",
                 auto_initialize=False,
-                account={"label": "primary-login", "config_dir": None},
-                preflight=f1_preflight,
             )
             c_fresh_row = Room.over(store).session(c_fresh["execution_id"], live=False)["data"]
             assert c_fresh_row["prompt_source"] is None

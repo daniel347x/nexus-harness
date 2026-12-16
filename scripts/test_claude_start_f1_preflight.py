@@ -1487,3 +1487,129 @@ def test_unassisted_manager_launches_both_casings_protected_yet_enforce_account_
             eng2.close()
     finally:
         srv.stop()
+
+
+# ---------------------------------------------------------------------------
+# 7. Fork affinity: parent model refused by native_model_arg -> selected login
+# ---------------------------------------------------------------------------
+
+
+def test_unassisted_fork_parent_model_refused_by_normalizer_uses_selected_login(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When native_model_arg refuses parent's recorded model, fork never compares raw strings: uses selected login and names 'parent model not known'."""
+    _stage_workflowy_config(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    login_a_dir = tmp_path / "claude-alpha"
+    login_b_dir = tmp_path / "claude-beta"
+    _write_credentials(login_a_dir, TOKEN_A)
+    _write_credentials(login_b_dir, TOKEN_B)
+    cfg = _write_oc_config(tmp_path)
+    cwd_dir = tmp_path / "work"
+    cwd_dir.mkdir()
+    rec_file = tmp_path / "fork_refused_model_rec.json"
+    fake_cli = _write_fake_cli(
+        tmp_path,
+        record_file=rec_file,
+        email_by_dir={str(login_a_dir): (EMAIL_A, ORG_A), str(login_b_dir): (EMAIL_B, ORG_B)},
+        default_email_org=(EMAIL_A, ORG_A),
+    )
+    monkeypatch.setattr(launch_mod, "CLI", str(fake_cli))
+
+    routes: dict[str, dict[str, tuple[int, Any]]] = {
+        TOKEN_A: {
+            "/api/oauth/profile": (200, _profile_payload(ACCT_A, EMAIL_A, ORG_A)),
+            "/api/oauth/usage": (200, _usage_payload(0.10, 0.05)),
+        },
+        TOKEN_B: {
+            "/api/oauth/profile": (200, _profile_payload(ACCT_B, EMAIL_B, ORG_B)),
+            "/api/oauth/usage": (200, _usage_payload(0.15, 0.05)),
+        },
+    }
+    srv = _LoopbackOAuthServer(routes).start(monkeypatch)
+    auth_calls: list[str | None] = []
+
+    def _auth(cdir: str | None) -> dict[str, Any]:
+        auth_calls.append(cdir)
+        return _auth_ok(EMAIL_A, ACCT_A) if cdir == str(login_a_dir) else _auth_ok(EMAIL_B, ACCT_B)
+
+    eng = _open_full_engine(tmp_path)
+    _seed_selection(eng, label="alpha", config_dir=str(login_a_dir), identity=ID_A, scope=SCOPE_A)
+
+    try:
+        with _RunningHost(
+            host_root=tmp_path / "host-fork-refused-model",
+            engine_store=eng,
+            auth_reader=_auth,
+            f1_config_path=cfg,
+        ) as rh:
+            base_reply = rh.client().call(
+                "launch",
+                cwd=str(cwd_dir),
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="base prompt",
+                role="worker",
+                await_confirmation=True,
+            )
+            base_sid = base_reply["execution_id"]
+
+            # Store a bare non-canonical model string on the parent row that native_model_arg refuses
+            # (and that a raw-string fallback would falsely match against anthropic/claude-opus-4-6).
+            with eng.write("state") as tx:
+                tx.execute("UPDATE sessions SET model = ? WHERE id = ?", ("claude-opus-4-6", base_sid))
+
+            # Switch selection to beta while alpha still has full subscription room.
+            _seed_selection(eng, label="beta", config_dir=str(login_b_dir), identity=ID_B, scope=SCOPE_B, version=2)
+            auth_calls.clear()
+            srv.calls.clear()
+
+            meta: dict[str, Any] = {}
+            fork_sid = oc_seat._start_engine_session(
+                store=eng,
+                engine="claude",
+                role="worker",
+                program=None,
+                socket=None,
+                parent=None,
+                model="anthropic/claude-opus-4-6",
+                requested_model="anthropic/claude-opus-4-6",
+                requested_ladder=None,
+                requested_rung=None,
+                variant="high",
+                title=None,
+                agent=None,
+                row=None,
+                target=None,
+                seat=None,
+                excluded_families=None,
+                auto_resume_on_mail=0,
+                close_on_done=0,
+                caller_id=None,
+                env={},
+                attested_job_start=False,
+                catalog=None,
+                host=rh.client(),
+                fork_base=base_sid,
+                reply_out=meta,
+            )
+            rh.await_initialized(fork_sid)
+
+            reason = meta.get("parent_login_not_kept", "")
+            assert reason.startswith("parent login not kept: parent model not known: "), reason
+            assert "invalid_model" in reason, reason
+            # Never reads parent login folder alpha; reads only selected login beta.
+            assert auth_calls == [str(login_b_dir)]
+            assert [c["path"] for c in srv.calls] == ["/api/oauth/profile", "/api/oauth/usage"]
+            assert {c["token"] for c in srv.calls} == {TOKEN_B}
+            row = eng.read("SELECT login, login_dir, login_scope FROM sessions WHERE id = ?", (fork_sid,))[0]
+            assert row["login"] == ID_B
+            assert row["login_dir"] == str(login_b_dir)
+            assert row["login_scope"] == SCOPE_B
+            assert json.loads(rec_file.read_text(encoding="utf-8"))["claude_config_dir"] == str(login_b_dir)
+
+            rh.stop_and_drain(fork_sid, 1)
+            rh.stop_and_drain(base_sid, 1)
+    finally:
+        srv.stop()
+        eng.close()
