@@ -807,8 +807,9 @@ def test_oc_sh_checkin_dispatch_no_ring_checkin_alias_and_prompt_profiles(tmp_pa
         check=False,
     )
     assert ring_help.returncode == 0, ring_help.stderr
-    assert "oc.sh checkin" in ring_help.stdout
-    assert "ring checkin" not in ring_help.stdout
+    normalized_ring_help = " ".join(ring_help.stdout.split())
+    assert "oc.sh checkin" in normalized_ring_help
+    assert "ring checkin" not in normalized_ring_help
 
     # Prompt composer profiles remain green.
     assert prompt_composer.check_all_profiles() == []
