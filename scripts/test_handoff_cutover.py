@@ -226,10 +226,16 @@ class _FakeHost:
                 "generation": self.generation,
                 "route_supported": self.route_supported,
             }
-        if method == "close_session":
-            return {"stopped": True, "session_id": params.get("session_id"), "generation": params.get("generation")}
-        if method == "antigravity" and params.get("operation") == "close":
-            return {"stopped": True, "session_id": params.get("session_id"), "generation": params.get("generation")}
+        if method == "close_session" or (method == "antigravity" and params.get("operation") == "close"):
+            return {
+                "status": "already_absent",
+                "code": None,
+                "reason": "close",
+                "pids": [],
+                "scope": "identity_carrying_only",
+                "detail": "already_absent (test fixture)",
+                "unknown_proc_entries": [],
+            }
         raise AssertionError(f"unexpected host method {method!r}")
 
 

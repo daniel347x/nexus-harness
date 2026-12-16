@@ -491,7 +491,15 @@ def test_daily_default_cutoff_delegates_to_shared_oc_seat_stop_checks_changed_an
                 host_calls.append((verb, dict(params), store._tx is None))
                 if params.get("session_id") == "agy-daily-fail":
                     raise RuntimeError("host down")
-                return {"ok": True}
+                return {
+                    "status": "already_absent",
+                    "code": None,
+                    "reason": "close",
+                    "pids": [],
+                    "scope": "identity_carrying_only",
+                    "detail": "already_absent (test fixture)",
+                    "unknown_proc_entries": [],
+                }
 
         monkeypatch.setattr(oc_backend, "connect", lambda **_kw: _FakeHost())
 

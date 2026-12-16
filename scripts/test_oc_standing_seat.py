@@ -622,7 +622,15 @@ def test_recover_seating_writes_first_input_once_and_deadline(
     class _FakeHost:
         def call(self, verb: str, **params: Any) -> dict[str, Any]:
             host_calls.append((verb, params))
-            return {"ok": True}
+            return {
+                "status": "already_absent",
+                "code": None,
+                "reason": "close",
+                "pids": [],
+                "scope": "identity_carrying_only",
+                "detail": "already_absent (test fixture)",
+                "unknown_proc_entries": [],
+            }
 
     close_res = oc_seat.close_session(
         "cc-recover-started-1",

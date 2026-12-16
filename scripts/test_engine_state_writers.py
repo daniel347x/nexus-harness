@@ -48,8 +48,8 @@ _CATALOG: dict[str, Any] = {
 }
 
 
-def _open_store() -> Store:
-    store = Store.memory()
+def _open_store(path: Path | None = None) -> Store:
+    store = Store.memory() if path is None else Store.open(path, create=True)
     schema.ensure(store)
     from engine.login import schema as login_schema
     from engine.purge import schema as purge_schema
@@ -739,8 +739,8 @@ def test_number_refused_when_seat_has_one():
         store.close()
 
 
-def test_stop_waits_on_passing_then_covers():
-    store = _open_store()
+def test_stop_waits_on_passing_then_covers(tmp_path):
+    store = _open_store(tmp_path / "engine.sqlite3")
     try:
         with store.write("state") as tx:
             _seed_session(tx, "ses_w1", role="worker")
