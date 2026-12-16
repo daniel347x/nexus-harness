@@ -134,8 +134,8 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   it is refused, tell Dan in a line and fall back: a fresh top-level quick seat with the context
   written into its socket, or launch the program yourself.
 - **Steering and asks:** `oc.sh steer` reaches Conductors and seats on either backend (with kept
-  `--about`, `--fallback-program`, `--manager`, `--queue`, `--note`/`--note-id`, `--tripwire`, and
-  `--wait`/`--deliver-wait`); a steer reaches a busy Claude
+  `--about`, `--manager`, `--queue`, `--tripwire`, `--allocator`, `--desk NNN`, and
+  `--wait`/`--max`/`--deliver-wait`); a steer reaches a busy Claude
   session at its next tool step, while one long-running command delays it until that command ends.
   For a question expecting an answer, use `oc.sh ask` (`--wait`/`--max`/`--wait-on` read-only
   observation, or `oc.sh ring --on M-‹n›`), and answer delivered asks with `oc.sh room answer M-‹n›
