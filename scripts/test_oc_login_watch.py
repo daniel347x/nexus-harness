@@ -34,10 +34,14 @@ def _setup_env(tmp_path: Path, **cfg_overrides) -> tuple[Store, Path, Path, str]
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     login_schema.ensure(store)
+    from engine.alloc.store import Allocator
+    from engine.operations import schema as operations_schema
     from engine.purge import schema as purge_schema
     from engine.supervision import schema as supervision_schema
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
+    operations_schema.ensure(store)
+    Allocator(store)
 
     folder_b = tmp_path / ".claude-work"
     folder_b.mkdir(exist_ok=True)
@@ -110,6 +114,10 @@ def _bound_401() -> dict:
 
 
 def _seed_session(store: Store, cfg: Path, sid: str, *, role: str, login_id: str, login_dir: str, login_scope: str) -> None:
+    from engine.state import start_write_modules
+
+    work_dir = cfg.parent / "work" / sid
+    work_dir.mkdir(parents=True, exist_ok=True)
     row = {
         "id": sid,
         "engine": "claude",
@@ -132,7 +140,9 @@ def _seed_session(store: Store, cfg: Path, sid: str, *, role: str, login_id: str
         "holds_seat": 0,
         "covered_seq": 0,
         "program_kind": "freestanding",
-        "run_dir": f"/tmp/run/{sid}",
+        "run_dir": str(cfg.parent / "run" / sid),
+        "cwd": str(work_dir),
+        "effort": "high",
         "close_on_done": 0,
         "excluded_families": None,
         "prompt_source": None,
@@ -148,7 +158,7 @@ def _seed_session(store: Store, cfg: Path, sid: str, *, role: str, login_id: str
         "observed_scope": login_scope,
         "usage": {"seven_day": {"utilization": 0.2}, "extra_usage": {"is_enabled": False}},
     }
-    with store.write("state") as tx:
+    with store.write(start_write_modules()) as tx:
         state_sessions.start(tx, core_row=row, preflight=pre)
 
 

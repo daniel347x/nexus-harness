@@ -110,8 +110,12 @@ def _bind_attested_job_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, c
     if cfg_path is None:
         cfg = tmp_path / "ownership_recover.toml"
         cfg.write_text(
-            "extension_fillers = []\n"
             "message_key_families = []\n\n"
+            "[[extension_fillers]]\n"
+            'piece = "F4"\n'
+            'factory = "engine.app.fillers:build_f4_fillers"\n'
+            'interfaces = ["X14"]\n'
+            "store_modules = []\n\n"
             "[[non_session_actors]]\n"
             'id = "job:oc-session-recover"\n'
             'kind = "job"\n'
