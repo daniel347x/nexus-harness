@@ -17,6 +17,8 @@ import time
 from typing import Any
 import uuid
 
+import allocator_providers
+
 from .. import identity
 from ..state import (
     CoreExtensions,
@@ -483,7 +485,7 @@ def _record_not_known_with_notice(
 #   id=msg@pass_one,
 #   slice_labels=opc-mail,
 #   kind=ast,
-#   comment=U4-P3 per-claim pass process: X-13 halt.lock preflight outside SQLite, BEGIN IMMEDIATE CAS claim rechecking all step-3 predicates (I-9 alive/generation on Claude/Neon, stored-fact on OpenCode, X11, first-input gate, Neon one-prompt, X21 when halted, bound X3 hooks), mark-before-write CAS, native delivery forwarding to oc_client.oc_prompt or Claude/Neon I-12 send, and witness-checked outcome commit (passed+seq+carry, refused->waiting/sealed, or not known+notice).,
+#   comment=U4-P3 per-claim pass process: X-13 halt.lock preflight outside SQLite, loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), BEGIN IMMEDIATE CAS claim rechecking all step-3 predicates (I-9 alive/generation on Claude/Neon, stored-fact on OpenCode, X11, first-input gate, Neon one-prompt, X21 when halted, bound X3 hooks), mark-before-write CAS, native delivery forwarding to oc_client.oc_prompt or Claude/Neon I-12 send, and witness-checked outcome commit (passed+seq+carry, refused->waiting/sealed, or not known+notice).,
 # ]
 def pass_one(
     store: Store,
@@ -546,6 +548,7 @@ def pass_one(
         raise StateRefused("witness_unavailable", "cannot capture complete I-9 process witness for pass-one")
 
     loaded_exts = identity.load_extension_fillers() if exts is None else exts
+    eff_catalog = allocator_providers.load_provider_data() if catalog is None else catalog
     claim_modules = _write_modules_for(("X3",), exts=loaded_exts)
     ts = float(clock())
 
@@ -572,7 +575,7 @@ def pass_one(
                 exts=loaded_exts,
                 read_proc=read_proc,
                 boot_id_path=boot_id_path,
-                catalog=catalog,
+                catalog=eff_catalog,
             )
             if not admitted or sess is None:
                 return {
@@ -687,7 +690,7 @@ def pass_one(
                     model=fresh_sess["model"],
                     requested_model=fresh_sess["requested_model"],
                     requested_ladder=fresh_sess["requested_ladder"],
-                    catalog=catalog,
+                    catalog=eff_catalog,
                 )
                 proof_ok, proof_why = bool(proof["proved"]), proof["code"] or "not_proved"
             else:

@@ -920,3 +920,116 @@ def test_claim_invokes_x3_hooks_in_claim_tx_and_rolls_back_on_refusal(tmp_path: 
         assert row["marked_at"] is None
     finally:
         store.close()
+
+
+def test_default_pass_one_loads_declared_catalog_and_fails_loud_on_corrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO 2 (F5): default pass_one(store, mid) loads allocator-providers.json without catalog=."""
+    import allocator_providers
+
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_program(tx, "[ap:SIGSW3]", excluded_families=["rule:no_chinese"])
+            _seed_session(
+                tx,
+                "cc-ok",
+                engine="claude",
+                program="[ap:SIGSW3]",
+                model="anthropic/claude-opus-5-5",
+                requested_model="anthropic/claude-opus-5-5",
+            )
+            _seed_session(
+                tx,
+                "ses-ok",
+                engine="opencode",
+                program="[ap:SIGSW3]",
+                model=None,
+                requested_model="openai/gpt-6.1-sol",
+            )
+            _seed_session(
+                tx,
+                "agy-ok",
+                engine="antigravity",
+                program="[ap:SIGSW3]",
+                model="antigravity/gemini-4-neon",
+                requested_model="antigravity/gemini-4-neon",
+            )
+            _seed_session(
+                tx,
+                "ses-bad",
+                engine="opencode",
+                program="[ap:SIGSW3]",
+                model=None,
+                requested_model="ollama-cloud/deepseek-v4.1-flash",
+            )
+            m_cl = _insert_msg(tx, key="wo2p-cl", to="cc-ok", body="claude work")
+            m_oc = _insert_msg(tx, key="wo2p-oc", to="ses-ok", body="opencode work")
+            m_ag = _insert_msg(tx, key="wo2p-ag", to="agy-ok", body="neon work")
+            m_ex = _insert_msg(tx, key="wo2p-ex", to="ses-bad", body="excluded work")
+
+        # No catalog= kwarg passed: all 3 allowed engines pass through both claim and mark-tx X11 checks.
+        res_cl = pass_one(
+            store,
+            m_cl,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            host_send=lambda _eng, _p: {"status": "written"},
+            read_proc=lambda *_: "alive",
+            capture_self_witness=lambda _: dict(_WITNESS),
+            exts=_empty_exts(),
+        )
+        assert res_cl["outcome"] == "passed"
+
+        res_oc = pass_one(
+            store,
+            m_oc,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            opencode_prompt=lambda sid, text, delivery=None, *, id=None: (200, {"id": id}),
+            capture_self_witness=lambda _: dict(_WITNESS),
+            exts=_empty_exts(),
+        )
+        assert res_oc["outcome"] == "passed"
+
+        res_ag = pass_one(
+            store,
+            m_ag,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            host_send=lambda _eng, _p: {"status": "written"},
+            read_proc=lambda *_: "alive",
+            capture_self_witness=lambda _: dict(_WITNESS),
+            exts=_empty_exts(),
+        )
+        assert res_ag["outcome"] == "passed"
+
+        res_ex = pass_one(
+            store,
+            m_ex,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            opencode_prompt=lambda sid, text, delivery=None, *, id=None: (200, {"id": id}),
+            capture_self_witness=lambda _: dict(_WITNESS),
+            exts=_empty_exts(),
+        )
+        assert res_ex["claimed"] is False
+        assert res_ex["outcome"] == "not_admitted"
+
+        # Corrupt / missing catalog fails loudly with ProviderDataError.
+        bad_file = tmp_path / "corrupt-providers.json"
+        bad_file.write_text("{corrupt", encoding="utf-8")
+        monkeypatch.setattr(allocator_providers, "DATA_PATH", bad_file)
+        allocator_providers.load_provider_data.cache_clear()
+        try:
+            with pytest.raises(allocator_providers.ProviderDataError):
+                pass_one(
+                    store,
+                    m_ex,
+                    halt_lock_path=tmp_path / "no-halt.lock",
+                    capture_self_witness=lambda _: dict(_WITNESS),
+                    exts=_empty_exts(),
+                )
+        finally:
+            allocator_providers.load_provider_data.cache_clear()
+    finally:
+        store.close()

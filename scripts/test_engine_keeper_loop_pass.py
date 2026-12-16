@@ -936,3 +936,102 @@ def test_keeper_does_not_clear_open_engine_fault_on_error_pass(
         assert head["message_id"] == r_fault["message_id"]
     finally:
         store.close()
+
+
+def test_default_keeper_and_mail_step_load_declared_catalog_and_fail_loud_on_corrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO 2 (F5): default Keeper(store) and Mail(store).step() load allocator-providers.json without catalog=."""
+    import allocator_providers
+
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_program(tx, "[ap:SIGSW2]", lifecycle="open", excluded_families=["rule:no_chinese"])
+            _seed_session(
+                tx,
+                "cc-ok",
+                engine="claude",
+                program="[ap:SIGSW2]",
+                model="anthropic/claude-opus-5-5",
+                requested_model="anthropic/claude-opus-5-5",
+            )
+            _seed_session(
+                tx,
+                "ses-ok",
+                engine="opencode",
+                program="[ap:SIGSW2]",
+                model=None,
+                requested_model="openai/gpt-6.1-sol",
+            )
+            _seed_session(
+                tx,
+                "agy-ok",
+                engine="antigravity",
+                program="[ap:SIGSW2]",
+                model="antigravity/gemini-4-neon",
+                requested_model="antigravity/gemini-4-neon",
+            )
+            _seed_session(
+                tx,
+                "ses-bad",
+                engine="opencode",
+                program="[ap:SIGSW2]",
+                model=None,
+                requested_model="ollama-cloud/deepseek-v4.1-flash",
+            )
+            m_cl = _insert_msg(tx, key="wo2-cl", to="cc-ok", body="claude work")
+            m_oc = _insert_msg(tx, key="wo2-oc", to="ses-ok", body="opencode work")
+            m_ag = _insert_msg(tx, key="wo2-ag", to="agy-ok", body="neon work")
+            m_ex = _insert_msg(tx, key="wo2-ex", to="ses-bad", body="excluded work")
+
+        # Default Mail.step (no catalog= kwarg) picks all 3 allowed engines and skips excluded Chinese model.
+        step_res = Mail(store, clock=lambda: 1010.0).step(
+            halt_lock_path=tmp_path / "no-halt.lock",
+            launch_unit=lambda _cmd: None,
+            read_proc=lambda *_a, **_kw: "alive",
+            exts=_empty_exts(),
+        )
+        assert {p["id"] for p in step_res["picked"]} == {m_cl, m_oc, m_ag}
+        assert m_ex not in {p["id"] for p in step_res["picked"]}
+        assert step_res["errors"] == []
+
+        # Default Keeper(store) (no catalog= kwarg) loads the real catalog and picks all 3 allowed engines.
+        keeper = Keeper(
+            store,
+            clock=lambda: 1010.0,
+            notify=lambda _m: None,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            launch_unit=lambda _cmd: None,
+            read_proc=lambda *_a, **_kw: "alive",
+            exts=_empty_exts(),
+        )
+        rep = keeper.run_pass()
+        assert {p["id"] for p in rep["mail"]["picked"]} == {m_cl, m_oc, m_ag}
+        assert rep["errors"] == []
+
+        # Corrupt / missing catalog fails loudly with ProviderDataError (never silently None / unproved).
+        bad_file = tmp_path / "corrupt-providers.json"
+        bad_file.write_text("{not valid json", encoding="utf-8")
+        monkeypatch.setattr(allocator_providers, "DATA_PATH", bad_file)
+        allocator_providers.load_provider_data.cache_clear()
+        try:
+            with pytest.raises(allocator_providers.ProviderDataError):
+                Keeper(store)
+            with pytest.raises(allocator_providers.ProviderDataError):
+                Mail(store, clock=lambda: 1010.0).step(
+                    halt_lock_path=tmp_path / "no-halt.lock",
+                    launch_unit=lambda _cmd: None,
+                    read_proc=lambda *_a, **_kw: "alive",
+                    exts=_empty_exts(),
+                )
+            monkeypatch.setattr(allocator_providers, "DATA_PATH", tmp_path / "missing-providers.json")
+            allocator_providers.load_provider_data.cache_clear()
+            with pytest.raises(allocator_providers.ProviderDataError):
+                Keeper(store)
+        finally:
+            allocator_providers.load_provider_data.cache_clear()
+    finally:
+        store.close()

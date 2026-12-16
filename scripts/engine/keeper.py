@@ -21,6 +21,8 @@ import time
 import traceback
 from typing import Any
 
+import allocator_providers
+
 from .msg.store import Mail
 from .msg.worker import DEFAULT_HALT_LOCK
 from .room import Room
@@ -68,7 +70,7 @@ def line(report: Mapping[str, Any]) -> str:
 #   id=engine@Keeper,
 #   slice_labels=opc-engine,opc-mail,
 #   kind=ast,
-#   comment=Destination 2 single-job loop over Mail.step only (U4-P2 + 4c-f5): zero Meta/Close/Seats/Switchboard/Docket/Boom/housekeeping steps, zero heartbeat writes, zero failure memory or skip list, no SIGTERM handler, and clears any open oc-engine.service unit_notices fault strictly via UnitNotices.completed_pass after a zero-error pass.,
+#   comment=Destination 2 single-job loop over Mail.step only (U4-P2 + 4c-f5): loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), zero Meta/Close/Seats/Switchboard/Docket/Boom/housekeeping steps, zero heartbeat writes, zero failure memory or skip list, no SIGTERM handler, and clears any open oc-engine.service unit_notices fault strictly via UnitNotices.completed_pass after a zero-error pass.,
 # ]
 class Keeper:
     """Single-job Destination 2 engine loop driving `Mail.step` under systemd `Type=notify` supervision."""
@@ -97,7 +99,7 @@ class Keeper:
         self.read_proc = read_proc
         self.boot_id_path = boot_id_path
         self.exts = exts
-        self.catalog = catalog
+        self.catalog = allocator_providers.load_provider_data() if catalog is None else catalog
         self.oc_sh = oc_sh
         self.number = 0
         self.pass_started_at: float | None = None

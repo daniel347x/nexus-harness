@@ -21,6 +21,7 @@ import time
 import traceback
 from typing import Any
 
+import allocator_providers
 from published_source import stable_entry
 
 from .. import identity
@@ -290,7 +291,7 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Single-job Destination 2 loop pass (U4-P2 + X-13 SH-U4-02) making zero engine/host calls: settles dead claims via I-9 (leaving not known passing), returns superseded/session-closed waiting rows (never sealed), evaluates due waiting rows with read-only X11 and halt.lock/X21 gate, and launches transient oc-pass, oc-pass-recovery, and oc-settle user units with independent per-item transactions so any raise rolls back alone, journals its traceback to stderr, and suppresses WATCHDOG=1.,
+    #   comment=Single-job Destination 2 loop pass (U4-P2 + X-13 SH-U4-02) making zero engine/host calls: loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), settles dead claims via I-9 (leaving not known passing), returns superseded/session-closed waiting rows (never sealed), evaluates due waiting rows with read-only X11 and halt.lock/X21 gate, and launches transient oc-pass, oc-pass-recovery, and oc-settle user units with independent per-item transactions so any raise rolls back alone, journals its traceback to stderr, and suppresses WATCHDOG=1.,
     # ]
     def step(
         self,
@@ -308,6 +309,7 @@ class Mail:
         ts = float(self.clock()) if now is None else float(now)
         launcher = _default_launch_unit if launch_unit is None else launch_unit
         oc_sh_path = default_oc_sh() if oc_sh is None else Path(oc_sh)
+        eff_catalog = allocator_providers.load_provider_data() if catalog is None else catalog
 
         # Read halt.lock once per pass outside SQLite (X-13 SH-U4-02).
         lock_state, lock_incident = read_halt_lock(halt_lock_path)
@@ -612,7 +614,7 @@ class Mail:
                                 exts=loaded_exts,
                                 read_proc=read_proc,
                                 boot_id_path=boot_id_path,
-                                catalog=catalog,
+                                catalog=eff_catalog,
                             )
                             if admitted and sess is not None and sess["id"] not in picked_sessions:
                                 picked_sessions.add(sess["id"])
