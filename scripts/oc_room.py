@@ -1522,6 +1522,7 @@ def _allocator_sub(room: Room, args: dict, target: str, *, env=None, wf_factory=
                 starts_at=starts,
                 release_by=release_by,
                 pace=float(args["pace"]),
+                state=args.get("state") or "pending",
                 note=why,
                 programs=list(args.get("for_programs") or ()),
                 families=list(args.get("families") or ()),
@@ -2073,11 +2074,13 @@ def present(answer: dict, verb: str) -> str:
     elif verb == "program" and data:
         kind = data.get("kind") or "not recorded"
         lifecycle = data.get("lifecycle") or "not recorded"
-        lead = data.get("lead") or {}
+        lead_id = data.get("lead")
+        lead_state = data.get("lead_state") if isinstance(data.get("lead_state"), dict) else {}
+        seat_num = lead_state.get("seat_number")
         who = (
-            f"Conductor -{lead['seat_number']:03d} ({lead['id']})"
-            if lead.get("seat_number") is not None and lead.get("id")
-            else (f"session:{lead['id']}" if lead.get("id") else "unheld")
+            f"Conductor -{seat_num:03d} ({lead_id})"
+            if seat_num is not None and lead_id
+            else (f"session:{lead_id}" if lead_id else "unheld")
         )
         lines.append(
             f"{data.get('id') or '?'} · {data.get('title') or 'unnamed'} · {kind}"
@@ -2093,8 +2096,8 @@ def present(answer: dict, verb: str) -> str:
         for row in answer["items"]:
             kind = row.get("kind") or "not recorded"
             lifecycle = row.get("lifecycle") or "not recorded"
-            lead = row.get("lead") or {}
-            who = f"session:{lead['id']}" if lead.get("id") else "unheld"
+            lead_id = row.get("lead")
+            who = f"session:{lead_id}" if lead_id else "unheld"
             lines.append(
                 f"{row.get('id') or '?'} · {row.get('title') or 'unnamed'} · {kind}"
                 f" · {lifecycle} · {row.get('shows') or 'not known'} · {who} · as of {at}"

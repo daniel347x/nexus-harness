@@ -1150,18 +1150,27 @@ def _attest_app_dan_door(
 
 
 def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host: Any = None) -> None:
-    """Stop one session's live engine after `close_requested_at` is durable."""
+    """Stop one session's live engine after `close_requested_at` is durable; never swallow failures."""
     if engine == "opencode":
         try:
-            oc_client.oc_interrupt(sid)
-        except Exception:  # noqa: BLE001 — close_requested_at is already durable
-            pass
-    elif engine == "claude":
+            res = oc_client.oc_interrupt(sid)
+        except Exception as exc:  # noqa: BLE001 — close_requested_at stays durable; surface stop failure loudly
+            raise RuntimeError(f"OpenCode engine stop failed for {sid} (HTTP error): {exc}") from exc
+        if not (isinstance(res, tuple) and len(res) == 2):
+            raise RuntimeError(f"OpenCode engine stop failed for {sid} (HTTP invalid): {res!r}")
+        status, body = res
+        if not (isinstance(status, int) and not isinstance(status, bool) and 200 <= status < 300):
+            raise RuntimeError(f"OpenCode engine stop failed for {sid} (HTTP {status}): {body}")
+        return
+    if engine == "claude":
         conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
         conn.call("close_session", session_id=sid, generation=generation)
-    elif engine == "antigravity":
+        return
+    if engine == "antigravity":
         conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
         conn.call("antigravity", operation="close", session_id=sid, generation=generation)
+        return
+    raise RuntimeError(f"cannot stop session {sid}: unsupported engine {engine!r}")
 
 
 def dispatch_two_tx(
@@ -3643,15 +3652,19 @@ def cmd_close(
     door: str | None = None,
 ) -> int:
     """Close session S through I-8 (`close_session`)."""
-    res = close_session(
-        a.sid,
-        store=store,
-        room=room,
-        host=host,
-        env=env,
-        attested_actor=attested_actor,
-        door=door,
-    )
+    try:
+        res = close_session(
+            a.sid,
+            store=store,
+            room=room,
+            host=host,
+            env=env,
+            attested_actor=attested_actor,
+            door=door,
+        )
+    except RuntimeError as exc:
+        print(f"❌ engine_stop_failed: {exc}", file=sys.stderr)
+        return oc_backend.EXIT_ERROR
     print(f"closed {a.sid} ({res['engine']})")
     return 0
 
