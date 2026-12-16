@@ -47,6 +47,19 @@ def binding_from_env(environ: Mapping[str, str] | None = None) -> tuple[dict[str
     return {"execution_id": execution, "generation": generation, "binding": token}, socket
 
 
+_PRE_TOOL_VALID_DECISIONS = frozenset({"allow", "deny", "ask", "force_ask"})
+
+
+def _pre_tool_deny_json(reason: str) -> str:
+    """Format strict camelCase protojson PreToolUse deny output (docs/hooks.md:476-480)."""
+    return json.dumps({"decision": "deny", "reason": reason}, ensure_ascii=False)
+
+
+def _emit_stdout_json(text: str) -> None:
+    sys.stdout.buffer.write(text.encode("utf-8") + b"\n")
+    sys.stdout.buffer.flush()
+
+
 def handle_hook(
     event_name: str,
     payload: Mapping[str, Any],
@@ -68,24 +81,51 @@ def handle_hook(
 #   id=opc@agy_hook_main,
 #   slice_labels=opc-claude-seats,opc-neon-host,opc-host-callers,
 #   kind=ast,
-#   comment=Single-shot Neon hook entrypoint: validates inherited generation binding and stdin JSON, forwards one hook call without _hook_emitted callbacks or connect-wait retries, and flushes validated JSON object response to stdout.,
+#   comment=Single-shot Neon hook entrypoint: parses stdin JSON once to detect PreToolUse, validates inherited AGY_CONTEXT_* generation binding, forwards operation='_hook' without connect-wait retries, and fails closed with exit-0 protojson {"decision":"deny","reason":"..."} on any PreToolUse binding/IPC/JSON/decision error (docs/hooks.md:476-480) while keeping exit-1 on non-PreToolUse errors.,
 # ]
 def main() -> int:
-    bound, socket = binding_from_env()
     raw = sys.stdin.buffer.read().decode("utf-8")
     payload = json.loads(raw)
     if not isinstance(payload, dict):
         raise ValueError("native hook input must be a JSON object")
+    is_pre_tool = payload.get("hookEventName") == "PreToolUse"
+
+    try:
+        bound, socket = binding_from_env()
+    except Exception as error:
+        if is_pre_tool:
+            print("Antigravity hook binding is invalid: " + type(error).__name__, file=sys.stderr)
+            _emit_stdout_json(
+                _pre_tool_deny_json(
+                    f"Refused by delete guard: Neon hook could not reach host ({type(error).__name__}: {error})"
+                )
+            )
+            return 0
+        raise
+
     client = Client(socket)
     try:
         result = client.call("antigravity", operation="_hook", **bound, raw=raw)
-        response = result["response_text"] if isinstance(result, dict) and "response_text" in result else json.dumps(result)
-        if not isinstance(json.loads(response), dict):
+        response = (
+            result["response_text"]
+            if isinstance(result, dict) and "response_text" in result
+            else json.dumps(result)
+        )
+        parsed = json.loads(response)
+        if not isinstance(parsed, dict):
             raise ValueError("native hook response is not an object")
-        sys.stdout.buffer.write(response.encode("utf-8") + b"\n")
-        sys.stdout.buffer.flush()
+        if is_pre_tool and parsed.get("decision") not in _PRE_TOOL_VALID_DECISIONS:
+            raise ValueError(f"invalid PreToolUse decision: {parsed.get('decision')!r}")
+        _emit_stdout_json(response)
     except Exception as error:
         print("Antigravity hook did not complete: " + type(error).__name__, file=sys.stderr)
+        if is_pre_tool:
+            _emit_stdout_json(
+                _pre_tool_deny_json(
+                    f"Refused by delete guard: Neon hook could not reach host ({type(error).__name__}: {error})"
+                )
+            )
+            return 0
         return 1
     return 0
 
