@@ -19,8 +19,8 @@ Environment=PATH=@PATH@
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/bin/bash "@OC_SH@" boom step
 ExecStopPost=/bin/bash "@OC_SH@" engine stopped
-# 478 ready Boom runs, longest 152755.7 s (run b046994f, 2026-12-05 05:07 UTC); twice that, 305512 s > 3600 s floor; measured 2026-12-16 by Conductor -053 (read-only); 15-s15:200, U8-P14
-TimeoutStartSec=305512
-TimeoutStopSec=305512
+# 478 ready Boom runs; 4 excluded as not healthy execution (b046994f 152755.7 s, a5e3e0c1 53834.0 s, 5a6b80cd 50068.4 s, 576b7be1 41583.7 s: waiting, not running; Desk D-782); longest healthy 10769.9 s (run 01715cc3, 2026-12-05 00:58 UTC); twice that, 21540 s > 3600 s floor; U8-P14
+TimeoutStartSec=21540
+TimeoutStopSec=21540
 Nice=10
 ProtectSystem=full

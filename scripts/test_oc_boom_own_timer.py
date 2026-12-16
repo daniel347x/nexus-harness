@@ -1271,20 +1271,21 @@ def test_oc_boom_systemd_unit_pair_and_registry():
         "KillMode=control-group",
         'ExecStart=/bin/bash "@OC_SH@" boom step',
         'ExecStopPost=/bin/bash "@OC_SH@" engine stopped',
-        "TimeoutStartSec=305512",
-        "TimeoutStopSec=305512",
+        "TimeoutStartSec=21540",
+        "TimeoutStopSec=21540",
     ):
         assert required in service_lines, f"missing required directive {required!r} in oc-boom.service"
     assert "PYTHONPATH" not in service_text
     assert "infinity" not in service_text.lower()
 
     expected_basis = (
-        "# 478 ready Boom runs, longest 152755.7 s (run b046994f, 2026-12-05 05:07 UTC); "
-        "twice that, 305512 s > 3600 s floor; measured 2026-12-16 by Conductor -053 (read-only); 15-s15:200, U8-P14"
+        "# 478 ready Boom runs; 4 excluded as not healthy execution "
+        "(b046994f 152755.7 s, a5e3e0c1 53834.0 s, 5a6b80cd 50068.4 s, 576b7be1 41583.7 s: waiting, not running; Desk D-782); "
+        "longest healthy 10769.9 s (run 01715cc3, 2026-12-05 00:58 UTC); twice that, 21540 s > 3600 s floor; U8-P14"
     )
-    timeout_start_idx = service_lines.index("TimeoutStartSec=305512")
+    timeout_start_idx = service_lines.index("TimeoutStartSec=21540")
     assert timeout_start_idx > 0 and service_lines[timeout_start_idx - 1] == expected_basis
-    assert service_lines[timeout_start_idx + 1] == "TimeoutStopSec=305512"
+    assert service_lines[timeout_start_idx + 1] == "TimeoutStopSec=21540"
 
     timer_text = timer_path.read_text(encoding="utf-8")
     timer_lines = [line.strip() for line in timer_text.splitlines()]
