@@ -147,6 +147,16 @@ class _FakeHost:
                     effort=params.get("effort"),
                 )
             return {"session": self.created_id}
+        if method == "close_session" or (method == "antigravity" and params.get("operation") == "close"):
+            return {
+                "status": "already_absent",
+                "code": None,
+                "reason": "close",
+                "pids": [],
+                "scope": "identity_carrying_only",
+                "detail": "already_absent (test fixture)",
+                "unknown_proc_entries": [],
+            }
         return {"ok": True}
 
 
