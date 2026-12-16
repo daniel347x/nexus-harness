@@ -811,7 +811,7 @@ def _read_login_preflight_candidate(
     if config_path is not None:
         preflight["config_path"] = str(config_path)
 
-    if role in ("manager", "Manager"):
+    if role in ("manager", "Manager", "manager_sub"):
         if engine_auth_error is not None:
             preflight["account_mismatch"] = f"login {label}: {engine_auth_error}"
         elif not auth_ok:

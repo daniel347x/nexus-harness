@@ -736,10 +736,10 @@ def start(
                 "not_holder",
                 f"caller {caller_row['id']!r} does not hold {require_seat!r}",
             )
-        if role == "manager_fork" and caller_row["role"] != "manager":
+        if role == "manager_fork" and caller_row["role"] not in ("manager", "manager_sub"):
             raise StateRefused(
                 "not_a_forking_role",
-                f"manager_fork requires caller role 'manager', got {caller_row['role']!r}",
+                f"manager_fork requires caller role 'manager' or 'manager_sub', got {caller_row['role']!r}",
             )
         if role == "conductor_fork" and caller_row["role"] != "conductor":
             raise StateRefused(
@@ -2598,4 +2598,59 @@ def declare_socket(
         "UPDATE sessions SET socket = ? WHERE id = ? AND socket IS NULL",
         (valid_socket, session),
     )
+    return cur.rowcount == 1
+
+
+# @beacon[
+#   id=engine.state.sessions@declare_label,
+#   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Declares sessions.label once for role='manager_sub' via CAS WHERE label IS NULL AND close_requested_at IS NULL after check_caller by self only; enforces open-label uniqueness (label_in_use via idx_sessions_open_label) and invokes no extension hook.,
+# ]
+def declare_label(
+    tx: Any,
+    *,
+    session: str,
+    label: str,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> bool:
+    """Declare `sessions.label` once for `role='manager_sub'` via CAS by self only."""
+    caller_row = check_caller(tx, caller, env)
+    if not isinstance(label, str) or not label.strip():
+        raise StateRefused("invalid_argument", "label must be a non-empty string")
+    clean_label = label.strip()
+    row = tx.execute(
+        "SELECT id, role, label FROM sessions WHERE id = ?",
+        (session,),
+    ).fetchone()
+    if row is None:
+        raise StateRefused("no_session_row", f"session {session!r} has no row")
+    if caller_row["id"] != session:
+        raise StateRefused(
+            "no_authority",
+            f"caller {caller_row['id']} may not declare label for {session!r}",
+        )
+    if row["role"] != "manager_sub":
+        raise StateRefused(
+            "no_authority",
+            f"declare_label is only admitted for role 'manager_sub', got {row['role']!r}",
+        )
+    if row["label"] is None and (
+        tx.execute(
+            "SELECT 1 FROM sessions WHERE label = ? AND close_requested_at IS NULL AND id != ? LIMIT 1",
+            (clean_label, session),
+        ).fetchone()
+        is not None
+    ):
+        raise StateRefused("label_in_use", f"open session label {clean_label!r} is already in use")
+    try:
+        cur = tx.execute(
+            "UPDATE sessions SET label = ? WHERE id = ? AND label IS NULL AND close_requested_at IS NULL",
+            (clean_label, session),
+        )
+    except sqlite3.IntegrityError as err:
+        if "label" in str(err):
+            raise StateRefused("label_in_use", f"open session label {clean_label!r} is already in use") from None
+        raise
     return cur.rowcount == 1

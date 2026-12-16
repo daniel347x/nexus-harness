@@ -136,12 +136,12 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             ring_sender: str | None = "claude-host"
         elif caller is not None:
             ring_sender = caller
-        elif role == "manager":
+        elif role in ("manager", "manager_sub"):
             ring_sender = session
         else:
             raise StateRefused(
                 "invalid_argument",
-                f"OpenCode X1 requires an attested caller outside role='manager' bootstrap (role={role!r})",
+                f"OpenCode X1 requires an attested caller outside role='manager'/'manager_sub' bootstrap (role={role!r})",
             )
 
         srow = tx.execute(

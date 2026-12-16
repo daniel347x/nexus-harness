@@ -3212,7 +3212,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@launch_manager_route,
     #   slice_labels=opc-pane,opc-app-surface,opc-manager,
     #   kind=ast,
-    #   comment=POST /api/launch-manager delegates directly to F4's oc_seat.launch_manager_session across claude, opencode, and antigravity (I-6 case 4) with operationId dedupe key app:new-manager:<id>, returning sid and session_id beside session for 9h wire parity.,
+    #   comment=POST /api/launch-manager delegates to F4's oc_seat.launch_manager_session (I-6 case 4) or, when optional positive integer subSessionOf is given, oc_seat.launch_manager_sub_session (birth role='manager_sub' under primary N, M1 from body/opening/subSession default) across claude, opencode, and antigravity with operationId dedupe key app:new-manager:<id>, returning sid and session_id beside session for 9h wire parity.,
     # ]
     def _launch_manager_route(self, query):
         door = self._admit_write("/api/launch-manager")
@@ -3224,6 +3224,60 @@ class Handler(BaseHTTPRequestHandler):
         if engine not in ("claude", "opencode", "antigravity"):
             raise ReaderError(400, "schema", "engine must be claude, opencode, or antigravity")
         variant = args.get("effort") if "effort" in args else args.get("variant")
+        raw_sub_of = args.get("subSessionOf")
+        sub_session_of = None
+        if raw_sub_of is not None:
+            if isinstance(raw_sub_of, bool):
+                raise ReaderError(400, "schema", "subSessionOf must be a positive integer")
+            if isinstance(raw_sub_of, int):
+                sub_session_of = raw_sub_of
+            elif isinstance(raw_sub_of, str) and raw_sub_of.strip().isdigit():
+                sub_session_of = int(raw_sub_of.strip())
+            else:
+                raise ReaderError(400, "schema", "subSessionOf must be a positive integer")
+            if sub_session_of <= 0:
+                raise ReaderError(400, "schema", "subSessionOf must be a positive integer")
+        if sub_session_of is not None:
+            sub_start = getattr(self.server, "manager_sub_start", None)
+            if sub_start is not None:
+                result = sub_start(operation_id=operation_id, engine=engine, model=args.get("model"),
+                                   effort=variant, parent_number=sub_session_of, attested_actor=True, door=door)
+            else:
+                import oc_backend
+                import oc_seat
+                body = args.get("body") or args.get("opening") or _first_messages.get()["subSession"]
+                with request_store(self) as store:
+                    room = getattr(self.server, "room", None) or Room.over(store)
+                    try:
+                        result = oc_seat.launch_manager_sub_session(
+                            store=store,
+                            room=room,
+                            engine=engine,
+                            parent_number=sub_session_of,
+                            body=body,
+                            m1_key=f"app:new-manager:{operation_id}",
+                            model=args.get("model"),
+                            requested_model=args.get("requestedModel"),
+                            variant=variant,
+                            cwd=args.get("cwd"),
+                            system_prompt=args.get("systemPrompt"),
+                            title=args.get("name") or args.get("title"),
+                            agent=args.get("agent"),
+                            delivery=args.get("delivery") or "steer",
+                            no_wait=True,
+                            door=door,
+                            env=getattr(self.server, "attestation_env", None),
+                            catalog=getattr(self.server, "catalog", None),
+                            host=getattr(self.server, "host", None),
+                        )
+                    except oc_backend.SeatError as error:
+                        raise _seat_error_to_reader(error) from error
+            sid = result.get("session") if isinstance(result, dict) else None
+            reply = {"schemaVersion": 1, **(result if isinstance(result, dict) else {})}
+            if isinstance(sid, str) and sid:
+                reply.setdefault("sid", sid)
+                reply.setdefault("session_id", sid)
+            return self._json(200, reply)
         raw_number = args.get("number") if "number" in args else args.get("managerSession")
         number = None
         if raw_number is not None:

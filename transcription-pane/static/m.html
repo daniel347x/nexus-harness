@@ -75,6 +75,7 @@
               <!-- ⋯ (m.js setChatMenu): the launches, so the row keeps only ⤒ First and maximize. -->
               <div id="m-chat-menu" role="group" aria-label="Conversation options" hidden>
                 <button id="m-new" type="button" aria-expanded="false" aria-controls="m-new-form" aria-label="New Manager" title="New Manager: start a fresh, named Manager conversation and select it; its default first message goes out as soon as it is ready. The current Manager keeps running."><span class="m-menu-icon m-launch" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></span><span class="m-menu-label">New Manager</span><small>A fresh, named Manager conversation</small></button>
+                <button id="m-new-sub" type="button" aria-expanded="false" aria-controls="m-sub-form" aria-label="New sub-session" title="New sub-session of the newest Manager-Session (the next letter): its first message, with room for the reason, then Send starts it"><span class="m-menu-icon m-launch" aria-hidden="true">↳</span><span class="m-menu-label">New sub-session</span><small>The newest Manager-Session's next letter</small></button>
               </div>
               <form id="m-new-form" aria-label="New Manager" hidden>
                 <div class="m-new-head"><strong>New Manager</strong><button id="m-new-close" type="button" class="m-small">Close</button></div>
@@ -118,8 +119,20 @@
                 </details>
                 <button id="m-new-start" type="submit">Start</button>
               </form>
+              <form id="m-sub-form" aria-label="New sub-session" hidden>
+                <div class="m-new-head"><strong id="m-sub-title">New sub-session</strong><button id="m-sub-close" type="button" class="m-small">Close</button></div>
+                <textarea id="m-sub-text" rows="5" spellcheck="true" aria-label="The sub-session's first message (its saved default, editable); the reason goes in its own box below"></textarea>
+                <!-- The reason: its own box with the composer's Refine, After ---, ⋯ and RA&S (m.js mountLaunchComposers); Send sends the first message with the reason after its colon. -->
+                <div class="m-added"><textarea id="m-sub-added" class="m-added-text" rows="3" spellcheck="true" aria-label="Reason for this sub-session" placeholder="Reason for this sub-session: dictate it here"></textarea>
+                  <div class="m-added-actions"><button id="m-sub-refine" type="button" title="Clean up the selection, or the whole reason (the first message never goes to Refine)">Refine</button><button id="m-sub-after" type="button" title="Refine the selection, or the text after the last --- or three dots (... or …) alone on a line outside code fences. If there is no break, refine the whole box.">After ---</button><button id="m-sub-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-sub-more-menu" aria-label="More: Paste, Undo Refine" title="More: Paste · Undo Refine"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button><button id="m-sub-ras" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-sub-ras-menu" aria-label="Refine or After ---, then Send" title="Refine or After ---, then Send">RA&amp;S</button></div>
+                  <div id="m-sub-more-menu" class="m-added-menu" role="menu" aria-label="More" hidden><button id="m-sub-paste" type="button" role="menuitem">Paste<small>The clipboard, selected for Refine</small></button><button id="m-sub-undo" type="button" role="menuitem" hidden>Undo Refine</button></div>
+                  <div id="m-sub-ras-menu" class="m-added-menu" role="menu" aria-label="Refine or After ---, then Send" hidden><button id="m-sub-ras-refine" type="button" role="menuitem">Refine, then Send<small>The selection, else the whole reason</small></button><button id="m-sub-ras-break" type="button" role="menuitem">After ---, then Send<small>Selection first; else after the last --- or three dots (... or …) alone on a line outside code fences. No break: whole reason.</small></button></div></div>
+                <div id="m-sub-choices-slot" class="m-choices-slot"></div>
+                <button id="m-sub-send" type="submit" title="Start this sub-session on the runtime, model and thinking chosen here (the same choices as ＋ New Manager) and send this text as its first message">Send</button>
+              </form>
             </div>
             <div class="pane-copy-line"><div id="m-new-status" role="status" data-status-copy></div></div>
+            <div class="pane-copy-line"><div id="m-sub-status" role="status" data-status-copy></div></div>
             <div class="m-lines">
               <button id="m-lines-toggle" type="button" aria-label="Conversation status" aria-expanded="false" aria-controls="m-lines-text" hidden></button>
               <div id="m-lines-text" class="m-lines-text"><span id="m-list-status" role="status">Loading Managers…</span><span id="m-state" role="status"></span><span id="m-read-status" role="status"></span></div>

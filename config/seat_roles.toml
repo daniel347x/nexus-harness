@@ -1,7 +1,7 @@
 schema_version = 1
 
 [roles]
-all = ["manager", "conductor", "worker", "helper", "base", "standing", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork"]
+all = ["manager", "manager_sub", "conductor", "worker", "helper", "base", "standing", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork"]
 launchable_by_script = ["conductor", "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor"]
 concurrency_capped = ["worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork"]
 manager_only = ["manager"]
@@ -15,6 +15,7 @@ cutoff_s = 3600
 
 [check_in_s]
 manager = 7200
+manager_sub = 7200
 manager_fork = 3600
 conductor = 3600
 conductor_fork = 3600

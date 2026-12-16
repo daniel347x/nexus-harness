@@ -166,12 +166,28 @@ test('↳ Sub-session names the newest primary next letter, fills its saved defa
   await settle();
   const post = server.launches[0];
   assert.equal(post.engine, 'claude'); assert.equal(post.model, 'claude-opus-5-5'); assert.equal(post.effort, 'xhigh');
+  assert.equal(post.subSessionOf, 219);
+  assert.equal(post.name, 'Manager-Session-219-d');
+  assert.equal(post.opening, 'Greetings · sub-session 219-d of Manager-Session-219.\n\nReason for this sub-session: check the test run');
   assert.equal(f.el('claude-new-sub-form').hidden, true);
   assert.equal(f.el('claude-new-sub-text').value, '');
-  assert.equal(server.sends.length, 1);
-  assert.equal(server.sends[0].original, 'Greetings · sub-session 219-d of Manager-Session-219.\n\nReason for this sub-session: check the test run');
-  assert.equal(server.sends[0].submitted, 'Greetings · sub-session 219-d of Manager-Session-219.\n\nReason for this sub-session: check the test run');
+  assert.equal(server.sends.length, 0, '↳ opening travels in POST /api/launch-manager as M1, never sent twice');
   assert.equal(f.box.value, 'my unsent dictation');
+});
+
+test('↳ Sub-session launch body carries numeric subSessionOf and opening without duplicate /api/send across runtimes', async () => {
+  const {f, server} = setup({managerNames: [['Manager-Session-084']]});
+  f.el('manager-new-runtime').value = 'opencode';
+  await f.api.openNewSub();
+  f.el('claude-new-sub-added').value = 'crisis check';
+  await f.api.launchNewSub();
+  await settle();
+  assert.equal(server.launches.length, 1);
+  assert.equal(server.launches[0].engine, 'opencode');
+  assert.strictEqual(server.launches[0].subSessionOf, 84);
+  assert.equal(server.launches[0].name, 'Manager-Session-084-a');
+  assert.match(server.launches[0].opening, /sub-session 084-a of Manager-Session-084[\s\S]*crisis check/);
+  assert.equal(server.sends.length, 0);
 });
 
 test('↳ Sub-session with no numbered Manager listed starts nothing; Save and Restore defaults write the shared copy', async () => {
