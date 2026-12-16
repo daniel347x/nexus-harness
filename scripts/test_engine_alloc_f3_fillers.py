@@ -565,8 +565,8 @@ def test_read_openrouter_preflight_real_loopback_http_secret_free_and_uncached(t
     try:
         monkeypatch.setattr(oc_usage_openrouter, "KEY_URL", f"http://127.0.0.1:{port}/api/v1/key")
         monkeypatch.setattr(oc_usage_openrouter, "CREDITS_URL", f"http://127.0.0.1:{port}/api/v1/credits")
-        cache_dir = tmp_path / "must_not_create_cache"
-        monkeypatch.setattr(oc_usage_api, "STATE_DIR", cache_dir)
+        # oc_usage_api is stateless in D2 (no local disk cache or STATE_DIR).
+        assert not hasattr(oc_usage_api, "STATE_DIR")
 
         def _fake_cred_get(route: str, *_args: Any, **_kwargs: Any) -> Any:
             if route == "/api/integration":
@@ -597,7 +597,6 @@ def test_read_openrouter_preflight_real_loopback_http_secret_free_and_uncached(t
         assert seen_auth["/api/v1/key"] == f"Bearer {secret}"
         assert seen_auth["/api/v1/credits"] == f"Bearer {secret}"
         assert secret not in json.dumps(pre)
-        assert not cache_dir.exists()
 
         # 2. HTTP 403 on /credits returns credits_error with status 403 and zero secret leakage.
         mode["credits_status"] = 403
@@ -613,7 +612,6 @@ def test_read_openrouter_preflight_real_loopback_http_secret_free_and_uncached(t
         assert pre_500["ok"] is False
         assert pre_500["key_error"] == "HTTP 500"
         assert secret not in json.dumps(pre_500)
-        assert not cache_dir.exists()
     finally:
         server.shutdown()
         server.server_close()

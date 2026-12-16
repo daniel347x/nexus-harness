@@ -61,7 +61,7 @@ def test_message_names_the_piece_why_and_the_subfolders_to_use():
     assert '`grep -rn "ROLE UNKNOWN" --include=*.py .`' in text
     assert 'root of the repository opencode-companion' in text and 'ignores .gitignore' in text
     listed = text.split('opencode-companion holds: ', 1)[1].split(')', 1)[0].split(', ')
-    assert listed == ['agents', 'chrome-extension', 'config', 'docs', 'packages', 'plugins', 'proxy', 'scripts',
+    assert listed == ['agents', 'config', 'docs', 'packages', 'plugins', 'proxy', 'scripts',
                       'transcription-pane']  # tmp, node_modules and .git are never offered
     assert 'Grep tool' in text and 'Nothing in this command ran.' in text
 

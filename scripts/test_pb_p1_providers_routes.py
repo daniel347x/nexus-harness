@@ -473,3 +473,53 @@ def test_at_pb02_subscriptions_adapters_schema_parity_and_live_retry_defaults():
         )
         assert pool is not None, f"oc_running_accounts failed to map {call_prov!r}"
         assert follows is False
+
+
+def test_check_opencode_config_parity_live_and_drift_detection(tmp_path):
+    """A6 Proposal 1: direct coverage of transport_routes.check_opencode_config_parity on live config and drift cases."""
+    import transport_routes as tr
+
+    tr.load_routes.cache_clear()
+    live_cfg = REPO / "config" / "opencode.json"
+    assert live_cfg.is_file(), f"missing {live_cfg}"
+    assert tr.check_opencode_config_parity(live_cfg) == []
+
+    # Unreadable and malformed OpenCode configs report explicit human-readable errors.
+    assert any("cannot read" in e for e in tr.check_opencode_config_parity(tmp_path / "missing.json"))
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not-json", encoding="utf-8")
+    assert any("not JSON" in e for e in tr.check_opencode_config_parity(bad_json))
+
+    # Timeout drift, omitted baseURL on non-direct provider, and mismatched proxy prefix are all reported.
+    cfg = json.loads(live_cfg.read_text(encoding="utf-8"))
+    drifted = copy.deepcopy(cfg)
+    openai_settings = drifted["providers"]["openai"]["settings"]
+    openai_settings["headerTimeout"] = 1234
+    openai_settings["chunkTimeout"] = 5678
+    openai_settings["baseURL"] = "http://127.0.0.1:4097/wrongroute/v1"
+    drifted["providers"]["zai-coding-plan"]["settings"].pop("baseURL", None)
+    drift_path = tmp_path / "opencode_drifted.json"
+    drift_path.write_text(json.dumps(drifted), encoding="utf-8")
+    errors = tr.check_opencode_config_parity(drift_path)
+    assert any("providers.openai.settings.headerTimeout" in e for e in errors), errors
+    assert any("providers.openai.settings.chunkTimeout" in e for e in errors), errors
+    assert any("providers.openai.settings.baseURL prefix 'wrongroute'" in e for e in errors), errors
+    assert any("providers.zai-coding-plan.settings.baseURL is omitted" in e for e in errors), errors
+
+
+def test_gpt62_models_preserved_in_opencode_config_and_backend_routing():
+    """Surviving non-price GPT-6.2 model config and backend-routing checks (folded from deleted test_gpt62_integration)."""
+    import oc_backend
+    import oc_common
+
+    models = json.loads((REPO / "config" / "opencode.json").read_text(encoding="utf-8"))["providers"]["openai"]["models"]
+    assert "gpt-6.1-sol" in models and "gpt-6-astra" in models
+    for mid in ("gpt-6.2-sol", "gpt-6.2-sol-fast", "gpt-6.2-astra"):
+        assert models[mid]["limit"] == {"context": 872000, "input": 872000, "output": 128000}
+        assert models[mid]["cost"] == []
+        assert models[mid]["capabilities"]["reasoning"]["effort"] == ["low", "medium", "high", "xhigh", "max"]
+    assert models["gpt-6.2-sol-fast"]["modelID"] == "gpt-6.2-sol"
+    assert models["gpt-6.2-sol-fast"]["body"] == {"service_tier": "priority"}
+    assert oc_common.context_profile("gpt-6.2-sol-fast")["window"] == 872000
+    for agent in ("sol62-xhigh", "quick-sol62-fast-max", "astra62-max", "sol61-xhigh", "astra-max"):
+        assert oc_backend.backend_for(agent, announce=False) == "opencode"

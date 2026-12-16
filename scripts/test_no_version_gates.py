@@ -36,9 +36,6 @@ ALLOWED = {
         "never compared and never gates tool capability or account selection",
     ("scripts/claude_context_mcp.py", "1.0.0"):
         "our own MCP server's version, reported in serverInfo; nothing compares it",
-    ("chrome-extension/codenomad-session-watcher/session-focus.js", "0.20.1"):
-        "names the CodeNomad build the selectors were read from; used only in the visible failure "
-        "message ('CodeNomad may have changed'), never compared",
 }
 
 _VERSION = r"v?\d+\.\d+\.\d+(?!\.?\d)"

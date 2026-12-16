@@ -212,3 +212,53 @@ def test_empty_window_and_missing_ledger_are_distinct(tmp_path, capsys):
         pass
     assert usage.run_usage(["--usage", "--db", str(path)]) == 0
     assert "No recorded calls in this window" in capsys.readouterr().out
+
+
+def test_forklift_programs_direct_exact_join_and_conflict_exclusion(tmp_path):
+    """A6 Proposal 1: direct coverage of oc_view_usage.forklift_programs on real SQLite usage_db_store."""
+    path = tmp_path / "forklift.sqlite"
+    with closing(connect(path)) as db, db:
+        assert usage.forklift_programs(db, set()) == {}
+        # 1. Exact join via Conductor #1 recorded launched_by.
+        seat(db, "cc-cond-1", FIRST, seat_role="Conductor", conductor_number=1,
+             first_call=START, launched_by="cc-fork-1")
+        # 2. Exact join via stamped launch turn from a fork sender.
+        seat(db, "ses-cond-2", SECOND, seat_role="Conductor", conductor_number=1, first_call=START)
+        db.execute(
+            "INSERT INTO turns(id, session_id, at, kind, kind_source, sender, sender_kind, absorbed) "
+            "VALUES('t-stamp','ses-cond-2',?,'launch','stamp','ses-fork-2','fork','first')",
+            (START,),
+        )
+        # 3. Resume-only row, missing first_call, and unstamped wording turn must not attribute.
+        seat(db, "cc-resume", SECOND, seat_role="Conductor", conductor_number=2,
+             first_call=START, stamp_launcher="oc_launch.resume", launched_by="fork-resume")
+        seat(db, "cc-nocall", SECOND, seat_role="Conductor", conductor_number=1,
+             stamp_launcher="oc_quick", launched_by="fork-nocall")
+        seat(db, "cc-wording", FIRST, seat_role="Conductor", conductor_number=1, first_call=START)
+        db.execute(
+            "INSERT INTO turns(id, session_id, at, kind, kind_source, sender, sender_kind, absorbed) "
+            "VALUES('t-word','cc-wording',?,'launch','wording','fork-wording','fork','first')",
+            (START,),
+        )
+        # 4. Ambiguous multi-program fork and conflicting launcher vs sender stay excluded.
+        seat(db, "cc-amb-1", FIRST, seat_role="Conductor", conductor_number=1,
+             first_call=START, launched_by="fork-amb")
+        seat(db, "cc-amb-2", SECOND, seat_role="Conductor", conductor_number=1,
+             first_call=START, launched_by="fork-amb")
+        seat(db, "cc-conf", FIRST, seat_role="Conductor", conductor_number=1,
+             first_call=START, launched_by="fork-conf-a")
+        db.execute(
+            "INSERT INTO turns(id, session_id, at, kind, kind_source, sender, sender_kind, absorbed) "
+            "VALUES('t-conf','cc-conf',?,'launch','stamp','fork-conf-b','fork','first')",
+            (START,),
+        )
+
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        result = usage.forklift_programs(
+            db,
+            {
+                "cc-fork-1", "ses-fork-2", "fork-resume", "fork-nocall",
+                "fork-wording", "fork-amb", "fork-conf-a", "fork-conf-b",
+            },
+        )
+    assert result == {"cc-fork-1": FIRST, "ses-fork-2": SECOND}

@@ -1,14 +1,12 @@
-"""An App test's private, migrated ``engine.sqlite3``, prepared for the App's own per-request readers.
+"""An App test's private ``engine.sqlite3``, prepared for the App's own per-request readers.
 
 There is no process Hub and no RAM projection to bind any more: every App reader opens its own short-lived
-``MarkStore`` (marks, pins, notes, stars, views, read state) or ``open_room`` Room (programs, sessions, messages)
-over this private store, so a test needs only the store itself to exist and carry the cutover stamps it reads.
+``MarkStore`` (marks, pins, notes, stars, views, read state) or ``Room`` (programs, sessions, messages,
+pairings) over this private store, so a test needs only the store itself to exist with its landed D2 schemas.
 This module supplies:
 
-* the **program records** schema ``Room.programs``/``ProgRecords`` reads (``program_records``) — no program,
-  tenure or card row is written;
-* the mark import gate when the fixture store has none (``mark_import``), exactly the empty-import admission a
-  fresh store's first writer performs;
+* the core ``state`` and ``app`` schemas (``program_records``) — no program or session row is written;
+* the ``mark`` schema (``mark_import``) — O4 removed all mark migration gates;
 * ``bind(path)`` — apply both, once, and answer nothing: the caller's next read is the store. A raw SQL seed needs
   no re-bind, because the next request reads the store rather than an event-fed copy of it.
 
@@ -27,7 +25,7 @@ for _path in (str(PANE), str(SCRIPTS)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-#: A fresh store with no legacy mark file has nothing to import; ``0`` is the W5-A fixture's own admission time.
+#: Kept as a constant for callers that reference the historical admission stamp.
 MARK_AT = 0.0
 
 
@@ -38,36 +36,28 @@ def store_path():
 
 
 def program_records(path=None):
-    """Apply the prog-records schema this test's Room reads need; writes no program, tenure or card row.
-
-    The gate-free ``ProgRecords`` surface reads that schema through ``Room.programs``, so a Room-reading test needs
-    it applied before its first request."""
-    from engine.prog import ProgRecords
+    """Apply the core ``state`` and ``app`` schemas this test's Room readers need; writes no rows."""
+    from engine.app import schema as app_schema
+    from engine.state import schema as state_schema
     from engine.store import Store
     path = Path(path) if path is not None else store_path()
-    with Store.open(path) as store:
-        ProgRecords.ensure(store)
+    with Store.open(path, create=True) as store:
+        state_schema.ensure(store)
+        app_schema.ensure(store)
 
 
 def mark_import(path=None, *, at=MARK_AT):
-    """Record a fresh store's empty mark import (idempotent: a scenario fixture's own stamp is kept)."""
-    from engine.mark import MarkStore
+    """Ensure the ``mark`` schema on this test's private store (O4 has no migration gate)."""
+    from engine.mark import schema as mark_schema
+    from engine.store import Store
     path = Path(path) if path is not None else store_path()
-    marks = MarkStore.open(path)
-    try:
-        if not marks.is_migrated():
-            marks.admit_fresh(ts=at)
-    finally:
-        marks.close()
+    with Store.open(path, create=True) as store:
+        mark_schema.ensure(store)
     return at
 
 
 def bind(path=None, *, import_marks=True):
-    """Stamp the private store this test's readers will open; returns nothing.
-
-    ``import_marks=False`` keeps the mark gate closed, for a test of the pre-migration answers: every mark read
-    then fails closed with ``MarkStore``'s own ``MarkMigrationPendingError``.
-    """
+    """Ensure the private store schemas this test's readers will open; returns nothing."""
     path = Path(path) if path is not None else store_path()
     program_records(path)
     if import_marks:
