@@ -405,19 +405,18 @@ def test_session_turns_prefers_a_fixture_list_over_the_history_count():
 
 
 class Room:
-    """Injected Room collaborator for live_turns: discovery, overlapping paging and message reads."""
+    """Injected Room collaborator for live_turns: keyed session reads and sender-bounded message reads."""
 
     def __init__(self, sessions, messages):
-        self.sessions, self.message_rows, self.calls = list(sessions), list(messages), []
+        self.sessions = {row["id"]: row for row in sessions}
+        self.message_rows, self.calls = list(messages), []
 
-    def open_sessions(self, *, engine=None, role=None, live=True):
-        self.calls.append(("open_sessions", engine, role, live))
-        return {"ok": True, "items": [row for row in self.sessions if row["engine"] == engine], "has_more": False, "next_cursor": None}
-
-    def sessions_overlapping(self, since, until, *, role=None, limit=200, cursor=None):
-        self.calls.append(("sessions_overlapping", since, until, role, cursor))
-        return {"ok": True, "items": [row for row in self.sessions if row.get("role") == "manager"],
-                "has_more": False, "next_cursor": None}
+    def session(self, session_id, *, live=False):
+        self.calls.append(("session", session_id, live))
+        row = self.sessions.get(session_id)
+        if row is None:
+            return {"ok": False, "code": "not_found", "error": {"code": "not_found", "message": f"session not found: {session_id}"}}
+        return {"ok": True, "data": row}
 
     def messages(self, **params):
         self.calls.append(("messages", params))
@@ -430,6 +429,10 @@ class Room:
             if "state" in params and row.get("state", "passed") != params["state"]:
                 continue
             if "sender" in params and row.get("sender") != params["sender"]:
+                continue
+            if "after_id" in params and int(row.get("id", 0)) <= int(params["after_id"]):
+                continue
+            if "created_after" in params and float(row.get("created_at") or 0) <= float(params["created_after"]):
                 continue
             rows.append(row)
         return {"ok": True, "items": rows, "has_more": False, "next_cursor": None}
@@ -482,7 +485,7 @@ def test_live_turns_reads_recorded_transcripts_and_links_by_exact_native_id(tmp_
     assert docs[0]["meta_json"]["conversation_link"]["session_id"] == "cc-m"
     assert docs[0]["meta_json"]["conversation_link"]["turn_id"] == "u-1"
     assert claude_records.calls == [("read_records", "/t.jsonl"), ("merge_answer", 1)]
-    assert agy_records.calls == [("/neon.jsonl", "agy-engine", "agy-m", "/run")]
+    assert agy_records.calls == []
     assert db.live_info == {"on": True, "turns": 1, "sessions": ["Manager-Session-353"]}
     assert db.execute("SELECT count(*) FROM docs").fetchone()[0] == 0     # live search stays transient
     l1.ingest(SimpleNamespace(store=db, full=True), {}, messages=[message], sessions=[])
@@ -492,7 +495,10 @@ def test_live_turns_reads_recorded_transcripts_and_links_by_exact_native_id(tmp_
 
 
 def test_live_turns_fails_loudly_on_a_neon_session_without_engine_session_id(tmp_path):
-    room = Room([live_session("agy-m", engine="antigravity", transcript="/neon.jsonl")], [])
+    message = {"id": 8, "sender": l1.APP_SENDER, "kind": "steer", "door": DAN_DOOR, "author_kind": "dan_app",
+               "carry_of": None, "original_text": "Neon live turn.", "created_at": NOW_S,
+               "passed_to": "agy-m", "state": "passed"}
+    room = Room([live_session("agy-m", engine="antigravity", transcript="/neon.jsonl")], [message])
     db = store.open_index(tmp_path / "index.sqlite3")
     with pytest.raises(RuntimeError, match="antigravity_engine_session_id_missing"):
         l1.live_turns(db, room=room, now_ms=NOW_MS, agy_records_mod=AgyRecords())
@@ -504,7 +510,10 @@ def test_live_turns_never_swallows_a_transcript_read_failure(tmp_path):
         def read_records(self, path):
             raise RuntimeError("read_failed: a broken transcript")
 
-    room = Room([live_session("cc-m")], [])
+    message = {"id": 8, "sender": l1.APP_SENDER, "kind": "steer", "door": DAN_DOOR, "author_kind": "dan_app",
+               "carry_of": None, "original_text": "Claude live turn.", "created_at": NOW_S,
+               "passed_to": "cc-m", "state": "passed"}
+    room = Room([live_session("cc-m")], [message])
     db = store.open_index(tmp_path / "index.sqlite3")
     with pytest.raises(RuntimeError, match="read_failed"):
         l1.live_turns(db, room=room, now_ms=NOW_MS, claude_records_mod=Broken())
@@ -519,10 +528,12 @@ def test_live_turns_names_neon_sessions_and_keeps_their_link_not_known(tmp_path)
                "carry_of": None, "original_text": "His Neon words.", "native_id": "u-9",
                "created_at": NOW_S, "passed_to": "agy-m", "state": "passed"}
     room = Room([neon], [message])
+    agy_records = AgyRecords()
     db = store.open_index(tmp_path / "index.sqlite3")
-    docs = l1.live_turns(db, room=room, now_ms=NOW_MS, agy_records_mod=AgyRecords())
+    docs = l1.live_turns(db, room=room, now_ms=NOW_MS, agy_records_mod=agy_records)
     assert docs[0]["session"] == "Neon"
     assert docs[0]["meta_json"]["conversation_link"] == "not known"
+    assert agy_records.calls == [("/neon.jsonl", "agy-engine", "agy-m", "/run")]
     db.close()
 
 

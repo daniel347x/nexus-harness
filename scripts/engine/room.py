@@ -2640,7 +2640,7 @@ class Room:
     #   id=engine-room@Room.messages,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Strictly index-bounded message queries across core index paths (to+wake on idx_messages_to_wake_id, to on idx_messages_to_state_id, passed_to on idx_messages_passing_passed_to/idx_messages_passed_to_state, carry_of on idx_messages_carry_of, supersedes on idx_messages_supersedes, ref on idx_messages_ref newest-first, and active state on idx_messages_state). Orders by id ASC/DESC with keyset paging and refuses unbounded or historical-unbounded calls with invalid_argument.,
+    #   comment=Strictly index-bounded message queries across core index paths (to+wake on idx_messages_to_wake_id, to on idx_messages_to_state_id, passed_to on idx_messages_passing_passed_to/idx_messages_passed_to_state, carry_of on idx_messages_carry_of, supersedes on idx_messages_supersedes, ref on idx_messages_ref newest-first, sender on idx_messages_sender_id, and active state on idx_messages_state). Orders by id ASC/DESC with keyset paging and refuses unbounded or historical-unbounded calls with invalid_argument.,
     # ]
     @_query
     def messages(
@@ -2698,16 +2698,19 @@ class Room:
 
         primaries = sum(x is not None for x in (to, passed_to, carry_of_id, supersedes_id, ref))
         if primaries > 1:
-            raise ValueError("pass at most one of to, passed_to, carry_of, supersedes, ref")
+            raise ValueError(
+                "pass at most one of to, passed_to, carry_of, supersedes, ref "
+                "(sender is a filter when combined with another primary)"
+            )
 
         effective_newest = True if ref is not None else newest
         direction = "DESC" if effective_newest else "ASC"
 
-        def extra_clauses(clauses: list[str], args: list[Any]) -> None:
+        def extra_clauses(clauses: list[str], args: list[Any], *, include_sender: bool = True) -> None:
             if kind is not None:
                 clauses.append("kind = ?")
                 args.append(kind)
-            if sender is not None:
+            if include_sender and sender is not None:
                 clauses.append("sender = ?")
                 args.append(sender)
             if generation is not None:
@@ -2889,11 +2892,33 @@ class Room:
                 args.append(limit + 1)
             return finish(self._sql_read(sql, args, tx=tx))
 
-        # Path 6: active state alone
+        # Path 6: sender= (CQ-U9-1 over idx_messages_sender_id)
+        if sender is not None:
+            clauses = ["sender = ?"]
+            args = [sender]
+            if state is not None:
+                clauses.append("state = ?")
+                args.append(state)
+            extra_clauses(clauses, args, include_sender=False)
+            sql = (
+                "SELECT * FROM messages INDEXED BY idx_messages_sender_id WHERE "
+                + " AND ".join(clauses)
+                + f" ORDER BY id {direction}"
+            )
+            if limit is not None:
+                sql += " LIMIT ?"
+                args.append(limit + 1)
+            return finish(self._sql_read(sql, args, tx=tx))
+
+        # Path 7: active state alone
         if state is None:
-            raise ValueError("unbounded messages query refused: supply to, passed_to, carry_of, supersedes, ref, or an active state")
+            raise ValueError(
+                "unbounded messages query refused: supply to, passed_to, carry_of, supersedes, ref, sender, or an active state"
+            )
         if state not in _ACTIVE_MESSAGE_STATES:
-            raise ValueError("historical state queries (passed/returned) require to or passed_to and a positive limit")
+            raise ValueError(
+                "historical state queries (passed/returned) require to, passed_to, or sender (with a positive limit for to/passed_to)"
+            )
         clauses = ["state = ?"]
         args = [state]
         extra_clauses(clauses, args)

@@ -49,8 +49,7 @@ REPLY_VERSION = "4"
 
 APP_SENDER = "app:oc-manager-app"
 DAN_DOORS = ("cloudflare_access:", "paired:")
-MESSAGE_STATES = ("waiting", "passing", "passed", "returned")
-SEAT_TARGETS = ("role:primary", "role:inbox", "role:desk")
+MESSAGE_STATES = ("waiting", "passing", "passed", "not known", "returned")
 
 TERMINAL = re.compile(
     r'^\s*(?:\$ |daniel347x@|Traceback|  File "|[A-Za-z]+Error:|\d{2}:\d{2}:\d{2}\b)'
@@ -710,6 +709,7 @@ def _page_room_messages(room, **query) -> list[dict[str, Any]]:
     while True:
         params = dict(query)
         if cursor is not None:
+            params.pop("after_id", None)
             params["cursor"] = cursor
         page = _check_room_answer(room.messages(**params), "messages")
         items = page.get("items") or []
@@ -726,76 +726,44 @@ def _page_room_messages(room, **query) -> list[dict[str, Any]]:
 def room_messages(
     room,
     *,
-    targets: tuple[str, ...] = SEAT_TARGETS,
-    session_ids: tuple[str, ...] = (),
     after_id: int = 0,
     created_after: float | None = None,
     limit: int = 200,
 ) -> list[dict[str, Any]]:
-    """Read committed App-sent messages from Room through bounded core index paths only."""
-    by_id: dict[int, dict[str, Any]] = {}
-    extra: dict[str, Any] = {"sender": APP_SENDER, "limit": limit}
+    """Read committed App-sent messages from Room by id watermark via idx_messages_sender_id."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 500:
+        raise ValueError(f"limit must be an integer in 1..500, got {limit!r}")
+    query: dict[str, Any] = {"sender": APP_SENDER, "limit": limit}
     if after_id:
-        extra["after_id"] = int(after_id)
+        query["after_id"] = int(after_id)
     if created_after is not None:
-        extra["created_after"] = float(created_after)
-
-    for target in targets:
-        for state in MESSAGE_STATES:
-            for msg in _page_room_messages(room, to=target, state=state, **extra):
-                by_id[int(msg["id"])] = msg
-
-    for sid in session_ids:
-        for state in MESSAGE_STATES:
-            for msg in _page_room_messages(room, to=f"session:{sid}", state=state, **extra):
-                by_id[int(msg["id"])] = msg
-            for msg in _page_room_messages(room, passed_to=sid, state=state, **extra):
-                by_id[int(msg["id"])] = msg
-
-    return [by_id[mid] for mid in sorted(by_id)]
+        query["created_after"] = float(created_after)
+    return _page_room_messages(room, **query)
 
 
-def _room_manager_sessions(
+def _room_sessions_for_messages(
     room,
-    *,
-    since_s: float | None = None,
-    until_s: float | None = None,
-    limit: int = 200,
-) -> list[dict[str, Any]]:
-    """Discover Manager sessions strictly from Room (open_sessions + sessions_overlapping)."""
-    by_id: dict[str, dict[str, Any]] = {}
-    for engine in ("claude", "antigravity"):
-        ans = _check_room_answer(
-            room.open_sessions(engine=engine, role="manager", live=False),
-            f"open_sessions_{engine}",
-        )
-        for row in ans.get("items") or ():
-            if isinstance(row, dict) and row.get("id"):
-                by_id[row["id"]] = row
-
-    if since_s is not None and until_s is not None:
-        cursor = None
-        while True:
-            ans = _check_room_answer(
-                room.sessions_overlapping(
-                    since_s,
-                    until_s,
-                    role="manager",
-                    limit=limit,
-                    cursor=cursor,
-                ),
-                "sessions_overlapping",
-            )
-            for row in ans.get("items") or ():
-                if isinstance(row, dict) and row.get("id"):
-                    by_id[row["id"]] = row
-            if not ans.get("has_more"):
-                break
-            nxt = ans.get("next_cursor")
-            if not nxt or nxt == cursor:
-                raise RuntimeError("room_sessions_overlapping_cursor_stalled")
-            cursor = nxt
-    return list(by_id.values())
+    msg_rows: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Keyed Room.session(passed_to, live=False) read once per distinct passed_to in msg_rows."""
+    sessions: dict[str, dict[str, Any]] = {}
+    seen: set[str] = set()
+    for msg in msg_rows:
+        sid = msg.get("passed_to")
+        if not isinstance(sid, str) or not sid or sid in seen:
+            continue
+        seen.add(sid)
+        ans = room.session(sid, live=False)
+        if isinstance(ans, dict) and ans.get("ok") is False:
+            err = ans.get("error")
+            code = ans.get("code") or (err.get("code") if isinstance(err, dict) else None)
+            if code == "not_found":
+                continue
+        checked = _check_room_answer(ans, f"session_{sid}")
+        data = checked.get("data")
+        if isinstance(data, dict):
+            sessions[sid] = data
+    return sessions
 
 
 def _native_links_for_session(
@@ -911,11 +879,10 @@ def ingest(
                 from engine.room import Room
 
                 room = owned_room = Room.open(cfg.get("engine_store_path") if isinstance(cfg, dict) else None)
-            open_mgrs = _room_manager_sessions(room)
-            mgr_ids = tuple(s["id"] for s in open_mgrs)
-            mgr_names = {s["id"]: s.get("label") or s["id"] for s in open_mgrs}
-            mgr_engines = {s["id"]: s.get("engine") for s in open_mgrs}
-            msg_rows = room_messages(room, session_ids=mgr_ids, after_id=msg_cursor)
+            msg_rows = room_messages(room, after_id=msg_cursor)
+            session_rows = _room_sessions_for_messages(room, msg_rows)
+            mgr_names = {sid: row.get("label") or sid for sid, row in session_rows.items()}
+            mgr_engines = {sid: row.get("engine") for sid, row in session_rows.items()}
         else:
             msg_rows = list(messages)
             mgr_names = {}
@@ -1073,7 +1040,7 @@ def ingest(
 #   id=opc-memory@live_turns,
 #   slice_labels=opc-memory,opc-memory-time,
 #   kind=ast,
-#   comment=Reads live Manager sessions solely from Room (open_sessions + sessions_overlapping), opens each recorded transcript_path via claude_records or agy_records failing loudly on any error, and promotes only committed Dan-door messages linked optionally via exact messages.native_id; never scans folders or falls back to text classification.,
+#   comment=Reads recent committed app:oc-manager-app messages via Room.messages(sender=APP_SENDER, created_after=...) on idx_messages_sender_id, resolves each distinct passed_to once via Room.session(passed_to, live=False), opens each recorded transcript_path via claude_records or agy_records failing loudly on any error, and promotes only committed Dan-door messages linked optionally via exact messages.native_id; never sweeps sessions, scans folders, or falls back to text classification.,
 # ]
 def live_turns(
     db,
@@ -1084,10 +1051,9 @@ def live_turns(
     claude_records_mod=None,
     agy_records_mod=None,
 ) -> list[dict[str, Any]]:
-    """Read live L1 Dan-door messages for Room Manager sessions, verifying recorded live transcripts loudly."""
+    """Read live L1 Dan-door messages by sender watermark, verifying recorded transcripts for passed_to sessions loudly."""
     now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     since_s = (now_ms - hours * 3600000) / 1000.0
-    until_s = now_ms / 1000.0
     owned_room = None
     if room is None:
         from engine.room import Room
@@ -1095,12 +1061,12 @@ def live_turns(
         cfg = getattr(db, "config", None) or {}
         room = owned_room = Room.open(cfg.get("engine_store_path") if isinstance(cfg, dict) else None)
     try:
-        mgr_sessions = _room_manager_sessions(room, since_s=since_s, until_s=until_s)
+        msg_rows = room_messages(room, created_after=since_s)
+        session_rows = _room_sessions_for_messages(room, msg_rows)
         links_by_session: dict[str, dict[str, dict[str, Any]]] = {}
         session_names: dict[str, str] = {}
         session_engines: dict[str, str | None] = {}
-        for srow in mgr_sessions:
-            sid = srow["id"]
+        for sid, srow in session_rows.items():
             session_names[sid] = srow.get("label") or sid
             session_engines[sid] = srow.get("engine")
             links_by_session[sid] = _native_links_for_session(
@@ -1108,12 +1074,6 @@ def live_turns(
                 claude_records_mod=claude_records_mod,
                 agy_records_mod=agy_records_mod,
             )
-
-        msg_rows = room_messages(
-            room,
-            session_ids=tuple(s["id"] for s in mgr_sessions),
-            created_after=since_s,
-        )
     finally:
         if owned_room is not None:
             owned_room.store.close()

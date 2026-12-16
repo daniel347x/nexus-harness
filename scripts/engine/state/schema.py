@@ -10,8 +10,11 @@ nullable core `sessions` columns (`cwd`, `effort`; zero SQL defaults, zero index
 zero SQL default, zero index) and partial index `idx_sessions_program_close_requested` on
 `sessions(program) WHERE close_requested_at IS NOT NULL`. Step 5 (F4 LOCK `[ap:Q3ACVR]` §3.14.4 & §3.14.6)
 adds 4 nullable F4 `messages` columns (`door`, `original_text`, `reply_segments_json`, `author_kind`, zero SQL
-defaults) and 2 partial `sessions` indexes (`idx_sessions_open_started_at`, `idx_sessions_close_requested_at`),
-for 109 managed fact columns total. Zero SQL defaults, zero foreign keys, zero triggers, and zero `records`
+defaults) and 2 partial `sessions` indexes (`idx_sessions_open_started_at`, `idx_sessions_close_requested_at`).
+Step 6 adds 2 additive partial indexes (`idx_messages_to_wake_id`, `idx_sessions_parent_id`). Step 7 (D4-12 CQ-2
+`[ap:OG7C7M]`) adds nullable `messages.ref` (zero SQL default) and partial index `idx_messages_ref`, for 110
+managed fact columns total. Step 8 (CQ-U9-1 / packet-so-r20) adds `idx_messages_sender_id` on
+`messages(sender, id)`. Zero SQL defaults, zero foreign keys, zero triggers, and zero `records`
 table (Dan `[ap:ERM79I]`).
 """
 from __future__ import annotations
@@ -24,7 +27,7 @@ SCHEMA_NAME: str = "state"
 #   id=engine.state.schema@STATE_SCHEMA,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=5-step state DDL (programs 22 incl. F4 export_opt_out, sessions 50 = 43 core incl. D-3 cwd/effort + 7 locked nullable F1/F3 cols incl. CH-F1-1 context_target CHECK, messages 35 = 31 core + 4 F4 door/provenance cols, cutover 2+1; 109 managed fact cols + structural cutover.id; 4 PKs + 14 sessions incl. idx_sessions_program_close_requested/open_started_at/close_requested_at + 9 messages indexes; zero defaults, no records table).,
+#   comment=8-step state DDL (programs 22 incl. F4 export_opt_out, sessions 50 = 43 core incl. D-3 cwd/effort + 7 locked nullable F1/F3 cols incl. CH-F1-1 context_target CHECK, messages 36 = 31 core + 4 F4 door/provenance cols + D4-12 ref, cutover 2+1; 110 managed fact cols + structural cutover.id; 4 PKs + 15 sessions incl. idx_sessions_program_close_requested/open_started_at/close_requested_at/parent_id + 12 messages indexes incl. idx_messages_to_wake_id/ref/sender_id; zero defaults, no records table).,
 # ]
 STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
     (
@@ -219,6 +222,10 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
         "ALTER TABLE messages ADD COLUMN ref TEXT",
         "CREATE INDEX IF NOT EXISTS idx_messages_ref ON messages(ref) WHERE ref IS NOT NULL",
     ),
+    # Step 8 (CQ-U9-1 / packet-so-r20): additive messages(sender, id) index for L1 id-watermark reads.
+    (
+        "CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages(sender, id)",
+    ),
 )
 
 
@@ -226,7 +233,7 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Applies 7-step STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (7) atomically inside one state transaction.,
+#   comment=Applies 8-step STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (8) atomically inside one state transaction.,
 # ]
 def ensure(store: Store) -> int:
     """Install the core `state` schema and raise its writer/reader floors to `len(STATE_SCHEMA)`."""
