@@ -41,21 +41,17 @@ def isolate(scratch, socket_path, scripts):
     import oc_allocator_agent
     import oc_backend
     import oc_client
-    import oc_common
     import oc_inbox_agent
     import oc_usage_wake
-    import oc_view
     import transport_routes
+    import workflowy_endpoint
 
     transport_routes.opencode_base = lambda **_kw: 'http://127.0.0.1:9'
-
-    def no_daemon():
-        raise RuntimeError('the rig never reaches the live Workflowy daemon')
 
     def no_prompt(*args, **kwargs):
         raise RuntimeError('the rig never prompts OpenCode')
 
-    oc_common._mcp_url = oc_view._mcp_url = no_daemon
+    workflowy_endpoint.DEFAULT_OPENCODE_CONFIG = scratch / 'no-workflowy-opencode.json'
     oc_client.oc_prompt = no_prompt
     oc_allocator_agent.STATE_DIR = scratch / 'allocator-agent'
     oc_inbox_agent.STATE_DIR = scratch / 'inbox-agent'

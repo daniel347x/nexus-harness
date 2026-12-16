@@ -1623,7 +1623,7 @@ class Host:
     #   id=claude-headless@Host.fork,
     #   slice_labels=opc-claude-host-sessions,opc-host-core,
     #   kind=ast,
-    #   comment=D-3/B2/U1 Claude native fork: reads base via Room.session(live=False), verifies root birth snapshot (snapshot_missing), inherits canonical model/effort/cwd/prompt when omitted, commits sessions.start with X12 native_source under start_write_modules(), materializes birth snapshot under child session_dir, executes launch.build_launch(--resume base --fork-session --session-id child) with U1 pre-exec vs post-spawn close_failed_start, and runs host-owned _initialize_session.,
+    #   comment=D-3/B2/U1 Claude native fork: reads base via Room.session(live=False), verifies root birth snapshot (snapshot_missing), inherits canonical model/effort/cwd/prompt (and base prompt_source only when keeping base prompt bytes), commits sessions.start with X12 native_source under start_write_modules(), materializes birth snapshot under child session_dir, executes launch.build_launch(--resume base --fork-session --session-id child) with U1 pre-exec vs post-spawn close_failed_start, and runs host-owned _initialize_session.,
     # ]
     async def fork(
         self,
@@ -1712,6 +1712,9 @@ class Host:
         eff_prompt = (base_dir / "prompt.md").read_text(encoding="utf-8") if system_prompt is None else system_prompt
         if not isinstance(eff_prompt, str):
             raise ValueError("system_prompt must be a string")
+        eff_prompt_source = (
+            base.get("prompt_source") if (system_prompt is None and prompt_source is None) else prompt_source
+        )
 
         base_sid = _session_key(base["id"])
         sid = str(uuid.uuid4()) if native_uuid is None else native_id(native_uuid)
@@ -1757,7 +1760,7 @@ class Host:
                 "effort": eff_effort,
                 "close_on_done": close_on_done,
                 "excluded_families": excluded_families if program is None else None,
-                "prompt_source": prompt_source,
+                "prompt_source": eff_prompt_source,
             }
             if label is not None:
                 core_row["label"] = label

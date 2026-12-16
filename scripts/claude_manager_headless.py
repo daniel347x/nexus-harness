@@ -59,11 +59,21 @@ def exact_uuid(value: str) -> str:
     return canonical
 
 
-def _prompt_facts(prompt: dict) -> dict:
+def _resolve_prompt_source() -> str | None:
+    """Return the bound published-source commit when available, else None (never fabricated)."""
+    import published_source
+
+    ident = published_source.identity_from_file(__file__)
+    commit = ident.get("commit") if isinstance(ident, dict) else None
+    return commit if isinstance(commit, str) and commit.strip() else None
+
+
+def _prompt_facts(prompt: dict, *, prompt_source: str | None = None) -> dict:
     return {
         "source_path": prompt["source_path"],
         "source_sha256": prompt["source_sha256"],
         "prompt_sha256": prompt["prompt_sha256"],
+        "prompt_source": prompt_source,
         "bytes": prompt["bytes"],
         "warnings": prompt["warnings"],
         "drifted": prompt.get("drifted") or [],
@@ -108,6 +118,7 @@ def build_launch_params(
     socket_handle: str | None = None,
     parent: str | None = None,
     workflowy_url: str | None = None,
+    prompt_source: str | None = None,
 ) -> dict:
     """The exact one host ``launch`` request for cold bootstrap of ``role:primary``; zero labels."""
     import oc_backend
@@ -126,6 +137,7 @@ def build_launch_params(
         "socket_handle": socket_handle,
         "parent": parent,
         "workflowy_url": workflowy_url,
+        "prompt_source": prompt_source,
     }
 
 
@@ -140,7 +152,7 @@ def host_client(args: argparse.Namespace):
 #   id=opc@claude_manager_headless.run_launch,
 #   slice_labels=opc-basic,opc-host-core,
 #   kind=ast,
-#   comment=Case-4 cold bootstrap of role:primary only: normalizes --model via oc_backend.canonical_model_id, checks Room.seat('role:primary') refusing primary_already_seated before any host call, launches with zero labels, and binds role:primary via I-6 sessions.seat(caller=None, env={}) with --number and seat_input.,
+#   comment=Case-4 cold bootstrap of role:primary only: normalizes --model via oc_backend.canonical_model_id, checks Room.seat('role:primary') refusing primary_already_seated before any host call, launches with zero labels and honest prompt_source from published_source, and binds role:primary via I-6 sessions.seat(caller=None, env={}) under engine_state.seat_write_modules() with --number and seat_input.,
 # ]
 def run_launch(client, args: argparse.Namespace, *, store=None) -> dict:
     """Bootstrap ``role:primary`` via case 4 only when no live holder exists."""
@@ -151,6 +163,7 @@ def run_launch(client, args: argparse.Namespace, *, store=None) -> dict:
     native_uuid = exact_uuid(args.uuid) if args.uuid else str(uuid_module.uuid4())
     expected_sid = "cc-" + native_uuid
 
+    from engine import state as engine_state
     from engine.room import Room
     from engine.state import sessions as state_sessions
     from engine.store import Store as EngineStore
@@ -178,6 +191,7 @@ def run_launch(client, args: argparse.Namespace, *, store=None) -> dict:
             )
 
         prompt, latest = prepared_prompt(args)
+        prompt_source = _resolve_prompt_source()
         record = client.call(
             "launch",
             **build_launch_params(
@@ -191,6 +205,7 @@ def run_launch(client, args: argparse.Namespace, *, store=None) -> dict:
                 socket_handle=args.socket_handle,
                 parent=args.parent,
                 workflowy_url=args.workflowy_url,
+                prompt_source=prompt_source,
             ),
         )
         if isinstance(record, dict) and record.get("execution_id") is not None:
@@ -199,7 +214,7 @@ def run_launch(client, args: argparse.Namespace, *, store=None) -> dict:
                     f"host launch returned execution_id {record['execution_id']!r}, expected {expected_sid!r}"
                 )
 
-        with active_store.write("state") as tx:
+        with active_store.write(engine_state.seat_write_modules()) as tx:
             seating = state_sessions.seat(
                 tx,
                 seat=PRIMARY_SEAT,
@@ -228,7 +243,7 @@ def run_launch(client, args: argparse.Namespace, *, store=None) -> dict:
         "seat_number": seating["seat_number"],
         "seat_input": seating["seat_input"],
         "previous_holder": seating["previous"],
-        **_prompt_facts(prompt),
+        **_prompt_facts(prompt, prompt_source=prompt_source),
         "latest_prompt_path": latest,
         "record": record,
     }
@@ -236,6 +251,7 @@ def run_launch(client, args: argparse.Namespace, *, store=None) -> dict:
 
 def run_prepare(args: argparse.Namespace) -> dict:
     prompt, latest = prepared_prompt(args)
+    prompt_source = _resolve_prompt_source()
     data = prompt["text"].encode("utf-8")
     out = args.out
     if out is not None:
@@ -245,7 +261,7 @@ def run_prepare(args: argparse.Namespace) -> dict:
             out.chmod(0o600)
     return {
         "status": "prepared",
-        **_prompt_facts(prompt),
+        **_prompt_facts(prompt, prompt_source=prompt_source),
         "out": str(out) if out else None,
         "latest_prompt_path": latest,
     }

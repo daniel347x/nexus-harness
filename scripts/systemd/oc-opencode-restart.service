@@ -1,0 +1,19 @@
+[Unit]
+Description=Stop-gated OpenCode restart cohort executor (opencode-companion restart_oc_server.sh --drain-ready)
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target
+
+[Service]
+# Act 10 stop-gated OpenCode restart cohort executor (Design §5.1.10, Unit 3 C3):
+# Single non-template serial oneshot unit with KillMode=control-group. Claims the ready
+# cohort in one short operations transaction, invokes OpenCode's warm restart outside
+# SQLite, and records the terminal outcome. Zero new timeouts (Design §5.1.10).
+Type=oneshot
+KillMode=control-group
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PATH=@PATH@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@REPO@/scripts/restart_oc_server.sh" --drain-ready
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped

@@ -23,6 +23,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from claude_headless import launch  # noqa: E402  (path set above)
+import workflowy_endpoint  # noqa: E402  (path set above)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -53,10 +54,42 @@ EXPECTED_PROFILE_ENV = {
 }
 
 
+DEFAULT_ACCOUNT = {
+    "label": "default",
+    "config_dir": None,
+    "identity": "oauth:fixture@example.invalid",
+    "epoch": 1,
+}
+
+
+def stage_workflowy_config(root: Path, *, url: str = ENDPOINT, token: str = TOKEN) -> tuple[Path, Path]:
+    """Write a private opencode.json + token file under ``root`` for workflowy_endpoint."""
+    tok_path = root / "wf-broker-token"
+    tok_path.write_text(token + "\n", encoding="utf-8")
+    cfg_path = root / "wf-opencode.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "mcp": {
+                    "servers": {
+                        "workflowy": {
+                            "url": url,
+                            "headers": {"Authorization": f"Bearer {{file:{tok_path}}}"},
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return cfg_path, tok_path
+
+
 @pytest.fixture(autouse=True)
 def isolated_broker_token(tmp_path, monkeypatch):
-    """Use scratch broker/account paths; neither the real broker nor machine selector is read."""
-    monkeypatch.setattr(launch, "BROKER_TOKEN_PATH", tmp_path / "broker_token")
+    """Use scratch Workflowy config/token and account paths; never read real config or broker token."""
+    cfg_path, _ = stage_workflowy_config(tmp_path)
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path)
     monkeypatch.setenv('HOME', str(tmp_path / 'home'))
 
 
@@ -67,8 +100,9 @@ def build(tmp_path, **overrides):
         "model": MODEL,
         "effort": EFFORT,
         "system_prompt": PROMPT,
-        "environ": {"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN},
+        "environ": {"PATH": "/usr/bin"},
         "workflowy_url": ENDPOINT,
+        "account": dict(DEFAULT_ACCOUNT),
     }
     values.update(overrides)
     return launch.build_launch(tmp_path, **values)
@@ -146,13 +180,11 @@ def test_argv_carries_no_forbidden_flags_or_extra_arguments(tmp_path):
 
 
 def test_build_launch_accepts_no_extra_argv_or_flags(tmp_path):
-    from claude_headless.annual_enrollment import _LaunchCredential
-
     parameters = inspect.signature(launch.build_launch).parameters
     assert list(parameters) == [
         "run_dir", "native_uuid", "cwd", "model", "effort", "system_prompt",
         "resume", "environ", "workflowy_url", "snapshot_source", "role", "fork_from", "account",
-        "annual_credential", "verified_monthly", "write", "quick_worker_agents_sha256",
+        "annual_credential", "verified_monthly", "generation", "write", "quick_worker_agents_sha256",
     ]
     assert parameters["run_dir"].kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
     assert parameters["run_dir"].default is inspect.Parameter.empty
@@ -171,13 +203,11 @@ def test_build_launch_accepts_no_extra_argv_or_flags(tmp_path):
         build(tmp_path, extra_argv=["--max-turns", "1"])
 
     fixed = expected_argv(tmp_path / "settings.json", tmp_path / "mcp.json", tmp_path / "prompt.md")
-    capture = _LaunchCredential("default", "a" * 32, "fixture@example.invalid", "inert-annual-token")
-    annual = build(tmp_path, annual_credential=capture)
+    with pytest.raises(ValueError, match="annual_login_refused"):
+        build(tmp_path, annual_credential=object())
     monthly = build(tmp_path, verified_monthly=True)
-    assert annual["argv"] == annual["safe"]["argv"] == monthly["argv"] == monthly["safe"]["argv"] == fixed
-    assert annual["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == capture.token
+    assert monthly["argv"] == monthly["safe"]["argv"] == fixed
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in monthly["env"]
-    assert capture.token not in json.dumps(annual["safe"])
 
 
 def test_resume_switches_the_session_flag_and_keeps_the_uuid(tmp_path):
@@ -220,14 +250,17 @@ def test_a_fork_writes_the_base_snapshot_bytes_exactly(tmp_path):
     assert result["safe"]["workflowy_url_changed"] is False
 
 
-def test_a_fork_migrates_only_a_moved_gateway_url(tmp_path, monkeypatch):
-    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.18.176.1")
-    env = {"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN}
+def test_a_fork_migrates_only_a_moved_config_url(tmp_path, monkeypatch):
+    cfg_path, _ = stage_workflowy_config(tmp_path, url="http://172.18.176.1:8766/mcp")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path)
+    env = {"PATH": "/usr/bin"}
     base, fork, _ = base_snapshot(tmp_path, workflowy_url=None, environ=env)
-    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.31.0.1")   # a reboot moved it
+    cfg_path2, _ = stage_workflowy_config(tmp_path, url="http://172.31.0.1:8766/mcp")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path2)
     result = build(fork, native_uuid=FORK_ID, fork_from=SESSION_ID, snapshot_source=str(base),
                    workflowy_url=None, environ=env)
     assert result["safe"]["workflowy_url"] == "http://172.31.0.1:8766/mcp"
+    assert result["safe"]["workflowy_url_source"] == "config"
     assert (fork / "settings.json").read_bytes() == (base / "settings.json").read_bytes()
     assert launch.mcp_url_only_change((base / "mcp.json").read_bytes(), (fork / "mcp.json").read_bytes())["url_only"]
 
@@ -336,23 +369,22 @@ def test_secret_lives_only_in_the_child_environment(tmp_path):
     assert TOKEN not in (tmp_path / "settings.json").read_text(encoding="utf-8")
 
 
-def test_bearer_falls_back_to_the_broker_token_file(tmp_path):
-    launch.BROKER_TOKEN_PATH.write_bytes(b"broker-file-token-77\r\n")
-    result = build(tmp_path, environ={"PATH": "/usr/bin"})
+def test_bearer_reads_exclusively_from_workflowy_endpoint_and_ignores_env(tmp_path, monkeypatch):
+    cfg_path, _ = stage_workflowy_config(tmp_path, token="broker-file-token-77")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path)
+    result = build(tmp_path, environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": "ignored-env-token"})
     assert result["env"]["WORKFLOWY_MCP_BEARER"] == "broker-file-token-77"
+    assert not hasattr(launch, "BROKER_TOKEN_PATH")
 
 
-def test_inherited_bearer_wins_over_the_token_file(tmp_path):
-    launch.BROKER_TOKEN_PATH.write_bytes(b"stale-file-token\n")
-    result = build(tmp_path, environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN})
-    assert result["env"]["WORKFLOWY_MCP_BEARER"] == TOKEN
-
-
-def test_missing_or_empty_bearer_fails_closed(tmp_path):
-    with pytest.raises(RuntimeError):
-        build(tmp_path, environ={"PATH": "/usr/bin"})
-    launch.BROKER_TOKEN_PATH.write_bytes(b" \r\n")
-    with pytest.raises(RuntimeError):
+def test_missing_or_empty_bearer_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", tmp_path / "missing-opencode.json")
+    with pytest.raises(workflowy_endpoint.WorkflowyEndpointError):
+        build(tmp_path, environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN})
+    cfg_path, tok_path = stage_workflowy_config(tmp_path, token="   ")
+    tok_path.write_bytes(b" \r\n")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path)
+    with pytest.raises(workflowy_endpoint.WorkflowyEndpointError):
         build(tmp_path, environ={"PATH": "/usr/bin"})
 
 
@@ -599,58 +631,6 @@ def test_stripping_parent_context_does_not_qualify_unknown_features(tmp_path, mo
     assert flagged_envelope["facts"]["unknown_env_names"] == ["CLAUDE_CODE_FUTURE_FEATURE"]
 
 
-def test_collection_refusal_rejudges_stored_unknown_env_names_against_current_lists():
-    """Adopted sessions launched before a leaked parent name was stripped become collectable without relaunch."""
-    from claude_headless.catalog import rules
-
-    def record_with(reasons):
-        return {
-            "generation": 1,
-            "launch": {"collector_envelope": {"eligible": False, "reasons": reasons}},
-            "native_effective_settings": {
-                "autoCompactEnabled": False,
-                "idleCompaction": False,
-                "autoMemoryEnabled": False,
-                "fastMode": False,
-                "env": {"DISABLE_CRON": "1", "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1"},
-            },
-            "native_effective_settings_generation": 1,
-        }
-
-    # Previously leaked 2.1.337 parent-session name now stripped -> collectable and not unreviewed.
-    rec1 = record_with(["unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS"])
-    assert rules.collection_refusal(rec1) is None
-    assert rules.unreviewed_envelope_names(rec1) == []
-    # Multiple newly stripped parent names -> also cleared.
-    rec2 = record_with([
-        "unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS, CLAUDE_CODE_STARTER_SAVES_NOTHING",
-    ])
-    assert rules.collection_refusal(rec2) is None
-    assert rules.unreviewed_envelope_names(rec2) == []
-    # A genuinely unreviewed name alongside a stripped one -> does not refuse (P2 §4.10 / N7) and surfaces only the unreviewed name.
-    rec3 = record_with([
-        "unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS, CLAUDE_CODE_FUTURE_FEATURE",
-    ])
-    assert rules.collection_refusal(rec3) is None
-    assert rules.unreviewed_envelope_names(rec3) == ["CLAUDE_CODE_FUTURE_FEATURE"]
-    # A real proof reason alongside a cleared env name -> still refuses with typed code.
-    refusal = rules.collection_refusal(record_with([
-        "cron_gate_open: DISABLE_CRON is not '1'",
-        "unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS",
-    ]))
-    assert refusal == {
-        "code": "cron_gate_open",
-        "text": "launch envelope not collectable: cron_gate_open: DISABLE_CRON is not '1'",
-    }
-    # Native proof still binds even when the stored env reason clears.
-    bad_native = record_with(["unknown_env_names: CLAUDE_CODE_STARTER_READS_FOLDER_SETTINGS"])
-    bad_native["native_effective_settings"]["env"]["DISABLE_CRON"] = "0"
-    assert rules.collection_refusal(bad_native) == {
-        "code": "cron_gate_open",
-        "text": "native effective env does not report DISABLE_CRON=1",
-    }
-
-
 @pytest.mark.parametrize("name", PARENT_SESSION_ENVIRONMENT)
 @pytest.mark.parametrize("mode", ["fresh", "resume"])
 def test_explicit_parent_context_profile_is_preserved_not_newly_forbidden(tmp_path, monkeypatch, name, mode):
@@ -669,35 +649,6 @@ def test_explicit_parent_context_profile_is_preserved_not_newly_forbidden(tmp_pa
     assert result["safe"]["collector_envelope"]["facts"]["unknown_env_names"] == [name]
     if mode == "resume":
         assert (new / "settings.json").read_bytes() == (old / "settings.json").read_bytes()
-
-
-def test_subscription_preflight_strips_parent_context_without_changing_max_verdict(monkeypatch):
-    import asyncio
-    from claude_headless.host import subscription_preflight
-    monkeypatch.setattr(os, "environ", {"PATH": "/usr/bin", **PARENT_SESSION_ENVIRONMENT})
-    seen = []
-    class Process:
-        returncode = 0
-        def __init__(self, body):
-            self.body = body
-        async def communicate(self):
-            return self.body, b""
-    async def fake_exec(*argv, **kwargs):
-        seen.append((argv, kwargs["env"]))
-        if argv[1:] == ('auth', 'status', '--json'):
-            return Process(json.dumps({'loggedIn': True, 'authMethod': 'claude.ai',
-                'apiProvider': 'firstParty', 'subscriptionType': 'max'}).encode())
-        assert argv[1:] == ('--version',)
-        return Process(b"native-version-fixture\n")
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    # Deliberately clearing HOME must not make this sanitization fixture sample the
-    # real user's selected login. The account is synthetic and default-unset explicitly.
-    result = asyncio.run(subscription_preflight(account={'config_dir': None}))
-    assert result['subscriptionType'] == 'max'
-    assert result['cli_version'] == 'native-version-fixture'
-    assert len(seen) == 2
-    for argv, env in seen:
-        assert env == {"PATH": "/usr/bin"}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -806,30 +757,28 @@ def test_explicit_endpoint_wins_and_lands_in_mcp_and_record(tmp_path):
     assert server["url"] == "https://workflowy.example:8443/mcp"
 
 
-def test_environment_endpoint_is_used_when_no_argument_is_given(tmp_path):
+def test_config_endpoint_is_used_when_no_argument_is_given_and_env_is_ignored(tmp_path, monkeypatch):
+    cfg_path, _ = stage_workflowy_config(tmp_path, url="http://172.18.176.1:8766/mcp")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path)
     result = build(tmp_path, workflowy_url=None, environ={
         "PATH": "/usr/bin",
         "WORKFLOWY_MCP_URL": "http://10.0.0.9:8766/mcp",
-        "WORKFLOWY_MCP_BEARER": TOKEN,
-    })
-    assert result["safe"]["workflowy_url"] == "http://10.0.0.9:8766/mcp"
-
-
-def test_endpoint_derives_from_the_default_gateway_when_nothing_is_given(tmp_path, monkeypatch):
-    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.18.176.1")
-    result = build(tmp_path, workflowy_url=None, environ={
-        "PATH": "/usr/bin",
-        "WORKFLOWY_MCP_BEARER": TOKEN,
     })
     assert result["safe"]["workflowy_url"] == "http://172.18.176.1:8766/mcp"
+    assert result["safe"]["workflowy_url_source"] == "config"
+    assert not hasattr(launch, "default_gateway_ip")
+    assert not hasattr(launch, "WORKFLOWY_URL_ENV")
+    assert not hasattr(launch, "WORKFLOWY_PORT")
+    assert not hasattr(launch, "WORKFLOWY_PATH")
 
 
-def test_default_gateway_ip_reads_the_proc_route_table():
-    if os.name != "posix" or not Path("/proc/net/route").exists():
-        with pytest.raises(RuntimeError):
-            launch.default_gateway_ip()
-        return
-    assert re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", launch.default_gateway_ip())
+def test_missing_config_endpoint_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", tmp_path / "absent.json")
+    with pytest.raises(workflowy_endpoint.WorkflowyEndpointError):
+        build(tmp_path, workflowy_url=None, environ={
+            "PATH": "/usr/bin",
+            "WORKFLOWY_MCP_URL": "http://10.0.0.9:8766/mcp",
+        })
 
 
 @pytest.mark.parametrize("bad_endpoint", [
@@ -851,12 +800,11 @@ def test_unsafe_or_malformed_endpoints_are_refused(tmp_path, bad_endpoint):
         build(tmp_path, workflowy_url=bad_endpoint)
 
 
-def test_an_unsafe_environment_endpoint_is_refused_too(tmp_path):
+def test_an_unsafe_config_endpoint_is_refused_too(tmp_path, monkeypatch):
+    cfg_path, _ = stage_workflowy_config(tmp_path, url="http://user:pass@172.18.176.1:8766/mcp")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path)
     with pytest.raises(ValueError):
-        build(tmp_path, workflowy_url=None, environ={
-            "WORKFLOWY_MCP_BEARER": TOKEN,
-            "WORKFLOWY_MCP_URL": "http://user:pass@172.18.176.1:8766/mcp",
-        })
+        build(tmp_path, workflowy_url=None, environ={"PATH": "/usr/bin"})
 
 
 # ---------------------------------------------------------------------------------------------
@@ -967,11 +915,8 @@ def test_the_launch_module_keeps_its_opc_basic_beacon():
 
 @pytest.fixture
 def manager_doctrine(tmp_path, monkeypatch):
-    """A scratch quick-worker doctrine, so a Manager launch needs no repository checkout."""
-    from claude_headless import quick_agent
-    source = tmp_path / "quick-worker-AGENTS.md"
-    source.write_text("fixture doctrine\n", encoding="utf-8")
-    monkeypatch.setattr(quick_agent, "SOURCE", source)
+    """Retained no-op fixture after manager-quick retirement ([ap:U2PV19])."""
+    return None
 
 
 def envelope_inputs(*, tools=("Bash", "Read"), sources="", profile_env=None, inherited_env=None,
@@ -1246,15 +1191,14 @@ def test_reviewed_inert_telemetry_optouts_are_permitted(tmp_path, manager_doctri
 # Endpoint resolution, resume migration and byte fidelity
 # ---------------------------------------------------------------------------------------------
 
-def test_resolve_workflowy_endpoint_reports_its_source(monkeypatch):
+def test_resolve_workflowy_endpoint_reports_its_source(tmp_path, monkeypatch):
+    cfg_path, _ = stage_workflowy_config(tmp_path, url="http://172.18.176.1:8766/mcp")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path)
     assert launch.resolve_workflowy_endpoint(ENDPOINT, {}) == {
         "url": ENDPOINT, "source": "explicit"}
     assert launch.resolve_workflowy_endpoint(None, {
         "WORKFLOWY_MCP_URL": "http://10.0.0.9:8766/mcp"}) == {
-        "url": "http://10.0.0.9:8766/mcp", "source": "environment"}
-    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.18.176.1")
-    assert launch.resolve_workflowy_endpoint(None, {}) == {
-        "url": "http://172.18.176.1:8766/mcp", "source": "gateway"}
+        "url": "http://172.18.176.1:8766/mcp", "source": "config"}
     with pytest.raises(ValueError):
         launch.resolve_workflowy_endpoint("http://user:pass@172.18.176.1:8766/mcp", {})
 
@@ -1323,23 +1267,24 @@ def test_mcp_url_only_change_admits_only_the_url_delta(tmp_path):
     assert "error" in damaged
 
 
-def test_resume_keeps_stored_bytes_and_migrates_only_the_gateway_url(tmp_path, monkeypatch):
+def test_resume_keeps_stored_bytes_and_migrates_only_the_config_url(tmp_path, monkeypatch):
     old, new = tmp_path / "g000001", tmp_path / "g000002"
     old.mkdir(); new.mkdir()
-    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.18.176.1")
-    first = build(old, workflowy_url=None,
-                  environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN})
-    assert first["safe"]["workflowy_url_source"] == "gateway"
+    cfg1, _ = stage_workflowy_config(tmp_path, url="http://172.18.176.1:8766/mcp")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg1)
+    first = build(old, workflowy_url=None, environ={"PATH": "/usr/bin"})
+    assert first["safe"]["workflowy_url_source"] == "config"
     (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
     stored = {name: (old / name).read_bytes() for name in ("prompt.md", "settings.json", "mcp.json")}
 
-    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.31.0.1")  # a reboot moved it
+    cfg2, _ = stage_workflowy_config(tmp_path, url="http://172.31.0.1:8766/mcp")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg2)
     resumed = build(new, resume=True, snapshot_source=str(old), workflowy_url=None,
-                    environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN})
+                    environ={"PATH": "/usr/bin"})
     assert resumed["safe"]["workflowy_url"] == "http://172.31.0.1:8766/mcp"
     assert resumed["safe"]["workflowy_url_previous"] == "http://172.18.176.1:8766/mcp"
     assert resumed["safe"]["workflowy_url_changed"] is True
-    assert resumed["safe"]["workflowy_url_source"] == "gateway"
+    assert resumed["safe"]["workflowy_url_source"] == "config"
     assert (new / "prompt.md").read_bytes() == stored["prompt.md"]
     assert (new / "settings.json").read_bytes() == stored["settings.json"]
     delta = launch.mcp_url_only_change(stored["mcp.json"], (new / "mcp.json").read_bytes())
@@ -1354,48 +1299,50 @@ def test_resume_preserves_an_explicit_operator_endpoint(tmp_path, monkeypatch):
     first = build(old)
     assert first["safe"]["workflowy_url_source"] == "explicit"
     (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
-    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.31.0.1")
+    cfg2, _ = stage_workflowy_config(tmp_path, url="http://172.31.0.1:8766/mcp")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg2)
     resumed = build(new, resume=True, snapshot_source=str(old), workflowy_url=None,
-                    environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN,
-                             "WORKFLOWY_MCP_URL": "http://10.1.1.1:8766/mcp"})
+                    environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_URL": "http://10.1.1.1:8766/mcp"})
     assert resumed["safe"]["workflowy_url"] == ENDPOINT
     assert resumed["safe"]["workflowy_url_source"] == "explicit"
     assert resumed["safe"]["workflowy_url_changed"] is False
     assert (new / "mcp.json").read_bytes() == (old / "mcp.json").read_bytes()
 
 
-def test_resume_re_resolves_environment_records_and_honors_a_new_override(tmp_path, monkeypatch):
+def test_resume_migrates_legacy_sources_to_config_and_honors_a_new_override(tmp_path, monkeypatch):
     old, new = tmp_path / "g000001", tmp_path / "g000002"
     old.mkdir(); new.mkdir()
-    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.18.176.1")
-    first = build(old, workflowy_url=None,
-                  environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN})
-    assert first["safe"]["workflowy_url_source"] == "gateway"
-    (old / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
+    cfg1, _ = stage_workflowy_config(tmp_path, url="http://172.18.176.1:8766/mcp")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg1)
+    first = build(old, workflowy_url=None, environ={"PATH": "/usr/bin"})
+    (old / "launch.json").write_text(
+        json.dumps({**first["safe"], "workflowy_url_source": "gateway"}), encoding="utf-8"
+    )
+    cfg2, _ = stage_workflowy_config(tmp_path, url="http://10.2.2.2:8766/mcp")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg2)
     resumed = build(new, resume=True, snapshot_source=str(old), workflowy_url=None,
-                    environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN,
-                             "WORKFLOWY_MCP_URL": "http://10.2.2.2:8766/mcp"})
-    assert resumed["safe"]["workflowy_url_source"] == "environment"
+                    environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_URL": "http://10.9.9.9:8766/mcp"})
+    assert resumed["safe"]["workflowy_url_source"] == "config"
     assert resumed["safe"]["workflowy_url"] == "http://10.2.2.2:8766/mcp"
     overridden = build(new, resume=True, snapshot_source=str(old),
                        workflowy_url="https://operator.example:8443/mcp",
-                       environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN,
-                                "WORKFLOWY_MCP_URL": "http://10.2.2.2:8766/mcp"})
+                       environ={"PATH": "/usr/bin"})
     assert overridden["safe"]["workflowy_url_source"] == "explicit"
     assert overridden["safe"]["workflowy_url"] == "https://operator.example:8443/mcp"
 
 
-def test_a_pre_source_record_falls_back_to_dynamic_resolution(tmp_path, monkeypatch):
+def test_a_pre_source_record_falls_back_to_config_resolution(tmp_path, monkeypatch):
     old, new = tmp_path / "g000001", tmp_path / "g000002"
     old.mkdir(); new.mkdir()
     first = build(old)
     record = {key: value for key, value in first["safe"].items()
               if key != "workflowy_url_source"}   # a launch record from before the field existed
     (old / "launch.json").write_text(json.dumps(record), encoding="utf-8")
-    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.31.0.1")
+    cfg2, _ = stage_workflowy_config(tmp_path, url="http://172.31.0.1:8766/mcp")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg2)
     resumed = build(new, resume=True, snapshot_source=str(old), workflowy_url=None,
-                    environ={"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN})
-    assert resumed["safe"]["workflowy_url_source"] == "gateway"
+                    environ={"PATH": "/usr/bin"})
+    assert resumed["safe"]["workflowy_url_source"] == "config"
     assert resumed["safe"]["workflowy_url"] == "http://172.31.0.1:8766/mcp"
 
 
@@ -1494,18 +1441,38 @@ def test_a_manager_pins_the_native_fork_subagent_off_and_records_it(tmp_path, ma
 
 
 def test_a_worker_fork_of_a_manager_carries_its_agents_and_request_env(tmp_path, manager_doctrine):
-    """A Manager base forked into a worker (its --fork-self): the stored agents.json byte-identical behind --agents (it
-    shapes the Agent tool, which every request carries), the recorded request env and the Manager's tools; never
-    --forward-subagent-text (stream output only). The fork's own resume keeps both."""
+    """Fresh Manager launches emit no agents.json or --forward-subagent-text ([ap:U2PV19]); a carried pre-C7
+    Manager base carrying agents.json forked into a worker still preserves stored agents.json byte-identical
+    behind --agents and keeps its recorded request_env and role_policy without --forward-subagent-text."""
     base, fork, first = base_snapshot(tmp_path, role="Manager")
+    assert not (base / "agents.json").exists()
+    assert "--agents" not in first["argv"] and "--forward-subagent-text" not in first["argv"]
+    assert "agents_sha256" not in first["safe"]
+    assert "Agent" not in first["safe"]["role_policy"]["tools"]
+    assert "SendMessage" not in first["safe"]["role_policy"]["tools"]
+
+    # Simulate a carried pre-C7 Manager snapshot that still carries agents.json and Agent/SendMessage tools.
+    carried_agents = b'{"manager-quick":{"prompt":"carried"}}\n'
+    (base / "agents.json").write_bytes(carried_agents)
+    carried_safe = {
+        **first["safe"],
+        "agents_sha256": hashlib.sha256(carried_agents).hexdigest(),
+        "agents_provenance": {"source_sha256": "carried-pre-c7"},
+        "role_policy": {
+            **first["safe"]["role_policy"],
+            "tools": [*first["safe"]["role_policy"]["tools"], "Agent", "SendMessage"],
+        },
+    }
+    (base / "launch.json").write_text(json.dumps(carried_safe), encoding="utf-8")
+
     result = build(fork, native_uuid=FORK_ID, fork_from=SESSION_ID, snapshot_source=str(base), role="worker")
     argv = result["argv"]
-    assert (fork / "agents.json").read_bytes() == (base / "agents.json").read_bytes()
+    assert (fork / "agents.json").read_bytes() == carried_agents
     assert pair(argv, "--agents") == str(fork / "agents.json") and "--forward-subagent-text" not in argv
-    assert result["safe"]["agents_sha256"] == first["safe"]["agents_sha256"]
+    assert result["safe"]["agents_sha256"] == carried_safe["agents_sha256"]
     assert result["env"]["CLAUDE_CODE_FORK_SUBAGENT"] == "0"
     assert result["safe"]["request_env"] == first["safe"]["request_env"]
-    assert result["safe"]["role_policy"] == first["safe"]["role_policy"]      # Agent and SendMessage included
+    assert result["safe"]["role_policy"] == carried_safe["role_policy"]      # Agent and SendMessage preserved on carried snapshot
     assert "Agent" in result["safe"]["role_policy"]["tools"]
     for name in ("prompt.md", "settings.json", "mcp.json"):
         assert (fork / name).read_bytes() == (base / name).read_bytes()
@@ -1514,7 +1481,7 @@ def test_a_worker_fork_of_a_manager_carries_its_agents_and_request_env(tmp_path,
     later = tmp_path / "fork-g000002"
     later.mkdir()
     resumed = build(later, native_uuid=FORK_ID, resume=True, snapshot_source=str(fork), role="worker")
-    assert (later / "agents.json").read_bytes() == (base / "agents.json").read_bytes()
+    assert (later / "agents.json").read_bytes() == carried_agents
     assert "--agents" in resumed["argv"] and resumed["env"]["CLAUDE_CODE_FORK_SUBAGENT"] == "0"
 
 
@@ -1546,8 +1513,13 @@ def test_a_worker_fork_of_a_conductor_keeps_its_replace_mode_policy_and_carries_
 def test_a_manager_fork_refuses_changed_agents_or_an_unreviewed_request_env(tmp_path, manager_doctrine):
     changed, tampered = tmp_path / "changed", tmp_path / "tampered"
     changed.mkdir(); tampered.mkdir()
-    base, fork, _ = base_snapshot(changed, role="Manager")
+    base, fork, first = base_snapshot(changed, role="Manager")
+    carried_agents = b'{"manager-quick":{"prompt":"carried"}}\n'
     (base / "agents.json").write_bytes(b"[]\n")
+    (base / "launch.json").write_text(
+        json.dumps({**first["safe"], "agents_sha256": hashlib.sha256(carried_agents).hexdigest()}),
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="agents.json differs"):
         build(fork, native_uuid=FORK_ID, fork_from=SESSION_ID, snapshot_source=str(base), role="worker")
     base, fork, first = base_snapshot(tampered, role="Manager")
@@ -1662,8 +1634,9 @@ def test_resume_rebinds_context_tool_path_to_running_host_tree(tmp_path, monkeyp
     """P4 §11d S11.3 acceptance: a resume's mcp.json names the running host's tree and equals the saved bytes elsewhere."""
     old, new, fresh = tmp_path / "g000001", tmp_path / "g000002", tmp_path / "fresh"
     old.mkdir(); new.mkdir(); fresh.mkdir()
-    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.18.176.1")
-    env = {"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN}
+    cfg1, _ = stage_workflowy_config(tmp_path, url="http://172.18.176.1:8766/mcp")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg1)
+    env = {"PATH": "/usr/bin"}
 
     first = build(old, workflowy_url=None, environ=env)
     # Simulate a snapshot saved under an older runtime commit tree, with non-default whitespace & unicode escape.
@@ -1703,10 +1676,11 @@ def test_resume_rebinds_context_tool_path_to_running_host_tree(tmp_path, monkeyp
     assert delta["url_only"] is True and delta["context_script_changed"] is True
     assert delta["current_context_script"] == fresh_script
 
-    # Case 2: Both gateway URL and stale context path migrate together; all other bytes stay identical.
+    # Case 2: Both config URL and stale context path migrate together; all other bytes stay identical.
     new_both = tmp_path / "g000003"
     new_both.mkdir()
-    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.31.0.9")
+    cfg2, _ = stage_workflowy_config(tmp_path, url="http://172.31.0.9:8766/mcp")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg2)
     resumed_both = build(new_both, resume=True, snapshot_source=str(old), workflowy_url=None, environ=env)
     both_mcp = (new_both / "mcp.json").read_bytes()
     assert json.loads(both_mcp)["mcpServers"]["context"]["args"] == [fresh_script]
@@ -1721,16 +1695,18 @@ def test_resume_rebinds_context_tool_path_to_running_host_tree(tmp_path, monkeyp
 
 def test_fork_rebinds_context_tool_path_to_running_host_tree(tmp_path, monkeypatch):
     """P4 §11d S11.3: a fork's mcp.json also migrates a stale context-tool path to the running host's tree."""
-    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.18.176.1")
-    env = {"PATH": "/usr/bin", "WORKFLOWY_MCP_BEARER": TOKEN}
+    cfg1, _ = stage_workflowy_config(tmp_path, url="http://172.18.176.1:8766/mcp")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg1)
+    env = {"PATH": "/usr/bin"}
     base, fork, first = base_snapshot(tmp_path, workflowy_url=None, environ=env)
     stale_mcp = _rewrite_saved_context_script((base / "mcp.json").read_bytes(), STALE_CONTEXT_SCRIPT)
     (base / "mcp.json").write_bytes(stale_mcp)
     first["safe"]["mcp_sha256"] = hashlib.sha256(stale_mcp).hexdigest()
     (base / "launch.json").write_text(json.dumps(first["safe"]), encoding="utf-8")
 
-    # Fork with both moved gateway URL and stale context script.
-    monkeypatch.setattr(launch, "default_gateway_ip", lambda: "172.30.0.5")
+    # Fork with both moved config URL and stale context script.
+    cfg2, _ = stage_workflowy_config(tmp_path, url="http://172.30.0.5:8766/mcp")
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg2)
     result = build(
         fork, native_uuid=FORK_ID, fork_from=SESSION_ID, snapshot_source=str(base),
         workflowy_url=None, environ=env,

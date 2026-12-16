@@ -45,6 +45,14 @@ one plugin RPC read verifies the loaded bundle, and one GET /api/mcp reports MCP
   --compact-store   on a planned warm or guarded restart, VACUUM opencode.db while the service is down.
   --port PORT       override the throwaway candidate-probe port (default 4098).
   --receipt-file P  write the Contract C v2 JSON receipt atomically to P.
+  --after-stop --key KEY             queue a stop-gated restart request (primary-only; waits for requester's X5 stop).
+  --cancel-request ID --reason TEXT  cancel a waiting or ready restart request (requester or primary).
+  --recover-run RUN_ID               mark an ended started restart run 'not known' (primary-only; refuses active).
+  --request-status [ID]              read one or all restart requests via Room (read-only).
+  --drain-ready                      serial unit entry: settle interrupted runs, cancel unrunnable waiting requests,
+                                     claim the ready cohort, and execute warm restart strictly outside SQLite.
+  --install-restart-unit             install scripts/systemd/oc-opencode-restart.{service,timer} (--unit-dir DIR).
+  --store-path PATH                  optional engine.sqlite3 path for stop-gated restart operations.
   (no flag)         the planned restart described above.
   --help            this text. At most one mode; an unknown or second mode is refused (exit 2) before anything runs.
 """
@@ -52,10 +60,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections.abc import Callable, Mapping
 import fcntl
 import json
 import math
 import os
+import pwd
 import re
 import secrets
 import select
@@ -67,6 +77,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
+from typing import Any
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -80,6 +92,14 @@ HOSTNAME, PORT = '127.0.0.1', 4096
 SERVICE_ENV = {'UV_PROJECT_ENVIRONMENT': '.venv-wsl'}   # keeps WSL uv out of Windows-built .venv dirs ([ap:RQZ6AT])
 PROBE_PORT = 4098
 PROXY_UNIT = 'oc-payload-proxy.service'
+RESTART_UNIT = 'oc-opencode-restart.service'
+RESTART_TIMER = 'oc-opencode-restart.timer'
+RESTART_UNITS = (RESTART_UNIT, RESTART_TIMER)
+RESTART_ACTOR_ID = 'job:oc-opencode-restart'
+SYSTEMD_UNIT_DIR = Path('/etc/systemd/system')
+BOOT_ID_PATH = Path('/proc/sys/kernel/random/boot_id')
+_ACTIVE_SYSTEMD_STATES = frozenset({'active', 'activating', 'deactivating'})
+_SYSTEMD_NATIVE_RESULT_KEYS = ('InvocationID', 'ActiveState', 'Result', 'ExecMainStatus')
 # What the throwaway server logs about a config it could not fully use (anything else it logs, e.g. an MCP server
 # that cannot connect from the probe's environment, is not a property of the config and does not fail the check).
 PROBE_FAILURES = ('message="configuration normalization diagnostic"', 'message="failed to load plugin"')
@@ -92,7 +112,12 @@ PTY_HANDOFF_ROUTE = '/api/experimental/persistent-pty/handoff'
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_catalog  # noqa: E402
 from claude_headless import close_task  # noqa: E402
-from engine.state.process import capture_witness  # noqa: E402
+from engine.identity import IdentityRefused  # noqa: E402
+from engine.operations import store as ops_store  # noqa: E402
+from engine.room import Room  # noqa: E402
+from engine.state import StateRefused  # noqa: E402
+from engine.state.process import capture_witness, read_process  # noqa: E402
+from engine.store import Store as EngineStore  # noqa: E402
 import prompt_composer  # noqa: E402
 import published_source  # noqa: E402
 from oc_client import OpenCodeError, oc_call, oc_get, oc_info  # noqa: E402
@@ -1021,27 +1046,518 @@ def _extract_receipt_file(raw: list[str]) -> str | None:
     return None
 
 
+class RestartOutcomeUncertainError(RuntimeError):
+    """Raised when warm restart outcome became uncertain after replacement started."""
+
+
+def _read_kernel_boot_id(boot_id_path: Path | str = BOOT_ID_PATH) -> str:
+    """Read Linux kernel boot_id directly from /proc/sys/kernel/random/boot_id."""
+    path = Path(boot_id_path)
+    try:
+        value = path.read_text(encoding='utf-8').strip()
+    except OSError as exc:
+        raise RuntimeError(f'kernel_boot_id_unavailable: cannot read {path} ({exc})') from exc
+    if not value:
+        raise RuntimeError(f'kernel_boot_id_unavailable: empty boot_id at {path}')
+    return value
+
+
+def read_restart_unit_systemd_state(
+    unit: str = RESTART_UNIT,
+    *,
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, str]:
+    """Query systemd for one unit's InvocationID, ActiveState, Result, and ExecMainStatus."""
+    run_fn = subprocess.run if runner is None else runner
+    done = run_fn(
+        [
+            'systemctl',
+            'show',
+            '-p',
+            'InvocationID',
+            '-p',
+            'ActiveState',
+            '-p',
+            'Result',
+            '-p',
+            'ExecMainStatus',
+            unit,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout or '').strip()[:300]
+        raise RuntimeError(f'systemctl show {unit} failed (exit {done.returncode}): {detail}')
+    props: dict[str, str] = {}
+    for line in (done.stdout or '').splitlines():
+        if '=' in line:
+            k, v = line.split('=', 1)
+            props[k.strip()] = v.strip()
+    return props
+
+
+def _open_store_if_needed(store: EngineStore | None, store_path: str | Path | None) -> tuple[EngineStore, bool]:
+    if store is not None:
+        return store, False
+    return EngineStore.open(store_path), True
+
+
+def _default_restart_unit_path(home: str) -> str:
+    """Build deterministic POSIX PATH from config/native_surface.toml plus user local bin."""
+    surface_path = REPO / 'config' / 'native_surface.toml'
+    base_entries: list[str] = ['/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin']
+    if surface_path.is_file():
+        data = tomllib.loads(surface_path.read_text(encoding='utf-8'))
+        cfg_base = data.get('path', {}).get('base_posix_path')
+        if isinstance(cfg_base, list) and all(isinstance(p, str) and p for p in cfg_base):
+            base_entries = list(cfg_base)
+    ordered = [f'{home}/.local/bin', *base_entries]
+    seen: set[str] = set()
+    unique: list[str] = []
+    for entry in ordered:
+        if entry not in seen:
+            seen.add(entry)
+            unique.append(entry)
+    return ':'.join(unique)
+
+
+def render_restart_unit_text(
+    name: str,
+    *,
+    user: str | None = None,
+    home: str | None = None,
+    path_env: str | None = None,
+) -> str:
+    """Render one oc-opencode-restart systemd template with canonical stable paths."""
+    entry = pwd.getpwuid(os.getuid())
+    eff_user = user or entry.pw_name
+    eff_home = home or entry.pw_dir
+    eff_path = path_env or _default_restart_unit_path(eff_home)
+    template = Path(__file__).resolve().parent / 'systemd' / name
+    return (
+        template.read_text(encoding='utf-8')
+        .replace('@OC_SH@', str(published_source.stable_entry('scripts/oc.sh', origin=__file__)))
+        .replace('@USER@', eff_user)
+        .replace('@HOME@', eff_home)
+        .replace('@PATH@', eff_path)
+        .replace('@REPO@', str(published_source.stable_entry('', origin=__file__)))
+    )
+
+
 # @beacon[
-#   id=auto-beacon@main-o7pk,
-#   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,
+#   id=oc-server@request_restart_after_stop,
+#   slice_labels=opc-basic,opc-opencode-sessions,opc-engine,
 #   kind=ast,
-#   comment=Owns candidate probe, install, activate, warm, and guarded OpenCode service replacement without active-list refusals, strand sweeps, or sleep/poll loops; passes explicit --receipt-file to Contract C receipts and checks plugin RPC and MCP status once each.,
+#   comment=Primary-only stop-gated OpenCode restart request client (--after-stop --key) delegating to engine.operations.store.create_opencode_restart_request.,
 # ]
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog='restart_oc_server.sh', description=__doc__, allow_abbrev=False,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    mode = parser.add_mutually_exclusive_group()
-    for flag in ('--check', '--activate', '--warm'):
-        mode.add_argument(flag, action='store_true', help='see above')
-    parser.add_argument('--json', action='store_true',
-                        help='emit one compact Contract C JSON receipt as the last line of stdout')
-    parser.add_argument('--receipt-file', default=None,
-                        help='write the Contract C v2 JSON receipt atomically to this path')
-    parser.add_argument('--port', type=int, default=None,
-                        help='override the throwaway candidate-probe port (default 4098)')
-    parser.add_argument('--compact-store', action='store_true',
-                        help='at a planned restart, run the one offline VACUUM after the first Keep trim')
-    args = parser.parse_args(argv)  # --help exits 0; an unknown or conflicting flag exits 2, before anything runs
+def request_restart_after_stop(
+    *,
+    key: str,
+    store: EngineStore | None = None,
+    store_path: str | Path | None = None,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Queue a stop-gated OpenCode restart request idempotently for role:primary."""
+    active_store, owned = _open_store_if_needed(store, store_path)
+    try:
+        row, created = ops_store.create_opencode_restart_request(
+            active_store,
+            request_id=key,
+            caller=caller,
+            env=env,
+            now=now,
+        )
+        return {**row, 'created': created}
+    finally:
+        if owned:
+            active_store.close()
+
+
+# @beacon[
+#   id=oc-server@cancel_restart_request,
+#   slice_labels=opc-basic,opc-opencode-sessions,opc-engine,
+#   kind=ast,
+#   comment=Requester-or-primary stop-gated OpenCode restart cancellation client (--cancel-request ID --reason TEXT) delegating to engine.operations.store.cancel_opencode_restart_request.,
+# ]
+def cancel_restart_request(
+    *,
+    request_id: str,
+    reason: str,
+    store: EngineStore | None = None,
+    store_path: str | Path | None = None,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Cancel a waiting or ready stop-gated OpenCode restart request."""
+    active_store, owned = _open_store_if_needed(store, store_path)
+    try:
+        return ops_store.cancel_opencode_restart_request(
+            active_store,
+            request_id=request_id,
+            reason=reason,
+            caller=caller,
+            env=env,
+            now=now,
+        )
+    finally:
+        if owned:
+            active_store.close()
+
+
+# @beacon[
+#   id=oc-server@recover_restart_run,
+#   slice_labels=opc-basic,opc-opencode-sessions,opc-engine,
+#   kind=ast,
+#   comment=Primary-only explicit recovery client (--recover-run RUN_ID): reads kernel boot_id and systemctl show for oc-opencode-restart.service, refuses still-active runs, and marks ended started runs 'not known' via engine.operations.store.recover_opencode_restart_run.,
+# ]
+def recover_restart_run(
+    *,
+    run_id: str,
+    store: EngineStore | None = None,
+    store_path: str | Path | None = None,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+    boot_id_path: Path | str = BOOT_ID_PATH,
+    systemd_reader: Callable[[str], Mapping[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Mark an ended started OpenCode restart run 'not known' after reading kernel boot_id and systemd state."""
+    current_boot_id = _read_kernel_boot_id(boot_id_path)
+    reader = read_restart_unit_systemd_state if systemd_reader is None else systemd_reader
+    props = dict(reader(RESTART_UNIT))
+    inv = str(props.get('InvocationID', '') or '').strip()
+    active_state = str(props.get('ActiveState', '') or '').strip()
+    active_invocation_id = inv if (inv and active_state in _ACTIVE_SYSTEMD_STATES) else None
+    native_result: dict[str, str] | None = None
+    rid_clean = run_id.strip() if isinstance(run_id, str) else ''
+    if inv and inv == rid_clean:
+        facts = {
+            k: str(props[k]).strip()
+            for k in _SYSTEMD_NATIVE_RESULT_KEYS
+            if k in props and str(props[k]).strip() != ''
+        }
+        if any(k in facts for k in ('ActiveState', 'Result', 'ExecMainStatus')):
+            native_result = facts
+
+    active_store, owned = _open_store_if_needed(store, store_path)
+    try:
+        return ops_store.recover_opencode_restart_run(
+            active_store,
+            run_id=run_id,
+            current_boot_id=current_boot_id,
+            active_invocation_id=active_invocation_id,
+            native_result=native_result,
+            caller=caller,
+            env=env,
+            now=now,
+        )
+    finally:
+        if owned:
+            active_store.close()
+
+
+# @beacon[
+#   id=oc-server@read_restart_request_status,
+#   slice_labels=opc-basic,opc-opencode-sessions,opc-room-api,
+#   kind=ast,
+#   comment=Read-only stop-gated OpenCode restart status client (--request-status [ID]) querying exclusively through Room.over(store).opencode_restart_request(s) with zero direct SQL.,
+# ]
+def read_restart_request_status(
+    *,
+    request_id: str | None = None,
+    store: EngineStore | None = None,
+    store_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Read one or all stop-gated OpenCode restart requests exclusively through Room."""
+    active_store, owned = _open_store_if_needed(store, store_path)
+    try:
+        room = Room.over(active_store)
+        if request_id is not None and request_id != '':
+            ans = room.opencode_restart_request(request_id)
+            if not ans.get('ok'):
+                raise StateRefused(str(ans.get('code') or 'store_read_error'), str(ans.get('message') or ''))
+            return dict(ans['data'])
+        items: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while True:
+            ans = room.opencode_restart_requests(cursor=cursor)
+            if not ans.get('ok'):
+                raise StateRefused(str(ans.get('code') or 'store_read_error'), str(ans.get('message') or ''))
+            items.extend(ans['items'])
+            if not ans.get('more'):
+                break
+            cursor = ans.get('cursor')
+            if not cursor:
+                break
+        return {'items': items}
+    finally:
+        if owned:
+            active_store.close()
+
+
+def _list_waiting_restart_requests(room: Room) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    cursor: str | None = None
+    while True:
+        ans = room.opencode_restart_requests(admission_state='waiting', cursor=cursor)
+        if not ans.get('ok'):
+            raise StateRefused(str(ans.get('code') or 'store_read_error'), str(ans.get('message') or ''))
+        items.extend(ans['items'])
+        if not ans.get('more'):
+            break
+        cursor = ans.get('cursor')
+        if not cursor:
+            break
+    return items
+
+
+# @beacon[
+#   id=oc-server@drain_ready_opencode_restarts,
+#   slice_labels=opc-basic,opc-opencode-sessions,opc-engine,
+#   kind=ast,
+#   comment=Serial oc-opencode-restart.service executor (--drain-ready): marks prior started runs 'not known', cancels closed or I-9 preflight-gone waiting requesters without guessing 'not known', claims the ready cohort in one short tx, invokes warm restart strictly outside SQLite, and records completed/refused/'not known'.,
+# ]
+def drain_ready_opencode_restarts(
+    *,
+    invocation_id: str | None = None,
+    store: EngineStore | None = None,
+    store_path: str | Path | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+    boot_id_path: Path | str = BOOT_ID_PATH,
+    proc_root: Path | None = None,
+    restart_runner: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """Execute one serial oc-opencode-restart.service drain pass with all restart I/O outside SQLite."""
+    eff_env = os.environ if env is None else env
+    raw_inv = invocation_id if invocation_id is not None else eff_env.get('INVOCATION_ID', '')
+    inv_id = str(raw_inv or '').strip()
+    if not inv_id:
+        raise StateRefused('invalid_argument', 'INVOCATION_ID (or --invocation-id) is required for --drain-ready')
+    boot_id = _read_kernel_boot_id(boot_id_path)
+
+    active_store, owned = _open_store_if_needed(store, store_path)
+    try:
+        # 1. Mark any preceding still-'started' run 'not known' without re-executing it.
+        interrupted = ops_store.mark_interrupted_opencode_restart_runs(
+            active_store,
+            current_run_id=inv_id,
+            current_boot_id=boot_id,
+            now=now,
+        )
+
+        # 2. Preflight waiting requesters via Room + I-9 read_process; never guess on 'not known'.
+        room = Room.over(active_store)
+        waiting = _list_waiting_restart_requests(room)
+        preflight_gone: dict[str, int] = {}
+        seen_requesters: set[str] = set()
+        for req in waiting:
+            sid = str(req.get('requested_by') or '').strip()
+            if not sid or sid in seen_requesters:
+                continue
+            seen_requesters.add(sid)
+            sans = room.session(sid, live=False)
+            if not sans.get('ok'):
+                continue
+            sdata = sans['data']
+            if sdata.get('engine') not in ('claude', 'antigravity'):
+                continue
+            if sdata.get('close_requested_at') is not None:
+                continue
+            gen = sdata.get('generation')
+            if isinstance(gen, bool) or not isinstance(gen, int) or gen < 1:
+                continue
+            rp_kwargs: dict[str, Any] = {'boot_id_path': Path(boot_id_path)}
+            if proc_root is not None:
+                rp_kwargs['proc'] = Path(proc_root)
+            pstate = read_process(sdata.get('pid'), sdata.get('pid_start'), sdata.get('boot_id'), **rp_kwargs)
+            if pstate == 'gone':
+                preflight_gone[sid] = gen
+
+        cancelled = ops_store.cancel_unrunnable_waiting_restart_requests(
+            active_store,
+            cancelled_by=RESTART_ACTOR_ID,
+            preflight_gone=preflight_gone,
+            now=now,
+        )
+
+        # 3. Atomically claim the complete visible ready cohort in one short tx.
+        claimed = ops_store.claim_ready_opencode_restart_cohort(
+            active_store,
+            run_id=inv_id,
+            boot_id=boot_id,
+            now=now,
+        )
+        if claimed is None:
+            return {
+                'status': 'noop',
+                'run_id': inv_id,
+                'boot_id': boot_id,
+                'interrupted_runs': [r['id'] for r in interrupted],
+                'cancelled_requests': [r['id'] for r in cancelled],
+                'request_ids': [],
+                'run': None,
+            }
+
+        request_ids = list(claimed['request_ids'])
+
+        # 4. Strictly OUTSIDE any SQLite transaction, execute warm restart once.
+        restart_started = False
+
+        def _mark_started() -> None:
+            nonlocal restart_started
+            restart_started = True
+
+        def _default_warm_runner() -> int:
+            warm_args = argparse.Namespace(
+                check=False,
+                activate=False,
+                warm=True,
+                json=False,
+                receipt_file=None,
+                port=None,
+                compact_store=False,
+            )
+            return _run_service_operation(warm_args, on_restart_start=_mark_started)
+
+        runner = _default_warm_runner if restart_runner is None else restart_runner
+        outcome_state: str
+        answer: dict[str, Any]
+        try:
+            res = runner()
+        except BlockingIOError:
+            outcome_state = 'not known' if restart_started else 'refused'
+            answer = {
+                'request_ids': request_ids,
+                'exit_code': 1,
+                'error': 'another restart is running (lock held)',
+            }
+        except RestartOutcomeUncertainError as exc:
+            outcome_state = 'not known'
+            answer = {'request_ids': request_ids, 'exit_code': 1, 'error': str(exc)}
+        except (OSError, urllib.error.URLError, subprocess.SubprocessError, OpenCodeError) as exc:
+            outcome_state = 'not known'
+            answer = {'request_ids': request_ids, 'exit_code': 1, 'error': str(exc)}
+        except (ValueError, RuntimeError) as exc:
+            outcome_state = 'not known' if restart_started else 'refused'
+            answer = {'request_ids': request_ids, 'exit_code': 1, 'error': str(exc)}
+        else:
+            if isinstance(res, Mapping):
+                explicit_state = res.get('state')
+                exit_code = int(res.get('exit_code', 0 if explicit_state == 'completed' else 1))
+                if explicit_state in ('completed', 'refused', 'not known'):
+                    outcome_state = str(explicit_state)
+                elif exit_code == 0:
+                    outcome_state = 'completed'
+                else:
+                    outcome_state = 'refused'
+                answer = {'request_ids': request_ids, 'exit_code': exit_code}
+                if res.get('receipt') is not None:
+                    answer['receipt'] = res['receipt']
+                if res.get('error') is not None:
+                    answer['error'] = str(res['error'])
+            else:
+                exit_code = 0 if res is None else int(res)
+                if exit_code == 0:
+                    outcome_state = 'completed'
+                    answer = {'request_ids': request_ids, 'exit_code': 0}
+                else:
+                    outcome_state = 'refused'
+                    answer = {
+                        'request_ids': request_ids,
+                        'exit_code': exit_code,
+                        'error': f'warm restart exited with code {exit_code}',
+                    }
+
+        finished = ops_store.finish_opencode_restart_run(
+            active_store,
+            run_id=inv_id,
+            state=outcome_state,
+            answer=answer,
+            now=now,
+        )
+        return {
+            'status': outcome_state,
+            'run_id': inv_id,
+            'boot_id': boot_id,
+            'interrupted_runs': [r['id'] for r in interrupted],
+            'cancelled_requests': [r['id'] for r in cancelled],
+            'request_ids': request_ids,
+            'answer': answer,
+            'run': finished,
+        }
+    finally:
+        if owned:
+            active_store.close()
+
+
+# @beacon[
+#   id=oc-server@install_restart_unit,
+#   slice_labels=opc-basic,opc-opencode-sessions,
+#   kind=ast,
+#   comment=Renders and installs scripts/systemd/oc-opencode-restart.{service,timer} with @REPO@/@OC_SH@ substitution into --unit-dir (atomic local write) or /etc/systemd/system (sudo -n tee/chmod); never invokes systemctl.,
+# ]
+def install_restart_unit(
+    *,
+    unit_dir: Path | str | None = None,
+    dry_run: bool = False,
+    user: str | None = None,
+    home: str | None = None,
+    path_env: str | None = None,
+    runner: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Render and install oc-opencode-restart.{service,timer}; never invokes systemctl."""
+    texts = {
+        name: render_restart_unit_text(name, user=user, home=home, path_env=path_env)
+        for name in RESTART_UNITS
+    }
+    dest_dir = SYSTEMD_UNIT_DIR if unit_dir is None else Path(unit_dir)
+    written_paths = [str(dest_dir / name) for name in RESTART_UNITS]
+    if dry_run:
+        return {
+            'unit_dir': str(dest_dir),
+            'units': written_paths,
+            'dry_run': True,
+            'rendered': texts,
+        }
+    if unit_dir is not None:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for name in RESTART_UNITS:
+            target = dest_dir / name
+            data = texts[name].encode('utf-8')
+            tmp = target.with_name(f'.{target.name}.{secrets.token_hex(8)}.tmp')
+            try:
+                tmp.write_bytes(data)
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, target)
+            finally:
+                tmp.unlink(missing_ok=True)
+        return {'unit_dir': str(dest_dir), 'units': written_paths, 'dry_run': False}
+
+    run_fn = subprocess.run if runner is None else runner
+    for name in RESTART_UNITS:
+        target = dest_dir / name
+        for cmd, stdin_data in (
+            (['sudo', '-n', 'tee', str(target)], texts[name]),
+            (['sudo', '-n', 'chmod', '0644', str(target)], None),
+        ):
+            done = run_fn(cmd, input=stdin_data, capture_output=True, text=True)
+            if done.returncode != 0:
+                err = ' '.join((done.stderr or done.stdout or '').split())[:300]
+                raise RuntimeError(f"install failed ({' '.join(cmd)}, exit {done.returncode}): {err}")
+    return {'unit_dir': str(dest_dir), 'units': written_paths, 'dry_run': False}
+
+
+def _run_service_operation(
+    args: argparse.Namespace,
+    *,
+    on_restart_start: Callable[[], None] | None = None,
+) -> int:
+    """Execute the existing --check, --activate, --warm, or default OpenCode restart path unchanged."""
     check_only, activate, warm = args.check, args.activate, args.warm
     want_json, receipt_file = args.json, args.receipt_file
     lock = open(f'/tmp/opencode-restart-{os.getuid()}.lock', 'a')
@@ -1126,6 +1642,8 @@ def main(argv: list[str] | None = None) -> int:
         old_pid = None
 
     install_files()
+    if on_restart_start is not None:
+        on_restart_start()
     pid, handed = replace_service(old_pid, warm=warm, cfg=cfg, compact_store=args.compact_store)
     info = oc_info()
     print(f'OpenCode service: UP (pid {pid}, version {info.get("version")}).', flush=True)
@@ -1171,6 +1689,146 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+# @beacon[
+#   id=auto-beacon@main-o7pk,
+#   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,
+#   kind=ast,
+#   comment=Owns candidate probe, install, activate, warm, guarded OpenCode service replacement, and stop-gated restart request client (--after-stop, --cancel-request, --recover-run, --request-status, --drain-ready, --install-restart-unit) without active-list refusals, strand sweeps, or sleep/poll loops.,
+# ]
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog='restart_oc_server.sh', description=__doc__, allow_abbrev=False,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = parser.add_mutually_exclusive_group()
+    for flag in ('--check', '--activate', '--warm'):
+        mode.add_argument(flag, action='store_true', help='see above')
+    mode.add_argument('--after-stop', action='store_true',
+                      help='queue a stop-gated restart request (primary-only; requires --key)')
+    mode.add_argument('--cancel-request', default=None, metavar='ID',
+                      help='cancel a waiting or ready restart request (requires --reason)')
+    mode.add_argument('--recover-run', default=None, metavar='RUN_ID',
+                      help='mark an ended started restart run not known (primary-only)')
+    mode.add_argument('--request-status', nargs='?', const='', default=None, metavar='ID',
+                      help='read one or all stop-gated restart requests via Room')
+    mode.add_argument('--drain-ready', action='store_true',
+                      help='serial unit entry: drain ready cohort and run warm restart outside SQLite')
+    mode.add_argument('--install-restart-unit', action='store_true',
+                      help='render and install oc-opencode-restart.{service,timer}')
+    parser.add_argument('--key', default=None, help='stable request key for --after-stop')
+    parser.add_argument('--reason', default=None, help='cancellation reason for --cancel-request')
+    parser.add_argument('--invocation-id', default=None,
+                        help='explicit systemd INVOCATION_ID override for --drain-ready')
+    parser.add_argument('--store-path', default=None,
+                        help='optional engine.sqlite3 path for stop-gated restart operations')
+    parser.add_argument('--unit-dir', default=None,
+                        help='optional target directory for --install-restart-unit (default /etc/systemd/system)')
+    parser.add_argument('--json', action='store_true',
+                        help='emit one compact JSON object on stdout')
+    parser.add_argument('--receipt-file', default=None,
+                        help='write the Contract C v2 JSON receipt atomically to this path')
+    parser.add_argument('--port', type=int, default=None,
+                        help='override the throwaway candidate-probe port (default 4098)')
+    parser.add_argument('--compact-store', action='store_true',
+                        help='at a planned restart, run the one offline VACUUM after the first Keep trim')
+    args = parser.parse_args(argv)  # --help exits 0; an unknown or conflicting flag exits 2, before anything runs
+
+    if args.after_stop and not args.key:
+        parser.error('--after-stop requires --key KEY')
+    if args.key is not None and not args.after_stop:
+        parser.error('--key is only valid with --after-stop')
+    if args.cancel_request is not None and not args.reason:
+        parser.error('--cancel-request requires --reason TEXT')
+    if args.reason is not None and args.cancel_request is None:
+        parser.error('--reason is only valid with --cancel-request')
+    if args.invocation_id is not None and not args.drain_ready:
+        parser.error('--invocation-id is only valid with --drain-ready')
+    if args.unit_dir is not None and not args.install_restart_unit:
+        parser.error('--unit-dir is only valid with --install-restart-unit')
+
+    if args.after_stop:
+        res = request_restart_after_stop(key=args.key, store_path=args.store_path)
+        if args.json:
+            print(json.dumps(res, sort_keys=True), flush=True)
+        else:
+            print(
+                f"id={res['id']} admission_state={res['admission_state']} created={res['created']} "
+                f"requested_by={res['requested_by']} requested_at={res['requested_at']}",
+                flush=True,
+            )
+        return 0
+
+    if args.cancel_request is not None:
+        res = cancel_restart_request(request_id=args.cancel_request, reason=args.reason, store_path=args.store_path)
+        if args.json:
+            print(json.dumps(res, sort_keys=True), flush=True)
+        else:
+            print(
+                f"id={res['id']} admission_state={res['admission_state']} changed={res['changed']} "
+                f"cancel_reason={res['cancel_reason']}",
+                flush=True,
+            )
+        return 0
+
+    if args.recover_run is not None:
+        res = recover_restart_run(run_id=args.recover_run, store_path=args.store_path)
+        if args.json:
+            print(json.dumps(res, sort_keys=True), flush=True)
+        else:
+            print(
+                f"run_id={res['id']} state={res['state']} boot_id={res['boot_id']} "
+                f"finished_at={res['finished_at']}",
+                flush=True,
+            )
+        return 0
+
+    if args.request_status is not None:
+        res = read_restart_request_status(request_id=args.request_status or None, store_path=args.store_path)
+        if args.json:
+            print(json.dumps(res, sort_keys=True), flush=True)
+        elif 'items' in res:
+            if not res['items']:
+                print('No OpenCode restart requests.', flush=True)
+            else:
+                for item in res['items']:
+                    print(
+                        f"id={item['id']} admission_state={item['admission_state']} "
+                        f"effective_state={item['effective_state']} requested_by={item['requested_by']} "
+                        f"run_id={item['run_id']}",
+                        flush=True,
+                    )
+        else:
+            print(
+                f"id={res['id']} admission_state={res['admission_state']} "
+                f"effective_state={res['effective_state']} requested_by={res['requested_by']} "
+                f"run_id={res['run_id']}",
+                flush=True,
+            )
+        return 0
+
+    if args.drain_ready:
+        res = drain_ready_opencode_restarts(
+            invocation_id=args.invocation_id,
+            store_path=args.store_path,
+        )
+        if args.json:
+            print(json.dumps(res, sort_keys=True), flush=True)
+        else:
+            print(
+                f"status={res['status']} run_id={res['run_id']} request_ids={res['request_ids']}",
+                flush=True,
+            )
+        return 0 if res['status'] in ('noop', 'completed') else 1
+
+    if args.install_restart_unit:
+        res = install_restart_unit(unit_dir=args.unit_dir)
+        if args.json:
+            print(json.dumps(res, sort_keys=True), flush=True)
+        else:
+            print(f"Installed OpenCode restart units in {res['unit_dir']}: {', '.join(res['units'])}", flush=True)
+        return 0
+
+    return _run_service_operation(args)
+
+
 def cli_main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else list(argv)
     want_json = '--json' in raw
@@ -1183,6 +1841,12 @@ def cli_main(argv: list[str] | None = None) -> int:
         if want_json or receipt_file:
             rec = _receipt_mod()
             rec.emit_receipt('not_run', receipt_file=receipt_file, error=rec.make_error('operation_failed', msg))
+        return 1
+    except (StateRefused, IdentityRefused) as e:
+        print(f'{e.code}: {e.message}', file=sys.stderr, flush=True)
+        if receipt_file:
+            rec = _receipt_mod()
+            rec.emit_receipt('failed', receipt_file=receipt_file, error=rec.make_error(e))
         return 1
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
         print(f'RESTART FAILED / NOT READY: {e}', file=sys.stderr, flush=True)

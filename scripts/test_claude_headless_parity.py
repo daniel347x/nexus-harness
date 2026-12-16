@@ -4,7 +4,14 @@ import json
 import pytest
 
 from claude_headless import launch, manager
-from test_claude_headless_launch import build, pair
+import workflowy_endpoint
+from test_claude_headless_launch import build, pair, stage_workflowy_config
+
+
+@pytest.fixture(autouse=True)
+def _stage_workflowy_config(tmp_path, monkeypatch):
+    cfg_path, _ = stage_workflowy_config(tmp_path)
+    monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', cfg_path)
 
 
 def test_manager_persona_tools_and_settings(tmp_path):
@@ -15,7 +22,7 @@ def test_manager_persona_tools_and_settings(tmp_path):
     argv = result['argv']
     assert '--system-prompt-file' in argv and '--append-system-prompt-file' not in argv
     assert pair(argv, '--tools').split(',') == [
-        'Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'TaskStop', 'Agent', 'SendMessage']
+        'Bash', 'Read', 'Edit', 'Write', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'TaskStop']
     assert '--disable-slash-commands' in argv
     assert '--allowedTools' not in argv
     assert result['env']['ENABLE_TOOL_SEARCH'] == 'false'
@@ -31,8 +38,7 @@ def test_every_role_keeps_edit_and_web_tools_without_permission_preapproval(tmp_
     tools = pair(result['argv'], '--tools').split(',')
     assert {'Edit', 'Write', 'WebFetch', 'WebSearch'} <= set(tools)
     assert '--allowedTools' not in result['argv']
-    if role != 'Manager':
-        assert 'Agent' not in tools and 'Monitor' not in tools
+    assert 'Agent' not in tools and 'SendMessage' not in tools and 'Monitor' not in tools
 
 
 def test_policy_can_switch_back_per_role_and_resume_keeps_original(tmp_path, monkeypatch):

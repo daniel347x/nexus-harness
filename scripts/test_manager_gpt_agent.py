@@ -86,28 +86,6 @@ class ManagerGptAgent(unittest.TestCase):
         self.assertIsInstance(mine["description"], str)
         self.assertEqual(mine.get("permissions"), shared.get("permissions"))
 
-    def test_manager_quick_render_is_pure_and_does_not_write_any_tracked_file(self):
-        if not MANAGER_QUICK_DOCTRINE.is_file():
-            self.skipTest(f"quick-worker doctrine missing: {MANAGER_QUICK_DOCTRINE}")
-        prompts = REPO / "agents" / "prompts"
-        tracked = {path.relative_to(REPO): path.read_bytes()
-                   for path in sorted(prompts.rglob("*")) if path.is_file()}
-        doctrine_bytes = MANAGER_QUICK_DOCTRINE.read_bytes()
-        before = sorted(path.relative_to(REPO) for path in (REPO / "agents").rglob("*"))
-        rendered = render("manager-quick")
-        self.assertEqual(render("manager-quick"), rendered)
-        after = sorted(path.relative_to(REPO) for path in (REPO / "agents").rglob("*"))
-        self.assertEqual(before, after)
-        self.assertEqual({path.relative_to(REPO): path.read_bytes()
-                          for path in sorted(prompts.rglob("*")) if path.is_file()}, tracked,
-                         "rendering must not mutate a tracked prompt source in place")
-        self.assertEqual(MANAGER_QUICK_DOCTRINE.read_bytes(), doctrine_bytes,
-                          "rendering must not mutate the tracked quick-worker doctrine")
-        front, body = split_frontmatter(rendered)
-        self.assertIn("mode: subagent", front)
-        self.assertIn("# You were started by the Manager", body)
-        self.assertIn("# Quick Worker Instructions", body)
-
 
 if __name__ == "__main__":
     unittest.main()

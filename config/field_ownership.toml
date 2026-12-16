@@ -241,6 +241,12 @@ kind = "app"
 unit = "oc-manager-app.service"
 acts = ["own_failure", "mail", "close", "seal", "reopen", "pause", "pairing", "new_manager", "interrupt", "account_default", "account_switch", "login_renewal", "chatgpt_switch", "effort", "resume"]
 
+[[non_session_actors]]
+id = "job:oc-opencode-restart"
+kind = "job"
+unit = "oc-opencode-restart.service"
+acts = ["own_failure", "notice", "opencode_restart"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
@@ -406,6 +412,14 @@ unit = "oc-tripwire.service"
 owner_unit = "unit8"
 manager = "system"
 class = "watchdog_daemon"
+
+[[units]]
+unit = "oc-opencode-restart.service"
+owner_unit = "unit3"
+manager = "system"
+class = "timer_job"
+timer = "oc-opencode-restart.timer"
+halt_class = "pause"
 [[fields]]
 block = "engine.optimizer.optimizer_passes"
 field = "program"

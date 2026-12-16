@@ -8,8 +8,6 @@ import oc_seat
 import prompt_composer
 
 DOCTRINE = agent_catalog.REPO_ROOT / "agents" / "prompts" / "quick_worker_doctrine.md"
-MANAGER_QUICK_PREAMBLE = (agent_catalog.REPO_ROOT / "agents" / "prompts" / "overlays"
-                          / "opencode_manager_quick_preamble.md")
 QUICK_ORDER = (
     "quick-ds41go-flash", "quick-ds41ollama-flash", "quick-ds41cmdcode-flash",
     "quick-ds41opendesign-flash", "quick-ds41-flash",
@@ -33,9 +31,7 @@ def test_shared_doctrine_and_catalog_manager_choose_subscription_pools_by_room()
     assert "live proof or test" in section and "`--model`" in section
     assert "later ends in a provider error" in section and "same socket" in section
     assert "In a company-facing program: `quick-haiku55-high`, then `quick-sol61-medium`, then yourself." in section
-    body, _, _ = agent_catalog.agent_body_text("manager-quick")
-    assert body == (MANAGER_QUICK_PREAMBLE.read_text(encoding="utf-8")
-                    + prompt_composer.compose("opencode_quick_doctrine", strict=True)["text"])
+    assert "manager-quick" not in agent_catalog.load_catalog()
 
 
 @pytest.mark.parametrize("runtime", ["claude", "opencode"])
@@ -67,7 +63,7 @@ def test_quick_program_fork_opening_uses_the_same_order(monkeypatch):
     assert "Sample Swarm" in text
 
 
-@pytest.mark.parametrize("overlay", ["claude_manager_runtime.md", "claude_manager_quick_preamble.md"])
+@pytest.mark.parametrize("overlay", ["claude_manager_runtime.md"])
 def test_native_manager_prompts_keep_pool_order_and_company_exception(overlay):
     text = (agent_catalog.REPO_ROOT / "agents" / "prompts" / "overlays" / overlay).read_text(encoding="utf-8")
     assert_order(" ".join(text.split()).split("helpers use the four DeepSeek pools", 1)[1])

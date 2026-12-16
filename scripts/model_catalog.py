@@ -104,10 +104,6 @@ def _validate_efforts(block: Any, resolved: Path) -> list[str]:
         _fail(resolved, "efforts.costly_reminder may only name canonical efforts")
     for effort, text in reminder.items():
         _require_str(text, f"efforts.costly_reminder[{effort!r}]", resolved)
-    variants = _require_str_list(efforts.get("manager_quick_variants"), "efforts.manager_quick_variants",
-                                 resolved, unique=True)
-    if not set(variants) <= set(canonical):
-        _fail(resolved, "efforts.manager_quick_variants may only name canonical efforts")
     return canonical
 
 
@@ -373,11 +369,6 @@ def load_catalog(*, path: Path | None = None) -> MappingProxyType[str, Any]:
 def canonical_efforts(*, path: Path | None = None) -> tuple[str, ...]:
     """Return the canonical thinking-effort levels in catalog order."""
     return tuple(load_catalog(path=path)["efforts"]["canonical"])
-
-
-def manager_quick_efforts(*, path: Path | None = None) -> tuple[str, ...]:
-    """Return the effort levels offered for Manager quick launches."""
-    return tuple(load_catalog(path=path)["efforts"]["manager_quick_variants"])
 
 
 def claude_max_families(*, path: Path | None = None) -> tuple[str, ...]:
