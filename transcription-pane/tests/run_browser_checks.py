@@ -1,11 +1,11 @@
-"""Actual-markup checks with inert IO, isolated Chrome and ephemeral loopback HTTP.
+"""Actual-markup checks with inert IO, isolated headless Chromium and ephemeral loopback HTTP.
 
 HTTP supplies real same-origin postMessage semantics (unlike file://).
 No production pane, native host, credentials or browser profile is used.
 Native-dialog phone fixtures use real frames and retain their completion-marker requirement.
-Browser and Node are one pair: Windows chrome.exe and node.exe by default (the canonical /mnt/e run), or a Linux
-headless Chromium and Node named by absolute --chrome/--node paths or the OC_BROWSER_CHROME/OC_BROWSER_NODE settings,
-never found on PATH; each binary gets its paths in its own form. provenance.json in the receipt names the pair and trees.
+Browser and Node are one Linux pair: scripts/headless_chrome.sh (--full-chrome, private /tmp/oc-chrome-* profile,
+--headless=new) and WSL Linux Node (/home/daniel347x/.local/bin/node or explicit absolute --node / OC_BROWSER_NODE),
+never Windows chrome.exe/node.exe and never found by bare PATH name. provenance.json in the receipt names the pair and trees.
 """
 import argparse
 import functools
@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -117,7 +118,7 @@ SUITES += ('boom-questions',)
 SUITES += ('u41-handshake', 'u41-send-binds')
 SUITES += ('u29-phone-window', 'u29-phone-renewal', 'u29-viewer-renewal', 'u29-phone-renewal-geometry')
 FIXTURE_ALIASES['u29-phone-renewal-geometry'] = 'u29-phone-renewal.html?case=geometry'
-# Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
+# Suites that need real frames or trusted events run through Linux Node + scripts/headless_chrome.sh CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
 # Pane width changes are restored by ResizeObserver before paint; virtual time supplies no reliable observer frame.
@@ -231,7 +232,7 @@ VIRTUAL_MS['phone-dictation-taps'] = 150000
 # A real document reload must retain the session-start words and their Undo alternate in the same tab.
 SUITES += ('phone-session-start-storage',)
 CDP_SUITES += ('phone-session-start-storage',)
-# Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
+# Suites that need REAL device metrics / touch emulation run through Linux Node + scripts/headless_chrome.sh CDP: run_phone_device_browser.cjs.
 DEVICE_SUITES = ('mobile-reply-dictation', 'phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
                  'phone-paging-fling', 'phone-quiet-hold', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation',
                    'item-stars-hold', 'item-stars-wheel', 'conversation-device', 'conversation-double-tap', 'held-send', 'phone-rounds-timing')
@@ -312,43 +313,53 @@ class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
             pass
 
 
-WINDOWS_CHROME = '/mnt/c/Program Files/Google/Chrome/Application/chrome.exe'
-WINDOWS_NODE = '/mnt/c/Program Files/nodejs/node.exe'
-
-
-def windows_path(path):
-    """A WSL path as the default Windows chrome.exe and node.exe read it."""
-    return str(path).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
+REPO_ROOT = Path(__file__).resolve().parents[2]
+HEADLESS_CHROME_WRAPPER = str(REPO_ROOT / 'scripts/headless_chrome.sh')
+DEFAULT_LINUX_NODE = (
+    '/home/daniel347x/.local/bin/node'
+    if os.path.isfile('/home/daniel347x/.local/bin/node') and os.access('/home/daniel347x/.local/bin/node', os.X_OK)
+    else (shutil.which('node') or '/home/daniel347x/.local/bin/node')
+)
 
 
 def add_browser_options(parser):
-    """--chrome and --node: an explicit pair, defaulting to the settings, then to Windows chrome.exe and node.exe."""
-    parser.add_argument('--chrome', default=os.environ.get('OC_BROWSER_CHROME') or WINDOWS_CHROME,
-                        help='Browser by absolute path (setting OC_BROWSER_CHROME); default: Windows chrome.exe')
-    parser.add_argument('--node', default=os.environ.get('OC_BROWSER_NODE') or WINDOWS_NODE,
-                        help='Node for the CDP drivers by absolute path (setting OC_BROWSER_NODE); default: Windows node.exe')
+    """--chrome and --node: an explicit Linux pair defaulting to scripts/headless_chrome.sh and Linux node."""
+    parser.add_argument('--chrome', default=os.environ.get('OC_BROWSER_CHROME') or HEADLESS_CHROME_WRAPPER,
+                        help='Browser wrapper or Linux binary by absolute path (setting OC_BROWSER_CHROME); default: scripts/headless_chrome.sh')
+    parser.add_argument('--node', default=os.environ.get('OC_BROWSER_NODE') or DEFAULT_LINUX_NODE,
+                        help='Linux Node for the CDP drivers by absolute path (setting OC_BROWSER_NODE); default: WSL Linux node')
 
 
 # @beacon[
 #   id=opc-pane-tests@browser_pair,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Checks the explicit browser/node pair (absolute paths only and never a PATH lookup; both Windows .exe or both Linux) and returns the path form both binaries read: Windows E:/ for the default pair and native Linux paths otherwise.,
+#   comment=Checks the explicit Linux browser/node pair (absolute paths only, refusing Windows .exe binaries and PATH lookups; defaults to scripts/headless_chrome.sh and Linux node) and returns native Linux path formatting.,
 # ]
 def browser_pair(parser, args):
-    """Refuse a PATH name or a mixed pair; return the path form for the scripts, receipt, profile and browser path."""
+    """Refuse a PATH name or Windows .exe binary; return native Linux str path formatting."""
     named = (('--chrome/OC_BROWSER_CHROME', args.chrome), ('--node/OC_BROWSER_NODE', args.node))
     for name, value in named:
         if not os.path.isabs(value):
             parser.error(f'{name} needs an absolute path, never a PATH lookup: {value}')
-    windows = args.chrome.lower().endswith('.exe')
-    if windows != args.node.lower().endswith('.exe'):
-        parser.error(f'--chrome and --node must be one pair, both Windows .exe or both Linux: {args.chrome} · {args.node}')
-    if not windows:
-        for name, value in named:
-            if not (os.path.isfile(value) and os.access(value, os.X_OK)):
-                parser.error(f'{name} is not an executable file: {value}')
-    return windows_path if windows else str
+        if value.lower().endswith('.exe'):
+            parser.error(f'{name} refuses Windows .exe binaries; use scripts/headless_chrome.sh and Linux node: {value}')
+    if not os.path.isfile(args.chrome):
+        parser.error(f'--chrome/OC_BROWSER_CHROME does not exist: {args.chrome}')
+    if Path(args.chrome).name != 'headless_chrome.sh' and not os.access(args.chrome, os.X_OK):
+        parser.error(f'--chrome/OC_BROWSER_CHROME is not an executable file: {args.chrome}')
+    if not (os.path.isfile(args.node) and os.access(args.node, os.X_OK)):
+        parser.error(f'--node/OC_BROWSER_NODE is not an executable file: {args.node}')
+    return str
+
+
+def headless_wrapper_call(repo, chrome_path, extra_args):
+    """Build a bash scripts/headless_chrome.sh --full-chrome command and optional OC_CHROME_BIN env."""
+    if Path(chrome_path).name == 'headless_chrome.sh':
+        return ['bash', chrome_path, '--full-chrome', *extra_args], None
+    return ['bash', str(repo / 'scripts/headless_chrome.sh'), '--full-chrome', *extra_args], {
+        **os.environ, 'OC_CHROME_BIN': chrome_path,
+    }
 
 
 def write_provenance(receipt, args, repo, runner):
@@ -361,7 +372,7 @@ def write_provenance(receipt, args, repo, runner):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Non-CDP --dump-dom suites launch through scripts/headless_chrome.sh (--full-chrome, private /tmp/oc-chrome-* profile, --headless=new) with no bare-Chrome fallback. Layout and native dialog checks use real frames where required. phone-running, phone-storage and phone-journal select focused paths in the existing phone Manager fixture; the storage baseline is opt-in evidence only. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds. The Starred hide witness counts geometry reads of folded note bodies on desktop hide/show and phone leave/return. U23's seven query-isolated suites are aliases onto existing fixtures that build that fixture's real frames and run only their piece's checks. The v2-tag-close and tag-filter-and fixtures get the real declarative App metadata for current Rounds and Saved views. Browser and node are one explicit pair (Windows chrome.exe and node.exe by default; a Linux pair by absolute --chrome/--node or OC_BROWSER_CHROME/OC_BROWSER_NODE paths and never PATH) and provenance.json in the receipt names the pair and the served asset trees.,
+#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Every browser launch — both non-CDP --dump-dom suites and CDP drivers (run_tap/run_sidebar_click/run_markdown/run_phone_device_browser.cjs) — routes strictly through scripts/headless_chrome.sh (--full-chrome, private /tmp/oc-chrome-* profile, --headless=new) with Linux Node and refuses Windows .exe binaries. Layout and native dialog checks use real frames where required. phone-running, phone-storage and phone-journal select focused paths in the existing phone Manager fixture; the storage baseline is opt-in evidence only. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds. The Starred hide witness counts geometry reads of folded note bodies on desktop hide/show and phone leave/return. U23's seven query-isolated suites are aliases onto existing fixtures that build that fixture's real frames and run only their piece's checks. The v2-tag-close and tag-filter-and fixtures get the real declarative App metadata for current Rounds and Saved views. provenance.json in the receipt names the Linux wrapper/node pair and served asset trees.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -450,13 +461,16 @@ def main():
                     print(json.dumps(results[-1]), flush=True)
                     (receipt / 'browser.json').write_text(json.dumps(results, indent=2) + '\n')
                     continue
-                process = subprocess.run([
-                    'bash', str(repo / 'scripts/headless_chrome.sh'), '--full-chrome',
+                dump_cmd, dump_env = headless_wrapper_call(repo, args.chrome, [
                     '--disable-gpu', '--no-first-run', '--no-default-browser-check',
                     f'--virtual-time-budget={VIRTUAL_MS.get(suite, 16000)}', '--window-size=1400,1000',
                     '--dump-dom',
                     f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{fixture}',
-                ], capture_output=True, timeout=45)
+                ])
+                run_kwargs = dict(capture_output=True, timeout=45)
+                if dump_env is not None:
+                    run_kwargs['env'] = dump_env
+                process = subprocess.run(dump_cmd, **run_kwargs)
                 (receipt / (suite + '.dom')).write_bytes(process.stdout)
                 (receipt / (suite + '.stderr')).write_bytes(process.stderr)
                 dom = process.stdout.decode('utf-8', errors='replace')
