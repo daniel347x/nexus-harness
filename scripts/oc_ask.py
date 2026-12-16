@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 import time
 import uuid
@@ -19,6 +20,7 @@ from typing import Any, Callable, Mapping
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import anchor_ids  # noqa: E402
+import oc_claude  # noqa: E402
 from engine import identity  # noqa: E402
 from engine.identity import IdentityRefused  # noqa: E402
 from engine.msg import vocab  # noqa: E402
@@ -113,7 +115,7 @@ def _valid_fraction(value: Any) -> float | None:
 #   id=opc@ask_context_reading,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Single G7 context reading shared by oc_ask, oc_steer, and oc_engage: carries zero code-default windows or fractions and returns None whenever exact declared fill, window, handoff, and land-by facts are not known (D4-23 pending for profile table reads).,
+#   comment=Single G7 context reading shared by oc_ask and oc_steer: evaluates first-class Room.session columns (context_tokens, context_window, context_at, context_target, model/requested_model, role) read-only through oc_claude.evaluate_context_guard and strict exact-ids config/context_profiles.json with D4-23 (e) role-aware launch-target precedence and zero match regexes, fallback rows, or code defaults; returns structured not_known reason whenever any fill or profile line is missing.,
 # ]
 def context_reading(
     *,
@@ -121,37 +123,60 @@ def context_reading(
     messages: list[dict[str, Any]] | None = None,
     model: Mapping[str, Any] | None = None,
     session: Mapping[str, Any] | None = None,
+    profiles_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Return {'used', 'window', 'handoff', 'land_by'} only from complete explicit facts, else None.
+    """Return a G7 reading from explicit report facts or first-class Room.session facts.
 
-    Carries zero hardcoded default windows or fractions and makes zero host or engine guesses.
+    Reuses `oc_claude.evaluate_context_guard` read-only over `Room.session` and strict exact-ids
+    `config/context_profiles.json` with zero `match` regexes, zero `fallback: true`, and zero code defaults.
     """
-    _ = (messages, model, session)
-    if not isinstance(report, Mapping):
+    _ = (messages, model)
+    if isinstance(report, Mapping):
+        used = report.get("used")
+        window = report.get("window")
+        handoff = _valid_fraction(report.get("handoff"))
+        land_by = _valid_fraction(report.get("land_by"))
+        if (
+            isinstance(used, bool)
+            or not isinstance(used, int)
+            or used < 0
+            or isinstance(window, bool)
+            or not isinstance(window, int)
+            or window <= 0
+            or handoff is None
+            or land_by is None
+        ):
+            return None
+        res: dict[str, Any] = {"used": used, "window": window, "handoff": handoff, "land_by": land_by}
+        if "context_at" in report:
+            res["context_at"] = report.get("context_at")
+        return res
+
+    if not isinstance(session, Mapping):
         return None
-    used = report.get("used")
-    window = report.get("window")
-    handoff = _valid_fraction(report.get("handoff"))
-    land_by = _valid_fraction(report.get("land_by"))
-    if (
-        isinstance(used, bool)
-        or not isinstance(used, int)
-        or used < 0
-        or isinstance(window, bool)
-        or not isinstance(window, int)
-        or window <= 0
-        or handoff is None
-        or land_by is None
-    ):
-        return None
-    return {"used": used, "window": window, "handoff": handoff, "land_by": land_by}
+
+    ev = oc_claude.evaluate_context_guard(session, profiles_path=profiles_path)
+    window_out = ev["effective_window"] if ev["effective_window"] is not None else ev["context_window"]
+    return {
+        "state": ev["state"],
+        "reason": ev["reason"],
+        "used": ev["context_tokens"],
+        "window": window_out,
+        "context_at": ev["context_at"],
+        "handoff": ev["handoff"],
+        "land_by": ev["land_by"],
+        "fraction": ev["fraction"],
+        "crossed_line": ev["crossed_line"],
+        "model": ev["model"],
+        "role": ev["role"],
+    }
 
 
 # @beacon[
 #   id=oc_ask@context_guard,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Single G7 context guard called by both oc_ask and oc_steer: refuses at or past land-by unless force (--force-context), warns once at or past handoff, and never refuses when reading is None (not known).,
+#   comment=Single G7 context guard called by both oc_ask and oc_steer: refuses context_past_land_by (exit 4, naming fill, context_at, and line) unless force (--force-context), warns once at or past handoff, and when any required fact or profile line is not known sends anyway and prints explicitly what was not known.,
 # ]
 def context_guard(
     sid: str,
@@ -160,24 +185,57 @@ def context_guard(
     force: bool = False,
     out: Callable[[str], Any] = print,
 ) -> None:
-    """Enforce the G7 context guard; an unknown reading (None) never refuses."""
+    """Enforce the G7 context guard; a not-known reading never refuses and prints what was not known."""
     if reading is None:
+        out(f"context: {sid} reading is not known (sending anyway)")
         return
-    fraction = reading["used"] / reading["window"]
-    at = f"{sid} is at {fraction:.0%} of its window"
-    if fraction >= reading["land_by"] and not force:
+    if reading.get("state") == "not_known":
+        reason = reading.get("reason") or "context reading is not known"
+        out(f"context: {sid} not known ({reason}); sending anyway")
+        return
+    used = reading.get("used")
+    window = reading.get("window")
+    if (
+        isinstance(used, bool)
+        or not isinstance(used, int)
+        or used < 0
+        or isinstance(window, bool)
+        or not isinstance(window, int)
+        or window <= 0
+    ):
+        out(f"context: {sid} not known (context_tokens or context_window is not known); sending anyway")
+        return
+    fraction = used / window
+    handoff = _valid_fraction(reading.get("handoff"))
+    land_by = _valid_fraction(reading.get("land_by"))
+    if handoff is None and land_by is None:
+        reason = reading.get("reason") or "context threshold lines are not known"
+        out(f"context: {sid} not known ({reason}); sending anyway")
+        return
+    when = oc_claude._format_context_at(reading.get("context_at"))
+    at = f"{sid} is at {fraction:.0%} of its window ({used:,} / {window:,} tokens, context_at {when})"
+    if land_by is not None and fraction >= land_by and not force:
         raise Refused(
-            f"context_past_land_by: {at}, past its land-by line ({reading['land_by']:.0%})",
+            f"context_past_land_by: {at}, past its land-by line ({land_by:.0%})",
             after=[
                 "   An answer could be cut off mid-turn. Pass --force-context to send anyway.",
             ],
         )
-    if fraction >= reading["handoff"]:
-        suffix = ": --force-context sends anyway" if fraction >= reading["land_by"] else ": sending anyway"
+    if land_by is not None and fraction >= land_by:
+        line = handoff if handoff is not None else land_by
+        line_name = "handoff" if handoff is not None else "land-by"
         out(
-            f"⚠️ {at} ({reading['used']:,} of {reading['window']:,} tokens), at or past its handoff line "
-            f"({reading['handoff']:.0%}){suffix}"
+            f"⚠️ {at}, at or past its {line_name} line ({line:.0%}): --force-context sends anyway"
         )
+        return
+    if handoff is not None and fraction >= handoff:
+        missing = "; land-by line is not known" if land_by is None else ""
+        out(f"⚠️ {at}, at or past its handoff line ({handoff:.0%}){missing}: sending anyway")
+        return
+    if handoff is None:
+        out(f"context: {sid} handoff line is not known (land-by {land_by:.0%}); sending anyway")
+    elif land_by is None:
+        out(f"context: {sid} land-by line is not known (handoff {handoff:.0%}); sending anyway")
 
 
 def build_parser() -> argparse.ArgumentParser:

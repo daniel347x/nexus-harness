@@ -77,6 +77,12 @@ def _seed_session(
     generation: int | None = None,
     binding_secret: str | None = None,
     close_requested_at: float | None = None,
+    model: str | None = None,
+    requested_model: str | None = None,
+    context_tokens: int | None = None,
+    context_window: int | None = None,
+    context_at: float | None = None,
+    context_target: float | None = None,
 ) -> dict[str, str]:
     gen = generation
     bhash = None
@@ -95,16 +101,20 @@ def _seed_session(
         tx.execute(
             """INSERT INTO sessions (
                 id, engine, program, socket, parent, role,
+                model, requested_model,
                 generation, boot_id, binding_sha256, run_dir,
                 seat, seat_number, holds_seat, covered_seq,
+                context_tokens, context_window, context_at, context_target,
                 started_at, close_requested_at, program_kind, close_on_done
-            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1000.0, ?, ?, 0)""",
+            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1000.0, ?, ?, 0)""",
             (
                 sid,
                 engine,
                 program,
                 socket,
                 role,
+                model,
+                requested_model,
                 gen,
                 boot_id,
                 bhash,
@@ -112,6 +122,10 @@ def _seed_session(
                 seat,
                 seat_number,
                 holds_seat,
+                context_tokens,
+                context_window,
+                context_at,
+                context_target,
                 close_requested_at,
                 "program" if program else "freestanding",
             ),
@@ -2489,5 +2503,200 @@ def test_tripwire_enforces_job_identity_primary_target_asks_only_and_cap_uncondi
             assert row["kind"] == "ask"
             assert row["delivery"] == "queue"
             assert row["body"].startswith("Sentinel tripwire writes: ")
+    finally:
+        store.close()
+
+
+def test_steer_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WO 17 / F15 (11-s11:174): oc_steer enforces G7 over real Room.session facts via oc_ask."""
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_g7_steer_caller")
+        _seed_session(
+            store,
+            "cc-steer-g7-full",
+            engine="claude",
+            role="worker",
+            socket="[ap:SOCKS7]",
+            model="claude-opus-5-5",
+            context_tokens=660_000,
+            context_window=1_000_000,
+            context_at=1797354000.0,
+        )
+        _seed_session(
+            store,
+            "cc-steer-g7-warn",
+            engine="claude",
+            role="worker",
+            model="claude-opus-5-5",
+            context_tokens=620_000,
+            context_window=1_000_000,
+            context_at=1797354000.0,
+        )
+        f = _write_text(tmp_path, "sg7.md", "Steer G7 test.")
+        captures: list[str] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append(parent)
+            raise AssertionError("must not capture when G7 refuses")
+
+        # 1. Past land-by refuses exit 4 naming fill, context_at, line, and --force-context
+        capsys.readouterr()
+        rc_ref = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--sid", "cc-steer-g7-full", "--writes", "--record", "--file", str(f)]
+            ),
+            store=store,
+            env=caller_env,
+            capture=forbid_capture,
+        )
+        err_ref = capsys.readouterr().err
+        assert rc_ref == oc_steer.EXIT_ATTENTION
+        assert "context_past_land_by" in err_ref
+        assert "66%" in err_ref
+        assert "660,000 / 1,000,000" in err_ref
+        assert "2026-12-15T17:00:00Z" in err_ref
+        assert "65%" in err_ref
+        assert "--force-context" in err_ref
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+
+        # 2. --force-context overrides refusal, warns once, and commits Mail.send
+        capsys.readouterr()
+        rc_force = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--sid", "cc-steer-g7-full", "--writes", "--force-context", "--key", "sg7-force", "--file", str(f)]
+            ),
+            store=store,
+            env=caller_env,
+        )
+        out_force = capsys.readouterr().out
+        assert rc_force == 0
+        assert out_force.count("⚠️") == 1
+        assert "66%" in out_force and "2026-12-15T17:00:00Z" in out_force and "--force-context" in out_force
+        assert Room.over(store).message_by_key("steer:ses_g7_steer_caller:sg7-force")["ok"] is True
+
+        # 3. At/past handoff warns once and commits
+        capsys.readouterr()
+        rc_warn = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--sid", "cc-steer-g7-warn", "--writes", "--key", "sg7-warn", "--file", str(f)]
+            ),
+            store=store,
+            env=caller_env,
+        )
+        out_warn = capsys.readouterr().out
+        assert rc_warn == 0
+        assert out_warn.count("⚠️") == 1
+        assert "62%" in out_warn and "2026-12-15T17:00:00Z" in out_warn and "60%" in out_warn
+        assert Room.over(store).message_by_key("steer:ses_g7_steer_caller:sg7-warn")["ok"] is True
+    finally:
+        store.close()
+
+
+def test_steer_g7_not_known_fill_sends_and_says_so(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WO 17 / F15 (11-s11:174): not-known fill or profile sends anyway and prints what was not known."""
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_g7_nk_steer")
+        _seed_session(store, "ses_steer_no_fill", engine="opencode", model="openai/gpt-6.1-sol")
+        _seed_session(
+            store,
+            "agy-steer-no-prof",
+            engine="antigravity",
+            role="worker",
+            model="claude-opus-5-5-unlisted-regex-only",
+            context_tokens=900_000,
+            context_window=1_000_000,
+        )
+        f = _write_text(tmp_path, "snk.md", "Not known G7 steer.")
+
+        capsys.readouterr()
+        rc1 = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--sid", "ses_steer_no_fill", "--writes", "--key", "snk-1", "--file", str(f)]
+            ),
+            store=store,
+            env=caller_env,
+        )
+        out1 = capsys.readouterr().out
+        assert rc1 == 0
+        assert "not known" in out1 and "context_tokens" in out1
+        assert Room.over(store).message_by_key("steer:ses_g7_nk_steer:snk-1")["ok"] is True
+
+        capsys.readouterr()
+        rc2 = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--sid", "agy-steer-no-prof", "--writes", "--key", "snk-2", "--file", str(f)]
+            ),
+            store=store,
+            env=caller_env,
+        )
+        out2 = capsys.readouterr().out
+        assert rc2 == 0
+        assert "not known" in out2 and "context_profiles.json" in out2
+        assert Room.over(store).message_by_key("steer:ses_g7_nk_steer:snk-2")["ok"] is True
+    finally:
+        store.close()
+
+
+def test_steer_g7_calls_the_one_guard_body_in_oc_ask(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO 17 / F15 (11-s11:174): oc_steer delegates G7 directly to oc_ask.context_reading + oc_ask.context_guard."""
+    import oc_ask
+
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_g7_spy_caller")
+        _seed_session(
+            store,
+            "cc-steer-g7-spy",
+            engine="claude",
+            role="worker",
+            model="claude-opus-5-5",
+            context_tokens=500_000,
+            context_window=1_000_000,
+            context_at=1797354000.0,
+        )
+        f = _write_text(tmp_path, "sspy.md", "Spy G7 delegation.")
+
+        reading_calls: list[dict] = []
+        guard_calls: list[tuple[str, dict | None, bool]] = []
+        orig_reading = oc_ask.context_reading
+        orig_guard = oc_ask.context_guard
+
+        def spy_reading(*args, **kwargs):
+            reading_calls.append(dict(kwargs))
+            return orig_reading(*args, **kwargs)
+
+        def spy_guard(sid, reading, *, force=False, out=print):
+            guard_calls.append((sid, dict(reading) if isinstance(reading, dict) else reading, force))
+            return orig_guard(sid, reading, force=force, out=out)
+
+        monkeypatch.setattr(oc_ask, "context_reading", spy_reading)
+        monkeypatch.setattr(oc_ask, "context_guard", spy_guard)
+
+        rc = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--sid", "cc-steer-g7-spy", "--writes", "--key", "spy-ok", "--file", str(f)]
+            ),
+            store=store,
+            env=caller_env,
+        )
+        assert rc == 0
+        assert len(reading_calls) == 1
+        assert reading_calls[0]["session"]["id"] == "cc-steer-g7-spy"
+        assert reading_calls[0]["session"]["context_tokens"] == 500_000
+        assert len(guard_calls) == 1
+        assert guard_calls[0][0] == "cc-steer-g7-spy"
+        assert guard_calls[0][1] is not None and guard_calls[0][1]["state"] == "ok"
     finally:
         store.close()

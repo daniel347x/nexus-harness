@@ -1014,6 +1014,8 @@ def _run_impl(
                 )
             except oc_ask.Refused as exc:
                 _err(f"REFUSED: {exc}")
+                for line in exc.after:
+                    _err(line)
                 return EXIT_ATTENTION
 
         message = _compose_body(
