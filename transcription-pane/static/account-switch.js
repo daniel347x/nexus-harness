@@ -9,7 +9,6 @@
 'use strict';
 
 (function () {
-  const TERMINAL = ['active', 'restored', 'recovery_required', 'refused', 'failed', 'cancelled'];
   const STATUS_URL = '/api/claude/accounts';
   const SWITCH_URL = '/api/claude/account-switch';
   const IDLE_MS = 60000;
@@ -18,7 +17,6 @@
   const instances = new WeakMap();
 
   const say = (label) => NAMES[label] || (label ? label.charAt(0).toUpperCase() + label.slice(1) : '');
-  const done = (phase) => TERMINAL.indexOf(phase) !== -1;
 
   function accountCaption(label, email) {
     const address = typeof email === 'string' ? email.trim() : '';
@@ -80,7 +78,6 @@
     const runningEl = document.createElement('div');
     runningEl.setAttribute('data-account-running', '');
     if (statusEl?.parentNode) statusEl.parentNode.insertBefore(runningEl, statusEl);
-    const cancelButton = root.querySelector('[data-account-cancel]');
     const quotaEl = root.querySelector('[data-account-quotas]');
     const quotaStatus = root.querySelector('[data-account-quota-status]');
     const refreshButton = root.querySelector('[data-account-refresh]');
@@ -88,9 +85,9 @@
     const buttons = Array.prototype.slice.call(root.querySelectorAll('button[data-account]'));
     const buttonHost = buttons.length && buttons[0].parentNode ? buttons[0].parentNode : null;
     const accountButtons = buttons.slice();
-    const view = { status: null, labels: [], error: null, statusError: null, press: null, lastId: null,
+    const view = { status: null, labels: [], error: null, statusError: null, press: null,
       idle: null, shown: null, lastSelected: null, submitting: false, using: false, defaultError: null,
-      cancelling: false, statusRead: 0,
+      statusRead: 0,
       quotas: new Map(), quotaBusy: new Set(), quotaErrors: new Map() };
     const renewal = window.OCClaudeRenewal?.mount(root, { readJson, newId,
       caption: label => accountCaption(label, view.status?.accounts?.find(row => row?.label === label)?.identity?.email),
@@ -175,11 +172,6 @@
         switchButton.textContent = busy ? 'Switching…' : 'Move everything now (restart) · ' + viewed;
         switchButton.disabled = busy || !available || !view.shown || !row || row.enrolled === false;
         switchButton.title = 'Restart the Claude host when running Claude work is quiet, then resume the Manager on ' + say(view.shown);
-      }
-      if (cancelButton) {
-        cancelButton.hidden = !(view.lastId && (view.submitting || (view.press && !done(view.press.phase))));
-        cancelButton.disabled = view.cancelling;
-        cancelButton.textContent = view.cancelling ? 'Cancelling…' : 'Cancel switch';
       }
 
       let phase = '';
@@ -418,7 +410,6 @@
       if (!view.labels.includes(label) || view.submitting) return;
       const id = newId();
       view.submitting = true;
-      view.lastId = id;
       view.press = null;
       view.error = null;
       paint();
@@ -445,29 +436,12 @@
         return refreshStatus(false);
       }
       view.press = null;
-      view.lastId = null;
       if (result.status === 409) {
         view.error = (result.body && result.body.error) || 'another switch is already in progress';
         return refreshStatus(false);
       }
       view.error = (result.body && result.body.error) || 'switch refused (' + result.status + ')';
       paint();
-    }
-
-    async function cancel() {
-      const id = view.lastId;
-      if (!id || view.cancelling) return;
-      view.cancelling = true; paint();
-      try {
-        const result = await readJson(SWITCH_URL + '/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ schemaVersion: 1, backend: 'claude', operationId: id }) });
-        if (result.body?.operation) view.press = result.body.operation;
-        if (!result.ok) view.error = result.body?.error || 'Cancel refused (' + result.status + ')';
-        else view.error = null;
-      } catch (error) { view.error = 'Cancel reply lost; the switch outcome is not known: ' + error.message; }
-      finally { view.cancelling = false; view.lastId = null; }
-      paint();
-      await refreshStatus(false);
     }
 
     async function use(label) {
@@ -497,7 +471,6 @@
     });
     if (switchButton) switchButton.addEventListener('click', () => start(view.shown));
     useButton.addEventListener('click', () => use(view.shown));
-    if (cancelButton) cancelButton.addEventListener('click', cancel);
     if (refreshButton) refreshButton.addEventListener('click', () => readQuota(view.shown, true));
     paint();
     // Account discovery supplies the labels; refreshStatus then warms every enrolled read-only cache.
@@ -507,7 +480,7 @@
       void refreshStatus(false);
       idleRefresh();
     });
-    const api = { root, refresh: (force = true) => { void readQuota(view.shown, force); return refreshStatus(force); }, paintQuota, select: show, use, switch: start, cancel, state: view };
+    const api = { root, refresh: (force = true) => { void readQuota(view.shown, force); return refreshStatus(force); }, paintQuota, select: show, use, switch: start, state: view };
     instances.set(root, api);
     return api;
   }

@@ -53,7 +53,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       // Read Aloud: one inert saved reading, its audio served as seconds-bearing blobs, and a deterministic audio element.
       ra:{item:null,config:{configured:true,voiceId:'fixturevoice',voiceName:'Fixture voice',modelId:'eleven_multilingual_v2',playbackRate:1.35,chunkChars:1000},
         audios:[],fetches:[],releases:new Map(),hold:[],seconds:[],posts:[],holdProvider:false,providerRelease:null},
-      accountPosts:[],accountCancels:[],accountUsageReads:[],accountOperation:null,accountPhase:'waiting',accountUsage:{},
+      accountPosts:[],accountUsageReads:[],accountOperation:null,accountPhase:'waiting',accountDetail:'',accountUsage:{},
       // Native model/thinking controls: the host's applied readback, its control receipts and what was saved before each POST.
       effective:{model:'claude-opus-5-5',effort:'high'},controlMode:'applied',controlReceipts:new Map(),controlReceiptReads:[],controlSaved:[],controlRefusal:null,
       // ＋ New Manager: the host lists a fresh launch at once, still starting and with no message yet.
@@ -206,9 +206,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
           data=env({available:true,selected:{label:fixture.accountSelected||'personal',identity:{email:'personal@fixture.invalid',plan:'Max 20×'}},
             accounts:[{label:'personal',enrolled:true},{label:'work',enrolled:true}],operation:fixture.accountOperation});
         }else if(u.pathname==='/api/claude/account-switch'&&options.method==='POST'){
-          fixture.accountPosts.push(body);data=env({operation:fixture.accountOperation={id:body.operationId,account:body.account,phase:fixture.accountPhase,canCancel:fixture.accountPhase==='waiting'}});
-        }else if(u.pathname==='/api/claude/account-switch/cancel'){
-          fixture.accountCancels.push(body);data=env({operation:fixture.accountOperation={...fixture.accountOperation,phase:'cancelled',canCancel:false,detail:'Switch cancelled; Personal stays active.'}});
+          fixture.accountPosts.push(body);data=env({operation:fixture.accountOperation={id:body.operationId,account:body.account,phase:fixture.accountPhase,detail:fixture.accountDetail}});
         }else if(u.pathname==='/api/claude/account-switch'){
           data=env({operation:fixture.accountOperation});
         }else if(u.pathname==='/api/claude/sessions'){
@@ -1439,10 +1437,11 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       el('context').firstElementChild.nextElementSibling===el('context-managers'));
     {
       const root=el('account'),a=sel=>root.querySelector(sel),personal=a('[data-account="personal"]'),work=a('[data-account="work"]');
-      const accountApi=w.OCAccounts.get(root),switcher=a('[data-account-switch]'),cancel=a('[data-account-cancel]');
+      const accountApi=w.OCAccounts.get(root),switcher=a('[data-account-switch]');
       const personalRing=w.getComputedStyle(personal).outlineColor;
       check('phone: Personal starts active with a visible green ring; viewing has its own pressed state',personal.dataset.active==='true'&&work.dataset.active==='false'&&
-        w.getComputedStyle(personal).outlineStyle==='solid'&&personalRing==='rgb(95, 208, 111)'&&personal.getAttribute('aria-pressed')==='true'&&phoneFixture.accountPosts.length===0);
+        w.getComputedStyle(personal).outlineStyle==='solid'&&personalRing==='rgb(95, 208, 111)'&&personal.getAttribute('aria-pressed')==='true'&&phoneFixture.accountPosts.length===0&&
+        [...root.querySelectorAll('.account-actions button')].every(b=>!/cancel/i.test(b.textContent))&&!('cancel' in accountApi));
       work.click();await until(()=>meters('claude')[0].querySelector('.m-meter-percent').textContent==='81% used');
       check('phone: tapping Work shows its own weekly quotas and resets, not Personal; its name sends no POST and the active green ring stays Personal',
         meters('claude').map(n=>n.querySelector('.m-meter-percent').textContent).join('|')==='81% used|63% used'&&
@@ -1450,46 +1449,33 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
         meters('claude')[1].querySelector('.m-meter-sub').textContent.startsWith('Resets in 3d 0h · ')&&
         a('[data-account-viewing]').textContent==='Viewing Work quota\nNOT the default for new work · Personal is default for new work'&&work.getAttribute('aria-pressed')==='true'&&personal.getAttribute('aria-pressed')==='false'&&
         personal.dataset.active==='true'&&work.dataset.active==='false'&&w.getComputedStyle(personal).outlineColor===personalRing&&
-        w.getComputedStyle(work).outlineStyle==='solid'&&w.getComputedStyle(work).outlineColor==='rgb(255, 180, 84)'&&phoneFixture.accountPosts.length===0&&phoneFixture.accountCancels.length===0&&
+        w.getComputedStyle(work).outlineStyle==='solid'&&w.getComputedStyle(work).outlineColor==='rgb(255, 180, 84)'&&phoneFixture.accountPosts.length===0&&
         switcher.textContent==='Move everything now (restart) · Work'&&!switcher.disabled&&phoneFixture.accountUsageReads.some(q=>q.account==='work'&&q.refresh===undefined));
-      switcher.click();switcher.click();await until(()=>root.dataset.phase==='waiting'&&!cancel.hidden&&!accountApi.state.submitting);
+      switcher.click();switcher.click();await until(()=>root.dataset.phase==='waiting'&&!accountApi.state.submitting);
       const posted=phoneFixture.accountPosts[0];
-      check('phone: only explicit Switch posts once with label and durable operation ID; waiting explains the quiet restart and offers Cancel',
+      check('phone: only explicit Switch posts once with label and operation ID, with no sessionStorage journal or cancel button',
         phoneFixture.accountPosts.length===1&&Object.keys(posted).sort().join('|')==='account|backend|operationId|schemaVersion'&&
         posted.account==='work'&&posted.backend==='claude'&&posted.schemaVersion===1&&typeof posted.operationId==='string'&&posted.operationId.length>10&&
-        JSON.parse(w.sessionStorage.getItem('pane_claude_account_switch_v1')).id===posted.operationId&&switcher.disabled&&!cancel.hidden&&
-        /Running sessions keep their original login; Manager readiness will be reported separately/.test(a('[data-account-status]').textContent));
+        !w.sessionStorage.getItem('pane_claude_account_switch_v1')&&[...root.querySelectorAll('.account-actions button')].every(b=>!/cancel/i.test(b.textContent))&&
+        /Last switch press · Work · waiting.*not current default or migration evidence/.test(a('[data-account-status]').textContent));
       personal.click();await until(()=>meters('claude')[0].querySelector('.m-meter-percent').textContent==='45% used');
       work.click();await until(()=>meters('claude')[0].querySelector('.m-meter-percent').textContent==='81% used');
-      check('phone: either quota remains viewable while waiting; viewing never queues another switch',!personal.disabled&&!work.disabled&&phoneFixture.accountPosts.length===1&&
-        personal.dataset.active==='true'&&!cancel.hidden&&switcher.disabled);
-      cancel.click();await until(()=>root.dataset.phase==='cancelled'&&!switcher.disabled);
-      check('phone: Cancel posts only the same ID, becomes terminal and re-enables immediately without changing the active account',phoneFixture.accountCancels.length===1&&
-        Object.keys(phoneFixture.accountCancels[0]).sort().join('|')==='backend|operationId|schemaVersion'&&phoneFixture.accountCancels[0].operationId===posted.operationId&&
-        phoneFixture.accountCancels[0].backend==='claude'&&phoneFixture.accountCancels[0].schemaVersion===1&&cancel.hidden&&root.dataset.busy==='false'&&
-        personal.dataset.active==='true'&&work.dataset.active==='false'&&a('[data-account-current]').textContent==='Personal'&&!w.sessionStorage.getItem('pane_claude_account_switch_v1'));
-      phoneFixture.accountPhase='switching';switcher.click();await until(()=>root.dataset.phase==='switching');
-      check('phone: once the host is stopping, Cancel is absent and the reason is plain; viewing still works',cancel.hidden&&switcher.disabled&&!personal.disabled&&!work.disabled&&
-        /stopping admission won; host exit and replacement readiness are not yet proved. Too late to cancel/.test(a('[data-account-status]').textContent)&&phoneFixture.accountPosts.length===2&&
-        phoneFixture.accountPosts[1].operationId!==posted.operationId&&personal.dataset.active==='true');
-      const observe=async phase=>{phoneFixture.accountOperation={...phoneFixture.accountOperation,...phase,canCancel:false};accountApi.state.pendingId=null;await accountApi.refresh(false);};
-      await observe({phase:'unknown',detail:'Evidence pending; query this same ID.'});
-      check('phone: unknown rehydrates as query-only, without another POST',root.dataset.phase==='unknown'&&phoneFixture.accountPosts.length===2&&switcher.disabled&&cancel.hidden);
-      await observe({phase:'starting',detail:'Personal replacement starting; Manager pending; notice pending.'});
-      check('phone: viable replacement remains starting, never failed/ready/resumed',root.dataset.phase==='starting'&&/Replacement starting; not ready yet.*Manager pending/.test(a('[data-account-status]').textContent)&&personal.dataset.active==='true');
-      await observe({phase:'restored',detail:'Switch failed; personal service restored. Manager pending; notice scheduled.'});
-      const oldRestore={...phoneFixture.accountOperation};
-      check('phone: old service restored is failed switch, not Work active or notice delivered',root.dataset.phase==='restored'&&/Switch failed; personal service restored.*Manager pending; notice scheduled/.test(a('[data-account-status]').textContent)&&personal.dataset.active==='true'&&work.dataset.active==='false');
-      phoneFixture.accountSelected='work';await observe({id:oldRestore.id+'-later',phase:'starting',detail:'Work selected; replacement starting. Manager pending; notice pending.'});
-      check('phone: selected Work ring is separate from a still-starting operation',work.dataset.active==='true'&&personal.dataset.active==='false'&&root.dataset.phase==='starting');
-      await observe({phase:'active',detail:'Work host ready. Manager pending; notice scheduled.'});
+      check('phone: either quota remains viewable after a switch press; viewing never queues another switch',!personal.disabled&&!work.disabled&&phoneFixture.accountPosts.length===1&&
+        personal.dataset.active==='true');
+      phoneFixture.accountPhase='restored';phoneFixture.accountDetail='Switch failed; personal service restored. Manager pending; notice scheduled.';
+      switcher.click();await until(()=>root.dataset.phase==='restored'&&!accountApi.state.submitting);
+      check('phone: old service restored is failed switch, not Work active or notice delivered',root.dataset.phase==='restored'&&
+        /Switch failed; personal service restored.*Manager pending; notice scheduled/.test(a('[data-account-status]').textContent)&&
+        personal.dataset.active==='true'&&work.dataset.active==='false'&&phoneFixture.accountPosts.length===2&&phoneFixture.accountPosts[1].operationId!==posted.operationId);
+      phoneFixture.accountSelected='work';await accountApi.refresh(false);
+      check('phone: selected Work ring is separate from a historical switch press receipt',work.dataset.active==='true'&&personal.dataset.active==='false'&&
+        root.dataset.phase==='restored'&&phoneFixture.accountPosts.length===2);
+      work.click();phoneFixture.accountPhase='active';phoneFixture.accountDetail='Work host ready. Manager pending; notice scheduled.';
+      switcher.click();await until(()=>root.dataset.phase==='active'&&!accountApi.state.submitting);
       check('phone: ready host keeps Manager/notice pending distinctions',/Work host ready. Manager pending; notice scheduled/.test(a('[data-account-status]').textContent)&&root.dataset.phase==='active');
-      await observe(oldRestore);
-      check('phone: historical old-restore receipt cannot repaint today\'s Work ring',work.dataset.active==='true'&&personal.dataset.active==='false'&&phoneFixture.accountPosts.length===2);
       phoneFixture.accountSelected='personal';
-      // End this synthetic operation without a host or a two-second poll in the fixture's later remounts.
-      w.clearTimeout(accountApi.state.timer);accountApi.state.pendingId=null;accountApi.state.operation=null;phoneFixture.accountOperation=null;
-      w.sessionStorage.removeItem('pane_claude_account_switch_v1');personal.click();await accountApi.refresh();
+      accountApi.state.press=null;accountApi.state.error=null;phoneFixture.accountOperation=null;phoneFixture.accountPhase='waiting';phoneFixture.accountDetail='';
+      personal.click();await accountApi.refresh();
     }
     const gptRoot=el('chatgpt-account'),gptApi=w.OCChatGPTAccounts.get(gptRoot),gptBanked=()=>gptRoot.querySelector('[data-gpt-banked]');
     check('ChatGPT native account owner shows its own weekly window, Astra availability, plan and account-labelled age',
