@@ -1481,6 +1481,14 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
         )
         with store.write("state") as tx:
             tx.execute("INSERT INTO cutover(id, boot_id, recorded_at) VALUES (1, 'boot-i', 1.0)")
+        from engine.neon_gate import schema as neon_gate_schema
+
+        neon_gate_schema.ensure(store)
+        with store.write("neon_gate") as tx:
+            tx.execute(
+                "INSERT INTO neon_gate(id, state, set_at, set_by, version) "
+                "VALUES (1, 'open', '2026-12-15T00:00:00Z', 'c-1', 1)"
+            )
         m1 = _insert_message(
             store, key="idx-m1", kind="steer", to="c-1", state="passed",
             passed_to="c-1", generation=1, passed_seq=1, body="b1",
@@ -1538,6 +1546,7 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
             room.sessions_by_engine_session_id("eng-idx-1")
             room.session_chain(["miss", "c-1"])
             room.cutover()
+            room.neon_gate()
             room.message(m1)
             room.message_by_key("idx-m1")
             room.messages(to="c-1", state="waiting")
@@ -1579,7 +1588,7 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
             s
             for s in traced
             if s.lstrip().upper().startswith("SELECT")
-            and any(tbl in s for tbl in ("sessions", "messages", "programs", "cutover", "app_pairings", "refusals_events"))
+            and any(tbl in s for tbl in ("sessions", "messages", "programs", "cutover", "app_pairings", "refusals_events", "neon_gate"))
             and "engine_schema" not in s
         ]
         assert len(core_selects) >= 35
@@ -1592,6 +1601,7 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
                 assert "SCAN cutover" not in plan, f"table scan on cutover for: {sql} -> {plans}"
                 assert "SCAN app_pairings" not in plan, f"table scan on app_pairings for: {sql} -> {plans}"
                 assert "SCAN refusals_events" not in plan, f"table scan on refusals_events for: {sql} -> {plans}"
+                assert "SCAN neon_gate" not in plan, f"table scan on neon_gate for: {sql} -> {plans}"
     finally:
         store.close()
 

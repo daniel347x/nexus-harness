@@ -3146,3 +3146,41 @@ table = "refusals_events"
 column = "detail"
 owner_script = "engine.refusals.store.record_refusal"
 moment = "refusal detail message recorded inside Store.write('refusals') post-rollback"
+
+# --- F3 neon_gate single-owner table (Design §3.11, Store.write("neon_gate")) ---
+
+[[fields]]
+block = "engine.neon_gate.neon_gate"
+field = "state"
+plane = "managed"
+table = "neon_gate"
+column = "state"
+owner_script = "engine.neon_gate.store.set_gate"
+moment = "explicitly written ('open' or 'closed') by §3.1-attested role:primary or role:allocator via oc.sh neon_gate / neon_switch gate inside Store.write('neon_gate')"
+
+[[fields]]
+block = "engine.neon_gate.neon_gate"
+field = "set_at"
+plane = "managed"
+table = "neon_gate"
+column = "set_at"
+owner_script = "engine.neon_gate.store.set_gate"
+moment = "ISO-8601 UTC timestamp recorded at the operator neon_gate write act inside Store.write('neon_gate')"
+
+[[fields]]
+block = "engine.neon_gate.neon_gate"
+field = "set_by"
+plane = "managed"
+table = "neon_gate"
+column = "set_by"
+owner_script = "engine.neon_gate.store.set_gate"
+moment = "§3.1-attested session id (holding role:primary or role:allocator) recorded at the operator neon_gate write act inside Store.write('neon_gate')"
+
+[[fields]]
+block = "engine.neon_gate.neon_gate"
+field = "version"
+plane = "managed"
+table = "neon_gate"
+column = "version"
+owner_script = "engine.neon_gate.store.set_gate"
+moment = "monotonic compare-and-set integer version (>= 1, expected_version = 0 for first row) advanced at each neon_gate write act inside Store.write('neon_gate')"

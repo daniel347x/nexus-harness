@@ -31,6 +31,13 @@ from engine.store import Store as EngineStore
 def _open_engine(tmp_path: Path) -> EngineStore:
     store = EngineStore.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
+    from engine.neon_gate import schema as neon_gate_schema
+    neon_gate_schema.ensure(store)
+    with store.write("neon_gate") as tx:
+        tx.execute(
+            "INSERT INTO neon_gate (id, state, set_at, set_by, version) "
+            "VALUES (1, 'open', '2026-12-15T00:00:00Z', 'cc-test-seed', 1)"
+        )
     return store
 
 
