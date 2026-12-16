@@ -11,6 +11,8 @@ from engine.alloc import schema as alloc_schema
 from engine.desk import schema as desk_schema
 from engine.prog import cards as prog_cards
 from engine.purge import schema as purge_schema
+from engine.room import Room
+from engine.state import StateRefused
 from engine.state import schema as state_schema
 from engine.store import Store
 
@@ -491,3 +493,189 @@ def test_allocator_verbs_map_to_their_acts(tmp_path: Path, capsys):
     # Queue remove
     rc_qrm = oc_room.main(["allocator", "queue", "remove", "[ap:PRG100]", "--db", str(db_path), "--json"], env=mgr_env)
     assert rc_qrm == 0 and json.loads(capsys.readouterr().out)["data"]["removed"] == 1
+
+
+_RESOLVE_CLEARED_FIELDS = (
+    "passed_to", "native_id", "generation", "claim_pid", "claim_start", "claim_boot",
+    "rang_on", "marked_at", "refused_at", "refused_why", "replied_at", "reply_error",
+)
+
+
+def _seed_resolve_message(db_path, *, state="not known", engine="opencode", sealed=False):
+    """A real stored uncertain attempt, with every field the core resend must clear populated."""
+    with Store.open(db_path, create=False) as store:
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO sessions "
+                "(id, engine, role, program, generation, row, holds_seat, covered_seq, close_on_done) "
+                "VALUES ('resolve_target', ?, 'worker', '[ap:PRG100]', 1, ?, 0, 0, 0)",
+                (engine, "RESEARCH.explain" if engine == "claude" else None),
+            )
+            if sealed:
+                tx.execute("UPDATE programs SET lifecycle = 'sealed' WHERE id = '[ap:PRG100]'")
+            facts = {
+                "key": "resolve-attempt", "kind": "ask", "sender": "ses_worker_1",
+                "to": "program:[ap:PRG100]", "body": "An uncertain message.", "wake": "now",
+                "delivery": "steer", "created_at": 100.0, "state": state, "claims": 3,
+                "passed_to": "resolve_target", "native_id": "native-1", "generation": 1,
+                "claim_pid": 123, "claim_start": 456, "claim_boot": "private-boot",
+                "rang_on": "time", "marked_at": 101.0, "refused_at": 102.0,
+                "refused_why": "Earlier refusal", "replied_at": 103.0, "reply_error": "Lost reply",
+            }
+            columns = ", ".join(f'"{key}"' for key in facts)
+            params = ", ".join("?" for _ in facts)
+            mid = tx.execute(
+                f"INSERT INTO messages ({columns}) VALUES ({params})", tuple(facts.values())
+            ).lastrowid
+        return mid, dict(store.read("SELECT * FROM messages WHERE id = ?", (mid,))[0])
+
+
+@pytest.mark.parametrize("caller", ["ses_worker_1", "ses_mgr_1"])
+@pytest.mark.parametrize("option", [False, True])
+def test_mail_resolve_drop_as_sender_or_primary(tmp_path, capsys, caller, option):
+    db_path = _make_store(tmp_path, name="engine.sqlite3")
+    mid, _ = _seed_resolve_message(db_path)
+    action = ["--action", "drop"] if option else ["drop"]
+    assert oc_room.main(
+        ["mail", "resolve", f"M-{mid}", *action, "--db", str(db_path), "--json"],
+        env={"OPENCODE_SESSION_ID": caller},
+    ) == 0
+    answer = json.loads(capsys.readouterr().out)
+    assert answer["ok"] is True and answer["error"] is None
+    assert answer["data"] == {
+        "mail_id": f"M-{mid}", "id": mid, "action": "drop",
+        "state": "returned", "returned_why": "dropped",
+    }
+    with Store.open(db_path, create=False) as store:
+        row = dict(store.read("SELECT * FROM messages WHERE id = ?", (mid,))[0])
+    assert row["state"] == "returned" and row["returned_why"] == "dropped"
+    assert row["claims"] == 3
+
+
+@pytest.mark.parametrize("option", [False, True])
+@pytest.mark.parametrize("sealed", [False, True])
+def test_mail_resolve_resend_clears_attempt_preserves_claims(tmp_path, capsys, option, sealed):
+    db_path = _make_store(tmp_path, name="engine.sqlite3")
+    mid, _ = _seed_resolve_message(db_path, sealed=sealed)
+    action = ["--action", "resend"] if option else ["resend"]
+    assert oc_room.main(
+        ["mail", "resolve", f"M-{mid}", *action, "--db", str(db_path), "--json"],
+        env={"OPENCODE_SESSION_ID": "ses_worker_1"},
+    ) == 0
+    answer = json.loads(capsys.readouterr().out)
+    expected_state, why = ("returned", "sealed") if sealed else ("waiting", None)
+    assert answer["ok"] is True and answer["error"] is None
+    assert answer["data"] == {
+        "mail_id": f"M-{mid}", "id": mid, "action": "resend",
+        "state": expected_state, "returned_why": why,
+    }
+    with Store.open(db_path, create=False) as store:
+        row = dict(store.read("SELECT * FROM messages WHERE id = ?", (mid,))[0])
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 1
+    assert row["state"] == expected_state and row["returned_why"] == why
+    assert row["claims"] == 3 and row["body"] == "An uncertain message."
+    assert all(row[field] is None for field in _RESOLVE_CLEARED_FIELDS)
+
+
+@pytest.mark.parametrize(
+    "case, code",
+    [
+        ("outsider", "no_authority"), ("waiting", "invalid_state"),
+        ("missing", "not_found"), ("anonymous", "no_identity"),
+    ],
+)
+@pytest.mark.parametrize("as_json", [False, True])
+def test_mail_resolve_core_refusals_leave_row_untouched(tmp_path, capsys, case, code, as_json):
+    db_path = _make_store(tmp_path, name="engine.sqlite3")
+    mid, before = _seed_resolve_message(db_path, state="waiting" if case == "waiting" else "not known")
+    env = {} if case == "anonymous" else {
+        "OPENCODE_SESSION_ID": "ses_alloc_1" if case == "outsider" else "ses_worker_1"
+    }
+    target = "M-99999" if case == "missing" else f"M-{mid}"
+    argv = ["mail", "resolve", target, "resend", "--db", str(db_path)]
+    assert oc_room.main([*argv, *(["--json"] if as_json else [])], env=env) != 0
+    output = capsys.readouterr()
+    if as_json:
+        answer = json.loads(output.out)
+        assert answer["ok"] is False and answer["error"]["code"] == code
+    else:
+        assert output.out.startswith(f"{code}: ")
+    with Store.open(db_path, create=False) as store:
+        assert dict(store.read("SELECT * FROM messages WHERE id = ?", (mid,))[0]) == before
+
+
+@pytest.mark.parametrize(
+    "engine, code",
+    [("antigravity", "generation_held_neon_not_known"), ("claude", "generation_held_to_subscription_room")],
+)
+@pytest.mark.parametrize("action", ["drop", "resend"])
+def test_mail_resolve_keeps_real_generation_gates(tmp_path, capsys, engine, code, action):
+    db_path = _make_store(tmp_path, name="engine.sqlite3")
+    mid, before = _seed_resolve_message(db_path, engine=engine)
+    argv = ["mail", "resolve", f"M-{mid}", action, "--db", str(db_path), "--json"]
+    env = {"OPENCODE_SESSION_ID": "ses_worker_1"}
+    assert oc_room.main(argv, env=env) != 0
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == code
+    with Store.open(db_path, create=False) as store:
+        assert dict(store.read("SELECT * FROM messages WHERE id = ?", (mid,))[0]) == before
+        # Model a completed resume: the core compares generations, not elapsed time or delivery history.
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET generation = 2 WHERE id = 'resolve_target'")
+    assert oc_room.main(argv, env=env) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["state"] == (
+        "returned" if action == "drop" else "waiting"
+    )
+
+
+@pytest.mark.parametrize(
+    "operands",
+    [
+        ["resolve"], ["resolve", "M-1"], ["resolve", "--action", "drop"],
+        ["resolve", "M-1", "bad"], ["resolve", "M-1", "--action", "bad"],
+        ["resolve", "M-1", "drop", "--action", "resend"],
+        ["resolve", "M-1", "drop", "extra"], ["resolve", "M-0", "drop"],
+        ["pending", "M-1"], ["asks", "extra"], ["M-1", "extra"],
+        ["pending", "--action", "drop"], ["--key", "resolve-attempt", "--action", "drop"],
+        ["resolve", "M-1", "drop", "--as", "primary"],
+    ],
+)
+def test_mail_resolve_grammar_refuses_without_mutation(tmp_path, capsys, operands):
+    db_path = _make_store(tmp_path, name="engine.sqlite3")
+    mid, before = _seed_resolve_message(db_path)
+    assert oc_room.main(
+        ["mail", *operands, "--db", str(db_path), "--json"],
+        env={"OPENCODE_SESSION_ID": "ses_worker_1"},
+    ) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "invalid_argument"
+    with Store.open(db_path, create=False) as store:
+        assert dict(store.read("SELECT * FROM messages WHERE id = ?", (mid,))[0]) == before
+
+
+def test_mail_resolve_public_answer_text_and_existing_reads(tmp_path, capsys):
+    db_path = _make_store(tmp_path, name="engine.sqlite3")
+    mid, _ = _seed_resolve_message(db_path)
+    env = {"OPENCODE_SESSION_ID": "ses_worker_1"}
+    with Store.open(db_path, create=False) as store:
+        room = Room.over(store, clock=lambda: 1234.0)
+        answer = oc_room.resolve_mail(room, f"M-{mid}", "resend", env=env)
+        assert answer == room._answer(data={
+            "mail_id": f"M-{mid}", "id": mid, "action": "resend",
+            "state": "waiting", "returned_why": None,
+        })
+        with pytest.raises(StateRefused) as refused:
+            oc_room.resolve_mail(room, mid, "bad", env=env)
+        assert refused.value.code == "invalid_argument"
+
+    for operands in (["pending"], ["asks"], [f"M-{mid}"], ["--key", "resolve-attempt"]):
+        assert oc_room.main(["mail", *operands, "--db", str(db_path), "--json"], env=env) == 0
+        result = json.loads(capsys.readouterr().out)
+        rows = result.get("items") if result.get("items") is not None else [result["data"]]
+        assert len(rows) == 1 and rows[0]["id"] == mid and rows[0]["state"] == "waiting"
+
+    with Store.open(db_path, create=False) as store:
+        with store.write("state") as tx:
+            tx.execute("UPDATE messages SET state = 'not known' WHERE id = ?", (mid,))
+    assert oc_room.main(
+        ["mail", "resolve", f"M-{mid}", "drop", "--db", str(db_path)], env=env
+    ) == 0
+    assert capsys.readouterr().out.strip() == f"M-{mid} · drop · returned · returned why dropped"

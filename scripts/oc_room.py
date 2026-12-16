@@ -149,6 +149,9 @@ def parser():
     # Mail verbs
     p_mail = verbs.add_parser("mail", parents=[common])
     p_mail.add_argument("sub", nargs="?")
+    p_mail.add_argument("target", nargs="?")
+    p_mail.add_argument("resolve_action", nargs="?", choices=("drop", "resend"))
+    p_mail.add_argument("--action", choices=("drop", "resend"))
     p_mail.add_argument("--key")
     p_mail.add_argument("--to")
     p_mail.add_argument("--state")
@@ -460,6 +463,8 @@ def _load_admission_catalog():
 def _command_verb(args) -> bool:
     """Whether this CLI invocation needs a writable Store.open(..., create=False)."""
     verb = getattr(args, "verb", None)
+    if verb == "mail":
+        return getattr(args, "sub", None) == "resolve"
     if verb in ("program-meta", "close", "pause", "unpause", "seal", "reopen", "send", "withdraw", "answer"):
         return True
     if verb == "seat":
@@ -801,6 +806,32 @@ def _mail_withdraw(room: Room, a: dict, *, env=None) -> dict:
     with room.store.write("state") as tx:
         changed = state_messages.withdraw_waiting(tx, id=mid, env=env)
     return room._answer(data={"id": mid, "mail_id": f"M-{mid}", "withdrawn": changed})
+
+
+# @beacon[
+#   id=oc-room@resolve_mail,
+#   slice_labels=opc-room-api,opc-mail,
+#   kind=ast,
+#   comment=Public mail resolution producer for room mail resolve and steer --resend: invokes the sole core resolve_not_known writer once inside Store.write("state"), preserving I-3 authority, F1 X15 and Neon generation holds and returning the canonical Room answer.,
+# ]
+def resolve_mail(room: Room, target: int | str, action: str, *, env=None) -> dict:
+    """Resolve one not known message through the core owner and return its Room answer."""
+    from engine.state import messages as state_messages
+
+    mid = _parse_mail_id(target)
+    with room.store.write("state") as tx:
+        res = state_messages.resolve_not_known(tx, id=mid, action=action, env=env)
+    return room._answer(data={"mail_id": f"M-{mid}", **res})
+
+
+def _mail_resolve(room: Room, a: dict, *, env=None) -> dict:
+    """Validate the resolve operands; all state and authority rules belong to the core."""
+    positional, option = a.get("resolve_action"), a.get("action")
+    if not a.get("target") or not (positional or option):
+        raise ValueError("expected mail resolve M-<n> drop|resend or M-<n> --action drop|resend")
+    if positional is not None and option is not None and positional != option:
+        raise ValueError("positional action and --action contradict each other")
+    return resolve_mail(room, a["target"], positional or option, env=env)
 
 
 def _append_answer_display(record_ap: str, msg: dict, body: str, *, wf_factory=None) -> dict:
@@ -1771,6 +1802,10 @@ def dispatch(room: Room, args, *, env=None, wf_factory=None) -> dict:
     if verb == "reopen":
         return _reopen_program(room, a, env=env)
     if verb == "mail":
+        if a.get("sub") == "resolve":
+            return _mail_resolve(room, a, env=env)
+        if any(a.get(key) is not None for key in ("target", "resolve_action", "action")):
+            raise ValueError("extra operands and --action are only valid with mail resolve")
         return _mail_read(room, a, page)
     if verb == "send":
         return _mail_send(room, a, env=env)
@@ -2149,7 +2184,12 @@ def present(answer: dict, verb: str) -> str:
             f" · as of {at}"
         )
     elif verb in _MAIL_VERBS:
-        if answer.get("items") is not None:
+        if data.get("action") in ("drop", "resend"):
+            lines.append(
+                f"{data['mail_id']} · {data['action']} · {data['state']}"
+                f" · returned why {data['returned_why'] or 'none'}"
+            )
+        elif answer.get("items") is not None:
             for row in answer["items"]:
                 lines.append(_format_mail_row(row))
             if not answer["items"]:
