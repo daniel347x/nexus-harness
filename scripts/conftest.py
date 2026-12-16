@@ -26,14 +26,13 @@ import pytest
 #   id=oc-conftest@_no_live_neon_quota,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Autouse Neon quota guard: eagerly imports oc_usage_neon, redirects NATIVE_STATE into per-test tmp_path, and replaces _native_command with a RuntimeError so offline tests never spend the live hourly native quota read.,
+#   comment=Autouse Neon quota guard: eagerly imports oc_usage_neon and replaces _native_command with a RuntimeError so offline tests never invoke the live host quota_read verb.,
 # ]
 @pytest.fixture(autouse=True)
-def _no_live_neon_quota(tmp_path, monkeypatch):
-    """Offline tests never consume Dan's one hourly native quota read or its real attempt state."""
+def _no_live_neon_quota(monkeypatch):
+    """Offline tests never invoke the live host antigravity quota_read verb."""
     import oc_usage_neon
-    monkeypatch.setattr(oc_usage_neon, "NATIVE_STATE", tmp_path / "neon-native-quota.json")
-    def offline():
+    def offline(*args, **kwargs):
         raise RuntimeError("Native quota is offline in tests")
     monkeypatch.setattr(oc_usage_neon, "_native_command", offline)
 
@@ -499,19 +498,3 @@ def _private_base_warm_dir(tmp_path, monkeypatch):
     """No test reads or writes the live base-warmth folder (oc_base_warm.state_root): wait and fork claims are
     private per test unless the test names its own root."""
     monkeypatch.setenv("OC_BASE_WARM_DIR", str(tmp_path / "base-warm"))
-
-
-# @beacon[
-#   id=oc-conftest@_no_live_meter_wake,
-#   slice_labels=opc-stores,
-#   kind=ast,
-#   comment=Autouse meter-wake spawn guard: eagerly imports oc_usage_wake, redirects WAKE_DIR to tmp_path/meter-wake, and replaces _SPAWN with a no-op so stale meter readings never start detached wake children.,
-# ]
-@pytest.fixture(autouse=True)
-def _no_live_meter_wake(tmp_path, monkeypatch):
-    """A stale meter's reading starts a detached wake (a model call through the live OpenCode, a systemd unit, a
-    native Claude renewal). Tests keep its claims private and its default detached start inert; a test of the
-    wake itself injects its own spawn or runs the hook directly."""
-    import oc_usage_wake
-    monkeypatch.setattr(oc_usage_wake, "WAKE_DIR", tmp_path / "meter-wake")
-    monkeypatch.setattr(oc_usage_wake, "_SPAWN", lambda *args, **kwargs: None)

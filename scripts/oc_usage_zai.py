@@ -1,4 +1,4 @@
-"""Z.AI GLM Coding Plan quota adapter for ``oc.sh usage`` (contract [ap:LCTHYT] §3)."""
+"""Z.AI GLM Coding Plan quota adapter for ``oc.sh usage``, read directly at the act."""
 from __future__ import annotations
 
 import math
@@ -11,6 +11,8 @@ USER_AGENT = "NEXUS-Harness-Usage/1.0 (opencode-companion; read-only quota)"
 
 
 def _number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
         return number if math.isfinite(number) else None
@@ -55,7 +57,7 @@ def _window(raw: dict, index: int) -> dict:
             "unit": unit,
             "number": number,
             "window_id": identifier,
-            "first_use_reset_absent": reset_ms is None and kind == "rolling_5h",
+            "reset_absent": reset_ms is None and kind == "rolling_5h",
         },
     }
 
@@ -65,7 +67,7 @@ def parse_zai(body: Any) -> dict:
     if not isinstance(body, dict):
         raise api.ProviderError("z.ai usage endpoint returned no object")
     if body.get("code") != 200 or body.get("success") is not True:
-        code = body.get("code") if isinstance(body.get("code"), int) else "unknown"
+        code = body.get("code") if type(body.get("code")) is int else "unknown"
         raise api.ProviderError(f"z.ai usage endpoint returned business code {code}")
     data = body.get("data")
     if not isinstance(data, dict) or not isinstance(data.get("limits"), list):
@@ -77,8 +79,8 @@ def parse_zai(body: Any) -> dict:
         row = _window(raw, index)
         detail = row.pop("_detail")
         details.append({key: detail[key] for key in ("type", "unit", "number", "window_id")})
-        if detail["first_use_reset_absent"]:
-            notes.append("five-hour nextResetTime is absent before first use")
+        if detail["reset_absent"]:
+            notes.append("five-hour nextResetTime is absent before first consumption")
         if detail["type"] == "TIME_LIMIT":
             mcp = {key: row[key] for key in ("used", "limit", "remaining", "resets_at")}
         windows.append(row)
@@ -95,33 +97,24 @@ def parse_zai(body: Any) -> dict:
 
 
 def render_zai(reading: dict) -> list[str]:
-    """Z.AI's human block, with exact counts, a truthful first-use reset unknown, and the pool's pace."""
-    from oc_usage import when
+    """Z.AI's live block with exact counts and honest reset absence."""
     level = (reading.get("provider_data") or {}).get("level")
     title = f"🔷 z.ai GLM Coding Plan ({level or 'plan unknown'})" + api.account_suffix(reading, include_plan=False)
-    if not reading.get("ok") and not reading.get("stale"):
-        lines = [f"{title}: unavailable: {reading.get('error')}"]
-        if reading.get("retry_at"):
-            lines.append(f"   provider retry after {when(reading['retry_at'])}")
-        return lines
-    if reading.get("stale"):
-        title += "  ⚠️ STALE — historical reading, NOT current quota"
-    lines = [title + api.peak_note(reading), *api.source_lines(reading)]
+    if not reading.get("ok"):
+        return [f"{title}: {reading.get('status') or 'not_known'}: {reading.get('error')}"]
+    lines = [title, *api.source_lines(reading)]
     account = reading.get("account") or {}
-    lines.append(f"   account: {account.get('label') or 'main'} — {account.get('binding') or 'binding unknown'}")
+    lines.append(f"   account: {api.account_label(account)} — {account.get('binding') or 'binding unknown'}")
     for window in reading.get("windows") or []:
         measure = window.get("unit") or "units"
         used, remaining = api.fmt_count(window.get("used")), api.fmt_count(window.get("remaining"))
         reset = window.get("resets_at")
         if reset:
-            reset_text = ("recorded reset " if reading.get("stale") else "resets ") + when(reset)
+            reset_text = "resets " + api.when(reset)
         else:
             reset_text = "reset not reported yet" if window.get("kind") == "rolling_5h" else "reset not reported"
         lines.append(f"   {window.get('label') or 'window':<16}{used} / {api.fmt_count(window.get('limit'))} {measure} used "
                      f"({api.fmt_percent(window.get('percent_used'))}) · {remaining} left · {reset_text}")
-        pace = api.pace_line(window)
-        if pace:
-            lines.append(f"      {pace}")
     return lines
 
 
@@ -129,7 +122,7 @@ def render_zai(reading: dict) -> list[str]:
 #   id=oc-usage-zai@zai_usage,
 #   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Read the Z.AI Coding Plan quota/limit monitor with an active or credential_id-selected OpenCode raw key (no Bearer) and English locale; emit locked 5h/weekly credit windows, exact percentages and honest reset absence with identity-matched stale/rate-limited state.,
+#   comment=Direct stateless read of the Z.AI Coding Plan quota/limit monitor with an active or credential_id-selected OpenCode raw key (no Bearer) and English locale; emits exact credit windows and honest reset absence with zero cache or backoff.,
 # ]
 def zai_usage(**kwargs: Any) -> dict:
     return api.read_provider("zai", **kwargs)
@@ -143,5 +136,4 @@ api.register_provider({
     "parse": parse_zai,
     "render": render_zai,
     "source": "api/monitor/usage/quota/limit · OpenCode saved credential",
-    "cache": "zai-usage",
 })

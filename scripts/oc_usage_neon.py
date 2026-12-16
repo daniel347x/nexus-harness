@@ -1,47 +1,24 @@
-"""Neon account observations on the subscription-reader seam.
+"""Stateless Neon quota meter over Unit 3's host ``antigravity(operation='quota_read')``.
 
-One durable hourly owner invokes the official current-login quota command. Its
-observations retain public attribution and original clocks, never credentials.
-Pooled host-DB/transcript history and meter wake machinery are retired (U6-P11):
-account=="host" returns honest not known; read a named account's live quota_read.
-Direct script execution shares this provider's module identity with later imports.
+Every read queries the host's live ``quota_read`` verb at the act (parsed strictly by
+``parse_native_quota``) or returns explicit ``not_known`` / ``validation_required``
+naming the error. Holds zero local state files, zero hourly-slot caches, zero
+projected signed-out states, and zero manual calibration or pooled history.
 """
 from __future__ import annotations
 
 import argparse
-import copy
 from datetime import datetime, timezone
 import hashlib
 import json
 import math
-from pathlib import Path
 import time
+from typing import Any, Callable
 
 import oc_usage_api as api
-import model_catalog
 
 SOURCE = "native agy usage · live host quota_read"
-# Provisional Ultra $200 calibration, not a provider allowance: [ap:XFNFQR], [ap:5SXHJJ].
-WINDOWS = (("5h", "rolling_5h", 18000, 330.0), ("weekly", "weekly", 604800, 1139.0))
-PRICES = (3.0, 0.15, 15.0)  # USD per million fresh input, cache read, output (thinking included).
-CALIBRATION_FILE = "neon-manual-calibration.json"
-MANUAL_STALE_AFTER = 15 * 60
-MAX_FUTURE_SKEW = 300  # seconds; covers posture's preamble before neon_usage(now=now)
-NATIVE_INTERVAL = 3600
-MIN_WAKE_INTERVAL = 240  # 4 minutes: anti-storm floor for explicit --wake (center of 3-5 min approval)
-NATIVE_STATE = api.STATE_DIR / "neon-native-quota.json"
-NOTES = [
-    "Estimate, not Google's quota meter: Ultra $200 provisional API-value allowances are $330 per 5 hours "
-    "and $1,139 weekly; fresh / cache read / output prices are $3 / $0.15 / $15 per million tokens.",
-    "First-use anchors are reconstructed from our own retained completed calls; reset times are assumed.",
-    "Account identity is unknown. Use outside our host is not counted, so this can read low. Manual account "
-    "switches pool both accounts in these records, so this can read high. Dan switches accounts by hand.",
-    "Completed and errored native model invocations on known Neon models at or before this reading's clock "
-    "count; an in-flight call, an unfinished trailing line, or a call stamped slightly after the clock is pending.",
-    "Native compaction records are not planner invocations and are excluded; their quota debit is not calibrated.",
-]
-
-
+WINDOWS = (("5h", "rolling_5h", 18000), ("weekly", "weekly", 604800))
 ERROR_INFO_TYPES = frozenset({"type.googleapis.com/google.rpc.ErrorInfo", "google.rpc.ErrorInfo"})
 
 
@@ -100,23 +77,19 @@ def _login_account_parts(info: dict | None) -> tuple[str | None, str | None, str
     return ident, bare, f"neon:{bare}"
 
 
-def _enrolled_identity_for_label(label: str) -> str | None:
-    """Resolve an enrolled Neon label's current 16-hex identity from the private subscription registry."""
-    bare = label.strip().removeprefix("neon:")
-    if not bare or bare in ("unknown", "host", "unattributed"):
-        return None
-    try:
-        import oc_subscriptions as subs
-        rows, _ = subs._validate_file(subs.registry_path())
-    except Exception:  # noqa: BLE001 — unreadable registry never matches an identity
-        return None
-    for row in rows:
-        if row.provider == "neon" and row.enabled and row.label == bare and row.credentials:
-            return identity_hash((row.credentials[0] or {}).get("id"))
+def _moment(value: Any) -> float | None:
+    if type(value) in (int, float) and math.isfinite(value):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            date = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            return date.timestamp() if date.tzinfo is not None else None
+        except (ValueError, OverflowError, OSError):
+            pass
     return None
 
 
-def _decode_error_info_value(value) -> dict | None:
+def _decode_error_info_value(value: Any) -> dict | None:
     """Extract typed google.rpc.ErrorInfo(reason='VALIDATION_REQUIRED') by JSON keys only, never prose."""
     if isinstance(value, list):
         for item in value:
@@ -150,14 +123,10 @@ def _decode_error_info_value(value) -> dict | None:
     return None
 
 
-def decode_error_info(source, *, invocation_owned: bool = True,
+def decode_error_info(source: Any, *, invocation_owned: bool = True,
                       expected_pid: int | None = None,
                       expected_invocation_id: str | None = None) -> dict | None:
-    """Decode typed google.rpc.ErrorInfo(VALIDATION_REQUIRED) from this invocation's payload or private log.
-
-    Counts only when ``invocation_owned`` is True and any present invocation/pid stamp matches; a shared or
-    another invocation's log, or plain message text without a typed ErrorInfo object, always returns None.
-    """
+    """Decode typed google.rpc.ErrorInfo(VALIDATION_REQUIRED) from this invocation's payload."""
     if not invocation_owned or source is None:
         return None
     if isinstance(source, dict):
@@ -196,62 +165,8 @@ def decode_error_info(source, *, invocation_owned: bool = True,
     return None
 
 
-def native_state(cache_dir=api._CACHE_DEFAULT):
-    """Read saved quota observations only; account discovery never invokes the host or CLI."""
-    target = NATIVE_STATE if cache_dir is api._CACHE_DEFAULT else Path(cache_dir) / NATIVE_STATE.name
-    try:
-        value = json.loads(target.read_text())
-        if not isinstance(value, dict) or value.get("schemaVersion") != 1:
-            raise ValueError()
-        return value
-    except FileNotFoundError:
-        return {"schemaVersion": 1, "accounts": {}}
-    except (OSError, ValueError):
-        return {"schemaVersion": 1, "accounts": {}, "error": "The saved native quota state is unreadable"}
-
-
-def _native_command(*, token=None, host=None):
-    """Read active-login quota through the host verb antigravity quota_read; never run agy itself."""
-    import oc_agy
-    from claude_headless.errors import error_code, error_extra
-    try:
-        conn = host if host is not None else oc_agy.connect(wait=False)
-    except Exception:  # noqa: BLE001 — an unreachable host starts nothing
-        raise HostUnavailableError("The local host did not answer; no agy process was started") from None
-    if host is None and not oc_agy.supports_operation(conn, "quota_read"):
-        raise HostUnavailableError("The running host does not advertise antigravity quota_read; no agy process was started")
-    params = {"token": token} if token is not None else {}
-    try:
-        raw = oc_agy.call(conn, "quota_read", **params)
-    except Exception as error:  # noqa: BLE001 — classify by typed host code only, never prose
-        code = error_code(error)
-        extra = error_extra(error)
-        if code == "neon_gate_closed":
-            raise QuotaGateClosedError("Neon start gate is closed; quota read skipped") from None
-        if code == "validation_required":
-            info_source = extra.get("error_info") if isinstance(extra, dict) else None
-            owned = extra.get("invocation_owned", True) if isinstance(extra, dict) else True
-            decoded = decode_error_info(info_source, invocation_owned=owned)
-            if decoded is not None:
-                if not decoded.get("validation_url") and isinstance(extra, dict):
-                    raw_url = extra.get("validation_url")
-                    if isinstance(raw_url, str) and raw_url.strip():
-                        decoded["validation_url"] = raw_url.strip()
-                raise ValidationRequiredError(
-                    validation_url=decoded.get("validation_url"),
-                    error_info=decoded,
-                ) from None
-            raise api.ProviderError("Host reported validation_required without a typed ErrorInfo") from None
-        if getattr(error, "exit_code", None) == oc_agy.EXIT_NO_HOST or code == "unknown_method":
-            raise HostUnavailableError("The local host did not answer quota_read; no agy process was started") from None
-        raise api.ProviderError(f"Host quota_read failed ({code or type(error).__name__})") from None
-    if not isinstance(raw, dict):
-        raise api.ProviderError("Host quota_read returned a non-object payload")
-    return _quota_projection(raw)
-
-
-def _quota_projection(value):
-    """Keep quota containers and public scalar fields, never credentials, email addresses or arbitrary bodies."""
+def _quota_projection(value: Any) -> Any:
+    """Keep quota containers and public scalar fields, never credentials, email addresses, or arbitrary bodies."""
     scalar_fields = {"status", "name", "label", "title", "id", "type", "window", "plan_tier",
                      "remaining_fraction", "remaining_amount", "reset_time", "reset_in_seconds", "disabled"}
     if isinstance(value, list):
@@ -265,98 +180,8 @@ def _quota_projection(value):
             and (isinstance(item, (dict, list)) or key in scalar_fields)}
 
 
-# @beacon[
-#   id=oc-usage-neon@parse_native_quota,
-#   slice_labels=opc-neon-usage,opc-session-lifecycle,
-#   kind=ast,
-#   comment=Decode the Gemini Models quota windows (5h and weekly remaining_fraction and reset_time, strict when required for switch-open) and typed google.rpc.ErrorInfo(VALIDATION_REQUIRED) by structured fields only, never by matching message text or retaining credentials/email.,
-# ]
-def parse_native_quota(payload, observed_at, *, require_reset_time: bool = False):
-    """Decode only the native Gemini Models bucket or typed ErrorInfo; never match error prose."""
-    if isinstance(payload, dict):
-        error_info = decode_error_info(payload)
-        if error_info is not None:
-            raise ValidationRequiredError(
-                validation_url=error_info.get("validation_url"),
-                error_info=error_info,
-            )
-    command = payload.get("command") if isinstance(payload, dict) else None
-    data = command.get("data") if isinstance(command, dict) else None
-    if not isinstance(data, dict):
-        raise api.ProviderError("The native quota response has an unknown envelope")
-    groups = data.get("groups")
-    if not isinstance(groups, list):
-        raise api.ProviderError("The native quota response has no quota groups")
-    group = next((row for row in groups if isinstance(row, dict) and
-                  (row.get("name") or row.get("label") or row.get("title")) == "Gemini Models"), None)
-    if group is None:
-        raise api.ProviderError("The native quota response has no Gemini Models bucket")
-    windows = []
-    for identifier, kind, seconds, _ in WINDOWS:
-        row = next((row for row in group.get("buckets", []) if isinstance(row, dict)
-                    and row.get("window") == identifier), None)
-        if row is None:
-            raise api.ProviderError(f"The native quota response has no {identifier} Gemini window")
-        fraction = row.get("remaining_fraction")
-        if type(fraction) not in (int, float) or not math.isfinite(fraction) or not 0 <= fraction <= 1:
-            raise api.ProviderError("The native quota fraction is unknown")
-        reset = _moment(row.get("reset_time"))
-        reset = reset if reset is not None and reset > 0 else None
-        if require_reset_time and reset is None:
-            raise api.ProviderError(f"The native quota response has no {identifier} Gemini reset_time")
-        windows.append({"id": identifier, "label": identifier, "kind": kind, "seconds": seconds,
-                        "unit": "percent", "used": (1 - fraction) * 100, "limit": 100,
-                        "remaining": fraction * 100, "percent_used": (1 - fraction) * 100,
-                        "resets_at": reset, "reset_semantics": "timestamp" if reset else "unknown",
-                        "scope": "account", "model": None})
-    return {"identity": None, "observed_at": observed_at, "windows": windows,
-            "plan": data.get("plan_tier") if isinstance(data.get("plan_tier"), str) else None}
-
-
-def _record_verified_reading(state: dict, identity: str, label: str, observed: dict, observed_at: float) -> dict:
-    """Write one native_verified per-account reading, clearing any prior validation_required on that account."""
-    entry = copy.deepcopy(observed)
-    entry["identity"] = identity
-    entry["label"] = label
-    entry["attribution"] = {"kind": "native_verified", "identity": identity, "label": label}
-    entry.pop("validation_required", None)
-    state.setdefault("accounts", {})[identity] = entry
-    state.update(last_success_at=observed_at, last_observed_account=identity,
-                 last_read_status="ok", error=None)
-    return entry
-
-
-def _record_validation_required(state: dict, identity: str, label: str, observed_at: float,
-                                error: ValidationRequiredError) -> dict:
-    """Record typed per-account validation_required (with local-only validation_url), keeping prior windows/resets."""
-    accounts = state.setdefault("accounts", {})
-    existing = accounts.get(identity)
-    entry = copy.deepcopy(existing) if isinstance(existing, dict) else {
-        "identity": identity, "label": label, "observed_at": None, "windows": [], "plan": None,
-        "attribution": {"kind": "native_verified", "identity": identity, "label": label},
-    }
-    entry["identity"] = identity
-    entry["label"] = label
-    prev_vr = entry.get("validation_required") if isinstance(entry.get("validation_required"), dict) else None
-    since = prev_vr["since"] if prev_vr and isinstance(prev_vr.get("since"), (int, float)) else observed_at
-    entry["validation_required"] = {
-        "state": "validation_required",
-        "reason": "VALIDATION_REQUIRED",
-        "domain": (error.error_info or {}).get("domain"),
-        "since": since,
-        "last_seen_at": observed_at,
-        "validation_url": error.validation_url,
-    }
-    accounts[identity] = entry
-    state.update(
-        last_read_status="validation_required",
-        error=f"Google requires account verification for neon:{label} (VALIDATION_REQUIRED)",
-    )
-    return entry
-
-
-def _coerce_read_error(error: Exception) -> Exception:
-    """Translate a host-coded SeatError/HostError from an injected run callable into typed meter errors."""
+def _coerce_read_error(error: BaseException) -> BaseException:
+    """Translate a host-coded error from _native_command or an injected run callable into typed meter errors."""
     if isinstance(error, (QuotaGateClosedError, ValidationRequiredError, HostUnavailableError)):
         return error
     from claude_headless.errors import error_code, error_extra
@@ -378,739 +203,199 @@ def _coerce_read_error(error: Exception) -> Exception:
     return error
 
 
-# @beacon[
-#   id=oc-usage-neon@refresh_native_quota,
-#   slice_labels=opc-neon-usage,opc-session-lifecycle,
-#   kind=ast,
-#   comment=Reserve the hourly quota slot durably (or enforce MIN_WAKE_INTERVAL when force=True for explicit --wake), release the state lock before calling host verb antigravity quota_read (never running agy itself), attribute readings as native_verified only when login_account() matches before and after (discarding unknown or changed logins), restore prior next_read_at/last_attempt_at on neon_gate_closed skips when still matching this reservation (real spawns/failures/validations still consume the hour), push next_read_at a full hour past observed_at on forced ok wakes, and decode typed google.rpc.ErrorInfo(VALIDATION_REQUIRED) into per-account validation_required with local-only validation_url.,
-# ]
-def refresh_native_quota(*, now=None, cache_dir=api._CACHE_DEFAULT, run=None,
-                         login_account=None, host=None, force: bool = False,
-                         min_wake_interval: float = MIN_WAKE_INTERVAL):
-    """Reserve every hourly attempt durably (or explicit wake within anti-storm floor); never run agy itself."""
-    target = NATIVE_STATE if cache_dir is api._CACHE_DEFAULT else Path(cache_dir) / NATIVE_STATE.name
-    clock = time.time() if now is None else now
-    read_login = login_account or _login_account
-    with api._locked(target):
-        state = native_state(cache_dir)
-        if state.get("error") == "The saved native quota state is unreadable":
-            return state
-        if force:
-            last_attempt = state.get("last_attempt_at")
-            if (isinstance(last_attempt, (int, float))
-                    and min_wake_interval > 0
-                    and last_attempt + min_wake_interval > clock):
-                throttled = copy.deepcopy(state)
-                throttled["wake_throttled"] = True
-                throttled["wake_retry_at"] = last_attempt + min_wake_interval
-                return throttled
-        elif state.get("next_read_at", 0) > clock:
-            # A corrected decoder can recover the already-read verified projection without another invocation.
-            resp_acct = state.get("response_account") if isinstance(state.get("response_account"), dict) else None
-            if (state.get("response_observed_at", 0) > state.get("last_success_at", 0)
-                    and resp_acct and resp_acct.get("identity") and resp_acct.get("label")):
-                try:
-                    observed = parse_native_quota(state["response"], state["response_observed_at"])
-                    _record_verified_reading(state, resp_acct["identity"], resp_acct["label"],
-                                             observed, state["response_observed_at"])
-                    api._save(target, state)
-                except (KeyError, TypeError, ValueError, api.ProviderError):
-                    pass
-            return state
-        prev_next_read_at = state.get("next_read_at", 0)
-        has_prev_last_attempt = "last_attempt_at" in state
-        prev_last_attempt_at = state.get("last_attempt_at")
-        reserved_next_read_at = clock + NATIVE_INTERVAL
-        state.update(last_attempt_at=clock, next_read_at=reserved_next_read_at, error=None)
-        api._save(target, state)  # A crash or pause after this reservation still consumes the hour.
-
-    # Release the state lock before invoking the host verb so drain/open never deadlock on a paused read.
-    before_id, before_label, _ = _login_account_parts(read_login())
-    outcome = None
-    raw_projected = None
-    observed_at = None
-    after_id = after_label = None
-    after_read = False
+def _native_command(*, token=None, host=None):
+    """Read active-login quota through the host verb antigravity quota_read; never run agy itself."""
+    import oc_agy
+    from claude_headless.errors import error_code
     try:
-        if run is not None:
-            raw_payload = run()
-        elif host is not None:
-            raw_payload = _native_command(host=host)
-        else:
-            raw_payload = _native_command()
-        observed_at = time.time() if now is None else now
-        if isinstance(raw_payload, dict):
-            err_info = decode_error_info(raw_payload)
-            if err_info is not None:
-                raise ValidationRequiredError(validation_url=err_info.get("validation_url"), error_info=err_info)
-        raw_projected = _quota_projection(raw_payload)
-        after_id, after_label, _ = _login_account_parts(read_login())
-        after_read = True
-        if before_id is None or after_id is None:
-            outcome = ("discarded", "Native quota reading discarded: login account was unknown before or after the read")
-        elif before_id != after_id:
-            outcome = ("discarded", "Native quota reading discarded: login account changed across the read")
-        else:
-            observed = parse_native_quota(raw_projected, observed_at)
-            outcome = ("ok", (after_id, after_label, observed))
-    except Exception as raw_error:
-        observed_at = time.time() if now is None else now
-        if not after_read:
-            after_id, after_label, _ = _login_account_parts(read_login())
-        error = _coerce_read_error(raw_error)
-        if isinstance(error, QuotaGateClosedError):
-            outcome = ("skipped", "neon_gate_closed")
-        elif isinstance(error, ValidationRequiredError):
-            if before_id is not None and before_id == after_id:
-                outcome = ("validation_required", (after_id, after_label, error))
-            else:
-                outcome = ("failed", "Native quota read failed (validation_required with unverified login); previous observations are retained")
-        elif isinstance(error, HostUnavailableError):
-            outcome = ("failed", f"Native quota read failed ({type(error).__name__}): {error}; previous observations are retained")
-        else:
-            outcome = ("failed", f"Native quota read failed ({type(error).__name__}); previous observations are retained")
-
-    with api._locked(target):
-        state = native_state(cache_dir)
-        if state.get("error") == "The saved native quota state is unreadable":
-            return state
-        kind, payload = outcome
-        if kind == "ok":
-            ident, label, observed = payload
-            state.update(response=raw_projected, response_observed_at=observed_at,
-                         response_account={"identity": ident, "label": label})
-            if force:
-                state["next_read_at"] = max(state.get("next_read_at", 0), observed_at + NATIVE_INTERVAL)
-            _record_verified_reading(state, ident, label, observed, observed_at)
-        elif kind == "skipped":
-            if payload == "neon_gate_closed":
-                if state.get("next_read_at") == reserved_next_read_at:
-                    state["next_read_at"] = prev_next_read_at
-                if state.get("last_attempt_at") == clock:
-                    if has_prev_last_attempt:
-                        state["last_attempt_at"] = prev_last_attempt_at
-                    else:
-                        state.pop("last_attempt_at", None)
-            state.update(last_read_status="skipped", last_skipped_at=observed_at, last_skip_reason=payload)
-            if state.get("last_success_at", 0) <= clock:
-                state["error"] = None
-        elif kind == "validation_required":
-            ident, label, err = payload
-            _record_validation_required(state, ident, label, observed_at, err)
-        elif kind == "discarded":
-            state.pop("response", None)
-            state.pop("response_observed_at", None)
-            state.pop("response_account", None)
-            state.update(last_read_status="discarded", error=payload)
-        else:
-            if before_id is not None and before_id == after_id and raw_projected is not None:
-                state.update(response=raw_projected, response_observed_at=observed_at,
-                             response_account={"identity": after_id, "label": after_label})
-            state.update(last_read_status="failed", error=payload)
-        api._save(target, state)
-        return state
-
-
-# @beacon[
-#   id=oc-usage-neon@save_for_drain,
-#   slice_labels=opc-neon-usage,opc-session-lifecycle,
-#   kind=ast,
-#   comment=H2.4-acct drain touch point: snapshot and stamp the outgoing Neon account's last saved reading and reset times in local meter state as the switch quiesce begins, without invoking agy or quota_read.,
-# ]
-def save_for_drain(*, now=None, cache_dir=api._CACHE_DEFAULT, login_account=None) -> dict:
-    """Save the outgoing account's last quota reading metadata when drain begins; never starts agy."""
-    target = NATIVE_STATE if cache_dir is api._CACHE_DEFAULT else Path(cache_dir) / NATIVE_STATE.name
-    clock = time.time() if now is None else now
-    identity, label, ref = _login_account_parts((login_account or _login_account)())
-    with api._locked(target):
-        state = native_state(cache_dir)
-        if state.get("error") == "The saved native quota state is unreadable":
-            return {"ok": False, "saved": False, "identity": identity, "label": ref,
-                    "observed_at": None, "resets_at": {}, "at": clock, "error": state["error"]}
-        entry = (state.get("accounts") or {}).get(identity) if identity else None
-        has_reading = isinstance(entry, dict) and bool(entry.get("windows"))
-        if isinstance(entry, dict) and identity and label:
-            entry["identity"] = identity
-            entry["label"] = label
-            entry["saved_at_drain"] = clock
-        state["last_drain_save"] = {
-            "at": clock,
-            "identity": identity,
-            "label": label,
-            "had_reading": has_reading,
-            "observed_at": entry.get("observed_at") if isinstance(entry, dict) else None,
-        }
-        api._save(target, state)
-    resets = {w["id"]: w.get("resets_at") for w in (entry or {}).get("windows") or []
-              if isinstance(w, dict) and w.get("id")}
-    return {"ok": True, "saved": has_reading, "identity": identity, "label": ref,
-            "observed_at": entry.get("observed_at") if isinstance(entry, dict) else None,
-            "resets_at": resets, "at": clock}
-
-
-# @beacon[
-#   id=oc-usage-neon@first_read_for_open,
-#   slice_labels=opc-neon-usage,opc-session-lifecycle,
-#   kind=ast,
-#   comment=H2.4-acct neon_gate open touch point: run one fresh quota_read outside the hourly cadence using the open's one-use token, require exit 0 with Gemini Models 5h and weekly remaining_fraction and reset_time attributed to the expected account identity (never a cached reading), and return typed validation_required (carrying local validation_url) or quota_unread on refusal.,
-# ]
-def first_read_for_open(*, expected_account, token=None, now=None, cache_dir=api._CACHE_DEFAULT,
-                        run=None, login_account=None, host=None) -> dict:
-    """Run one fresh, uncached verification read on the new login for neon_gate open."""
-    target = NATIVE_STATE if cache_dir is api._CACHE_DEFAULT else Path(cache_dir) / NATIVE_STATE.name
-    clock = time.time() if now is None else now
-    read_login = login_account or _login_account
-    if isinstance(expected_account, dict):
-        expected_id, expected_label, expected_ref = _login_account_parts(expected_account)
-    elif isinstance(expected_account, str) and expected_account.strip():
-        expected_label = expected_account.strip().removeprefix("neon:")
-        expected_ref = f"neon:{expected_label}"
-        expected_id = _enrolled_identity_for_label(expected_label)
-    else:
-        expected_id, expected_label, expected_ref = None, None, "neon:unknown"
-    if expected_id is None:
-        return {"ok": False, "code": "account_not_expected", "identity": None, "label": expected_ref,
-                "reason": f"expected Neon account {expected_ref} has no enrolled identity"}
-
-    before_id, before_label, before_ref = _login_account_parts(read_login())
-    if before_id != expected_id:
-        return {"ok": False, "code": "account_not_expected", "identity": before_id, "label": before_ref,
-                "reason": f"signed-in Neon account {before_ref} does not match expected {expected_ref}"}
-
-    after_id, after_label, after_ref = None, None, "neon:unknown"
-    after_read = False
+        conn = host if host is not None else oc_agy.connect(wait=False)
+    except Exception:  # noqa: BLE001 - an unreachable host starts nothing
+        raise HostUnavailableError("The local host did not answer; no agy process was started") from None
+    if host is None and not oc_agy.supports_operation(conn, "quota_read"):
+        raise HostUnavailableError("The running host does not advertise antigravity quota_read; no agy process was started")
+    params = {"token": token} if token is not None else {}
     try:
-        if run is not None:
-            raw_payload = run()
-        elif token is not None or host is not None:
-            raw_payload = _native_command(token=token, host=host)
-        else:
-            raw_payload = _native_command()
-        observed_at = time.time() if now is None else now
-        if isinstance(raw_payload, dict):
-            err_info = decode_error_info(raw_payload)
-            if err_info is not None:
-                raise ValidationRequiredError(validation_url=err_info.get("validation_url"), error_info=err_info)
-        raw_projected = _quota_projection(raw_payload)
-        after_id, after_label, after_ref = _login_account_parts(read_login())
-        after_read = True
-        if after_id != expected_id or before_id != after_id:
-            return {"ok": False, "code": "quota_unread", "identity": after_id, "label": after_ref,
-                    "reason": "login account changed or became unknown during the switch verification read"}
-        observed = parse_native_quota(raw_projected, observed_at, require_reset_time=True)
-    except Exception as raw_error:
-        observed_at = time.time() if now is None else now
-        if not after_read:
-            after_id, after_label, after_ref = _login_account_parts(read_login())
-        error = _coerce_read_error(raw_error)
-        if isinstance(error, QuotaGateClosedError):
-            return {"ok": False, "code": "neon_gate_closed", "identity": after_id, "label": after_ref,
-                    "reason": "quota_read refused: Neon start gate is closed or open token is invalid/consumed"}
-        if isinstance(error, ValidationRequiredError):
-            if before_id == expected_id and after_id == expected_id:
-                with api._locked(target):
-                    state = native_state(cache_dir)
-                    if state.get("error") != "The saved native quota state is unreadable":
-                        _record_validation_required(state, expected_id, after_label or expected_label, observed_at, error)
-                        api._save(target, state)
-                step = (f"open {error.validation_url} and complete Google's verification, then retry neon_gate open"
-                        if error.validation_url else
-                        "complete Google's account verification, then retry neon_gate open")
-                return {
-                    "ok": False,
-                    "code": "validation_required",
-                    "identity": expected_id,
-                    "label": after_ref,
-                    "validation_url": error.validation_url,
-                    "error_info": error.error_info,
-                    "reason": f"Google requires account verification (VALIDATION_REQUIRED): {step}",
-                }
-            return {"ok": False, "code": "quota_unread", "identity": after_id, "label": after_ref,
-                    "reason": "login account changed during validation_required refusal"}
-        with api._locked(target):
-            state = native_state(cache_dir)
-            if state.get("error") != "The saved native quota state is unreadable":
-                state.update(last_read_status="failed",
-                             error=f"Native quota read failed ({type(error).__name__}); previous observations are retained")
-                api._save(target, state)
-        return {"ok": False, "code": "quota_unread", "identity": after_id, "label": after_ref,
-                "reason": f"fresh quota read did not succeed ({api._safe_error(error)})"}
-
-    with api._locked(target):
-        state = native_state(cache_dir)
-        if state.get("error") == "The saved native quota state is unreadable":
-            return {"ok": False, "code": "quota_unread", "identity": expected_id, "label": after_ref,
-                    "reason": state["error"]}
-        state.update(last_attempt_at=clock, next_read_at=clock + NATIVE_INTERVAL,
-                     response=raw_projected, response_observed_at=observed_at,
-                     response_account={"identity": expected_id, "label": after_label})
-        entry = _record_verified_reading(state, expected_id, after_label, observed, observed_at)
-        api._save(target, state)
-    return {
-        "ok": True,
-        "code": None,
-        "identity": expected_id,
-        "label": after_ref,
-        "observed_at": observed_at,
-        "windows": entry["windows"],
-        "attribution": entry["attribution"],
-    }
-
-
-def signed_in_validation_required(*, cache_dir=api._CACHE_DEFAULT, login_account=None) -> dict | None:
-    """Return the signed-in Neon account's validation_required record, or None when clear or switched away."""
-    state = native_state(cache_dir)
-    accounts = state.get("accounts") or {}
-    blocked = {key: row for key, row in accounts.items()
-               if isinstance(row, dict) and isinstance(row.get("validation_required"), dict)
-               and row["validation_required"].get("state") == "validation_required"}
-    if not blocked:
-        return None
-    identity, _, ref = _login_account_parts((login_account or _login_account)())
-    if identity is None:
-        return None
-    entry = blocked.get(identity)
-    if entry is None:
-        return None
-    vr = entry["validation_required"]
-    return {
-        "identity": identity,
-        "label": ref,
-        "state": "validation_required",
-        "reason": vr.get("reason") or "VALIDATION_REQUIRED",
-        "since": vr.get("since"),
-        "validation_url": vr.get("validation_url"),
-    }
+        raw = oc_agy.call(conn, "quota_read", **params)
+    except Exception as error:  # noqa: BLE001 - classify by typed host code only
+        coerced = _coerce_read_error(error)
+        if coerced is not error:
+            raise coerced from None
+        code = error_code(error)
+        if getattr(error, "exit_code", None) == oc_agy.EXIT_NO_HOST or code == "unknown_method":
+            raise HostUnavailableError("The local host did not answer quota_read; no agy process was started") from None
+        raise api.ProviderError(f"Host quota_read failed ({code or type(error).__name__})") from None
+    if not isinstance(raw, dict):
+        raise api.ProviderError("Host quota_read returned a non-object payload")
+    return _quota_projection(raw)
 
 
 # @beacon[
-#   id=oc-usage-neon@project_neon_reading,
+#   id=oc-usage-neon@parse_native_quota,
 #   slice_labels=opc-neon-usage,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Project cached native manual or pooled evidence at the viewing clock without advancing observation time; a signed-out account never shows a live reading and projects full after reset only once its recorded reset has passed, while validation_required keeps the account blocked.,
+#   comment=Decode the Gemini Models 5h and weekly remaining_fraction and reset_time from host quota_read, plus typed google.rpc.ErrorInfo(VALIDATION_REQUIRED), by structured fields only without retaining credentials or email.,
 # ]
-def project_neon_reading(reading, now, *, signed_in=None):
-    """One freshness and signed-out projection for CLI, normalized accounts and cached App readback."""
-    result = copy.deepcopy(reading)
-    data = result.setdefault("provider_data", {})
-    if signed_in is not None:
-        data["signed_in"] = signed_in
-    elif "signed_in" in data:
-        signed_in = data["signed_in"]
-    measurement = data.get("measurement")
-    if measurement not in ("native", "manual", "pooled_estimate"):
-        return result
-    if data.get("validation_required") is True:
-        observed = result.get("observed_at")
-        age = max(0, now - observed) if isinstance(observed, (int, float)) else None
-        result.update(age_seconds=age, stale=True, status="auth_needed", ok=False)
-        data.update(account_state="validation_required", observation_state="blocked",
-                    expired_windows=[], projected=False, projected_windows=[])
-        if not data.get("observed_windows") and result.get("windows"):
-            data["observed_windows"] = copy.deepcopy(result.get("windows") or [])
-        for window in result.get("windows") or []:
-            reset = window.get("resets_at")
-            if reset is not None and reset <= now:
-                data["expired_windows"].append(window["id"])
-            window.update(used=None, remaining=None, percent_used=None)
-        return result
-    observed = result.get("observed_at")
-    if not isinstance(observed, (int, float)):
-        return result
-    age = max(0, now - observed)
-    if not data.get("observed_windows"):
-        data["observed_windows"] = copy.deepcopy(result.get("windows") or [])
-    if signed_in is False and measurement != "pooled_estimate":
-        expired, projected = [], []
-        for window in result.get("windows") or []:
-            reset = window.get("resets_at")
-            if reset is not None and reset <= now:
-                expired.append(window["id"])
-                projected.append(window["id"])
-            # A signed-out account never shows a live reading: only its recorded reset and post-reset projection.
-            window.update(used=None, remaining=None, percent_used=None)
-        result.update(age_seconds=age, stale=True, status="stale", ok=False)
-        data.update(
-            observation_state="projected" if projected else "signed_out",
-            account_state="projected" if projected else "signed_out",
-            expired_windows=expired,
-            projected=bool(projected),
-            projected_windows=projected,
-        )
-        return result
-    if measurement == "pooled_estimate":
-        stale = bool(result.get("stale"))
-    else:
-        stale = age > (NATIVE_INTERVAL if measurement == "native" else MANUAL_STALE_AFTER)
-    result.update(age_seconds=age, stale=stale or bool(result.get("error")),
-                  status="stale" if stale or result.get("error") else "ok",
-                  ok=not stale and not result.get("error"))
-    data.update(observation_state=("pooled" if measurement == "pooled_estimate" else
-                                   "historical" if result["stale"] else "current"),
-                account_state="stale" if result["stale"] else "ok",
-                expired_windows=[], projected=False, projected_windows=[])
-    for window in result.get("windows") or []:
-        reset = window.get("resets_at")
-        if reset is not None and reset <= now:
-            data["expired_windows"].append(window["id"])
-            window.update(used=None, remaining=None, percent_used=None)
-    return result
-
-
-def _moment(value):
-    if type(value) in (int, float) and math.isfinite(value):
-        return float(value)
-    if isinstance(value, str):
-        try:
-            date = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            return date.timestamp() if date.tzinfo is not None else None
-        except (ValueError, OverflowError, OSError):
-            pass
-    return None
-
-
-# @beacon[
-#   id=oc-usage-neon@calibrate_reading,
-#   slice_labels=opc-neon-usage,opc-agents-prompts,
-#   kind=ast,
-#   comment=Validate a dated hand reading; fit the pooled host calibration only when calls are supplied, filtering calls against model_catalog.neon_transcript_models, and keep named observations independent of pooled history.,
-# ]
-def calibrate_reading(payload, calls=None):
-    """Validate hand evidence; only the legacy host path fits an API-value allowance."""
-    if (not isinstance(payload, dict) or payload.get("bucket") != "Gemini Models"
-            or not isinstance(payload.get("taken_by"), str) or not payload["taken_by"]):
-        raise api.ProviderError("A manual Neon calibration needs the Gemini Models bucket and who took the reading")
-    observed = _moment(payload.get("taken_at"))
-    if observed is None or not isinstance(payload.get("windows"), dict):
-        raise api.ProviderError("A manual Neon calibration needs its observation time and windows")
-    fitted = {}
-    for identifier, _, seconds, _ in WINDOWS:
-        row = payload["windows"].get(identifier) or {}
-        if not isinstance(row, dict):
-            raise api.ProviderError("A manual Neon window must contain a fraction and reset")
-        remaining, reset = row.get("remaining_fraction"), _moment(row.get("resets_at"))
-        if (type(remaining) not in (int, float) or not math.isfinite(remaining) or not 0 <= remaining <= 1
-                or reset is None or not reset - seconds <= observed < reset):
-            raise api.ProviderError(f"The manual {identifier} fraction or reset cannot calibrate an allowance")
-        if calls is None:
-            fitted[identifier] = {"remaining_fraction": remaining, "resets_at": reset}
-            continue
-        if remaining == 1:
-            raise api.ProviderError("A full remaining fraction cannot fit the pooled allowance")
-        models = model_catalog.neon_transcript_models()
-        members = [call for call in calls if reset - seconds <= call["at"] <= observed and call["model"] in models]
-        counts = [sum(call["tokens"][i] for call in members) for i in range(3)]
-        value = sum(n * rate for n, rate in zip(counts, PRICES)) / 1_000_000
-        if not members or value <= 0:
-            raise api.ProviderError(f"No priced native calls are available inside the manual {identifier} window")
-        fitted[identifier] = {
-            "remaining_fraction": remaining, "used_fraction": 1 - remaining,
-            "resets_at": reset, "starts_at": reset - seconds, "api_value_usd": value,
-            "allowance_usd": value / (1 - remaining), "calls": len(members), "tokens": counts,
-        }
-    return {"schemaVersion": 1, "observations": 1, "bucket": "Gemini Models",
-            "taken_at": payload["taken_at"], "observed_at": observed, "taken_by": payload["taken_by"],
-            "source_record": payload.get("source_record"), "windows": fitted}
-
-
-def _calibration(directory, account="host"):
-    """Read one saved observation without assigning pooled history to a named account."""
-    path = directory / CALIBRATION_FILE
-    try:
-        result = json.loads(path.read_text())
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError):
-        raise api.ProviderError("The saved manual Neon calibration is unreadable") from None
-    if account != "host":
-        row = (result.get("accounts") or {}).get(account)
-        return calibrate_reading(row) if row is not None else None
-    if isinstance(result, dict) and set(result) <= {"schemaVersion", "accounts"}:
-        return None
-    if (not isinstance(result, dict) or result.get("schemaVersion") != 1
-            or result.get("observations") != 1 or result.get("bucket") != "Gemini Models"
-            or _moment(result.get("observed_at")) is None):
-        raise api.ProviderError("The saved manual Neon calibration has an unknown shape")
-    for identifier, _, _, _ in WINDOWS:
-        row = (result.get("windows") or {}).get(identifier) or {}
-        if (type(row.get("allowance_usd")) not in (int, float)
-                or not math.isfinite(row["allowance_usd"]) or row["allowance_usd"] <= 0
-                or _moment(row.get("resets_at")) is None):
-            raise api.ProviderError("The saved manual Neon calibration has an invalid window")
-    return result
-
-
-# @beacon[
-#   id=oc-usage-neon@import_manual_reading,
-#   slice_labels=opc-basic,opc-neon-usage,
-#   kind=ast,
-#   comment=Import dated Gemini Models evidence for a named account into the existing observation document without invoking native quota; refuses pooled account=='host' because pooled Neon transcript history is retired (U6-P11).,
-# ]
-def import_manual_reading(payload, *, account="host", cache_dir=api._CACHE_DEFAULT, path=None):
-    """Save explicit hand evidence for a named account; pooled host history is retired (U6-P11)."""
-    del path
-    if account == "host":
-        raise api.ProviderError("Pooled Neon transcript history is retired (U6-P11)")
-    result = calibrate_reading(payload, None)
-    directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
-    target = directory / CALIBRATION_FILE
-    with api._locked(target):
-        try:
-            saved = json.loads(target.read_text())
-        except FileNotFoundError:
-            saved = {"schemaVersion": 1}
-        saved.setdefault("accounts", {})[account] = payload
-        api._save(target, saved)
-    return result
-
-
-# @beacon[
-#   id=oc-usage-neon@parse_neon,
-#   slice_labels=opc-neon-usage,
-#   kind=ast,
-#   comment=Price pooled native calls into provisional or hand-calibrated windows explicitly scoped to unattributed host history, never one named account or purchased cash.,
-# ]
-def parse_neon(calls, now, calibration=None):
-    """Price native counts at or before now; bounded post-now calls are pending, farther ones fail unknown."""
-    if calibration and calibration["observed_at"] > now:
-        raise api.ProviderError("The manual Neon calibration is after this reading's clock")
-    priced = []
-    pending_future_calls = 0
-    max_future_skew = 0.0
-    errored_calls = 0
-    for call in calls:
-        skew = call["at"] - now
-        if skew > MAX_FUTURE_SKEW:
-            raise api.ProviderError("Neon invocation timestamp is in the future")
-        if skew > 0:
-            pending_future_calls += 1
-            if skew > max_future_skew:
-                max_future_skew = skew
-            continue
-        if call.get("status") == "ERROR":
-            errored_calls += 1
-        usd = sum(n * rate for n, rate in zip(call["tokens"], PRICES)) / 1_000_000
-        if usd > 0:
-            priced.append((call["at"], usd, call["tokens"]))
-    windows, rates, totals, reset_sources = [], {}, {}, {}
-    for identifier, kind, seconds, allowance in WINDOWS:
-        reference = (calibration.get("windows") or {}).get(identifier) if calibration else None
-        start, reset, basis = None, None, "assumed first use"
-        if reference:
-            allowance = reference["allowance_usd"]
-            known_reset = reference["resets_at"]
-            if now < known_reset:
-                start, reset, basis = known_reset - seconds, known_reset, "Google hand reading"
-            elif identifier == "weekly":
-                reset = known_reset + (math.floor((now - known_reset) / seconds) + 1) * seconds
-                start, basis = reset - seconds, "inferred weekly cadence after the recorded reset"
-            else:
-                basis = "inferred first observed use after the recorded reset"
-        if start is None:
-            for stamp, _, _ in priced:
-                if reference and stamp < reference["resets_at"]:
-                    continue
-                if start is None or stamp >= start + seconds:
-                    start = stamp
-            reset = start + seconds if start is not None else None
-        if start is None or reset is None or now >= reset:
-            raise api.ProviderError(f"No completed Neon calls in the current {identifier} window; room is unknown")
-        members = [(stamp, usd, tokens) for stamp, usd, tokens in priced if stamp >= start]
-        if not members:
-            raise api.ProviderError(f"No completed Neon calls in the current {identifier} window; room is unknown")
-        used = sum(usd for _, usd, _ in members)
-        percent = used / allowance * 100
-        windows.append({
-            "id": identifier, "label": f"{identifier} (estimated)", "kind": kind, "seconds": seconds,
-            "unit": "usd", "used": used, "limit": allowance, "remaining": max(0, allowance - used),
-            "percent_used": min(percent, 100), "resets_at": reset,
-            "reset_semantics": "timestamp", "scope": "product", "model": None,
-        })
-        rates[identifier] = {}
-        for name, horizon in (("h1", 3600), ("h6", 21600)):
-            since = max(start, now - horizon)
-            hours = (now - since) / 3600
-            rates[identifier][name] = {
-                "rate": (sum(usd for stamp, usd, _ in members if stamp >= since) / allowance * 100 / hours
-                         if hours > 0 else None),
-                "measured_over_hours": hours,
-            }
-        totals[identifier] = {"calls": len(members), "api_value_usd": used, "unclamped_percent": percent,
-                              "tokens": [sum(tokens[i] for _, _, tokens in members) for i in range(3)]}
-        reset_sources[identifier] = basis
-    notes = list(NOTES)
-    data = {"estimated": True, "measurement": "pooled_estimate", "observation_state": "pooled",
-            "account_identity": "unknown",
-            "assumed_resets": any(value != "Google hand reading" for value in reset_sources.values()),
-            "burn_per_hour": rates, "totals": totals, "calibration_source": "[ap:XFNFQR]",
-            "reset_sources": reset_sources, "errored_calls": errored_calls,
-            "pending_future_calls": pending_future_calls,
-            "pending_future_skew_limit_seconds": MAX_FUTURE_SKEW}
-    if pending_future_calls:
-        data["pending_future_max_skew_seconds"] = round(max_future_skew, 3)
-    if calibration:
-        age = max(0, now - calibration["observed_at"])
-        data.update(calibration_source=calibration.get("source_record"), calibration=calibration,
-                    manual_reading_age_seconds=age, manual_reading_stale=age > MANUAL_STALE_AFTER)
-        notes = [
-            f"Estimate calibrated to one Google hand reading at {calibration['taken_at']} (n=1), "
-            f"taken by {calibration['taken_by']}; only the Gemini Models bucket is used.",
-            "The saved fraction has its original observation clock, not this local evaluation time; "
-            + ("that manual quota observation is stale." if age > MANUAL_STALE_AFTER else
-               f"that manual quota observation is {age:.0f} seconds old."),
-            "Known reset times come from that reading; any cadence after them is inferred: "
-            + "; ".join(f"{key}: {value}" for key, value in reset_sources.items()) + ".",
-            "Allowances are fitted from our known calls divided by the reported used fraction. Outside-host "
-            "use makes that fitted allowance read low; unknown call-completion timing limits this one-point fit.",
-            *NOTES[2:],
-        ]
-    if pending_future_calls:
-        noun = "call" if pending_future_calls == 1 else "calls"
-        notes.append(
-            f"Excluded {pending_future_calls} pending Neon {noun} stamped after this reading's clock "
-            f"(up to {max_future_skew:.1f}s ahead, within the {MAX_FUTURE_SKEW}s skew bound); "
-            "counted on the next read."
-        )
-    return {"windows": windows, "balances": [], "plan": "Ultra $200 (assumed)",
-            "notes": notes, "provider_data": data}
+def parse_native_quota(payload: Any, observed_at: float, *, require_reset_time: bool = False) -> dict:
+    """Decode only the native Gemini Models bucket or typed ErrorInfo; never match error prose."""
+    if isinstance(payload, dict):
+        error_info = decode_error_info(payload)
+        if error_info is not None:
+            raise ValidationRequiredError(
+                validation_url=error_info.get("validation_url"),
+                error_info=error_info,
+            )
+    command = payload.get("command") if isinstance(payload, dict) else None
+    data = command.get("data") if isinstance(command, dict) else None
+    if not isinstance(data, dict):
+        raise api.ProviderError("The native quota response has an unknown envelope")
+    groups = data.get("groups")
+    if not isinstance(groups, list):
+        raise api.ProviderError("The native quota response has no quota groups")
+    group = next((row for row in groups if isinstance(row, dict) and
+                  (row.get("name") or row.get("label") or row.get("title")) == "Gemini Models"), None)
+    if group is None:
+        raise api.ProviderError("The native quota response has no Gemini Models bucket")
+    windows = []
+    for identifier, kind, seconds in WINDOWS:
+        row = next((row for row in group.get("buckets", []) if isinstance(row, dict)
+                    and row.get("window") == identifier), None)
+        if row is None:
+            raise api.ProviderError(f"The native quota response has no {identifier} Gemini window")
+        fraction = row.get("remaining_fraction")
+        if type(fraction) not in (int, float) or not math.isfinite(fraction) or not 0 <= fraction <= 1:
+            raise api.ProviderError("The native quota fraction is unknown")
+        reset = _moment(row.get("reset_time"))
+        reset = reset if reset is not None and reset > 0 else None
+        if require_reset_time and reset is None:
+            raise api.ProviderError(f"The native quota response has no {identifier} Gemini reset_time")
+        windows.append({"id": identifier, "label": identifier, "kind": kind, "seconds": seconds,
+                        "unit": "percent", "used": (1 - fraction) * 100, "limit": 100,
+                        "remaining": fraction * 100, "percent_used": (1 - fraction) * 100,
+                        "resets_at": reset, "reset_semantics": "timestamp" if reset else "unknown",
+                        "scope": "account", "model": None})
+    return {"identity": None, "observed_at": observed_at, "windows": windows,
+            "plan": data.get("plan_tier") if isinstance(data.get("plan_tier"), str) else None}
 
 
 # @beacon[
 #   id=oc-usage-neon@read_neon,
 #   slice_labels=opc-neon-usage,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Read one persisted native or hand account observation by immutable identity hash, surfacing typed validation_required (with local-only validation_url), and return honest not known (measurement='unknown', observation_state='missing') on account=='host' because pooled transcript history is retired (U6-P11).,
+#   comment=Direct stateless Neon quota read via Unit 3 host quota_read (_native_command -> parse_native_quota): returns live 5h/weekly windows, typed validation_required, or explicit not_known naming the failure; zero state files, projections, manual calibration, or pooled host history.,
 # ]
-def _read_neon(*, now=None, cache_dir=api._CACHE_DEFAULT, path=None, force=False,
-               account="host", identity=None, login_account=None, **_):
-    """Read one account's observation; pooled host history is retired (U6-P11) and returns not known."""
-    del path, force
-    account = account or "host"
-    raw_identity = identity or _.get("credential_id")
-    acct_id = identity_hash(raw_identity)
+def _read_neon(*, credential_id: str | None = None, fetch: Any = None, now: float | None = None,
+               credential_get: Any = None, account: str | None = None,
+               host: Any = None, run: Callable[..., Any] | None = None,
+               login_account: Callable[..., Any] | None = None) -> dict:
+    """Read live Neon quota through the host verb; never caches, projects, or calibrates."""
+    del fetch, credential_get
     spec = api.PROVIDERS["neon"]
-    stamp = api._account(label=account, identity=acct_id, active=None,
-                         binding="Pooled host history retired (U6-P11); read a named account" if account == "host" else
-                         "Native verified identity" if acct_id else "Operator label; native identity unknown")
-    try:
-        current = time.time() if now is None else now
-        directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
-        if account == "host":
-            reading = api._base_reading(
-                spec,
-                stamp,
-                "Neon pooled host transcript history is retired (U6-P11); read a named account's live quota_read",
-            )
-            reading["estimated"] = False
-            reading["provider_data"].update(measurement="unknown", observation_state="missing")
-            return reading
-        state = native_state(cache_dir)
-        if account != "host":
-            accounts_map = state.get("accounts") or {}
-            candidates = []
-            if acct_id:
-                candidates.append(accounts_map.get(acct_id))
-            if isinstance(raw_identity, str) and raw_identity and raw_identity != acct_id:
-                candidates.append(accounts_map.get(raw_identity))
-            if not acct_id:
-                candidates.append(accounts_map.get(account))
-                candidates.append(accounts_map.get("declared:" + account))
-            saved = max((row for row in candidates if isinstance(row, dict)),
-                        key=lambda row: row.get("observed_at") or 0, default=None)
-            login_id, _, _ = _login_account_parts((login_account or _login_account)())
-            saved_id = identity_hash((saved or {}).get("identity"))
-            resolved_id = acct_id or saved_id
-            if resolved_id and stamp["identity"] is None:
-                stamp["identity"] = resolved_id
-            if login_id is not None and resolved_id is not None:
-                signed_in = (resolved_id == login_id)
-            else:
-                signed_in = None
-            stamp["active"] = signed_in
+    fixed_now = now is not None
+    current = time.time() if now is None else now
+    requested_id = identity_hash(credential_id)
 
-            vr = (saved.get("validation_required")
-                  if isinstance(saved, dict) and isinstance(saved.get("validation_required"), dict)
-                  and saved["validation_required"].get("state") == "validation_required"
-                  else None)
-            manual = _calibration(directory, raw_identity or acct_id or account)
-            if not manual and acct_id:
-                manual = _calibration(directory, acct_id)
-            if manual and not vr and (not saved or manual["observed_at"] > (saved.get("observed_at") or 0)):
-                windows = [{"id": key, "label": key, "kind": kind, "seconds": seconds, "unit": "percent",
-                            "used": (1 - manual["windows"][key]["remaining_fraction"]) * 100, "limit": 100,
-                            "remaining": manual["windows"][key]["remaining_fraction"] * 100,
-                            "percent_used": (1 - manual["windows"][key]["remaining_fraction"]) * 100,
-                            "resets_at": manual["windows"][key]["resets_at"], "reset_semantics": "timestamp",
-                            "scope": "account", "model": None} for key, kind, seconds, _ in WINDOWS]
-                saved = {"windows": windows, "observed_at": manual["observed_at"]}
-                measurement = "manual"
-            else:
-                measurement = "native"
-            if not saved:
-                reading = api._base_reading(spec, stamp, "Room is unknown; no observation for this account")
-                reading["provider_data"].update(measurement="unknown", observation_state="missing",
-                                                account_state="signed_out" if signed_in is False else "missing",
-                                                signed_in=signed_in, projected=False, projected_windows=[],
-                                                validation_required=False,
-                                                account_identity="known" if resolved_id else "operator_label",
-                                                next_read_at=state.get("next_read_at"),
-                                                last_attempt_at=state.get("last_attempt_at"),
-                                                last_read_status=state.get("last_read_status"),
-                                                last_skipped_at=state.get("last_skipped_at"),
-                                                last_skip_reason=state.get("last_skip_reason"),
-                                                last_read_error=state.get("error"))
-                return reading
-            attribution = saved.get("attribution") or {"kind": "operator_label"}
-            provider_data = {
-                "measurement": measurement,
-                "estimated": False,
-                "account_identity": "operator_label" if measurement == "manual" else attribution.get("kind", "unknown"),
-                "attribution": attribution,
-                "signed_in": signed_in,
-                "validation_required": bool(vr),
-                "validation_since": vr.get("since") if vr else None,
-                "validation_url": vr.get("validation_url") if vr else None,
-                "next_read_at": state.get("next_read_at"),
-                "last_attempt_at": state.get("last_attempt_at"),
-                "last_read_status": state.get("last_read_status"),
-                "last_skipped_at": state.get("last_skipped_at"),
-                "last_skip_reason": state.get("last_skip_reason"),
-                "last_read_error": state.get("error"),
-                "saved_at_drain": saved.get("saved_at_drain"),
-                "manual_reading": manual if measurement == "manual" else None,
-            }
-            if vr:
-                err_msg = "Google asks to verify the account (VALIDATION_REQUIRED)"
-                reading = api._base_reading(spec, stamp, err_msg, status="auth_needed")
-                reading["source"] = "native agy usage · blocked (validation_required)"
-                reading["observed_at"] = saved.get("observed_at")
-                reading["windows"] = [api._window(row) for row in saved.get("windows") or []]
-                reading["provider_data"].update(provider_data)
-                reading["notes"] = ["Google refused this account with 403 VALIDATION_REQUIRED; Neon is closed while it is signed in."]
-                return project_neon_reading(reading, current, signed_in=signed_in)
-            parsed = {"windows": saved.get("windows") or [], "plan": saved.get("plan"),
-                      "provider_data": provider_data,
-                      "notes": ["Last observed quota only; Dan switches accounts through the native sign-in flow.",
-                                "No non-active account selector is exposed by agy usage; no account rotation occurs."]}
-            if attribution.get("kind") == "native_verified":
-                stamp["binding"] = "Native verified login identity (before and after quota_read)"
-            elif attribution.get("kind") == "operator_declared":
-                stamp["binding"] = "Operator-declared attribution; native identity is not verified"
-            elif not resolved_id:
-                stamp["binding"] = "Native quota observation; account identity unknown"
-            reading = api._success(spec, stamp, parsed, saved["observed_at"])
-            reading["source"] = ("native agy usage · cached account observation" if measurement == "native"
-                                 else "manual · hand-imported account observation")
-            return project_neon_reading(reading, current, signed_in=signed_in)
-    except Exception as error:  # one failed local source never becomes fresh room or an old estimate
-        reading = api._base_reading(spec, stamp, f"Neon reading unknown: {api._safe_error(error)}")
-        reading["estimated"], reading["notes"] = False, []
-        reading["provider_data"].update(measurement="unknown", observation_state="missing")
+    if account == "host":
+        stamp = api._account(label="host", identity=None, active=None,
+                             binding="Pooled host history retired (U6-P11); read live host quota_read")
+        reading = api._base_reading(
+            spec, stamp,
+            "Neon pooled host transcript history is retired (U6-P11); read live host quota_read",
+            status="not_known", observed_at=current,
+        )
+        reading["provider_data"].update(measurement="unknown", signed_in=None, validation_required=False)
+        return reading
+
+    read_login = login_account or _login_account
+    before_id, before_label, _ = _login_account_parts(read_login())
+
+    if requested_id is not None and before_id is not None and requested_id != before_id:
+        stamp = api._account(label=account, identity=requested_id, active=False,
+                             binding="Signed-out Neon account; no live host reading")
+        reading = api._base_reading(
+            spec, stamp,
+            f"account is signed out (active Neon login is {before_label or before_id}); no live quota reading",
+            status="not_known", observed_at=current,
+        )
+        reading["provider_data"].update(measurement="unknown", signed_in=False, validation_required=False)
+        return reading
+
+    signed_in: bool | None = (True if before_id is not None and (requested_id is None or requested_id == before_id)
+                              else None)
+    stamp = api._account(
+        label=account or before_label,
+        identity=requested_id or before_id,
+        active=signed_in,
+        binding="Native verified login identity (live host quota_read)" if before_id else "Live host quota_read",
+    )
+
+    try:
+        raw_payload = run() if run is not None else _native_command(host=host)
+        observed_at = current if fixed_now else time.time()
+        if isinstance(raw_payload, dict):
+            err_info = decode_error_info(raw_payload)
+            if err_info is not None:
+                raise ValidationRequiredError(validation_url=err_info.get("validation_url"), error_info=err_info)
+        projected = _quota_projection(raw_payload)
+        parsed = parse_native_quota(projected, observed_at)
+        after_id, after_label, _ = _login_account_parts(read_login())
+        if before_id is not None and after_id is not None and before_id != after_id:
+            raise api.ProviderError("active Neon login changed during quota_read; reading discarded")
+        resolved_id = after_id or before_id or requested_id
+        resolved_label = account or after_label or before_label
+        stamp = api._account(
+            label=resolved_label,
+            identity=resolved_id,
+            active=True if (after_id or before_id) else None,
+            binding=("Native verified login identity (before and after quota_read)"
+                     if (before_id and after_id and before_id == after_id)
+                     else "Live host quota_read"),
+        )
+        parsed["provider_data"] = {
+            "measurement": "native",
+            "signed_in": True if (after_id or before_id) else None,
+            "validation_required": False,
+            "attribution": {"kind": "native_verified", "identity": resolved_id, "label": resolved_label}
+            if (before_id and after_id and before_id == after_id) else {"kind": "live"},
+        }
+        parsed["notes"] = ["Live host quota_read for the active signed-in Neon login."]
+        return api._success(spec, stamp, parsed, observed_at)
+    except Exception as raw_error:  # noqa: BLE001 - secret-free typed failure reading
+        error = _coerce_read_error(raw_error)
+        observed_at = current if fixed_now else time.time()
+        if isinstance(error, ValidationRequiredError):
+            reading = api._base_reading(
+                spec, stamp,
+                str(error),
+                status="validation_required",
+                observed_at=observed_at,
+            )
+            reading["source"] = "native agy usage · blocked (validation_required)"
+            reading["provider_data"].update(
+                measurement="native",
+                signed_in=signed_in,
+                validation_required=True,
+                validation_since=observed_at,
+                validation_url=error.validation_url,
+                error_info=error.error_info,
+            )
+            reading["notes"] = ["Google refused this account with VALIDATION_REQUIRED."]
+            return reading
+        reading = api._base_reading(
+            spec, stamp,
+            api._safe_error(error),
+            status="not_known",
+            observed_at=observed_at,
+        )
+        reading["provider_data"].update(
+            measurement="unknown",
+            signed_in=signed_in,
+            validation_required=False,
+        )
         return reading
 
 
-def _utc_stamp(ts) -> str:
-    if not isinstance(ts, (int, float)):
+def _utc_stamp(ts: Any) -> str:
+    if not isinstance(ts, (int, float)) or isinstance(ts, bool):
         return "unknown"
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
@@ -1119,17 +404,15 @@ def _utc_stamp(ts) -> str:
 #   id=oc-usage-neon@render_neon,
 #   slice_labels=opc-neon-usage,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Render named Neon account rows for oc.sh usage: show native_verified active readings, signed-out projected full-after-reset without live readings, and typed validation_required with the second-verification step and validation_url.,
+#   comment=Render live Neon host quota_read windows, typed validation_required (with validation_url), or explicit not_known failure; zero projected or pooled-estimate text.,
 # ]
-def render_neon(reading):
+def render_neon(reading: dict) -> list[str]:
     data = reading.get("provider_data") or {}
-    kind = data.get("measurement", "unknown")
     account = reading.get("account") or {}
-    label = account.get("label") or "host"
+    label = api.account_label(account)
     active = account.get("active")
-    attribution_kind = (data.get("attribution") or {}).get("kind")
-    if data.get("validation_required") is True:
-        since = _utc_stamp(data.get("validation_since"))
+    if reading.get("status") == "validation_required" or data.get("validation_required") is True:
+        since = _utc_stamp(data.get("validation_since") or reading.get("observed_at"))
         state_tail = " · active" if active is True else " · signed out" if data.get("signed_in") is False else ""
         lines = [f"Neon · {label} · BLOCKED · validation_required · Google asks to verify the account (since {since}){state_tail}"]
         url = data.get("validation_url")
@@ -1137,41 +420,19 @@ def render_neon(reading):
             lines.append(f"   verify: open {url} and complete Google's second verification, then retry")
         else:
             lines.append("   verify: complete Google's second verification (no validation_url in ErrorInfo), then retry")
-        if active is True:
-            lines.append("   allocator: Neon is closed for new seat starts while this account is signed in")
         lines.extend(api.source_lines(reading))
         return lines
-    if data.get("signed_in") is False and kind != "pooled_estimate":
-        projected = set(data.get("projected_windows") or ())
-        status_label = "projected full after reset (not a reading)" if projected else "no live reading"
-        lines = [f"Neon · {label} · signed out · {status_label}", *api.source_lines(reading)]
-        if not reading.get("windows"):
-            return lines + [str(reading.get("error") or "No saved reading for this signed-out account")]
-        from oc_usage import when
-        for window in reading["windows"]:
-            if window["id"] in projected:
-                room = "projected full after reset (not a reading)"
-            else:
-                room = "signed out · no live reading"
-            lines.append(f"   {window['label']}: {room} · recorded reset {when(window.get('resets_at'))}")
-        return lines
-    header_tail = ("pooled estimate · account identity unknown" if kind == "pooled_estimate" else
-                   f"{kind} · {data.get('observation_state', 'missing')}"
-                   + (f" · {attribution_kind}" if attribution_kind == "native_verified" else "")
-                   + (" · active" if active is True else "")
-                   + (f" · last read skipped ({data.get('last_skip_reason')})"
-                      if data.get("last_read_status") == "skipped" and data.get("last_skip_reason") else ""))
-    lines = [f"Neon · {label} · {header_tail}", *api.source_lines(reading)]
-    if not reading.get("windows"):
-        return lines + [str(reading.get("error") or "Room is unknown")]
-    from oc_usage import when
-    for window in reading["windows"]:
-        basis = ((reading.get("provider_data") or {}).get("reset_sources") or {}).get(window["id"])
-        reset_label = "recorded reset" if kind != "pooled_estimate" or basis == "Google hand reading" else "inferred reset"
+    if not reading.get("ok"):
+        state = "signed out · not known" if data.get("signed_in") is False else (reading.get("status") or "not_known")
+        return [f"Neon · {label} · {state}: {reading.get('error') or 'not known'}", *api.source_lines(reading)]
+    active_tail = " · active" if active is True else ""
+    lines = [f"Neon · {label} · native{active_tail}", *api.source_lines(reading)]
+    for window in reading.get("windows") or []:
         used = window.get("percent_used")
         room = "room unknown" if used is None else f"{api.fmt_percent(100 - used)} left · {api.fmt_percent(used)} used"
-        value = (f" · ${window['used']:.2f} / ${window['limit']:g} API value" if kind == "pooled_estimate" and used is not None else "")
-        lines.append(f"   {window['label']}: {room}{value} · {reset_label} {when(window.get('resets_at'))}")
+        reset = window.get("resets_at")
+        reset_text = f"resets {api.when(reset)}" if reset is not None else "reset not reported"
+        lines.append(f"   {window['label']}: {room} · {reset_text}")
     return lines
 
 
@@ -1179,18 +440,30 @@ def render_neon(reading):
 #   id=oc-usage-neon@neon_usage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reuse provider dispatch for cached account observations or the pooled token estimate; native quota invocations belong only to the global hourly owner and this read never switches accounts.,
+#   comment=Direct stateless Neon quota read via oc_usage_api.read_provider('neon'), forwarding account, identity/credential_id, host, run, and login_account to live host quota_read.,
 # ]
-def neon_usage(**kwargs):
-    """Use the existing provider dispatch, including public identity references, without a quota bypass."""
-    if "identity" in kwargs:
-        kwargs["credential_id"] = kwargs.pop("identity")
-    return api.read_provider("neon", **kwargs)
+def neon_usage(*, account: str | None = None, credential_id: str | None = None,
+               identity: str | None = None, now: float | None = None,
+               host: Any = None, run: Callable[..., Any] | None = None,
+               login_account: Callable[..., Any] | None = None) -> dict:
+    """Read live Neon quota through the host verb; never caches, projects, or calibrates."""
+    effective_id = identity if identity is not None else credential_id
+    return api.read_provider(
+        "neon",
+        account=account,
+        credential_id=effective_id,
+        now=now,
+        host=host,
+        run=run,
+        login_account=login_account,
+    )
 
 
 api.register_provider({
     "id": "neon",
-    "read": _read_neon, "render": render_neon, "source": SOURCE,
+    "read": _read_neon,
+    "render": render_neon,
+    "source": SOURCE,
     "capabilities": {
         "quota_kind": "windows", "read_usage": True, "renew": "none", "switch_modes": [],
         "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "unknown",
@@ -1201,26 +474,10 @@ api.register_provider({
 
 if __name__ == "__main__":
     import sys
-    # Shared save and rendering helpers import oc_usage, which imports this provider.
     sys.modules["oc_usage_neon"] = sys.modules[__name__]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
-    parser.add_argument("--account", default="neon:host", help="enrolled Neon account; host is pooled diagnostic history")
-    parser.add_argument("--import-reading", type=Path,
-                        help="import a hand-recorded Gemini Models reading; never invokes the native quota command")
+    parser.add_argument("--account", default=None, help="optional Neon account label")
     args = parser.parse_args()
-    import oc_subscriptions as subs
-    if args.account != "neon:host":
-        selected = subs.account(args.account)
-        if selected.provider != "neon":
-            parser.error("--account must name a Neon subscription")
-        identity = selected.credentials[0].get("id")
-        label = selected.label
-    else:
-        label, identity = "host", None
-    if args.import_reading:
-        import_manual_reading(json.loads(args.import_reading.read_text()), account=identity or label)
-    else:
-        refresh_native_quota()
-    result = neon_usage(account=label, identity=identity)
+    result = neon_usage(account=args.account)
     print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else "\n".join(render_neon(result)))
