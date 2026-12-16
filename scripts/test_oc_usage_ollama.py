@@ -90,8 +90,16 @@ def test_parse_ollama_exhausted_monthly_is_ineligible_purchased_is_not_room():
 def test_parse_ollama_rejects_booleans_nulls_partial_legacy_and_out_of_range(bad_body):
     with pytest.raises(api.ProviderError):
         ollama.parse_ollama(bad_body)
-    reading = ollama.ollama_usage(fetch=lambda u, h: bad_body, credential_get=_cred_get, now=NOW)
+    fetch_calls = []
+
+    def fetch(url, headers):
+        fetch_calls.append(url)
+        return bad_body
+
+    reading = ollama.ollama_usage(fetch=fetch, credential_get=_cred_get, now=NOW)
+    assert len(fetch_calls) == 1
     assert reading["ok"] is False and reading["status"] == "not_known"
+    assert reading["error"] and "TypeError" not in reading["error"]
     assert posture._evaluate_pool_reading("ollama", reading)["standing"] == "not known"
 
 
