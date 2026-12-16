@@ -598,23 +598,21 @@ def test_scan_unaccounted_persistence_active_holder_and_verify_delete_receipts(t
 # ---------------------------------------------------------------- W1: 6h real lock wait ([ap:QUGRSG])
 
 
-def test_six_hour_lock_wait_seconds_selected_for_6h_and_waits_out_daily_overlap(tmp_path, monkeypatch):
-    """W1: 6h waits six_hour_lock_wait_seconds (not daily's 900 s), and succeeds when a holder leaves after daily's wait."""
+def test_six_hour_tier_uses_blocking_kernel_flock_and_waits_out_overlap(tmp_path, monkeypatch):
+    """WO-4: 6h uses blocking kernel flock (wait=True, zero sleep polling) and succeeds once an overlapping holder releases."""
     cat, _cfg, _home, _local, _state, _dec = _make_engine_fixture(tmp_path)
     cat = dataclasses.replace(
         cat,
-        daily_lock_wait_seconds=0.1,
-        six_hour_lock_wait_seconds=1.0,
         groups={**cat.groups, "A": dataclasses.replace(cat.groups["A"], tiers=("15m", "daily", "6h"))},
     )
     t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
-    waits: list[tuple[str, float]] = []
+    waits: list[tuple[str, bool]] = []
     real_run_lock = vault.run_lock
 
     @contextlib.contextmanager
-    def spy_lock(cat_, wait_seconds, tier):
-        waits.append((tier, wait_seconds))
-        with real_run_lock(cat_, wait_seconds, tier) as lock:
+    def spy_lock(cat_, wait, tier):
+        waits.append((tier, bool(wait)))
+        with real_run_lock(cat_, wait, tier) as lock:
             yield lock
 
     monkeypatch.setattr(engine, "run_lock", spy_lock)
@@ -623,25 +621,22 @@ def test_six_hour_lock_wait_seconds_selected_for_6h_and_waits_out_daily_overlap(
     release = threading.Event()
 
     def holder() -> None:
-        with real_run_lock(cat, 0, "15m"):
+        with real_run_lock(cat, False, "15m"):
             held.set()
             release.wait(10)
 
     thread = threading.Thread(target=holder, daemon=True)
     thread.start()
     assert held.wait(10)
-    threading.Timer(0.4, release.set).start()
-    began = time.monotonic()
+    threading.Timer(0.2, release.set).start()
     code, entry = run_tier(cat, "6h", _ports(t0))
-    elapsed = time.monotonic() - began
     release.set()  # in case the run finished before the timer fired
     thread.join(10)
 
     assert code == 0, entry
-    assert waits == [("6h", 1.0)]  # six_hour_lock_wait_seconds, never daily_lock_wait_seconds (0.1)
+    assert waits == [("6h", True)]
     assert entry["outcome"] in ("ok", "degraded"), entry
     assert entry["outcome"] != "skipped"
-    assert elapsed >= 0.3  # waited past daily's 0.1 s instead of busy-skipping
     assert "-6h" in entry["snapshot"]
 
 
@@ -658,14 +653,14 @@ def test_library_catch_up_releases_tier_lock_and_runs_as_library(tmp_path, monke
     t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)  # 07:00 local: past 05:15, outside SyncBack's 08:45-09:15 window
     assert engine.library_due(cat, t0) is True
 
-    acquisitions: list[tuple[str, float]] = []
+    acquisitions: list[tuple[str, bool]] = []
     locked_seen: dict[str, dict] = {}
     real_run_lock = vault.run_lock
 
     @contextlib.contextmanager
-    def spy_lock(cat_, wait_seconds, tier):
-        acquisitions.append((tier, wait_seconds))
-        with real_run_lock(cat_, wait_seconds, tier) as lock:
+    def spy_lock(cat_, wait, tier):
+        acquisitions.append((tier, bool(wait)))
+        with real_run_lock(cat_, wait, tier) as lock:
             yield lock
 
     def fake_library_locked(cat_, root_, started_, entry_, weekly_, dry_run_, ports_, *, writer_unit="job:wsl-backup-library"):
@@ -686,8 +681,8 @@ def test_library_catch_up_releases_tier_lock_and_runs_as_library(tmp_path, monke
     assert locked_seen["writer_unit"] == "job:wsl-backup-1h"
     # (b) No current-run.json side file is ever written.
     assert not (local_root / "receipts" / "current-run.json").exists()
-    # (c) The 1h lock was released before Library work acquired run.lock with wait 0.
-    assert acquisitions == [("1h", cat.daily_lock_wait_seconds), ("library", 0)]
+    # (c) The 1h blocking lock was released before Library catch-up took non-blocking flock.
+    assert acquisitions == [("1h", True), ("library", False)]
     assert entry["library"]["outcome"] == "ok"
 
 
@@ -727,11 +722,11 @@ def test_library_catch_up_clean_skip_when_library_already_holds_lock(tmp_path, m
         built.append("called")
         return 0, {}
 
-    calls: list[tuple[str, float]] = []
+    calls: list[tuple[str, bool]] = []
 
     @contextlib.contextmanager
-    def busy_lock(cat_, wait_seconds, tier):
-        calls.append((tier, wait_seconds))
+    def busy_lock(cat_, wait, tier):
+        calls.append((tier, bool(wait)))
         yield {"busy": True, "holder": {"pid": 4242, "tier": "library", "started_at": engine.iso(t0)}}
 
     monkeypatch.setattr(engine, "run_lock", busy_lock)
@@ -739,7 +734,7 @@ def test_library_catch_up_clean_skip_when_library_already_holds_lock(tmp_path, m
 
     code, entry = run_library(cat, _ports(t0), catch_up=True)
     assert (code, entry["outcome"], entry["expected"]) == (0, "skipped", True)
-    assert calls == [("library", 0)]
+    assert calls == [("library", False)]
     assert built == []
     assert not (receipts / "current-run.json").exists()
 
@@ -751,7 +746,7 @@ def test_run_tier_always_library_delegates_only_after_tier_lock_released(tmp_pat
     seen: dict[str, object] = {}
 
     def fake_run_library(cat_, ports_, *, weekly=None, dry_run=False, catch_up=False, writer_unit=None):
-        with vault.run_lock(cat_, 0, "probe") as probe:
+        with vault.run_lock(cat_, False, "probe") as probe:
             seen["tier_lock_free"] = not probe["busy"]
         seen["catch_up"] = catch_up
         seen["writer_unit"] = writer_unit
@@ -1436,3 +1431,120 @@ def test_partial_pass_credit_with_no_intervening_backup_still_totals_witness_onc
         ).removed_files == 0
     finally:
         _open_permissions(locked)
+
+
+# ---------------------------------------------------------------- WO-5: no empty symlink fabrication or silent dir-hint swallows
+
+
+def test_walk_tree_and_git_overlay_never_fabricate_empty_symlink_on_readlink_error(tmp_path, monkeypatch):
+    """WO-5: os.readlink PermissionError records unreadable in walk_tree and raises in git overlay; never emits link == ''."""
+    home = tmp_path / "home"
+    tree_dir = home / ".config" / "opencode"
+    tree_dir.mkdir(parents=True)
+    good_link = tree_dir / "good-link"
+    bad_link = tree_dir / "bad-link"
+    gone_link = tree_dir / "gone-link"
+    top_bad_link = home / ".config" / "top-bad-link"
+    os.symlink("real-target", good_link)
+    os.symlink("secret-target", bad_link)
+    os.symlink("vanishing-target", gone_link)
+    os.symlink("top-secret-target", top_bad_link)
+
+    real_readlink = os.readlink
+
+    def fake_readlink(p, *args, **kwargs):
+        ps = str(p)
+        if ps.endswith("bad-link"):
+            raise PermissionError(13, "Permission denied", ps)
+        if ps.endswith("gone-link"):
+            raise FileNotFoundError(2, "No such file", ps)
+        return real_readlink(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", fake_readlink)
+
+    listing = engine.walk_tree(home, (".config/opencode", ".config/top-bad-link"), ())
+    assert [m["rel"] for m in listing["links"]] == [".config/opencode/good-link"]
+    assert all(m["link"] != "" for m in listing["links"])
+    unreadable_map = dict(listing["unreadable"])
+    assert ".config/opencode/bad-link" in unreadable_map
+    assert "PermissionError" in unreadable_map[".config/opencode/bad-link"]
+    assert ".config/top-bad-link" in unreadable_map
+    assert ".config/opencode/gone-link" not in unreadable_map
+
+    # Direct _link_member propagates OSError instead of fabricating "".
+    with pytest.raises(PermissionError):
+        engine._link_member(".config/opencode/bad-link", bad_link, os.lstat(bad_link))
+
+    # Git overlay capture raises SnapshotError on unreadable symlink instead of packing link == "".
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=str(repo), check=True)
+    (repo / "base.txt").write_text("ok\n", encoding="utf-8")
+    subprocess.run(["git", "add", "base.txt"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
+    os.symlink("git-target", repo / "bad-link")
+
+    cat, *_ = _make_engine_fixture(tmp_path / "git-fixture")
+    ws = tmp_path / "ws"
+    shutil.copytree(repo / ".git", ws / "git")
+    with pytest.raises(vault.SnapshotError, match="cannot read symlink target"):
+        engine._git_worktree_changes(cat, {}, repo, repo, ".", ws, [repo], [], {}, 0)
+
+
+def test_inspect_dir_hints_discloses_unreadable_subdirs_and_witness_errors(tmp_path, monkeypatch):
+    """WO-5: _inspect_dir_hints and scan_unaccounted disclose non-FileNotFoundError OSError/GuardError explicitly."""
+    cat, _cfg, home, _local, _state, dec_dir = _make_engine_fixture(tmp_path)
+    mystery = home / ".config" / "mystery-dir"
+    good_sub = mystery / "good-sub"
+    bad_sub = mystery / "locked-sub"
+    witness_bad = mystery / "witness-bad"
+    good_sub.mkdir(parents=True)
+    bad_sub.mkdir(parents=True)
+    witness_bad.mkdir(parents=True)
+    (good_sub / "ok.txt").write_text("hi", encoding="utf-8")
+    (bad_sub / "db.sqlite-journal").write_text("j", encoding="utf-8")
+
+    real_scandir = os.scandir
+    real_capture_witness = engine.capture_witness
+    real_check_live_holders = engine.check_live_holders
+    mystery_witness = real_capture_witness(str(mystery))
+    mystery_holders = real_check_live_holders(str(mystery))
+
+    def fake_scandir(path):
+        if Path(path) == bad_sub:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_scandir(path)
+
+    def fake_capture_witness(path):
+        if Path(path) == mystery:
+            return mystery_witness
+        if Path(path) == witness_bad:
+            raise decisions.GuardError("witness unreadable for test")
+        return real_capture_witness(path)
+
+    def fake_check_live_holders(path):
+        if Path(path) == mystery:
+            return mystery_holders
+        return real_check_live_holders(path)
+
+    monkeypatch.setattr(os, "scandir", fake_scandir)
+    monkeypatch.setattr(engine, "capture_witness", fake_capture_witness)
+    monkeypatch.setattr(engine, "check_live_holders", fake_check_live_holders)
+
+    dir_count, _journals, sample_children, unreadable_errors = engine._inspect_dir_hints(str(mystery))
+    assert dir_count >= 1
+    assert any("locked-sub" in e and "not known" in e and "PermissionError" in e for e in unreadable_errors)
+    assert any("witness-bad" in e and "not known" in e and "GuardError" in e for e in unreadable_errors)
+    bad_child = next(c for c in sample_children if c["name"] == "witness-bad")
+    assert bad_child["entry_type"] == "not known"
+    assert "GuardError" in bad_child["error"]
+
+    # Through scan_unaccounted, unreadable_errors are surfaced explicitly on the unaccounted entry hints.
+    rows = scan_unaccounted(cat, dec_dir, prev_seen={}, persist_seen=False)
+    mystery_row = next(r for r in rows if r["canonical_path"] == str(mystery))
+    assert mystery_row["hints"]["unreadable_errors"] == unreadable_errors
+    rendered = health.render_unaccounted(rows)
+    assert "unreadable:" in rendered
+    assert "locked-sub" in rendered

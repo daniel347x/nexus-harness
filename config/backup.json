@@ -206,10 +206,6 @@
     "library-weekly-transcripts": 691200,
     "verify": 691200
   },
-  "daily_lock_wait_seconds": 900,
-  "six_hour_lock_wait_seconds": 3600,
-  "library_lock_wait_seconds": 3600,
-  "verify_lock_wait_seconds": 3600,
   "groups": {
     "A": {
       "title": "small and critical (explicit allowlist): registries, logins, account homes, dotfiles, timers, small state, proxy",
@@ -576,7 +572,6 @@
         "daily"
       ],
       "level": 6,
-      "command_timeout": 120,
       "path": [
         "~/.local/node-v24.20.0-linux-x64/bin",
         "~/.local/bin",

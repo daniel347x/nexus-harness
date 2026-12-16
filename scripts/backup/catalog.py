@@ -130,10 +130,6 @@ class Catalog:
     max_removals_per_run: int
     shrink: dict[str, Any]
     backup_due_s: dict[str, int]
-    daily_lock_wait_seconds: int
-    six_hour_lock_wait_seconds: int
-    library_lock_wait_seconds: int
-    verify_lock_wait_seconds: int
     gzip_workers: int
     parallel_gzip_min_bytes: int
     stage_reserve_bytes: int
@@ -678,10 +674,6 @@ def load_catalog(
         max_removals_per_run=default_max_rem,
         shrink=dict(cfg.get("shrink") or {}),
         backup_due_s=_parse_backup_due_s(cfg, resolved_cfg_path),
-        daily_lock_wait_seconds=int(cfg.get("daily_lock_wait_seconds", 900)),
-        six_hour_lock_wait_seconds=int(cfg.get("six_hour_lock_wait_seconds", 3600)),
-        library_lock_wait_seconds=int(cfg.get("library_lock_wait_seconds", 3600)),
-        verify_lock_wait_seconds=int(cfg.get("verify_lock_wait_seconds", 3600)),
         gzip_workers=int(cfg.get("gzip_workers", 8)),
         parallel_gzip_min_bytes=int(cfg.get("parallel_gzip_min_bytes", 268435456)),
         stage_reserve_bytes=int(cfg.get("stage_reserve_bytes", 8589934592)),

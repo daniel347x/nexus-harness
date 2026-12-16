@@ -15,6 +15,7 @@ Clock-free, recorded-facts-only evaluation (U8-P9 / 15-s15:117-126):
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -160,7 +161,6 @@ class DefaultSystemdPort:
             done = subprocess.run(
                 argv,
                 capture_output=True,
-                timeout=10,
                 env=dict(os.environ, LC_ALL="C", TZ="UTC"),
                 cwd=str(HERE),
                 stdin=subprocess.DEVNULL,
@@ -362,7 +362,6 @@ def _tool_commit() -> str:
             ["git", "-C", str(HERE), "rev-parse", "--short", "HEAD"],
             capture_output=True,
             text=True,
-            timeout=10,
             stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError) as err:
@@ -841,6 +840,96 @@ def _strict_critical_alarm_exists(alarms: dict[str, dict[str, Any]], cat: Catalo
 # ---------------------------------------------------------------- N-10 backup-due rings (Room + --first)
 
 
+def _epoch_to_iso(raw: Any) -> str | None:
+    """Convert a finite numeric epoch or ISO-8601 UTC value into canonical UTC ISO-8601, or None."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val):
+            return None
+        return iso(datetime.fromtimestamp(val, timezone.utc))
+    if isinstance(raw, str) and raw.strip():
+        text = raw.strip()
+        try:
+            val = float(text)
+        except ValueError:
+            parsed = _parse_iso(text)
+            return iso(parsed) if parsed is not None else None
+        if not math.isfinite(val):
+            return None
+        return iso(datetime.fromtimestamp(val, timezone.utc))
+    return None
+
+
+def _wake_due_to_iso(wake: Any) -> str | None:
+    """Parse an `at:<epoch>` wake string into canonical UTC ISO-8601, or None when absent/unparseable."""
+    if not isinstance(wake, str):
+        return None
+    text = wake.strip()
+    if not text.startswith("at:"):
+        return None
+    payload = text[3:].strip()
+    if not payload:
+        return None
+    return _epoch_to_iso(payload)
+
+
+def _due_key_last_good(report: Mapping[str, Any], key: str, ring: Mapping[str, Any]) -> str | None:
+    """Resolve the display-only last_good_at timestamp for one due key from report records."""
+    direct = ring.get("last_good_at")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    tiers = report.get("tiers")
+    if isinstance(tiers, Mapping):
+        tier_entry = tiers.get(key)
+        if isinstance(tier_entry, Mapping):
+            val = tier_entry.get("last_good_at")
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    if key == "verify":
+        verify = report.get("verify")
+        if isinstance(verify, Mapping):
+            last_ok = verify.get("last_ok")
+            if isinstance(last_ok, Mapping):
+                val = last_ok.get("finished_at") or last_ok.get("last_good_at")
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            for cand in ("last_good_at", "finished_at"):
+                val = verify.get(cand)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    if key == "k-second":
+        sec = report.get("git_second_disk")
+        if isinstance(sec, Mapping):
+            for cand in ("last_good_at", "finished_at"):
+                val = sec.get(cand)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    if key.startswith("library-"):
+        library = report.get("library")
+        if isinstance(library, Mapping):
+            if key.startswith("library-weekly-"):
+                label = key[len("library-weekly-") :]
+                weekly = library.get("weekly")
+                if isinstance(weekly, Mapping):
+                    sub = weekly.get(label)
+                    if isinstance(sub, Mapping):
+                        for cand in ("last_good_at", "finished_at"):
+                            val = sub.get(cand)
+                            if isinstance(val, str) and val.strip():
+                                return val.strip()
+            else:
+                sub_key = key[len("library-") :]
+                sub = library.get(sub_key)
+                if isinstance(sub, Mapping):
+                    for cand in ("last_good_at", "finished_at"):
+                        val = sub.get(cand)
+                        if isinstance(val, str) and val.strip():
+                            return val.strip()
+    return None
+
+
 def _read_due_rings(
     cat: Catalog,
     problems: list[str],
@@ -874,6 +963,8 @@ def _read_due_rings(
                     "key": key,
                     "state": "not_known",
                     "error": f"not known ({eff_error})",
+                    "renewed_at": None,
+                    "due_at": None,
                     "passed_at": None,
                 }
             return due_out
@@ -883,7 +974,14 @@ def _read_due_rings(
                 ans = active_room.backup_deadline(key)
             except Exception as err:  # noqa: BLE001 — fail closed as red due reading
                 err_txt = f"not known ({type(err).__name__}: {err})"
-                due_out[key] = {"key": key, "state": "not_known", "error": err_txt, "passed_at": None}
+                due_out[key] = {
+                    "key": key,
+                    "state": "not_known",
+                    "error": err_txt,
+                    "renewed_at": None,
+                    "due_at": None,
+                    "passed_at": None,
+                }
                 problems.append(f"backup due ring {key}: {err_txt}")
                 continue
 
@@ -894,13 +992,17 @@ def _read_due_rings(
                 raw_passed = msg.get("passed_at")
                 passed_at_iso: str | None = None
                 if m_state == "passed" and raw_passed is not None:
-                    passed_at_iso = iso(datetime.fromtimestamp(float(raw_passed), timezone.utc))
+                    passed_at_iso = _epoch_to_iso(raw_passed)
+                renewed_at_iso = _epoch_to_iso(msg.get("created_at"))
+                due_at_iso = _wake_due_to_iso(msg.get("wake"))
                 due_out[key] = {
                     "key": key,
                     "n": data.get("n"),
                     "message_id": data.get("message_id"),
                     "state": m_state,
                     "wake": msg.get("wake"),
+                    "renewed_at": renewed_at_iso,
+                    "due_at": due_at_iso,
                     "passed_at": passed_at_iso,
                     "sender": msg.get("sender"),
                     "body": msg.get("body"),
@@ -908,15 +1010,24 @@ def _read_due_rings(
                 if m_state == "passed":
                     body_text = msg.get("body") or ""
                     suffix = f": {body_text}" if body_text else ""
+                    since_txt = renewed_at_iso or "not recorded"
+                    due_txt = due_at_iso or "not recorded"
                     problems.append(
-                        f"no renewal of the {key} backup deadline recorded; ring passed at {passed_at_iso}{suffix}"
+                        f"no renewal of the {key} backup deadline recorded since {since_txt}; "
+                        f"it fell due at {due_txt} (ring passed at {passed_at_iso}){suffix}"
                     )
             else:
                 code = ans.get("code") if isinstance(ans, dict) else None
                 if code is None and isinstance(ans, dict) and isinstance(ans.get("error"), dict):
                     code = ans["error"].get("code")
                 if code == "not_found":
-                    due_out[key] = {"key": key, "state": "not_recorded", "passed_at": None}
+                    due_out[key] = {
+                        "key": key,
+                        "state": "not_recorded",
+                        "renewed_at": None,
+                        "due_at": None,
+                        "passed_at": None,
+                    }
                 else:
                     msg_txt = (
                         ans.get("message")
@@ -924,7 +1035,14 @@ def _read_due_rings(
                         else str(ans)
                     )
                     err_txt = f"not known ({code or 'error'}: {msg_txt})"
-                    due_out[key] = {"key": key, "state": "not_known", "error": err_txt, "passed_at": None}
+                    due_out[key] = {
+                        "key": key,
+                        "state": "not_known",
+                        "error": err_txt,
+                        "renewed_at": None,
+                        "due_at": None,
+                        "passed_at": None,
+                    }
                     problems.append(f"backup due ring {key}: {err_txt}")
     finally:
         if owned_room is not None:
@@ -1020,7 +1138,7 @@ def evaluate_status_with_due(cat: Catalog, ports: Any) -> HealthVerdict:
 #   id=backup@evaluate_health,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Clock-free read-only 3-state ok|degraded|red health evaluation from recorded facts only: serializes systemd ExecMainExitTimestamp as units[u].exited_at (U9K-2) and 'not known'+red on unknown/empty unit Result without reconciling runs.jsonl, reads Room.backup_deadline(key) into due with ISO-8601 passed_at matching backup_status.py, computes display-only last_good_at fresh from vault records only, and fails closed red on any unreadable figure, corrupt decision, runs.jsonl error, _tool_commit error, or systemd_port error.,
+#   comment=Clock-free read-only 3-state ok|degraded|red health evaluation from recorded facts only: serializes systemd ExecMainExitTimestamp as units[u].exited_at (U9K-2) and 'not known'+red on unknown/empty unit Result without reconciling runs.jsonl, reads Room.backup_deadline(key) into due with ISO-8601 renewed_at, due_at, and passed_at, computes display-only last_good_at fresh from vault records only, and fails closed red on any unreadable figure, corrupt decision, runs.jsonl error, _tool_commit error, or systemd_port error.,
 # ]
 def evaluate_health(
     cat: Catalog,
@@ -1613,7 +1731,7 @@ def ack_alarms(
     receipts = root / "receipts"
     receipts.mkdir(parents=True, exist_ok=True)
 
-    with run_lock(cat, 60, "ack") as lock:
+    with run_lock(cat, True, "ack") as lock:
         if lock["busy"]:
             raise GuardError("a backup run is in progress; retry oc.sh backup ack in a moment")
         domains = migrate_legacy_alarm(root, cat, now_dt)
@@ -1711,8 +1829,22 @@ def render_text(verdict: HealthVerdict | dict[str, Any]) -> str:
             if not isinstance(ring, dict):
                 continue
             rstate = ring.get("state") or "not_known"
-            detail = ring.get("passed_at") or ring.get("wake") or ""
-            dbits.append(f"{key}={rstate}" + (f"({detail})" if detail else ""))
+            renewed_txt = ring.get("renewed_at")
+            due_txt = ring.get("due_at") or _wake_due_to_iso(ring.get("wake"))
+            passed_txt = ring.get("passed_at")
+            last_good_txt = _due_key_last_good(report, key, ring)
+            parts: list[str] = []
+            if renewed_txt:
+                parts.append(f"renewed={renewed_txt}")
+            if due_txt:
+                parts.append(f"due={due_txt}")
+            if passed_txt:
+                parts.append(f"passed={passed_txt}")
+            if not parts and ring.get("error"):
+                parts.append(str(ring["error"]))
+            if last_good_txt:
+                parts.append(f"last_good={last_good_txt}")
+            dbits.append(f"{key}={rstate}" + (f" ({', '.join(parts)})" if parts else ""))
         if dbits:
             lines.append("  due             " + " · ".join(dbits))
     for name, group in sorted((report.get("groups") or {}).items()):
@@ -1791,6 +1923,9 @@ def render_unaccounted(entries: Sequence[UnaccountedEntry | dict[str, Any]]) -> 
         hot = hints.get("sqlite_hot_journals") or []
         if hot:
             lines.append(f"    hot journals: {', '.join(hot[:5])}")
+        unreadable = hints.get("unreadable_errors") or []
+        if unreadable:
+            lines.append(f"    unreadable: {'; '.join(unreadable[:5])}")
         if holders.get("open_fd_pids"):
             lines.append(f"    open_fd_pids: {holders['open_fd_pids']}")
     return "\n".join(lines)

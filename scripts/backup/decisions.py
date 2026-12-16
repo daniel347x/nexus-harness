@@ -31,7 +31,7 @@ import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Sequence
+from typing import TYPE_CHECKING, Any, Iterator, Mapping, Sequence
 
 if TYPE_CHECKING:
     from .catalog import Catalog
@@ -100,31 +100,18 @@ def _new_id(prefix: str, now: datetime | None = None) -> str:
     return f"{prefix}-{stamp}-{secrets.token_hex(4)}"
 
 
-def _detect_session() -> str | None:
-    """The CLI's session, read lazily through the one Room API; None whenever the control plane is offline.
+def _detect_session(environ: Mapping[str, Any] | None = None) -> str:
+    """Read caller session identity strictly through I-3 (`engine.identity.session_identity`).
 
-    `engine.room` is imported by name at call time (never at module import), so this module keeps its
-    standard-library-only import surface for `delete_guard.py` and every offline backup operation.
+    `engine.identity` is imported lazily by name (and is pure Python stdlib), keeping this module's
+    standard-library-only import surface for `delete_guard.py` and offline backup operations.
+    Raises `engine.identity.IdentityRefused` (`no_identity` or `several_identities`) when caller
+    identity cannot be established.
     """
     import importlib
 
-    try:
-        Room = importlib.import_module("engine.room").Room
-    except Exception:
-        return None
-    room = None
-    try:
-        room = Room.open()
-        ans = room.me()
-        if isinstance(ans, dict) and ans.get("ok") and isinstance(ans.get("data"), dict):
-            sess = ans["data"].get("session")
-            return str(sess).strip() if isinstance(sess, str) and sess.strip() else None
-        return None
-    except Exception:
-        return None
-    finally:
-        if room is not None:
-            room.store.close()
+    identity_mod = importlib.import_module("engine.identity")
+    return identity_mod.session_identity(environ)
 
 
 def resolve_decisions_dir(decisions_dir: Path | str | None = None) -> Path:
@@ -193,25 +180,36 @@ class HolderEvidence:
 @dataclass(frozen=True)
 class AuthorizedBy:
     role: str  # "dan" | "manager" | "desk"
-    actor: str
+    actor: str | None
     authority_ref: str
     session: str | None = None
+    session_refusal: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "role": self.role,
             "actor": self.actor,
             "authority_ref": self.authority_ref,
             "session": self.session,
         }
+        if self.session_refusal is not None:
+            out["session_refusal"] = self.session_refusal
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AuthorizedBy:
+        raw_actor = data.get("actor")
+        actor = None if raw_actor is None else str(raw_actor)
+        raw_session = data.get("session")
+        session = None if raw_session is None else str(raw_session)
+        raw_refusal = data.get("session_refusal")
+        session_refusal = None if raw_refusal is None else str(raw_refusal)
         return cls(
             role=str(data["role"]),
-            actor=str(data["actor"]),
+            actor=actor,
             authority_ref=str(data["authority_ref"]),
-            session=data.get("session"),
+            session=session,
+            session_refusal=session_refusal,
         )
 
 
@@ -1190,7 +1188,7 @@ def _validate_authority_ref(ref: str) -> str:
 #   id=backup.decisions@create_decision,
 #   slice_labels=opc-backup,opc-delete-guard,opc-stores,
 #   kind=ast,
-#   comment=Validates a delete/ignore/allowlist DecisionRequest against config/delete-guard.json danger_hit and MANAGED declarations, vault/state bidirectional containment, config/actors.toml authorities and H19 codecs for a new authority_ref, captures -shm-immune disk witnesses outside decisions.lock, defaults expires_at strictly to null, prunes consumed/receipts older than 90 days on write, and writes a backup-decision/1 Decision-Record v1 (schema_version 1, decision_sha256 unchanged) atomically under <1 ms decisions.lock.,
+#   comment=Validates a delete/ignore/allowlist DecisionRequest against config/delete-guard.json danger_hit and MANAGED declarations, vault/state bidirectional containment, config/actors.toml authorities and H19 codecs for a new authority_ref, captures -shm-immune disk witnesses outside decisions.lock, records caller session strictly via I-3 engine.identity.session_identity (null + session_refusal on IdentityRefused) and explicit --by-actor or null, defaults expires_at strictly to null, prunes consumed/receipts older than 90 days on write, and writes a backup-decision/1 Decision-Record v1 atomically under <1 ms decisions.lock.,
 # ]
 def create_decision(
     req: DecisionRequest,
@@ -1285,13 +1283,25 @@ def create_decision(
     now = utc_now()
     created_at = utc_iso(now)
     decision_id = _new_id("bd", now)
-    actor = req.by_actor.strip() if isinstance(req.by_actor, str) and req.by_actor.strip() else req.by_role.capitalize()
-    session = req.session if req.session is not None else _detect_session()
+    actor = req.by_actor.strip() if isinstance(req.by_actor, str) and req.by_actor.strip() else None
+    session_refusal: str | None = None
+    if req.session is not None:
+        session: str | None = req.session
+    else:
+        import importlib
+
+        identity_mod = importlib.import_module("engine.identity")
+        try:
+            session = _detect_session()
+        except identity_mod.IdentityRefused as err:
+            session = None
+            session_refusal = str(err.code)
     auth = AuthorizedBy(
         role=req.by_role,
         actor=actor,
         authority_ref=req.by_ref.strip(),
         session=session,
+        session_refusal=session_refusal,
     )
     expires_at = req.expires_at  # None by default ([ap:XY27PH], A12)
     sha = _compute_decision_sha256(
