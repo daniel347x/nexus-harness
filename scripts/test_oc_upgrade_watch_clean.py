@@ -21,6 +21,28 @@ import oc_upgrade_watch
 import opencode_parts
 
 
+def test_attested_upgrade_notice_writes_real_memory_mail(tmp_path, monkeypatch):
+    from _test_u3_host_fixture import open_union_engine_store
+    from engine import identity
+
+    cgroup = tmp_path / "upgrade-watch.cgroup"
+    cgroup.write_text("0::/system.slice/oc-upgrade-watch.service\n", encoding="utf-8")
+    ns = tmp_path / "upgrade-watch.ns"
+    ns.symlink_to(identity.INIT_CGROUP_NS)
+    monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", cgroup)
+    monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns)
+    with open_union_engine_store() as store:
+        message, created = oc_upgrade_watch.send_inbox_notice(
+            "Private upgrade notice.", key="upgrade-watch:offline-notice", store=store, now=1700000000.0,
+        )
+        assert created is True
+        saved = Room(store).message(message["id"])["data"]
+        assert saved["sender"] == "job:oc-upgrade-watch"
+        assert saved["to"] == "role:inbox"
+        assert saved["kind"] == "notice"
+        assert saved["body"] == "Private upgrade notice."
+
+
 def test_alert_from_own_check_only_no_installed_verdict_no_swallows(tmp_path: Path) -> None:
     src = Path(oc_upgrade_watch.__file__).read_text(encoding="utf-8")
     assert "installed_verdict" not in src

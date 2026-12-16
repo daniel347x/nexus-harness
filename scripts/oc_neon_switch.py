@@ -245,10 +245,10 @@ def _format_session_lines(sessions: Sequence[Mapping[str, Any]]) -> list[str]:
 #   id=opc@oc_neon_switch._format_quiet,
 #   slice_labels=opc-neon-host,opc-session-lifecycle,opc-runtime-compat,
 #   kind=ast,
-#   comment=Formats the display-only Room quiet read for operator-named sessions or program seat holders only (display turn, process, shows, and current NEON_LOGIN_PATH account; decides nothing from turn or prompt-open state).,
+#   comment=Format display-only Room session facts and the real Neon login identity/status/reason; no invented account label or turn-based decision.,
 # ]
 def _format_quiet(result: dict[str, Any]) -> str:
-    """Render display-only Room session facts and the current Neon login account."""
+    """Render Room display facts and the current Neon login identity, status, and reason."""
     sessions = result.get("sessions") or []
     lines = [
         f"scope: {result.get('scope')}",
@@ -263,7 +263,7 @@ def _format_quiet(result: dict[str, Any]) -> str:
         tail = f" ({login_acct.get('identity') or 'unknown'})"
         if login_acct.get("reason"):
             tail += f" [{login_acct['reason']}]"
-        lines.append(f"login_account: {login_acct.get('label')}{tail}")
+        lines.append(f"login_account: {login_acct.get('status')}{tail}")
     return "\n".join(lines)
 
 
@@ -304,13 +304,12 @@ def _cmd_quiet(args, *, store: Store | None = None, login_path: str | os.PathLik
 
     from claude_headless import antigravity
 
-    acct = antigravity.login_account(login_path=login_path, retry_delay=0)
+    acct = antigravity.login_account(login_path=login_path)
     login_summary: dict[str, Any] = {
         "identity": acct.get("identity"),
-        "label": acct.get("label", "neon:unknown"),
+        "status": acct.get("status"),
+        "reason": acct.get("reason"),
     }
-    if acct.get("reason"):
-        login_summary["reason"] = acct["reason"]
 
     result: dict[str, Any] = {
         "ok": True,

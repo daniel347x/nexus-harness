@@ -426,6 +426,59 @@ def test_unit_files_hung_run_literal_and_stop_report() -> None:
     }
 
 
+def test_program_room_error_is_loud_and_stops_before_resume(tmp_path, monkeypatch):
+    eng = _open_engine(tmp_path)
+    try:
+        _seed_session(eng, sid="cc-private-read-failure", program="[ap:PRIVATE]")
+        monkeypatch.setattr(Room, "program", lambda *args, **kwargs: {
+            "ok": False, "code": "unknown_coverage", "message": "Private program read failed.",
+        })
+        client = _RecordingClient()
+        output = io.StringIO()
+        rc, results = oc_session_recover.run_once(store=eng, client=client, out=output)
+        assert rc == 1 and results == [] and client.calls == []
+        assert "unknown_coverage" in output.getvalue()
+        assert "Private program read failed." in output.getvalue()
+    finally:
+        eng.close()
+
+
+@pytest.mark.parametrize("config_text", [
+    None,
+    "[path\n",
+    "schema = 1\n",
+    'schema = 1\n[path]\nbase_posix_path = []\n',
+    'schema = 1\n[path]\nbase_posix_path = [""]\n',
+    'schema = 1\n[path]\nbase_posix_path = ["relative/bin"]\n',
+    'schema = 1\n[path]\nbase_posix_path = "/usr/bin"\n',
+])
+def test_default_service_path_fails_on_missing_or_malformed_inventory(tmp_path, monkeypatch, config_text):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    config = tmp_path / "config"
+    config.mkdir()
+    if config_text is not None:
+        (config / "native_surface.toml").write_text(config_text, encoding="utf-8")
+    monkeypatch.setattr(oc_session_recover, "HERE", scripts)
+    with pytest.raises(RuntimeError, match="native_surface.toml"):
+        oc_session_recover._default_service_path("/home/private")
+
+
+def test_default_service_path_uses_inventory_and_both_user_bins(tmp_path, monkeypatch):
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    config = tmp_path / "config"
+    config.mkdir()
+    (config / "native_surface.toml").write_text(
+        'schema = 1\n[path]\nbase_posix_path = ["/usr/bin", "/bin", "/usr/bin"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(oc_session_recover, "HERE", scripts)
+    assert oc_session_recover._default_service_path("/home/private") == (
+        "/home/private/.local/bin:/home/private/.opencode/bin:/usr/bin:/bin"
+    )
+
+
 def test_install_renders_system_units_with_injected_runner(tmp_path: Path) -> None:
     seen: list[tuple[list[str], str | None]] = []
 
