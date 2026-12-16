@@ -1,8 +1,7 @@
 """Canonical Manager-Session identity: one spelling for a frozen, orderable logical id.
 
-Pure standard library: no engine, Workflowy or filesystem dependency. Live identity belongs to
-the seats tenures; ``import_historical_title`` exists only for the one-time import of archived
-titles.
+Pure standard library: no engine, Workflowy or filesystem dependency. Syntax-only codec for
+Manager-Session identifiers; live seat identity belongs solely to ``engine.sqlite3`` via Room.
 """
 from __future__ import annotations
 
@@ -85,16 +84,6 @@ def extract_from_dock_name(name: Any) -> ManagerSessionId | None:
         return None
 
 
-def import_historical_title(text: Any) -> ManagerSessionId | None:
-    """One-time historical import: the first valid Manager-Session-NNN[-x] anywhere, or None."""
-    for match in _HISTORICAL.finditer("" if text is None else str(text)):
-        try:
-            return ManagerSessionId(int(match.group(1)), match.group(2) or "")
-        except ValueError:
-            continue
-    return None
-
-
 # @beacon[
 #   id=manager-session-ids@find_manager_sessions,
 #   slice_labels=opc-engine,opc-addressing,
@@ -124,5 +113,5 @@ def grammar_descriptor() -> dict[str, Any]:
         "canonical_pattern": r"Manager-Session-\d{3,}(?:-[a-z])?",
         "bare_pattern": r"\d+(?:[.-]?[a-z])?",
         "min_ordinal": 1,
-        "historical_import": True,
+        "historical_import": False,
     }

@@ -1,0 +1,23 @@
+[Unit]
+Description=Scheduled standing check-in notice to role:inbox (opencode-companion oc.sh standing check-in)
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target
+ConditionPathExists=!/var/lib/oc-tripwire/halt.lock
+
+[Service]
+# Scheduled hourly check-in job (Unit 8 U8-P13, Design §5.1 act 2):
+# sends one keyed notice check-in:<INVOCATION_ID> to role:inbox as kernel-attested job:oc-check-in on schedule alone.
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PATH=@PATH@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" standing check-in
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# Hung-run limit: new at C7, 0 healthy systemd runs (a run is one keyed send): 3600 s floor per Desk D-504; measured 2026-12-15.
+# Approval: Dan [ap:ERSQ0A]; Manager-Session-417 M-6065/M-6069; Desk D-460/D-481/D-504.
+TimeoutStartSec=3600
+TimeoutStopSec=3600
+Nice=10
+ProtectSystem=full
