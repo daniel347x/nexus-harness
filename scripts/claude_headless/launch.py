@@ -1243,14 +1243,10 @@ def build_launch(
     write(mcp_path, mcp_bytes)
 
     agents_bytes = None
-    if role == 'Manager':
-        from .quick_agent import manager_quick_definition
-        agents, agents_provenance = manager_quick_definition()
-        agents_bytes = (json.dumps(agents, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
-        write(run_dir / 'agents.json', agents_bytes)
-    elif saved_launch.get('agents_sha256'):
-        # A fork of a Manager, and its resumes: the base's per-run agent definitions, byte-identical. They shape
-        # the Agent tool's description, which every request carries; regenerated ones would miss the cache.
+    agents_provenance = None
+    if saved_launch.get('agents_sha256'):
+        # Carried pre-C7 Manager snapshots (and their forks/resumes): preserve stored agents.json byte-identical.
+        # Fresh Manager launches never generate agents.json (manager-quick retired at C7, [ap:U2PV19]).
         agents_bytes = (source / 'agents.json').read_bytes()
         if _sha256(agents_bytes) != saved_launch['agents_sha256']:
             raise ValueError(('fork' if fork_from else 'resume') + ' agents.json differs from snapshot')
@@ -1266,7 +1262,7 @@ def build_launch(
         "--replay-user-messages",
         "--include-partial-messages",
         "--thinking-display", "summarized",
-        *(['--forward-subagent-text'] if role == 'Manager' else []),
+        *(['--forward-subagent-text'] if (role == 'Manager' and agents_bytes is not None) else []),
         "--permission-prompt-tool", "stdio",
         "--permission-prompts", "host",
         "--permission-mode", "manual",
@@ -1315,11 +1311,8 @@ def build_launch(
     if source is None:
         from .host_start import _identity_from_file
         safe['companion_source'] = _identity_from_file(__file__)
-        qw_sha = quick_worker_agents_sha256
-        if qw_sha is None and agents_bytes is not None and isinstance(agents_provenance, dict):
-            qw_sha = agents_provenance.get('source_sha256')
-        if qw_sha:
-            safe['quick_worker_agents_sha256'] = qw_sha
+        if quick_worker_agents_sha256:
+            safe['quick_worker_agents_sha256'] = quick_worker_agents_sha256
     else:
         if 'companion_source' in saved_launch:
             safe['companion_source'] = saved_launch['companion_source']

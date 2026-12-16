@@ -967,11 +967,8 @@ def test_the_launch_module_keeps_its_opc_basic_beacon():
 
 @pytest.fixture
 def manager_doctrine(tmp_path, monkeypatch):
-    """A scratch quick-worker doctrine, so a Manager launch needs no repository checkout."""
-    from claude_headless import quick_agent
-    source = tmp_path / "quick-worker-AGENTS.md"
-    source.write_text("fixture doctrine\n", encoding="utf-8")
-    monkeypatch.setattr(quick_agent, "SOURCE", source)
+    """Retained no-op fixture after manager-quick retirement ([ap:U2PV19])."""
+    return None
 
 
 def envelope_inputs(*, tools=("Bash", "Read"), sources="", profile_env=None, inherited_env=None,
@@ -1494,18 +1491,38 @@ def test_a_manager_pins_the_native_fork_subagent_off_and_records_it(tmp_path, ma
 
 
 def test_a_worker_fork_of_a_manager_carries_its_agents_and_request_env(tmp_path, manager_doctrine):
-    """A Manager base forked into a worker (its --fork-self): the stored agents.json byte-identical behind --agents (it
-    shapes the Agent tool, which every request carries), the recorded request env and the Manager's tools; never
-    --forward-subagent-text (stream output only). The fork's own resume keeps both."""
+    """Fresh Manager launches emit no agents.json or --forward-subagent-text ([ap:U2PV19]); a carried pre-C7
+    Manager base carrying agents.json forked into a worker still preserves stored agents.json byte-identical
+    behind --agents and keeps its recorded request_env and role_policy without --forward-subagent-text."""
     base, fork, first = base_snapshot(tmp_path, role="Manager")
+    assert not (base / "agents.json").exists()
+    assert "--agents" not in first["argv"] and "--forward-subagent-text" not in first["argv"]
+    assert "agents_sha256" not in first["safe"]
+    assert "Agent" not in first["safe"]["role_policy"]["tools"]
+    assert "SendMessage" not in first["safe"]["role_policy"]["tools"]
+
+    # Simulate a carried pre-C7 Manager snapshot that still carries agents.json and Agent/SendMessage tools.
+    carried_agents = b'{"manager-quick":{"prompt":"carried"}}\n'
+    (base / "agents.json").write_bytes(carried_agents)
+    carried_safe = {
+        **first["safe"],
+        "agents_sha256": hashlib.sha256(carried_agents).hexdigest(),
+        "agents_provenance": {"source_sha256": "carried-pre-c7"},
+        "role_policy": {
+            **first["safe"]["role_policy"],
+            "tools": [*first["safe"]["role_policy"]["tools"], "Agent", "SendMessage"],
+        },
+    }
+    (base / "launch.json").write_text(json.dumps(carried_safe), encoding="utf-8")
+
     result = build(fork, native_uuid=FORK_ID, fork_from=SESSION_ID, snapshot_source=str(base), role="worker")
     argv = result["argv"]
-    assert (fork / "agents.json").read_bytes() == (base / "agents.json").read_bytes()
+    assert (fork / "agents.json").read_bytes() == carried_agents
     assert pair(argv, "--agents") == str(fork / "agents.json") and "--forward-subagent-text" not in argv
-    assert result["safe"]["agents_sha256"] == first["safe"]["agents_sha256"]
+    assert result["safe"]["agents_sha256"] == carried_safe["agents_sha256"]
     assert result["env"]["CLAUDE_CODE_FORK_SUBAGENT"] == "0"
     assert result["safe"]["request_env"] == first["safe"]["request_env"]
-    assert result["safe"]["role_policy"] == first["safe"]["role_policy"]      # Agent and SendMessage included
+    assert result["safe"]["role_policy"] == carried_safe["role_policy"]      # Agent and SendMessage preserved on carried snapshot
     assert "Agent" in result["safe"]["role_policy"]["tools"]
     for name in ("prompt.md", "settings.json", "mcp.json"):
         assert (fork / name).read_bytes() == (base / name).read_bytes()
@@ -1514,7 +1531,7 @@ def test_a_worker_fork_of_a_manager_carries_its_agents_and_request_env(tmp_path,
     later = tmp_path / "fork-g000002"
     later.mkdir()
     resumed = build(later, native_uuid=FORK_ID, resume=True, snapshot_source=str(fork), role="worker")
-    assert (later / "agents.json").read_bytes() == (base / "agents.json").read_bytes()
+    assert (later / "agents.json").read_bytes() == carried_agents
     assert "--agents" in resumed["argv"] and resumed["env"]["CLAUDE_CODE_FORK_SUBAGENT"] == "0"
 
 
@@ -1546,8 +1563,13 @@ def test_a_worker_fork_of_a_conductor_keeps_its_replace_mode_policy_and_carries_
 def test_a_manager_fork_refuses_changed_agents_or_an_unreviewed_request_env(tmp_path, manager_doctrine):
     changed, tampered = tmp_path / "changed", tmp_path / "tampered"
     changed.mkdir(); tampered.mkdir()
-    base, fork, _ = base_snapshot(changed, role="Manager")
+    base, fork, first = base_snapshot(changed, role="Manager")
+    carried_agents = b'{"manager-quick":{"prompt":"carried"}}\n'
     (base / "agents.json").write_bytes(b"[]\n")
+    (base / "launch.json").write_text(
+        json.dumps({**first["safe"], "agents_sha256": hashlib.sha256(carried_agents).hexdigest()}),
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="agents.json differs"):
         build(fork, native_uuid=FORK_ID, fork_from=SESSION_ID, snapshot_source=str(base), role="worker")
     base, fork, first = base_snapshot(tampered, role="Manager")

@@ -149,11 +149,7 @@ class Gpt62AgentTwins(unittest.TestCase):
         self.assertEqual(actual, expected)
 
     def test_manager_entries_stay_on_6_1_at_their_old_speed_and_effort(self):
-        quick = agent_catalog.require_agent("manager-quick")
-        self.assertEqual(quick.model_ref, "openai/gpt-6.1-sol-fast#xhigh")
-        self.assertNotIn("gpt-6.2", quick.description)
-        self.assertNotIn("2.5 times", quick.description)
-        self.assertIn("872,000", quick.description)
+        self.assertNotIn("manager-quick", agent_catalog.load_catalog())
         gpt = agent_catalog.require_agent("manager-gpt")
         self.assertEqual(gpt.model_ref, "openai/gpt-6.1-sol-fast#medium")
         self.assertNotIn("gpt-6.2", gpt.description)
@@ -162,13 +158,6 @@ class Gpt62AgentTwins(unittest.TestCase):
     def test_both_manager_agents_render_currently_from_their_sources(self):
         front, _ = split(render("manager-gpt"))
         self.assertEqual(yaml.safe_load(front)["model"], agent_catalog.require_agent("manager-gpt").model_ref)
-        import prompt_composer
-
-        preamble = (REPO / "agents/prompts/overlays/opencode_manager_quick_preamble.md").read_text(encoding="utf-8")
-        _, body = split(render("manager-quick"))
-        expected = preamble + prompt_composer.compose("opencode_quick_doctrine", strict=True)["text"]
-        self.assertEqual(body, expected,
-                          "manager-quick rendering is stale: it must compose its preamble with marker-free doctrine")
 
 
 if __name__ == "__main__":

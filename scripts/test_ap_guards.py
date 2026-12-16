@@ -108,7 +108,7 @@ def check_g02(root: Path) -> list[str]:
                     found.append(f"config/agents.toml [body_templates.{tname}] retains H21 interim bridge_anchor")
                 if "external_doctrine_path" in cfg:
                     found.append(f"config/agents.toml [body_templates.{tname}] retains H21 interim external_doctrine_path")
-                if tname in ("conductor", "manager", "manager_gpt", "manager_quick"):
+                if tname in ("conductor", "manager", "manager_gpt"):
                     if "path" in cfg and "prompt_profile" not in cfg:
                         found.append(f"config/agents.toml [body_templates.{tname}] retains raw path instead of prompt_profile")
 

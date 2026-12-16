@@ -78,7 +78,6 @@ LEGACY_144_AGENTS: tuple[tuple[str, str, str, str | None, str | None, str, str, 
     ("kimi31-high", "subagent", "opencode", "kimi-code-plan-global/k3.1-pro", "high", "worker", "cast_worker", "active", None),
     ("kimi31-max", "subagent", "opencode", "kimi-code-plan-global/k3.1-pro", "max", "worker", "cast_worker", "active", None),
     ("manager-gpt", "primary", "opencode", "openai/gpt-6.1-sol-fast", "medium", "manager", "manager_gpt", "active", None),
-    ("manager-quick", "subagent", "opencode", "openai/gpt-6.1-sol-fast", "xhigh", "worker", "manager_quick", "active", None),
     ("manager", "primary", "opencode", "openai/gpt-6.1-sol-fast", "medium", "manager", "manager", "active", None),
     ("opus5-or", "subagent", "opencode", "openrouter/anthropic/claude-opus-5", "high", "worker", "cast_worker", "active", None),
     ("opus5", "subagent", "claude-code", "anthropic/claude-opus-5", "high", "worker", "cast_worker", "active", None),
@@ -242,7 +241,7 @@ def test_at_ap03_146_agent_completeness_and_parity():
     assert ac.MANAGED_AGENT_HEADER == "---\n# managed-by: opencode-companion/agent-catalog\n"
 
     catalog = ac.load_catalog()
-    assert len(catalog) == 146, f"expected 146 agents (144 legacy + 2 antigravity), got {len(catalog)}"
+    assert len(catalog) == 145, f"expected 145 agents (143 legacy + 2 antigravity), got {len(catalog)}"
 
     expected_names = {r[0] for r in LEGACY_144_AGENTS} | set(AGY_2_AGENTS)
     assert set(catalog.keys()) == expected_names, (
@@ -250,14 +249,14 @@ def test_at_ap03_146_agent_completeness_and_parity():
         f"extra={sorted(set(catalog) - expected_names)}"
     )
 
-    assert len(ac.opencode_agents()) == 117
+    assert len(ac.opencode_agents()) == 116
     assert len(ac.claude_only_agents()) == 27
     assert len(ac.antigravity_agents()) == 2
     assert sum(1 for s in catalog.values() if s.mode == "primary") == 3
-    assert sum(1 for s in catalog.values() if s.mode == "subagent") == 143
+    assert sum(1 for s in catalog.values() if s.mode == "subagent") == 142
     assert sum(1 for s in catalog.values() if s.status == "not_for_use") == 31
     assert sum(1 for s in catalog.values() if s.status == "retired") == 2
-    assert sum(1 for s in catalog.values() if s.status == "active") == 113
+    assert sum(1 for s in catalog.values() if s.status == "active") == 112
 
     for name, mode, backend, model, effort, perm, bt, status, expected_twin in LEGACY_144_AGENTS:
         spec = catalog[name]

@@ -74,13 +74,9 @@ class AgentFiles(unittest.TestCase):
                                      f'add the permissions block denying {", ".join(WORKER_DENIED_TOOLS)}')
         self.assertTrue(workers, 'no mode: subagent agent entries found')
 
-    def test_manager_quick_keeps_the_worker_tool_policy(self):
-        """The Manager's quick worker renders the same four-tool worker policy as every cast worker; its source
-        must not restore retired web denials."""
-        quick = yaml.safe_load(frontmatter(rendered('manager-quick')))
-        worker = yaml.safe_load(frontmatter(rendered('sol61')))
-        self.assertEqual(quick['permissions'], worker['permissions'])
-        self.assertEqual({r['action'] for r in quick['permissions']}, set(WORKER_DENIED_TOOLS))
+    def test_manager_quick_is_retired_from_catalog(self):
+        """manager-quick retired at C7 ([ap:U2PV19])."""
+        self.assertNotIn('manager-quick', agent_catalog.load_catalog())
 
     def test_every_agent_entry_names_its_mode(self):
         """The tool-denial rule keys on `mode`, so an entry without one would slip past it silently."""
