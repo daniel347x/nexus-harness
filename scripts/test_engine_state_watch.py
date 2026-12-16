@@ -191,7 +191,7 @@ def _seed_passing(store: Store) -> None:
             "VALUES ('ses_waiter', 'opencode', 'worker', 0, 0, 0, 1)"
         )
         message, _ = messages.insert_message(
-            tx, key="wait-test", kind="steer", sender=None, to="ses_waiter", body="Work", delivery="steer",
+            tx, key="wait-test", kind="steer", sender="ses_waiter", to="ses_waiter", body="Work", delivery="steer",
         )
         tx.execute("UPDATE messages SET state = 'passing', passed_to = 'ses_waiter' WHERE id = ?", (message["id"],))
 

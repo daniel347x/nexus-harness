@@ -143,8 +143,6 @@ def _base_core_row(sid: str, *, engine: str = "claude", role: str = "worker", pa
         "covered_seq": 0,
         "program_kind": "freestanding",
         "run_dir": f"/tmp/run/{sid}" if engine != "opencode" else None,
-        "cwd": f"/tmp/run/{sid}" if engine != "opencode" else None,
-        "effort": "high" if engine != "opencode" else None,
         "close_on_done": 0,
         "excluded_families": None,
         "prompt_source": None,
@@ -562,11 +560,13 @@ def test_f1_x3_x4_x13_x15_fillers_and_renew_login_records_signin(tmp_path: Path)
 
 
 def test_f1_x13_distinct_spool_offsets_commit_distinct_rate_limit_notices(tmp_path: Path) -> None:
-    cfg = _write_cfg(tmp_path)
     with _make_store(tmp_path) as store:
         with store.write("state") as tx:
-            state_sessions.start(tx, core_row=_base_core_row("cc-rate"), preflight=_ok_preflight(cfg))
-            tx.execute("UPDATE sessions SET spool = '/tmp/rate.bin', pid = 123, pid_start = 1 WHERE id = 'cc-rate'")
+            tx.execute(
+                "INSERT INTO sessions(id, engine, role, holds_seat, covered_seq, close_on_done, "
+                "generation, spool, pid, pid_start, started_at) "
+                "VALUES ('cc-rate', 'claude', 'worker', 0, 0, 0, 1, '/tmp/rate.bin', 123, 1, 1)"
+            )
         for offset in (120, 480):
             with store.write("state") as tx:
                 result = state_sessions.record_output(
