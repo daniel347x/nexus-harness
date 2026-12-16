@@ -1,0 +1,15 @@
+[Unit]
+Description=Keep explicitly retained Claude fork bases warm (opencode-companion oc.sh base_warm tick)
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target
+
+[Service]
+# Systemd oneshot default with no start deadline: F7 [ap:1GR8BN] & Desk D-686 (not on [ap:ERSQ0A]).
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PATH=@PATH@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" base_warm tick
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped

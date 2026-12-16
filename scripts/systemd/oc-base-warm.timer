@@ -1,0 +1,11 @@
+[Unit]
+Description=Check retained Claude fork bases once a minute (opencode-companion oc.sh base_warm tick)
+
+[Timer]
+OnBootSec=60
+OnUnitActiveSec=60
+AccuracySec=5
+Persistent=false
+
+[Install]
+WantedBy=timers.target
