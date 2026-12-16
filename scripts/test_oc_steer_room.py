@@ -867,14 +867,15 @@ def test_no_shell_command_reply_string_written(tmp_path: Path) -> None:
             assert "reply with" not in text
             assert "oc.sh steer" not in text
 
-        # Live oc_steer sends across program, --manager, and --desk
-        for key, cli in (
-            ("s1", ["[ap:PRG58T]", "--rules", "--key", "s1", "--file", str(f)]),
-            ("s2", ["--manager", "inbox", "--asks", "--key", "s2", "--file", str(f)]),
-            ("s3", ["--manager", "primary", "--desk", "42", "--writes", "--key", "s3", "--file", str(f)]),
+        # Live oc_steer sends across program, --manager, and held --desk
+        desk_env = _seed_session(store, "cc-desk-42", engine="claude", role="standing", seat="role:desk", seat_number=42, holds_seat=1)
+        for key, cli, send_env, sender_id in (
+            ("s1", ["[ap:PRG58T]", "--rules", "--key", "s1", "--file", str(f)], caller_env, "cc-mgr-421"),
+            ("s2", ["--manager", "inbox", "--asks", "--key", "s2", "--file", str(f)], caller_env, "cc-mgr-421"),
+            ("s3", ["--manager", "primary", "--desk", "42", "--asks", "--key", "s3", "--file", str(f)], desk_env, "cc-desk-42"),
         ):
-            assert oc_steer.run(oc_steer.build_parser().parse_args(cli), store=store, env=caller_env) == 0
-            row = Room.over(store).message_by_key(f"steer:cc-mgr-421:{key}")["data"]
+            assert oc_steer.run(oc_steer.build_parser().parse_args(cli), store=store, env=send_env) == 0
+            row = Room.over(store).message_by_key(f"steer:{sender_id}:{key}")["data"]
             assert "reply with" not in (row["body"] or "")
             assert "oc.sh steer" not in (row["body"] or "")
     finally:
@@ -2156,5 +2157,118 @@ def test_steer_passes_wake_none_so_f6_x14_schedules_inbox_and_desk(tmp_path: Pat
             assert rc == 0
             row = Room.over(store).message_by_key(f"steer:ses_x14_steer:{key}")["data"]
             assert row["wake"] == "now", row
+    finally:
+        store.close()
+
+
+def test_speak_as_desk_requires_hold_and_number_and_writes_no_reply_field(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WO 14 / F12 (11-s11:103,174): --desk NNN and --allocator require I-3 holds (+ matching seat_number), zero reply field."""
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store, "[ap:PRGD14]", notes_ap="[ap:NOTESD]")
+        worker_env = _seed_session(store, "ses_worker_f12", role="worker", socket="[ap:SOCKW1]")
+        former_desk_env = _seed_session(
+            store, "ses_desk_old", role="standing", seat="role:desk", seat_number=975, holds_seat=0, socket="[ap:SOCKD0]"
+        )
+        other_num_desk_env = _seed_session(
+            store, "ses_desk_976", role="standing", seat="role:desk", seat_number=976, holds_seat=1, socket="[ap:SOCKD1]"
+        )
+        pri_same_num_env = _seed_session(
+            store, "cc-pri-975", engine="claude", role="manager", seat="role:primary", seat_number=975, holds_seat=1
+        )
+        former_alloc_env = _seed_session(
+            store, "ses_alloc_old", role="standing", seat="role:allocator", seat_number=1, holds_seat=0
+        )
+        held_alloc_env = _seed_session(
+            store, "ses_alloc_cur", role="standing", seat="role:allocator", seat_number=2, holds_seat=1
+        )
+        f = _write_text(tmp_path, "desk_rule.md", "Proxy ruling on scope.")
+        captures: list[tuple[str, str]] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            raise AssertionError("must not capture on speaker_not_held refusal")
+
+        # 1. --desk 975 refused for worker, former desk 975 (holds_seat=0), desk 976 (wrong seat_number),
+        #    and primary 975 (wrong seat) — including --dry-run and --record.
+        for bad_env in (worker_env, former_desk_env, other_num_desk_env, pri_same_num_env):
+            for extra in (["--record"], ["--dry-run"]):
+                capsys.readouterr()
+                args = oc_steer.build_parser().parse_args(
+                    ["[ap:PRGD14]", "--desk", "975", "--rules", "--under", oc_steer.DESK_PERMISSION, *extra, "--file", str(f)]
+                )
+                rc = oc_steer.run(args, store=store, env=bad_env, capture=forbid_capture)
+                assert rc == oc_steer.EXIT_CLI_REFUSED
+                assert "speaker_not_held" in capsys.readouterr().err
+
+        # 2. --allocator refused for worker, former allocator (holds_seat=0), and role:desk holder.
+        for bad_env in (worker_env, former_alloc_env, other_num_desk_env):
+            capsys.readouterr()
+            args = oc_steer.build_parser().parse_args(
+                ["--manager", "inbox", "--allocator", "--writes", "--record", "--file", str(f)]
+            )
+            rc = oc_steer.run(args, store=store, env=bad_env, capture=forbid_capture)
+            assert rc == oc_steer.EXIT_CLI_REFUSED
+            assert "speaker_not_held" in capsys.readouterr().err
+
+        # 3. Mutually exclusive speaker flags refused before any store write.
+        capsys.readouterr()
+        rc_mix = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "inbox", "--desk", "976", "--allocator", "--writes", "--file", str(f)]
+            ),
+            store=store,
+            env=other_num_desk_env,
+            capture=forbid_capture,
+        )
+        assert rc_mix == oc_steer.EXIT_CLI_REFUSED
+        assert "mutually exclusive" in capsys.readouterr().err
+
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+
+        # 4. Held Desk-976 speaking as --desk 976 succeeds and writes Desk-976 label with ZERO reply field.
+        rc_ok_desk = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                [
+                    "[ap:PRGD14]",
+                    "--desk",
+                    "976",
+                    "--rules",
+                    "--under",
+                    oc_steer.DESK_PERMISSION,
+                    "--key",
+                    "desk-ok",
+                    "--file",
+                    str(f),
+                ]
+            ),
+            store=store,
+            env=other_num_desk_env,
+        )
+        assert rc_ok_desk == 0
+        desk_row = Room.over(store).message_by_key("steer:ses_desk_976:desk-ok")["data"]
+        assert desk_row["body"].startswith(f"Desk-976 rules, under {oc_steer.DESK_PERMISSION}: ")
+        assert "(from Desk-976, not Dan)" in desk_row["body"]
+        assert "reply with" not in desk_row["body"]
+        assert "oc.sh steer" not in desk_row["body"]
+
+        # 5. Held role:allocator speaking as --allocator succeeds with Seat allocator label and ZERO reply field.
+        rc_ok_alloc = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "inbox", "--allocator", "--writes", "--key", "alloc-ok", "--file", str(f)]
+            ),
+            store=store,
+            env=held_alloc_env,
+        )
+        assert rc_ok_alloc == 0
+        alloc_row = Room.over(store).message_by_key("steer:ses_alloc_cur:alloc-ok")["data"]
+        assert alloc_row["body"].startswith("Seat allocator writes: ")
+        assert "(from Seat allocator, not Dan)" in alloc_row["body"]
+        assert "reply with" not in alloc_row["body"]
+        assert "oc.sh steer" not in alloc_row["body"]
     finally:
         store.close()

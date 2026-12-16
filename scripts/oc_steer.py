@@ -762,11 +762,26 @@ def _run_impl(
         _err("REFUSED: invalid_argument: program must not be empty")
         return EXIT_CLI_REFUSED
 
+    desk_number: int | None = None
     if getattr(args, "desk", None) is not None:
         raw_desk = str(args.desk).strip()
         if not (raw_desk.isascii() and raw_desk.isdigit()):
             _err(f"REFUSED: invalid_argument: --desk requires a number, got {args.desk!r}")
             return EXIT_CLI_REFUSED
+        desk_number = int(raw_desk)
+
+    speaker_flags = [
+        flag
+        for flag, active in (
+            ("--desk", desk_number is not None),
+            ("--allocator", bool(getattr(args, "allocator", False))),
+            ("--tripwire", bool(getattr(args, "tripwire", False))),
+        )
+        if active
+    ]
+    if len(speaker_flags) > 1:
+        _err(f"REFUSED: invalid_argument: speaker flags are mutually exclusive ({', '.join(speaker_flags)})")
+        return EXIT_CLI_REFUSED
 
     if text_override is None and (not isinstance(args.file, str) or not args.file.strip()):
         _err("REFUSED: invalid_argument: --file must not be empty")
@@ -858,6 +873,47 @@ def _run_impl(
             _err(f"REFUSED: {target_err}")
             return EXIT_CLI_REFUSED
 
+        # 3b. Read I-3 caller's session row and enforce held-seat speaker flags (--desk NNN, --allocator).
+        caller_sess: dict[str, Any] | None = None
+        if not attested_actor:
+            c_ans = room.session(caller_id, live=False)
+            if not c_ans["ok"]:
+                _err(f"REFUSED: {c_ans.get('code')}: {c_ans.get('message')}")
+                return EXIT_ATTENTION
+            caller_sess = c_ans["data"]
+
+        if desk_number is not None:
+            if (
+                caller_sess is None
+                or caller_sess.get("holds_seat") is not True
+                or caller_sess.get("seat") != "role:desk"
+                or type(caller_sess.get("seat_number")) is not int
+                or caller_sess["seat_number"] != desk_number
+            ):
+                held_seat = caller_sess.get("seat") if caller_sess is not None else None
+                held_flag = caller_sess.get("holds_seat") if caller_sess is not None else None
+                held_num = caller_sess.get("seat_number") if caller_sess is not None else None
+                _err(
+                    f"REFUSED: speaker_not_held: --desk {desk_number} requires caller {caller_id} to hold "
+                    f"role:desk with seat_number={desk_number} "
+                    f"(recorded: seat={held_seat!r}, holds_seat={held_flag!r}, seat_number={held_num!r})"
+                )
+                return EXIT_CLI_REFUSED
+
+        if getattr(args, "allocator", False):
+            if (
+                caller_sess is None
+                or caller_sess.get("holds_seat") is not True
+                or caller_sess.get("seat") != "role:allocator"
+            ):
+                held_seat = caller_sess.get("seat") if caller_sess is not None else None
+                held_flag = caller_sess.get("holds_seat") if caller_sess is not None else None
+                _err(
+                    f"REFUSED: speaker_not_held: --allocator requires caller {caller_id} to hold "
+                    f"role:allocator (recorded: seat={held_seat!r}, holds_seat={held_flag!r})"
+                )
+                return EXIT_CLI_REFUSED
+
         # 4. Kind and delivery: --asks always delivery='queue'; --queue sets delivery='queue' on every engine.
         if args.asks:
             kind = "ask"
@@ -914,14 +970,6 @@ def _run_impl(
                 return EXIT_CLI_REFUSED
             if why:
                 out(why)
-
-        caller_sess: dict[str, Any] | None = None
-        if not attested_actor:
-            c_ans = room.session(caller_id, live=False)
-            if not c_ans["ok"]:
-                _err(f"REFUSED: {c_ans.get('code')}: {c_ans.get('message')}")
-                return EXIT_ATTENTION
-            caller_sess = c_ans["data"]
 
         message = _compose_body(
             args,
@@ -1027,7 +1075,7 @@ def _run_impl(
 #   id=oc_steer@run,
 #   slice_labels=opc-basic,opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Single 4a+U4-P9+M2 oc.sh steer execution path: rejects cut and pending flags visibly, resolves caller by I-3, pre-checks Room.message_by_key before capture, resolves target strictly by argument, enforces read-only manager_admission for Manager targets (S1 self-send admitted; closed former primary refused pending_d4_24), files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
+#   comment=Single 4a+U4-P9+M2 oc.sh steer execution path: rejects cut and pending flags visibly, resolves caller by I-3, pre-checks Room.message_by_key before capture, resolves target strictly by argument, validates --desk NNN and --allocator speaker flags against held I-3 seats and seat_number, enforces read-only manager_admission for Manager targets (S1 self-send admitted; closed former primary refused pending_d4_24), files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
 # ]
 def run(
     args: argparse.Namespace,
