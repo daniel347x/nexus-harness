@@ -21,7 +21,7 @@ import oc_client
 import oc_desk
 import oc_seat
 import seat_roles
-from engine import identity
+from engine import identity, state
 from engine.desk import (
     CARDS_OR_SHOWN_SQL,
     DESK_SCHEMA,
@@ -34,6 +34,7 @@ from engine.desk import (
     x18_answer_custodian,
 )
 from engine.desk.fillers import _is_ring_root, _load_scheduled_seats
+from engine.desk.store import desk_close_write_modules
 from engine.msg.store import Mail
 from engine.room import Room
 from engine.state import (
@@ -682,6 +683,87 @@ def test_run_close_superseded_frees_accepted_items(tmp_path, monkeypatch):
         store.close()
 
 
+def test_desk_close_write_modules_uses_core_selector_at_each_call(monkeypatch):
+    monkeypatch.setattr(state, "close_write_modules", lambda: "state")
+    assert desk_close_write_modules() == ("desk", "state")
+    monkeypatch.setattr(state, "close_write_modules", lambda: ("purge", "state", "supervision"))
+    assert desk_close_write_modules() == ("desk", "purge", "state", "supervision")
+
+
+@pytest.mark.parametrize("refuse_after_close", [False, True], ids=["commits", "rolls_back"])
+def test_close_run_with_bound_x6_fillers_is_one_transaction(tmp_path, monkeypatch, refuse_after_close):
+    store, room, desk, _cfg = _open_world(tmp_path)
+    try:
+        exts = identity.load_extension_fillers()
+        assert exts.get_hook("F2", "X6") is not None
+        assert exts.get_hook("F5", "X6") is not None
+        assert desk_close_write_modules() == ("desk", "purge", "state", "supervision")
+        _patch_opencode_sessions(monkeypatch, "ses_close_fillers")
+        m_card = _insert_passed_message(
+            store, key="notice:close-fillers:card", kind="notice", sender="ses_asker",
+            to="role:desk", passed_to="ses_desk", passed_seq=1,
+        )
+        m_open = _insert_passed_message(
+            store, key="ask:close-fillers:open", kind="ask", sender="ses_asker",
+            to="role:desk", passed_to="ses_desk", passed_seq=2,
+        )
+        run_id = "DK-20261215-000072"
+        run = desk.start_run(
+            "ses_desk", [m_card, m_open], run_id=run_id, engine="opencode",
+            requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=300.0,
+        )
+        sid = run["desk_session"]
+        desk.commit_ruling(
+            run_id, m_card, _draft_payload(outcome="to-dan", root_message_id=m_card),
+            deliver="recorded", caller=sid, env=_env(sid), now=305.0,
+        )
+        deadline_id = store.read("SELECT deadline_id FROM session_supervision WHERE session = ?", (sid,))[0][0]
+        assert room.message(deadline_id)["data"]["state"] == "waiting"
+        tables = ("desk_runs", "desk_run_items", "messages", "sessions", "purges", "session_supervision")
+        before = {table: [tuple(row) for row in store.read(f"SELECT * FROM {table} ORDER BY 1")] for table in tables}
+        send_message = state_messages.send_message
+
+        def refuse_timeout_notice(tx, **kwargs):
+            if kwargs.get("key") == f"desk-run-timeout:{run_id}":
+                # Both real X6 hooks and the surviving card notice have already run in this same transaction.
+                assert tx.modules == frozenset({"desk", "purge", "state", "supervision"})
+                assert tx.execute("SELECT close_requested_at FROM sessions WHERE id = ?", (sid,)).fetchone()[0] == 310.0
+                assert tx.execute("SELECT state FROM purges WHERE target = ?", (sid,)).fetchone()[0] == "pending"
+                assert tx.execute("SELECT returned_why FROM messages WHERE id = ?", (deadline_id,)).fetchone()[0] == "session_closed"
+                assert tx.execute("SELECT 1 FROM messages WHERE key = ?", (f"desk-cards:{run_id}",)).fetchone()
+                raise StateRefused("test_close_refused", "Refuse after both bound X6 fillers.")
+            return send_message(tx, **kwargs)
+
+        if refuse_after_close:
+            monkeypatch.setattr(state_messages, "send_message", refuse_timeout_notice)
+        statements = []
+        store.db.set_trace_callback(statements.append)
+        try:
+            if refuse_after_close:
+                with pytest.raises(StateRefused, match="test_close_refused"):
+                    desk.close_run(run_id, reason="timed_out", caller="ses_desk", env=_env("ses_desk"), now=310.0)
+            else:
+                closed = desk.close_run(run_id, reason="timed_out", caller="ses_desk", env=_env("ses_desk"), now=310.0)
+        finally:
+            store.db.set_trace_callback(None)
+        boundaries = [sql for sql in statements if sql in ("BEGIN IMMEDIATE", "COMMIT", "ROLLBACK")]
+        assert boundaries == ["BEGIN IMMEDIATE", "ROLLBACK" if refuse_after_close else "COMMIT"]
+        if refuse_after_close:
+            after = {table: [tuple(row) for row in store.read(f"SELECT * FROM {table} ORDER BY 1")] for table in tables}
+            assert after == before
+        else:
+            assert closed["run"]["state"] == "superseded"
+            assert closed["done_count"] == 1 and closed["released_roots"] == [m_open]
+            assert closed["card_notice"] is not None and closed["timeout_notice"] is not None
+            session = room.session(sid, live=False)["data"]
+            assert session["close_requested_at"] == 310.0 and session["close_requested_by"] == "ses_desk"
+            assert store.read("SELECT state FROM purges WHERE target = ?", (sid,))[0][0] == "pending"
+            deadline = room.message(deadline_id)["data"]
+            assert deadline["state"] == "returned" and deadline["returned_why"] == "session_closed"
+    finally:
+        store.close()
+
+
 def test_grill_rounds_ask_and_answers_for(tmp_path, monkeypatch, capsys):
     store, room, desk, cfg = _open_world(tmp_path)
     try:
@@ -796,6 +878,7 @@ def test_grill_rounds_ask_and_answers_for(tmp_path, monkeypatch, capsys):
 def test_rule_foreground_ingest_failure_exits_nonzero(tmp_path, monkeypatch, capsys):
     store, room, desk, cfg = _open_world(tmp_path)
     try:
+        desk.set_mode("default", bar=[1, 2], grill_mode="auto", caller="ses_primary", env=_env("ses_primary"), now_ms=1000)
         _patch_opencode_sessions(monkeypatch, "ses_desk_run")
         mid = _insert_passed_message(
             store, key="ask:ing:1", kind="ask", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=1

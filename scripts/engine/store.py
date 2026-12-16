@@ -18,8 +18,8 @@ What a caller learns:
   releasing the lock in ``Store.reader``) and then checks positive ``min_reader_version`` floors
   (``StaleBuildError``).
 - ``with store.write(module) as tx:`` takes ONLY one module name in ``MODULES`` or one exact canonical sorted tuple
-  in ``ALLOWED_MODULE_COMPOSITIONS`` (16 static compositions; ``ALLOWED_MODULE_PAIRS`` is its 5-tuple 2-element subset;
-  ``warm`` stays single-module and ``desk`` combines only with ``state``). Argument validation precedes
+  in ``ALLOWED_MODULE_COMPOSITIONS`` (17 static compositions; ``ALLOWED_MODULE_PAIRS`` is its five 2-element tuples;
+  ``warm`` stays single-module; ``desk`` combines with ``state`` or the bound close-filler modules). Argument validation precedes
   ``BEGIN IMMEDIATE``; writer-floor and static schema-membership checks run INSIDE the outermost ``BEGIN IMMEDIATE``
   (B2), rolling back with zero bytes written on refusal. Exact-table ownership applies to ``state``, ``warm``,
   ``seats``, ``purge``, ``supervision``, ``operations``, ``dev_roots``, ``snapshots``, ``login``, and ``neon_gate``; ``<module>_`` prefix ownership applies to ``engine``, ``app``, ``optimizer``, ``refusals``, ``proxy``,
@@ -69,7 +69,7 @@ MODULES: tuple[str, ...] = (
     "proxy",
 )
 ALLOWED_MODULE_COMPOSITIONS: frozenset[tuple[str, ...]] = frozenset({
-    # 2-tuples (5 — exact ALLOWED_MODULE_PAIRS; desk never combines with a 3rd module; warm stays single-module)
+    # 2-tuples (5 — exact ALLOWED_MODULE_PAIRS; warm stays single-module)
     ("alloc", "state"),
     ("desk", "state"),
     ("operations", "state"),
@@ -82,10 +82,11 @@ ALLOWED_MODULE_COMPOSITIONS: frozenset[tuple[str, ...]] = frozenset({
     ("operations", "purge", "state"),
     ("operations", "state", "supervision"),
     ("purge", "state", "supervision"),
-    # 4-tuples (4)
+    # 4-tuples (5 — including Desk close with bound F2/F5 X6/X19 fillers)
     ("alloc", "operations", "purge", "state"),
     ("alloc", "operations", "state", "supervision"),
     ("alloc", "purge", "state", "supervision"),
+    ("desk", "purge", "state", "supervision"),
     ("operations", "purge", "state", "supervision"),
     # 5-tuple (1)
     ("alloc", "operations", "purge", "state", "supervision"),
@@ -994,7 +995,7 @@ class Store:
     #   id=engine-store@Store.write,
     #   slice_labels=opc-engine,opc-data-map,
     #   kind=ast,
-    #   comment=One writer transaction (BEGIN IMMEDIATE) accepting only one module in MODULES or an exact canonical sorted tuple in ALLOWED_MODULE_COMPOSITIONS (16 static compositions), validating arguments before BEGIN, running _enforce_writer_floors inside outermost BEGIN IMMEDIATE (fencing engine<=10 at floor 11), rolling back on refusal with zero bytes written, and touching 0-byte state.wake post-COMMIT on outermost file-backed state commits (raising StateWakeSignalError on OSError while keeping committed rows; zero R36C-1).,
+    #   comment=One writer transaction (BEGIN IMMEDIATE) accepting only one module in MODULES or an exact canonical sorted tuple in ALLOWED_MODULE_COMPOSITIONS (17 static compositions), validating arguments before BEGIN, running _enforce_writer_floors inside outermost BEGIN IMMEDIATE (fencing engine<=10 at floor 11), rolling back on refusal with zero bytes written, and touching 0-byte state.wake post-COMMIT on outermost file-backed state commits (raising StateWakeSignalError on OSError while keeping committed rows; zero R36C-1).,
     # ]
     @contextmanager
     def write(self, module: str | tuple[str, ...]) -> Iterator["Tx"]:
@@ -1493,7 +1494,7 @@ class ReadSnapshot:
 
 
 class Tx:
-    """One open transaction, scoped to one module in ``MODULES`` or one exact 2-tuple in ``ALLOWED_MODULE_PAIRS``."""
+    """One open transaction, scoped to one module in ``MODULES`` or one exact tuple in ``ALLOWED_MODULE_COMPOSITIONS``."""
 
     def __init__(self, store: Store, modules: str | tuple[str, ...]):
         mods = (modules,) if isinstance(modules, str) else tuple(modules)
