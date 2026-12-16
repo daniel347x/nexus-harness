@@ -1,0 +1,28 @@
+[Unit]
+Description=SW-1 scheduled standing-seat and fresh Desk-run one-hour cutoff (opencode-companion oc.sh engine seat-cutoff)
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target network-online.target
+Wants=network-online.target
+ConditionPathExists=!/var/lib/oc-tripwire/halt.lock
+
+[Service]
+# Destination 2 SW-1 one-hour cutoff client (packet-sw1-b LOCK [ap:WM6J6C], Design §5.1 act 6b / §3.15.5):
+# - Candidate-only client calling core sessions.request_close(..., attested_actor=True, seat_cutoff=True)
+#   as sole evaluator (CH-CUT / F5 X19, Dan's third approved timeout [ap:MGS0KW]).
+# - Per-run deadline basis: new at C7, zero prior healthy systemd runs; 3600 s rule floor under
+#   [ap:ERSQ0A] on Desk D-504's reading (q1, q2) as Manager, not Dan's words; TimeoutStopSec=3600 bounds
+#   ExecStopPost= (Desk D-481).
+# - pause halt_class: gated by ConditionPathExists=!/var/lib/oc-tripwire/halt.lock.
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" engine seat-cutoff
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+TimeoutStartSec=3600
+TimeoutStopSec=3600
+KillMode=control-group
+Nice=5
+ProtectSystem=full

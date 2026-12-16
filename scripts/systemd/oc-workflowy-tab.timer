@@ -1,0 +1,12 @@
+[Unit]
+Description=D4-9 NEXUS Workflowy tab watch every 5 minutes (opencode-companion oc.sh engine workflowy-tab)
+
+[Timer]
+# Installed and started by `oc.sh engine install`. halt_class = "run" in config/field_ownership.toml [[units]].
+OnCalendar=*:0/5
+Persistent=false
+AccuracySec=10s
+Unit=oc-workflowy-tab.service
+
+[Install]
+WantedBy=timers.target

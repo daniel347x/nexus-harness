@@ -1,0 +1,11 @@
+[Unit]
+Description=SW-1 standing-seat and Desk-run one-hour cutoff every 5 minutes (opencode-companion oc.sh engine seat-cutoff)
+
+[Timer]
+# Installed and started by `oc.sh engine install`. halt_class = "pause" in config/field_ownership.toml [[units]].
+OnBootSec=5min
+OnUnitActiveSec=5min
+Unit=oc-seat-cutoff.service
+
+[Install]
+WantedBy=timers.target

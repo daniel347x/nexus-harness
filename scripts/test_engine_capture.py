@@ -1,45 +1,37 @@
-"""The keeper's capture before a restart (scripts/engine/capture.py; Dan's authorization [ap:16HJLP], on the incident
-[ap:NQ8WW9]: a hung keeper was restarted with nothing saved of what it was stuck on). A keeper armed by `oc.sh engine
-run` answers SIGUSR2 with every thread's stack (faulthandler, from C, whatever the interpreter is doing) and, once its
-main thread runs Python, its threads by name, its pending asyncio tasks with their await chains and the keeper's own
-context. `take` verifies the process first and never signals one that is not the armed keeper (SIGUSR2's default action
-would end it); what the signal added is saved in a folder of its own with capture.json, and the receipt names the folder
-or the precise failure, never the stacks. `oc.sh engine restart` captures first, then restarts; a failed capture is
-said first and never holds the restart.
+"""Tests for rebuilt 8-step pidfd keeper capture (`scripts/engine/capture.py`, 11-s11:93,112,176).
 
-Real here: fixture processes started by these tests, named `oc_engine.py run` like the keeper and armed through the
-real arm(), the signal, the spool and /proc, the store's heartbeat. Faked only at the edge: systemd (unit_state's
-reading, the restart's subprocess). No live keeper is signalled, nothing is restarted and nothing is sent."""
+Real here: fixture subprocesses armed through real `capture.arm()`, real `os.pidfd_open`, real
+`/proc/self/fdinfo/<fd>`, real `/proc/<pid>/status` SigCgt, real `signal.pidfd_send_signal`, real
+Linux `inotify` spool collection, and real receipt persistence. Faked only at the systemd edge
+(`read_main_pid` and `/proc/<pid>/cgroup` returning `0::/system.slice/oc-engine.service`).
+No live keeper is signalled, nothing is restarted, and no live store is touched.
+"""
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
 import select
+import signal
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 
 import oc_engine
 from engine import capture
-from engine.store import Store
 
 SCRIPTS = Path(__file__).resolve().parent
-WAIT = 8.0          # the tests' wait for a dump: the real one's, a little shorter
-RESTART = ["sudo", "-n", "systemctl", "restart", "oc-engine.service"]
+WAIT = 8.0
 
-# A stand-in keeper: named oc_engine.py and started with `run`, as the service's process is, armed through the real
-# arm() (unless `unarmed`), with a named thread blocked like an abandoned Workflowy reader and a task whose reply never
-# comes. `blocked`: its main thread masks the signal and sleeps where no Python runs, so the signal lands on the other
-# thread: the C dump is written, the Python view cannot be.
 FIXTURE = '''
 import asyncio, signal, sys, threading, time
 sys.path.insert(0, {scripts!r})
 mode, folder = sys.argv[2], sys.argv[3]
 from engine import capture
 
-state = {{"pass": 38979, "step": "meta"}}
+state = {{"pass": 38979, "step": "mail"}}
 if mode != "unarmed":
     armed = capture.arm(folder=folder, context=lambda: dict(state))
     assert armed["armed"], armed
@@ -72,17 +64,20 @@ else:
 
 
 @pytest.fixture
-def spawn(tmp_path):
-    """Start a stand-in keeper and wait for its `ready`; every one is killed at the test's end."""
-    procs: list[subprocess.Popen] = []
+def spawn(tmp_path: Path):
+    """Start a stand-in keeper and wait for its `ready`; every one is killed at teardown."""
+    procs: list[subprocess.Popen[str]] = []
 
-    def start(mode: str, *, name: str = "oc_engine.py", folder: Path | None = None) -> subprocess.Popen:
-        script = tmp_path / f"{mode}-{len(procs)}" / name
-        script.parent.mkdir()
+    def start(mode: str, *, folder: Path | None = None) -> subprocess.Popen[str]:
+        script = tmp_path / f"{mode}-{len(procs)}" / "oc_engine.py"
+        script.parent.mkdir(parents=True)
         script.write_text(FIXTURE.format(scripts=str(SCRIPTS)), encoding="utf-8")
-        proc = subprocess.Popen([sys.executable, "-X", "utf8", str(script), "run", mode,
-                                 str(folder or tmp_path / "captures")],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(
+            [sys.executable, "-X", "utf8", str(script), "run", mode, str(folder or tmp_path / "captures")],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
         procs.append(proc)
         ready, _, _ = select.select([proc.stdout], [], [], 30)
         line = proc.stdout.readline() if ready else ""
@@ -95,189 +90,237 @@ def spawn(tmp_path):
         proc.wait(timeout=10)
 
 
-def gone_pid() -> int:
-    """A process id that was this test's child and has exited (reaped): nothing runs under it now."""
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    assert proc.wait(timeout=30) == 0
-    return proc.pid
+def _proc_reader_with_cgroup(target_pid: int, cgroup_line: str = capture.EXPECTED_CGROUP):
+    """Read real /proc files while projecting only `/proc/<target_pid>/cgroup` to the unit cgroup."""
+    cgroup_path = capture.PROC / str(target_pid) / "cgroup"
+
+    def _read(path: Path | str) -> str:
+        if Path(path) == cgroup_path:
+            return cgroup_line + "\n"
+        return Path(path).read_text(encoding="utf-8")
+
+    return _read
 
 
-def heartbeat(pid: int, number: int = 38979, at: float = 1_800_000_000.0) -> None:
-    """The keeper's heartbeat row, written by process `pid` (Keeper._beat's columns)."""
-    with Store.open() as store, store.write("engine") as tx:
-        tx.execute("INSERT INTO engine_heartbeat(id, pass, started_at, ended_at, pid, steps, errors) "
-                   "VALUES (1,?,?,NULL,?,'{}','{}') ON CONFLICT(id) DO UPDATE SET pass=excluded.pass, "
-                   "started_at=excluded.started_at, ended_at=NULL, pid=excluded.pid", (number, at, pid))
+def test_deleted_legacy_helpers_are_gone() -> None:
+    for retired in ("_alive", "_prune", "is_keeper", "_choose", "_read"):
+        assert not hasattr(capture, retired), f"retired symbol {retired} still exists on engine.capture"
 
 
-def spool_size(folder: Path, pid: int) -> int | None:
-    path = folder / f"keeper-{pid}.spool"
-    return path.stat().st_size if path.exists() else None
-
-
-# ---------------------------------------------------------------------------------------------- what is saved
-
-def test_a_hung_keepers_threads_and_pending_tasks_are_saved_in_a_folder_of_their_own(spawn, tmp_path):
+def test_real_armed_keeper_captured_end_to_end_via_eight_step_pidfd_and_inotify(spawn, tmp_path: Path) -> None:
     folder = tmp_path / "captures"
-    proc = spawn("hung")
-    receipt = capture.take([("heartbeat", proc.pid), ("unit", proc.pid)], folder=folder, why="test", wait=WAIT)
-    assert (receipt["outcome"], receipt["pid"], receipt["failure"]) == (capture.CAPTURED, proc.pid, None)
+    proc = spawn("hung", folder=folder)
+    receipt = capture.take(
+        folder=folder,
+        why="test",
+        wait=WAIT,
+        read_main_pid=lambda: proc.pid,
+        read_proc_file=_proc_reader_with_cgroup(proc.pid),
+    )
+    assert (receipt["outcome"], receipt["pid"], receipt["failure"], receipt["failure_code"]) == (
+        capture.CAPTURED,
+        proc.pid,
+        None,
+        None,
+    )
     out = Path(receipt["path"])
     assert out.parent == folder and out.name.endswith(f"-pid{proc.pid}")
     assert sorted(p.name for p in out.iterdir()) == ["capture.json", "faulthandler.txt", "python.txt"]
     stacks = (out / "faulthandler.txt").read_text(encoding="utf-8")
-    assert "Current thread 0x" in stacks or "Thread 0x" in stacks          # faulthandler's own dump, from C
-    assert stacks.count("Thread 0x") + stacks.count("thread 0x") >= 2      # every thread, the blocked reader's too
-    assert "select" in stacks                                              # the main thread, in the loop's selector
+    assert "Current thread 0x" in stacks or "Thread 0x" in stacks
+    assert stacks.count("Thread 0x") + stacks.count("thread 0x") >= 2
     view = (out / "python.txt").read_text(encoding="utf-8")
-    assert "workflowy-bounded" in view and "MainThread" in view            # threads by name, with full stacks
-    assert "'read-note'" in view                                           # the pending task …
-    chain = view[view.index("'read-note'"):]
-    assert chain.index("in read_note") < chain.index("in reply")           # … and its await chain, outer to inner
-    assert '"pass": 38979' in view and '"step": "meta"' in view            # the keeper's own context
+    assert "workflowy-bounded" in view and "MainThread" in view
+    assert "'read-note'" in view
+    chain = view[view.index("'read-note'") :]
+    assert chain.index("in read_note") < chain.index("in reply")
+    assert '"pass": 38979' in view and '"step": "mail"' in view
     record = json.loads((out / "capture.json").read_text(encoding="utf-8"))
     assert record["outcome"] == "captured" and record["pid"] == proc.pid and record["why"] == "test"
     assert record["python"]["tasks"] >= 2 and record["python"]["loops"] == 1 and record["python"]["threads"] == 2
     assert record["faulthandler"]["threads"] == 2
-    assert [c["from"] for c in record["candidates"]] == ["heartbeat, unit"]   # one process, named by both
-    assert record["process"]["state"].startswith(("S", "R")) and len(record["process"]["threads"]) >= 2
-    assert proc.poll() is None                                             # a capture is not a restart
+    assert proc.poll() is None
     said = capture.summary(receipt)
     assert said.startswith(f"Captured the keeper (pid {proc.pid}) → {out}: 2 threads, 2 pending asyncio task(s)")
-    assert "read_note" not in said and "File " not in said              # the folder, never the stacks
+    assert "read_note" not in said and "File " not in said
 
 
-def test_a_keeper_whose_main_thread_runs_no_python_still_gives_every_threads_stack(spawn, tmp_path):
+def test_blocked_main_thread_returns_partial_c_stacks(spawn, tmp_path: Path) -> None:
     folder = tmp_path / "captures"
-    proc = spawn("blocked")
-    receipt = capture.take([("heartbeat", proc.pid)], folder=folder, why="test", wait=1.0)
+    proc = spawn("blocked", folder=folder)
+    receipt = capture.take(
+        folder=folder,
+        why="test",
+        wait=0.5,
+        read_main_pid=lambda: proc.pid,
+        read_proc_file=_proc_reader_with_cgroup(proc.pid),
+    )
     assert receipt["outcome"] == capture.PARTIAL and receipt["pid"] == proc.pid
-    assert "no Python view within 1 s" in receipt["failure"]
+    assert "no Python view within 0.5 s" in receipt["failure"]
     out = Path(receipt["path"])
     assert sorted(p.name for p in out.iterdir()) == ["capture.json", "faulthandler.txt"]
     stacks = (out / "faulthandler.txt").read_text(encoding="utf-8")
-    assert "in <module>" in stacks and "in wait" in stacks   # the main thread's sleep, the reader's Event.wait
-    assert json.loads((out / "capture.json").read_text(encoding="utf-8"))["outcome"] == "partial"
+    assert "in <module>" in stacks and "in wait" in stacks
     assert proc.poll() is None
     assert capture.summary(receipt).startswith("Capture partial")
 
 
-# ---------------------------------------------------------------------------------------------- never the wrong process
-
-def test_a_keeper_that_never_armed_is_never_signalled_and_lives_on(spawn, tmp_path):
+def test_unarmed_process_is_refused_capture_not_armed_and_lives_on(spawn, tmp_path: Path) -> None:
     folder = tmp_path / "captures"
-    proc = spawn("unarmed")
-    receipt = capture.take([("heartbeat", proc.pid)], folder=folder, why="test", wait=1.0)
-    assert receipt["outcome"] == capture.FAILED and receipt["pid"] == proc.pid
-    assert f"pid {proc.pid}) never armed its capture" in receipt["failure"] and "not signalled" in receipt["failure"]
-    assert proc.poll() is None                         # SIGUSR2 with no handler would have ended it
-    record = json.loads((Path(receipt["path"]) / "capture.json").read_text(encoding="utf-8"))
-    assert record["outcome"] == "failed" and record["process"]["armed"] is False   # what /proc said is kept
+    proc = spawn("unarmed", folder=folder)
+    receipt = capture.take(
+        folder=folder,
+        why="test",
+        wait=0.5,
+        read_main_pid=lambda: proc.pid,
+        read_proc_file=_proc_reader_with_cgroup(proc.pid),
+    )
+    assert receipt["outcome"] == capture.FAILED
+    assert receipt["failure_code"] == capture.CAPTURE_NOT_ARMED
+    assert proc.poll() is None
     assert capture.summary(receipt).startswith("⚠️ CAPTURE FAILED")
 
 
-def test_a_process_that_is_not_the_keeper_is_never_signalled(spawn, tmp_path):
+def test_wrong_cgroup_refuses_capture_target_unbound_and_never_signals(spawn, tmp_path: Path) -> None:
     folder = tmp_path / "captures"
-    proc = spawn("hung", name="other.py")              # armed, but not oc_engine.py run
-    before = spool_size(folder, proc.pid)
-    receipt = capture.take([("heartbeat", proc.pid)], folder=folder, why="test", wait=1.0)
-    assert receipt["outcome"] == capture.FAILED and receipt["pid"] is None
-    assert "no live keeper process" in receipt["failure"] and "not the keeper" in receipt["failure"]
-    assert spool_size(folder, proc.pid) == before == 0 and proc.poll() is None
+    proc = spawn("hung", folder=folder)
+    spool = folder / f"keeper-{proc.pid}.spool"
+    before = spool.stat().st_size
+    receipt = capture.take(
+        folder=folder,
+        why="test",
+        wait=0.5,
+        read_main_pid=lambda: proc.pid,
+        read_proc_file=_proc_reader_with_cgroup(proc.pid, cgroup_line="0::/system.slice/other.service"),
+    )
+    assert receipt["outcome"] == capture.FAILED
+    assert receipt["failure_code"] == capture.CAPTURE_TARGET_UNBOUND
+    assert spool.stat().st_size == before == 0
+    assert proc.poll() is None
 
 
-def test_missing_and_dead_pids_are_said_and_the_next_candidate_is_taken(spawn, tmp_path):
+def test_missing_spool_refuses_capture_not_armed(spawn, tmp_path: Path) -> None:
     folder = tmp_path / "captures"
-    nothing = capture.take([("heartbeat", None), ("unit", None)], folder=folder, why="test", wait=1.0)
-    assert nothing["outcome"] == capture.FAILED and nothing["pid"] is None
-    assert nothing["failure"] == "no live keeper process: heartbeat: no pid; unit: no pid"
-    assert json.loads((Path(nothing["path"]) / "capture.json").read_text(encoding="utf-8"))["outcome"] == "failed"
-    dead = gone_pid()
-    died = capture.take([("heartbeat", dead), ("unit", None)], folder=folder, why="test", wait=1.0)
-    assert died["failure"] == f"no live keeper process: heartbeat: pid {dead} is not running; unit: no pid"
-    proc = spawn("hung")
-    taken = capture.take([("heartbeat", dead), ("unit", proc.pid)], folder=folder, why="test", wait=WAIT)
-    assert (taken["outcome"], taken["pid"]) == (capture.CAPTURED, proc.pid)
-    assert [c["verdict"] for c in taken["candidates"]] == [f"pid {dead} is not running", "the keeper"]
+    proc = spawn("hung", folder=folder)
+    (folder / f"keeper-{proc.pid}.spool").unlink()
+    receipt = capture.take(
+        folder=folder,
+        why="test",
+        wait=0.5,
+        read_main_pid=lambda: proc.pid,
+        read_proc_file=_proc_reader_with_cgroup(proc.pid),
+    )
+    assert receipt["outcome"] == capture.FAILED
+    assert receipt["failure_code"] == capture.CAPTURE_NOT_ARMED
+    assert proc.poll() is None
 
 
-def test_one_capture_at_a_time_and_empty_spools_of_gone_keepers_are_pruned(tmp_path):
+def test_no_main_pid_and_busy_lock_fail_closed(tmp_path: Path) -> None:
     folder = tmp_path / "captures"
-    folder.mkdir()
+    no_pid = capture.take(folder=folder, why="test", wait=0.1, read_main_pid=lambda: 0)
+    assert no_pid["outcome"] == capture.FAILED
+    assert no_pid["failure_code"] == capture.CAPTURE_NO_MAIN_PID
+
     with capture._alone(folder) as alone:
         assert alone
-        busy = capture.take([("heartbeat", os.getpid())], folder=folder, why="test", wait=1.0)
-    assert busy["outcome"] == capture.FAILED and "another capture is running now" in busy["failure"]
-    dead = gone_pid()
-    (folder / f"keeper-{dead}.spool").write_bytes(b"")                  # a gone keeper's, never signalled: pruned
-    (folder / f"keeper-{dead + 1}.spool").write_bytes(b"Thread 0x1\n")   # one with a dump nobody copied: kept
-    (folder / f"keeper-{os.getpid()}.spool").write_bytes(b"")           # a live process's: kept
-    capture._prune(folder)
-    assert sorted(p.name for p in folder.glob("keeper-*.spool")) == sorted(
-        [f"keeper-{dead + 1}.spool", f"keeper-{os.getpid()}.spool"])
+        busy = capture.take(folder=folder, why="test", wait=0.1, read_main_pid=lambda: os.getpid())
+    assert busy["outcome"] == capture.FAILED
+    assert "another capture is running now" in (busy["failure"] or "")
 
 
-def test_is_keeper_reads_the_services_command_line():
-    keeper = ["/venv/bin/python", "-X", "utf8", "/repo/scripts/oc_engine.py", "run"]
-    assert capture.is_keeper({"alive": True, "cmdline": keeper})
-    assert not capture.is_keeper({"alive": True, "cmdline": keeper[:-1] + ["check"]})   # the minute check
-    assert not capture.is_keeper({"alive": True, "cmdline": ["/bin/bash", "/repo/scripts/oc.sh", "engine", "run"]})
-    assert not capture.is_keeper({"alive": False, "cmdline": keeper})
+def test_describe_fails_closed_on_unreadable_sigcgt_without_zero_swallow(tmp_path: Path) -> None:
+    seen = capture.describe(
+        12345,
+        read_proc_file=lambda p: "Name:\tpython3\nState:\tS (sleeping)\nSigCgt:\tnot-hex\n",
+    )
+    assert seen["armed"] is None
+    assert seen["error_code"] == capture.CAPTURE_PROC_UNREADABLE
+
+    missing = capture.describe(
+        12345,
+        read_proc_file=lambda p: "Name:\tpython3\nState:\tS (sleeping)\n",
+    )
+    assert missing["armed"] is None
+    assert missing["error_code"] == capture.CAPTURE_PROC_UNREADABLE
+
+    def _raise_eperm(_p: Path | str) -> str:
+        raise PermissionError("denied")
+
+    denied = capture.describe(12345, read_proc_file=_raise_eperm)
+    assert denied["alive"] is None
+    assert denied["armed"] is None
+    assert denied["error_code"] == capture.CAPTURE_PROC_UNREADABLE
 
 
-# ---------------------------------------------------------------------------------------------- the restart route
+def test_engine_capture_keeper_and_restart_wire_rebuilt_take(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    folder = tmp_path / "captures"
+    folder.mkdir()
+    target_pid = 42424
+    spool = folder / f"keeper-{target_pid}.spool"
+    spool.write_bytes(b"")
+    sigusr2_mask = f"{1 << (int(signal.SIGUSR2) - 1):016x}"
 
-def test_engine_restart_saves_the_capture_before_it_restarts_and_names_it(spawn, monkeypatch, capsys):
-    folder = capture.default_folder()                  # the store's own captures folder (the test's, OC_ENGINE_DIR)
-    proc = spawn("hung", folder=folder)
-    heartbeat(proc.pid)
-    monkeypatch.setattr(oc_engine, "unit_state", lambda name=None: {"active": "active", "sub": "running",
-                                                                     "main_pid": proc.pid})
-    seen: dict = {}
+    def _fake_proc(path: Path | str) -> str:
+        s = str(path)
+        if s == "/proc/self/fdinfo/88":
+            return f"pos:\t0\nPid:\t{target_pid}\n"
+        if s == f"/proc/{target_pid}/cgroup":
+            return capture.EXPECTED_CGROUP + "\n"
+        if s == f"/proc/{target_pid}/status":
+            return f"State:\tS (sleeping)\nSigCgt:\t{sigusr2_mask}\n"
+        raise AssertionError(f"unexpected /proc read: {s}")
 
-    def run(argv, **kw):                               # the restart itself, faked: nothing reaches systemd
-        found = sorted(folder.glob(f"*-pid{proc.pid}"))
-        seen["argv"], seen["saved"] = argv, [sorted(p.name for p in d.iterdir()) for d in found]
-        return subprocess.CompletedProcess(argv, 0, "", "")
-    monkeypatch.setattr(oc_engine.subprocess, "run", run)
-    assert oc_engine.main(["restart"]) == 0
-    assert seen["argv"] == RESTART
-    assert seen["saved"] == [["capture.json", "faulthandler.txt", "python.txt"]]   # saved before the restart ran
-    shown = capsys.readouterr().out
-    first, second = shown.splitlines()[:2]
-    assert first.startswith(f"Captured the keeper (pid {proc.pid}") and str(folder) in first
-    assert second.startswith("Restarted oc-engine")
-    [out] = sorted(folder.glob(f"*-pid{proc.pid}"))
-    record = json.loads((out / "capture.json").read_text(encoding="utf-8"))
-    assert record["why"] == "restart" and record["restart"]["ok"] is True and record["restart"]["command"] == \
-        " ".join(RESTART)
-    assert record["facts"]["heartbeat"]["pass"] == 38979 and record["facts"]["unit"]["main_pid"] == proc.pid
+    def _fake_send(_fd: int, _sig: int) -> None:
+        payload = (
+            "Current thread 0x1:\n  File \"x.py\", line 1\n"
+            f"{capture.BEGIN}\n"
+            '{"threads": 1, "tasks": 0, "loops": 0, "keeper": {"pass": 7}}\n'
+            f"{capture.END}\n"
+        )
+        spool.write_text(payload, encoding="utf-8")
+
+    receipt = oc_engine.capture_keeper(
+        "by hand",
+        read_unit=lambda _n, _u: {"ok": True, "active_state": "active", "sub_state": "running", "main_pid": target_pid},
+        folder=folder,
+        wait=0.2,
+        pidfd_open=lambda _p, _f=0: 88,
+        pidfd_send_signal=_fake_send,
+        read_proc_file=_fake_proc,
+        close_fd=lambda _fd: None,
+    )
+    assert receipt["outcome"] == capture.CAPTURED
+    assert receipt["pid"] == target_pid
+    assert receipt["facts"]["unit"]["main_pid"] == target_pid
+
+    # Restart calls capture_keeper before systemctl restart --no-block.
+    called_cmds: list[list[str]] = []
+    res = oc_engine.restart(
+        run=lambda cmd, **_kw: called_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""),
+        read_unit=lambda _n, _u: {"ok": True, "active_state": "activating", "sub_state": "start", "main_pid": 999},
+        take_capture=lambda _why: receipt,
+    )
+    assert called_cmds == [["sudo", "-n", "systemctl", "restart", "--no-block", "oc-engine.service"]]
+    assert res["restart"]["ok"] is True
+    saved = json.loads((Path(receipt["path"]) / "capture.json").read_text(encoding="utf-8"))
+    assert saved["restart"]["ok"] is True
 
 
-def test_a_failed_capture_is_said_first_and_never_holds_the_restart(monkeypatch, capsys):
-    monkeypatch.setattr(oc_engine, "unit_state", lambda name=None: {"active": "inactive", "sub": "dead",
-                                                                     "main_pid": None})
-    calls: list = []
-    monkeypatch.setattr(oc_engine.subprocess, "run", lambda argv, **kw: calls.append(argv) or
-                        subprocess.CompletedProcess(argv, 0, "", ""))
-    assert oc_engine.main(["restart"]) == 3          # restarted; its capture failed, and the exit says so
-    shown = capsys.readouterr().out.splitlines()
-    assert shown[0].startswith("⚠️ CAPTURE FAILED: no live keeper process: heartbeat: no pid; unit: no pid")
-    assert shown[1].startswith("Restarted oc-engine") and calls == [RESTART]
-    monkeypatch.setattr(oc_engine.subprocess, "run", lambda argv, **kw: calls.append(argv) or
-                        subprocess.CompletedProcess(argv, 1, "", "sudo: a password is required"))
-    assert oc_engine.main(["restart"]) == 2          # the restart itself failed: said, with what sudo said
-    assert "NOT restarted" in capsys.readouterr().out and len(calls) == 2
-    assert oc_engine.main(["capture"]) == 1 and len(calls) == 2   # a capture alone restarts nothing
-    assert capsys.readouterr().out.startswith("⚠️ CAPTURE FAILED")
-
-
-def test_the_service_arms_its_capture_before_its_first_pass(monkeypatch, capsys):
+def test_the_service_arms_its_capture_before_its_first_pass(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     from engine.keeper import Keeper
-    order: list = []
-    monkeypatch.setattr(capture, "arm", lambda **kw: order.append(("arm", kw["context"].__name__)) or {
-        "armed": True, "signal": "SIGUSR2", "spool": "/state/captures/keeper-7.spool", "python_view": True})
-    monkeypatch.setattr(Keeper, "run", lambda self, **kw: order.append("run"))
+
+    order: list[Any] = []
+    monkeypatch.setattr(
+        capture,
+        "arm",
+        lambda **kw: order.append(("arm", kw["context"].__name__))
+        or {"armed": True, "signal": "SIGUSR2", "spool": "/state/captures/keeper-7.spool", "python_view": True},
+    )
+    monkeypatch.setattr(
+        Keeper,
+        "run_pass",
+        lambda self: order.append("run_pass") or {"pass": 1, "errors": [], "mail": {"did": []}},
+    )
     assert oc_engine.main(["run", "--passes", "1"]) == 0
-    assert order == [("arm", "capture_context"), "run"]
+    assert order == [("arm", "capture_context"), "run_pass"]
     assert capsys.readouterr().out.startswith("capture armed: SIGUSR2 → /state/captures/keeper-7.spool")

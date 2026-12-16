@@ -13,6 +13,10 @@
     oc.sh engine capture [--json]             save keeper stacks via engine.capture (diagnostic only)
     oc.sh engine restart [--json]             capture first, then systemctl restart --no-block + single live reading
     oc.sh engine daily [--dry-run] [--direct] act-5 daily pass through oc-engine-daily.service (--direct for unit/tests)
+    oc.sh engine seat-cutoff [--json]         candidate-only SW-1 one-hour cutoff client (job:oc-seat-cutoff, CH-CUT/X19)
+    oc.sh engine access-heal [--json]         D4-9 Windows Tailscale service & Serve single-attempt self-heal
+    oc.sh engine workflowy-tab [--json]       D4-9 NEXUS Workflowy tab watch & single-attempt recovery
+    oc.sh engine windows-watch [--json]       D4-9 Windows Tailscale/Serve/NEXUS/Task Scheduler native watch
     oc.sh engine install [--print]            install declared Unit 4 units with @UID@ substitution (zero sudoers preflight)
 """
 from __future__ import annotations
@@ -30,6 +34,7 @@ import socket
 import subprocess
 import sys
 import time
+import tomllib
 from typing import Any, NamedTuple
 
 from published_source import stable_entry
@@ -41,6 +46,19 @@ UNIT = "oc-engine"
 ALERT = "oc-engine-alert"
 INFRA_WATCH = "oc-infra-watch"
 DAILY = "oc-engine-daily"
+SEAT_CUTOFF = "oc-seat-cutoff"
+ACCESS_HEAL = "oc-access-heal"
+WORKFLOWY_TAB = "oc-workflowy-tab"
+WINDOWS_WATCH = "oc-windows-watch"
+SEAT_CUTOFF_STANDING_SEATS: tuple[str, ...] = ("role:inbox", "role:desk", "role:allocator")
+SEAT_CUTOFF_SKIPPABLE_CODES: frozenset[str] = frozenset({
+    "already_closed",
+    "no_session_row",
+    "not_in_cutoff_cohort",
+    "no_uncovered_work",
+    "cutoff_not_elapsed",
+    "passing_claim_in_flight",
+})
 UNITS: tuple[str, ...] = (
     f"{UNIT}.service",
     f"{ALERT}.service",
@@ -48,6 +66,22 @@ UNITS: tuple[str, ...] = (
     f"{INFRA_WATCH}.timer",
     f"{DAILY}.service",
     f"{DAILY}.timer",
+    f"{SEAT_CUTOFF}.service",
+    f"{SEAT_CUTOFF}.timer",
+    f"{ACCESS_HEAL}.service",
+    f"{ACCESS_HEAL}.timer",
+    f"{WORKFLOWY_TAB}.service",
+    f"{WORKFLOWY_TAB}.timer",
+    f"{WINDOWS_WATCH}.service",
+    f"{WINDOWS_WATCH}.timer",
+)
+UNIT_TIMERS: tuple[str, ...] = (
+    f"{INFRA_WATCH}.timer",
+    f"{DAILY}.timer",
+    f"{SEAT_CUTOFF}.timer",
+    f"{ACCESS_HEAL}.timer",
+    f"{WORKFLOWY_TAB}.timer",
+    f"{WINDOWS_WATCH}.timer",
 )
 UNIT_DIR = Path("/etc/systemd/system")
 
@@ -98,63 +132,79 @@ class WatchedUnit(NamedTuple):
     kind: str  # "continuous_watchdog" | "continuous_service" | "timer" | "timer_service"
 
 
-_SYSTEM_TIMER_JOBS: tuple[str, ...] = (
-    "oc-engine-daily",
-    "oc-export",
-    "oc-vitals",
-    "oc-census",
-    "oc-mem-ingest",
-    "oc-mem-claims",
-    "oc-wfsize",
-    "oc-history-capture",
-    "oc-history-sweep",
-    "oc-archive-daily",
-    "oc-boom",
-    "oc-standing-recover",
-    "oc-allocator-loop",
-    "oc-base-warm",
-    "oc-upgrade-watch",
-    "usage-db-build",
-    "wsl-backup-15m",
-    "wsl-backup-1h",
-    "wsl-backup-6h",
-    "wsl-backup-daily",
-    "wsl-backup-library",
-    "wsl-backup-weekly",
-)
-_USER_TIMER_JOBS: tuple[str, ...] = (
-    "usage-db-sample",
-    "usage-db-backup",
-)
+_VALID_UNIT_MANAGERS = frozenset({"system", "user"})
+_VALID_UNIT_CLASSES = frozenset({"watchdog_daemon", "continuous_service", "timer_job", "timer"})
 
-WATCHED_UNITS: tuple[WatchedUnit, ...] = (
-    # Continuous watchdog-supervised daemons (Type=notify + WatchdogSec=): NEVER cleared from ActiveState=active.
-    WatchedUnit("oc-engine.service", "system", "continuous_watchdog"),
-    WatchedUnit("oc-tripwire.service", "system", "continuous_watchdog"),
-    WatchedUnit("oc-memory-cap-watch.service", "system", "continuous_watchdog"),
-    # Continuous non-watchdog services (all-clear admitted on ActiveState=active).
-    WatchedUnit("oc-payload-proxy.service", "system", "continuous_service"),
-    WatchedUnit("oc-manager-app.service", "system", "continuous_service"),
-    WatchedUnit("oc-phone-links.service", "system", "continuous_service"),
-    WatchedUnit("cloudflared.service", "system", "continuous_service"),
-    # Timer-driven pairs (each .timer and .service watched explicitly on its owner manager).
-    *(
-        entry
-        for base in _SYSTEM_TIMER_JOBS
-        for entry in (
-            WatchedUnit(f"{base}.timer", "system", "timer"),
-            WatchedUnit(f"{base}.service", "system", "timer_service"),
-        )
-    ),
-    *(
-        entry
-        for base in _USER_TIMER_JOBS
-        for entry in (
-            WatchedUnit(f"{base}.timer", "user", "timer"),
-            WatchedUnit(f"{base}.service", "user", "timer_service"),
-        )
-    ),
-)
+
+def _load_unit_registry_rows(config_path: str | os.PathLike[str] | None = None) -> list[dict[str, Any]]:
+    """Read and validate `[[units]]` rows from `config/field_ownership.toml` (fail closed)."""
+    from engine import identity
+
+    path = identity.DEFAULT_OWNERSHIP_CONFIG if config_path is None else Path(os.fspath(config_path))
+    try:
+        with path.open("rb") as handle:
+            data = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError, ValueError) as err:
+        raise ValueError(f"cannot load unit registry from {path}: {err}") from None
+    if not isinstance(data, dict) or not isinstance(data.get("units"), list):
+        raise ValueError(f"{path}: missing [[units]] list")
+    rows: list[dict[str, Any]] = []
+    seen_units: set[str] = set()
+    for idx, entry in enumerate(data["units"]):
+        if not isinstance(entry, dict):
+            raise ValueError(f"{path}: units[{idx}] must be a table")
+        unit_name = entry.get("unit")
+        manager = entry.get("manager")
+        unit_class = entry.get("class")
+        if not isinstance(unit_name, str) or not unit_name.strip() or unit_name != unit_name.strip():
+            raise ValueError(f"{path}: units[{idx}].unit must be a non-empty string")
+        if unit_name in seen_units:
+            raise ValueError(f"{path}: duplicate unit {unit_name!r} in [[units]]")
+        seen_units.add(unit_name)
+        if manager not in _VALID_UNIT_MANAGERS:
+            raise ValueError(f"{path}: units[{idx}].manager invalid for {unit_name!r}: {manager!r}")
+        if unit_class not in _VALID_UNIT_CLASSES:
+            raise ValueError(f"{path}: units[{idx}].class invalid for {unit_name!r}: {unit_class!r}")
+        timer_name = entry.get("timer")
+        if unit_class == "timer_job":
+            if not isinstance(timer_name, str) or not timer_name.endswith(".timer") or timer_name != timer_name.strip():
+                raise ValueError(f"{path}: units[{idx}].timer invalid for timer_job {unit_name!r}: {timer_name!r}")
+        rows.append(dict(entry))
+    return rows
+
+
+# @beacon[
+#   id=oc-engine@load_watched_units,
+#   slice_labels=opc-engine,opc-engine-check,
+#   kind=ast,
+#   comment=Single-registry loader for infra-watch, status, and stopped() reading [[units]] from config/field_ownership.toml (Design §5.1 act 11): maps watchdog_daemon, continuous_service, timer_job (timer + timer_service), and timer strictly under each row's declared manager, excluding oc-infra-watch.{service,timer}.,
+# ]
+def load_watched_units(config_path: str | os.PathLike[str] | None = None) -> tuple[WatchedUnit, ...]:
+    """Build the watched systemd unit tuple strictly from `config/field_ownership.toml` `[[units]]`."""
+    rows = _load_unit_registry_rows(config_path=config_path)
+    watched: list[WatchedUnit] = []
+    for row in rows:
+        unit_name = row["unit"]
+        manager = row["manager"]
+        unit_class = row["class"]
+        if unit_class == "watchdog_daemon":
+            entries = (WatchedUnit(unit_name, manager, "continuous_watchdog"),)
+        elif unit_class == "continuous_service":
+            entries = (WatchedUnit(unit_name, manager, "continuous_service"),)
+        elif unit_class == "timer_job":
+            entries = (
+                WatchedUnit(row["timer"], manager, "timer"),
+                WatchedUnit(unit_name, manager, "timer_service"),
+            )
+        else:  # unit_class == "timer"
+            entries = (WatchedUnit(unit_name, manager, "timer"),)
+        for item in entries:
+            if item.name not in SELF_INFRA_UNITS:
+                watched.append(item)
+    return tuple(watched)
+
+
+WATCHED_UNITS: tuple[WatchedUnit, ...] = load_watched_units()
 WATCHDOG_DAEMONS: frozenset[str] = frozenset(
     u.name for u in WATCHED_UNITS if u.kind == "continuous_watchdog"
 )
@@ -196,10 +246,25 @@ def unit_text(
 #   id=oc-engine@install_commands,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Build the exact Destination 2 installation commands for declared Unit 4 units only (oc-engine.service, oc-engine-alert.service, oc-infra-watch.{service,timer}, oc-engine-daily.{service,timer}), with zero sudoers preflight and enabling oc-engine.service plus the infra-watch and daily timers.,
+#   comment=Build the exact Destination 2 installation commands for all 14 declared Unit 4 units (oc-engine.service, oc-engine-alert.service, oc-infra-watch, oc-engine-daily, oc-seat-cutoff, oc-access-heal, oc-workflowy-tab, oc-windows-watch), verifying all 6 timers against config/field_ownership.toml [[units]] (system manager) with zero sudoers preflight.,
 # ]
-def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
-    """Return the exact commands to install declared Unit 4 units (zero sudoers preflight)."""
+def install_commands(
+    unit_dir: Path = UNIT_DIR,
+    *,
+    config_path: str | os.PathLike[str] | None = None,
+) -> list[list[str]]:
+    """Return exact install commands for all 14 declared Unit 4 units after verifying timer rows in `[[units]]`."""
+    rows = _load_unit_registry_rows(config_path=config_path)
+    timer_managers = {
+        row["timer"]: row["manager"]
+        for row in rows
+        if row["class"] == "timer_job"
+    }
+    for timer_name in UNIT_TIMERS:
+        if timer_managers.get(timer_name) != "system":
+            raise ValueError(
+                f"timer {timer_name!r} must be declared with manager='system' in config/field_ownership.toml [[units]]"
+            )
     commands: list[list[str]] = []
     for name in UNITS:
         target = unit_dir / name
@@ -208,8 +273,7 @@ def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
     return commands + [
         ["sudo", "-n", "systemctl", "daemon-reload"],
         ["sudo", "-n", "systemctl", "enable", f"{UNIT}.service"],
-        ["sudo", "-n", "systemctl", "enable", "--now", f"{INFRA_WATCH}.timer"],
-        ["sudo", "-n", "systemctl", "enable", "--now", f"{DAILY}.timer"],
+        *(["sudo", "-n", "systemctl", "enable", "--now", timer_name] for timer_name in UNIT_TIMERS),
     ]
 
 
@@ -598,7 +662,10 @@ def stopped(
     if svc_result == "success":
         # Watchdog-supervised continuous daemons NEVER clear from stop hooks (only own first completed pass).
         # Signal kills (EXIT_CODE killed/dumped) or no main process started (EXIT_CODE/EXIT_STATUS absent) NEVER clear.
-        if unit_name in WATCHDOG_DAEMONS or exit_code != "exited" or exit_status != 0:
+        watchdog_names = frozenset(
+            u.name for u in load_watched_units(config_path=config_path) if u.kind == "continuous_watchdog"
+        )
+        if unit_name in watchdog_names or exit_code != "exited" or exit_status != 0:
             return {
                 "ok": True,
                 "code": 0,
@@ -876,12 +943,13 @@ def _classify_watched_unit(
 #   id=oc-engine@infra_watch,
 #   slice_labels=opc-mail,opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=Declared-unit infrastructure watch (job:oc-infra-watch, U4-P10 duty 2, Design §3.15.4 r18): reads systemctl show with zero timeout strictly on declared units (never reading its own unit), never judges transitional states, never clears watchdog daemons or timer-job services from state reads, calls locked engine.supervision.UnitNotices directly (zero refusing seam, zero boot id), and explicitly launches pass units for oc-engine.service notices.,
+#   comment=Declared-unit infrastructure watch (job:oc-infra-watch, U4-P10 duty 2, Design §5.1 act 11 / §3.15.4): reads [[units]] from config/field_ownership.toml via load_watched_units(), calls systemctl show with zero timeout on each unit's declared manager (never reading its own unit), never judges transitional states, never clears watchdog daemons or timer-job services from state reads, calls locked UnitNotices.observe/final_failure, and launches pass units for oc-engine.service notices.,
 # ]
 def infra_watch(
     store: Any,
     *,
-    units: Sequence[WatchedUnit] = WATCHED_UNITS,
+    units: Sequence[WatchedUnit] | None = None,
+    config_path: str | os.PathLike[str] | None = None,
     read_unit: Callable[[str, bool], dict[str, Any]] | None = None,
     unit_notices: Any = None,
     launch_unit: Callable[[list[str]], Any] | None = None,
@@ -889,8 +957,9 @@ def infra_watch(
     oc_sh: Path | str | None = None,
     clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
-    """Observe declared units on their owners' managers and publish changes through `UnitNotices`."""
-    for wunit in units:
+    """Observe declared units from `config/field_ownership.toml` `[[units]]` and publish changes via `UnitNotices`."""
+    eff_units = load_watched_units(config_path=config_path) if units is None else units
+    for wunit in eff_units:
         if wunit.name in SELF_INFRA_UNITS:
             raise ValueError(f"infra-watch must never read its own unit: {wunit.name}")
 
@@ -911,7 +980,7 @@ def infra_watch(
     published: list[dict[str, Any]] = []
     launch_failures: list[dict[str, Any]] = []
 
-    for wunit in units:
+    for wunit in eff_units:
         obs = reader(wunit.name, wunit.manager == "user")
         action, fact, final_fact = _classify_watched_unit(wunit, obs, now=now)
         rec: dict[str, Any] = {
@@ -998,15 +1067,17 @@ def _probe_loopback(name: str, host: str, port: int, *, timeout: float = PROBE_T
 def status(
     as_json: bool = False,
     *,
+    config_path: str | os.PathLike[str] | None = None,
     read_unit: Callable[[str, bool], dict[str, Any]] | None = None,
     probe: Callable[[str, str, int], dict[str, Any]] | None = None,
 ) -> int:
-    """Print live systemd state for `oc-engine.service` and watched units plus loopback probes (display only)."""
+    """Print live systemd state for `oc-engine.service` and declared `[[units]]` plus loopback probes."""
     reader = (lambda name, is_user: unit_state(name, user=is_user)) if read_unit is None else read_unit
     prober = _probe_loopback if probe is None else probe
 
     engine_unit = reader(f"{UNIT}.service", False)
-    watched = [reader(u.name, u.manager == "user") for u in WATCHED_UNITS if u.name != f"{UNIT}.service"]
+    watched_list = load_watched_units(config_path=config_path)
+    watched = [reader(u.name, u.manager == "user") for u in watched_list if u.name != f"{UNIT}.service"]
     probes = [prober(name, host, port) for name, host, port in LOOPBACK_PROBES]
 
     payload = {
@@ -1049,8 +1120,9 @@ def capture_keeper(
     why: str,
     *,
     read_unit: Callable[[str, bool], dict[str, Any]] | None = None,
+    **take_kwargs: Any,
 ) -> dict[str, Any]:
-    """Capture stacks from the live `oc-engine.service` MainPID via `engine.capture.take`."""
+    """Capture stacks from the live `oc-engine.service` MainPID via 8-step pidfd `engine.capture.take`."""
     from engine import capture
 
     reader = (lambda name, is_user: unit_state(name, user=is_user)) if read_unit is None else read_unit
@@ -1062,7 +1134,24 @@ def capture_keeper(
             if unit.get(k) is not None
         }
     }
-    return capture.take([("unit", unit.get("main_pid"))], why=why, facts=facts)
+    if "read_main_pid" not in take_kwargs and read_unit is not None:
+        def _read_main_pid() -> int:
+            obs = reader(f"{UNIT}.service", False)
+            if not obs.get("ok"):
+                raise capture.CaptureBindingError(
+                    capture.CAPTURE_NO_MAIN_PID,
+                    f"systemctl show {UNIT}.service failed: {obs.get('error') or 'unknown'}",
+                )
+            pid = obs.get("main_pid")
+            if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+                raise capture.CaptureBindingError(
+                    capture.CAPTURE_NO_MAIN_PID,
+                    f"{UNIT}.service has no live MainPID ({pid!r})",
+                )
+            return pid
+
+        take_kwargs["read_main_pid"] = _read_main_pid
+    return capture.take(why=why, facts=facts, **take_kwargs)
 
 
 # @beacon[
@@ -1178,8 +1267,8 @@ def daily_brief(run: str, folder: Path, now: float, booted: float | None) -> str
     )
 
 
-def _stop_daily_session_engine(row: Mapping[str, Any]) -> dict[str, Any]:
-    """Stop the underlying engine for a daily session after `sessions.request_close` committed."""
+def _stop_session_engine(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Stop the underlying engine for a session after `sessions.request_close` committed (outside SQLite tx)."""
     engine = row.get("engine")
     sid = str(row["id"])
     if engine == "opencode":
@@ -1195,6 +1284,11 @@ def _stop_daily_session_engine(row: Mapping[str, Any]) -> dict[str, Any]:
     if engine == "antigravity":
         return client.call("antigravity", operation="stop", execution_id=sid)
     return {"ok": False, "engine": engine, "error": "unknown_engine"}
+
+
+def _stop_daily_session_engine(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Stop the underlying engine for a daily session after `sessions.request_close` committed."""
+    return _stop_session_engine(row)
 
 
 def _default_start_daily_seat(
@@ -1423,6 +1517,293 @@ def daily(
             target_store.close()
 
 
+# ---------------------------------------------------------------------------------------------- seat-cutoff (SW-1 / act 6b)
+
+# @beacon[
+#   id=oc-engine@seat_cutoff,
+#   slice_labels=opc-engine,opc-mail,
+#   kind=ast,
+#   comment=Strictly candidate-only SW-1 cutoff client (job:oc-seat-cutoff, packet-sw1-b [ap:WM6J6C], Design §5.1 act 6b): enumerates Cohort A standing seats via Room.seat and Cohort B desk-run rows via Room.open_sessions(role='desk-run', live=False), delegates sole cutoff evaluation to core sessions.request_close(..., attested_actor=True, seat_cutoff=True) over close_write_modules(), stops the engine outside SQLite tx on commit, and sends ONE keyed seat-cutoff:<S> notice to role:primary.,
+# ]
+def seat_cutoff(
+    store: Any,
+    *,
+    env: Mapping[str, Any] | None = None,
+    stop_engine: Callable[[Mapping[str, Any]], Any] | None = None,
+    clock: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    """Candidate-only SW-1 cutoff client: delegates every eligibility/cutoff rule to core `sessions.request_close`."""
+    from engine.msg.store import Mail
+    from engine.room import Room
+    from engine.state import StateRefused, close_write_modules, sessions as state_sessions
+    from engine.store import StoreError
+
+    eff_env = os.environ if env is None else env
+    engine_stopper = _stop_session_engine if stop_engine is None else stop_engine
+    ts = float(clock())
+    room = Room.over(store)
+
+    candidates: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    closed: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    # Step (0): bounded candidate enumeration via Room only (zero cutoff math, config read, or passing check).
+    for seat_name in SEAT_CUTOFF_STANDING_SEATS:
+        ans = room.seat(seat_name)
+        if not ans.get("ok"):
+            err_info = ans.get("error") or {}
+            errors.append(
+                {
+                    "cohort": "A",
+                    "seat": seat_name,
+                    "code": str(err_info.get("code") or "room_read_failed"),
+                    "message": str(err_info.get("message") or "Room.seat failed"),
+                }
+            )
+            continue
+        data = ans.get("data") or {}
+        holder = data.get("holder")
+        if data.get("status") == "held" and holder and data.get("close_requested_at") is None:
+            sid = str(holder)
+            if sid not in seen_ids:
+                seen_ids.add(sid)
+                candidates.append(
+                    {
+                        "id": sid,
+                        "engine": data.get("engine"),
+                        "seat": seat_name,
+                        "role": "standing",
+                        "cohort": "A",
+                    }
+                )
+
+    desk_ans = room.open_sessions(role="desk-run", live=False)
+    if not desk_ans.get("ok"):
+        err_info = desk_ans.get("error") or {}
+        errors.append(
+            {
+                "cohort": "B",
+                "role": "desk-run",
+                "code": str(err_info.get("code") or "room_read_failed"),
+                "message": str(err_info.get("message") or "Room.open_sessions failed"),
+            }
+        )
+    else:
+        for item in desk_ans.get("items") or []:
+            sid_raw = item.get("id")
+            if sid_raw and item.get("close_requested_at") is None:
+                sid = str(sid_raw)
+                if sid not in seen_ids:
+                    seen_ids.add(sid)
+                    candidates.append(
+                        {
+                            "id": sid,
+                            "engine": item.get("engine"),
+                            "seat": item.get("seat"),
+                            "role": item.get("role") or "desk-run",
+                            "cohort": "B",
+                        }
+                    )
+
+    # Step (1)-(3): delegate evaluation strictly to core sessions.request_close (sole evaluator).
+    for cand in candidates:
+        sid = cand["id"]
+        try:
+            write_mods = close_write_modules()
+            with store.write(write_mods) as tx:
+                res = state_sessions.request_close(
+                    tx,
+                    session=sid,
+                    attested_actor=True,
+                    seat_cutoff=True,
+                    env=eff_env,
+                    now=ts,
+                )
+        except StateRefused as err:
+            if err.code in SEAT_CUTOFF_SKIPPABLE_CODES:
+                skipped.append(
+                    {
+                        "session": sid,
+                        "cohort": cand["cohort"],
+                        "seat": cand["seat"],
+                        "role": cand["role"],
+                        "reason": err.code,
+                    }
+                )
+                continue
+            errors.append(
+                {
+                    "session": sid,
+                    "cohort": cand["cohort"],
+                    "code": err.code,
+                    "message": err.message,
+                }
+            )
+            continue
+        except StoreError as err:
+            errors.append(
+                {
+                    "session": sid,
+                    "cohort": cand["cohort"],
+                    "code": "store_error",
+                    "message": str(err),
+                }
+            )
+            continue
+
+        if not res.get("changed"):
+            skipped.append(
+                {
+                    "session": sid,
+                    "cohort": cand["cohort"],
+                    "seat": cand["seat"],
+                    "role": cand["role"],
+                    "reason": "already_closed",
+                }
+            )
+            continue
+
+        close_ts = res.get("close_requested_at")
+
+        # Step (2): stop the engine OUTSIDE the SQLite transaction, preserving the committed close on error.
+        stop_ok = False
+        stop_result: Any = None
+        stop_error: str | None = None
+        try:
+            stop_result = engine_stopper(cand)
+            if isinstance(stop_result, Mapping):
+                stop_ok = bool(stop_result.get("ok", True))
+                if not stop_ok:
+                    stop_error = str(stop_result.get("error") or stop_result.get("detail") or "engine_stop_failed")
+            else:
+                stop_ok = True
+        except Exception as err:  # noqa: BLE001 — close already committed; report exact stop error in primary notice
+            stop_ok = False
+            stop_error = f"{type(err).__name__}: {err}"
+
+        # Step (3): send ONE keyed notice seat-cutoff:<S> to role:primary reporting close and stop separately.
+        stop_summary = "stopped" if stop_ok else f"stop_failed ({stop_error})"
+        body = (
+            f"SW-1 one-hour seat cutoff (job:oc-seat-cutoff): committed close for session={sid}, "
+            f"role={cand['role']}, seat={cand['seat'] or 'none'}, close_requested_at={close_ts}; "
+            f"engine_stop={stop_summary}."
+        )
+        notice_id: int | None = None
+        try:
+            notice_row, _created = Mail(store, clock=lambda: ts).send(
+                kind="notice",
+                to="role:primary",
+                key=f"seat-cutoff:{sid}",
+                body=body,
+                delivery="steer",
+                wake="now",
+                attested_actor=True,
+                act="notice",
+                env=eff_env,
+                now=ts,
+            )
+            notice_id = int(notice_row["id"])
+        except (StateRefused, StoreError) as err:
+            code = err.code if isinstance(err, StateRefused) else "store_error"
+            msg = err.message if isinstance(err, StateRefused) else str(err)
+            errors.append({"session": sid, "cohort": cand["cohort"], "code": code, "message": f"notice failed: {msg}"})
+
+        closed.append(
+            {
+                "session": sid,
+                "cohort": cand["cohort"],
+                "role": cand["role"],
+                "seat": cand["seat"],
+                "close_requested_at": close_ts,
+                "stop_ok": stop_ok,
+                "stop_result": stop_result,
+                "stop_error": stop_error,
+                "notice_id": notice_id,
+            }
+        )
+
+    ok_overall = len(errors) == 0
+    return {
+        "ok": ok_overall,
+        "code": 0 if ok_overall else 1,
+        "candidates": len(candidates),
+        "closed": closed,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
+# ---------------------------------------------------------------------------------------------- D4-9 Windows duties
+
+def load_windows_watch_config(config_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """Delegate to `engine.windows_duties.load_windows_watch_config`."""
+    from engine.windows_duties import load_windows_watch_config as _load
+
+    return _load(config_path=config_path)
+
+
+def access_heal(
+    store: Any,
+    *,
+    config_path: str | os.PathLike[str] | None = None,
+    run_windows: Callable[[Sequence[str]], Mapping[str, Any]] | None = None,
+    unit_notices: Any = None,
+    clock: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    """D4-9 Duty 1 (`job:oc-access-heal`): delegate to `engine.windows_duties.access_heal`."""
+    from engine.windows_duties import access_heal as _access_heal
+
+    return _access_heal(
+        store,
+        config_path=config_path,
+        run_windows=run_windows,
+        unit_notices=unit_notices,
+        clock=clock,
+    )
+
+
+def workflowy_tab(
+    store: Any,
+    *,
+    wf_factory: Callable[[], Any] | None = None,
+    unit_notices: Any = None,
+    clock: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    """D4-9 Duty 2 (`job:oc-workflowy-tab`): delegate to `engine.windows_duties.workflowy_tab`."""
+    from engine.windows_duties import workflowy_tab as _workflowy_tab
+
+    return _workflowy_tab(
+        store,
+        wf_factory=wf_factory,
+        unit_notices=unit_notices,
+        clock=clock,
+    )
+
+
+def windows_watch(
+    store: Any,
+    *,
+    config_path: str | os.PathLike[str] | None = None,
+    run_windows: Callable[[Sequence[str]], Mapping[str, Any]] | None = None,
+    read_nexus: Callable[..., Mapping[str, Any]] | None = None,
+    unit_notices: Any = None,
+    clock: Callable[[], float] = time.time,
+) -> dict[str, Any]:
+    """D4-9 Duty 3 (`job:oc-windows-watch`): delegate to `engine.windows_duties.windows_watch`."""
+    from engine.windows_duties import windows_watch as _windows_watch
+
+    return _windows_watch(
+        store,
+        config_path=config_path,
+        run_windows=run_windows,
+        read_nexus=read_nexus,
+        unit_notices=unit_notices,
+        clock=clock,
+    )
+
+
 # ---------------------------------------------------------------------------------------------- CLI entry
 
 # @beacon[
@@ -1450,7 +1831,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 #   id=oc-engine@_main,
 #   slice_labels=opc-engine,opc-engine-check,opc-runtime-code,
 #   kind=ast,
-#   comment=Destination 2 engine CLI dispatcher covering run, pass, pass-one, settle-one, stop-pass, stopped, alert, infra-watch, status, capture, restart, daily, and install.,
+#   comment=Destination 2 engine CLI dispatcher covering run, pass, pass-one, settle-one, stop-pass, stopped, alert, infra-watch, status, capture, restart, daily, seat-cutoff, access-heal, workflowy-tab, windows-watch, and install.,
 # ]
 def _main(argv: Sequence[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -1503,6 +1884,18 @@ def _main(argv: Sequence[str] | None = None) -> int:
     daily_p.add_argument("--direct", action="store_true", help="execute directly (for unit ExecStart and tests)")
     daily_p.add_argument("--json", action="store_true")
 
+    cutoff_p = verbs.add_parser("seat-cutoff", help="candidate-only SW-1 one-hour seat cutoff client")
+    cutoff_p.add_argument("--json", action="store_true")
+
+    ah_p = verbs.add_parser("access-heal", help="D4-9 Windows Tailscale service and Serve self-heal")
+    ah_p.add_argument("--json", action="store_true")
+
+    wt_p = verbs.add_parser("workflowy-tab", help="D4-9 NEXUS Workflowy tab watch and single-attempt recovery")
+    wt_p.add_argument("--json", action="store_true")
+
+    ww_p = verbs.add_parser("windows-watch", help="D4-9 Windows-side native infrastructure watch")
+    ww_p.add_argument("--json", action="store_true")
+
     install_p = verbs.add_parser("install", help="install declared Unit 4 systemd units")
     install_p.add_argument("--print", action="store_true", help="print rendered unit texts and commands only")
 
@@ -1534,7 +1927,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
                 return 2
         print(
             f"Installed {', '.join(UNITS)}.\n"
-            f"Enabled {UNIT}.service (not started), {INFRA_WATCH}.timer, and {DAILY}.timer."
+            f"Enabled {UNIT}.service (not started) and timers {', '.join(UNIT_TIMERS)}."
         )
         return 0
 
@@ -1641,6 +2034,41 @@ def _main(argv: Sequence[str] | None = None) -> int:
                     f"infra-watch: observed={res['observed']} published={len(res['published'])} "
                     f"launch_failures={len(res['launch_failures'])}"
                 )
+            return int(res["code"])
+
+        if args.verb == "seat-cutoff":
+            res = seat_cutoff(store)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=1, default=str))
+            else:
+                print(
+                    f"seat-cutoff: candidates={res['candidates']} closed={len(res['closed'])} "
+                    f"skipped={len(res['skipped'])} errors={len(res['errors'])}"
+                )
+            return int(res["code"])
+
+        if args.verb == "access-heal":
+            res = access_heal(store)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=1, default=str))
+            else:
+                print(f"access-heal: results={len(res['results'])} repairs={len(res['repairs'])}")
+            return int(res["code"])
+
+        if args.verb == "workflowy-tab":
+            res = workflowy_tab(store)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=1, default=str))
+            else:
+                print(f"workflowy-tab: action={res['action']} launched={res['launched']}")
+            return int(res["code"])
+
+        if args.verb == "windows-watch":
+            res = windows_watch(store)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=1, default=str))
+            else:
+                print(f"windows-watch: observed={res['observed']}")
             return int(res["code"])
 
     return 2

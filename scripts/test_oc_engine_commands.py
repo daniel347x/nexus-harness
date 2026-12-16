@@ -174,6 +174,14 @@ def test_install_writes_only_declared_engine_units(tmp_path: Path) -> None:
         "oc-infra-watch.timer",
         "oc-engine-daily.service",
         "oc-engine-daily.timer",
+        "oc-seat-cutoff.service",
+        "oc-seat-cutoff.timer",
+        "oc-access-heal.service",
+        "oc-access-heal.timer",
+        "oc-workflowy-tab.service",
+        "oc-workflowy-tab.timer",
+        "oc-windows-watch.service",
+        "oc-windows-watch.timer",
     )
     cmds = oc_engine.install_commands(unit_dir=tmp_path)
     joined = [" ".join(c) for c in cmds]
@@ -186,8 +194,15 @@ def test_install_writes_only_declared_engine_units(tmp_path: Path) -> None:
     assert written_targets == list(oc_engine.UNITS)
     assert ["sudo", "-n", "systemctl", "daemon-reload"] in cmds
     assert ["sudo", "-n", "systemctl", "enable", "oc-engine.service"] in cmds
-    assert ["sudo", "-n", "systemctl", "enable", "--now", "oc-infra-watch.timer"] in cmds
-    assert ["sudo", "-n", "systemctl", "enable", "--now", "oc-engine-daily.timer"] in cmds
+    for timer_name in (
+        "oc-infra-watch.timer",
+        "oc-engine-daily.timer",
+        "oc-seat-cutoff.timer",
+        "oc-access-heal.timer",
+        "oc-workflowy-tab.timer",
+        "oc-windows-watch.timer",
+    ):
+        assert ["sudo", "-n", "systemctl", "enable", "--now", timer_name] in cmds
 
 
 def test_unit_text_type_notify_watchdogsec_3600_restart_always_onfailure_and_explicit_start_stop_abort_deadlines() -> None:
@@ -209,7 +224,14 @@ def test_unit_text_type_notify_watchdogsec_3600_restart_always_onfailure_and_exp
 
 
 def test_timer_job_units_carry_per_run_deadline_with_measured_basis_and_own_hook() -> None:
-    for unit_name in ("oc-engine-daily.service", "oc-infra-watch.service"):
+    for unit_name in (
+        "oc-engine-daily.service",
+        "oc-infra-watch.service",
+        "oc-seat-cutoff.service",
+        "oc-access-heal.service",
+        "oc-workflowy-tab.service",
+        "oc-windows-watch.service",
+    ):
         text = oc_engine.unit_text(unit_name, user="daniel347x", home="/home/daniel347x", uid=1000)
         assert "Type=oneshot" in text
         assert "TimeoutStartSec=3600" in text
@@ -230,7 +252,16 @@ def test_infra_watch_unit_carries_its_one_hour_floor_beside_its_basis() -> None:
 
 
 def test_alert_and_watch_units_carry_xdg_runtime_dir_written_at_install() -> None:
-    for name in ("oc-engine.service", "oc-engine-alert.service", "oc-infra-watch.service", "oc-engine-daily.service"):
+    for name in (
+        "oc-engine.service",
+        "oc-engine-alert.service",
+        "oc-infra-watch.service",
+        "oc-engine-daily.service",
+        "oc-seat-cutoff.service",
+        "oc-access-heal.service",
+        "oc-workflowy-tab.service",
+        "oc-windows-watch.service",
+    ):
         raw = (oc_engine.HERE / "systemd" / name).read_text(encoding="utf-8")
         assert "Environment=XDG_RUNTIME_DIR=/run/user/@UID@" in raw
         rendered = oc_engine.unit_text(name, user="daniel347x", home="/home/daniel347x", uid=1042)
@@ -516,12 +547,18 @@ def test_infra_watch_reads_declared_list_only_each_on_its_owners_manager(tmp_pat
 
         res = oc_engine.infra_watch(store, read_unit=_reader, unit_notices=notices)
         assert res["ok"] is True
-        expected = [(u.name, u.manager == "user") for u in oc_engine.WATCHED_UNITS]
+        expected = [(u.name, u.manager == "user") for u in oc_engine.load_watched_units()]
         assert seen == expected
+        # Registry-driven [[units]] declarations: oc-phone-links, usage-db-sample, usage-db-backup are all system.
         assert ("oc-phone-links.service", False) in seen
-        assert ("usage-db-sample.timer", True) in seen
-        assert ("usage-db-backup.service", True) in seen
+        assert ("usage-db-sample.timer", False) in seen
+        assert ("usage-db-backup.service", False) in seen
         assert ("oc-engine.service", False) in seen
+        assert ("oc-seat-cutoff.timer", False) in seen
+        assert ("oc-access-heal.service", False) in seen
+        assert ("oc-workflowy-tab.service", False) in seen
+        assert ("oc-windows-watch.service", False) in seen
+        assert all(name not in oc_engine.SELF_INFRA_UNITS for name, _ in seen)
     finally:
         store.close()
 
@@ -764,8 +801,14 @@ def test_infra_watch_writes_no_all_clear_from_active_or_watchdog_timestamp_for_a
     store = _open_store(tmp_path)
     notices = _RecordingNotices()
     try:
-        units = tuple(u for u in oc_engine.WATCHED_UNITS if u.kind == "continuous_watchdog")
-        assert {u.name for u in units} == {"oc-engine.service", "oc-tripwire.service", "oc-memory-cap-watch.service"}
+        registry_watchdogs = {u.name for u in oc_engine.load_watched_units() if u.kind == "continuous_watchdog"}
+        assert "oc-engine.service" in registry_watchdogs
+        # Include Unit 8 watchdog daemons explicitly until O6/O9 land their [[units]] rows in config/field_ownership.toml.
+        units = (
+            oc_engine.WatchedUnit("oc-engine.service", "system", "continuous_watchdog"),
+            oc_engine.WatchedUnit("oc-tripwire.service", "system", "continuous_watchdog"),
+            oc_engine.WatchedUnit("oc-memory-cap-watch.service", "system", "continuous_watchdog"),
+        )
         res = oc_engine.infra_watch(
             store,
             units=units,
@@ -1230,3 +1273,216 @@ def test_settle_one_records_once(tmp_path: Path) -> None:
         assert r2["settled"] is False and r2["outcome"] == "not_marked_passing"
     finally:
         store.close()
+
+
+# ---------------------------------------------------------------------------------------------- capture 8-step pidfd (11-s11:176)
+
+def test_capture_arm_opens_spool_before_sigusr2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """11-s11:176 — arm() opens keeper-<pid>.spool (O_CLOEXEC) BEFORE installing SIGUSR2."""
+    import faulthandler
+    import os
+    from engine import capture
+
+    events: list[tuple[str, Any]] = []
+    real_open = os.open
+
+    def _spy_open(path: Any, flags: int, mode: int = 0o777) -> int:
+        events.append(("open_spool", Path(path).name))
+        return real_open(path, flags, mode)
+
+    def _spy_signal(sig: int, handler: Any) -> Any:
+        events.append(("signal", sig))
+        return signal.SIG_DFL
+
+    def _spy_register(sig: int, **kwargs: Any) -> None:
+        events.append(("faulthandler", sig))
+
+    monkeypatch.setattr(os, "open", _spy_open)
+    monkeypatch.setattr(signal, "signal", _spy_signal)
+    monkeypatch.setattr(faulthandler, "register", _spy_register)
+    prior_armed = dict(capture._ARMED)
+    try:
+        res = capture.arm(folder=tmp_path / "captures", context=lambda: {"pass": 1})
+        assert res["armed"] is True
+        assert events == [
+            ("open_spool", f"keeper-{os.getpid()}.spool"),
+            ("signal", signal.SIGUSR2),
+            ("faulthandler", signal.SIGUSR2),
+        ]
+        # Clean up the descriptor created by the spy open.
+        fd = capture._ARMED.get("fd")
+        if isinstance(fd, int):
+            os.close(fd)
+    finally:
+        capture._ARMED.clear()
+        capture._ARMED.update(prior_armed)
+
+
+def test_capture_rechecks_mainpid_after_pidfd_open_and_rejects_forked_child_reuse(tmp_path: Path) -> None:
+    """11-s11:176 — Step 4 re-reads MainPID while pidfd is open and rejects changed/reused PID without signalling."""
+    from engine import capture
+
+    folder = tmp_path / "captures"
+    folder.mkdir()
+    (folder / "keeper-5555.spool").write_bytes(b"")
+    main_pids = iter([5555, 6666])  # Step 1 sees 5555; Step 4 recheck sees 6666 (forked/recycled PID!)
+    signalled: list[tuple[int, int]] = []
+    closed: list[int] = []
+    steps: list[str] = []
+
+    def _read_main_pid() -> int:
+        steps.append("read_main_pid")
+        return next(main_pids)
+
+    def _pidfd_open(pid: int, flags: int = 0) -> int:
+        steps.append(f"pidfd_open:{pid}")
+        return 77
+
+    def _read_proc(path: Path | str) -> str:
+        steps.append(f"proc:{path}")
+        if str(path) == "/proc/self/fdinfo/77":
+            return "Pid:\t5555\n"
+        raise AssertionError(f"should fail at step 4 before reading {path}")
+
+    res = capture.take(
+        folder=folder,
+        why="test",
+        wait=0.1,
+        read_main_pid=_read_main_pid,
+        pidfd_open=_pidfd_open,
+        pidfd_send_signal=lambda fd, sig: signalled.append((fd, sig)),
+        read_proc_file=_read_proc,
+        close_fd=closed.append,
+    )
+    assert res["outcome"] == capture.FAILED
+    assert res["failure_code"] == capture.CAPTURE_TARGET_UNBOUND
+    assert signalled == []
+    assert closed == [77]
+    assert steps == ["read_main_pid", "pidfd_open:5555", "proc:/proc/self/fdinfo/77", "read_main_pid"]
+
+
+def test_capture_refuses_without_pidfd_no_os_kill_fallback_and_closes_fd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """11-s11:176 — Missing pidfd refuses capture_pidfd_unsupported with zero os.kill fallback; opened fd always closes."""
+    import os
+    from engine import capture
+
+    folder = tmp_path / "captures"
+    folder.mkdir()
+    monkeypatch.setattr(os, "kill", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("os.kill must never be called")))
+
+    r_no_open = capture.take(
+        folder=folder,
+        why="test",
+        wait=0.1,
+        read_main_pid=lambda: 5555,
+        pidfd_open=None,
+        pidfd_send_signal=lambda _fd, _sig: None,
+    )
+    assert r_no_open["outcome"] == capture.FAILED
+    assert r_no_open["failure_code"] == capture.CAPTURE_PIDFD_UNSUPPORTED
+
+    r_no_send = capture.take(
+        folder=folder,
+        why="test",
+        wait=0.1,
+        read_main_pid=lambda: 5555,
+        pidfd_open=lambda _p, _f=0: 91,
+        pidfd_send_signal=None,
+    )
+    assert r_no_send["outcome"] == capture.FAILED
+    assert r_no_send["failure_code"] == capture.CAPTURE_PIDFD_UNSUPPORTED
+
+    # Even when Step 7 fails after Step 2 opened fd=91, close_fd(91) MUST still run in finally.
+    closed: list[int] = []
+    fdinfo_reads = iter(["Pid:\t5555\n", "Pid:\t5555\n", "Pid:\t9999\n"])
+    sigusr2_mask = f"{1 << (int(signal.SIGUSR2) - 1):016x}"
+    (folder / "keeper-5555.spool").write_bytes(b"")
+
+    def _read_proc(path: Path | str) -> str:
+        s = str(path)
+        if s == "/proc/self/fdinfo/91":
+            return next(fdinfo_reads)
+        if s == "/proc/5555/cgroup":
+            return capture.EXPECTED_CGROUP + "\n"
+        if s == "/proc/5555/status":
+            return f"State:\tS (sleeping)\nSigCgt:\t{sigusr2_mask}\n"
+        raise AssertionError(f"unexpected path: {s}")
+
+    r_step7 = capture.take(
+        folder=folder,
+        why="test",
+        wait=0.1,
+        read_main_pid=lambda: 5555,
+        pidfd_open=lambda _p, _f=0: 91,
+        pidfd_send_signal=lambda *_a: (_ for _ in ()).throw(AssertionError("must not signal on step 7 mismatch")),
+        read_proc_file=_read_proc,
+        close_fd=closed.append,
+    )
+    assert r_step7["outcome"] == capture.FAILED
+    assert r_step7["failure_code"] == capture.CAPTURE_TARGET_UNBOUND
+    assert closed == [91]
+
+
+def test_capture_fails_closed_on_unreadable_proc_or_sigcgt(tmp_path: Path) -> None:
+    """11-s11:176 — Any unreadable /proc file or missing/corrupt SigCgt fails closed capture_proc_unreadable."""
+    from engine import capture
+
+    folder = tmp_path / "captures"
+    folder.mkdir()
+    (folder / "keeper-5555.spool").write_bytes(b"")
+
+    # Case 1: unreadable /proc/5555/cgroup -> capture_proc_unreadable, fd closed, never signalled.
+    closed1: list[int] = []
+
+    def _proc_bad_cgroup(path: Path | str) -> str:
+        s = str(path)
+        if s == "/proc/self/fdinfo/44":
+            return "Pid:\t5555\n"
+        if s == "/proc/5555/cgroup":
+            raise PermissionError("cannot read cgroup")
+        raise AssertionError(s)
+
+    r1 = capture.take(
+        folder=folder,
+        why="test",
+        wait=0.1,
+        read_main_pid=lambda: 5555,
+        pidfd_open=lambda _p, _f=0: 44,
+        pidfd_send_signal=lambda *_a: (_ for _ in ()).throw(AssertionError("must not signal")),
+        read_proc_file=_proc_bad_cgroup,
+        close_fd=closed1.append,
+    )
+    assert r1["outcome"] == capture.FAILED
+    assert r1["failure_code"] == capture.CAPTURE_PROC_UNREADABLE
+    assert closed1 == [44]
+
+    # Case 2: missing or unparseable SigCgt -> capture_proc_unreadable (NEVER coerced to 0 / capture_not_armed!).
+    for bad_status in ("State:\tS (sleeping)\n", "State:\tS (sleeping)\nSigCgt:\tZZZZ\n"):
+        closed2: list[int] = []
+
+        def _proc_bad_sigcgt(path: Path | str, _st: str = bad_status) -> str:
+            s = str(path)
+            if s == "/proc/self/fdinfo/45":
+                return "Pid:\t5555\n"
+            if s == "/proc/5555/cgroup":
+                return capture.EXPECTED_CGROUP + "\n"
+            if s == "/proc/5555/status":
+                return _st
+            raise AssertionError(s)
+
+        r2 = capture.take(
+            folder=folder,
+            why="test",
+            wait=0.1,
+            read_main_pid=lambda: 5555,
+            pidfd_open=lambda _p, _f=0: 45,
+            pidfd_send_signal=lambda *_a: (_ for _ in ()).throw(AssertionError("must not signal")),
+            read_proc_file=_proc_bad_sigcgt,
+            close_fd=closed2.append,
+        )
+        assert r2["outcome"] == capture.FAILED
+        assert r2["failure_code"] == capture.CAPTURE_PROC_UNREADABLE
+        assert closed2 == [45]
