@@ -255,6 +255,14 @@ class = "timer_job"
 timer = "usage-db-backup.timer"
 halt_class = "pause"
 
+[[units]]
+unit = "oc-boom.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "oc-boom.timer"
+halt_class = "pause"
+
 [[fields]]
 block = "engine.optimizer.optimizer_passes"
 field = "program"

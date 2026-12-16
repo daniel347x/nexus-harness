@@ -1,0 +1,11 @@
+[Unit]
+Description=Boom synchronous step every minute (opencode-companion oc.sh boom step)
+
+[Timer]
+# Runs one minute after boot and one minute after each completion; non-persistent so missed ticks never pile up.
+OnBootSec=1min
+OnUnitActiveSec=1min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

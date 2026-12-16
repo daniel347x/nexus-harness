@@ -16,6 +16,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import tomllib
 from typing import Any
 
 import pytest
@@ -1238,3 +1239,74 @@ def test_oc_boom_cli_step_and_reclaim(tmp_path: Path, capsys: pytest.CaptureFixt
     rc_stale = oc_boom.main(["step", "--config", str(cfg), "--json"], store_factory=_stale_open)
     out_stale = json.loads(capsys.readouterr().out)
     assert rc_stale == 75 and out_stale["code"] == "stale_build"
+
+
+# ------------------------------------------------------------------ C4 config, systemd unit pair, and registry checks
+
+
+def test_committed_boom_config_valid_and_matches_contract():
+    """Committed config/boom.json loads via default load_boom_config() with exact Desk D-779 value 86400."""
+    cfg_path = SCRIPTS.parent / "config" / "boom.json"
+    assert cfg_path.is_file()
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert raw == {"boom_detail_retention_s": 86400}
+    loaded = load_boom_config()
+    assert loaded["boom_detail_retention_s"] == 86400.0
+    assert Path(loaded["config_path"]).resolve() == cfg_path.resolve()
+
+
+def test_oc_boom_systemd_unit_pair_and_registry():
+    """oc-boom.{service,timer} carry locked U8-P1/U8-P14 directives, exact CQ-O3-2 literal/basis, and ONE field_ownership.toml [[units]] row."""
+    service_path = SCRIPTS / "systemd" / "oc-boom.service"
+    timer_path = SCRIPTS / "systemd" / "oc-boom.timer"
+    registry_path = SCRIPTS.parent / "config" / "field_ownership.toml"
+
+    service_text = service_path.read_text(encoding="utf-8")
+    service_lines = [line.strip() for line in service_text.splitlines()]
+    for required in (
+        "ConditionPathExists=!/var/lib/oc-tripwire/halt.lock",
+        "Type=oneshot",
+        "User=@USER@",
+        "Group=@USER@",
+        "KillMode=control-group",
+        'ExecStart=/bin/bash "@OC_SH@" boom step',
+        'ExecStopPost=/bin/bash "@OC_SH@" engine stopped',
+        "TimeoutStartSec=305512",
+        "TimeoutStopSec=305512",
+    ):
+        assert required in service_lines, f"missing required directive {required!r} in oc-boom.service"
+    assert "PYTHONPATH" not in service_text
+    assert "infinity" not in service_text.lower()
+
+    expected_basis = (
+        "# 478 ready Boom runs, longest 152755.7 s (run b046994f, 2026-12-05 05:07 UTC); "
+        "twice that, 305512 s > 3600 s floor; measured 2026-12-16 by Conductor -053 (read-only); 15-s15:200, U8-P14"
+    )
+    timeout_start_idx = service_lines.index("TimeoutStartSec=305512")
+    assert timeout_start_idx > 0 and service_lines[timeout_start_idx - 1] == expected_basis
+    assert service_lines[timeout_start_idx + 1] == "TimeoutStopSec=305512"
+
+    timer_text = timer_path.read_text(encoding="utf-8")
+    timer_lines = [line.strip() for line in timer_text.splitlines()]
+    for required in (
+        "OnBootSec=1min",
+        "OnUnitActiveSec=1min",
+        "Persistent=false",
+        "WantedBy=timers.target",
+    ):
+        assert required in timer_lines, f"missing required directive {required!r} in oc-boom.timer"
+
+    registry = tomllib.loads(registry_path.read_text(encoding="utf-8"))
+    boom_units = [row for row in registry.get("units", []) if row.get("unit") == "oc-boom.service"]
+    assert boom_units == [
+        {
+            "unit": "oc-boom.service",
+            "owner_unit": "unit8",
+            "manager": "system",
+            "class": "timer_job",
+            "timer": "oc-boom.timer",
+            "halt_class": "pause",
+        }
+    ]
+    boom_actors = [row for row in registry.get("non_session_actors", []) if row.get("id") == "job:oc-boom"]
+    assert len(boom_actors) == 1 and boom_actors[0]["unit"] == "oc-boom.service"
