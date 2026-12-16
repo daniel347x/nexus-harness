@@ -1261,8 +1261,8 @@ field = "label"
 plane = "managed"
 table = "sessions"
 column = "label"
-owner_script = "claude_headless.launch; oc_seat; oc_launch.main"
-moment = "at session birth from --label"
+owner_script = "claude_headless.launch; oc_seat; oc_launch.main; oc_session.cmd_sub (engine.state.sessions.declare_label)"
+moment = "at session birth from --label; once CAS WHERE label IS NULL by the manager_sub session itself at oc.sh session sub (A1 of [ap:UUSVSN])"
 
 [[fields]]
 block = "engine.state.sessions"
