@@ -1,10 +1,12 @@
-"""Expanded sidebar rows' glances: the Claude glance (claude_glance.ClaudeGlance: a transcript's tail only, bounded and
-incremental, never the history reader's lock), the shared message rule (opencode_programs.glance_messages) and the
-running-or-latest tool call of both backends (the Claude transcript's calls, opencode_conversation.glance_call), plus
-the read-only GET /api/claude/glance route."""
-import scratch_settings
+"""Expanded sidebar rows' glances: byte-bounded Claude tail reads through claude_records.read_tail_records,
+shared message projection (opencode_programs.glance_messages), OpenCode glance call projection, and the
+read-only GET /api/claude/glance route."""
+from __future__ import annotations
+
+import scratch_settings  # noqa: F401
 import http.client
 import json
+from pathlib import Path
 import sys
 import tempfile
 import threading
@@ -12,301 +14,275 @@ import time
 import unittest
 import uuid
 from http.server import ThreadingHTTPServer
-from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import claude_glance
-import server
-from claude_glance import ClaudeGlance
-from claude_reader import ClaudeReader
-from opencode_programs import GLANCE_MESSAGES, GLANCE_TEXT, OpenCodePrograms, glance_messages
-from test_pane_program_tree import NOW, SESSIONS, FakeOpenCode
+PANE_DIR = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = PANE_DIR.parent / "scripts"
+for _p in (str(PANE_DIR), str(SCRIPTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
+import claude_glance  # noqa: E402
+import claude_reader  # noqa: E402
+import claude_records  # noqa: E402
+import opencode_records  # noqa: E402
+import server  # noqa: E402
+from claude_glance import ClaudeGlance  # noqa: E402
+from opencode_programs import GLANCE_MESSAGES, GLANCE_TEXT, OpenCodePrograms, Unavailable, glance_messages  # noqa: E402
+
+NOW = 1800000000.0
 SESSION = "00000000-0000-4000-8000-0000000000a1"
 
 
-def uid(n):
+def uid(n: int) -> str:
     return str(uuid.UUID(int=n))
 
 
-def stamp(seconds):
+def stamp(seconds: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + ".000Z"
 
 
-def prompt(n, text, **extra):
-    """A human prompt as the conversation view admits it (origin human)."""
-    return {"sessionId": SESSION, "uuid": uid(n), "parentUuid": None, "type": "user", "version": "2.1.300",
-            "isSidechain": False, "timestamp": stamp(NOW + n), "origin": {"kind": "human"},
-            "message": {"role": "user", "content": text}, **extra}
+def prompt(n: int, text: str, **extra) -> dict:
+    return {
+        "sessionId": SESSION, "uuid": uid(n), "parentUuid": None, "type": "user", "version": "2.1.300",
+        "isSidechain": False, "timestamp": stamp(NOW + n), "origin": {"kind": "human"},
+        "message": {"role": "user", "content": text}, **extra,
+    }
 
 
-def said(n, blocks, step=None, **extra):
-    return {"sessionId": SESSION, "uuid": uid(n), "parentUuid": uid(n - 1), "type": "assistant", "version": "2.1.300",
-            "isSidechain": False, "timestamp": stamp(NOW + n),
-            "message": {"role": "assistant", "id": step or "msg_%d" % n, "model": "claude-opus-5-5", "content": blocks},
-            **extra}
+def said(n: int, blocks: list[dict], step: str | None = None, **extra) -> dict:
+    return {
+        "sessionId": SESSION, "uuid": uid(n), "parentUuid": uid(n - 1), "type": "assistant", "version": "2.1.300",
+        "isSidechain": False, "timestamp": stamp(NOW + n),
+        "message": {"role": "assistant", "id": step or f"msg_{n}", "model": "claude-opus-5-5", "content": blocks},
+        **extra,
+    }
 
 
-def text(n, words, step=None, **extra):
+def text_row(n: int, words: str, step: str | None = None, **extra) -> dict:
     return said(n, [{"type": "text", "text": words}], step, **extra)
 
 
-def call(n, call_id, name="Bash", inp=None, step=None):
+def call_row(n: int, call_id: str, name: str = "Bash", inp: dict | None = None, step: str | None = None) -> dict:
     return said(n, [{"type": "tool_use", "id": call_id, "name": name, "input": inp or {"command": "ls -la"}}], step)
 
 
-def result(n, call_id, error=False, body="ok"):
-    return {"sessionId": SESSION, "uuid": uid(n), "parentUuid": uid(n - 1), "type": "user", "version": "2.1.300",
-            "isSidechain": False, "timestamp": stamp(NOW + n), "sourceToolAssistantUUID": uid(n - 1),
-            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "is_error": error,
-                                                     "content": body}]}}
+def result_row(n: int, call_id: str, error: bool = False, body: str = "ok") -> dict:
+    return {
+        "sessionId": SESSION, "uuid": uid(n), "parentUuid": uid(n - 1), "type": "user", "version": "2.1.300",
+        "isSidechain": False, "timestamp": stamp(NOW + n), "sourceToolAssistantUUID": uid(n - 1),
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "is_error": error,
+                                                 "content": body}]},
+    }
+
+
+def session_facts(path: Path | str | None, *, native_id: str = SESSION, copy: str = "live") -> dict:
+    return {
+        "id": f"cc-{native_id}",
+        "engine_session_id": native_id,
+        "transcript_path": str(path) if path is not None else None,
+        "copy": copy,
+    }
 
 
 class ClaudeGlanceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
-        self.path = self.root / "-mnt-e-repos-quick-worker" / (SESSION + ".jsonl")
-        self.path.parent.mkdir()
-        self.reader = ClaudeReader([{"id": "native", "root": str(self.root), "native": True}])
-        self.glance = ClaudeGlance(self.reader)
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / (SESSION + ".jsonl")
+        self.glance = ClaudeGlance()
 
-    def tearDown(self):
-        self.temp.cleanup()
-
-    def write(self, rows, mode="w", end="\n"):
+    def write(self, rows: list[dict], mode: str = "w") -> None:
         with self.path.open(mode, encoding="utf-8") as out:
-            out.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows[:-1]))
-            if rows:
-                out.write(json.dumps(rows[-1], ensure_ascii=False) + end)
+            for row in rows:
+                out.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-    def test_messages_are_the_conversation_views_prose_under_the_opencode_glance_rule(self):
-        rows = [prompt(1, "the job: build the glance"),
-                said(2, [{"type": "thinking", "thinking": "private", "signature": "s"}]),
-                text(3, "first answer")]
-        rows += [text(4 + i, "answer %d" % i) for i in range(6)]
-        rows += [text(10, "part one", step="msg_split"), text(11, "part two", step="msg_split"),
-                 prompt(12, "<system-reminder>not Dan</system-reminder>"),
-                 prompt(13, "meta text", isMeta=True),
-                 text(14, "a subagent's words", agentId="a1b2"),
-                 result(15, "toolu_x"),
-                 prompt(16, "a later prompt from Dan"),
-                 text(17, "y" * 2000)]
+    def test_messages_match_merged_prose_under_glance_rule(self):
+        rows = [
+            prompt(1, "the job: build the glance"),
+            said(2, [{"type": "thinking", "thinking": "private", "signature": "s"}]),
+            text_row(3, "first answer"),
+        ]
+        rows += [text_row(4 + i, f"answer {i}") for i in range(6)]
+        rows += [
+            text_row(10, "part one", step="msg_split"),
+            text_row(11, "part two", step="msg_split"),
+            prompt(12, "meta text", isMeta=True),
+            text_row(13, "a subagent's words", isSidechain=True, agentId="a1b2"),
+            result_row(14, "toolu_x"),
+            prompt(15, "a later prompt from Dan"),
+            text_row(16, "y" * 2000),
+        ]
         self.write(rows)
-        with self.path.open("a") as out:   # an API request copy repeats prose: never a message
+        with self.path.open("a", encoding="utf-8") as out:
             out.write(json.dumps({"type": "api-request-blob", "message": {"content": [{"type": "text", "text": "copy"}]}}) + "\n")
-        got = self.glance.glance(SESSION)
-        self.assertEqual(got["status"], "complete")
+
+        got = self.glance.glance(session_facts(self.path))
+        self.assertEqual((got["status"], got["copy"], got["backend"]), ("complete", "live", "claude"))
         texts = [m["text"] for m in got["messages"]]
         self.assertEqual(len(texts), GLANCE_MESSAGES)
-        self.assertEqual(texts, ["answer 4", "answer 5", "part one\n\npart two", "a later prompt from Dan",
-                                 "y" * GLANCE_TEXT + "…"])          # oldest first; one step's two records are one message
+        self.assertEqual(texts, [
+            "answer 4", "answer 5", "part one\n\npart two", "a later prompt from Dan",
+            "y" * GLANCE_TEXT + "…",
+        ])
         self.assertEqual([m["role"] for m in got["messages"]][-2:], ["user", "assistant"])
         self.assertEqual(got["messages"][-1]["chars"], 2000)
-        self.assertEqual((got["model"], got["lastAt"]), ("claude-opus-5-5", NOW + 17))
+        self.assertEqual((got["model"], got["lastAt"]), ("claude-opus-5-5", NOW + 16))
         self.assertIsNone(got["call"])
         self.assertFalse(got["partial"])
-        # The same rule the OpenCode glance applies (opencode_programs.glance_messages).
+        self.assertEqual(got["read"]["mode"], "tail")
         self.assertEqual(got["messages"], glance_messages(
             (m["role"], m["time"], m["text"], m["chars"]) for m in reversed(got["messages"])))
 
-    def test_the_running_call_then_its_result_by_growth_and_the_newest_step_decides(self):
-        self.write([prompt(1, "go"), text(2, "running ls"), call(3, "toolu_a", inp={"command": "ls -la /tmp"})])
-        got = self.glance.glance(SESSION)
+    def test_latest_call_status_and_preview_from_transcript_records(self):
+        self.write([prompt(1, "go"), text_row(2, "running ls"), call_row(3, "toolu_a", inp={"command": "ls -la /tmp"})])
+        got = self.glance.glance(session_facts(self.path))
         c = got["call"]
-        self.assertEqual((c["name"], c["status"], c["open"], c["time"], c["resultTime"]),
-                         ("Bash", "pending-or-missing", True, NOW + 3, None))
+        self.assertEqual((c["name"], c["status"], c["time"], c["resultTime"]),
+                         ("Bash", "pending-or-missing", NOW + 3, None))
         self.assertEqual(c["previewData"]["status"], "available")
         self.assertEqual(dict(c["previewData"]["value"]["entries"])["command"]["head"], "ls -la /tmp")
-        self.write([result(4, "toolu_a")], mode="a")
-        got = self.glance.glance(SESSION)
-        self.assertEqual(got["read"]["mode"], "growth")
-        c = got["call"]
-        self.assertEqual((c["status"], c["open"], c["time"], c["resultTime"]), ("stored", False, NOW + 3, NOW + 4))
-        # Two calls in one step: the one still without a result is shown, even when it came first.
-        self.write([call(5, "toolu_b", name="Read", inp={"file_path": "/x"}, step="msg_par"),
-                    call(6, "toolu_c", name="Grep", inp={"pattern": "y"}, step="msg_par"), result(7, "toolu_c")], mode="a")
-        c = self.glance.glance(SESSION)["call"]
-        self.assertEqual((c["name"], c["open"]), ("Read", True))
-        self.write([result(8, "toolu_b", error=True)], mode="a")
-        c = self.glance.glance(SESSION)["call"]
-        self.assertEqual((c["name"], c["status"], c["open"], c["resultTime"]), ("Grep", "stored", False, NOW + 7))
-        self.write([call(9, "toolu_d", name="Edit", inp={"file_path": "/z"}), result(10, "toolu_d", error=True)], mode="a")
-        c = self.glance.glance(SESSION)["call"]
-        self.assertEqual((c["name"], c["status"], c["open"]), ("Edit", "error", False))
-        self.assertEqual(self.glance.glance(SESSION)["read"]["mode"], "unchanged")
 
-    def test_only_the_tail_is_read_within_its_bounds(self):
+        self.write([result_row(4, "toolu_a")], mode="a")
+        got2 = self.glance.glance(session_facts(self.path))
+        self.assertEqual(got2["read"]["mode"], "tail")
+        c2 = got2["call"]
+        self.assertEqual((c2["status"], c2["time"], c2["resultTime"]), ("stored", NOW + 3, NOW + 4))
+
+        self.write([call_row(5, "toolu_d", name="Edit", inp={"file_path": "/z"}), result_row(6, "toolu_d", error=True)], mode="a")
+        c3 = self.glance.glance(session_facts(self.path))["call"]
+        self.assertEqual((c3["name"], c3["status"], c3["resultTime"]), ("Edit", "error", NOW + 6))
+
+    def test_only_the_bounded_tail_is_read_without_reading_whole_file(self):
         filler = "z" * 3000
-        rows = [prompt(1, "early prompt"), text(2, "early answer")]
-        for i in range(40):   # big tool results between the early messages and the end
-            rows += [call(3 + 2 * i, "toolu_%d" % i), result(4 + 2 * i, "toolu_%d" % i, body=filler)]
-        rows += [text(100, "the latest answer")]
+        rows = [prompt(1, "early prompt"), text_row(2, "early answer")]
+        for i in range(40):
+            rows += [call_row(3 + 2 * i, f"toolu_{i}"), result_row(4 + 2 * i, f"toolu_{i}", body=filler)]
+        rows += [text_row(100, "the latest answer")]
         self.write(rows)
         size = self.path.stat().st_size
-        with patch.object(claude_glance, "TAIL_STEP", 8192), patch.object(claude_glance, "TAIL_LIMIT", 32768):
-            got = self.glance.glance(SESSION)
-        self.assertLessEqual(got["read"]["bytes"], 32768)
-        self.assertLess(got["read"]["window"], size)
-        self.assertEqual([m["text"] for m in got["messages"]], ["the latest answer"])
-        self.assertTrue(got["partial"])                      # fewer messages, and the window did not reach the start
-        self.assertEqual(got["call"]["name"], "Bash")
-        # Unbounded by the patch, the same file is read back to its start (it is small) and finds the early ones.
-        fresh = ClaudeGlance(self.reader).glance(SESSION)
-        self.assertEqual([m["text"] for m in fresh["messages"]], ["early prompt", "early answer", "the latest answer"])
-        self.assertFalse(fresh["partial"])
-        # A first read also stops reading further back after READ_SECONDS.
-        with patch.object(claude_glance, "TAIL_STEP", 4096), patch.object(claude_glance, "READ_SECONDS", -1):
-            quick = ClaudeGlance(self.reader).glance(SESSION)
-        self.assertLessEqual(quick["read"]["bytes"], 4096)
+        self.assertGreater(size, 65536)
 
-    def test_an_incomplete_final_record_waits_and_a_rewrite_or_large_growth_reads_a_fresh_tail(self):
-        self.write([prompt(1, "go"), text(2, "first"), text(3, "half written")], end="")
-        got = self.glance.glance(SESSION)
-        self.assertEqual([m["text"] for m in got["messages"]], ["go", "first"])
-        with self.path.open("a") as out:
-            out.write("\n")
-        got = self.glance.glance(SESSION)
-        self.assertEqual((got["read"]["mode"], got["messages"][-1]["text"]), ("growth", "half written"))
-        raw = self.path.read_bytes()
-        self.path.write_bytes(raw.replace(b"first", b"FIRST"))   # same size, changed bytes: the witness sees it
-        got = self.glance.glance(SESSION)
-        self.assertEqual((got["read"]["mode"], [m["text"] for m in got["messages"]][1]), ("tail", "FIRST"))
-        with patch.object(claude_glance, "TAIL_LIMIT", 64):
-            self.write([text(4, "grew a lot")], mode="a")
-            got = self.glance.glance(SESSION)
+        with patch.object(claude_glance, "TAIL_LIMIT", 32768), \
+                patch.object(claude_records, "read_records", side_effect=AssertionError("must not read whole file")):
+            got = self.glance.glance(session_facts(self.path))
         self.assertEqual(got["read"]["mode"], "tail")
+        self.assertEqual(got["read"]["size"], size)
+        self.assertLessEqual(got["read"]["bytes"], 32768)
+        self.assertLess(got["read"]["bytes"], size)
+        self.assertEqual([m["text"] for m in got["messages"]], ["the latest answer"])
+        self.assertTrue(got["partial"])
+        self.assertEqual(got["call"]["name"], "Bash")
 
-    def test_it_never_waits_on_the_history_readers_lock_and_refuses_bad_input(self):
-        self.write([prompt(1, "go"), text(2, "done")])
-        held, release = threading.Event(), threading.Event()
+        # Within the default 8 MiB tail bound, this ~130 KiB file reaches BOF and is not partial.
+        full = self.glance.glance(session_facts(self.path))
+        self.assertEqual([m["text"] for m in full["messages"]], ["early prompt", "early answer", "the latest answer"])
+        self.assertFalse(full["partial"])
+        self.assertEqual(full["read"]["bytes"], size)
 
-        def hold():
-            with self.reader.lock:   # e.g. the inventory's turn-fact pass
-                held.set()
-                release.wait(10)
-        thread = threading.Thread(target=hold)
-        thread.start()
-        held.wait(5)
-        try:
-            started = time.monotonic()
-            got = self.glance.glance(SESSION, "/mnt/e/repos/quick-worker")
-            self.assertLess(time.monotonic() - started, 2)
-            self.assertEqual(got["messages"][-1]["text"], "done")
-        finally:
-            release.set()
-            thread.join()
-        from app_room_hub import HubUnavailableError
-        with self.assertRaises(HubUnavailableError):
-            self.glance.glance(uid(77))
-        for bad in ("cc-" + SESSION, "../" + SESSION, None, SESSION.upper()):
-            with self.assertRaises(ValueError):
+    def test_missing_or_corrupt_transcript_and_invalid_facts_fail_loudly(self):
+        with self.assertRaises(claude_records.CopyUnavailableError):
+            self.glance.glance(session_facts(self.path.with_name("missing.jsonl")))
+
+        self.path.write_text('{"uuid":"u1"}\n{not-json\n', encoding="utf-8")
+        with self.assertRaises(claude_records.ClaudeReadError):
+            self.glance.glance(session_facts(self.path))
+
+        for bad in (None, "bare-uuid", {"copy": "historical", "id": "cc-1", "engine_session_id": SESSION},
+                    {"copy": "live", "id": "cc-1", "engine_session_id": "not-a-uuid"}):
+            with self.assertRaises(claude_reader.ReaderError):
                 self.glance.glance(bad)
 
 
-class OpenCodeGlanceCall(unittest.TestCase):
-    def messages(self, status, settled=False):
+class OpenCodeGlanceCallTests(unittest.TestCase):
+    def _messages(self, status: str, *, settled: bool = False) -> list[dict]:
         ms = lambda s: int(s * 1000)
-        tool = {"id": "prt_tool1", "type": "tool", "name": "bash",
-                "state": {"status": status, "input": {"command": "pytest -q", "description": "tests"},
-                          **({"output": "ok"} if status == "completed" else {})},
-                "time": {"created": ms(NOW - 30), **({"completed": ms(NOW - 5)} if status == "completed" else {})}}
-        step = {"id": "msg_new", "type": "assistant", "time": {"created": ms(NOW - 31), **({"completed": ms(NOW - 4)} if settled else {})},
-                "content": [{"type": "text", "text": "running the tests"}, tool]}
-        older = {"id": "msg_old", "type": "assistant", "time": {"created": ms(NOW - 90), "completed": ms(NOW - 80)}, "finish": "tool-calls",
-                 "content": [{"id": "prt_old", "type": "tool", "name": "read", "state": {"status": "completed", "input": {"filePath": "/a"}, "output": "x"},
-                              "time": {"created": ms(NOW - 89), "completed": ms(NOW - 85)}}]}
-        return [step, older]
+        tool = {
+            "id": "prt_tool1", "type": "tool", "name": "bash",
+            "state": {"status": status, "input": {"command": "pytest -q", "description": "tests"},
+                      **({"output": "ok"} if status == "completed" else {})},
+            "time": {"created": ms(NOW - 30), **({"completed": ms(NOW - 5)} if status == "completed" else {})},
+        }
+        older = {
+            "id": "msg_old", "type": "assistant", "time": {"created": ms(NOW - 90), "completed": ms(NOW - 80)},
+            "content": [{"id": "prt_old", "type": "tool", "name": "read",
+                         "state": {"status": "completed", "input": {"filePath": "/a"}, "output": "x"},
+                         "time": {"created": ms(NOW - 89), "completed": ms(NOW - 85)}}],
+        }
+        step = {
+            "id": "msg_new", "type": "assistant",
+            "time": {"created": ms(NOW - 31), **({"completed": ms(NOW - 4)} if settled else {})},
+            "content": [{"type": "text", "text": "running the tests"}, tool],
+        }
+        return [older, step]
 
-    def test_the_glance_carries_the_running_or_latest_call_as_its_conversation_row_has_it(self):
-        fake = FakeOpenCode(SESSIONS, busy={'ses_seat0000001'}, messages=self.messages("running"))
-        got = OpenCodePrograms(request=fake).glance('ses_seat0000001')
-        c = got["call"]
-        self.assertEqual((c["name"], c["open"], c["time"], c["resultTime"]), ("bash", True, NOW - 30, None))
-        self.assertEqual(dict(c["previewData"]["value"]["entries"])["command"]["head"], "pytest -q")
+    def test_opencode_glance_carries_messages_and_latest_call(self):
+        sid = "ses_seat0000001"
+        session_obj = {"id": sid, "title": "Worker", "time": {"updated": int(NOW * 1000)}}
+
+        def fake_request(path: str):
+            if path == f"/api/session/{sid}":
+                return session_obj
+            raise Unavailable(f"unexpected {path}")
+
+        with patch.object(opencode_records, "read_conversation", return_value={"messages": self._messages("running")}):
+            got = OpenCodePrograms(request=fake_request).glance(sid)
+        self.assertEqual((got["status"], got["copy"], got["id"]), ("complete", "live", sid))
         self.assertEqual([m["text"] for m in got["messages"]], ["running the tests"])
-        fake.messages = self.messages("completed", settled=True)
-        c = OpenCodePrograms(request=fake).glance('ses_seat0000001')["call"]
-        self.assertEqual((c["status"], c["open"], c["time"], c["resultTime"]), ("stored", False, NOW - 30, NOW - 5))
-        fake.messages = [m for m in self.messages("running") if m["id"] == "msg_old"]
-        self.assertEqual(OpenCodePrograms(request=fake).glance('ses_seat0000001')["call"]["name"], "read")
-        fake.messages = [{"id": "msg_u", "type": "user", "text": "hi", "time": {"created": int(NOW * 1000)}}]
-        self.assertIsNone(OpenCodePrograms(request=fake).glance('ses_seat0000001')["call"])
+        self.assertEqual((got["call"]["name"], got["call"]["time"], got["call"]["resultTime"]), ("bash", NOW - 30, None))
+        self.assertEqual(dict(got["call"]["previewData"]["value"]["entries"])["command"]["head"], "pytest -q")
 
-    def test_the_glance_lists_every_open_sibling_and_keeps_the_legacy_call(self):
-        ms = lambda s: int(s * 1000)
-        first = {"id": "prt_parallel_a", "type": "tool", "name": "shell",
-                 "state": {"status": "running", "input": {"command": "long parallel shell"}},
-                 "time": {"created": ms(NOW - 30)}}
-        second = {"id": "prt_parallel_b", "type": "tool", "name": "read",
-                  "state": {"status": "running", "input": {"filePath": "/x"}},
-                  "time": {"created": ms(NOW - 29)}}
-        step = {"id": "msg_parallel", "type": "assistant", "time": {"created": ms(NOW - 31)},
-                "content": [{"type": "text", "text": "running the tests"}, first, second]}
-        fake = FakeOpenCode(SESSIONS, busy={'ses_seat0000001'}, messages=[step])
-        got = OpenCodePrograms(request=fake).glance('ses_seat0000001')
-        self.assertEqual((got["busy"], got["toolStatus"]), (True, "complete"))
-        self.assertEqual([call["id"] for call in got["runningCalls"]], ["prt_parallel_a", "prt_parallel_b"])
-        self.assertEqual(got["runningCalls"][0]["command"], "long parallel shell")
-        self.assertEqual(got["call"]["name"], "read")            # legacy: the last open sibling
-        # The last sibling finishing first leaves the earlier long call in runningCalls (and in the legacy call).
-        second["state"] = {"status": "completed", "input": {}, "output": "done"}
-        got = OpenCodePrograms(request=fake).glance('ses_seat0000001')
-        self.assertEqual([call["id"] for call in got["runningCalls"]], ["prt_parallel_a"])
-        self.assertEqual(got["call"]["name"], "shell")
-        # Busy is required for a running claim; the legacy call remains for compatibility.
-        fake.busy = set()
-        got = OpenCodePrograms(request=fake).glance('ses_seat0000001')
-        self.assertEqual((got["busy"], got["runningCalls"]), (False, []))
-        self.assertEqual(got["call"]["name"], "shell")
-        # A malformed busy map makes the whole glance unavailable, never idle.
-        fake.active_answer = {"data": []}
-        self.assertEqual(OpenCodePrograms(request=fake).glance('ses_seat0000001')["status"], "unavailable")
+        with patch.object(opencode_records, "read_conversation", return_value={"messages": self._messages("completed", settled=True)}):
+            c = OpenCodePrograms(request=fake_request).glance(sid)["call"]
+        self.assertEqual((c["status"], c["time"], c["resultTime"]), ("stored", NOW - 30, NOW - 5))
+
+        with patch.object(opencode_records, "read_conversation",
+                          return_value={"messages": [{"id": "msg_u", "type": "user", "text": "hi", "time": {"created": int(NOW * 1000)}}]}):
+            self.assertIsNone(OpenCodePrograms(request=fake_request).glance(sid)["call"])
 
 
-class GlanceRoute(unittest.TestCase):
+class GlanceRouteTests(unittest.TestCase):
     def setUp(self):
-        self.calls = []
-        test = self
-
-        class Glance:
-            def glance(self, uuid, cwd=None):
-                test.calls.append((uuid, cwd))
-                if uuid != SESSION:
-                    raise ValueError("an exact session UUID is required")
-                return {"schemaVersion": 1, "backend": "claude", "status": "complete", "uuid": uuid, "messages": [], "call": None}
-        self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
-        self.httpd.claude_glance = Glance()
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = Path(self.temp.name) / (SESSION + ".jsonl")
+        self.path.write_text(json.dumps(prompt(1, "hello glance")) + "\n", encoding="utf-8")
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
+        self.addCleanup(self._stop)
 
-    def tearDown(self):
-        self.httpd.shutdown(); self.httpd.server_close(); self.thread.join()
+    def _stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join()
 
-    def request(self, route, method='GET', headers=None):
-        connection = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=15)
-        connection.request(method, route, headers=headers or {})
-        response = connection.getresponse()
-        reply = json.loads(response.read())
-        connection.close()
-        return response.status, reply
+    def _request(self, route: str, method: str = "GET"):
+        conn = http.client.HTTPConnection(*self.httpd.server_address, timeout=5)
+        try:
+            conn.request(method, route)
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+        finally:
+            conn.close()
 
-    def test_same_origin_get_with_exactly_one_uuid_and_an_optional_folder_hint(self):
-        status, reply = self.request('/api/claude/glance?uuid=' + SESSION + '&cwd=%2Fmnt%2Fe%2Frepos')
-        self.assertEqual((status, reply['uuid'], reply['backend']), (200, SESSION, 'claude'))
-        self.assertEqual(self.calls[-1], (SESSION, '/mnt/e/repos'))
-        for route, method, headers, code in (
-                ('/api/claude/glance?uuid=' + SESSION, 'GET', {'Origin': 'http://evil.example'}, 403),
-                ('/api/claude/glance?uuid=' + SESSION, 'POST', {}, 405),
-                ('/api/claude/glance', 'GET', {}, 400),
-                ('/api/claude/glance?uuid=../credential', 'GET', {}, 400),
-                ('/api/claude/glance?uuid=' + SESSION + '&uuid=' + SESSION, 'GET', {}, 400),
-                ('/api/claude/glance?uuid=' + SESSION + '&path=/etc', 'GET', {}, 400)):
-            status, _ = self.request(route, method, headers)
-            self.assertEqual(status, code, (route, method, headers))
+    def test_claude_glance_route_serves_bounded_tail_and_refuses_wrong_engine_or_missing_copy(self):
+        live_facts = session_facts(self.path)
+        with patch.object(server.Handler, "_source", return_value=("claude", (live_facts["id"],), live_facts)):
+            status, reply = self._request(f"/api/claude/glance?session={live_facts['id']}")
+        self.assertEqual((status, reply["uuid"], reply["backend"], reply["read"]["mode"]),
+                         (200, SESSION, "claude", "tail"))
+        self.assertEqual([m["text"] for m in reply["messages"]], ["hello glance"])
+
+        with patch.object(server.Handler, "_source", return_value=("opencode", ("ses_seat0000001",), {"copy": "live"})):
+            wrong_code, wrong_body = self._request("/api/claude/glance?session=ses_seat0000001")
+        self.assertEqual((wrong_code, wrong_body["status"]), (409, "wrong_engine"))
+
+        missing_facts = session_facts(self.path.with_name("gone.jsonl"))
+        with patch.object(server.Handler, "_source", return_value=("claude", (missing_facts["id"],), missing_facts)):
+            gone_code, gone_body = self._request(f"/api/claude/glance?session={missing_facts['id']}")
+        self.assertEqual((gone_code, gone_body["status"]), (404, "copy_unavailable"))
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

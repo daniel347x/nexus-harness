@@ -5,22 +5,18 @@ opencode_programs.glance_messages, over the prose the one decoder's merged items
 and its latest tool call (the same status, preview data and times its conversation row shows).
 
 Every glance reads the one recorded transcript path (``Room.session(S).transcript_path``) through the one decoder,
-``scripts/claude_records.py``: ``read_records`` owns the JSONL read and names its failures, and this module keeps
-only the newest records whose own serialized bytes fit TAIL_LIMIT, so what is displayed is bounded by bytes and by
-GLANCE_MESSAGES. The present decoder reads the whole recorded file for that read (it has no tail API); this module
-therefore does no second parse of transcript lines and no clock-bounded file I/O. Nothing is cached between
-requests and no transcript is discovered, scanned or guessed. Display only: nothing here is authority.
+``scripts/claude_records.py``: ``read_tail_records`` reads strictly backwards from EOF within TAIL_LIMIT bytes,
+owns the regular-file check and JSONL parsing, and names its failures. Nothing is cached between requests, no
+whole-file read runs, no wall clock bounds the read, and no transcript is discovered, scanned or guessed. Display
+only: nothing here is authority.
 """
 from __future__ import annotations
-
-import json
-import os
 
 import claude_records
 from claude_reader import call_preview, call_status, item_text, recorded_session, stamp_seconds
 from opencode_programs import GLANCE_MESSAGES, glance_messages
 
-TAIL_LIMIT = 8 * 1024 * 1024           # serialized bytes of the newest records one glance displays
+TAIL_LIMIT = 8 * 1024 * 1024           # maximum trailing transcript bytes read for one glance
 
 
 def _messages(items):
@@ -61,36 +57,20 @@ def _model(items):
 
 
 def tail(path):
-    """`(records, displayed bytes, file size, total records)` for one glance.
+    """`(records, bytes read, file size, reached start)` for one glance.
 
-    The one decoder, ``claude_records.read_records``, opens exactly the recorded path (its own regular-file rule
-    and its named ``copy_unavailable``/``read_failed``) and reads the whole file; this function then keeps only the
-    newest records whose own serialized bytes fit TAIL_LIMIT, so the displayed window is bounded by bytes while
-    ``glance_messages`` bounds it by message count. A truly bounded file read would need a tail API on that decoder.
+    Delegates strictly to ``claude_records.read_tail_records(path, max_bytes=TAIL_LIMIT)``: one byte-bounded
+    backwards read from EOF with the decoder's regular-file check and named ``copy_unavailable``/``read_failed``
+    errors, zero whole-file read and zero wall clock.
     """
-    try:
-        size = os.stat(path).st_size
-    except FileNotFoundError as error:
-        raise claude_records.CopyUnavailableError(f"copy_unavailable: {path}", path=str(path)) from error
-    except OSError as error:
-        raise claude_records.ClaudeReadError(f"read_failed: {path}: {error}", path=str(path)) from error
-    records = claude_records.read_records(path)
-    kept, used = [], 0
-    for record in reversed(records):
-        length = len(json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        if kept and used + length > TAIL_LIMIT:
-            break
-        kept.append(record)
-        used += length
-    kept.reverse()
-    return kept, used, size, len(records)
+    return claude_records.read_tail_records(path, max_bytes=TAIL_LIMIT)
 
 
 # @beacon[
 #   id=opc-pane@ClaudeGlance,
 #   slice_labels=opc-pane,opc-room-api,
 #   kind=ast,
-#   comment=GET /api/claude/glance: one read of the session's recorded transcript through the one decoder (read_records; it reads the whole file today), displayed as the newest records whose serialized bytes fit TAIL_LIMIT and at most GLANCE_MESSAGES messages, with the latest call's own status, preview and times; no cache, no lock, no clock and no transcript discovery.,
+#   comment=GET /api/claude/glance: one byte-bounded EOF-backwards read of the session's recorded transcript through claude_records.read_tail_records (bounded by TAIL_LIMIT bytes and GLANCE_MESSAGES messages, zero whole-file read), returning merged prose messages, latest call status/preview/times, and partial=(not reached_start and len(messages) < GLANCE_MESSAGES); no cache, no lock, no clock and no transcript discovery.,
 # ]
 class ClaudeGlance:
     """The pane server's Claude glances: one bounded tail display of the one recorded transcript per request."""
@@ -98,13 +78,13 @@ class ClaudeGlance:
     def glance(self, session) -> dict:
         """The session's glance from its own recorded transcript (display only)."""
         facts = recorded_session(session)
-        records, used, size, total = tail(facts["transcript_path"])
+        records, used, size, reached_start = tail(facts["transcript_path"])
         items = claude_records.merge_answer(records)
         messages = glance_messages(_messages(items))
         return {"schemaVersion": 1, "backend": "claude", "status": "complete", "copy": "live",
                 "uuid": facts["native_id"], "messages": messages, "call": _call(items),
                 "lastAt": max((stamp for _, stamp, _ in _messages(items) if stamp is not None), default=None),
                 "model": _model(items),
-                # The byte bound kept fewer records than the transcript holds, and the glance is still short of messages.
-                "partial": len(records) < total and len(messages) < GLANCE_MESSAGES,
+                # The byte bound stopped before the start of the transcript, and the glance is still short of messages.
+                "partial": (not reached_start) and len(messages) < GLANCE_MESSAGES,
                 "read": {"mode": "tail", "bytes": used, "records": len(records), "size": size}}
