@@ -4182,7 +4182,7 @@ def _lookup_purge_row_for_restore(room, target_id):
 #   id=history-trim@restore_purged,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Post-C7 F2 and pre-cutover restore entry point (§3.9.6): attests I-3 caller when required, takes non-blocking history_lock, refuses purge_not_purged on non-purged rows for every engine, commits purges(state='restored', restored_at, restored_by) for post-C7 Claude/OpenCode rows, dispatches purged Neon rows with an existing pre-cutover antigravity-agy-*.tar.gz to files-only _restore_antigravity_flow while leaving purges.state='purged', and refuses antigravity_not_archived otherwise.,
+#   comment=Post-C7 F2 and pre-cutover restore entry point (§3.9.6): attests I-3 caller when required, takes non-blocking history_lock, refuses purge_not_purged on non-purged rows for every engine, commits purges(state='restored', restored_at, restored_by) for post-C7 Claude/OpenCode rows, dispatches purged Neon rows with an existing pre-cutover Neon original archive to files-only _restore_antigravity_flow while leaving purges.state='purged', and refuses antigravity_not_archived otherwise.,
 # ]
 def restore_purged(
     key,
