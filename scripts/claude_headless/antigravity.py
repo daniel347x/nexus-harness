@@ -668,7 +668,7 @@ def spawn_in_transient_scope(
 #   id=opc-neon-host@build_launch,
 #   slice_labels=opc-neon-host,opc-runtime-compat,
 #   kind=ast,
-#   comment=Build the official per-session ACP frontend command with private generation environment cleaned through service_env.child_environment plus seven Google key removals, Workflowy HTTP MCP and copied context MCP command.,
+#   comment=Build the official ACP frontend in a cleaned private generation environment with Workflowy HTTP MCP and the existing tracked agy_context_mcp.py entry point; pass its exact I-3 execution, generation and binding explicitly to the context server, with no generated script or host context RPC.,
 # ]
 def build_launch(
     *,
@@ -678,7 +678,7 @@ def build_launch(
     host_socket: str | os.PathLike[str],
     binding: str,
 ) -> dict[str, Any]:
-    """Build official ``agy acp`` command and cleaned child environment for one generation."""
+    """Build the ACP command and explicit I-3 environment for the tracked Room-backed context adapter."""
     from .launch import _resolve_bearer, resolve_workflowy_endpoint
     import service_env
 
@@ -700,6 +700,9 @@ def build_launch(
     url = endpoint["url"]
     bearer = _resolve_bearer(env)
     run_path = Path(run_dir)
+    context_script = Path(__file__).resolve().parent.parent / "agy_context_mcp.py"
+    if not context_script.is_file():
+        raise FileNotFoundError(context_script)
     servers = [
         {
             "type": "http",
@@ -710,8 +713,11 @@ def build_launch(
         {
             "name": "context",
             "command": sys.executable,
-            "args": ["-B", str(run_path / "context_mcp.py")],
-            "env": [],
+            "args": ["-B", str(context_script)],
+            "env": [
+                {"name": name, "value": env[name]}
+                for name in ("AGY_CONTEXT_EXECUTION_ID", "AGY_CONTEXT_GENERATION", "AGY_CONTEXT_BINDING")
+            ],
         },
     ]
     native_log = str(run_path / "native-acp.log")

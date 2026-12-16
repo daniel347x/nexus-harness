@@ -212,3 +212,26 @@ def test_canonical_model_is_also_normalized_at_native_session_boundary(tmp_path)
     )
     assert session.applied_model == "claude-opus-4-6"
     assert not session.verify_model_witness("claude-opus-4-6")
+
+
+def test_neon_context_launch_uses_tracked_adapter_and_explicit_i3_env(tmp_path, monkeypatch):
+    from claude_headless import antigravity, launch
+
+    monkeypatch.setattr(launch, "resolve_workflowy_endpoint", lambda: {"url": "http://127.0.0.1:1/mcp"})
+    monkeypatch.setattr(launch, "_resolve_bearer", lambda env: "private-offline-bearer")
+    sid = "agy-" + str(uuid.uuid4())
+    binding = "private-neon-context-binding-for-tests"
+    spec = antigravity.build_launch(
+        execution_id=sid, generation=7, binding=binding,
+        run_dir=tmp_path, host_socket=tmp_path / "unused.sock",
+    )
+    server = next(server for server in spec["mcp_servers"] if server["name"] == "context")
+    script = Path(server["args"][-1])
+    assert server["args"][0] == "-B"
+    assert script == Path(antigravity.__file__).resolve().parent.parent / "agy_context_mcp.py"
+    assert script.is_file()
+    assert {entry["name"]: entry["value"] for entry in server["env"]} == {
+        "AGY_CONTEXT_EXECUTION_ID": sid,
+        "AGY_CONTEXT_GENERATION": "7",
+        "AGY_CONTEXT_BINDING": binding,
+    }

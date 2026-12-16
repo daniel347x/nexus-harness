@@ -318,6 +318,7 @@ def test_nonresident_resume_projects_spool_before_recording_drain(tmp_path, monk
         }}},
         {"type": "result", "modelUsage": {"claude-sonnet-4-6": {"contextWindow": 1000000}}},
         {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "rateLimitType": "seven_day"}},
+        {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour"}},
     ]
     encoded = [(json.dumps(frame) + "\n").encode("utf-8") for frame in frames]
     if not missing_spool:
@@ -386,9 +387,10 @@ def test_nonresident_resume_projects_spool_before_recording_drain(tmp_path, monk
             assert len(drains) == 1
             assert row["drained_generation"] == 1 and hold["state"] == "ended"
             assert all(result["updated"] for _, result in output_calls)
-            offsets = [len(encoded[0]), len(encoded[0]) + len(encoded[1]), sum(map(len, encoded))]
+            offsets = [sum(map(len, encoded[:index])) for index in range(1, len(encoded) + 1)]
             assert [kwargs["read_offset"] for kwargs, _ in output_calls] == offsets
             assert output_calls[0][0]["clear_claude_model"] is True
+            assert [kwargs["wire_refusal"]["offset"] for kwargs, _ in output_calls[-2:]] == offsets[-2:]
             assert output_calls[-1][0]["wire_refusal"] == {
                 "kind": "rate_limit_rejected", "offset": offsets[-1],
                 "rate_limit_info": frames[-1]["rate_limit_info"],
