@@ -3,11 +3,19 @@ Description=Notify the Manager on duty when the kernel kills an agent command
 After=systemd-journald.service local-fs.target
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 User=@USER@
 SupplementaryGroups=systemd-journal
 Environment="HOME=@HOME@" "PATH=@HOME@/.local/bin:@HOME@/.opencode/bin:/usr/local/bin:/usr/bin:/bin"
+# U8-P14 literal deadline (basis: Dan [ap:ERSQ0A], measured 2026-12-14: systemd keeps no per-pass record for a daemon; passes come at least every 60 s; floor 1 h = 3600 s)
+WatchdogSec=3600
+TimeoutStartSec=3600
+TimeoutStopSec=3600
+TimeoutAbortSec=3600
 ExecStart=/bin/bash "@OC_SH@" memory_cap --watch
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+KillMode=control-group
 Restart=always
 RestartSec=2
 OOMPolicy=continue
