@@ -1,7 +1,7 @@
 """Mail: Destination 2 sending door (`Mail.send`, U4-P1) and single-job loop pass (`Mail.step`, U4-P2).
 
-`Mail.send` resolves callers strictly via I-3 (session identity + check_caller, kernel-attested listed unit +
-act, or system sender in {'engine', 'claude-host'}) with zero caller-supplied raw sender override, validates
+`Mail.send` resolves callers strictly via I-3 (session identity + check_caller, or kernel-attested listed unit +
+act) with zero caller-supplied raw sender override, validates
 closed sendable kinds, locked §5.5 wakes, explicit delivery, root-only supersedes, and session-sender reply
 addresses for answers, and delegates once to `engine.state.messages.send_message`.
 
@@ -194,7 +194,6 @@ class Mail:
         act: str | None = None,
         env: Mapping[str, Any] | None = None,
         attested_actor: bool = False,
-        system_sender: str | None = None,
         now: float | None = None,
         tx: Tx | None = None,
     ) -> tuple[dict[str, Any], bool]:
@@ -279,7 +278,6 @@ class Mail:
                 act=act,
                 env=env,
                 attested_actor=attested_actor,
-                system_sender=system_sender,
                 now=ts,
             )
 

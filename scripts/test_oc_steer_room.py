@@ -292,30 +292,16 @@ def test_mail_send_i3_session_and_attested_job_and_system_senders(
             )
         assert err_ns.value.code == "not_attested"
 
-        # System senders ('engine', 'claude-host') + invalid system sender
-        row_sys, created = mail.send(
-            kind="notice",
-            body="engine notice",
-            key="k-sys-1",
-            to="role:primary",
-            system_sender="engine",
-        )
-        assert created is True
-        assert row_sys["sender"] == "engine"
-
-        row_host, created = mail.send(
-            kind="notice",
-            body="host notice",
-            key="k-sys-2",
-            to="role:inbox",
-            system_sender="claude-host",
-        )
-        assert created is True
-        assert row_host["sender"] == "claude-host"
-
-        with pytest.raises(StateRefused) as err_sys:
-            mail.send(kind="notice", body="x", key="k-sys-bad", to="role:inbox", system_sender="manager")
-        assert err_sys.value.code == "invalid_argument"
+        # Public Mail.send rejects unattested system_sender (WO 1 / F1)
+        for raw_sys in ("engine", "claude-host", "manager"):
+            with pytest.raises(TypeError):
+                mail.send(
+                    kind="notice",
+                    body="x",
+                    key=f"k-sys-{raw_sys}",
+                    to="role:primary",
+                    system_sender=raw_sys,
+                )
 
         # Caller-supplied tx works without nested write
         with store.write("state") as tx:
