@@ -9,6 +9,7 @@ Zero Door, Meta, Seats, Switchboard, or `proc_witness` imports.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -375,20 +376,108 @@ def check_claim_predicates(
     return True, None, sess, rang_on, gone_detail
 
 
+def _parse_deadline_key(key: Any) -> tuple[str, int] | None:
+    """Return ``(session_id, deadline_n)`` for a canonical ``deadline:<S>:<n>`` key, else None."""
+    if not isinstance(key, str) or not key.startswith("deadline:"):
+        return None
+    rest = key[len("deadline:") :]
+    session_id, sep, raw_n = rest.rpartition(":")
+    if not sep or not session_id or not raw_n.isascii() or not raw_n.isdigit() or int(raw_n) <= 0:
+        return None
+    return session_id, int(raw_n)
+
+
+def _read_deadline_claim_evidence(
+    tx: Any,
+    row: Mapping[str, Any],
+    root: Mapping[str, Any],
+    *,
+    claim_ts: float,
+) -> dict[str, Any] | None:
+    """Read claim-time uncovered inputs for a ``deadline:<S>:<n>`` ring inside the claim tx via idx_messages_owes_work."""
+    if row["kind"] != "ring" and root["kind"] != "ring":
+        return None
+    parsed = _parse_deadline_key(root.get("key"))
+    if parsed is None:
+        return None
+    subject_sid, deadline_n = parsed
+    wake = root.get("wake")
+    until_raw = wake[3:].strip() if isinstance(wake, str) and wake.startswith("at:") else None
+    until = state_messages._parse_wake_at(until_raw) if until_raw else None
+
+    uncovered: list[str] = []
+    subj = tx.execute("SELECT covered_seq FROM sessions WHERE id = ?", (subject_sid,)).fetchone()
+    if subj is not None:
+        passed_rows = tx.execute(
+            """SELECT id FROM messages
+               WHERE passed_to = ?
+                 AND state = 'passed'
+                 AND (sender IS NULL OR sender != 'job:oc-base-warm')
+                 AND passed_seq > ?
+               ORDER BY passed_seq ASC""",
+            (subject_sid, subj["covered_seq"]),
+        ).fetchall()
+        for prow in passed_rows:
+            uncovered.append(f"M-{int(prow['id'])}")
+        passing_rows = tx.execute(
+            """SELECT id FROM messages
+               WHERE passed_to = ?
+                 AND state = 'passing'
+                 AND (sender IS NULL OR sender != 'job:oc-base-warm')
+                 AND id != ?""",
+            (subject_sid, int(row["id"])),
+        ).fetchall()
+        for prow in passing_rows:
+            uncovered.append(f"M-{int(prow['id'])} (passing)")
+
+    return {
+        "session": subject_sid,
+        "deadline_n": deadline_n,
+        "until": until,
+        "until_raw": until_raw,
+        "claim_ts": float(claim_ts),
+        "uncovered": uncovered,
+    }
+
+
 def compose_delivered_text(
     row: Mapping[str, Any],
     root: Mapping[str, Any],
     *,
     rang_on: str | None = None,
     gone_detail: str | None = None,
+    deadline_claim: Mapping[str, Any] | None = None,
 ) -> str:
-    """Compose the delivered input text with `[M-<id>]`, I-9 gone detail, and exact ask answer command."""
-    body = row["body"] or ""
+    """Compose delivered input text with `[M-<id>]`, claim-time deadline evidence, held `rang_on`, and ask answer command."""
     prefix = f"[M-{row['id']}]"
+    if deadline_claim is not None:
+        uncovered_items = list(deadline_claim.get("uncovered") or ())
+        uncovered_str = ", ".join(uncovered_items) if uncovered_items else "none"
+        claim_iso = datetime.fromtimestamp(float(deadline_claim["claim_ts"]), timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        due_at = deadline_claim.get("until")
+        if due_at is not None:
+            until_iso = datetime.fromtimestamp(float(due_at), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            deadline_label = f"{until_iso} (epoch {float(due_at):.3f})"
+        else:
+            deadline_label = str(deadline_claim.get("until_raw") or "unknown")
+        body = (
+            f"{deadline_claim['session']}'s recorded deadline {deadline_label} "
+            f"passed without a later recorded renewal; "
+            f"as of this claim ({claim_iso}), uncovered inputs: {uncovered_str}."
+        )
+    else:
+        body = row["body"] or ""
     text = f"{prefix} {body}" if body else prefix
-    if row["kind"] == "ring" and rang_on == "gone" and gone_detail:
-        if gone_detail not in text:
-            text = f"{text}\n({gone_detail})"
+    eff_rang_on = rang_on if rang_on is not None else row.get("rang_on")
+    if (row["kind"] == "ring" or root["kind"] == "ring") and eff_rang_on:
+        if eff_rang_on == "gone" and gone_detail:
+            condition_line = f"(rang_on: gone) ({gone_detail})"
+        else:
+            condition_line = f"(rang_on: {eff_rang_on})"
+        if condition_line not in text:
+            text = f"{text}\n{condition_line}"
     if row["kind"] == "ask" or root["kind"] == "ask":
         answer_line = f"Answer this ask by running: {ROOM_ANSWER_CMD} M-{root['id']} --file <path>"
         text = f"{text}\n{answer_line}"
@@ -485,7 +574,7 @@ def _record_not_known_with_notice(
 #   id=msg@pass_one,
 #   slice_labels=opc-mail,
 #   kind=ast,
-#   comment=U4-P3 per-claim pass process: X-13 halt.lock preflight outside SQLite, loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), BEGIN IMMEDIATE CAS claim rechecking all step-3 predicates (I-9 alive/generation on Claude/Neon, stored-fact on OpenCode, X11, first-input gate, Neon one-prompt, X21 when halted, bound X3 hooks), mark-before-write CAS, native delivery forwarding to oc_client.oc_prompt or Claude/Neon I-12 send, and witness-checked outcome commit (passed+seq+carry, refused->waiting/sealed, or not known+notice).,
+#   comment=U4-P3 per-claim pass process: X-13 halt.lock preflight outside SQLite, loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), BEGIN IMMEDIATE CAS claim rechecking all step-3 predicates (I-9 alive/generation on Claude/Neon, stored-fact on OpenCode, X11, first-input gate, Neon one-prompt, X21 when halted, bound X3 hooks) and reading claim-time uncovered inputs via idx_messages_owes_work for deadline:<S>:<n> rings, composes delivered text with every held rang_on condition and claim-time deadline evidence, mark-before-write CAS, native delivery forwarding to oc_client.oc_prompt or Claude/Neon I-12 send, and witness-checked outcome commit (passed+seq+carry, refused->waiting/sealed, or not known+notice).,
 # ]
 def pass_one(
     store: Store,
@@ -558,6 +647,7 @@ def pass_one(
     target_session: dict[str, Any] | None = None
     rang_on: str | None = None
     gone_detail: str | None = None
+    deadline_claim: dict[str, Any] | None = None
     claim_refused_reason: str | None = None
 
     try:
@@ -638,6 +728,7 @@ def pass_one(
             target_session = sess
             rang_on = r_on
             gone_detail = g_detail
+            deadline_claim = _read_deadline_claim_evidence(tx, claimed_row, root_row, claim_ts=ts)
 
             for _piece, hook in loaded_exts.hooks_for("X3"):
                 hook(
@@ -668,6 +759,7 @@ def pass_one(
         root_row,
         rang_on=rang_on,
         gone_detail=gone_detail,
+        deadline_claim=deadline_claim,
     )
 
     # 3. Mark transaction BEFORE calling any adapter (CAS on own witness).

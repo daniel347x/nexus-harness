@@ -1033,3 +1033,190 @@ def test_default_pass_one_loads_declared_catalog_and_fails_loud_on_corrupt(
             allocator_providers.load_provider_data.cache_clear()
     finally:
         store.close()
+
+
+def test_compose_delivered_text_names_every_rang_on_condition_even_with_caller_body(tmp_path: Path) -> None:
+    """WO 4 (F20): every rang_on condition evaluated by evaluate_wake is named in delivered ring text."""
+    from engine.msg.worker import compose_delivered_text
+
+    all_non_gone = (
+        "covered:done",
+        "covered:partial",
+        "covered:failed",
+        "covered:halted",
+        "covered:waiting",
+        "covered:handoff",
+        "closed",
+        "returned",
+        "time",
+    )
+    for cond in all_non_gone:
+        row = {"id": 101, "kind": "ring", "body": "caller supplied note", "rang_on": cond}
+        text = compose_delivered_text(row, row, rang_on=cond)
+        assert "[M-101]" in text
+        assert "caller supplied note" in text
+        assert f"(rang_on: {cond})" in text
+
+    gone_row = {"id": 102, "kind": "ring", "body": "watch note", "rang_on": "gone"}
+    t_proc = compose_delivered_text(gone_row, gone_row, rang_on="gone", gone_detail="process gone")
+    assert "(rang_on: gone)" in t_proc and "(process gone)" in t_proc and "watch note" in t_proc
+    t_boot = compose_delivered_text(gone_row, gone_row, rang_on="gone", gone_detail="host rebooted")
+    assert "(rang_on: gone)" in t_boot and "(host rebooted)" in t_boot
+
+    # End-to-end through pass_one for covered:partial, covered:failed, and time rings with caller bodies.
+    from engine.purge import schema as purge_schema
+
+    store = _open_store(tmp_path)
+    purge_schema.ensure(store)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "ses_waiter", engine="opencode", role="conductor")
+            _seed_session(tx, "ses_w_part", engine="opencode", role="worker")
+            tx.execute("UPDATE sessions SET covered_seq = 1, stop_kind = 'partial' WHERE id = 'ses_w_part'")
+            _seed_session(tx, "ses_w_fail", engine="opencode", role="worker")
+            tx.execute("UPDATE sessions SET covered_seq = 1, stop_kind = 'failed' WHERE id = 'ses_w_fail'")
+            m_part = _insert_msg(tx, key="work-part", to="ses_w_part", body="task p")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_w_part', passed_seq = 1 WHERE id = ?", (m_part,))
+            m_fail = _insert_msg(tx, key="work-fail", to="ses_w_fail", body="task f")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_w_fail', passed_seq = 1 WHERE id = ?", (m_fail,))
+            r_part = _insert_msg(tx, key="ring-part", kind="ring", to="ses_waiter", wake=f"covered:{m_part}", body="custom partial note")
+            r_fail = _insert_msg(tx, key="ring-fail", kind="ring", to="ses_waiter", wake=f"covered:{m_fail}", body="custom failed note")
+            r_time = _insert_msg(tx, key="ring-time", kind="ring", to="ses_waiter", wake="at:1000.0", body="custom timer note")
+
+        seen: list[str] = []
+        for mid, expected in ((r_part, "(rang_on: covered:partial)"), (r_fail, "(rang_on: covered:failed)"), (r_time, "(rang_on: time)")):
+            res = pass_one(
+                store,
+                mid,
+                halt_lock_path=tmp_path / "no-halt.lock",
+                opencode_prompt=lambda _sid, text, delivery=None, *, id=None: seen.append(text) or (200, {"id": id}),
+                capture_self_witness=lambda _: dict(_WITNESS),
+                exts=_empty_exts(),
+                clock=lambda: 1500.0,
+            )
+            assert res["outcome"] == "passed"
+            assert expected in seen[-1]
+    finally:
+        store.close()
+
+
+def test_deadline_claim_composes_claim_time_uncovered_inputs_via_owes_work_index(tmp_path: Path) -> None:
+    """WO 4 (F26): claiming deadline:<S>:<n> reads uncovered inputs in claim tx via idx_messages_owes_work."""
+    from engine.supervision import Deadlines
+
+    store = _open_store(tmp_path)
+    try:
+        with store.write(("state", "supervision")) as tx:
+            _seed_session(tx, "ses_inbox", engine="opencode", role="inbox", seat="role:inbox", holds_seat=1)
+            _seed_session(tx, "ses_worker", engine="opencode", role="worker")
+            _seed_session(tx, "ses_clean", engine="opencode", role="worker")
+            tx.execute("UPDATE sessions SET covered_seq = 1 WHERE id IN ('ses_worker', 'ses_clean')")
+
+            # Covered input (passed_seq=1 <= covered_seq=1) -> must NOT appear.
+            m_cov = _insert_msg(tx, key="dl-cov", to="ses_worker", body="already covered")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_worker', passed_seq = 1 WHERE id = ?", (m_cov,))
+            # Uncovered warm prompt (sender='job:oc-base-warm', passed_seq=2) -> must NOT appear.
+            m_warm = _insert_msg(tx, key="dl-warm", to="ses_worker", sender="job:oc-base-warm", body="warm ping")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_worker', passed_seq = 2 WHERE id = ?", (m_warm,))
+            # Uncovered ordinary input (passed_seq=3) -> MUST appear.
+            m_unc1 = _insert_msg(tx, key="dl-unc1", to="ses_worker", body="work 1")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_worker', passed_seq = 3 WHERE id = ?", (m_unc1,))
+            # Uncovered NULL-sender carry (passed_seq=4) -> MUST appear (consistent with owes_work).
+            m_unc2 = _insert_msg(tx, key="dl-unc2", to="ses_worker", body="carry work")
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_to = 'ses_worker', passed_seq = 4, sender = NULL WHERE id = ?",
+                (m_unc2,),
+            )
+            # Clean worker has only covered + warm -> must report explicit 'none'.
+            m_c1 = _insert_msg(tx, key="dl-c1", to="ses_clean", body="done")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_clean', passed_seq = 1 WHERE id = ?", (m_c1,))
+            m_cw = _insert_msg(tx, key="dl-cw", to="ses_clean", sender="job:oc-base-warm", body="warm")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_clean', passed_seq = 2 WHERE id = ?", (m_cw,))
+
+            dl_work = Deadlines.issue(
+                tx,
+                "ses_worker",
+                1700000100.0,
+                "session start",
+                sender="ses_inbox",
+                to="role:inbox",
+                env={"OPENCODE_SESSION_ID": "ses_inbox"},
+                now=1700000000.0,
+            )
+            dl_clean = Deadlines.issue(
+                tx,
+                "ses_clean",
+                1700000100.0,
+                "session start",
+                sender="ses_inbox",
+                to="role:inbox",
+                env={"OPENCODE_SESSION_ID": "ses_inbox"},
+                now=1700000001.0,
+            )
+            # Give inbox holder a passed seat_input so first-input gate admits the rings.
+            m_boot = _insert_msg(tx, key="dl-inbox-boot", to="ses_inbox", body="boot")
+            tx.execute("UPDATE messages SET state = 'passed', passed_to = 'ses_inbox', passed_seq = 1 WHERE id = ?", (m_boot,))
+            tx.execute("UPDATE sessions SET seat_input = ? WHERE id = 'ses_inbox'", (m_boot,))
+
+        # Verify query plan for uncovered passed inputs strictly uses idx_messages_owes_work.
+        plan = " ".join(
+            r[3]
+            for r in store.read(
+                "EXPLAIN QUERY PLAN SELECT id FROM messages "
+                "WHERE passed_to = ? AND state = 'passed' "
+                "AND (sender IS NULL OR sender != 'job:oc-base-warm') AND passed_seq > ? ORDER BY passed_seq ASC",
+                ("ses_worker", 1),
+            )
+        )
+        assert "idx_messages_owes_work" in plan and "SCAN messages" not in plan
+
+        # Claim deadline ring for ses_worker at 1700000200.0; cover m_unc1 during adapter write to prove claim-time snapshot!
+        delivered_work: list[str] = []
+
+        def _oc_capture_and_cover(_sid: str, text: str, delivery: Any = None, *, id: Any = None) -> tuple[int, dict[str, Any]]:
+            delivered_work.append(text)
+            with store.write("state") as tx2:
+                tx2.execute("UPDATE sessions SET covered_seq = 4 WHERE id = 'ses_worker'")
+            return 200, {"id": id}
+
+        res1 = pass_one(
+            store,
+            dl_work["deadline_id"],
+            halt_lock_path=tmp_path / "no-halt.lock",
+            opencode_prompt=_oc_capture_and_cover,
+            capture_self_witness=lambda _: dict(_WITNESS),
+            exts=_empty_exts(),
+            clock=lambda: 1700000200.0,
+        )
+        assert res1["outcome"] == "passed"
+        text1 = delivered_work[0]
+        assert "ses_worker's recorded deadline 2023-11-14T22:15:00Z" in text1
+        assert "passed without a later recorded renewal; as of this claim (2023-11-14T22:16:40Z), uncovered inputs:" in text1
+        assert f"M-{m_unc1}, M-{m_unc2}" in text1
+        assert f"M-{m_cov}" not in text1
+        assert f"M-{m_warm}" not in text1
+        assert "(rang_on: time)" in text1
+        assert "inspect Room for uncovered inputs as of this claim" not in text1
+        for banned in ("stuck", "idle", "hung", "answered"):
+            assert banned not in text1.lower()
+
+        # Claim deadline ring for ses_clean -> explicit 'uncovered inputs: none'.
+        delivered_clean: list[str] = []
+        res2 = pass_one(
+            store,
+            dl_clean["deadline_id"],
+            halt_lock_path=tmp_path / "no-halt.lock",
+            opencode_prompt=lambda _sid, text, delivery=None, *, id=None: delivered_clean.append(text) or (200, {"id": id}),
+            capture_self_witness=lambda _: dict(_WITNESS),
+            exts=_empty_exts(),
+            clock=lambda: 1700000205.0,
+        )
+        assert res2["outcome"] == "passed"
+        text2 = delivered_clean[0]
+        assert "ses_clean's recorded deadline 2023-11-14T22:15:00Z" in text2
+        assert "as of this claim (2023-11-14T22:16:45Z), uncovered inputs: none." in text2
+        assert "(rang_on: time)" in text2
+        for banned in ("stuck", "idle", "hung", "answered"):
+            assert banned not in text2.lower()
+    finally:
+        store.close()

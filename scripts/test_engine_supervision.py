@@ -804,6 +804,7 @@ def test_reporting_seat_check_in_seconds_and_checkin(tmp_path: Path) -> None:
         body = dl["message"]["body"].lower()
         for forbidden in ("stuck", "idle", "hung", "answered"):
             assert forbidden not in body
+        assert "inspect room for uncovered inputs as of this claim" not in body
     finally:
         store.close()
 
