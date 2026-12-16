@@ -15,9 +15,14 @@ import pytest
 import oc_backend
 import oc_client
 import oc_seat
+from engine.alloc import schema as alloc_schema
+from engine.operations import schema as operations_schema
+from engine.purge import schema as purge_schema
+from engine.refusals import schema as refusals_schema
 from engine.room import Room
 from engine.state import programs, schema
 from engine.store import Store
+from engine.supervision import schema as supervision_schema
 
 
 _CATALOG = {
@@ -77,6 +82,11 @@ class _WatchableRoom:
 def _setup_store():
     store = Store.memory()
     schema.ensure(store)
+    supervision_schema.ensure(store)
+    alloc_schema.ensure(store)
+    operations_schema.ensure(store)
+    purge_schema.ensure(store)
+    refusals_schema.ensure(store)
     with store.write("state") as tx:
         tx.execute(
             """INSERT INTO sessions (id, engine, role, program_kind, close_on_done, holds_seat, covered_seq, started_at)

@@ -750,7 +750,8 @@ def test_field_rows_name_each_column_once():
     # + Unit 4 M3's oc-seat-cutoff, oc-access-heal, oc-workflowy-tab & oc-windows-watch
     # + C0's app:oc-manager-app + Unit 3 H4's job:oc-opencode-restart
     # + Unit 8 O7's 6 wsl-backup-{15m,1h,6h,daily,library,weekly} jobs (backup_deadline act)
-    # (37 landed actors; oc-tripwire carries interrupt_all).
+    # + K1's 4 Unit 9 system jobs (oc-census, oc-export, oc-vitals, oc-wfsize)
+    # (41 landed actors; oc-tripwire carries interrupt_all).
     expected_actors = {
         "oc-boom.service": ("job:oc-boom", ["own_failure", "notice"]),
         "oc-allocator-loop.service": ("job:oc-allocator-loop", ["own_failure"]),
@@ -796,11 +797,15 @@ def test_field_rows_name_each_column_once():
         "wsl-backup-daily.service": ("job:wsl-backup-daily", ["own_failure", "notice", "backup_deadline"]),
         "wsl-backup-library.service": ("job:wsl-backup-library", ["own_failure", "notice", "backup_deadline"]),
         "wsl-backup-weekly.service": ("job:wsl-backup-weekly", ["own_failure", "notice", "backup_deadline"]),
+        "oc-census.service": ("job:oc-census", ["own_failure", "notice"]),
+        "oc-export.service": ("job:oc-export", ["own_failure", "notice"]),
+        "oc-vitals.service": ("job:oc-vitals", ["own_failure"]),
+        "oc-wfsize.service": ("job:oc-wfsize", ["own_failure", "notice"]),
     }
     raw_actors = data.get("non_session_actors")
-    assert isinstance(raw_actors, list) and len(raw_actors) == 37
+    assert isinstance(raw_actors, list) and len(raw_actors) == 41
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
-    assert len(loaded_actors) == 37
+    assert len(loaded_actors) == 41
     assert {u: (row["id"], row["acts"]) for u, row in loaded_actors.items()} == expected_actors
     assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
         "oc-engine-daily.service", "oc-mem-claims.service", "oc-optimizer.service",

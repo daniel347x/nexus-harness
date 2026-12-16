@@ -425,7 +425,9 @@ def test_load_extension_fillers_and_field_ownership_toml():
     assert set(actors["oc-history-sweep.service"]["acts"]) == {"own_failure", "notice", "purge_sweep"}
     assert set(actors["oc-history-capture.service"]["acts"]) == {"own_failure", "history_capture"}
     assert set(actors["oc-engine-retention.service"]["acts"]) == {"own_failure", "drop_body"}
-    assert set(actors["oc-archive-daily.service"]["acts"]) == {"own_failure", "notice", "dev_artifacts_clean", "archive_target"}
+    assert set(actors["oc-archive-daily.service"]["acts"]) == {
+        "own_failure", "notice", "dev_artifacts_clean", "archive_target", "archive_program",
+    }
 
     f2_tables = {
         "purges": "engine.purge.purges",
