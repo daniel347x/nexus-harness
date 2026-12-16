@@ -199,7 +199,7 @@ def test_store_open_create_true_and_cutover_7a(tmp_path: Path) -> None:
     # cutover.apply_7a creates a fresh store via create=True; apply_7c refuses missing store.
     fresh_7a = tmp_path / "cutover_fresh" / "engine.sqlite3"
     res = cutover.apply_7a(fresh_7a)
-    assert res["versions"]["state"] == 6
+    assert res["versions"]["state"] == 7
     assert fresh_7a.exists()
 
     missing_7c = tmp_path / "missing_7c" / "engine.sqlite3"

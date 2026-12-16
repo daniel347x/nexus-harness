@@ -584,9 +584,9 @@ def test_f4_x14_provenance_rules_carry_rule7_rule5_and_combined_f4_f6_multihook(
         assert m_desk["reply_segments_json"] == segs
         assert m_desk["author_kind"] == "dan_app"
 
-        # Room.message projects all 35 columns including all 4 F4 columns.
+        # Room.message projects all 36 columns including all 4 F4 columns and D4-12 ref.
         rm = room.message(m_desk["id"])
-        assert rm["ok"] is True and len(rm["data"]) == 35
+        assert rm["ok"] is True and len(rm["data"]) == 36
         assert rm["data"]["door"] == "cloudflare_access:dan@example.com"
         assert rm["data"]["author_kind"] == "dan_app"
 
