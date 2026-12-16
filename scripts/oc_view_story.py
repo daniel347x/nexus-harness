@@ -273,10 +273,14 @@ def _message_body_record_handles(message) -> list[str]:
 #   id=oc-view-story@room_brief_tenures,
 #   slice_labels=opc-basic,opc-room-api,opc-boom,
 #   kind=ast,
-#   comment=Read one program's Conductor tenure rows strictly through Room (oc_view._all_room_tenures plus Room.seat/Room.seat_latest_number/Room.seat_by_number for historical seat holders), clearing any programs.brief fallback and attaching each tenure's two first-class Brief homes: sessions.seat_input (Room.session + Room.message) and bounded seat messages (Room.messages passed/passing and active-holder waiting/passing, excluding rings/notices/seat_input), failing loudly on any unexpected Room error.,
+#   comment=Read one program's Conductor tenure rows strictly through Room (oc_view._all_room_tenures plus Room.seat/Room.seat_latest_number/Room.seat_by_number for historical seat holders); backfilled state prints only Room's holds_seat, stopped_at, stop_kind and close_requested_at facts, with null facts not known and no inferred lifecycle; clear any programs.brief fallback and attach each tenure's two first-class Brief homes: sessions.seat_input (Room.session + Room.message) and bounded seat messages (Room.messages passed/passing and active-holder waiting/passing, excluding rings/notices/seat_input), failing loudly on any unexpected Room error.,
 # ]
 def _room_brief_tenures(program: str, *, room) -> list[dict]:
-    """Build Room-backed Conductor tenure rows with Home 1 (`seat_input_message`) and Home 2 (`seat_messages`)."""
+    """Build Room-backed Conductor rows with both Brief homes and direct facts for backfilled state.
+
+    Holding a seat, a recorded stop and a close request remain separate Room facts;
+    none is interpreted as a session lifecycle label. Null facts read `not known`.
+    """
     seat_name = f"program:{program}"
     raw_tenures = [
         dict(row)
@@ -325,15 +329,18 @@ def _room_brief_tenures(program: str, *, room) -> list[dict]:
                 if not by_sid[sid].get("number"):
                     by_sid[sid]["number"] = num
                 continue
-            state = (
-                "closed" if sdata.get("close_requested_at") is not None
-                else ("running" if sdata.get("holds_seat") else "stopped")
-            )
+            holds_seat = sdata.get("holds_seat")
+            state = f"holds seat: {'not known' if holds_seat is None else 'yes' if holds_seat else 'no'}"
+            for field, label in (("stopped_at", "stopped at"), ("stop_kind", "stop kind"),
+                                 ("close_requested_at", "close requested at")):
+                value = sdata.get(field)
+                state += f" · {label}: {value if value is not None else 'not known'}"
             execution = {"engine": sdata.get("engine"), "id": sid, "model": sdata.get("model")}
             if existing is not None:
                 existing["session"] = sid
                 existing["session_id"] = sid
                 existing["execution"] = execution
+                existing["state"] = state
                 by_sid[sid] = existing
             else:
                 added = {

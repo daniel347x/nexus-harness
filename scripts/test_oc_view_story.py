@@ -1841,6 +1841,58 @@ def test_room_briefs_handoff_succession_moves_prior_brief_to_history_ignoring_st
         store.close()
 
 
+@pytest.mark.parametrize(
+    ("stopped_at", "stop_kind", "expected_stop"),
+    [
+        (None, None, "stopped at: not known · stop kind: not known"),
+        (float(NOW - 2000), "handoff", f"stopped at: {float(NOW - 2000)} · stop kind: handoff"),
+    ],
+    ids=["close request without stop", "close request with recorded stop"],
+)
+def test_room_backfilled_state_preserves_separate_session_facts(tmp_path, stopped_at, stop_kind, expected_stop):
+    """A historical close request is not a close or a stop; show only the real Room answer's facts."""
+    from engine.prog.reports import ensure as ensure_reports
+    from engine.room import Room
+    from engine.state.schema import ensure as ensure_state
+    from engine.store import Store
+
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
+    try:
+        ensure_state(store)
+        ensure_reports(store)
+        room = Room.over(store)
+        _seed_program(store)
+        close_requested_at = float(NOW - 1000)
+        _seed_conductor(store, "cc-history", holds_seat=0, close_requested_at=close_requested_at)
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE sessions SET stopped_at = ?, stop_kind = ? WHERE id = ?",
+                (stopped_at, stop_kind, "cc-history"),
+            )
+
+        answer = room.seat_by_number("program:[ap:PROG01]", 1)
+        assert answer["ok"] is True
+        assert answer["data"]["holds_seat"] is False
+        assert answer["data"]["stopped_at"] == stopped_at
+        assert answer["data"]["stop_kind"] == stop_kind
+        assert answer["data"]["close_requested_at"] == close_requested_at
+        # No current holder or report supplies this row: exercise the historical backfill.
+        assert S._all_room_tenures("[ap:PROG01]", room=room) == []
+        result = asyncio.run(S.gather_program(
+            "[ap:PROG01]", wf=FakeWF([root({"sessions": []})]), room=room,
+            current={"text": "", "messages": [], "errors": []},
+        ))
+        assert len(result["registry"]) == 1
+        entry = result["registry"][0]
+        assert entry["sessionId"] == "cc-history"
+        assert entry["state"] == (
+            f"holds seat: no · {expected_stop} · close requested at: {close_requested_at}"
+        )
+        assert entry["state"] not in ("closed", "running", "stopped")
+    finally:
+        store.close()
+
+
 def test_room_briefs_honest_not_known_when_neither_home_answers_and_quiet_on_quick_program():
     """Scenario 4: Full program with neither seat_input nor seat messages naming a Brief discloses honest `not known`
     (never guessing from ConductorState, unsent #prog-brief nodes, or stale programs.brief); quick programs do not."""
