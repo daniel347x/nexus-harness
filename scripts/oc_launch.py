@@ -337,6 +337,13 @@ def _start_conductor_no_input(
         "auto_resume_on_mail": oc_seat.auto_resume_default(CONDUCTOR_AGENT, engine=engine),
         "context_target": target,
     }
+    import published_source
+
+    _ident = published_source.identity_from_file(__file__)
+    _raw_ps = _ident.get("commit") if isinstance(_ident, dict) else None
+    prompt_source = _raw_ps if isinstance(_raw_ps, str) and _raw_ps.strip() else None
+    ps_kwargs = {"prompt_source": prompt_source} if prompt_source is not None else {}
+
     if engine == "claude":
         system_prompt = seat_prompt.compose_conductor_prompt()["text"]
         reply = conn.call(
@@ -353,6 +360,7 @@ def _start_conductor_no_input(
             close_on_done=0,
             await_confirmation=bool(excluded_families),
             start_args=wire_start_args,
+            **ps_kwargs,
         )
         verb_name = "launch"
     elif engine == "antigravity":
@@ -370,6 +378,7 @@ def _start_conductor_no_input(
             system_prompt=system_prompt,
             close_on_done=0,
             start_args=wire_start_args,
+            **ps_kwargs,
         )
         verb_name = "antigravity(launch)"
     else:
