@@ -353,7 +353,8 @@ def test_compaction_routes_stop_and_restart_through_registry(tmp_path, monkeypat
     index = tmp_path / "index.sqlite3"
     cfg = {"index_path": str(index), "state_dir": str(tmp_path / "state")}
     db = store.open_index(index, cfg=cfg)
-    db.upsert_doc({"key": "h:private-dan-turn", "level": 1, "author": "dan", "kind": "turn"},
+    db.upsert_doc({"key": "h:private-dan-turn", "level": 1, "author": "dan", "kind": "turn",
+                   "event_ts": 1_796_803_200_000},
                   [{"class": "said", "text": "Keep my memory."}])
     db.commit()
     db.close()
