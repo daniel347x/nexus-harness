@@ -371,5 +371,90 @@ def test_lines_fixed_refuses_lines_change_unless_primary():
             now=112.0,
         )
         assert d_q2["directive_version"] == 1 and p_q2["lines_cap"] == 2
+
+        # Clearing lines_fixed back to NULL via set_queue_entry re-allows role:allocator to change lines.
+        alloc.set_queue_entry(
+            queue_key="[ap:QACT02]",
+            row={"lines_fixed": None, "demand_lines": 5, "share": 0.4},
+            expected_version=1,
+            env=primary_env,
+            now=113.0,
+        )
+        q2_row = dict(store.read(
+            "SELECT lines_fixed, demand_lines, share FROM alloc_queue WHERE queue_key='[ap:QACT02]'"
+        )[0])
+        assert q2_row == {"lines_fixed": None, "demand_lines": 5, "share": 0.4}
+
+        p_q2_v2, d_q2_v2, _ = alloc.commit_directive_and_notify(
+            program="[ap:QACT02]",
+            expected_version=1,
+            verb="run",
+            lines=4,
+            env=alloc_env,
+            now=114.0,
+        )
+        assert d_q2_v2["directive_version"] == 2 and p_q2_v2["lines_cap"] == 4
+    finally:
+        store.close()
+
+
+def test_apply_queue_edit_atomic_cas_rollback_and_r15_validation():
+    """WO-8 & WO-10: apply_queue_edit rolls back completely on CAS conflict and validates R15/nullable domains."""
+    from engine.alloc.store import ConflictError
+
+    store = _setup_store()
+    try:
+        alloc = Allocator(store)
+        env = {"OPENCODE_SESSION_ID": "ses_primary"}
+        alloc.create_queue_entry(
+            row={"queue_key": "[ap:QACT01]", "program": "[ap:QACT01]", "class": "important", "care": "strict", "sort_order": 0},
+            env=env,
+            now=100.0,
+        )
+        alloc.create_queue_entry(
+            row={"queue_key": "[ap:QACT02]", "program": "[ap:QACT02]", "class": "important", "care": "flexible", "sort_order": 1},
+            env=env,
+            now=101.0,
+        )
+
+        # Stale expected_version on peer reorder rolls back target's note and sort_order update completely.
+        with pytest.raises(ConflictError):
+            alloc.apply_queue_edit(
+                queue_update={
+                    "queue_key": "[ap:QACT01]",
+                    "row": {"note": "should rollback", "sort_order": 1},
+                    "expected_version": 1,
+                },
+                reorder_updates=[
+                    {"queue_key": "[ap:QACT02]", "sort_order": 0, "expected_version": 99},
+                ],
+                env=env,
+                now=102.0,
+            )
+        rows_after = {
+            r["queue_key"]: dict(r)
+            for r in store.read("SELECT queue_key, note, sort_order, version FROM alloc_queue")
+        }
+        assert rows_after["[ap:QACT01]"] == {"queue_key": "[ap:QACT01]", "note": "", "sort_order": 0, "version": 1}
+        assert rows_after["[ap:QACT02]"] == {"queue_key": "[ap:QACT02]", "note": "", "sort_order": 1, "version": 1}
+
+        # Direct Allocator rejects bool, negative, out-of-range, and non-finite R15 / nullable flag values.
+        for bad_fields in (
+            {"lines_fixed": True},
+            {"lines_fixed": -1},
+            {"demand_lines": False},
+            {"demand_lines": -2},
+            {"share": True},
+            {"share": 0.0},
+            {"share": 1.1},
+            {"share": float("nan")},
+            {"share": float("inf")},
+            {"unlined": True},
+            {"unlined": 2},
+            {"audit_final": False},
+            {"audit_final": -1},
+        ):
+            with pytest.raises(ValueError):
+                alloc.set_queue_entry(queue_key="[ap:QACT01]", row=bad_fields, expected_version=1, env=env)
     finally:
         store.close()
