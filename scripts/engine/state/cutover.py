@@ -294,7 +294,7 @@ def _check_7c_preconditions_in_tx(tx: Any, present_tables: set[str]) -> None:
 def apply_7a(db_path: Path | str) -> dict[str, Any]:
     """Stage 7a: open store (engine floor 10/10) and idempotently ensure all registered kept schemas."""
     resolved_db = Path(db_path).expanduser()
-    with Store.open(resolved_db) as store:
+    with Store.open(resolved_db, create=True) as store:
         for _name, ensurer in KEPT_SCHEMA_ENSURERS:
             ensurer(store)
         rows = store.read("SELECT name, version, min_writer_version, min_reader_version FROM engine_schema")

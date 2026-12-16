@@ -12,9 +12,9 @@ producers with zero module-level live filesystem paths and zero compatibility sh
 - ``queue``: bounded keyset ``Room.messages(to='role:inbox', state=..., after_id=..., limit=50)``
   loop over ``('waiting', 'passed', 'not known')`` in one read snapshot.
 - ``log``: bounded newest-first ``Room.messages(to='role:inbox', ...)`` across all 5
-  closed states in one read snapshot; refuses ``--window T`` with ``pending_d4_12``
-  until C0 adds indexed ``Room.messages(to=..., wake=...)``; ``--publish --parent AP``
-  captures the exact Room answer via ``oc_view.WorkflowyHTTP``.
+  closed states (or indexed ``Room.messages(to='role:inbox', wake=...)`` when ``--window T``
+  is given) in one read snapshot; ``--publish --parent AP`` captures the exact Room answer
+  via ``oc_view.WorkflowyHTTP``.
 - ``relay``: delegates strictly to F6 ``Desk.record_inbox_relay`` in one ``('desk', 'state')``
   transaction.
 """
@@ -38,6 +38,7 @@ from engine.identity import IdentityRefused
 from engine.msg import vocab
 from engine.room import Room
 from engine.state import StateRefused
+from engine.state import messages as state_messages
 from engine.state import sessions as state_sessions
 from engine.store import StaleBuildError, Store, StoreError
 
@@ -285,7 +286,7 @@ def queue(store: Store, *, page_size: int = DEFAULT_QUEUE_PAGE_SIZE) -> list[dic
 #   id=oc-inbox-agent@log_messages,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Bounded newest-first Room.messages log across all 5 closed states in one read snapshot: refuses --window T with pending_d4_12 until C0 adds indexed Room.messages(to=..., wake=...).,
+#   comment=Bounded newest-first Room.messages log across all 5 closed states (or indexed Room.messages(to='role:inbox', wake='at:<spec>') for --window T) in one read snapshot.,
 # ]
 def log_messages(
     store: Store,
@@ -295,22 +296,39 @@ def log_messages(
     window: str | None = None,
     now: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Read newest ``role:inbox`` messages across all 5 states in one read snapshot.
-
-    Refuses ``window`` loudly with ``pending_d4_12`` per Conductor -049 ruling ``[ap:L2POPW]``
-    rather than approximating a schedule window from ``created_after`` + ``period_s``.
-    """
+    """Read newest ``role:inbox`` messages across all 5 states (or one exact ``at:`` wake window) in one snapshot."""
+    wake_val: str | None = None
     if window is not None:
-        raise StateRefused(
-            "pending_d4_12",
-            "--window requires Room.messages(to=..., wake=...) (PENDING D4-12; C0 hand-off)",
-        )
+        if not isinstance(window, str) or not window.strip():
+            raise ValueError("--window must be a non-empty timestamp or at:<timestamp>")
+        raw_window = window.strip()
+        spec = raw_window[3:].strip() if raw_window.startswith("at:") else raw_window
+        if not spec or state_messages._parse_wake_at(spec) is None:
+            raise ValueError(
+                f"invalid --window {window!r}: expected epoch seconds or ISO-8601 timestamp"
+            )
+        wake_val = f"at:{spec}"
     if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= MAX_LOG_LIMIT):
         raise ValueError(f"--limit must be an integer between 1 and {MAX_LOG_LIMIT}, got {limit!r}")
     ts = time.time() if now is None else _validate_finite(now, "now")
     created_after = _parse_since(since, now=ts) if since is not None else None
 
     room = Room.over(store)
+    if wake_val is not None:
+        with store.read_snapshot() as snap:
+            res = _room_ok(
+                room.messages(
+                    to=INBOX_SEAT,
+                    wake=wake_val,
+                    created_after=created_after,
+                    newest=True,
+                    limit=limit,
+                    tx=snap,
+                ),
+                f"Room.messages(to={INBOX_SEAT}, wake={wake_val}, newest=True)",
+            )
+        return list(res["items"])
+
     merged: list[dict[str, Any]] = []
     with store.read_snapshot() as snap:
         for st in LOG_STATES:
@@ -556,7 +574,7 @@ def _err(msg: str) -> None:
 #   id=oc-inbox-agent@main,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=Destination 2 CLI entry point for oc.sh inbox_agent (status, beat, show, queue, log, relay): opens Store.reader for read-only verbs and Store.open for relay, rejects cut verbs and --session on beat, refuses log --window with pending_d4_12, and publishes log --publish strictly through oc_view.WorkflowyHTTP.,
+#   comment=Destination 2 CLI entry point for oc.sh inbox_agent (status, beat, show, queue, log, relay): opens Store.reader for read-only verbs and Store.open for relay, rejects cut verbs and --session on beat, wires log --window onto indexed Room.messages(to=..., wake=...), and publishes log --publish strictly through oc_view.WorkflowyHTTP.,
 # ]
 def main(
     argv: list[str] | None = None,
