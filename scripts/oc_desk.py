@@ -28,7 +28,7 @@ import anchor_ids
 from memory import config, desk_records as records, formats, ids as memory_ids, store as mem_store
 from engine.desk import Desk, DeskError, DeskMigrationBlocked
 from engine.desk.fillers import _exhaust_relays_for_message, _parse_msg_id
-from engine.desk.store import VALID_DELIVERS
+from engine.desk.store import VALID_DELIVERS, VALID_GRILL_MODES
 from engine.msg.store import Mail
 from engine.msg.vocab import InvalidEnvelope, InvalidRecipient, parse_recipient
 from engine.room import Room
@@ -549,7 +549,7 @@ def _run_foreground_l5_ingest(
 #   id=opc-memory@desk_rule,
 #   slice_labels=opc-memory,opc-desk-delivery,opc-desk-rulings,
 #   kind=ast,
-#   comment=Commits one Desk v4 ruling atomically via Desk.commit_ruling with explicit --deliver (answer|to-program|to-manager|recorded), --root (or draft root_message_id), --answer-found, and --revises, then runs foreground oc.sh mem ingest --levels 5 --no-embed exiting non-zero naming ingest_failed and ruling_id on ingest failure while the committed ruling stands.,
+#   comment=Commits one Desk v4 ruling atomically via Desk.commit_ruling with explicit --deliver (answer|to-program|to-manager|recorded), --root (or draft root_message_id), --answer-found, and --revises (failing closed with desk_modes_unreadable when default mode is absent), then runs foreground oc.sh mem ingest --levels 5 --no-embed exiting non-zero naming ingest_failed and ruling_id on ingest failure while the committed ruling stands.,
 # ]
 def cmd_rule(
     args: Any,
@@ -693,6 +693,8 @@ def cmd_rule(
                 env=env,
                 now=now,
             )
+    except records.DeskModesUnreadable as err:
+        return _emit_refusal("desk_modes_unreadable", str(err), args)
     except (StateRefused, DeskError) as err:
         return _emit_refusal(getattr(err, "code", "desk_error"), getattr(err, "message", str(err)), args)
 
@@ -1615,7 +1617,7 @@ def parse_bar(text: str) -> list[int]:
 #   id=opc-memory@cmd_mode,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Shows or updates per-program Desk level bar and Grill Me mode in Desk v4: --show reads modes (handling default: None cleanly); writes attest role:primary or role:desk through Desk.set_mode (I-3) with zero non-session actor fallback.,
+#   comment=Shows or updates per-program Desk level bar and Grill Me mode in Desk v4: --show reads modes (handling default: None cleanly); when both --bar and --grill are supplied explicitly writes directly via Desk.set_mode (I-3) without pre-reading records.mode_for so an empty v4 desk_modes table can initialize default; partial updates merge via records.mode_for and fail closed with desk_modes_unreadable when default is absent.,
 # ]
 def cmd_mode(
     args: Any,
@@ -1636,12 +1638,20 @@ def cmd_mode(
                 return 0
             if not args.program or not (args.bar or args.grill):
                 raise ValueError("mode requires a program and --bar or --grill; use --show to read")
-            selected = records.mode_for(d.get_modes(), None if args.program == "default" else args.program)
-            bar = parse_bar(args.bar) if args.bar else selected["bar"]
-            grill = args.grill or selected["grill"]
+            if args.grill and args.grill not in VALID_GRILL_MODES:
+                raise ValueError(f"grill must be one of {sorted(VALID_GRILL_MODES)}, got {args.grill!r}")
+            if args.bar and args.grill:
+                bar = parse_bar(args.bar)
+                grill = args.grill
+            else:
+                selected = records.mode_for(d.get_modes(), None if args.program == "default" else args.program)
+                bar = parse_bar(args.bar) if args.bar else selected["bar"]
+                grill = args.grill or selected["grill"]
             res = d.set_mode(args.program, bar=bar, grill_mode=grill, caller=caller, env=env, now_ms=now_ms)
             emit(res, args)
             return 0
+    except records.DeskModesUnreadable as err:
+        return _emit_refusal("desk_modes_unreadable", str(err), args)
     except (StateRefused, DeskError) as err:
         return _emit_refusal(getattr(err, "code", "desk_error"), getattr(err, "message", str(err)), args)
 

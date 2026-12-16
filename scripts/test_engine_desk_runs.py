@@ -2531,23 +2531,6 @@ def test_cmd_wake_sends_at_timer_as_attested_session(tmp_path, capsys):
         store.close()
 
 
-def _release_open_run_items(store: Store, run_id: str, *, reason: str, now: float) -> None:
-    """Test helper marking an open run superseded and its unexited items released in tmp_path DB.
-
-    Decouples WO-2 Room/oc_desk reader tests from pre-existing base-branch Desk.close_run
-    missing_store_module(['purge', 'supervision']) on origin/d2/part2 @ 43c8cd558 (M-9198).
-    """
-    with store.write("desk") as tx:
-        tx.execute(
-            "UPDATE desk_runs SET state = 'superseded', finished_at = ?, why = ? WHERE run_id = ?",
-            (now, reason, run_id),
-        )
-        tx.execute(
-            "UPDATE desk_run_items SET state = CASE WHEN exit IS NOT NULL THEN 'done' ELSE 'released' END WHERE run_id = ?",
-            (run_id,),
-        )
-
-
 def test_room_desk_released_roots_and_item_status_bounded_keyset_and_errors(tmp_path, monkeypatch):
     """WO-2 Leg 2: Room.desk_released_roots & Room.desk_item_status decide Desk item/released-root state directly via declared indexes."""
     store, room, desk, _cfg = _open_world(tmp_path)
@@ -2578,11 +2561,11 @@ def test_room_desk_released_roots_and_item_status_bounded_keyset_and_errors(tmp_
 
         # Run 801 releases m1, m2, m6.
         desk.start_run("ses_desk", [m1, m2, m6], run_id="DK-20261215-000801", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=300.0)
-        _release_open_run_items(store, "DK-20261215-000801", reason="timed_out", now=305.0)
+        desk.close_run("DK-20261215-000801", reason="timed_out", caller="ses_desk", env=_env("ses_desk"), now=305.0)
 
         # Run 802 releases m1 a second time, plus m3 and m4.
         desk.start_run("ses_desk", [m1, m3, m4], run_id="DK-20261215-000802", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=310.0)
-        _release_open_run_items(store, "DK-20261215-000802", reason="superseded", now=315.0)
+        desk.close_run("DK-20261215-000802", reason="superseded", caller="ses_desk", env=_env("ses_desk"), now=315.0)
 
         # Run 803 finishes m2 (done on same source) — must be excluded from desk_released_roots.
         r3 = desk.start_run("ses_desk", [m2], run_id="DK-20261215-000803", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=320.0)
@@ -2601,7 +2584,7 @@ def test_room_desk_released_roots_and_item_status_bounded_keyset_and_errors(tmp_
         with store.write("state") as tx:
             tx.execute("UPDATE messages SET state='passed', passed_to='ses_desk', passed_seq=7, passed_at=356.0 WHERE id=?", (rev5_mid,))
         desk.start_run("ses_desk", [rev5_mid], run_id="DK-20261215-000806", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=360.0)
-        _release_open_run_items(store, "DK-20261215-000806", reason="timed_out", now=365.0)
+        desk.close_run("DK-20261215-000806", reason="timed_out", caller="ses_desk", env=_env("ses_desk"), now=365.0)
 
         # Run 807 finishes m6 on a newer source row — newest row is done, so m6 must be excluded from desk_released_roots.
         m6_src2 = _insert_passed_message(store, key="ask:relp:6:src2", kind="steer", sender="ses_primary", to="role:desk", passed_to="ses_desk", passed_seq=8)
@@ -2749,23 +2732,23 @@ def test_cmd_status_and_run_dry_run_room_only_over_open_done_released(tmp_path, 
 
         # m_done: released once, then retried and finished done (must NOT appear as released_roots or uncovered).
         desk.start_run("ses_desk", [m_done], run_id="DK-20261215-000900", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=295.0)
-        _release_open_run_items(store, "DK-20261215-000900", reason="timed_out", now=297.0)
+        desk.close_run("DK-20261215-000900", reason="timed_out", caller="ses_desk", env=_env("ses_desk"), now=297.0)
         r_done = desk.start_run("ses_desk", [m_done], run_id="DK-20261215-000901", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=300.0)
         desk.commit_ruling("DK-20261215-000901", m_done, _draft_payload(outcome="decided", root_message_id=m_done), deliver="answer", caller=r_done["desk_session"], env=_env(r_done["desk_session"]), now=305.0)
         desk.finish_run("DK-20261215-000901", caller=r_done["desk_session"], env=_env(r_done["desk_session"]), now=310.0)
 
         # m_rel: released twice (902 then 903) — latest prior_released_run_id must be 903.
         desk.start_run("ses_desk", [m_rel], run_id="DK-20261215-000902", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=315.0)
-        _release_open_run_items(store, "DK-20261215-000902", reason="timed_out", now=320.0)
+        desk.close_run("DK-20261215-000902", reason="timed_out", caller="ses_desk", env=_env("ses_desk"), now=320.0)
         desk.start_run("ses_desk", [m_rel], run_id="DK-20261215-000903", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=325.0)
-        _release_open_run_items(store, "DK-20261215-000903", reason="superseded", now=330.0)
+        desk.close_run("DK-20261215-000903", reason="superseded", caller="ses_desk", env=_env("ses_desk"), now=330.0)
 
         # m_open: currently open in run 904.
         desk.start_run("ses_desk", [m_open], run_id="DK-20261215-000904", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=335.0)
 
         # m_rel2: released once in run 905 — tests true multi-root paging on cmd_status.
         desk.start_run("ses_desk", [m_rel2], run_id="DK-20261215-000905", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=340.0)
-        _release_open_run_items(store, "DK-20261215-000905", reason="timed_out", now=345.0)
+        desk.close_run("DK-20261215-000905", reason="timed_out", caller="ses_desk", env=_env("ses_desk"), now=345.0)
         spawns_before = counter["n"]
 
         parser = oc_desk.build_parser()
@@ -3014,5 +2997,150 @@ def test_relay_from_primary_key_replay_transfer_kind_check(tmp_path, monkeypatch
                 now=275.0,
             )
         assert exc_pri_rev_mismatch.value.code == "relay_key_mismatch"
+    finally:
+        store.close()
+
+
+def test_cmd_mode_bootstraps_empty_desk_modes_and_partial_or_rule_fail_closed(tmp_path, monkeypatch, capsys):
+    """WO-R4: cmd_mode initializes default on an empty v4 desk_modes table when both --bar and --grill are explicit;
+    partial cmd_mode and cmd_rule still fail closed (DeskModesUnreadable / desk_modes_unreadable) with zero fabricated defaults."""
+    from memory import desk_records
+
+    store, room, desk, cfg = _open_world(tmp_path)
+    try:
+        parser = oc_desk.build_parser()
+        # Empty v4 table has no schema-authored or fabricated default mode.
+        assert desk.get_modes() == {"default": None, "programs": {}}
+        with pytest.raises(desk_records.DeskModesUnreadable, match="missing 'default' scope"):
+            desk_records.mode_for(desk.get_modes(), None)
+
+        # (b) Partial cmd_mode (only --bar, or only --grill) on an empty table fails closed.
+        rc_bar_only = oc_desk.cmd_mode(
+            parser.parse_args(["mode", "default", "--bar", "1,2", "--json"]),
+            cfg,
+            caller="ses_primary",
+            env=_env("ses_primary"),
+            now_ms=1000,
+            desk=desk,
+        )
+        assert rc_bar_only == 1
+        err_bar = json.loads(capsys.readouterr().out)
+        assert err_bar["ok"] is False and err_bar["error"]["code"] == "desk_modes_unreadable"
+        assert desk.get_modes()["default"] is None
+
+        rc_grill_only = oc_desk.cmd_mode(
+            parser.parse_args(["mode", "default", "--grill", "auto", "--json"]),
+            cfg,
+            caller="ses_primary",
+            env=_env("ses_primary"),
+            now_ms=1000,
+            desk=desk,
+        )
+        assert rc_grill_only == 1
+        err_grill = json.loads(capsys.readouterr().out)
+        assert err_grill["ok"] is False and err_grill["error"]["code"] == "desk_modes_unreadable"
+        assert desk.get_modes()["default"] is None
+
+        # (c) cmd_rule on an empty table fails closed with desk_modes_unreadable and commits zero rulings.
+        _patch_opencode_sessions(monkeypatch, "ses_desk_run")
+        mid = _insert_passed_message(
+            store, key="ask:wor4:1", kind="ask", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=1
+        )
+        run = desk.start_run(
+            "ses_desk",
+            [mid],
+            run_id="DK-20261216-000101",
+            engine="opencode",
+            requested_model="openai/gpt-6-sol",
+            env=_env("ses_desk"),
+            catalog=_CATALOG,
+            now=300.0,
+        )
+        w_sid = run["desk_session"]
+        draft_path = _write_draft(tmp_path, "wor4.yaml", _draft_payload(outcome="decided", root_message_id=mid))
+        rc_rule_empty = oc_desk.cmd_rule(
+            parser.parse_args(["rule", "--run", "DK-20261216-000101", "--root", f"M-{mid}", "--file", str(draft_path), "--deliver", "answer", "--json"]),
+            cfg,
+            caller=w_sid,
+            ingest=lambda _c: {"ok": True},
+            env=_env(w_sid),
+            now=305.0,
+            desk=desk,
+        )
+        assert rc_rule_empty == 1
+        err_rule = json.loads(capsys.readouterr().out)
+        assert err_rule["ok"] is False and err_rule["error"]["code"] == "desk_modes_unreadable"
+        assert store.read("SELECT COUNT(*) FROM desk_rulings")[0][0] == 0
+
+        # Invalid --grill passed directly (bypassing argparse) is rejected without writing.
+        with pytest.raises(ValueError, match="grill must be one of"):
+            oc_desk.cmd_mode(
+                argparse.Namespace(program="default", show=False, bar="1,2", grill="invalid", json=True),
+                cfg,
+                caller="ses_primary",
+                env=_env("ses_primary"),
+                now_ms=1000,
+                desk=desk,
+            )
+        assert desk.get_modes()["default"] is None
+
+        # (a) Explicit --bar 1,2 --grill auto initializes default on an empty v4 desk_modes table.
+        rc_init = oc_desk.cmd_mode(
+            parser.parse_args(["mode", "default", "--bar", "1,2", "--grill", "auto", "--json"]),
+            cfg,
+            caller="ses_primary",
+            env=_env("ses_primary"),
+            now_ms=1000,
+            desk=desk,
+        )
+        assert rc_init == 0
+        out_init = json.loads(capsys.readouterr().out)
+        assert out_init == {"scope": "default", "bar": [1, 2], "grill": "auto", "set_by": "ses_primary", "set_at_ms": 1000}
+        assert desk.get_modes() == {"default": {"bar": [1, 2], "grill": "auto"}, "programs": {}}
+
+        # Subsequent partial update merges against stored default cleanly (and per-program inherits default grill).
+        rc_partial = oc_desk.cmd_mode(
+            parser.parse_args(["mode", "default", "--bar", "1,2,3", "--json"]),
+            cfg,
+            caller="ses_primary",
+            env=_env("ses_primary"),
+            now_ms=2000,
+            desk=desk,
+        )
+        assert rc_partial == 0
+        assert json.loads(capsys.readouterr().out)["grill"] == "auto"
+        assert desk.get_modes()["default"] == {"bar": [1, 2, 3], "grill": "auto"}
+
+        rc_prog_partial = oc_desk.cmd_mode(
+            parser.parse_args(["mode", "[ap:PROG42]", "--bar", "1", "--json"]),
+            cfg,
+            caller="ses_primary",
+            env=_env("ses_primary"),
+            now_ms=3000,
+            desk=desk,
+        )
+        assert rc_prog_partial == 0
+        assert json.loads(capsys.readouterr().out) == {
+            "scope": "[ap:PROG42]",
+            "bar": [1],
+            "grill": "auto",
+            "set_by": "ses_primary",
+            "set_at_ms": 3000,
+        }
+
+        # Once default is initialized, cmd_rule commits cleanly.
+        rc_rule_ok = oc_desk.cmd_rule(
+            parser.parse_args(["rule", "--run", "DK-20261216-000101", "--root", f"M-{mid}", "--file", str(draft_path), "--deliver", "answer", "--json"]),
+            cfg,
+            caller=w_sid,
+            ingest=lambda _c: {"ok": True},
+            env=_env(w_sid),
+            now=310.0,
+            desk=desk,
+        )
+        assert rc_rule_ok == 0
+        out_rule = json.loads(capsys.readouterr().out)
+        assert out_rule["outcome"] == "decided" and out_rule["created"] is True
+        assert room.desk_ruling(out_rule["ruling"])["data"] is not None
     finally:
         store.close()

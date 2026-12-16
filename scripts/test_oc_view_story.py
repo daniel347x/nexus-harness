@@ -1611,7 +1611,7 @@ def test_u06_l5_story_native_messages_and_recent_messages_for_agy(monkeypatch):
     assert [m["id"] for m in rec["messages"]] == ["a1", "a2"]
 
 
-# ------------------------------------------------------------------ Unit 8: Room-backed Brief discovery (XR1NKI)
+# ------------------------------------------------------------------ Unit 8: Room-backed Briefs Option A (D-902 rev 1 / WO-R1 + WO-R2)
 
 
 def _memory_room():
@@ -1669,138 +1669,81 @@ def _seed_conductor(store, sid, *, prog_id="[ap:PROG01]", seat_number=1, holds_s
         )
 
 
-def test_room_briefs_from_seat_input_compose_ignition_single_and_multi_ignoring_stale_program_brief():
-    """Scenario 1: Bind Briefs come from sessions.seat_input (compose_ignition), ignoring null or stale programs.brief."""
+def test_room_briefs_never_promote_steer_prose_ignition_or_ref_mentions_and_never_sweep_messages():
+    """WO-R1 + WO-R2 (D-902 rev 1 Option A): steer bodies mentioning #prog-brief handles ('superseding [ap:OLD]' /
+    'compare [ap:OLD]'), ignition Brief: clauses, --about refs, and stale programs.brief are NEVER promoted into
+    current_briefs or orientation; Room.messages is never swept; Room-backed tenures report Briefs: not known."""
     import oc_launch
 
-    # 1a · single bind Brief with programs.brief=None
-    store, room = _memory_room()
+    store, real_room = _memory_room()
     try:
-        _seed_program(store, brief=None)
-        body1 = oc_launch.compose_ignition("[ap:PROG01]", False, 1, True, ["[ap:BRIEF1]"])
-        m1 = _seed_message(store, key="init:cc-c1", to="cc-c1", body=body1, passed_to="cc-c1", passed_seq=1)
-        _seed_conductor(store, "cc-c1", seat_number=1, holds_seat=1, seat_input=m1)
-
-        rows = [
-            root({"sessions": []}),
-            node(2, "SKY001", "SkyView", "Core architecture."),
-            node(3, "BRIEF1", "Primary Brief", "Single bind brief body.", tags=["prog-brief"]),
-        ]
-        result = asyncio.run(S.gather_program(
-            "[ap:PROG01]", wf=FakeWF(rows), room=room, current={"text": "", "messages": [], "errors": []},
-        ))
-        assert result["registry"][-1]["briefs_source"] == "room"
-        assert result["registry"][-1]["briefs_known"] is True
-        assert result["registry"][-1]["briefs"] == ["[ap:BRIEF1]"]
-        assert "Single bind brief body." in result["orientation"]
-        assert "Briefs: [ap:BRIEF1]" in result["text"]
-        assert "not known" not in result["text"]
-    finally:
-        store.close()
-
-    # 1b · multi-Brief (including an external Brief outside the program root) with stale programs.brief=[ap:STALE0]
-    store2, room2 = _memory_room()
-    try:
-        _seed_program(store2, brief="[ap:STALE0]")
-        body2 = oc_launch.compose_ignition("[ap:PROG01]", False, 1, False, ["[ap:BRIEF1]", "[ap:EXTBR2]"])
-        m2 = _seed_message(store2, key="init:cc-c2", to="cc-c2", body=body2, passed_to="cc-c2", passed_seq=1)
-        _seed_conductor(store2, "cc-c2", seat_number=1, holds_seat=1, seat_input=m2)
-
-        rows2 = [
-            root({"sessions": []}),
-            node(2, "SKY001", "SkyView", "Core architecture."),
-            node(3, "BRIEF1", "First Brief", "Bind brief one.", tags=["prog-brief"]),
-            node(5, "STALE0", "Stale Program Brief", "Must not enter current briefs.", tags=["prog-brief"]),
-        ]
-        ext_brief = node(4, "EXTBR2", "External Second Brief", "External bind brief two.", parent=999, tags=["prog-brief"])
-        wf2 = FakeWF(rows2, external=[ext_brief])
-        result2 = asyncio.run(S.gather_program(
-            "[ap:PROG01]", wf=wf2, room=room2, current={"text": "", "messages": [], "errors": []},
-        ))
-        assert result2["registry"][-1]["briefs"] == ["[ap:BRIEF1]", "[ap:EXTBR2]"]
-        assert result2["registry"][-1]["briefs_known"] is True
-        assert "Bind brief one." in result2["orientation"]
-        assert "External bind brief two." in result2["orientation"]
-        assert "Must not enter current briefs." not in result2["orientation"]
-        assert "Briefs: [ap:BRIEF1], [ap:EXTBR2]" in result2["text"]
-        assert "not known" not in result2["text"]
-    finally:
-        store2.close()
-
-
-def test_room_briefs_from_later_seat_messages_desk_977_filters_non_briefs_and_rings():
-    """Scenario 2 (Desk-977 [ap:39A54E]): later steers citing #prog-brief (body or waiting --about ref) join current Briefs;
-    non-Brief APs, rings/notices, and untagged prose APs are never promoted or fetched."""
-    import oc_launch
-
-    store, room = _memory_room()
-    try:
-        _seed_program(store, brief="[ap:BRIEF1]")
-        init_body = oc_launch.compose_ignition("[ap:PROG01]", False, 1, True, ["[ap:BRIEF1]"])
+        _seed_program(store, brief="[ap:STALE0]")
+        init_body = oc_launch.compose_ignition("[ap:PROG01]", False, 1, True, ["[ap:BRIEF1]", "[ap:EXTBR2]"])
         m_init = _seed_message(store, key="init:cc-322", to="cc-322", body=init_body, passed_to="cc-322", passed_seq=1,
                                created_at=NOW - 4000)
         _seed_conductor(store, "cc-322", seat_number=322, holds_seat=1, seat_input=m_init)
 
-        # Passed steer naming in-program #prog-brief [ap:BRIEF2] plus non-Brief decision/worker APs & external prose AP
+        # Steer bodies mentioning tagged #prog-brief handles (superseding / comparing) must NEVER promote them.
         _seed_message(
-            store, key="steer:line2", to="program:[ap:PROG01]", passed_to="cc-322", state="passed", kind="steer",
-            body="Start line 2 under [ap:BRIEF2]. See ruling [ap:DEC001], worker [ap:WORK01], and external [ap:UNSEEN].",
-            passed_seq=2, created_at=NOW - 3000,
+            store, key="steer:supersede", to="program:[ap:PROG01]", passed_to="cc-322", state="passed", kind="steer",
+            body="Superseding [ap:OLD] — please compare [ap:OLD] with [ap:BRIEF1], and ignore [ap:UNSEEN].",
+            record="[ap:OLD]", passed_seq=2, created_at=NOW - 3000,
         )
-        # Waiting steer to the active seat with --about ref pointing to an external #prog-brief [ap:EXTBR3]
+        # Waiting steer with --about ref pointing to an external #prog-brief must also NEVER be promoted or fetched.
         _seed_message(
-            store, key="steer:line3", to="program:[ap:PROG01]", state="waiting", kind="steer",
-            body="Line 3 follows.", ref="[ap:EXTBR3]", created_at=NOW - 2000,
+            store, key="steer:waiting-ref", to="program:[ap:PROG01]", state="waiting", kind="steer",
+            body="Compare [ap:OLD] again before closing.", ref="[ap:EXTBR3]", created_at=NOW - 2000,
         )
-        # Ring and notice mentioning another #prog-brief [ap:BRIEF9]: must be excluded by Home 2
-        _seed_message(
-            store, key="ring:r1", to="program:[ap:PROG01]", passed_to="cc-322", state="passed", kind="ring",
-            body="Ring mentioning [ap:BRIEF9]", passed_seq=3, created_at=NOW - 1500,
-        )
-        _seed_message(
-            store, key="notice:n1", to="program:[ap:PROG01]", passed_to="cc-322", state="passed", kind="notice",
-            body="Notice mentioning [ap:BRIEF9]", passed_seq=4, created_at=NOW - 1400,
-        )
+
+        class _NoMessagesRoom:
+            def messages(self, *a, **kw):
+                raise AssertionError("WO-R2: oc_view_story must not sweep Room.messages for Brief discovery")
+
+            def __getattr__(self, name):
+                return getattr(real_room, name)
 
         rows = [
             root({"sessions": []}),
-            node(2, "SKY001", "SkyView", "Architecture rule."),
-            node(3, "BRIEF1", "Line 1 Brief", "Line 1 scope.", tags=["prog-brief"]),
-            node(4, "BRIEF2", "Line 2 Brief", "Line 2 scope (Desk-977).", tags=["prog-brief"]),
-            node(5, "BRIEF9", "Ring-Only Brief", "Should not be promoted from ring/notice.", tags=["prog-brief"]),
-            node(6, "DEC001", "Decision One", "Not a brief.", tags=["prog-decision"]),
-            node(7, "WORK01", "Worker Socket", "Prompt.\n\n## Result\nDone.", tags=["prog-result"]),
+            node(2, "SKY001", "SkyView", "Core architecture."),
+            node(3, "OLD", "Superseded Old Brief", "Old superseded brief body.", tags=["prog-brief"]),
+            node(4, "BRIEF1", "Primary Brief", "Primary brief body.", tags=["prog-brief"]),
+            node(5, "STALE0", "Stale Program Brief", "Stale program brief body.", tags=["prog-brief"]),
         ]
-        ext_brief = node(8, "EXTBR3", "Line 3 External Brief", "Line 3 external scope.", parent=999, tags=["prog-brief"])
-        unseen_ext = node(9, "UNSEEN", "Unrelated External", "Never fetched from steer prose.", parent=999)
-        wf = FakeWF(rows, external=[ext_brief, unseen_ext])
+        ext_brief2 = node(6, "EXTBR2", "External Ignition Brief", "External ignition body.", parent=999, tags=["prog-brief"])
+        ext_brief3 = node(7, "EXTBR3", "External Ref Brief", "External ref body.", parent=999, tags=["prog-brief"])
+        unseen_ext = node(8, "UNSEEN", "Unrelated External", "Never fetched.", parent=999)
+        wf = FakeWF(rows, external=[ext_brief2, ext_brief3, unseen_ext])
 
         result = asyncio.run(S.gather_program(
-            "[ap:PROG01]", wf=wf, room=room, current={"text": "", "messages": [], "errors": []},
+            "[ap:PROG01]", wf=wf, room=_NoMessagesRoom(), current={"text": "", "messages": [], "errors": []},
         ))
-        assert result["registry"][-1]["briefs"] == ["[ap:BRIEF1]", "[ap:BRIEF2]", "[ap:EXTBR3]"]
-        assert result["registry"][-1]["briefs_known"] is True
-        orient_briefs = [item["handle"] for item in result["items"] if item["section"] == "orientation" and item["class"] == "brief"]
-        assert orient_briefs == ["[ap:BRIEF1]", "[ap:BRIEF2]", "[ap:EXTBR3]"]
-        for expected in ("Line 1 scope.", "Line 2 scope (Desk-977).", "Line 3 external scope."):
-            assert expected in result["orientation"]
-        assert "Not a brief." not in result["orientation"]
-        assert "Should not be promoted from ring/notice." not in result["orientation"]
-        assert not any(
-            params.get("node_handle") == "[ap:UNSEEN]" or params.get("root_handle") == "[ap:UNSEEN]"
-            for _, _, params in wf.calls
-        )
+
+        assert result["registry"][-1]["briefs_source"] == "room"
+        assert result["registry"][-1]["briefs"] == []
+        assert result["registry"][-1]["briefs_known"] is False
+        assert not [item for item in result["items"] if item["section"] == "orientation" and item["class"] == "brief"]
+        for forbidden in ("Old superseded brief body.", "Primary brief body.", "Stale program brief body.",
+                          "External ignition body.", "External ref body."):
+            assert forbidden not in result["orientation"]
+        assert "Conductor -322 · cc-322 · report: none · Briefs: not known" in result["text"]
+        assert "Current Briefs: not known" in result["orientation"]
+        assert any("Current Briefs: not known" in q for q in result["qualifications"])
+        for handle in ("[ap:EXTBR2]", "[ap:EXTBR3]", "[ap:UNSEEN]"):
+            assert not any(
+                params.get("node_handle") == handle or params.get("root_handle") == handle
+                for _, _, params in wf.calls
+            )
     finally:
         store.close()
 
 
-def test_room_briefs_handoff_succession_moves_prior_brief_to_history_ignoring_stale_program_brief():
-    """Scenario 3: Handoff succession moves -001's [ap:OLD001] to history and keeps only -002's [ap:NEW002] current."""
+def test_room_briefs_multi_tenure_handoff_reports_not_known_honestly_without_prose_promotion():
+    """WO-R1 (D-902 rev 1 Option A): multi-tenure handoff keeps every Room tenure row in order with honest
+    Briefs: not known and never promotes Brief handles mentioned in handoff M1 prose."""
     import oc_launch
 
     store, room = _memory_room()
     try:
-        # Stale programs.brief still points to [ap:OLD001]
         _seed_program(store, brief="[ap:OLD001]")
 
         m1_body = oc_launch.compose_ignition("[ap:PROG01]", False, 1, True, ["[ap:OLD001]"])
@@ -1809,8 +1752,7 @@ def test_room_briefs_handoff_succession_moves_prior_brief_to_history_ignoring_st
         _seed_conductor(store, "cc-001", seat_number=1, holds_seat=0, seat_input=m1, close_requested_at=float(NOW - 2000))
 
         m2_body = (
-            "You are Conductor -002 of [ap:PROG01]. Your program keeps your continuation in its own record.\n"
-            "Continue work under the new brief [ap:NEW002]."
+            "You are Conductor -002 of [ap:PROG01]. Historical context: compare [ap:OLD001] with [ap:NEW002]."
         )
         m2 = _seed_message(store, key="handoff:cc-002", to="cc-002", sender="cc-001", body=m2_body,
                            passed_to="cc-002", passed_seq=1, created_at=NOW - 1900)
@@ -1826,17 +1768,13 @@ def test_room_briefs_handoff_succession_moves_prior_brief_to_history_ignoring_st
             "[ap:PROG01]", wf=FakeWF(rows), room=room, current={"text": "", "messages": [], "errors": []},
         ))
         assert [entry["number"] for entry in result["registry"]] == [1, 2]
-        assert result["registry"][0]["briefs"] == ["[ap:OLD001]"]
-        assert result["registry"][1]["briefs"] == ["[ap:NEW002]"]
-        assert "Active wave 2 brief." in result["orientation"]
+        assert result["registry"][0]["briefs"] == [] and result["registry"][0]["briefs_known"] is False
+        assert result["registry"][1]["briefs"] == [] and result["registry"][1]["briefs_known"] is False
         assert "Superseded wave 1 brief." not in result["orientation"]
-        old_item = next(item for item in result["items"] if item["handle"] == "[ap:OLD001]")
-        new_item = next(item for item in result["items"] if item["handle"] == "[ap:NEW002]")
-        assert new_item["section"] == "orientation" and new_item["attribution"] == "current Brief"
-        assert old_item["section"] == "history" and old_item["conductor"] == 1
-        assert old_item["attribution"] == "historical Brief, not current instructions"
-        assert "Conductor -001 · cc-001 · report: none · Briefs: [ap:OLD001]" in result["text"]
-        assert "Conductor -002 · cc-002 · report: none · Briefs: [ap:NEW002]" in result["text"]
+        assert "Active wave 2 brief." not in result["orientation"]
+        assert "Conductor -001 · cc-001 · report: none · Briefs: not known" in result["text"]
+        assert "Conductor -002 · cc-002 · report: none · Briefs: not known" in result["text"]
+        assert "Current Briefs: not known" in result["orientation"]
     finally:
         store.close()
 
@@ -1885,6 +1823,7 @@ def test_room_backfilled_state_preserves_separate_session_facts(tmp_path, stoppe
         assert len(result["registry"]) == 1
         entry = result["registry"][0]
         assert entry["sessionId"] == "cc-history"
+        assert entry["briefs"] == [] and entry["briefs_known"] is False
         assert entry["state"] == (
             f"holds seat: no · {expected_stop} · close requested at: {close_requested_at}"
         )
@@ -1893,12 +1832,12 @@ def test_room_backfilled_state_preserves_separate_session_facts(tmp_path, stoppe
         store.close()
 
 
-def test_room_briefs_honest_not_known_when_neither_home_answers_and_quiet_on_quick_program():
-    """Scenario 4: Full program with neither seat_input nor seat messages naming a Brief discloses honest `not known`
-    (never guessing from ConductorState, unsent #prog-brief nodes, or stale programs.brief); quick programs do not."""
+def test_room_briefs_honest_not_known_on_full_program_and_quiet_on_quick_program():
+    """Full Room-backed programs disclose honest `not known` (never guessing from ConductorState, #prog-brief nodes,
+    or stale programs.brief); quick programs keep their assignment in orientation with no false Brief `not known`."""
     import oc_launch
 
-    # 4a · full program, seat_input=None, zero Brief messages, with tempting ConductorState + unsent #prog-brief + stale programs.brief
+    # 4a · full program, seat_input=None, with tempting ConductorState + unsent #prog-brief + stale programs.brief
     store, room = _memory_room()
     try:
         _seed_program(store, kind="full", skyview=None, brief="[ap:STALE9]")
@@ -1921,27 +1860,7 @@ def test_room_briefs_honest_not_known_when_neither_home_answers_and_quiet_on_qui
     finally:
         store.close()
 
-    # 4b · full program, non-null seat_input notice with no Brief and zero Brief messages
-    store_b, room_b = _memory_room()
-    try:
-        _seed_program(store_b, kind="full", skyview=None, brief=None)
-        m_notice = _seed_message(
-            store_b, key="bind:program:[ap:PROG01]:1", to="cc-bind",
-            body="You hold program:[ap:PROG01] as Conductor -001 from now; messages to the seat reach you after this one.",
-            passed_to="cc-bind", passed_seq=1,
-        )
-        _seed_conductor(store_b, "cc-bind", seat_number=1, holds_seat=1, seat_input=m_notice)
-        result_b = asyncio.run(S.gather_program(
-            "[ap:PROG01]", wf=FakeWF([root({"sessions": []})]), room=room_b,
-            current={"text": "", "messages": [], "errors": []},
-        ))
-        assert result_b["registry"][-1]["briefs_known"] is False
-        assert "Briefs: not known" in result_b["text"]
-        assert "Current Briefs: not known" in result_b["orientation"]
-    finally:
-        store_b.close()
-
-    # 4c · quick program: assignment is orientation; never emit a false full-program Brief `not known` notice
+    # 4b · quick program: assignment is orientation; never emit a false full-program Brief `not known` notice
     store_q, room_q = _memory_room()
     try:
         _seed_program(store_q, kind="quick", skyview=None, brief=None)
@@ -1962,20 +1881,14 @@ def test_room_briefs_honest_not_known_when_neither_home_answers_and_quiet_on_qui
         store_q.close()
 
 
-@pytest.mark.parametrize("failing_method", ["session", "message", "messages", "seat_latest_number"])
+@pytest.mark.parametrize("failing_method", ["program", "seat", "seat_latest_number", "seat_by_number"])
 def test_room_briefs_propagates_room_errors_loudly(failing_method):
-    """Scenario 5: Failing Room.session / Room.message / Room.messages raises loudly (never swallowed into `not known`)."""
-    import oc_launch
-
+    """Failing Room.program / Room.seat / Room.seat_latest_number / Room.seat_by_number raises loudly."""
     store, real_room = _memory_room()
     try:
         _seed_program(store, kind="full")
-        m1 = _seed_message(
-            store, key="init:cc-err", to="cc-err",
-            body=oc_launch.compose_ignition("[ap:PROG01]", False, 1, True, ["[ap:BRIEF1]"]),
-            passed_to="cc-err", passed_seq=1,
-        )
-        _seed_conductor(store, "cc-err", seat_number=1, holds_seat=1, seat_input=m1)
+        # Historical holder (holds_seat=0, close_requested_at set, no report) exercises Room.seat_by_number backfill too.
+        _seed_conductor(store, "cc-err", seat_number=1, holds_seat=0, seat_input=None, close_requested_at=float(NOW - 1000))
 
         class _FailingRoom:
             def __getattr__(self, name):
