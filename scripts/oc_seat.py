@@ -862,6 +862,7 @@ def _start_engine_session(
     override_context: bool = False,
     cwd: str | None = None,
     system_prompt: str | None = None,
+    require_seat: str | None = None,
 ) -> str:
     """Execute Tx 1 session birth on the resolved engine and return the new session id."""
     start_args: dict[str, Any] = {
@@ -981,6 +982,7 @@ def _start_engine_session(
                     tx,
                     core_row=core_row,
                     caller_check={"caller": caller_id, "env": env} if caller_id is not None else None,
+                    require_seat=require_seat,
                     start_args=start_args,
                     native_source=fork_base,
                     start_key=start_key,
@@ -1180,6 +1182,7 @@ def dispatch_two_tx(
     now: float | None = None,
     cwd: str | None = None,
     system_prompt: str | None = None,
+    require_seat: str | None = None,
 ) -> dict[str, Any]:
     """Two-transaction dispatch: check M1 key → Tx 1 session row → Tx 2 M1 + ring + X8 fillers → optional watch."""
     from engine.state import _write_modules_for, close_write_modules, seat_write_modules
@@ -1459,6 +1462,7 @@ def dispatch_two_tx(
         override_context=override_context,
         cwd=cwd,
         system_prompt=system_prompt,
+        require_seat=require_seat,
     )
 
     # Tx 2: insert M1 (or seat case 2 with M1 for standing_role) + dispatcher I-10 ring + registered X8 hooks.
