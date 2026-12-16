@@ -158,8 +158,9 @@ def test_only_desk_seat_configured_on_neon_in_memory_json():
     }
     assert raw["seats"]["company_helper_agent"] == "quick-sol61-medium"
     assert raw["desk_reports"]["writer"] == "quick-sol61-xhigh"
-    assert raw["claims_run_retention_days"] is None
-    assert raw["note_record_retention_days"] is None
+    # Joined Wave 42 seam: keep BOTH S5YJ21 seats.desk (above) AND HFYBEN DR-20261216-143 180/180 retention.
+    assert raw["claims_run_retention_days"] == 180
+    assert raw["note_record_retention_days"] == 180
 
 
 @pytest.mark.parametrize("model", ["openai/gpt-6.1-sol", "openai/o4"])
