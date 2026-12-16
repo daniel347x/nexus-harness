@@ -285,6 +285,7 @@ def test_app_pairings_schema_module_cutover_and_ownership_rows(tmp_path: Path) -
             "chatgpt_switch",
             "effort",
             "resume",
+            "note_writer",
         ],
     }
     units_by_name = {u["unit"]: u for u in raw["units"]}

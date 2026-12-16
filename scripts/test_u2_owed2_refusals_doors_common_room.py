@@ -142,7 +142,7 @@ def test_c1_field_ownership_toml_usage_db_and_refusals_rows_and_no_manager_app()
     assert actors_by_id["app:oc-manager-app"]["acts"] == [
         "own_failure", "mail", "close", "seal", "reopen", "pause", "pairing",
         "new_manager", "interrupt", "account_default", "account_switch",
-        "login_renewal", "chatgpt_switch", "effort", "resume",
+        "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer",
     ]
     for aid, unit_name in (
         ("job:usage-db-sample", "usage-db-sample.service"),

@@ -125,12 +125,12 @@ def _open_full_engine(tmp_path: Path, name: str = 'engine.sqlite3') -> EngineSto
     return store
 
 
-def _write_ownership_with_note_writer(tmp_path: Path) -> Path:
+def _write_ownership_without_note_writer(tmp_path: Path) -> Path:
     src = identity.DEFAULT_OWNERSHIP_CONFIG.read_text(encoding='utf-8')
-    needle = '"mail", "close"'
+    needle = ', "note_writer"'
     assert needle in src
-    dst = tmp_path / 'field_ownership.toml'
-    dst.write_text(src.replace(needle, '"mail", "note_writer", "close"', 1), encoding='utf-8')
+    dst = tmp_path / 'field_ownership_no_note_writer.toml'
+    dst.write_text(src.replace(needle, '', 1), encoding='utf-8')
     return dst
 
 
@@ -608,8 +608,6 @@ def test_admitted_start_e2e_reaches_dispatch_two_tx_and_h6_host_launch_with_outp
     """Real note_writer.write -> admitted_start -> oc_seat.dispatch_two_tx -> H6 Host.launch on private store."""
     _stage_oc_config(tmp_path, monkeypatch)
     monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
-    ownership = _write_ownership_with_note_writer(tmp_path)
-    monkeypatch.setattr(identity, 'DEFAULT_OWNERSHIP_CONFIG', ownership)
     monkeypatch.setattr(identity, 'attested_unit', lambda environ=None: ('app', 'oc-manager-app'))
 
     eng = _open_full_engine(tmp_path)
@@ -731,8 +729,6 @@ def test_admitted_start_e2e_unconfirmed_model_stays_none_and_account_is_row_logi
     """When get_settings omits applied.model, reply['model'] stays None (not known), never guessed or defaulted."""
     _stage_oc_config(tmp_path, monkeypatch)
     monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
-    ownership = _write_ownership_with_note_writer(tmp_path)
-    monkeypatch.setattr(identity, 'DEFAULT_OWNERSHIP_CONFIG', ownership)
     monkeypatch.setattr(identity, 'attested_unit', lambda environ=None: ('app', 'oc-manager-app'))
 
     eng = _open_full_engine(tmp_path)
@@ -811,8 +807,6 @@ def test_admitted_start_e2e_maps_h6_errors_by_name_and_closes_session_row(
     """Every H6 post-start failure maps by exact code into WriterError and leaves the row drained & closed."""
     _stage_oc_config(tmp_path, monkeypatch)
     monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
-    ownership = _write_ownership_with_note_writer(tmp_path)
-    monkeypatch.setattr(identity, 'DEFAULT_OWNERSHIP_CONFIG', ownership)
     monkeypatch.setattr(identity, 'attested_unit', lambda environ=None: ('app', 'oc-manager-app'))
 
     eng = _open_full_engine(tmp_path, name=f'err_{case}.sqlite3')
@@ -878,21 +872,21 @@ def test_admitted_start_maps_host_exiting_unassisted_gates_and_transport_errors_
     cwd.mkdir()
 
     try:
-        # 1. Production config/field_ownership.toml lacks 'note_writer' (K1 expected-red) -> 403 act_not_listed.
+        # 1. Ownership TOML lacking 'note_writer' -> 403 act_not_listed with 0 host calls.
         conn_prod = _SocketpairHostConnection(h, bridge_preflight=dict(REAL_PREFLIGHT))
-        with pytest.raises(note_writer.WriterError) as exc_act:
-            note_writer.admitted_start(
-                system='SYS', user='USR', model=CLAUDE_46, effort='high',
-                operation_id='op-no-act', door='paired:dan-iphone',
-                store=eng, room=room, host=conn_prod, env={}, cwd=str(cwd),
-                catalog=oc_seat.load_provider_catalog(),
-            )
+        with monkeypatch.context() as mp:
+            mp.setattr(identity, 'DEFAULT_OWNERSHIP_CONFIG', _write_ownership_without_note_writer(tmp_path))
+            with pytest.raises(note_writer.WriterError) as exc_act:
+                note_writer.admitted_start(
+                    system='SYS', user='USR', model=CLAUDE_46, effort='high',
+                    operation_id='op-no-act', door='paired:dan-iphone',
+                    store=eng, room=room, host=conn_prod, env={}, cwd=str(cwd),
+                    catalog=oc_seat.load_provider_catalog(),
+                )
         assert (exc_act.value.code, exc_act.value.status, exc_act.value.detail_code) == (403, 'auth', 'act_not_listed')
         assert conn_prod.calls == []
 
-        # Enable 'note_writer' in private tmp_path ownership copy for remaining cases.
-        ownership = _write_ownership_with_note_writer(tmp_path)
-        monkeypatch.setattr(identity, 'DEFAULT_OWNERSHIP_CONFIG', ownership)
+        # Remaining cases run directly against production config/field_ownership.toml (which lists 'note_writer').
 
         # 2. Loopback door refused -> 403 dan_door_required with 0 host calls.
         with pytest.raises(note_writer.WriterError) as exc_door:
@@ -1002,8 +996,6 @@ def test_admitted_start_e2e_gone_cancellation_before_and_after_call(
     """Pre-start gone starts zero sessions; post-start gone returns 499 while leaving the row drained and closed."""
     _stage_oc_config(tmp_path, monkeypatch)
     monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
-    ownership = _write_ownership_with_note_writer(tmp_path)
-    monkeypatch.setattr(identity, 'DEFAULT_OWNERSHIP_CONFIG', ownership)
     monkeypatch.setattr(identity, 'attested_unit', lambda environ=None: ('app', 'oc-manager-app'))
 
     eng = _open_full_engine(tmp_path)

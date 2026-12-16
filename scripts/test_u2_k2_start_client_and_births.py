@@ -1173,13 +1173,13 @@ def test_real_private_store_births_all_three_engines_protections_and_cq1_seam(tm
 # ------------------------------------------------------------------ 7. K2e sealed one-shot writer passthrough
 
 
-def _write_ownership_with_note_writer(tmp_path: Path) -> Path:
-    """Create a private tmp_path copy of config/field_ownership.toml adding 'note_writer' to app:oc-manager-app."""
+def _write_ownership_without_note_writer(tmp_path: Path) -> Path:
+    """Create a private tmp_path copy of config/field_ownership.toml removing 'note_writer' from app:oc-manager-app."""
     src = identity.DEFAULT_OWNERSHIP_CONFIG.read_text(encoding="utf-8")
-    needle = '"mail", "close"'
+    needle = ', "note_writer"'
     assert needle in src
-    dst = tmp_path / "field_ownership.toml"
-    dst.write_text(src.replace(needle, '"mail", "note_writer", "close"', 1), encoding="utf-8")
+    dst = tmp_path / "field_ownership_no_note_writer.toml"
+    dst.write_text(src.replace(needle, "", 1), encoding="utf-8")
     return dst
 
 
@@ -1315,8 +1315,6 @@ def test_k2e_sealed_writer_forwards_launch_args_skips_m1_and_closes_app_attested
         run_dir.mkdir()
         cwd.mkdir()
 
-        ownership = _write_ownership_with_note_writer(tmp_path)
-        monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", ownership)
         monkeypatch.setattr(identity, "attested_unit", lambda environ=None: ("app", "oc-manager-app"))
 
         host = _SealedWriterHost(store, config_path=cfg, run_dir=run_dir, cwd=cwd, mode="ok")
@@ -1436,37 +1434,37 @@ def test_k2e_sealed_writer_closes_row_on_host_error_and_enforces_attestation_and
 
         monkeypatch.setattr(identity, "attested_unit", lambda environ=None: ("app", "oc-manager-app"))
 
-        # (a) Production field_ownership.toml lacks 'note_writer' until K1 adds it -> refuses act_not_listed with 0 host calls.
+        # (a) Ownership TOML lacking 'note_writer' -> refuses act_not_listed with 0 host calls.
         host_ok = _SealedWriterHost(store, config_path=cfg, run_dir=run_dir, cwd=cwd, mode="ok")
-        with pytest.raises(oc_backend.SeatError) as exc_act:
-            oc_seat.dispatch_two_tx(
-                store=store,
-                room=room,
-                engine="claude",
-                role="worker",
-                program=None,
-                socket=None,
-                body="note",
-                system_prompt="sys",
-                model="anthropic/claude-opus-5-5",
-                requested_model="anthropic/claude-opus-5-5",
-                variant="high",
-                close_on_done=1,
-                m1_key="app:note-writer:no-act",
-                attested_app_start=True,
-                app_act="note_writer",
-                door="paired:dan-iphone",
-                sealed_writer=True,
-                env={},
-                catalog=oc_seat.load_provider_catalog(),
-                host=host_ok,
-            )
+        with monkeypatch.context() as mp:
+            mp.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", _write_ownership_without_note_writer(tmp_path))
+            with pytest.raises(oc_backend.SeatError) as exc_act:
+                oc_seat.dispatch_two_tx(
+                    store=store,
+                    room=room,
+                    engine="claude",
+                    role="worker",
+                    program=None,
+                    socket=None,
+                    body="note",
+                    system_prompt="sys",
+                    model="anthropic/claude-opus-5-5",
+                    requested_model="anthropic/claude-opus-5-5",
+                    variant="high",
+                    close_on_done=1,
+                    m1_key="app:note-writer:no-act",
+                    attested_app_start=True,
+                    app_act="note_writer",
+                    door="paired:dan-iphone",
+                    sealed_writer=True,
+                    env={},
+                    catalog=oc_seat.load_provider_catalog(),
+                    host=host_ok,
+                )
         assert exc_act.value.code == "act_not_listed"
         assert host_ok.calls == []
 
-        # Enable 'note_writer' in private tmp_path ownership copy for remaining cases.
-        ownership = _write_ownership_with_note_writer(tmp_path)
-        monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", ownership)
+        # Remaining cases run directly against production config/field_ownership.toml (which lists 'note_writer').
 
         # (b) Dan door required (loopback / None refused with 0 host calls).
         for bad_door in ("loopback", None):

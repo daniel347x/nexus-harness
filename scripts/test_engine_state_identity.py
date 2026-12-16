@@ -85,7 +85,7 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
     #    + Unit 7 chunk 2's oc-archive-daily archive_target act + G1's archive_program act
     #    + Unit 8 O1's oc-standing-recover & oc-check-in
     #    + Unit 4 M3's oc-seat-cutoff, oc-access-heal, oc-workflowy-tab & oc-windows-watch
-    #    + C0's app:oc-manager-app (15 acts per locked 06-s6:126)
+    #    + C0's app:oc-manager-app (16 acts per locked 06-s6:126 + [ap:KI4V4A] note_writer)
     #    + Unit 3 H4's job:oc-opencode-restart
     #    + Unit 8 O7's 6 wsl-backup-{15m,1h,6h,daily,library,weekly} jobs (backup_deadline act)
     #    + K1's 4 Unit 9 system jobs (oc-census, oc-export, oc-vitals, oc-wfsize).
@@ -125,7 +125,7 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
             [
                 "own_failure", "mail", "close", "seal", "reopen", "pause", "pairing",
                 "new_manager", "interrupt", "account_default", "account_switch",
-                "login_renewal", "chatgpt_switch", "effort", "resume",
+                "login_renewal", "chatgpt_switch", "effort", "resume", "note_writer",
             ],
         ),
         "oc-opencode-restart": ("job", ["own_failure", "notice", "opencode_restart"]),

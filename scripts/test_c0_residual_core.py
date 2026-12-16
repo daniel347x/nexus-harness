@@ -928,7 +928,7 @@ def test_field_ownership_c0_registrations_and_halt_class() -> None:
     actors = {a["id"]: a for a in raw["non_session_actors"]}
     units = {u["unit"]: u for u in raw["units"]}
 
-    # app:oc-manager-app registered with all 15 acts incl. 'resume' per locked 06-s6:126.
+    # app:oc-manager-app registered with all 16 acts incl. 'resume' per locked 06-s6:126 + 'note_writer' per [ap:KI4V4A].
     assert actors["app:oc-manager-app"] == {
         "id": "app:oc-manager-app",
         "kind": "app",
@@ -949,6 +949,7 @@ def test_field_ownership_c0_registrations_and_halt_class() -> None:
             "chatgpt_switch",
             "effort",
             "resume",
+            "note_writer",
         ],
     }
     assert units["oc-manager-app.service"] == {
