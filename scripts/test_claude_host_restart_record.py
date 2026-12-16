@@ -315,7 +315,7 @@ def test_phase_transitions_in_order(tmp_path: Path) -> None:
 
 def test_ready_epipe_keeps_serving(tmp_path: Path) -> None:
     """When the driver closes its ready-pipe read end before Host.serve binds, EPIPE is logged and Host keeps serving."""
-    eng = EngineStore.open(tmp_path / "engine.sqlite3")
+    eng = EngineStore.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(eng)
     sock = tmp_path / "epipe.sock"
     r_fd, w_fd = os.pipe()
@@ -860,7 +860,7 @@ def test_oc_claude_restart_close_covered_standalone_flags_and_missing_identity_r
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """--close-covered rejects restart/read-only combinations and surfaces real cmd_close no_identity refusals loudly."""
-    eng = EngineStore.open(tmp_path / "engine.sqlite3")
+    eng = EngineStore.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(eng)
     room = Room.over(eng)
     try:

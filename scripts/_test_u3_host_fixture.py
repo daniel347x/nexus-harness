@@ -65,7 +65,7 @@ def open_union_engine_store(
     open_neon_gate: bool = True,
 ) -> EngineStore:
     """Open a private memory or tmp_path EngineStore with all union schemas ensured."""
-    store = EngineStore.memory() if path is None else EngineStore.open(path)
+    store = EngineStore.memory() if path is None else EngineStore.open(path, create=True)
     return ensure_union_schemas(store, open_neon_gate=open_neon_gate)
 
 

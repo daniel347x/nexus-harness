@@ -633,7 +633,7 @@ def test_c4_oc_room_main_clean_ast_and_surviving_verbs(tmp_path: Path, capsys: p
     from engine.relay import schema as relay_schema
 
     db_path = tmp_path / "room_c4.sqlite3"
-    with Store.open(db_path) as store:
+    with Store.open(db_path, create=True) as store:
         ensure_state(store)
         relay_schema.ensure(store)
         prog_reports.ensure(store)

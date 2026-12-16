@@ -29,7 +29,7 @@ from engine.store import Store as EngineStore
 
 
 def _open_engine(tmp_path: Path) -> EngineStore:
-    store = EngineStore.open(tmp_path / "engine.sqlite3")
+    store = EngineStore.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     from engine.neon_gate import schema as neon_gate_schema
     neon_gate_schema.ensure(store)
