@@ -208,6 +208,12 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
         "CREATE INDEX IF NOT EXISTS idx_sessions_open_started_at ON sessions(started_at) WHERE close_requested_at IS NULL",
         "CREATE INDEX IF NOT EXISTS idx_sessions_close_requested_at ON sessions(close_requested_at, started_at) WHERE close_requested_at IS NOT NULL",
     ),
+    # Step 6 (C0 · M1 D4-12 window read [ap:L2POPW] + O2 Sub-sessions 15-s15:56 / [ap:MZAGJ0]; ruling [ap:3GYWJF]):
+    # 2 additive partial indexes over already-locked core columns (zero new tables/columns).
+    (
+        'CREATE INDEX IF NOT EXISTS idx_messages_to_wake_id ON messages("to", wake, id) WHERE wake IS NOT NULL',
+        "CREATE INDEX IF NOT EXISTS idx_sessions_parent_id ON sessions(parent, id) WHERE parent IS NOT NULL",
+    ),
 )
 
 
@@ -215,7 +221,7 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Applies 5-step STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (5) atomically inside one state transaction.,
+#   comment=Applies 6-step STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (6) atomically inside one state transaction.,
 # ]
 def ensure(store: Store) -> int:
     """Install the core `state` schema and raise its writer/reader floors to `len(STATE_SCHEMA)`."""

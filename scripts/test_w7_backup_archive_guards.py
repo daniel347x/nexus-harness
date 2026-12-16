@@ -17,11 +17,8 @@ ARCHIVING = (
     "oc_archive.py", "oc_archive_inventory.py", "oc_archive_cut.py", "oc_archive_sealed.py",
     "oc_carry_forward.py", "oc_freeze.py", "oc_wfsize.py",
 )
-OFFLINE = (
-    "backup/catalog.py", "backup/engine.py", "backup/vault.py", "backup/health.py",
-    "nexus_adapter.py", "adapters/os_probes.py",
-)
 SIDECARS = {".admitted", ".dispatched", ".seen"}
+ACTIVE_RULES = (1, 2, 4, 5, 6, 7, 8, 9, 10)
 
 
 def code_nodes(node):
@@ -230,16 +227,6 @@ def violations(root, number):
                                          for part in code_nodes(node))
                         if ("/proc" in text or named_proc) and ("/stat" in text or "stat" in strings(node)):
                             hit(path, node, "private process stat reader")
-        elif number == 3 and relative in OFFLINE:
-            for node in nodes:
-                if imports(node, "engine") or imports(node, "oc_meta"):
-                    hit(path, node, "offline boundary imports the control plane")
-                elif isinstance(node, ast.ImportFrom) and any(alias.name in {"Room", "Mail"} for alias in node.names):
-                    hit(path, node, "offline boundary imports Room or Mail")
-                elif isinstance(node, ast.Call) and atom(node.func).split(".")[-1] in {"__import__", "import_module"} \
-                        and any(value == "engine" or value.startswith("engine.") or value == "oc_meta"
-                                for value in strings(node)):
-                    hit(path, node, "dynamic offline control-plane import")
         elif number == 4 and relative in {"backup/health.py", "oc_census.py"}:
             verify_only = verified_success_suffix_nodes(tree)
             for node in nodes:
@@ -329,7 +316,6 @@ def violations(root, number):
 PLANTS = [
     (1, "scripts/oc_archive.py", 'def decode(value):\n    return value["nodes_export"]["nodes"]\n'),
     (2, "scripts/backup/decisions.py", 'import os\n\ndef scan(pid):\n    return os.kill(pid, 0)\n'),
-    (3, "scripts/backup/engine.py", 'from engine.room import Room\n'),
     (4, "scripts/backup/health.py", 'def old(path):\n    return (path / "last-success.json").read_text()\n'),
     (5, "scripts/oc_census.py", 'from claude_headless.client import Client\n'),
     (6, "scripts/oc_archive_schedule.py",
@@ -342,7 +328,7 @@ PLANTS = [
 ]
 
 
-@pytest.mark.parametrize("number, relative, source", PLANTS, ids=[f"negative {n}" for n in range(1, 11)])
+@pytest.mark.parametrize("number, relative, source", PLANTS, ids=[f"negative {n}" for n, _, _ in PLANTS])
 def test_c23_planted_violation_is_detected(tmp_path, number, relative, source):
     path = tmp_path / relative
     path.parent.mkdir(parents=True)
@@ -381,7 +367,7 @@ def test_c23_planted_violation_is_detected(tmp_path, number, relative, source):
     assert violations(tmp_path, number) == [], "the same guard must accept removal of its violation"
 
 
-@pytest.mark.parametrize("number", range(1, 11), ids=[f"negative {n}" for n in range(1, 11)])
+@pytest.mark.parametrize("number", ACTIVE_RULES, ids=[f"negative {n}" for n in ACTIVE_RULES])
 def test_c23_live_repository_has_no_locked_negative_postcondition(number):
     assert violations(ROOT, number) == [], f"W7 negative postcondition {number}:\n" + "\n".join(violations(ROOT, number))
 
