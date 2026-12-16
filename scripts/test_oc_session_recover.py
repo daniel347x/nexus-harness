@@ -324,9 +324,18 @@ def test_never_resumes_manager_closed_or_sealed(tmp_path: Path, monkeypatch: pyt
         ]
         assert results == [{"session": "cc-mgr", "generation": 1, "status": "refused", "code": "auto_resume_not_enabled"}]
         assert eng.read("SELECT generation FROM sessions WHERE id = 'cc-mgr'")[0]["generation"] == 1
-        # Confirm oc_session_recover.py itself contains ZERO manager role filter!
-        src = (Path(__file__).resolve().parent / "oc_session_recover.py").read_text(encoding="utf-8")
-        assert '"manager"' not in src and "'manager'" not in src
+        # Confirm oc_session_recover.py recovery pass contains ZERO manager role filter
+        # (X-12 installer helpers read systemd registry key row["manager"], never session role).
+        import inspect
+
+        for fn in (
+            oc_session_recover.run_once,
+            oc_session_recover._check_process_state,
+            oc_session_recover._send_resume_rpc,
+        ):
+            fn_src = inspect.getsource(fn)
+            assert '"manager"' not in fn_src and "'manager'" not in fn_src
+            assert '"role"' not in fn_src and "'role'" not in fn_src
     finally:
         eng.close()
 
@@ -446,6 +455,135 @@ def test_install_renders_system_units_with_injected_runner(tmp_path: Path) -> No
     assert "Environment=HOME=/home/testuser" in rendered_svc
     assert "Environment=PATH=/home/testuser/.local/bin:" in rendered_svc
     assert "@USER@" not in rendered_svc and "@HOME@" not in rendered_svc and "@PATH@" not in rendered_svc and "@OC_SH@" not in rendered_svc
+
+
+def test_install_x12_registry_driven_manager_and_fail_closed_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """X-12: install derives system/user manager solely from ONE unit registry and refuses fail-closed before running."""
+    # 1. Default config/field_ownership.toml declares system -> /etc/systemd/system + sudo -n systemctl.
+    default_cmds = oc_session_recover.install_commands()
+    assert default_cmds[0] == ["sudo", "-n", "tee", "/etc/systemd/system/oc-session-recover.service"]
+    assert default_cmds[-2:] == [
+        ["sudo", "-n", "systemctl", "daemon-reload"],
+        ["sudo", "-n", "systemctl", "enable", "--now", "oc-session-recover.timer"],
+    ]
+
+    # 2. Synthetic user-manager registry routes default unit_dir to ~/.config/systemd/user with zero sudo -n.
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    user_reg = tmp_path / "user-registry.toml"
+    user_reg.write_text(
+        '[[units]]\n'
+        'unit = "oc-session-recover.service"\n'
+        'owner_unit = "unit3"\n'
+        'manager = "user"\n'
+        'class = "timer_job"\n'
+        'timer = "oc-session-recover.timer"\n'
+        'halt_class = "pause"\n',
+        encoding="utf-8",
+    )
+    expected_user_dir = fake_home / ".config" / "systemd" / "user"
+    calls: list[list[str]] = []
+    written: dict[str, str] = {}
+
+    def fake_runner(cmd: list[str], *, input: str | None = None, capture_output: bool = True, text: bool = True):
+        calls.append(list(cmd))
+        if len(cmd) >= 2 and cmd[-2] == "tee":
+            assert isinstance(input, str) and input
+            written[Path(cmd[-1]).name] = input
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    buf = io.StringIO()
+    rc = oc_session_recover.install(
+        dry_run=False,
+        run=fake_runner,
+        user="testuser",
+        home=str(fake_home),
+        out=buf,
+        registry_path=user_reg,
+    )
+    assert rc == 0
+    assert not any("sudo" in c for c in calls)
+    assert calls == [
+        ["mkdir", "-p", str(expected_user_dir)],
+        ["tee", str(expected_user_dir / "oc-session-recover.service")],
+        ["chmod", "0644", str(expected_user_dir / "oc-session-recover.service")],
+        ["tee", str(expected_user_dir / "oc-session-recover.timer")],
+        ["chmod", "0644", str(expected_user_dir / "oc-session-recover.timer")],
+        ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "enable", "--now", "oc-session-recover.timer"],
+    ]
+    svc_text = written["oc-session-recover.service"]
+    assert re.search(r"^TimeoutStartSec=3600$", svc_text, re.M)
+    assert re.search(r"^TimeoutStopSec=3600$", svc_text, re.M)
+    assert "[ap:ERSQ0A]" in svc_text
+    assert 'ExecStopPost=/bin/bash "' in svc_text and "engine stopped" in svc_text
+
+    # Dry-run resolves default unit_dir from registry without raising or invoking runner.
+    dry_buf = io.StringIO()
+    assert oc_session_recover.install(
+        dry_run=True,
+        user="testuser",
+        home=str(fake_home),
+        out=dry_buf,
+        registry_path=user_reg,
+    ) == 0
+    assert f"# {expected_user_dir / 'oc-session-recover.timer'}" in dry_buf.getvalue()
+    assert "systemctl --user enable --now oc-session-recover.timer" in dry_buf.getvalue()
+
+    # 3. Missing timer row refuses with ValueError BEFORE any command runs.
+    other_reg = tmp_path / "other-registry.toml"
+    other_reg.write_text(
+        '[[units]]\n'
+        'unit = "oc-other.service"\n'
+        'owner_unit = "unit3"\n'
+        'manager = "system"\n'
+        'class = "timer_job"\n'
+        'timer = "oc-other.timer"\n'
+        'halt_class = "pause"\n',
+        encoding="utf-8",
+    )
+    calls.clear()
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        oc_session_recover.install(run=fake_runner, registry_path=other_reg)
+    assert calls == []
+
+    # 4. Unreadable (missing file and corrupt TOML) registry refuses with ValueError BEFORE any command runs.
+    with pytest.raises(ValueError, match="registry_unreadable"):
+        oc_session_recover.install(run=fake_runner, registry_path=tmp_path / "missing-registry.toml")
+    assert calls == []
+
+    corrupt_reg = tmp_path / "corrupt-registry.toml"
+    corrupt_reg.write_text("[[units]\nbroken = \n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        oc_session_recover.install(run=fake_runner, registry_path=corrupt_reg)
+    assert calls == []
+
+    # 5. Mismatched destination unit_dir refuses BEFORE any command runs.
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        oc_session_recover.install(run=fake_runner, unit_dir=tmp_path / "systemd" / "user")
+    assert calls == []
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        oc_session_recover.install(run=fake_runner, unit_dir=tmp_path / "systemd" / "system", registry_path=user_reg)
+    assert calls == []
+
+    # 6. Mismatched .timer template content (WantedBy=default.target vs registry manager=system) refuses BEFORE any command runs.
+    fake_here = tmp_path / "fake_scripts"
+    (fake_here / "systemd").mkdir(parents=True)
+    (fake_here / "systemd" / "oc-session-recover.service").write_text(
+        (Path(__file__).resolve().parent / "systemd" / "oc-session-recover.service").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (fake_here / "systemd" / "oc-session-recover.timer").write_text(
+        "[Unit]\n[Timer]\nOnBootSec=60s\n[Install]\nWantedBy=default.target\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(oc_session_recover, "HERE", fake_here)
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        oc_session_recover.install(run=fake_runner, unit_dir=tmp_path / "neutral")
+    assert calls == []
 
 
 def test_end_to_end_three_field_host_resume_with_f5_x20_double(

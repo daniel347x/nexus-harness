@@ -31,11 +31,13 @@ from engine.msg.store import Mail
 from engine.room import Room
 from engine.state import process as proc_mod
 from engine.store import Store
+import oc_tripwire
 import published_source
 
 STANDING_SEATS = frozenset({"role:inbox", "role:desk", "role:allocator"})
-UNITS = ("oc-session-recover.service", "oc-session-recover.timer")
-UNIT_DIR = Path("/etc/systemd/system")
+TIMER_UNIT = "oc-session-recover.timer"
+UNITS = ("oc-session-recover.service", TIMER_UNIT)
+SYSTEM_UNIT_DIR = Path("/etc/systemd/system")
 
 
 def _default_service_path(home: str) -> str:
@@ -82,40 +84,103 @@ def unit_text(
     )
 
 
-def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
-    """Commands `install` runs via sudo -n: write units, chmod 0644, daemon-reload, enable --now timer."""
+def _resolve_timer_manager(
+    *,
+    unit_dir: Path | None = None,
+    registry_path: Path | None = None,
+) -> tuple[str, Path]:
+    """Validate `oc-session-recover.timer` against the ONE unit registry and return `(manager, unit_dir)`."""
+    try:
+        row = oc_tripwire.check_timer_registry_for_enable(
+            TIMER_UNIT,
+            registry_path=registry_path,
+        )
+    except OSError as exc:
+        raise ValueError(f"registry_unreadable: {exc}") from exc
+    manager = row["manager"]
+    template_timer = HERE / "systemd" / TIMER_UNIT
+    try:
+        oc_tripwire.check_timer_registry_for_enable(
+            TIMER_UNIT,
+            manager=manager,
+            timer_path=template_timer,
+            registry_path=registry_path,
+        )
+    except OSError as exc:
+        raise ValueError(f"timer_template_unreadable: {exc}") from exc
+    if manager == "system":
+        eff_dir = SYSTEM_UNIT_DIR if unit_dir is None else Path(unit_dir)
+    elif manager == "user":
+        eff_dir = (Path.home() / ".config" / "systemd" / "user") if unit_dir is None else Path(unit_dir)
+    else:
+        raise ValueError(f"invalid_manager: {manager!r}; expected system or user")
+    target_timer = eff_dir / TIMER_UNIT
+    parts = target_timer.parts
+    for i in range(len(parts) - 1):
+        if parts[i] == "systemd" and parts[i + 1] in ("system", "user") and parts[i + 1] != manager:
+            raise ValueError(
+                f"timer_path_manager_mismatch: {TIMER_UNIT!r} declares manager={manager!r}, "
+                f"but {target_timer} implies manager={parts[i + 1]!r}"
+            )
+    return manager, eff_dir
+
+
+def _build_install_commands(manager: str, eff_dir: Path) -> list[list[str]]:
     commands: list[list[str]] = []
-    for name in UNITS:
-        target = unit_dir / name
-        commands += [["sudo", "-n", "tee", str(target)], ["sudo", "-n", "chmod", "0644", str(target)]]
-    return commands + [
-        ["sudo", "-n", "systemctl", "daemon-reload"],
-        ["sudo", "-n", "systemctl", "enable", "--now", "oc-session-recover.timer"],
-    ]
+    if manager == "system":
+        for name in UNITS:
+            target = eff_dir / name
+            commands += [["sudo", "-n", "tee", str(target)], ["sudo", "-n", "chmod", "0644", str(target)]]
+        return commands + [
+            ["sudo", "-n", "systemctl", "daemon-reload"],
+            ["sudo", "-n", "systemctl", "enable", "--now", TIMER_UNIT],
+        ]
+    if manager == "user":
+        commands.append(["mkdir", "-p", str(eff_dir)])
+        for name in UNITS:
+            target = eff_dir / name
+            commands += [["tee", str(target)], ["chmod", "0644", str(target)]]
+        return commands + [
+            ["systemctl", "--user", "daemon-reload"],
+            ["systemctl", "--user", "enable", "--now", TIMER_UNIT],
+        ]
+    raise ValueError(f"invalid_manager: {manager!r}; expected system or user")
+
+
+def install_commands(
+    unit_dir: Path | None = None,
+    *,
+    registry_path: Path | None = None,
+) -> list[list[str]]:
+    """Commands `install` runs for the registry-declared systemd manager: write units, chmod 0644, reload, enable."""
+    manager, eff_dir = _resolve_timer_manager(unit_dir=unit_dir, registry_path=registry_path)
+    return _build_install_commands(manager, eff_dir)
 
 
 def install(
     *,
     dry_run: bool = False,
     run: Any = None,
-    unit_dir: Path = UNIT_DIR,
+    unit_dir: Path | None = None,
     user: str | None = None,
     home: str | None = None,
     path_env: str | None = None,
     out: Any = None,
+    registry_path: Path | None = None,
 ) -> int:
-    """Render and install oc-session-recover.{service,timer} as system systemd units."""
+    """Render and install oc-session-recover.{service,timer} via the ONE unit registry (X-12)."""
     stream = sys.stdout if out is None else out
+    manager, eff_dir = _resolve_timer_manager(unit_dir=unit_dir, registry_path=registry_path)
     texts = {name: unit_text(name, user=user, home=home, path_env=path_env) for name in UNITS}
-    commands = install_commands(unit_dir=unit_dir)
+    commands = _build_install_commands(manager, eff_dir)
     if dry_run:
         for name, text in texts.items():
-            print(f"# {unit_dir / name}\n{text}", file=stream)
+            print(f"# {eff_dir / name}\n{text}", file=stream)
         print("would run:\n" + "\n".join("  " + " ".join(c) for c in commands), file=stream)
         return 0
     runner = run or subprocess.run
     for command in commands:
-        name = Path(command[-1]).name if command[2] == "tee" else None
+        name = Path(command[-1]).name if len(command) >= 2 and command[-2] == "tee" else None
         done = runner(command, input=texts[name] if name else None, capture_output=True, text=True)
         if done.returncode != 0:
             err = " ".join((done.stderr or done.stdout or "").split())[:300]
@@ -295,7 +360,7 @@ def run_once(
 #   id=opc@oc_session_recover.main,
 #   slice_labels=opc-claude-host-sessions,
 #   kind=ast,
-#   comment=Crashed-session continuation act (act 8 / CH-R): scans open Claude and Neon sessions via Room, checks OS I-9 read_process and Room.recovery_work, sends one narrow 3-field recovery resume RPC per candidate as attested job:oc-session-recover so CH-R and X20 decide in core, emits one keyed recover-loop notice to role:inbox on already_auto_recovered, and installs its system systemd unit/timer.,
+#   comment=Crashed-session continuation act (act 8 / CH-R): scans open Claude and Neon sessions via Room, checks OS I-9 read_process and Room.recovery_work, sends one narrow 3-field recovery resume RPC per candidate as attested job:oc-session-recover so CH-R and X20 decide in core, emits one keyed recover-loop notice to role:inbox on already_auto_recovered, and installs its systemd unit/timer via X-12 oc_tripwire.check_timer_registry_for_enable deriving manager solely from the ONE unit registry.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
