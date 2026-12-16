@@ -20,6 +20,60 @@ def test_explicit_roots_and_syntactic_doubt_remain_supported():
     assert root_search.judge('shell', {'command': 'grep -r needle "$UNKNOWN"'}, '/work', env=env) is None
 
 
+@pytest.mark.parametrize('contents', [None, '{malformed', '[]', '{}', '{"extra_roots": "wrong"}',
+                                      '{"extra_roots": [7]}'])
+def test_bad_tracked_config_reports_once_and_allows_without_fallback(tmp_path, monkeypatch, capsys, contents):
+    config = tmp_path / 'roots.json'
+    if contents is not None:
+        config.write_text(contents)
+    monkeypatch.setattr(root_search, 'ROOTS_CONFIG', config)
+    monkeypatch.setattr(root_search, '_ENV', None)
+    reads = []
+    original = Path.read_text
+
+    def read(path, *args, **kwargs):
+        assert path == config
+        reads.append(path)
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'read_text', read)
+    assert root_search.judge('shell', {'command': 'grep -r needle /tracked'}, '/work') is None
+    notice = capsys.readouterr().err.splitlines()
+    assert len(notice) == 1 and 'WARNING: root-search guard' in notice[0]
+    assert 'Allowing the call.' in notice[0]
+    assert reads == [config] and root_search._ENV is None
+
+
+def test_config_reader_raises_instead_of_returning_fallback_roots(tmp_path):
+    config = tmp_path / 'roots.json'
+    with pytest.raises(FileNotFoundError):
+        root_search.configured_roots(config=config)
+    config.write_text('{malformed')
+    with pytest.raises(ValueError):
+        root_search.configured_roots(config=config)
+
+
+def test_runtime_error_reports_once_and_allows_without_retry(monkeypatch, capsys):
+    env = root_search.Env(home='/home/test', is_repo=lambda p: False, listdir=lambda p: [])
+    attempts = []
+
+    def root_kind(path):
+        attempts.append(path)
+        raise RuntimeError('injected runtime failure')
+    monkeypatch.setattr(env, 'root_kind', root_kind)
+    assert root_search.judge('grep', {'path': '/tracked', 'pattern': 'needle'}, '/work', env=env) is None
+    notice = capsys.readouterr().err.splitlines()
+    assert len(notice) == 1 and 'RuntimeError: injected runtime failure' in notice[0]
+    assert 'Allowing the call.' in notice[0] and attempts == ['/tracked']
+
+
+def test_confirmed_root_search_is_refused_but_syntactic_doubt_is_silent(capsys):
+    env = root_search.Env(home='/home/test', extra_roots=['/tracked'], is_repo=lambda p: False, listdir=lambda p: [])
+    refusal = root_search.judge('shell', {'command': 'grep -r needle /tracked'}, '/work', env=env)
+    assert refusal is not None and refusal.root == '/tracked'
+    assert root_search.judge('shell', {'command': 'grep -r needle "$UNKNOWN"'}, '/work', env=env) is None
+    assert capsys.readouterr().err == ''
+
+
 def test_retired_pack_bodies_are_absent():
     import oc_pack
     for name in ('send', 'run_ended', 'wait_idle', 'warm'):
