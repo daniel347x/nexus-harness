@@ -247,18 +247,22 @@ class FakeWorkflowy:
         *,
         on_call=None,
         on_read=None,
+        page_names: dict[str, str] | None = None,
         fail_edit_handles: dict[str, Exception | str] | None = None,
         fail_append_handles: dict[str, Exception | str] | None = None,
         fail_read_handles: dict[str, Exception] | None = None,
-        corrupt_read_handles: dict[str, str] | None = None,
+        fail_readback_handles: dict[str, Exception] | None = None,
+        corrupt_read_handles: dict[str, Any] | None = None,
     ):
         self.notes: dict[str, str] = {}
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
         self.on_call = on_call
         self.on_read = on_read
+        self.page_names = dict(page_names or {})
         self.fail_edit_handles = dict(fail_edit_handles or {})
         self.fail_append_handles = dict(fail_append_handles or {})
         self.fail_read_handles = dict(fail_read_handles or {})
+        self.fail_readback_handles = dict(fail_readback_handles or {})
         self.corrupt_read_handles = dict(corrupt_read_handles or {})
 
     async def __aenter__(self):
@@ -298,11 +302,14 @@ class FakeWorkflowy:
             self.on_read(handle)
         if handle in self.fail_read_handles:
             raise self.fail_read_handles[handle]
+        if handle in self.fail_readback_handles and handle in self.notes:
+            raise self.fail_readback_handles[handle]
+        name = self.page_names.get(handle, f"Title {handle}")
         if handle in self.corrupt_read_handles:
             raw = self.corrupt_read_handles[handle]
-            return f"Title {handle}", raw(self.notes[handle]) if callable(raw) else raw
-        note = self.notes[handle]
-        return f"Title {handle}", ("\n" + note) if note else ""
+            return name, raw(self.notes.get(handle, "")) if callable(raw) else raw
+        note = self.notes.get(handle, "")
+        return name, ("\n" + note) if note else ""
 
 
 # ------------------------------------------------------------------------------ 11 locked test IDs
@@ -463,7 +470,14 @@ def test_no_nexus_call_file_write_or_render_inside_a_store_transaction(tmp_path,
         client_factory=lambda: fake,
     )
     assert rc == 0
-    assert checks[:5] == ["render", "dump", "activation_record", "nexus:node.edit", "nexus:node.read"]
+    assert checks[:6] == [
+        "render",
+        "dump",
+        "activation_record",
+        "nexus:node.read",
+        "nexus:node.edit",
+        "nexus:node.read",
+    ]
     assert checks[-1] == "activation_record"
 
 
@@ -530,7 +544,7 @@ def test_parts_when_over_one_call(tmp_path):
     read_calls = [c for c in fake.calls if c[0] == "node" and c[1] == "read"]
     assert len(edit_calls) == 1
     assert len(append_calls) >= 5
-    assert len(read_calls) == 1
+    assert len(read_calls) == 2
     assert edit_calls[0][2]["diff"] == "none"
     assert len(edit_calls[0][2]["note"].encode("utf-8")) <= 512
     for _fam, _verb, params in append_calls:
@@ -650,7 +664,7 @@ def test_readback_mismatch_refusal_or_error_keeps_rows_names_and_continues(tmp_p
             "[ap:H00002]": json.dumps({"success": False, "error": {"code": "frozen_target", "message": "page frozen"}}),
             "[ap:H00004]": '{"truncated_json": ',
         },
-        fail_read_handles={
+        fail_readback_handles={
             "[ap:H00003]": WorkflowyToolError("read failed", error={"code": "node_not_found"})
         },
     )
@@ -881,3 +895,222 @@ def test_dry_run_read_only_and_cli_flag_validation(tmp_path, capsys, monkeypatch
     ):
         assert oc_baton_publish.main(bad_argv) == 2
         assert "invalid_argument" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------------------ D-4 / so-r20 item 1: page newer than row
+
+
+def test_page_newer_than_row_skips_write_deletes_rows_and_reports_versions(tmp_path, capsys):
+    db_path = tmp_path / "engine.sqlite3"
+    _create_post_7a_db(db_path)
+    _seed_program_baton(
+        db_path,
+        "[ap:NEW001]",
+        state_handle="[ap:HNEW01]",
+        version=2533,
+        next_step="older row baton",
+        items=[{"item_kind": "wait", "item_key": "w1"}],
+        add_journal_and_reclaim=True,
+        add_rows_and_ledger=True,
+    )
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("INSERT INTO prog_bookkeeping_meta(key, value) VALUES ('migrated_at', '1700000000.0')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    act_rec = tmp_path / "c7-20261216T130000Z.jsonl"
+    fake = FakeWorkflowy(
+        page_names={"[ap:HNEW01]": "[ap:HNEW01] ⚙️ ConductorState · v2540 · implementation · active"}
+    )
+    rc = oc_baton_publish.main(
+        ["--apply", "--db", str(db_path), "--activation-record", str(act_rec)],
+        client_factory=lambda: fake,
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "page_newer_than_row=1" in out
+    assert "page_newer_than_row: [ap:NEW001] ([ap:HNEW01]) page v2540 > row v2533" in out
+
+    # Zero page writes; exactly one pre-write read for the handle.
+    assert [c for c in fake.calls if c[0] == "node" and c[1] in ("edit", "append_note")] == []
+    assert [c for c in fake.calls if c[0] == "node" and c[1] == "read"] == [
+        ("node", "read", {"node_handle": "[ap:HNEW01]"})
+    ]
+
+    # Rows deleted and global cleanup completed because page_newer_than_row counts as done.
+    assert _table_counts(db_path) == {t: 0 for t in oc_baton_publish.BATON_TABLES}
+
+    # Activation record names page_newer_than_row with both versions and handle; dump holds all rows.
+    lines = _read_jsonl(act_rec)
+    assert [line["event"] for line in lines] == ["baton_dump", "baton_publish_summary"]
+    summary = lines[1]
+    assert summary["published"] == []
+    assert summary["page_newer_than_row"] == ["[ap:NEW001]"]
+    assert summary["failed"] == []
+    assert summary["rows_changed_since_export"] == []
+    assert summary["global_cleanup"] == "cleaned"
+    assert summary["remaining_rows"] == 0
+    assert summary["results"] == [
+        {
+            "program": "[ap:NEW001]",
+            "handle": "[ap:HNEW01]",
+            "status": "page_newer_than_row",
+            "page_version": 2540,
+            "row_version": 2533,
+        }
+    ]
+    dump = json.loads(Path(summary["dump_path"]).read_text(encoding="utf-8"))
+    assert dump["programs"][0]["raw_rows"]["prog_conductor_state"][0]["version"] == 2533
+
+
+def test_page_title_equal_lower_or_unversioned_publishes_as_before(tmp_path):
+    assert oc_baton_publish._page_title_version("⚙️ ConductorState · v605 · implementation · …") == 605
+    assert oc_baton_publish._page_title_version("[ap:SEDD7I] ⚙️ ConductorState · v2540 · active") == 2540
+    assert oc_baton_publish._page_title_version("[name: not editable] [ap:SEDD7I] ⚙️ ConductorState · v7") == 7
+    assert oc_baton_publish._page_title_version("⚙️ ConductorState · no version") is None
+    assert oc_baton_publish._page_title_version("⚙️ ConductorState history · v999") is None
+    assert oc_baton_publish._page_title_version("") is None
+
+    db_path = tmp_path / "engine.sqlite3"
+    _create_post_7a_db(db_path)
+    _seed_program_baton(db_path, "[ap:PEQ001]", state_handle="[ap:HPEQ01]", version=605, next_step="equal version")
+    _seed_program_baton(db_path, "[ap:PLO001]", state_handle="[ap:HPLO01]", version=605, next_step="lower version")
+    _seed_program_baton(db_path, "[ap:PNV001]", state_handle="[ap:HPNV01]", version=605, next_step="no version")
+
+    act_rec = tmp_path / "c7-20261216T130100Z.jsonl"
+    fake = FakeWorkflowy(
+        page_names={
+            "[ap:HPEQ01]": "⚙️ ConductorState · v605 · implementation · equal",
+            "[ap:HPLO01]": "[ap:HPLO01] ⚙️ ConductorState · v600 · implementation · lower",
+            "[ap:HPNV01]": "⚙️ ConductorState · active without version",
+        }
+    )
+    rc = oc_baton_publish.main(
+        ["--apply", "--db", str(db_path), "--activation-record", str(act_rec), "--json"],
+        client_factory=lambda: fake,
+    )
+    assert rc == 0
+    edit_handles = [p["node_handle"] for _f, v, p in fake.calls if v == "edit"]
+    assert edit_handles == ["[ap:HPEQ01]", "[ap:HPLO01]", "[ap:HPNV01]"]
+    assert _table_counts(db_path) == {t: 0 for t in oc_baton_publish.BATON_TABLES}
+
+    summary = _read_jsonl(act_rec)[-1]
+    assert summary["published"] == ["[ap:PEQ001]", "[ap:PLO001]", "[ap:PNV001]"]
+    assert summary["page_newer_than_row"] == []
+    assert summary["failed"] == []
+    assert summary["remaining_rows"] == 0
+
+    dump = json.loads(Path(summary["dump_path"]).read_text(encoding="utf-8"))
+    by_prog = {p["program"]: p for p in dump["programs"]}
+    assert fake.notes["[ap:HPEQ01]"] == by_prog["[ap:PEQ001]"]["render"]
+    assert fake.notes["[ap:HPLO01]"] == by_prog["[ap:PLO001]"]["render"]
+    assert fake.notes["[ap:HPNV01]"] == by_prog["[ap:PNV001]"]["render"]
+
+
+def test_page_newer_than_row_rows_changed_since_export_keeps_rows(tmp_path, capsys):
+    db_path = tmp_path / "engine.sqlite3"
+    _create_post_7a_db(db_path)
+    _seed_program_baton(
+        db_path,
+        "[ap:NCHG01]",
+        state_handle="[ap:HNCH01]",
+        version=2533,
+        next_step="original step",
+        items=[{"item_kind": "wait", "item_key": "w1"}],
+        add_journal_and_reclaim=True,
+        add_rows_and_ledger=True,
+    )
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("INSERT INTO prog_bookkeeping_meta(key, value) VALUES ('migrated_at', '1700000000.0')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    def mutate_during_read(_handle: str) -> None:
+        c = sqlite3.connect(db_path)
+        try:
+            c.execute("UPDATE prog_conductor_state SET next_step = 'mutated concurrently' WHERE program = '[ap:NCHG01]'")
+            c.commit()
+        finally:
+            c.close()
+
+    act_rec = tmp_path / "c7-20261216T130200Z.jsonl"
+    fake = FakeWorkflowy(
+        page_names={"[ap:HNCH01]": "⚙️ ConductorState · v2540 · active"},
+        on_read=mutate_during_read,
+    )
+    rc = oc_baton_publish.main(
+        ["--apply", "--db", str(db_path), "--activation-record", str(act_rec)],
+        client_factory=lambda: fake,
+    )
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "rows_changed_since_export" in out and "[ap:NCHG01]" in out
+    assert [c for c in fake.calls if c[0] == "node" and c[1] in ("edit", "append_note")] == []
+
+    counts = _table_counts(db_path)
+    assert all(counts[t] == 1 for t in oc_baton_publish.BATON_TABLES)
+
+    summary = _read_jsonl(act_rec)[-1]
+    assert summary["rows_changed_since_export"] == ["[ap:NCHG01]"]
+    assert summary["page_newer_than_row"] == []
+    assert summary["published"] == []
+    assert summary["global_cleanup"] == "kept_pending_programs"
+    assert summary["remaining_rows"] == 7
+
+
+def test_pre_write_page_read_failure_keeps_rows_and_continues_next_program(tmp_path, capsys):
+    db_path = tmp_path / "engine.sqlite3"
+    _create_post_7a_db(db_path)
+    _seed_program_baton(db_path, "[ap:PRD001]", state_handle="[ap:HPRD01]", version=10, next_step="pre-read fails")
+    _seed_program_baton(db_path, "[ap:PRD002]", state_handle="[ap:HPRD02]", version=10, next_step="next publishes")
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("INSERT INTO prog_bookkeeping_meta(key, value) VALUES ('migrated_at', '1700000000.0')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    act_rec = tmp_path / "c7-20261216T130300Z.jsonl"
+    fake = FakeWorkflowy(
+        page_names={"[ap:HPRD02]": "⚙️ ConductorState · v10 · active"},
+        fail_read_handles={
+            "[ap:HPRD01]": WorkflowyToolError("pre-write read failed", error={"code": "node_not_found"})
+        },
+    )
+    rc = oc_baton_publish.main(
+        ["--apply", "--db", str(db_path), "--activation-record", str(act_rec)],
+        client_factory=lambda: fake,
+    )
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "page_read_failed" in out and "[ap:PRD001]" in out
+    assert "published" in out and "[ap:PRD002]" in out
+
+    # Failed handle: single read, zero retries, zero writes.
+    assert [c for c in fake.calls if c[2].get("node_handle") == "[ap:HPRD01]"] == [
+        ("node", "read", {"node_handle": "[ap:HPRD01]"})
+    ]
+    # Next handle: written and published.
+    assert [p["node_handle"] for _f, v, p in fake.calls if v == "edit"] == ["[ap:HPRD02]"]
+
+    conn = sqlite3.connect(db_path)
+    try:
+        remaining = [r[0] for r in conn.execute("SELECT program FROM prog_conductor_state ORDER BY program ASC")]
+    finally:
+        conn.close()
+    assert remaining == ["[ap:PRD001]"]
+    assert _table_counts(db_path)["prog_bookkeeping_meta"] == 1
+
+    summary = _read_jsonl(act_rec)[-1]
+    assert summary["failed"] == ["[ap:PRD001]"]
+    assert summary["published"] == ["[ap:PRD002]"]
+    assert summary["page_newer_than_row"] == []
+    assert summary["global_cleanup"] == "kept_pending_programs"
+    assert summary["remaining_rows"] == 2
+    by_prog = {r["program"]: r for r in summary["results"]}
+    assert by_prog["[ap:PRD001]"]["status"] == "page_read_failed"
+    assert by_prog["[ap:PRD001]"]["error_code"] == "node_not_found"
