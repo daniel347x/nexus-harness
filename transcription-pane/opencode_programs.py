@@ -8,7 +8,9 @@ cache, no busy map and no client-side deadline here: one request, one read of ea
 (``Unavailable``) when OpenCode does not answer usably.
 
 The universe (Room plus marks, read per request) decides a week/month view's window; `program_rows` and
-`opencode_row` attribute a session from its typed launch metadata alone, never from a title or a folder.
+`opencode_row` attribute managed placement (program, role/kind, manager, parent, Conductor number, socket,
+freestanding) strictly from Room's session rows, with zero fallback to native OpenCode launch metadata,
+agent or parentID.
 """
 from __future__ import annotations
 
@@ -134,112 +136,66 @@ def _forked(metadata) -> bool:
             or isinstance(md.get("seat_base"), str) or isinstance(md.get("warm_sid"), str))
 
 
-def _freestanding(metadata):
-    """A quick worker/helper launched without a program, from stamped metadata alone."""
-    return (metadata.get("quick") is True and metadata.get("kind") in ("seat", "worker", "helper")
-            and metadata.get("program") in (None, ""))
-
 # @beacon[
 #   id=opc-pane@opencode_row,
 #   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
-#   comment=One pure OpenCode attribution/display row before live inclusion or windowing: typed launch metadata alone (no title parsing), genuine Managers through oc_running, and plain children through parentID in by_id; only parked warm bases (metadata kind warm) return None. Each of the tree's three facts (program, conductorN, parent) takes Room's answer where present, else the stamp's own reading and parentID. A Room Conductor (never a fork) carries kind conductor and conductorN; a Conductor fork carries conductorFork. Titles stay whole and typed model providerID travels beside display model; busy is the caller's live augmentation.,
+#   comment=One pure OpenCode display row before live inclusion or windowing: managed attribution (program, kind/role, manager via oc_running.is_manager_session, parent, conductorN, socket, freestanding, turn_live) comes solely from Room's session row (placed) with zero fallback to native OpenCode metadata, agent, or parentID; native session objects supply display-only facts (title, agent label, model/providerID, cost, timestamps, outcome, directory, parked-warm filter). Titles stay whole.,
 # ]
-def opencode_row(info, by_id, placed=None) -> dict | None:
-    """Build one display row with its whole stored title, without a live-view filter, clock read or busy state.
+def opencode_row(info, by_id=None, placed=None) -> dict | None:
+    """Build one display row with its whole stored title, without a live-view filter or clock read.
 
-    Titles keep their existing whitespace cleanup and id fallback, never a character crop, and are never parsed for
-    program, kind or Conductor number. Plain children inherit only their parent's program, not its other launch labels.
-    An absent/cyclic ancestor chain is unattributed.
-    ``placed`` ({program, conductor_n, parent}: Room's answer) gives each of the tree's three facts where it has
-    a well-formed value; each it leaves empty (or no answer at all) falls back to the session's own recorded launch
-    metadata (``launched_by``, ``parent_seat``, ``parentID``, ``conductor_sid``).
+    Managed attribution comes solely from Room's session row (``placed``), with zero fallback to native OpenCode
+    ``metadata``, ``agent`` or ``parentID``. Native OpenCode session objects supply only display facts (title,
+    agent label, model/providerID, cost, timestamps, outcome, directory) and the parked-warm filter.
     """
-    from oc_running import is_manager_session  # the scripts' one Manager authority; title/folder never decides
-    s, seen, inherited, row = info, {info["id"]}, False, None
-    while True:
-        sid = s["id"]
-        md = s.get("metadata") if isinstance(s.get("metadata"), dict) else {}
-        if md.get("kind") == "warm":
-            if not inherited:
-                return None
-            break
-        if is_manager_session(s):
-            row = {"id": sid, "kind": "manager", "role": "Manager", "backend": "opencode", "manager": True}
-            break
-        parent = s.get("parentID") if isinstance(s.get("parentID"), str) and SESSION_ID.fullmatch(s["parentID"]) else None
-        freestanding = _freestanding(md)
-        plain_child = s.get("parentID") and not (parent and md.get("kind") in ("seat", "worker", "helper")
-                                                and (_core(md.get("program")) or freestanding))
-        if not plain_child:
-            core = _core(md.get("program"))
-            kind = md.get("kind") if md.get("kind") in ("conductor", "seat", "worker", "helper") else None
-            # A Conductor's fork of itself keeps its base's conductor agent: it sits beneath its base, never in a slot.
-            fork = md.get("fork_source") == "conductor"
-            if fork:
-                kind = "seat"
-            elif not kind:
-                kind = "conductor" if (s.get("agent") == "conductor" and not parent and md.get("kind") != "fork") else "seat"
-            n = _number(md.get("conductor_n"))
-            row = {"id": sid, "kind": kind, "program": core}
-            if fork:
-                row["conductorFork"] = True
-            if isinstance(md.get("socket"), str) and 0 < len(md["socket"].strip()) <= SOCKET_LIMIT:
-                row["socket"] = md["socket"].strip()
-            if parent:
-                row["parentId"] = parent
-            if n is not None:
-                row["conductorN"] = n
-            if kind != "conductor":
-                for key, value in (("conductorId", md.get("conductor_sid")), ("parentSeat", md.get("parent_seat"))):
-                    if _identity(value):
-                        row[key] = value
-                if md.get("seat_role") in ("lead", "worker"):
-                    row["seatRole"] = md["seat_role"]
-                elif md.get("fresh") is True and md.get("kind") in ("seat", "worker"):
-                    row["seatRole"] = "lead" if md["kind"] == "seat" else "worker"
-            for key, label in (("quick", "quick"), ("fresh", "fresh"), ("quickProgram", "quick_program")):
-                if isinstance(md.get(label), bool):
-                    row[key] = md[label]
-            if isinstance(md.get("manager_session"), str) and re.fullmatch(r"[0-9]{1,6}", md["manager_session"]):
-                row["managerSession"] = md["manager_session"]
-            break
-        inherited = True
-        if not parent or parent not in by_id or parent in seen:
-            break
-        seen.add(parent)
-        s = by_id[parent]
-    if inherited:
-        row = {"id": info["id"], "kind": "subagent", "program": row.get("program") if row else None}
-        if isinstance(info.get("parentID"), str):
-            row["parentId"] = info["parentID"]
-        parent = info.get("parentID")
+    from oc_running import is_manager_session  # Room role == 'manager' authority; title/folder/metadata never decide
+    sid = info["id"]
+    md = info.get("metadata") if isinstance(info.get("metadata"), dict) else {}
+    if md.get("kind") == "warm":
+        return None
+    room_row = placed if isinstance(placed, dict) else {}
+    if is_manager_session(room_row):
+        row = {"id": sid, "kind": "manager", "role": "Manager", "backend": "opencode", "manager": True}
+        seat_n = _number(room_row.get("seat_number"))
+        if seat_n is not None:
+            row["managerSession"] = str(seat_n)
     else:
-        own = info.get("metadata") if isinstance(info.get("metadata"), dict) else {}
-        parent = next(
-            (v for v in (own.get("launched_by"), own.get("parent_seat"), info.get("parentID"), own.get("conductor_sid"))
-             if _identity(v)),
-            None,
-        )
-    if placed:   # Meta's or Room's answer, field by field where it has a value (spec VXED27 §5 M13); else the stamp's stays
-        core, n = _core(placed.get("program")), _number(placed.get("conductor_n"))
-        if core:
-            row["program"] = core
-        if n is not None:
+        role = room_row.get("role") if isinstance(room_row.get("role"), str) and room_row.get("role") else None
+        core = _core(room_row.get("program"))
+        fork = role == "conductor_fork"
+        if fork:
+            kind = "seat"
+        elif role == "conductor" or room_row.get("is_conductor") is True:
+            kind = "conductor"
+        elif role in ("worker", "helper", "seat"):
+            kind = role
+        else:
+            kind = "seat"
+        row = {"id": sid, "kind": kind, "program": core}
+        if role is not None:
+            row["role"] = role
+        elif kind == "conductor":
+            row["role"] = "conductor"
+        if fork:
+            row["conductorFork"] = True
+        raw_n = room_row.get("conductor_n") if "conductor_n" in room_row else room_row.get("seat_number")
+        n = _number(raw_n)
+        if n is not None and (kind == "conductor" or "conductor_n" in room_row):
             row["conductorN"] = n
-            row.pop("numberSource", None)
-        own_meta = info.get("metadata") if isinstance(info.get("metadata"), dict) else {}
-        if (placed.get("is_conductor") is True and not row.get("conductorFork")
-                and own_meta.get("fork_source") != "conductor"):
-            # Room's canonical Conductor identity wins over an absent native agent/metadata kind; never a fork.
-            row["kind"] = "conductor"
-        if _identity(placed.get("parent")):
-            parent = placed["parent"]
+        if (room_row.get("program_kind") == "freestanding" or room_row.get("freestanding") is True) and core is None:
+            row["freestanding"] = True
+    raw_socket = room_row.get("socket")
+    if isinstance(raw_socket, str) and 0 < len(raw_socket.strip()) <= SOCKET_LIMIT:
+        row["socket"] = raw_socket.strip()
+    parent = room_row.get("parent")
     if _identity(parent):
         row["parent"] = parent
+    if isinstance(room_row.get("turn"), str):
+        row["turn_live"] = room_row["turn"] == "running"
     times = info.get("time") if isinstance(info.get("time"), dict) else {}
     cost = info.get("cost")
-    row.update(title=_text(info.get("title"), None) or info["id"], agent=_text(info.get("agent"), 80),
+    row.update(title=_text(info.get("title"), None) or sid, agent=_text(info.get("agent"), 80),
                model=_model(info.get("model")), providerID=_model_provider(info.get("model")),
                cost=round(cost, 4) if isinstance(cost, (int, float)) and not isinstance(cost, bool) and cost >= 0 else None,
                createdAt=_ms(times.get("created")), updatedAt=_ms(times.get("updated")), idleAt=_ms(times.get("idle")),
@@ -253,41 +209,51 @@ def opencode_row(info, by_id, placed=None) -> dict | None:
 #   id=opc-pane@program_rows,
 #   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
-#   comment=Uncapped OpenCode rows through opencode_row's one attribution/display builder: preserve seed/join tie order and sort by creation; no age filter, universe rule, busy fact or cache lives here. Every nonparked session can be reached through Everything live.,
+#   comment=Uncapped OpenCode rows through opencode_row's Room-sourced attribution and display builder, sorted by creation descending; zero native parentID walking, age filter, universe rule or cache lives here.,
 # ]
 def program_rows(sessions: list, places: dict | None = None) -> list[dict]:
-    """Build every nonparked row with stable join order and creation sort.
+    """Build every nonparked row sorted by creation time using Room-sourced placement only.
 
-    Attribution/display come only from opencode_row; the caller alone decides membership and the view.
-    ``places`` ({id: Meta's answer}, wired by server.main) gives each row Meta's program, Conductor number and parent.
+    Managed attribution comes strictly from ``places`` ({id: Room open_sessions row}); native OpenCode session
+    objects supply display facts only.
     """
     by_id = {s["id"]: s for s in sessions if isinstance(s, dict) and isinstance(s.get("id"), str)
              and SESSION_ID.fullmatch(s["id"])}
     places = places or {}
-    attributed = {sid: opencode_row(s, by_id, places.get(sid)) for sid, s in by_id.items()}
-    rows: dict[str, dict] = {}
+    out = []
     for sid, s in by_id.items():
-        row = attributed[sid]
-        if row is not None and row["kind"] != "subagent":
-            rows[sid] = row
-    # Preserve the old seed-then-join order, including stable ties on createdAt.
-    grew = True
-    while grew:
-        grew = False
-        for sid, s in by_id.items():
-            parent = s.get("parentID")
-            if sid in rows or not isinstance(parent, str) or parent not in rows:
-                continue
-            row = attributed[sid]
-            if row is None:
-                continue
-            rows[sid] = row
-            grew = True
-    # An orphan/unattributed child is still a session, not a reason to hide it.
-    rows.update((sid, row) for sid, row in attributed.items() if row is not None and sid not in rows)
-    out = list(rows.values())
+        row = opencode_row(s, by_id, places.get(sid))
+        if row is not None:
+            out.append(row)
     out.sort(key=lambda r: r.get("createdAt") or 0, reverse=True)
     return out
+
+
+def room_places(rows) -> dict[str, dict]:
+    """Index Room.open_sessions(engine='opencode') rows by session id for OpenCodePrograms."""
+    return {row["id"]: row for row in (rows or ())
+            if isinstance(row, dict) and isinstance(row.get("id"), str) and SESSION_ID.fullmatch(row["id"])}
+
+
+class _RoomUniverse:
+    """Stateless per-request adapter over universe.project(room, ...) for week/month OpenCode views."""
+
+    def __init__(self, room, settings=None):
+        import oc_history_settings
+        self._room = room
+        self.settings = settings if settings is not None else oc_history_settings.load()
+
+    def project(self, view, now_ms, *, claude=(), opencode=()):
+        import universe as _universe
+        return _universe.project(
+            self._room, view, now_ms,
+            claude_rows=claude, opencode_rows=opencode, settings=self.settings,
+        )
+
+
+def room_universe(room, settings=None) -> _RoomUniverse:
+    """Build one request-scoped universe reader over an open Room."""
+    return _RoomUniverse(room, settings=settings)
 
 
 def opencode_evidence(rows, *, unknown_ids=()):
@@ -352,10 +318,10 @@ def _message_text(m: dict) -> str:
 #   id=opc-pane@OpenCodePrograms,
 #   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
-#   comment=The App's OpenCode rows and glances, read per request: membership is Room's open OpenCode session ids (the caller's one Room read), display facts are OpenCode's own session objects from its one session list, and each glance is one opencode_records.read_conversation read of that session. No follower, snapshot, activity cache, turn cache, busy map or deadline.,
+#   comment=The App's OpenCode rows and glances, read per request: membership and managed placement come solely from Room's open OpenCode session rows (no native metadata fallback), display facts are OpenCode's own session objects from its one session list, and each glance is one opencode_records.read_conversation read of that session. No follower, snapshot, activity cache, turn cache, busy map or deadline.,
 # ]
 class OpenCodePrograms:
-    """OpenCode's own session objects and one session's glance, joined with Room's membership, per request."""
+    """OpenCode's own session objects and one session's glance, joined with Room's membership and placement, per request."""
 
     def __init__(self, request=None, *, universe_state=None, places=None):
         self.request = request or default_request
@@ -384,7 +350,7 @@ class OpenCodePrograms:
     #   id=opc-pane@OpenCodePrograms.programs,
     #   slice_labels=opc-pane,opc-programs,
     #   kind=ast,
-    #   comment=Rows for Room's open OpenCode sessions, displayed from OpenCode's own session objects read once per request; a week or month view is the universe's own window projection over the same rows (Room plus marks), never an age filter or a cache here.,
+    #   comment=Rows for Room's open OpenCode sessions with managed placement sourced solely from Room's session rows (places) and display facts from OpenCode's own session objects read once per request; a week or month view projects through the wired Room-backed universe reader, never an age filter or cache here.,
     # ]
     def programs(self, view='all', open_ids=None):
         """Room's open OpenCode sessions as display rows; `open_ids` is that one Room read's answer."""

@@ -2665,36 +2665,21 @@ does not clear the warning: a fresh, verified date for that login must move outs
 window. With reduced motion the warning stays bright without flashing. Send, drafts, the new-work
 default and running sessions are unaffected.
 
-The same headers show a separate violet warning starting fourteen days before the annual token's
-**estimated deadline** (365 days after the recorded mint, not a provider expiry reading). Its faint
-glow grows each day and turns into violet flashing in the final 48 hours, or stays bright and still
-with reduced motion. The account, credential type, dates and actions are named in each warning.
-Tap **Renew annual token** beside the named warning. Only a fresh reading of a newer annual
-revision for that label, outside the warning window, clears it. Closing the form or renewing the
-monthly sign-in cannot clear it. With no warning, choose the label in desktop **Usage** or phone
-**Context → Claude Max** and tap **Renew sign-in** or **Set up annual token**. **Stored locally**
-confirms capture, not account identity or working model access, and does not renew the monthly sign-in.
+Annual Claude token enrollment is retired (`[ap:Q4HQ4X]`); only monthly Claude Max sign-in renewal is
+supported (`POST /api/claude/account-renewal`, `mode: "monthly"`; `mode: "annual"` is refused by name).
 
-**A revoked annual token** — the provider no longer accepts the stored token — shows a bright, steady violet
-warning in the same headers **at once**, with no five-minute wait and regardless of its estimated deadline.
-It names the label, says new work uses that account's verified monthly sign-in, and gives the re-mint command
-`oc.sh claude_accounts setup-token ‹label›`; **Renew annual token** opens the same browser link and private
-paste flow, never a second one. The label's **Usage** / **Context → Claude Max** status line says the same, in
-place of **Stored locally**. Closing the form, renewing the monthly sign-in, or another reading of the same
-annual revision cannot clear it: only a fresh, newer annual revision clears it, and an older one cannot rearm
-it. `annual_enrollment.status` supplies the `revoked` phase with the unchanged revision, mint and estimated
-deadline, plus that warning prose. Code: `static/claude-renewal.js`.
-
-**Five minutes first (Dan, 2026-11-23).** Every one of these boxes, monthly and annual, desktop and phone,
-including **sign-in health unknown** and **annual token status unknown**, appears only once its condition
-has held for five minutes without a break, and goes as soon as it clears. One failed, slow or stale
-account read (a pane or Claude host restart, a phone network gap) shows nothing. A fresh reading that a
-login is already signed out or ended, that an annual token was revoked, or that an annual token is past its
-estimated deadline, shows at once. The wait belongs to the page, so a reload starts it again.
-`oc.sh claude_accounts status` gives
-the Claude host 5 s for its running-account counts; a slower host reads as *Running accounts unavailable*,
-never as unknown sign-ins. Code: `GRACE_MS` in `static/claude-renewal.js`, `HOST_STATUS_BUDGET` in
-`scripts/oc_claude_accounts.py`.
+**Stateless warning rules (`static/claude-renewal.js`).** Login health and advance warnings are computed
+statelessly from `GET /api/claude/accounts`, which projects `Room.login_watch_health()` (4-state `ready`,
+`signed_out`, `expired`, `unknown`, plus registry-level `login_overall`: `ready`, `unknown`, `not_recorded`)
+and `Room.login_signins()` (`signed_in_at`) alongside Dan's tracked `claude_login_warn_lead_s` and
+`claude_signin_reminder_days` from `scripts/.oc_config.json` (`None` when absent or invalid, never a
+fabricated code default). `signed_out`, `expired`, and `unknown` (per-label or registry-level) appear
+**immediately** with no five-minute delay (`[ap:HAOAN5]`); `not_recorded` (before the watch's first run)
+pops nothing. On `ready` accounts, an advance renewal warning appears when recorded `login_expires_at` is
+within `claude_login_warn_lead_s`, or a sign-in age reminder (stating sign-in age verbatim, never claiming
+expiry) when no expiry is recorded and `signed_in_at` is older than `claude_signin_reminder_days`. A failed
+`/api/claude/accounts` read surfaces its own visible read error distinct from `'unknown'`. Code:
+`claude_accounts.py`, `claude_renewal.py`, `static/claude-renewal.js`.
 
 **💾 The backup box.** On desktop, a compact one-line amber **💾 Backup needs attention ▾** item appears
 in the title bar to the right of the pane toggles—taking no vertical space and never pushing the panes
@@ -2777,49 +2762,25 @@ public identity). The app offers every label that status reports and one durable
   out their deadlines.
   Unknown/mixed tasks, real commands/tests/exports/edits/Agent work and input/ownership ambiguity
   remain holds; the waiting detail names the actual owner/task/reason.
-- **Cancel switch** is available throughout the wait, including after a page reload. It ends that
-  queued operation as **cancelled**, leaves the login unchanged and immediately re-enables Switch.
-  Once old-process stopping/closing begins, cancellation is unavailable and the UI says it is too late.
-   Running Claude sessions retain their original login until the explicit full restart. Historical restart
-   receipts describe that operation only, never the current default or proof of fleet migration.
+- Running Claude sessions retain their recorded generation login until an explicit full restart. Historical
+  restart receipts describe that operation only, never the current default or proof of fleet migration.
 
 The explicit Switch posts `{schemaVersion: 1, backend: "claude", account: "‹label›", operationId}` to
 `POST /api/claude/account-switch` — a label and this tab's operation id, never a path, credential or
-command. The pane starts the existing queued guarded restart
-(`oc_claude_restart.py --_worker --account ‹label› --close-idle --resume ‹current Manager UUID›`) and
-reports the canonical `claude-restart/1` receipt: **waiting** for work to settle (only typed pre-stop
-transients retry every 15 s) → **switching** → **starting**/**recovering** → **‹label› active** only
-with the requested destination and exact ready service. **Restored** means failed switch/verified
-old service; **recovery_required** gives `claude_restart.sh --recover ID`; refused/failed/cancelled
-retain their real partial effects. A label, exit code or log alone never proves success. The selected
-ring, usable host, Manager readiness and notice delivery are separate. Already selected is a
-zero-spawn shortcut with service unchecked, not a healthy restart receipt. The newest host-registered Manager
-receives one exact-receipt recovery-index notice after a verified switch, reconnecting if needed. The index
-has one report per affected program with current-Conductor routing on either backend, plus separate Manager,
-standalone and unresolved sections. Watched workers are untouched; waiter exit0/idle is not accepted completion.
-Missing Manager or Workflowy publication never holds switching: the local queue/notice retains pending versus
-confirmed status and stable page/message identities. No leaf is independently resumed. Partial stop/failure
-receipts survive timeout/reload/retry. Post-stop failure notices become due only after service is
-verified back; pending is not delivered. Plain successful restart/resume sends no turn by default.
+command. The route is a Class A act requiring a verified Dan door (`cloudflare_access:‹email›` or
+`paired:‹credential_id›`; bare loopback refuses `403 dan_door_required`, and Tailscale Serve is transport
+only with zero header-based identity admission). The App runs Unit 3's synchronous `oc_claude_restart`
+act (`--account ‹label›`) and returns the host's own recorded `restart_operations` row (`GET
+/api/claude/account-switch[?operationId=…]` reads that same `restart_operations` row directly). There is
+no private App-side switch JSON file and no switch-cancellation endpoint (cut per `[ap:CDRNX9]` Cut 4). A lost browser reply is resolved by reading the live Room / `restart_operations`
+state rather than replaying the switch.
 
-The operation is written to
-`~/.local/state/opencode-companion/transcription-pane/claude-account-switch.json`, so a lost reply, a second
-tab or a pane-server restart reads that same operation instead of starting another. Lifecycle truth
-stays in the engine's existing `observer_recoveries` row, not this pane projection. Unknown evidence
-remains query-only/reconcilable even if the pane died after spawn before saving its PID. GET never
-starts recovery, selection or retry; CLI recovery by the displayed ID is supported, with no new
-recovery button or confirmation. Earlier IDs retain
-their receipts after subsequent switches, so an old retry cannot create another restart.
-`GET /api/claude/accounts` reports the labels, the public identity (email/plan) and the operation;
-`GET /api/claude/account-switch[?operationId=…]` reads it. Cancel posts
-`{schemaVersion:1, backend:"claude", operationId}` to `/api/claude/account-switch/cancel`.
-A per-operation durable gate and interprocess lock arbitrate **cancelled** versus **stopping** before
-the first old-process close/stop; cancellation does not race a process signal inferred from log text.
-The waiting worker observes cancellation and exits quietly. Earlier operation IDs cannot cancel a
-newer operation. All routes use the same origin policy as the
-rest of the pane (`_claude_origin`), so the phone through the Tailscale Serve origin and the desktop on
-loopback behave the same, and no login-folder path or secret ever reaches a browser. The phases are also
-dispatched as a `oc-account-switch` document event for a page that wants to refresh its Claude rows.
+`GET /api/claude/accounts` projects the core selector (`Room.login_selection()`), enrolled labels,
+`Room.login_watch_health()`, `Room.login_signins()`, `running_accounts` from `Room.open_sessions()`, and
+Dan's tracked `claude_login_warn_lead_s` / `claude_signin_reminder_days` from `scripts/.oc_config.json`;
+no login-folder path or secret ever reaches a browser. All Claude account write routes (`account-default`,
+`account-switch`, `account-renewal`) require a verified Dan door, and switch updates dispatch an
+`oc-account-switch` document event for pages that refresh their Claude rows.
 
 `GET /api/usage?account=‹label›[&refresh=1]` reads any enrolled label's own quota without selecting it
 or reading/renewing GPT credentials. Only the account panel's deliberate **Refresh** adds `&renew=1`:
@@ -3833,36 +3794,21 @@ with no envelope and no warning. The picker stays up, its Save disabled, until t
 included), so Save cannot take the old note meanwhile; **Cancel** while the hash runs closes it and the late result is
 abandoned.
 
-**The call** (`note_writer.py`, `Handler._note_writer_route`): one sealed, one-shot run of the pinned Claude Code CLI
-(`claude_headless.launch.CLI`) in print mode, the prompt on stdin, with `--no-session-persistence` (no transcript, so it is
-never a session in the Claude host, Programs, 📦 History, trimming or `oc.sh` views; `oc.sh claude_usage`, which reads
-transcripts, does not count it either), `--safe-mode`, no setting sources, hooks off, no MCP servers, no tools and no slash
-commands, in its own process group in `~/.local/state/opencode-companion/transcription-pane/note-writer/`. It runs on the
-account captured for new work (`accounts.capture_selection(for_launch=True)`, under the account-switch gate). The selected
-annual credential goes only into the sanitized native status and print environments. A monthly lapse does not stop
-annual work. If the annual credential cannot be captured, the writer verifies the same account's monthly Max login
-and logs a fallback warning before using it. An unregistered default keeps its stored route. There is no switch of
-account, retry of a failed call or API-key fallback.
+**The call** (`note_writer.py`, `Handler._note_writer_route`, Class A Dan-door route): the Claude route
+is one ordinary admitted U2-P5 start (`oc_seat.dispatch_two_tx` with `role='worker'`, `close_on_done=1`,
+`sealed_writer=True`, and optional `output_tokens` forwarded to `CLAUDE_CODE_MAX_OUTPUT_TOKENS`), keyed by
+the press's `operationId` (`app:note-writer:<id>`), attested by Dan's verified door (or an I-3 session
+caller), reaching `Host.launch` on the selected monthly Max login and closing its row in `finally`. There
+is no unrowed `claude -p` child, no annual-credential fallback, no 300 s writer timeout, no retry loop,
+and no Anthropic API fallback. Failures return a safe typed status rather than native diagnostics, keeping
+the existing note and accepted blocks recoverable; the in-flight request is tracked by `PaneActivity` during
+quiet restarts.
 
-Annual status must identify first-party token auth; status alone does not prove the print call. Print init must
-explicitly report `apiKeySource: 'none'` with no tools or MCP servers. The call must succeed without contradictory route
-evidence. Missing native identity or plan is not a contradiction. Failures return a safe status, not native diagnostics;
-the existing note and accepted blocks stay recoverable. It stops after 300 s, when the page goes away (its connection
-closes), or on any failure, killing its process group. A running call holds `start.sh restart` like a Send. Activation
-requires the approved quiet pane restart, then reload of the desktop pane and `/m`.
-
-**Temporary OpenCode route for the boom:** while `config/claude-crunch.json`
-enables `sealed_opencode`, the same `note_writer.write` entry also accepts an
-explicit `provider/model` and effort. It calls only the public stateless
-`POST /api/experimental/generate/text`, with supplied instructions followed by
-the user material in one prompt: no tools, MCP, session or transcript. This is
-not the exact Claude print contract. The public route returns text only, so
-usage and account remain unavailable, the model is labelled requested rather
-than independently echoed, and no native receipt id is invented. A client
-timeout or closed page cannot prove the server cancelled the call. The
-ordinary Edit Note model choice is unchanged; the boom's temporary standing,
-selector and checker choices come from `sealed_models`. The in-process writer
-and boom bridge need the approved App restart before this Python change is live.
+**OpenCode route:** `note_writer.write` also accepts an explicit `provider/model` and effort, calling the
+stateless `POST /api/experimental/generate/text` directly through `backend_for` and `background_seat_policy`
+with no tools, MCP, session or transcript. This public route returns text only (usage, account, and native
+cancellation receipt remain unavailable, and the model is labelled requested rather than independently
+echoed), failing loudly on errors.
 
 **The message in view** (`messageView` in `note-editor.js`, `.opc-msg` in `note-editor.css`, shared by this window and the reply view): a window on a
 starred or retained item, and every reply, shows the message it answers while he answers it, rendered as the conversation renders it (`opcMessageMarkdown`, GFM as
@@ -5023,8 +4969,9 @@ listings.
   shows where the estate node lives, Refresh repeats what is on screen; if the daemon refuses the whole estate, View
   shows the node with that error above it. An estate of gallery nodes shows its images, chip and lightbox as one gallery
   does, all its groups in one sequence.
-- **The routes** (`server.py`), behind the same guard as `/m` (`_claude_origin`: loopback same-origin, or the configured
-  Serve origin with its login); no folder allowlist and no type filter, since the pane already sends prompts to Managers
+- **The routes** (`server.py`), behind the App's verified request doors (verified Cloudflare Access JWT, paired-device
+  cookie, or loopback — Tailscale Serve is transport only, never an identity header; `/api/files/meta` and
+  `/api/files/list` are Class E read-only `POST` routes); no folder allowlist and no type filter, since the pane already sends prompts to Managers
   that run shells, and a list would only stop Dan's own agents from showing him a file:
   - `GET|HEAD /files/‹absolute path›` (the leading `/` dropped, each segment percent-encoded; `X:/` maps to `/mnt/x/`):
     the file streamed in 256 KiB chunks with its type, `Cache-Control: no-cache`, an mtime+size `ETag` and
@@ -5453,8 +5400,10 @@ shown as a selected native account's quota. Native controls work before any of t
 
 #### Reusable GPT route/controller contract
 
-All GPT routes use the unchanged `_claude_origin` loopback / configured HTTPS Tailscale Serve policy,
-with OpenCode service authentication kept server-side. `/oc/*` uses that same policy. Inputs are
+All GPT routes use the App's verified request doors (verified Cloudflare Access JWT, paired-device cookie,
+or loopback for reads; `POST /api/chatgpt/account-switch` is a Class A Dan-door act refusing bare loopback
+with `403 dan_door_required`; Tailscale Serve is transport only, and `/oc/*` is retired), with OpenCode
+service authentication kept server-side. Inputs are
 fixed IDs, never provider/URL/argv/path overrides:
 
 - `GET /api/chatgpt/accounts` (no query): `{schemaVersion:1, backend:"chatgpt-accounts", available,

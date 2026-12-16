@@ -1271,7 +1271,7 @@ def session_payload(room: Room, sid: str) -> dict[str, Any]:
 #   id=opc-v2@turns_payload,
 #   slice_labels=opc-v2,opc-v2-reader,opc-v2-conversation,
 #   kind=ast,
-#   comment=Serve /api/v2/sessions/<sid>/turns: the one copy decision (history_archive.select_copy over the recorded row, its purge row and its transcript_path) then either one live engine read through the one decoders at that engine's own position (Claude record uuid, Neon step index, OpenCode whole list) or the archive's labelled historical copy; unchanged answers are recognised by the answer's own fingerprint and a position the source no longer holds answers 409 position_unknown.,
+#   comment=Serve /api/v2/sessions/<sid>/turns: the one copy decision (history_archive.select_copy over the recorded row, its purge row and its transcript_path) then either one live engine read through the one decoders at that engine's own position (Claude record uuid, Neon step index, OpenCode whole list) or the archive's labelled historical copy; unchanged incremental positioned reads and unchanged rev-matched whole reads answer changed: False, positionless whole reads emit reset: True so 409 recovery prunes stale DOM nodes, and a vanished position answers 409 position_unknown.,
 # ]
 def turns_payload(room: Room, sid: str, *, position: Any = None, client_rev: int | None = None,
                   after_seq: int | None = None) -> dict[str, Any]:
@@ -1279,12 +1279,17 @@ def turns_payload(room: Room, sid: str, *, position: Any = None, client_rev: int
     row = session_row(room, sid)
     turns, position_out, total, meta, source, copy, _marks = session_turns(room, sid, row, position)
     meta = {**meta, "copy": copy}
-    reset = position is None and copy == "historical"
+    reset = position is None
     rev = _fingerprint([
         (turn.get("seq"), turn.get("subject"), turn.get("text"), turn.get("thinking"),
          [(tool.get("id"), tool.get("status")) for tool in turn.get("tools") or ()])
         for turn in turns
     ])
+    if position is not None and not turns:
+        return {"ok": True, "changed": False, "session_id": sid, "context": meta.get("context"),
+                "rev": client_rev if client_rev is not None else rev, "reset_epoch": 0, "turn_count": total,
+                "turns": [], "has_more": False, "position": position_out, "source": source,
+                "copy": meta.get("copy")}
     last_seq = turns[-1]["seq"] if turns else -1
     if position is None and client_rev is not None and client_rev == rev and (
             after_seq is None or after_seq >= last_seq):

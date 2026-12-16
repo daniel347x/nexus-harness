@@ -72,12 +72,12 @@ class LegacyRoom:
         return {'ok': True, 'items': []}
 
 
-def owner(room=None, core=None, use=None, run=None):
+def owner(room=None, core=None, use=None, run=None, config_path=None):
     return claude_accounts.AccountSwitch(
         core_status=lambda: core or CORE, room=lambda: room or FakeRoom(),
         use_selection=use or (lambda label: {'changed': True, 'account': {
             'label': 'work', 'epoch': 6, 'identity': 'opaque-identity-hash'}}),
-        run_restart=run, clock=lambda: CLOCK)
+        run_restart=run, clock=lambda: CLOCK, config_path=config_path)
 
 
 def test_status_projects_the_selector_every_label_and_room_login_rows():
@@ -292,3 +292,46 @@ def test_the_module_has_no_private_switch_store_or_pid_witness():
     for name in ('claude-account-switch.json', 'claude-account-switch.log', 'STATUS_TTL', 'PENDING_TTL',
                  'STATUS_TIMEOUT', 'RESTART_TIMEOUT', '_proc_start', '_read_lifecycle', 'sqlite3'):
         assert name not in source, name
+
+
+def test_status_emits_configured_warning_thresholds_from_private_config(tmp_path):
+    cfg = tmp_path / '.oc_config.json'
+    cfg.write_text(json.dumps({
+        'claude_login_warn_lead_s': 86400,
+        'claude_signin_reminder_days': 7,
+    }), encoding='utf-8')
+    payload = owner(config_path=cfg).status()
+    assert payload['claude_login_warn_lead_s'] == 86400
+    assert payload['claude_signin_reminder_days'] == 7
+
+
+@pytest.mark.parametrize('raw_content', [
+    None,
+    'not-json',
+    '[]',
+    json.dumps({}),
+    json.dumps({'claude_login_warn_lead_s': 0, 'claude_signin_reminder_days': -1}),
+    json.dumps({'claude_login_warn_lead_s': True, 'claude_signin_reminder_days': False}),
+    json.dumps({'claude_login_warn_lead_s': '86400', 'claude_signin_reminder_days': None}),
+])
+def test_status_emits_none_for_absent_or_invalid_warning_thresholds_never_defaults(tmp_path, raw_content):
+    cfg = tmp_path / '.oc_config.json'
+    if raw_content is not None:
+        cfg.write_text(raw_content, encoding='utf-8')
+    payload = owner(config_path=cfg).status()
+    assert payload['claude_login_warn_lead_s'] is None
+    assert payload['claude_signin_reminder_days'] is None
+
+
+def test_public_status_passes_valid_thresholds_and_rejects_non_positive_or_non_finite():
+    payload = {
+        'selected': {'label': 'work', 'epoch': 1},
+        'accounts': [{'label': 'work'}],
+        'logins': HEALTH,
+        'signins': SIGNINS,
+        'claude_login_warn_lead_s': 43200.5,
+        'claude_signin_reminder_days': float('inf'),
+    }
+    reading = claude_accounts.public_status(payload)
+    assert reading['claude_login_warn_lead_s'] == 43200.5
+    assert reading['claude_signin_reminder_days'] is None
