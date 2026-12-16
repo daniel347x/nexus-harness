@@ -174,11 +174,21 @@ def _write_fake_writer_cli(
     record_file: Path | None = None,
     gate_sock: Path | None = None,
     omit_get_settings_model: bool = False,
+    assistant_model: str | None = None,
+    result_model: str | None = None,
 ) -> Path:
+    from test_claude_host_protected_write import real_get_settings_record
+
+    settings_body = real_get_settings_record()["response"]["response"]
+    settings_body["applied"]["model"] = applied_model
+    if omit_get_settings_model:
+        settings_body["applied"].pop("model")
     script = tmp_path / filename
     script.write_text(
         "import json, os, socket, sys\n"
         f"MODEL = {applied_model!r}\n"
+        f"ASSISTANT_MODEL = {assistant_model if assistant_model is not None else applied_model!r}\n"
+        f"RESULT_MODEL = {result_model if result_model is not None else applied_model!r}\n"
         f"EMAIL = {account_email!r}\n"
         f"ORG_UUID = {org_uuid!r}\n"
         f"ASSISTANT_TEXT = {assistant_text!r}\n"
@@ -191,6 +201,7 @@ def _write_fake_writer_cli(
         f"RECORD_FILE = {str(record_file) if record_file else ''!r}\n"
         f"GATE_SOCK = {str(gate_sock) if gate_sock else ''!r}\n"
         f"OMIT_SETTINGS_MODEL = {omit_get_settings_model!r}\n"
+        f"SETTINGS_BODY = {settings_body!r}\n"
         "received = []\n"
         "def _flush_record():\n"
         "    if RECORD_FILE:\n"
@@ -215,8 +226,7 @@ def _write_fake_writer_cli(
         "            body = {'account': {'email': EMAIL}, 'stored_login_organization_uuid': ORG_UUID}\n"
         "            print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': body}}), flush=True)\n"
         "        elif sub == 'get_settings':\n"
-        "            applied = {'effort': 'high'} if OMIT_SETTINGS_MODEL else {'model': MODEL, 'effort': 'high'}\n"
-        "            body = {'applied': applied, 'errors': [], 'withheld': False, 'apiProvider': 'firstParty'}\n"
+        "            body = SETTINGS_BODY\n"
         "            print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': body}}), flush=True)\n"
         "    elif msg.get('type') == 'user':\n"
         "        if GATE_SOCK:\n"
@@ -230,7 +240,7 @@ def _write_fake_writer_cli(
         "            print(json.dumps({\n"
         "                'type': 'assistant',\n"
         "                'message': {\n"
-        "                    'model': MODEL,\n"
+        "                    'model': ASSISTANT_MODEL,\n"
         "                    'content': [{'type': 'text', 'text': ASSISTANT_TEXT}],\n"
         "                    'usage': {'input_tokens': 120, 'output_tokens': 45},\n"
         "                },\n"
@@ -241,7 +251,7 @@ def _write_fake_writer_cli(
         "            'is_error': IS_ERROR,\n"
         "            'duration_ms': DURATION_MS,\n"
         "            'usage': {'input_tokens': 120, 'output_tokens': 45},\n"
-        "            'modelUsage': {MODEL: {'contextWindow': 1000000}},\n"
+        "            'modelUsage': {RESULT_MODEL: {'contextWindow': 1000000}},\n"
         "        }\n"
         "        if RESULT_FIELD is not None:\n"
         "            res_frame['result'] = RESULT_FIELD\n"
@@ -630,6 +640,60 @@ def test_host_launch_sealed_writer_unconfirmed_model_is_none_and_account_is_row_
             assert wr["model"] is None
             # Account comes solely from the sessions row's login verified by X4, never account['label'] or raw email.
             assert wr["account"] == row["login"] == REAL_PREFLIGHT["login"]
+        finally:
+            tail_task.cancel()
+            await asyncio.gather(tail_task, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+@pytest.mark.parametrize("mismatch_frame", ["assistant", "result"])
+def test_one_shot_model_mismatch_clears_returned_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch_frame: str
+) -> None:
+    """A later executed-model mismatch clears both the store and the returned one-shot model."""
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    eng = _open_full_engine(tmp_path)
+    script = _write_fake_writer_cli(
+        tmp_path,
+        **{f"{mismatch_frame}_model": "claude-sonnet-4-6"},
+    )
+    h = host_mod.Host(
+        root=tmp_path / "host-root",
+        socket_path=tmp_path / "host.sock",
+        engine_store=eng,
+        launch_builder=_real_build_with_fake_cli(script),
+        auth_reader=_h6_auth_reader,
+        bound_usage_reader=_h6_bound_usage_reader,
+        f1_config_path=cfg,
+    )
+
+    async def scenario() -> None:
+        tail_task = asyncio.create_task(channels.tail_tick(h))
+        try:
+            result = await h.launch(
+                cwd=str(tmp_path),
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="One-shot model mismatch proof.",
+                role="worker",
+                close_on_done=1,
+                sealed_writer=True,
+                one_shot_user="Return one short sentence.",
+            )
+            row = eng.read(
+                "SELECT model, drained_generation FROM sessions WHERE id = ?",
+                (result["execution_id"],),
+            )[0]
+            assert row["model"] is None
+            assert row["drained_generation"] == 1
+            assert result["model"] is None
+            assert result["writer_result"]["model"] is None
         finally:
             tail_task.cancel()
             await asyncio.gather(tail_task, return_exceptions=True)

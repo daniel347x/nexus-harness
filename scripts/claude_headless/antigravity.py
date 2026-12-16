@@ -668,7 +668,7 @@ def spawn_in_transient_scope(
 #   id=opc-neon-host@build_launch,
 #   slice_labels=opc-neon-host,opc-runtime-compat,
 #   kind=ast,
-#   comment=Build the official per-session ACP frontend command with private generation environment cleaned through service_env.child_environment plus seven Google key removals, Workflowy HTTP MCP and copied context MCP command.,
+#   comment=Build the official ACP frontend in a cleaned private generation environment with Workflowy HTTP MCP and the existing tracked agy_context_mcp.py entry point; pass its exact I-3 execution, generation and binding explicitly to the context server, with no generated script or host context RPC.,
 # ]
 def build_launch(
     *,
@@ -678,7 +678,7 @@ def build_launch(
     host_socket: str | os.PathLike[str],
     binding: str,
 ) -> dict[str, Any]:
-    """Build official ``agy acp`` command and cleaned child environment for one generation."""
+    """Build the ACP command and explicit I-3 environment for the tracked Room-backed context adapter."""
     from .launch import _resolve_bearer, resolve_workflowy_endpoint
     import service_env
 
@@ -700,6 +700,9 @@ def build_launch(
     url = endpoint["url"]
     bearer = _resolve_bearer(env)
     run_path = Path(run_dir)
+    context_script = Path(__file__).resolve().parent.parent / "agy_context_mcp.py"
+    if not context_script.is_file():
+        raise FileNotFoundError(context_script)
     servers = [
         {
             "type": "http",
@@ -710,8 +713,11 @@ def build_launch(
         {
             "name": "context",
             "command": sys.executable,
-            "args": ["-B", str(run_path / "context_mcp.py")],
-            "env": [],
+            "args": ["-B", str(context_script)],
+            "env": [
+                {"name": name, "value": env[name]}
+                for name in ("AGY_CONTEXT_EXECUTION_ID", "AGY_CONTEXT_GENERATION", "AGY_CONTEXT_BINDING")
+            ],
         },
     ]
     native_log = str(run_path / "native-acp.log")
@@ -1864,7 +1870,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.launch,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=D-3/B2/U1/F3/O1/CQ-3 Neon generation-1 launch: requires canonical antigravity/<native> model (translated once via oc_backend.native_model_arg) and canonical effort (zero xhigh default), enforces kernel-attested job peer when attested_job_start=True (forwarding attested_peer into sessions.start instead of attested_job_start), creates session_dir/workspace and materializes .agents/hooks.json strictly inside it when cwd omitted (a Neon session started with an explicit --cwd runs without the delete-guard hook), writes immutable system-prompt.txt directly under session_dir (sessions.run_dir), enforces fail-closed neon_gate.require_open inside BEGIN IMMEDIATE before sessions.start under start_write_modules(), spawns in transient scope with pre-exec vs post-spawn close_failed_start distinction, and runs synchronous setup_acp by default (auto_setup=True; setup failure stops child and closes failed start with before_process_ran=False under close_write_modules()).,
+    #   comment=Launch Neon generation 1 with canonical model/effort, private root prompt and workspace-only hooks; check neon_gate and forward caller_check/require_seat into sessions.start in one transaction, preserving exclusive kernel-attested job starts, transient-scope spawn, pre-exec versus post-spawn failed-start handling, synchronous ACP setup and cleanup.,
     # ]
     async def launch(
         self,
@@ -1888,6 +1894,7 @@ class Runtime:
         requested_rung: str | None = None,
         prompt_source: str | None = None,
         caller_check: Mapping[str, Any] | None = None,
+        require_seat: str | None = None,
         preflight: Mapping[str, Any] | None = None,
         start_args: Mapping[str, Any] | None = None,
         catalog: Mapping[str, Any] | None = None,
@@ -1898,7 +1905,7 @@ class Runtime:
         _source_engine_session_id: str | None = None,
         _native_source: str | None = None,
     ) -> dict[str, Any]:
-        """Start Neon generation 1 strictly on engine.sqlite3 and transient scope under engine-room.slice."""
+        """Start Neon generation 1 with atomic caller/required-seat checks and a transient engine-room.slice scope."""
         import model_catalog
         import oc_backend
         from engine import state as engine_state
@@ -1988,6 +1995,7 @@ class Runtime:
                     tx,
                     core_row=core_row,
                     caller_check=caller_check,
+                    require_seat=require_seat,
                     preflight=preflight,
                     start_args=start_args,
                     native_source=_native_source,

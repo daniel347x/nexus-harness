@@ -181,24 +181,20 @@ def _extract_claude_usage(usage: Mapping[str, Any] | None) -> int | None:
     return sum(v for v in parts if type(v) is int and v >= 0)
 
 
-def validate_protected_readback(
-    record: Any,
-    expanded_exclusions: frozenset[str],
-    catalog: Mapping[str, Any] | None,
-) -> tuple[bool, str | None, str | None, str | None]:
-    """Validate §11.3 leg 2 / §5.2 readback fields for a protected Claude write.
-
-    Returns ``(ok, applied_model, refusal_code, detail)``.
-    Refuses on: non-success status, missing response body, ``ineligible``, invalid/non-empty ``errors``,
-    ``withheld`` anything other than absent or literal ``False``, absent ``applied.model``,
-    non-first-party/API-key route fields, or catalog model family excluded / unproved.
-    """
+# @beacon[
+#   id=claude-headless@_validate_settings_readback,
+#   slice_labels=opc-claude-host-sessions,opc-claude-seats,
+#   kind=ast,
+#   comment=Validate the single native get_settings envelope and its actual installed-engine route facts: applied.apiProvider firstParty, served_settings_state ok and one source object naming flagSettings, plus model and optional refusal fields; the same validator serves initial confirmation and every protected write without a fallback reply shape.,
+# ]
+def _validate_settings_readback(record: Any) -> tuple[bool, str | None, str | None, str | None]:
+    """Return the native model only for the supported route in the observed Claude Code reply shape."""
     if not isinstance(record, Mapping) or record.get("status") != "success":
         return (False, None, "readback_failed", "get_settings readback did not succeed")
     outer = record.get("response")
     if not isinstance(outer, Mapping):
         return (False, None, "readback_missing_field", "get_settings response envelope missing")
-    body = outer.get("response") if isinstance(outer.get("response"), Mapping) else outer
+    body = outer.get("response")
     if not isinstance(body, Mapping):
         return (False, None, "readback_missing_field", "get_settings response body missing")
 
@@ -233,20 +229,47 @@ def validate_protected_readback(
     if not isinstance(applied_model, str) or not applied_model.strip():
         return (False, None, "readback_missing_field", "get_settings readback missing applied.model")
 
-    if "apiProvider" in body and body["apiProvider"] != "firstParty":
+    if applied.get("apiProvider") != "firstParty":
         return (
             False,
             None,
-            "readback_ineligible",
-            f"get_settings apiProvider={body['apiProvider']!r} is not firstParty",
+            "readback_missing_field" if "apiProvider" not in applied else "readback_ineligible",
+            "get_settings applied.apiProvider is missing or is not firstParty",
         )
-    if body.get("apiKey") or body.get("apiKeySource"):
+    if any(part.get(key) for part in (body, applied) for key in ("apiKey", "apiKeySource")):
         return (False, None, "readback_ineligible", "get_settings readback reports API key billing")
+    if body.get("served_settings_state") != "ok":
+        return (
+            False, None,
+            "readback_missing_field" if "served_settings_state" not in body else "readback_ineligible",
+            "get_settings served_settings_state is missing or is not ok",
+        )
+    sources = body.get("sources")
+    if not (
+        isinstance(sources, list) and len(sources) == 1
+        and isinstance(sources[0], Mapping) and sources[0].get("source") == "flagSettings"
+    ):
+        return (
+            False, None,
+            "readback_missing_field" if "sources" not in body else "readback_ineligible",
+            "get_settings sources must contain exactly one native entry naming flagSettings",
+        )
+    return (True, applied_model.strip(), None, None)
 
+
+def validate_protected_readback(
+    record: Any,
+    expanded_exclusions: frozenset[str],
+    catalog: Mapping[str, Any] | None,
+) -> tuple[bool, str | None, str | None, str | None]:
+    """Validate the native route once, then prove its canonical model against the protected program's catalog."""
     import oc_backend
 
+    ok, applied_model, code, detail = _validate_settings_readback(record)
+    if not ok:
+        return (False, None, code, detail)
     try:
-        canonical_applied = oc_backend.canonical_model_id("claude", applied_model.strip())
+        canonical_applied = oc_backend.canonical_model_id("claude", applied_model)
     except oc_backend.SeatError as err:
         return (False, None, "not_proved", f"unrecognized Claude readback model {applied_model!r}: {err}")
 
@@ -269,7 +292,7 @@ class NativeSession:
         sid: str,
         execution_id: str,
         generation: int,
-        process: channels.Process,
+        process: channels.Process | None,
         spool_path: str,
         run_dir: str,
         binding: str | None = None,
@@ -291,7 +314,8 @@ class NativeSession:
         self.binding = binding
         self.input_stream_known = bool(input_stream_known)
         self.adopted = bool(adopted)
-        self.applied_model: str | None = applied_model
+        self.applied_model = applied_model.removeprefix("anthropic/") if isinstance(applied_model, str) else None
+        self.confirmed_canonical_model: str | None = None
         self.boot_id = boot_id
         self.glob_honours_gitignore = bool(glob_honours_gitignore)
         self.proc = Path(proc)
@@ -569,7 +593,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=I-12 Claude write-and-answer: requires explicit delivery ('steer'|'queue'), writes native priority:'later' for 'queue' and omits priority for 'steer' (never 'now'), verifies passing/marked/witness row in engine.sqlite3, runs §5.2 protected readback before NativeSession.writer's synchronous guard, and answers written only once every frame byte is in the zero-buffered FIFO pipe (or refused / stdin_ended_mid_frame) with zero host receipts.,
+    #   comment=I-12 Claude write-and-answer: requires explicit delivery ('steer'|'queue'), writes native priority:'later' for 'queue' and omits priority for 'steer' (never 'now'), verifies passing/marked/witness row in engine.sqlite3, runs §5.2 protected readback before NativeSession.writer's synchronous guard, clears both resident model confirmations when the store model is cleared, and answers written only once every frame byte is in the zero-buffered FIFO pipe (or refused / stdin_ended_mid_frame) with zero host receipts.,
     # ]
     async def send(
         self,
@@ -655,6 +679,7 @@ class NativeSession:
                     with self.host.engine_store.write("state") as tx:
                         session_writers.clear_model(tx, session=self.execution_id, generation=self.generation)
                 self.applied_model = None
+                self.confirmed_canonical_model = None
                 return {
                     "status": "refused",
                     "code": ref_code or "protected_write_refused",
@@ -772,46 +797,31 @@ class NativeSession:
             self._pending_control_subtypes.pop(rid, None)
 
     def _apply_initial_settings_reply(self, reply: Mapping[str, Any]) -> None:
+        """Confirm the initial model only through the same native route validator used by protected writes."""
         import oc_backend
 
         self.confirmed_canonical_model = None
+        self.applied_model = None
         self.route_supported = False
-        parsed = controls.parse_readback(reply)
-        applied_model = parsed.get("model") if isinstance(parsed, Mapping) else None
-        if isinstance(applied_model, str) and applied_model.strip():
-            bare = applied_model.strip()
-            self.applied_model = bare
-            try:
-                canonical = oc_backend.canonical_model_id("claude", bare)
-            except oc_backend.SeatError:
-                return
-            self.confirmed_canonical_model = canonical
-            route_ok = False
-            if isinstance(reply, Mapping) and reply.get("status") == "success":
-                outer = reply.get("response")
-                body = outer.get("response") if isinstance(outer, Mapping) and isinstance(outer.get("response"), Mapping) else outer
-                if isinstance(body, Mapping):
-                    inelig = body.get("ineligible")
-                    errs = body.get("errors")
-                    withheld = body.get("withheld")
-                    api_provider = body.get("apiProvider")
-                    route_ok = (
-                        inelig in (False, None)
-                        and ("errors" not in body or (isinstance(errs, list) and len(errs) == 0))
-                        and ("withheld" not in body or withheld is False)
-                        and ("apiProvider" not in body or api_provider == "firstParty")
-                        and not body.get("apiKey")
-                        and not body.get("apiKeySource")
-                    )
-            self.route_supported = route_ok
-            if self.host.engine_store is not None:
-                with self.host.engine_store.write("state") as tx:
-                    session_writers.confirm_model(
-                        tx,
-                        session=self.execution_id,
-                        generation=self.generation,
-                        model=canonical,
-                    )
+        ok, bare, code, detail = _validate_settings_readback(reply)
+        if not ok:
+            logger.warning("Claude initial get_settings not confirmed for %s: %s: %s", self.execution_id, code, detail)
+            return
+        try:
+            canonical = oc_backend.canonical_model_id("claude", bare)
+        except oc_backend.SeatError:
+            return
+        self.applied_model = bare
+        self.confirmed_canonical_model = canonical
+        self.route_supported = True
+        if self.host.engine_store is not None:
+            with self.host.engine_store.write("state") as tx:
+                session_writers.confirm_model(
+                    tx,
+                    session=self.execution_id,
+                    generation=self.generation,
+                    model=canonical,
+                )
 
     async def verify_initial_settings(self) -> None:
         """Read native get_settings once initialized and confirm sessions.model by CAS (U3-P1)."""
@@ -898,13 +908,13 @@ class NativeSession:
         from engine.identity import IdentityRefused
         from engine.store import StoreError
 
-        rec = getattr(decision, "record", None)
+        rec = decision.record
         refusal = (
             rec.get("refusal")
             if isinstance(rec, Mapping) and rec.get("refusal")
             else {
                 "outcome": rec.get("outcome") if isinstance(rec, Mapping) else None,
-                "message": getattr(decision, "message", ""),
+                "message": decision.message or "",
             }
         )
         # Full Claude I-3 session attestation checked by engine.state.sessions.check_caller:
@@ -1078,7 +1088,14 @@ class NativeSession:
             )
         self._enqueue_raw(response_raw.encode("utf-8") + b"\n", "permission", {"request_id": rid})
 
+    # @beacon[
+    #   id=claude-headless@NativeSession._project_frame,
+    #   slice_labels=opc-claude-host-sessions,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Sole Claude frame projector for resident output and ended nonresident spools: isolate sidechains, commit primary context and model clears with the exact frame end under R32-1, attach that byte offset to every rejected wire event, and resolve live controls or one-shot results without a second state reader.,
+    # ]
     def _project_frame(self, event: Mapping[str, Any], text: str, end_offset: int) -> None:
+        """Project a parsed frame's effects and exact byte end through the single R32-1 writer."""
         typ = event.get("type")
         is_sidechain = event.get("parent_tool_use_id") is not None or event.get("isSidechain") is True
 
@@ -1090,7 +1107,8 @@ class NativeSession:
         one_shot_result: dict[str, Any] | None = None
 
         if typ == "control_request":
-            self._handle_control_request(event, text)
+            if self.process is not None:
+                self._handle_control_request(event, text)
         elif typ == "control_response":
             resp = event.get("response") if isinstance(event.get("response"), Mapping) else {}
             rid = resp.get("request_id")
@@ -1109,6 +1127,7 @@ class NativeSession:
                 if self.verify_model_witness(init_model):
                     clear_model = True
                     self.applied_model = None
+                    self.confirmed_canonical_model = None
             elif typ == "stream_event":
                 stream = event.get("event") if isinstance(event.get("event"), Mapping) else {}
                 s_type = stream.get("type")
@@ -1139,6 +1158,7 @@ class NativeSession:
                 if self.verify_model_witness(msg.get("model"), api_error=api_err):
                     clear_model = True
                     self.applied_model = None
+                    self.confirmed_canonical_model = None
                 toks = _extract_claude_usage(msg.get("usage"))
                 if toks is not None:
                     context_tokens = toks
@@ -1159,6 +1179,7 @@ class NativeSession:
                     if self.verify_model_witness(m_name, api_error=bool(event.get("is_error"))):
                         clear_model = True
                         self.applied_model = None
+                        self.confirmed_canonical_model = None
                     if isinstance(m_info, Mapping) and type(m_info.get("contextWindow")) is int:
                         context_window = m_info["contextWindow"]
                 if self.one_shot_future is not None and not self.one_shot_future.done():
@@ -1175,7 +1196,7 @@ class NativeSession:
             elif typ == "rate_limit_event":
                 info = event.get("rate_limit_info") if isinstance(event.get("rate_limit_info"), Mapping) else {}
                 if info.get("status") == "rejected":
-                    wire_refusal = {"kind": "rate_limit_rejected", "rate_limit_info": dict(info)}
+                    wire_refusal = {"kind": "rate_limit_rejected", "offset": end_offset, "rate_limit_info": dict(info)}
 
         self._record_output_commit(
             end_offset,
@@ -1188,14 +1209,22 @@ class NativeSession:
         if one_shot_result is not None and self.one_shot_future is not None and not self.one_shot_future.done():
             self.one_shot_future.set_result(one_shot_result)
 
+    def _project_output_frame(self, raw: bytes, end_offset: int) -> None:
+        """Parse one complete native JSON frame before committing its exact byte end and effects."""
+        text = raw.decode("utf-8")
+        event = json.loads(text)
+        if not isinstance(event, dict):
+            raise ValueError("native stdout frame is not a JSON object")
+        self._project_frame(event, text, end_offset)
+
     # @beacon[
     #   id=opc@NativeSession.stdout,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Read generation stdout.bin from committed read_offset, parse complete JSON frames, forward Bash delete-guard denials with tool_use_id and I-3 attestation to oc_delete_guard.send_denial_notice, commit read_offset/context/model/wire_refusal atomically under R32-1, and resolve one_shot_future on native result frames.,
+    #   comment=Read generation stdout.bin from committed read_offset through the shared complete-frame parser, forward Bash delete-guard denials with tool_use_id and I-3 attestation, commit exact byte offsets/context/model/wire_refusal atomically under R32-1, and resolve one_shot_future on result frames; unreadable, malformed or incomplete output fails the reader without proving drain.,
     # ]
     async def stdout(self) -> None:
-        """Continuously tail stdout.bin and commit each frame's read_offset/effects via sessions.record_output."""
+        """Tail complete stdout frames through the shared parser; a failed parse never proves drain."""
         frame_start = self.process.stdout.offset
         tail = bytearray()
         frame_size = 0
@@ -1217,18 +1246,9 @@ class NativeSession:
                     tail.clear()
                 if complete:
                     end_offset = frame_start + frame_size
-                    if not oversize:
-                        try:
-                            text = bytes(tail).decode("utf-8")
-                            event = json.loads(text)
-                            if isinstance(event, dict):
-                                self._project_frame(event, text, end_offset)
-                            else:
-                                self._record_output_commit(end_offset)
-                        except (UnicodeError, ValueError, RecursionError):
-                            self._record_output_commit(end_offset)
-                    else:
-                        self._record_output_commit(end_offset)
+                    if oversize:
+                        raise ValueError("native stdout frame exceeds the parser bound")
+                    self._project_output_frame(bytes(tail), end_offset)
                     frame_start = end_offset
                     self.process.stdout.checkpoint = frame_start
                     tail.clear()
@@ -1236,20 +1256,7 @@ class NativeSession:
                     oversize = False
 
         if frame_size:
-            end_offset = frame_start + frame_size
-            if not oversize:
-                try:
-                    text = bytes(tail).decode("utf-8")
-                    event = json.loads(text)
-                    if isinstance(event, dict):
-                        self._project_frame(event, text, end_offset)
-                    else:
-                        self._record_output_commit(end_offset)
-                except (UnicodeError, ValueError, RecursionError):
-                    self._record_output_commit(end_offset)
-            else:
-                self._record_output_commit(end_offset)
-            self.process.stdout.checkpoint = end_offset
+            raise ValueError("native stdout ended with an incomplete frame")
 
     async def stderr(self) -> None:
         """Drain stderr.bin to EOF without blocking stdout or exit."""
@@ -1260,10 +1267,10 @@ class NativeSession:
     #   id=opc@NativeSession.exited,
     #   slice_labels=opc-claude-host-sessions,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Await verified pidfd process exit, close stdin, await stdout and stderr EOF so final record_output commits under R32-1, fail any pending control or one_shot_future (writer_exited_before_result), then commit sessions.record_drained monotonically under drain_write_modules() (releasing bound X12 purge_uses) and release writer and resident map entries without clobbering replacement generations.,
+    #   comment=Await verified pidfd exit and both output readers, report reader failures without advancing drained_generation or releasing X12 holds, fail pending controls and one_shot_future, and commit record_drained only after successful EOF; always release the writer, completion event and resident entry without clobbering a replacement generation.,
     # ]
     async def exited(self) -> None:
-        """Finish end-of-process drain and commit drained_generation once reaped and readers hit EOF."""
+        """Record proved drain only after both readers succeed; finish cleanup even on reader failure."""
         from engine import state as engine_state
 
         await self.process.wait()
@@ -1272,8 +1279,18 @@ class NativeSession:
             await self.process.stdin.wait_closed()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
-        if len(self.tasks) >= 3:
-            await asyncio.gather(self.tasks[1], self.tasks[2], return_exceptions=True)
+        readers_ok = len(self.tasks) >= 3
+        if readers_ok:
+            reader_results = await asyncio.gather(self.tasks[1], self.tasks[2], return_exceptions=True)
+            for name, result in zip(("stdout", "stderr"), reader_results):
+                if isinstance(result, BaseException):
+                    readers_ok = False
+                    logger.error(
+                        "Claude %s reader failed for %s generation %s; drain not recorded: %s: %s",
+                        name, self.execution_id, self.generation, type(result).__name__, result,
+                    )
+        else:
+            logger.error("Claude output readers missing for %s; drain not recorded", self.execution_id)
         for fut in list(self.controls_pending.values()):
             if not fut.done():
                 fut.set_exception(RuntimeError("native process exited before control response"))
@@ -1286,37 +1303,59 @@ class NativeSession:
                     extra={"execution_id": self.execution_id, "generation": self.generation},
                 )
             )
-        if self.host.engine_store is not None:
-            with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
-                session_writers.record_drained(tx, session=self.execution_id, generation=self.generation)
-        self.writes.put_nowait(None)
-        self.drained_event.set()
-        if self.host.sessions.get(self.sid) is self:
-            self.host.sessions.pop(self.sid, None)
+        try:
+            if readers_ok and self.host.engine_store is not None:
+                with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
+                    session_writers.record_drained(tx, session=self.execution_id, generation=self.generation)
+        finally:
+            self.drain_queued_as_not_written()
+            self.writes.put_nowait(None)
+            self.drained_event.set()
+            if self.host.sessions.get(self.sid) is self:
+                self.host.sessions.pop(self.sid, None)
 
 
+# @beacon[
+#   id=claude-headless@_drain_spool_file_to_eof,
+#   slice_labels=opc-claude-host-sessions,
+#   kind=ast,
+#   comment=Replay an ended nonresident Claude spool through NativeSession's shared JSON parser and frame projector, committing each parsed byte end and its R32-1 effects; missing, unreadable, short or incomplete spools raise before record_drained can release X12 holds.,
+# ]
 def _drain_spool_file_to_eof(
-    engine_store: EngineStore,
+    host: "Host",
     execution_id: str,
     generation: int,
     spool_path: str,
     start_offset: int,
+    *,
+    applied_model: str | None = None,
 ) -> int:
-    """Synchronously read any remaining bytes of an ended generation's spool and commit under R32-1."""
-    path = Path(spool_path)
-    if not path.is_file():
-        return start_offset
-    size = path.stat().st_size
-    if size > start_offset:
-        with engine_store.write("state") as tx:
-            session_writers.record_output(
-                tx,
-                session=execution_id,
-                spool_generation=generation,
-                spool_path=spool_path,
-                read_offset=size,
-            )
-    return max(size, start_offset)
+    """Project every unread complete frame of a proved-ended generation; no size-only cursor jump."""
+    session = NativeSession(
+        host,
+        sid=_session_key(execution_id),
+        execution_id=execution_id,
+        generation=generation,
+        process=None,
+        spool_path=spool_path,
+        run_dir=str(Path(spool_path).parent),
+        input_stream_known=False,
+        applied_model=applied_model,
+    )
+    offset = start_offset
+    with Path(spool_path).open("rb") as source:
+        if source.seek(0, os.SEEK_END) < start_offset:
+            raise channels.ShortFile("native spool is shorter than its committed read_offset")
+        source.seek(start_offset)
+        while raw := source.readline(PARSE_LIMIT + 1):
+            if len(raw) > PARSE_LIMIT:
+                raise ValueError("native stdout frame exceeds the parser bound")
+            if not raw.endswith(b"\n"):
+                raise ValueError("native stdout ended with an incomplete frame")
+            end_offset = offset + len(raw)
+            session._project_output_frame(raw, end_offset)
+            offset = end_offset
+    return offset
 
 
 class Host:
@@ -1507,7 +1546,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=D-3/B2/U1/O1/H6/F1 Claude generation-1 launch: mints or validates native_uuid, requires canonical anthropic/<native> model (translated once via oc_backend.native_model_arg for launch.build_launch), required canonical effort and absolute cwd, computes F1 bound-login and quota preflight strictly outside launch_lock and SQLite via accounts.prepare_claude_preflight (one path, zero caller-supplied preflight/account), enforces kernel-attested job peer when attested_job_start=True, supports sealed_writer=True, writes birth snapshot directly under session_dir, commits sessions.start under start_write_modules(), spawns g000001 FIFO with that exact admitted account and pre-exec vs post-spawn close_failed_start distinction, and runs host-owned _initialize_session.,
+    #   comment=Launch Claude generation 1 with canonical model/effort/cwd and host-owned F1 preflight outside launch_lock and SQLite; forward caller_check and require_seat into the atomic sessions.start transaction, preserving exclusive kernel-attested job starts, sealed writers, root birth snapshots, exact admitted account, FIFO spawn, failed-start distinction and host-owned initialization.,
     # ]
     async def launch(
         self,
@@ -1534,6 +1573,7 @@ class Host:
         prompt_source: str | None = None,
         workflowy_url: str | None = None,
         caller_check: Mapping[str, Any] | None = None,
+        require_seat: str | None = None,
         start_args: Mapping[str, Any] | None = None,
         catalog: Mapping[str, Any] | None = None,
         auto_initialize: bool = True,
@@ -1544,7 +1584,7 @@ class Host:
         one_shot_user: str | None = None,
         start_key: str | None = None,
     ) -> dict[str, Any]:
-        """Start Claude generation 1 strictly on engine.sqlite3 with root birth snapshot and B2/D-3/U1/O1/H6 rules."""
+        """Start Claude generation 1 with atomic caller/required-seat checks and B2/D-3/U1/O1/H6 rules."""
         import model_catalog
         import oc_backend
         from engine import state as engine_state
@@ -1665,6 +1705,7 @@ class Host:
                     tx,
                     core_row=core_row,
                     caller_check=caller_check,
+                    require_seat=require_seat,
                     preflight=eff_preflight,
                     start_args=start_args,
                     start_key=start_key,
@@ -1971,7 +2012,7 @@ class Host:
     #   id=claude-headless@Host.fork,
     #   slice_labels=opc-claude-host-sessions,opc-host-core,
     #   kind=ast,
-    #   comment=D-3/B2/U1/F1 Claude native fork: reads base via Room.session(live=False), verifies root birth snapshot (snapshot_missing), inherits canonical model/effort/cwd/prompt, computes F1 fork-affinity and quota preflight strictly outside launch_lock and SQLite via accounts.prepare_claude_preflight (one path, surfacing parent_login_not_kept on fallback), commits sessions.start with X12 native_source under start_write_modules(), materializes birth snapshot under child session_dir, executes launch.build_launch(--resume base --fork-session --session-id child) with that exact admitted account and U1 pre-exec vs post-spawn close_failed_start, and runs host-owned _initialize_session.,
+    #   comment=Fork Claude from Room.session and the verified root birth snapshot, inheriting model/effort/cwd/prompt and computing host-owned F1 affinity/quota preflight outside launch_lock and SQLite; pass caller_check, require_seat and X12 native_source into sessions.start, then preserve the child snapshot, admitted account, native fork flags, failed-start distinction and initialization.,
     # ]
     async def fork(
         self,
@@ -1998,11 +2039,12 @@ class Host:
         prompt_source: str | None = None,
         workflowy_url: str | None = None,
         caller_check: Mapping[str, Any] | None = None,
+        require_seat: str | None = None,
         start_args: Mapping[str, Any] | None = None,
         catalog: Mapping[str, Any] | None = None,
         auto_initialize: bool = True,
     ) -> dict[str, Any]:
-        """Fork an existing Claude session into a new child execution row on engine.sqlite3."""
+        """Fork a Claude session with caller and required-seat authority checked in the start transaction."""
         import model_catalog
         import oc_backend
         from engine import state as engine_state
@@ -2124,6 +2166,7 @@ class Host:
                     tx,
                     core_row=core_row,
                     caller_check=caller_check,
+                    require_seat=require_seat,
                     preflight=eff_preflight,
                     start_args=start_args,
                     native_source=native_source,
@@ -2381,7 +2424,7 @@ class Host:
     #   id=opc@Host.resume,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Narrow D-3/B2/CH-R/F1 Claude resume: requires execution_id and expect_generation only (zero caller cwd/system_prompt/effort/preflight/account), verifies root run_dir birth snapshot and computes F1 bound-login/quota preflight (applying fork affinity on fork sessions) strictly outside launch_lock and SQLite via accounts.prepare_claude_preflight, enforces CH-R attested_peer on recovery=True, commits next_generation with that preflight under resume_write_modules(), drains prior generation under drain_write_modules(), passes that exact admitted account to launch.build_launch, and runs host-owned _initialize_session.,
+    #   comment=Resume Claude with expected generation, verified birth snapshot and host-owned F1 preflight outside launch_lock and SQLite; preserve CH-R recovery attestation and next_generation ordering, require successful resident drain or replay every nonresident spool frame under R32-1 before record_drained releases X12, then spawn with the admitted account and initialize the new generation.,
     # ]
     async def resume(
         self,
@@ -2400,7 +2443,7 @@ class Host:
         stop_grace_s: float = close_task.STOP_GRACE_S,
         kill_grace_s: float = close_task.KILL_GRACE_S,
     ) -> dict[str, Any]:
-        """Resume a Claude session into generation g+1 under narrow D-3, B2, and CH-R rules."""
+        """Resume under D-3/B2/CH-R only after the prior generation's output drain is proved."""
         import model_catalog
         import oc_backend
         from engine import state as engine_state
@@ -2656,9 +2699,12 @@ class Host:
                     )
                 if old_session is not None:
                     await old_session.drained_event.wait()
+                    drained = Room(self.engine_store).session(exec_id, live=False)
+                    if not drained["ok"] or drained["data"]["drained_generation"] != g:
+                        raise SendBusy("generation_end_not_known", f"generation {g} output drain was not proved")
                 else:
                     if isinstance(g_spool, str) and g_spool:
-                        _drain_spool_file_to_eof(self.engine_store, exec_id, g, g_spool, g_offset)
+                        _drain_spool_file_to_eof(self, exec_id, g, g_spool, g_offset, applied_model=row["model"])
                     with self.engine_store.write(engine_state.drain_write_modules()) as tx:
                         session_writers.record_drained(tx, session=exec_id, generation=g)
 
