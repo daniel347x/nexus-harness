@@ -199,6 +199,12 @@ kind = "job"
 unit = "oc-payload-proxy.service"
 acts = []
 
+[[non_session_actors]]
+id = "job:oc-opencode-restart"
+kind = "job"
+unit = "oc-opencode-restart.service"
+acts = ["own_failure", "notice", "opencode_restart"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
@@ -265,6 +271,14 @@ owner_unit = "unit9"
 manager = "system"
 class = "timer_job"
 timer = "usage-db-backup.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-opencode-restart.service"
+owner_unit = "unit3"
+manager = "system"
+class = "timer_job"
+timer = "oc-opencode-restart.timer"
 halt_class = "pause"
 
 [[fields]]

@@ -13,17 +13,25 @@
 #   --warm           probe/install, verified pidfd SIGTERM/wait/start; proxy untouched.
 #   --compact-store  with a planned restart, the one offline VACUUM after the first Keep trim.
 #   --receipt-file   write the Contract C v2 JSON receipt to the given path (passed explicitly to opencode_server.py).
+#   --after-stop --key KEY             queue a stop-gated restart request (primary-only).
+#   --cancel-request ID --reason TEXT  cancel a waiting/ready restart request (requester or primary).
+#   --recover-run RUN_ID               mark an ended started restart run 'not known' (primary-only).
+#   --request-status [ID]              read one or all restart requests through Room (read-only).
+#   --drain-ready                      serial unit entry: drain ready cohort and execute warm restart outside SQLite.
+#   --install-restart-unit             render and install oc-opencode-restart.{service,timer}.
 #   --help           the full usage. At most one mode; --compact-store, --json and --receipt-file are options beside it.
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 _roc_skip=0
+_roc_refresh=1
 for _roc_a in "$@"; do
   case "$_roc_a" in
-    --check|-h|--help) _roc_skip=1; break ;;
+    --check|-h|--help|--request-status) _roc_skip=1; break ;;
+    --after-stop|--cancel-request|--recover-run|--install-restart-unit) _roc_refresh=0 ;;
   esac
 done
 OPC_PRELUDE_SCRIPT=scripts/restart_oc_server.sh
-OPC_PRELUDE_REFRESH=1
+OPC_PRELUDE_REFRESH=$_roc_refresh
 OPC_PRELUDE_SKIP=$_roc_skip
 if [ -f "$HERE/_published_source_prelude.sh" ]; then
   source "$HERE/_published_source_prelude.sh"
