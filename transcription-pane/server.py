@@ -39,6 +39,7 @@ import threading
 import time
 from typing import NamedTuple
 from urllib.parse import quote, unquote, urlencode, urlsplit, parse_qs
+import uuid
 
 HERE = pathlib.Path(__file__).resolve().parent
 STATIC = HERE / "static"
@@ -2617,11 +2618,11 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._note_writer_route,
     #   slice_labels=opc-pane,opc-app-surface,
     #   kind=ast,
-    #   comment=Preserves Refine's exact schemaVersion 1 prompt and optional positive outputTokens through the one admitted writer, with a Dan door and in-flight restart accounting; no second transport.,
+    #   comment=Preserves Refine's exact schemaVersion 1 prompt and optional positive outputTokens through the one admitted writer, minting operationId at receipt and forwarding the verified Dan door via ONE declared signature with in-flight restart accounting; no second transport.,
     # ]
     def _note_writer_route(self, query):
         try:
-            self._admit_write("/api/note-writer")
+            door = self._admit_write("/api/note-writer")
             if self.command != "POST":
                 raise ReaderError(405, "method", "the note writer is POST only")
             args = self._json_args(query, note_writer.BODY_LIMIT)
@@ -2631,10 +2632,11 @@ class Handler(BaseHTTPRequestHandler):
                     or not all(isinstance(args[key], str) for key in ("system", "user", "model", "effort"))
                     or ("outputTokens" in args and (type(args["outputTokens"]) is not int or args["outputTokens"] <= 0))):
                 raise ReaderError(400, "schema", "the note writer takes schemaVersion 1, system, user, model and effort, with optional positive integer outputTokens")
+            operation_id = str(uuid.uuid4())
             write = getattr(self.server, "note_writer", None) or note_writer.write
-            allowance = {"output_tokens": args["outputTokens"]} if "outputTokens" in args else {}
             reply = write(args["system"], args["user"], args["model"], args["effort"],
-                          gone=self._client_gone, **allowance)
+                          gone=self._client_gone, output_tokens=args.get("outputTokens"),
+                          operation_id=operation_id, door=door)
             return self._json(200, {"schemaVersion": 1, **reply})
         except note_writer.WriterError as error:
             if error.status == "gone":

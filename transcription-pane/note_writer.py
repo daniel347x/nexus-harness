@@ -3,14 +3,13 @@
 The Edit Note window builds the prompt (its words live in static/refine-defaults.js, beside the
 other Refine prompts) and posts it here; this module answers the model's text or a plain error.
 
-The Claude route is one ordinary admitted start through U2-P5: a rowed Claude session whose first
-deadline is written in the row's own transaction, its first input ending with ``--close``, keyed
-by the press's ``operationId`` (design rev 26 §3.15). It is reached only through the injectable
-``admitted_start`` seam, which receives the exact ``system`` and ``user`` strings and the optional
-``output_tokens`` the page asked for (``CLAUDE_CODE_MAX_OUTPUT_TOKENS`` is the U2-P5 owner's to set).
-The U2-P5 one-shot start and its ``output_tokens`` forwarding are not built at this base (Wave 18
-Units 2 and 3), so the default seam refuses by name instead of an unrowed ``claude -p`` child or a
-second transport.
+The Claude route is one ordinary admitted start through U2-P5 (``oc_seat.dispatch_two_tx`` with
+``role='worker'``, ``close_on_done=1``, ``sealed_writer=True``, and optional ``output_tokens``),
+reaching H6's extended existing ``Host.launch`` verb: a rowed Claude session whose first deadline
+is written in the row's own transaction, keyed by the press's ``operationId`` (``app:note-writer:<id>``),
+attested by Dan's verified door (or I-3 session caller), forwarding ``output_tokens`` to
+``CLAUDE_CODE_MAX_OUTPUT_TOKENS`` and closing its row in ``finally``. There is no second start
+client, no new host IPC verb, no unrowed ``claude -p`` child and no Anthropic API fallback.
 
 The OpenCode route is one stateless ``POST /api/experimental/generate/text`` through RB-3
 ``backend_for`` and ``background_seat_policy``, failing loudly: it has no session, no tools, no
@@ -23,12 +22,62 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from pathlib import Path
+import sqlite3
 import time
+import uuid
 
 import model_catalog  # the one models catalog: no model or effort list lives here
 
+_REPO = Path(__file__).resolve().parent.parent
 SYSTEM_LIMIT = 64 * 1024    # UTF-8 bytes; the system prompt is one argv string (Linux caps one at 128 KiB)
 BODY_LIMIT = 8 * 1024 * 1024
+
+_AUTH_ERROR_CODES = frozenset({
+    'cloudflare_access_required',
+    'dan_door_required',
+    'door_required',
+    'not_attested',
+    'no_authority',
+    'act_not_listed',
+    'caller_refused',
+    'no_identity',
+    'several_identities',
+    'missing_caller_identity',
+    'caller_not_found',
+    'binding_mismatch',
+    'parent_not_caller',
+})
+_SCHEMA_ERROR_CODES = frozenset({
+    'invalid_argument',
+    'invalid_door',
+    'invalid_engine',
+})
+_CONFLICT_ERROR_CODES = frozenset({
+    'close_requested',
+    'already_closed',
+    'label_in_use',
+})
+_UNAVAILABLE_ERROR_CODES = frozenset({
+    'host_exiting',
+    'host_unreachable',
+    'no_host',
+    'claude_seat_cap_reached',
+    'login_not_admitted',
+    'quota_exhausted',
+    'annual_login_refused',
+    'account_mismatch',
+    'scope_mismatch',
+    'boot_id_unreadable',
+    'process_witness_unavailable',
+    'program_not_open',
+    'not_recorded',
+    'excluded_family',
+    'excluded_model',
+    'not_proved',
+    'store_error',
+    'store_missing',
+})
 
 
 class WriterError(Exception):
@@ -84,26 +133,140 @@ class AdmittedReply:
     usage: dict | None = None
 
 
+def _seat_error_to_writer(error) -> WriterError:
+    """Map one oc_backend.SeatError into a named WriterError preserving its exact producer code."""
+    import oc_backend
+
+    code = error.code if isinstance(getattr(error, 'code', None), str) and error.code else None
+    message = str(error)
+    if code in _AUTH_ERROR_CODES:
+        return WriterError(403, 'auth', message, detail_code=code)
+    if code in _SCHEMA_ERROR_CODES:
+        return WriterError(400, 'schema', message, detail_code=code)
+    if code in _CONFLICT_ERROR_CODES:
+        return WriterError(409, 'conflict', message, detail_code=code)
+    exit_code = getattr(error, 'exit_code', None)
+    if code in _UNAVAILABLE_ERROR_CODES or exit_code in (
+        oc_backend.EXIT_NO_HOST,
+        oc_backend.EXIT_QUOTA,
+        oc_backend.EXIT_CAP,
+    ):
+        detail = code or (
+            'claude_host_unavailable'
+            if exit_code == oc_backend.EXIT_NO_HOST
+            else 'writer_start_unavailable'
+        )
+        return WriterError(503, 'unavailable', message, detail_code=detail)
+    if getattr(error, 'lost', False):
+        return WriterError(502, 'claude', message, detail_code=code or 'claude_host_reply_lost')
+    return WriterError(502, 'claude', message, detail_code=code or 'claude_start_failed')
+
+
 # @beacon[
 #   id=opc-pane@note_writer.admitted_start,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=The writer's one Claude seam: an injectable admitted start that receives the exact system and user strings, the canonical model and effort, the optional output_tokens and the page's gone check, and answers an AdmittedReply. Its default refuses by name because U2-P5's rowed one-shot start and its output_tokens forwarding are not built at this base; no unrowed claude -p child or second transport exists.,
+#   comment=The writer's one Claude seam: calls the ONE admitted U2-P5 start (oc_seat.dispatch_two_tx with role='worker', close_on_done=1, sealed_writer=True, output_tokens, operation_id, and Dan door) reaching H6's extended existing Host.launch, maps SeatError and store failures by name into WriterError, honors gone cancellation, and returns AdmittedReply with single-source account (sessions.login) and confirmed model (or None when not known); zero second start client, zero unrowed claude -p child, zero API fallback.,
 # ]
-def admitted_start(*, system, user, model, effort, output_tokens=None, gone=None):
-    """Start one rowed Claude session through U2-P5 and return its own answer.
+def admitted_start(
+    *,
+    system,
+    user,
+    model,
+    effort,
+    output_tokens=None,
+    gone=None,
+    operation_id=None,
+    door=None,
+    store=None,
+    room=None,
+    host=None,
+    env=None,
+    cwd=None,
+    preflight=None,
+    catalog=None,
+):
+    """Start one rowed one-shot sealed Claude session through U2-P5 -> H6 and return its AdmittedReply."""
+    if gone is not None and gone():
+        raise WriterError(499, 'gone', 'the page went away; no call started', detail_code='writer_cancelled_gone')
+    if operation_id is None:
+        op_id = str(uuid.uuid4())
+    elif isinstance(operation_id, str) and operation_id.strip():
+        op_id = operation_id.strip()
+    else:
+        raise WriterError(400, 'schema', 'operation_id must be a non-empty string',
+                          detail_code='writer_invalid_request')
 
-    U2-P5's start writes the session row and its first deadline in the row's own transaction and
-    takes the press's ``operationId``; the first input ends with ``--close`` so the session ends
-    itself when the note is written. That start entry, and its forwarding of ``output_tokens`` to
-    ``CLAUDE_CODE_MAX_OUTPUT_TOKENS``, are Wave 18 Units 2 and 3 and are absent here: the writer
-    refuses by name rather than resurrecting an unrowed ``claude -p`` print child.
-    """
-    raise WriterError(
-        503, 'unavailable',
-        'the admitted Claude start for the note writer (a rowed U2-P5 session whose first input ends with --close) '
-        'is not built yet; no note was written',
-        detail_code='writer_start_unavailable')
+    import oc_backend
+    import oc_seat
+    from engine.room import Room
+    from engine.store import Store, StoreError
+
+    canonical_model = model if model.startswith('anthropic/') else f'anthropic/{model}'
+    eff_cwd = cwd if cwd is not None else str(_REPO)
+    owned_store = None
+    if store is None:
+        try:
+            owned_store = Store.open()
+        except (StoreError, OSError, sqlite3.Error) as err:
+            raise WriterError(503, 'unavailable', f'engine store unavailable: {err}',
+                              detail_code='engine_store_unavailable') from None
+        eff_store = owned_store
+    else:
+        eff_store = store
+    eff_room = room if room is not None else Room.over(eff_store)
+    try:
+        result = oc_seat.dispatch_two_tx(
+            store=eff_store,
+            room=eff_room,
+            engine='claude',
+            role='worker',
+            program=None,
+            socket=None,
+            body=user,
+            system_prompt=system,
+            model=canonical_model,
+            requested_model=canonical_model,
+            variant=effort,
+            close_on_done=1,
+            no_auto_resume=True,
+            m1_key=f'app:note-writer:{op_id}',
+            attested_app_start=(door is not None),
+            app_act='note_writer',
+            door=door,
+            sealed_writer=True,
+            output_tokens=output_tokens,
+            cwd=eff_cwd,
+            env=env,
+            host=host,
+            preflight=preflight,
+            catalog=catalog,
+        )
+    except oc_backend.SeatError as err:
+        raise _seat_error_to_writer(err) from None
+    except (StoreError, OSError, sqlite3.Error) as err:
+        raise WriterError(503, 'unavailable', f'engine store error during note writer start: {err}',
+                          detail_code='engine_store_unavailable') from None
+    finally:
+        if owned_store is not None:
+            owned_store.close()
+
+    if gone is not None and gone():
+        raise WriterError(499, 'gone', 'the page went away; the admitted call continues in its own session',
+                          detail_code='writer_cancelled_gone')
+
+    wr = result['writer_result']
+    raw_model = wr['model']
+    confirmed_model = raw_model.removeprefix('anthropic/') if isinstance(raw_model, str) else None
+    return AdmittedReply(
+        text=wr['text'],
+        session=result['session'],
+        generation=result['generation'],
+        model=confirmed_model,
+        account=wr['account'],
+        duration_ms=wr['duration_ms'],
+        usage=wr['usage'],
+    )
 
 
 # @beacon[
@@ -163,9 +326,21 @@ def _usage(value):
 #   id=opc-pane@note_writer.write,
 #   slice_labels=opc-pane,opc-boom,
 #   kind=ast,
-#   comment=Validates efforts, the optional positive-int output_tokens (a signed 64-bit integer) and the Claude reply model ids through the shared models catalog, then dispatches through the injectable admitted Claude start or the OpenCode stateless text route. Preserve the exact system and user strings, the page's gone cancellation and plain WriterError failures; never substitute a tool-enabled turn, a child process or a second transport.,
+#   comment=Validates efforts, the optional positive-int output_tokens (a signed 64-bit integer) and the Claude reply model ids through the shared models catalog, then dispatches through the ONE admitted Claude start (forwarding operation_id and door) or the OpenCode stateless text route. Preserves exact system/user strings, confirmed-or-None model truth, gone cancellation and plain WriterError failures; never substitutes a tool-enabled turn, child process or second transport.,
 # ]
-def write(system, user, model, effort, *, gone=None, output_tokens=None, start=None, clock=time.monotonic):
+def write(
+    system,
+    user,
+    model,
+    effort,
+    *,
+    gone=None,
+    output_tokens=None,
+    operation_id=None,
+    door=None,
+    start=None,
+    clock=time.monotonic,
+):
     """Run on the selected route and return truthful route evidence or a safe WriterError."""
     efforts = model_catalog.canonical_efforts()
     if effort not in efforts:
@@ -189,8 +364,16 @@ def write(system, user, model, effort, *, gone=None, output_tokens=None, start=N
                               detail_code='writer_invalid_request')
         return _write_opencode(system, user, model, effort, gone=gone, clock=clock)
     started = clock()
-    answer = (start or admitted_start)(system=system, user=user, model=model, effort=effort,
-                                       output_tokens=output_tokens, gone=gone)
+    answer = (start or admitted_start)(
+        system=system,
+        user=user,
+        model=model,
+        effort=effort,
+        output_tokens=output_tokens,
+        gone=gone,
+        operation_id=operation_id,
+        door=door,
+    )
     if not isinstance(answer, AdmittedReply):
         raise WriterError(502, 'cli', 'the admitted Claude start answered no writer reply',
                           detail_code='claude_cli_failed')
@@ -201,7 +384,8 @@ def write(system, user, model, effort, *, gone=None, output_tokens=None, start=N
     text = answer.text if isinstance(answer.text, str) else ''
     if not text.strip():
         raise WriterError(502, 'claude', 'Claude answered with no text', detail_code='claude_empty_text')
-    actual_model = answer.model if isinstance(answer.model, str) and model_catalog.is_valid_claude_max_model(answer.model) else model
+    confirmed = answer.model.removeprefix('anthropic/') if isinstance(answer.model, str) else None
+    actual_model = confirmed if confirmed is not None and model_catalog.is_valid_claude_max_model(confirmed) else None
     reply = {'text': text, 'model': actual_model, 'effort': effort, 'account': answer.account,
              'seconds': round(clock() - started, 1), 'durationMs': answer.duration_ms,
              'usage': _usage(answer.usage),
