@@ -21,7 +21,6 @@
    "@REPOS@/opencode-companion": [
     ".git",
     "agents",
-    "chrome-extension",
     "config",
     "docs",
     "node_modules",
@@ -1299,7 +1298,7 @@
    },
    "expect": "refuse",
    "root": "@REPOS@/opencode-companion",
-   "message": "Refused by the Claude host's root-search guard: `grep -rn \"ROLE UNKNOWN\" --include=*.py .` walks the whole tree at the root of the repository opencode-companion (@REPOS@/opencode-companion) and ignores .gitignore (tmp/, node_modules/, .git/), which hangs for minutes. Name subfolders instead (opencode-companion holds: agents, chrome-extension, config, docs, packages, plugins, proxy, scripts, transcription-pane), or use the Grep tool, which honors .gitignore and may search this repository. Nothing in this command ran.",
+   "message": "Refused by the Claude host's root-search guard: `grep -rn \"ROLE UNKNOWN\" --include=*.py .` walks the whole tree at the root of the repository opencode-companion (@REPOS@/opencode-companion) and ignores .gitignore (tmp/, node_modules/, .git/), which hangs for minutes. Name subfolders instead (opencode-companion holds: agents, config, docs, packages, plugins, proxy, scripts, transcription-pane), or use the Grep tool, which honors .gitignore and may search this repository. Nothing in this command ran.",
    "why": "session launched in the repository root, no cd: `.` is the root (Claude Code reports the shell at the root)"
   },
   {
@@ -1448,7 +1447,7 @@
    },
    "expect": "refuse",
    "root": "@REPOS@/opencode-companion",
-   "message": "Refused by the Claude host's root-search guard: Glob with path @REPOS@/opencode-companion walks every file under the root of the repository opencode-companion (@REPOS@/opencode-companion) whatever the pattern, and ignores .gitignore (tmp/, node_modules/, .git/), which hangs for minutes. Set `path` to the subfolder you mean (opencode-companion holds: agents, chrome-extension, config, docs, packages, plugins, proxy, scripts, transcription-pane), or list files with `rg --files -g '<pattern>' @REPOS@/opencode-companion`, which honors .gitignore.",
+   "message": "Refused by the Claude host's root-search guard: Glob with path @REPOS@/opencode-companion walks every file under the root of the repository opencode-companion (@REPOS@/opencode-companion) whatever the pattern, and ignores .gitignore (tmp/, node_modules/, .git/), which hangs for minutes. Set `path` to the subfolder you mean (opencode-companion holds: agents, config, docs, packages, plugins, proxy, scripts, transcription-pane), or list files with `rg --files -g '<pattern>' @REPOS@/opencode-companion`, which honors .gitignore.",
    "why": "a session whose settings predate CLAUDE_CODE_GLOB_NO_IGNORE=false (a resume keeps its stored profile): its Glob walks ignored folders, so a repository root is refused"
   },
   {
@@ -1679,7 +1678,7 @@
    },
    "expect": "refuse",
    "root": "@REPOS@/opencode-companion",
-   "message": "Refused by OpenCode's root-search guard: `grep -rn foo .` walks the whole tree at the root of the repository opencode-companion (@REPOS@/opencode-companion) and ignores .gitignore (tmp/, node_modules/, .git/), which hangs for minutes. Name subfolders instead (opencode-companion holds: agents, chrome-extension, config, docs, packages, plugins, proxy, scripts, transcription-pane), or use the grep tool, which honors .gitignore and may search this repository. Nothing in this command ran.",
+   "message": "Refused by OpenCode's root-search guard: `grep -rn foo .` walks the whole tree at the root of the repository opencode-companion (@REPOS@/opencode-companion) and ignores .gitignore (tmp/, node_modules/, .git/), which hangs for minutes. Name subfolders instead (opencode-companion holds: agents, config, docs, packages, plugins, proxy, scripts, transcription-pane), or use the grep tool, which honors .gitignore and may search this repository. Nothing in this command ran.",
    "why": "cd to a repository root, then `.`"
   },
   {

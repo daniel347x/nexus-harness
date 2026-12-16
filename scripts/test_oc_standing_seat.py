@@ -52,7 +52,6 @@ import oc_client
 import oc_ring
 import oc_seat
 from oc_seat_posture import SeatChoice
-import oc_stamp
 import oc_standing
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -749,7 +748,7 @@ def test_recover_holds_stood_down_seat(monkeypatch: pytest.MonkeyPatch, tmp_path
     monkeypatch.setattr(oc_client, "oc_interrupt", lambda _sid: None)
 
     # Primary stands down inbox (#1). Note close_requested_at is set while holds_seat stays 1!
-    oc_standing.stop("inbox", store=store, room=room, env=primary_env, now=_NOW)
+    oc_standing.stop("inbox", store=store, room=room, env=primary_env, now=_NOW, stop_engine_fn=lambda *a, **k: None)
     stopped_row = room.session("oc-inbox-1", live=False)["data"]
     assert stopped_row["close_requested_at"] is not None
     assert stopped_row["holds_seat"] == 1
@@ -1162,7 +1161,7 @@ def test_holder_single_role_and_all_four_with_deadline_and_stand_down(
 
     # Stand down inbox so stood_down=True surfaces beside close_requested_at.
     monkeypatch.setattr(oc_client, "oc_interrupt", lambda _sid: None)
-    oc_standing.stop("inbox", store=store, room=room, env=primary_env, now=_NOW)
+    oc_standing.stop("inbox", store=store, room=room, env=primary_env, now=_NOW, stop_engine_fn=lambda *a, **k: None)
 
     # Single held role -> exit 0, passed=True from recorded state, stood_down=True.
     rc_held = oc_standing.main(["holder", "inbox", "--json"], store=store, room=room, live=False)
@@ -1355,7 +1354,6 @@ def test_standing_roles_toml_schema_and_no_env_override(
 
     bw_rows = allocator_providers.background_work()["rows"]
     for name, cfg in roles.items():
-        assert cfg.row in oc_stamp.ROWS, f"{name}.row={cfg.row!r} missing from oc_stamp.ROWS"
         assert cfg.row in bw_rows, f"{name}.row={cfg.row!r} missing from allocator-providers background_work.rows"
         assert cfg.instructions
 
