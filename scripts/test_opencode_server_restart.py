@@ -38,6 +38,68 @@ EMPTY_BUILD = service_env_module.Built(
 )
 
 
+@pytest.fixture(autouse=True)
+def private_restart_lock(tmp_path, monkeypatch):
+    """Service-path unit tests never create or use the shared restart lock."""
+    real_open = open
+
+    def local_open(path, *args, **kwargs):
+        if path == f'/tmp/opencode-restart-{os.getuid()}.lock':
+            path = tmp_path / 'restart.lock'
+        return real_open(path, *args, **kwargs)
+    monkeypatch.setattr(s, 'open', local_open, raising=False)
+
+
+@pytest.mark.parametrize('base,hostname,port', [
+    ('http://fixture.local:14096', 'fixture.local', 14096),
+    ('https://[::1]:14443', '::1', 14443),
+])
+def test_tracked_origin_drives_service_settings_and_pty_source(tmp_path, monkeypatch, base, hostname, port):
+    routes = tmp_path / 'transport_routes.json'
+    routes.write_text(json.dumps({'schema': 'transport-routes/1', 'opencode_base': base}))
+    monkeypatch.setattr(s.transport_routes, 'DATA_PATH', routes)
+    monkeypatch.setattr(s, 'service_env', lambda: {})
+    monkeypatch.setattr(s, 'host_argv', lambda argv: argv)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return Mock(returncode=0, stdout='{}', stderr='')
+    monkeypatch.setattr(s.subprocess, 'run', run)
+    s.ensure_service_settings()
+    assert [str(s.BINARY), 'service', 'set', 'hostname', hostname] in calls
+    assert [str(s.BINARY), 'service', 'set', 'port', str(port)] in calls
+    monkeypatch.setattr(s, 'oc_info', lambda: {'pid': 42, 'id': 'fixture'})
+    ticket = {'directory': '/fixture', 'instanceID': 'instance', 'ticket': 'ticket',
+              'expiresAt': s.time.time() * 1000 + 100000}
+    monkeypatch.setattr(s, 'oc_call', lambda *args, **kwargs: {'handoff': ticket})
+    record, _ = s.request_pty_handoff(42)
+    assert record['source'] == {'pid': 42, 'id': 'fixture', 'url': base}
+    # The owner reads at the act, rather than retaining an import-time origin.
+    routes.write_text(json.dumps({'schema': 'transport-routes/1', 'opencode_base': 'http://changed.local:14097'}))
+    record, _ = s.request_pty_handoff(42)
+    assert record['source']['url'] == 'http://changed.local:14097'
+
+
+def test_activate_has_no_retired_fetch_wrapper_warning(tmp_path, monkeypatch, capsys):
+    commit = 'a' * 40
+    binary = tmp_path / 'opencode'
+    binary.touch()
+    monkeypatch.setattr(s, 'BINARY', binary)
+    monkeypatch.setattr(s, 'probe_candidate_config', lambda **kwargs: None)
+    monkeypatch.setattr(s, 'install_files', lambda: False)
+    monkeypatch.setattr(s.published_source, 'identity_from_file', lambda path: {'commit': commit})
+
+    def verified(**kwargs):
+        assert kwargs['expected_commit'] == commit
+        return {'companion_source': {'commit': commit}, 'plugins': [], 'plugin_dir': '/fixture/plugins'}
+    monkeypatch.setattr(s, 'verify_active_plugin_source', verified)
+    assert s.main(['--activate']) == 0
+    text = capsys.readouterr().out
+    assert 'Active companion plugin RPC' in text
+    assert 'fetch wrapper' not in text and 'mcp-fetch-timeout' not in text
+
+
 def test_service_pid_http_only_no_service_json_fallback(tmp_path, monkeypatch):
     """service_pid reads HTTP GET /api/info pid only; HTTP errors raise visibly and never fall back to service.json or os.kill."""
     source = SERVER_PY.read_text(encoding="utf-8")

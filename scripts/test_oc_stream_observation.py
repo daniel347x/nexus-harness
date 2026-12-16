@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
-from stream_observation import ObservationStore, ResponseObserver, FINGERPRINT, request_facts
+from stream_observation import ObservationStore, ResponseObserver, FINGERPRINT, request_facts, request_metadata
 
 
 def frame(typ, **data):
@@ -24,7 +24,25 @@ def metadata(kind="primary", *, epoch=None, generation=None, call=None):
             "x-oc-observe-native-epoch": epoch or str(uuid.uuid4()),
             "x-oc-observe-plugin-generation": generation or str(uuid.uuid4()),
             "x-oc-observe-call-id": call or str(uuid.uuid4()), "x-oc-observe-agent": "test",
-            "x-oc-observe-model": "openai/gpt-test#xhigh", "x-oc-observe-native-state": "observing"}
+             "x-oc-observe-model": "openai/gpt-test#xhigh", "x-oc-observe-native-state": "observing"}
+
+
+@pytest.mark.parametrize('headers,status', [
+    ({}, 'missing'),
+    ({'x-oc-observe-kind': 'primary'}, 'invalid'),
+    ({'x-oc-observe-schema': 'wrong', 'x-oc-observe-kind': 'primary'}, 'invalid'),
+])
+def test_missing_or_invalid_metadata_does_not_guess_primary(headers, status):
+    result = request_metadata(headers)
+    assert result['request_metadata'] == status
+    assert all(result[field] is None for field in ('kind', 'call_id', 'agent', 'model'))
+
+
+@pytest.mark.parametrize('kind', ['primary', 'title', 'generate', 'compaction'])
+def test_complete_metadata_preserves_the_actual_kind(kind):
+    headers = metadata(kind)
+    result = request_metadata(headers)
+    assert result['request_metadata'] == 'complete' and result['kind'] == kind
 
 
 def exchange(store, headers=None, *, session="ses_test", body=b"{}", end=True, at=None, data=None,

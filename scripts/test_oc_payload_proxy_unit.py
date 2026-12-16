@@ -260,6 +260,29 @@ def test_no_listener_broker_socket():
         assert token not in source
 
 
+def test_shell_reload_preserves_systemctl_exit_seven(tmp_path):
+    """The real report-reload receives exit 7, rather than the negated command's zero."""
+    fake_ctl = tmp_path / "systemctl"
+    fake_ctl.write_text(
+        "#!/usr/bin/env bash\n"
+        "case \"$1\" in\n"
+        "show) printf 'fixture-invocation\\n'; exit 0 ;;\n"
+        "reload) printf 'fixture reload failure\\n' >&2; exit 7 ;;\n"
+        "*) exit 99 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    fake_ctl.chmod(0o755)
+    done = subprocess.run(
+        ["bash", str(PROXY_SH), "reload", "--state-dir", str(tmp_path / "state"),
+         "--systemctl", str(fake_ctl)],
+        capture_output=True, text=True, check=False,
+    )
+    assert done.returncode == 7, done.stdout + done.stderr
+    assert "systemctl reload failed (exit 7)" in done.stdout
+    assert "fixture reload failure" in done.stdout
+
+
 def test_stream_observation_no_live_socket_reads_supervisor_record(tmp_path):
     """Observation reads whole atomically-replaced epoch snapshots listed by current supervisor.json + I-9 read_process, with zero live socket or lock files."""
     import stream_observation as obs

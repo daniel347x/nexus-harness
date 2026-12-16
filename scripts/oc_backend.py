@@ -16,7 +16,6 @@ zero client-side quota/seat-cap/account state, and zero ID-prefix engine guessin
 """
 from __future__ import annotations
 
-import errno
 import json
 import os
 import re
@@ -526,40 +525,29 @@ class _UnixSocketClient:
     def __init__(self, socket_path: Path):
         self.socket_path = str(socket_path)
 
-    def _caller_label(self) -> str | None:
-        return os.environ.get("OC_HOST_CALLER") or (Path(sys.argv[0]).stem if sys.argv and sys.argv[0] else None) or None
-
-    def _connect(self, *, wait: bool) -> tuple[socket.socket, bool]:
-        gap = False
-        while True:
-            conn = socket.socket(socket.AF_UNIX)
-            try:
-                conn.connect(self.socket_path)
-                return conn, gap
-            except OSError as error:
-                conn.close()
-                if not wait or error.errno not in (errno.ENOENT, errno.ECONNREFUSED):
-                    raise _HostNotSent(error) from error
-                gap = True
-                time.sleep(0.25)
-            except BaseException:
-                conn.close()
-                raise
+    def _connect(self, *, wait: bool = False) -> tuple[socket.socket, bool]:
+        """Connect once. The legacy wait keyword is unused."""
+        conn = socket.socket(socket.AF_UNIX)
+        try:
+            conn.connect(self.socket_path)
+            return conn, False
+        except OSError as error:
+            conn.close()
+            raise _HostNotSent(error) from error
+        except BaseException:
+            conn.close()
+            raise
 
     def request(self, method: str, *, connect_wait: bool = False, on_reconnect=None, **params):
         from claude_headless.errors import READER_UNAVAILABLE, decode_error
         from claude_headless.wire import IPC_LIMIT
 
-        caller = self._caller_label()
-        packet = {"method": method, "params": params, **({"caller": caller} if caller else {})}
+        packet = {"method": method, "params": params}
         data = json.dumps(packet, ensure_ascii=False).encode("utf-8")
         if len(data) > IPC_LIMIT:
             raise ValueError("IPC request exceeds 64 MiB")
-        conn, gap = self._connect(wait=connect_wait)
+        conn, _ = self._connect()
         with conn:
-            if gap and on_reconnect is not None:
-                on_reconnect()
-
             def exact(length: int) -> bytearray:
                 result = bytearray()
                 while len(result) < length:
@@ -606,7 +594,7 @@ class _UnixSocketClient:
 #   id=oc-backend@HostConnection,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=Plain Claude host RPC transport over host_socket() with required versus observer connect policy, post-gap health refresh, and explicit not-sent/possible-write outcomes; zero keeper deadline hooks and zero send-busy retry class.,
+#   comment=Plain Claude host RPC transport over host_socket with one connect and one request per call, explicit not-sent/possible-write outcomes and no ambient caller attribution, connect polling or resend.,
 # ]
 class HostConnection:
     """Plain RPC transport over the Claude host socket, never retrying a possible write."""
