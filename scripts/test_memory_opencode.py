@@ -69,10 +69,28 @@ def test_opencode_memory_kinds_keep_registry_birth_owner(runtime, monkeypatch, t
     assert written["run"] == "DK-registry"
 
 
-@pytest.mark.parametrize("agent", ["quick-sol61-xhigh", "quick-neon-xhigh"])
-def test_memory_desk_named_model_exclusions_precede_effects(tmp_path, agent):
-    with pytest.raises(oc_backend.SeatError, match="GPT|Neon"):
-        seats.start_seat("desk", tmp_path, "Do nothing.", agent=agent, repo_root=tmp_path)
+@pytest.mark.parametrize("kind", ["desk", "proxy"])
+def test_memory_desk_named_model_exclusions_precede_effects(tmp_path, kind):
+    with pytest.raises(oc_backend.SeatError, match="Neon"):
+        seats.start_seat(kind, tmp_path, "Do nothing.", agent="quick-neon-xhigh", repo_root=tmp_path)
+
+
+@pytest.mark.parametrize("kind", ["desk", "proxy"])
+def test_gpt_desk_and_proxy_use_the_existing_opencode_launcher(tmp_path, monkeypatch, kind):
+    folder = tmp_path / "agents/memory"
+    folder.mkdir(parents=True)
+    (folder / f"{kind}.md").write_text(f"The {kind} doctrine.")
+    monkeypatch.setattr(seats, "new_input_ids", lambda agent: ("ses_test", "msg_memory"))
+    monkeypatch.setattr(oc_seat, "record_first_input", lambda *a, **kw: None)
+    monkeypatch.setattr(seats, "_verify_persisted_first_input", lambda *a, **kw: None)
+    calls = []
+    got = seats.start_seat(
+        kind, tmp_path, "Launch proof only.", agent="quick-sol61-xhigh",
+        effort="xhigh", repo_root=tmp_path,
+        quick_start=lambda **kw: calls.append(kw) or kw["session_id"])
+    assert got == {"execution_id": "ses_test", "message_uuid": "msg_memory"}
+    assert calls[0]["agent"] == "quick-sol61-xhigh" and calls[0]["variant"] == "xhigh"
+    assert calls[0]["kind"] == kind and calls[0]["launcher"] == f"memory.{kind}"
 
 
 def test_opencode_caller_uses_native_metadata_and_keeps_own_run():

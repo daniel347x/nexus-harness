@@ -60,7 +60,7 @@ def _verify_persisted_first_input(eid: str, *, backend: str, message_id: str, te
 #   id=memory-seats@start_seat,
 #   slice_labels=opc-memory,opc-runtime-code,
 #   kind=ast,
-#   comment=Start registered memory or daily-engine seats through vocab on Claude and inline OpenCode with registry birth kind class owner and row; retain doctrine preallocated native ids caller attribution extra run labels and context target. A proxy seat writes its first-input recovery record and proves it on disk before any host create or launch (SeatError otherwise). Neon background exclusion and Dan's no-GPT Desk ruling precede launch effects.,
+#   comment=Start registered memory or daily-engine seats through vocab on Claude and inline OpenCode with registry birth kind class owner and row; retain doctrine preallocated native ids caller attribution extra run labels and context target. A proxy seat writes its first-input recovery record and proves it on disk before any host create or launch (SeatError otherwise). The Neon background exclusion precedes launch effects; GPT Desk and proxy seats use the existing OpenCode path during Dan's Claude freeze.,
 # ]
 def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], str], *,
                model: str | None = None, effort: str | None = None, context_target: float = 0.65,
@@ -75,7 +75,8 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
     so its own text can name it wherever useful (for example --parent-seat).
     The existing starter owns admission and exact first input. Extra labels retain
     run facts but cannot replace the registered kind, class or accounting owner.
-    All settings are arguments; this module never loads memory.config.
+    All settings are arguments; this module never loads memory.config. GPT Desk
+    and proxy seats use the existing OpenCode path during Dan's Claude freeze.
     """
     from background_seat_policy import check_launch
     from oc_backend import SeatError, agent_front_matter, backend_for
@@ -84,11 +85,6 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
     except ValueError as error:
         raise SeatError(f"❌ {error}") from None
     selected = agent_front_matter(agent).get("model") if agent else model
-    if kind in ("desk", "proxy") and selected:
-        from oc_client import parse_model_ref
-        ref = parse_model_ref(selected)
-        if ref["providerID"] == "openai" or ref["id"].startswith(("openai/", "gpt-")):
-            raise SeatError("❌ Dan forbids GPT for the Desk and its proxy; choose Grok or Kimi.")
     if repo_root is not None:
         root = Path(repo_root)
     else:
