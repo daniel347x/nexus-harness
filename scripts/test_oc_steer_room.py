@@ -71,6 +71,8 @@ def _seed_session(
     role: str = "worker",
     program: str | None = None,
     socket: str | None = None,
+    parent: str | None = None,
+    label: str | None = None,
     seat: str | None = None,
     seat_number: int | None = None,
     holds_seat: int = 0,
@@ -105,13 +107,14 @@ def _seed_session(
                 generation, boot_id, binding_sha256, run_dir,
                 seat, seat_number, holds_seat, covered_seq,
                 context_tokens, context_window, context_at, context_target,
-                started_at, close_requested_at, program_kind, close_on_done
-            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1000.0, ?, ?, 0)""",
+                started_at, close_requested_at, program_kind, close_on_done, label
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1000.0, ?, ?, 0, ?)""",
             (
                 sid,
                 engine,
                 program,
                 socket,
+                parent,
                 role,
                 model,
                 requested_model,
@@ -128,6 +131,7 @@ def _seed_session(
                 context_target,
                 close_requested_at,
                 "program" if program else "freestanding",
+                label,
             ),
         )
 
@@ -954,24 +958,42 @@ def test_oc_steer_does_not_refuse_self_send(tmp_path: Path) -> None:
         store.close()
 
 
-def test_pending_flags_refuse_loudly_without_silent_drop(
+def test_pending_d4_24_removed_and_nnn_x_refuses_missing_loudly(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """so-r20 item 3 (A1): pending_d4_24 is deleted; --manager NNN-x refuses not_found / no_session_labelled."""
+    src = Path(oc_steer.__file__).read_text(encoding="utf-8")
+    assert "pending_d4_24" not in src
+
     store = _open_store(tmp_path)
     try:
         caller_env = _seed_session(store, "ses_pend_1")
-        f = _write_text(tmp_path, "p.md", "Pending check.")
-        cases = [
-            (["--manager", "420-a", "--writes", "--file", str(f)], "pending_d4_24"),
-        ]
-        for cli, expected_code in cases:
-            capsys.readouterr()
-            args = oc_steer.build_parser().parse_args(cli)
-            rc = oc_steer.run(args, store=store, env=caller_env)
-            err = capsys.readouterr().err
-            assert rc == 2
-            assert expected_code in err
+        f = _write_text(tmp_path, "p.md", "Sub-session missing check.")
+        capsys.readouterr()
+        rc_no_pri = oc_steer.run(
+            oc_steer.build_parser().parse_args(["--manager", "420-a", "--writes", "--file", str(f)]),
+            store=store,
+            env=caller_env,
+        )
+        err_no_pri = capsys.readouterr().err
+        assert rc_no_pri == 2
+        assert "not_found" in err_no_pri
+        assert "pending_d4_24" not in err_no_pri
+
+        _seed_session(
+            store, "cc-pri-420-p", engine="claude", role="manager", seat="role:primary", seat_number=420, holds_seat=1
+        )
+        capsys.readouterr()
+        rc_no_sub = oc_steer.run(
+            oc_steer.build_parser().parse_args(["--manager", "420-a", "--writes", "--file", str(f)]),
+            store=store,
+            env=caller_env,
+        )
+        err_no_sub = capsys.readouterr().err
+        assert rc_no_sub == 2
+        assert "no_session_labelled" in err_no_sub
+        assert "pending_d4_24" not in err_no_sub
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
     finally:
         store.close()
@@ -2895,7 +2917,7 @@ def test_manager_nnn_resolves_primary_by_seat_number_refusing_none(
         assert rc_zero == oc_steer.EXIT_CLI_REFUSED
         assert "invalid_argument" in capsys.readouterr().err
 
-        # 5. --manager NNN-x keeps exact pending refusal naming D4-24 (b).
+        # 5. --manager NNN-x with no labelled manager_sub refuses no_session_labelled (pending_d4_24 is gone).
         capsys.readouterr()
         rc_sub = oc_steer.run(
             oc_steer.build_parser().parse_args(
@@ -2906,7 +2928,8 @@ def test_manager_nnn_resolves_primary_by_seat_number_refusing_none(
         )
         assert rc_sub == oc_steer.EXIT_CLI_REFUSED
         err_sub = capsys.readouterr().err
-        assert "pending_d4_24" in err_sub and "D4-24 (b)" in err_sub
+        assert "no_session_labelled" in err_sub
+        assert "pending_d4_24" not in err_sub
 
     finally:
         store.close()
@@ -3009,3 +3032,367 @@ def test_steer_new_send_still_requires_file(tmp_path, capsys):
         assert oc_steer.run(args, store=store, env=env) == oc_steer.EXIT_CLI_REFUSED
         assert "--file must not be empty" in capsys.readouterr().err
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+
+
+def test_manager_nnn_x_resolves_open_sub_refuses_closed_missing_and_pages(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """so-r20 item 3 (A1): --manager NNN-x pages Room.sessions_by_parent(P, role='manager_sub') to exhaustion."""
+    store = _open_store(tmp_path)
+    try:
+        pri_420_env = _seed_session(
+            store,
+            "cc-pri-420",
+            engine="claude",
+            role="manager",
+            seat="role:primary",
+            seat_number=420,
+            holds_seat=1,
+        )
+        _seed_session(
+            store,
+            "cc-pri-007",
+            engine="claude",
+            role="manager",
+            seat="role:primary",
+            seat_number=7,
+            holds_seat=0,
+        )
+        _seed_session(
+            store,
+            "cc-sub-420-a",
+            engine="claude",
+            role="manager_sub",
+            parent="cc-pri-420",
+            label="420-a",
+            socket="[ap:SUB420A]",
+        )
+        _seed_session(
+            store,
+            "cc-sub-420-b-closed",
+            engine="claude",
+            role="manager_sub",
+            parent="cc-pri-420",
+            label="420-b",
+            close_requested_at=1700000000.0,
+        )
+        # Closed row followed by an open row carrying the same label: open row wins.
+        _seed_session(
+            store,
+            "cc-sub-420-c-0old",
+            engine="claude",
+            role="manager_sub",
+            parent="cc-pri-420",
+            label="420-c",
+            close_requested_at=1700000001.0,
+        )
+        _seed_session(
+            store,
+            "cc-sub-420-c-1new",
+            engine="claude",
+            role="manager_sub",
+            parent="cc-pri-420",
+            label="420-c",
+        )
+        # A manager_fork with a matching label MUST NOT be resolved by --manager NNN-x.
+        _seed_session(
+            store,
+            "cc-fork-420-f",
+            engine="claude",
+            role="manager_fork",
+            parent="cc-pri-420",
+            label="420-f",
+        )
+        _seed_session(
+            store,
+            "cc-sub-007-a",
+            engine="claude",
+            role="manager_sub",
+            parent="cc-pri-007",
+            label="007-a",
+        )
+
+        f = _write_text(tmp_path, "sub.md", "Sub-session steer.")
+        room = Room.over(store)
+
+        # 1. Open manager_sub resolves (case-insensitive letter + zero-padded NNN).
+        for key, target_arg, expected_to in (
+            ("sub-a", "420-a", "cc-sub-420-a"),
+            ("sub-A", "420-A", "cc-sub-420-a"),
+            ("sub-c", "420-c", "cc-sub-420-c-1new"),
+            ("sub-7a", "7-a", "cc-sub-007-a"),
+            ("sub-007A", "007-A", "cc-sub-007-a"),
+        ):
+            rc = oc_steer.run(
+                oc_steer.build_parser().parse_args(
+                    ["--manager", target_arg, "--writes", "--key", key, "--file", str(f)]
+                ),
+                store=store,
+                env=pri_420_env,
+            )
+            assert rc == 0
+            row = room.message_by_key(f"steer:cc-pri-420:{key}")["data"]
+            assert row["to"] == expected_to
+
+        # 2. Only closed row carries label -> target_closed (no continuation, [ap:CDRNX9]).
+        capsys.readouterr()
+        rc_closed = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "420-b", "--writes", "--key", "sub-closed", "--file", str(f)]
+            ),
+            store=store,
+            env=pri_420_env,
+        )
+        assert rc_closed == oc_steer.EXIT_CLI_REFUSED
+        assert "target_closed" in capsys.readouterr().err
+        assert room.message_by_key("steer:cc-pri-420:sub-closed")["ok"] is False
+
+        # 3. No manager_sub carries label (including when only a manager_fork carries it) -> no_session_labelled.
+        for bad_lbl in ("420-z", "420-f"):
+            capsys.readouterr()
+            rc_miss = oc_steer.run(
+                oc_steer.build_parser().parse_args(
+                    ["--manager", bad_lbl, "--writes", "--key", f"miss-{bad_lbl}", "--file", str(f)]
+                ),
+                store=store,
+                env=pri_420_env,
+            )
+            assert rc_miss == oc_steer.EXIT_CLI_REFUSED
+            assert "no_session_labelled" in capsys.readouterr().err
+
+        # 4. Same primary refusals as --manager NNN: absent primary -> not_found; 0 -> invalid_argument.
+        capsys.readouterr()
+        assert oc_steer.run(
+            oc_steer.build_parser().parse_args(["--manager", "999-a", "--writes", "--file", str(f)]),
+            store=store,
+            env=pri_420_env,
+        ) == oc_steer.EXIT_CLI_REFUSED
+        assert "not_found" in capsys.readouterr().err
+
+        capsys.readouterr()
+        assert oc_steer.run(
+            oc_steer.build_parser().parse_args(["--manager", "0-a", "--writes", "--file", str(f)]),
+            store=store,
+            env=pri_420_env,
+        ) == oc_steer.EXIT_CLI_REFUSED
+        assert "invalid_argument" in capsys.readouterr().err
+
+        # 5. Multi-page exhaustion across >200 manager_sub children finds target on page 2.
+        for idx in range(205):
+            _seed_session(
+                store,
+                f"cc-sub-pg-{idx:04d}",
+                engine="claude",
+                role="manager_sub",
+                parent="cc-pri-420",
+                label="420-z" if idx == 204 else None,
+            )
+        rc_pg = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "420-z", "--writes", "--key", "sub-page-2", "--file", str(f)]
+            ),
+            store=store,
+            env=pri_420_env,
+        )
+        assert rc_pg == 0
+        assert room.message_by_key("steer:cc-pri-420:sub-page-2")["data"]["to"] == "cc-sub-pg-0204"
+
+        # 6. Missing or stalled cursor fails loudly with named error cursor_stalled.
+        args_z = oc_steer.build_parser().parse_args(["--manager", "420-z", "--writes", "--file", str(f)])
+        stalled_room = Room.over(store)
+        monkeypatch.setattr(
+            stalled_room,
+            "sessions_by_parent",
+            lambda *_a, **_kw: {"ok": True, "items": [], "has_more": True, "next_cursor": "stuck-cursor"},
+        )
+        to_st, sess_st, err_st = oc_steer._resolve_target(args_z, stalled_room)
+        assert to_st is None and sess_st is None
+        assert err_st is not None and err_st.startswith("cursor_stalled:")
+
+        monkeypatch.setattr(
+            stalled_room,
+            "sessions_by_parent",
+            lambda *_a, **_kw: {"ok": True, "items": [], "has_more": True, "next_cursor": None},
+        )
+        to_none, sess_none, err_none = oc_steer._resolve_target(args_z, stalled_room)
+        assert to_none is None and sess_none is None
+        assert err_none is not None and err_none.startswith("cursor_stalled:")
+    finally:
+        store.close()
+
+
+def test_manager_sub_caller_is_manager_and_manager_fork_stays_non_manager(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """so-r20 item 3 (A1 / D4-24 (b)): manager_sub callers have Manager authority; manager_fork stays non-Manager."""
+    store = _open_store(tmp_path)
+    try:
+        _seed_session(
+            store,
+            "cc-pri-420",
+            engine="claude",
+            role="manager",
+            seat="role:primary",
+            seat_number=420,
+            holds_seat=1,
+        )
+        _seed_session(
+            store,
+            "cc-pri-419",
+            engine="claude",
+            role="manager",
+            seat="role:primary",
+            seat_number=419,
+            holds_seat=0,
+        )
+        _seed_session(
+            store,
+            "cc-pri-418-closed",
+            engine="claude",
+            role="manager",
+            seat="role:primary",
+            seat_number=418,
+            holds_seat=0,
+            close_requested_at=1700000000.0,
+        )
+        sub_a_env = _seed_session(
+            store,
+            "cc-sub-420-a",
+            engine="claude",
+            role="manager_sub",
+            parent="cc-pri-420",
+            label="420-a",
+        )
+        _seed_session(
+            store,
+            "cc-sub-420-b",
+            engine="claude",
+            role="manager_sub",
+            parent="cc-pri-420",
+            label="420-b",
+        )
+        _seed_session(
+            store,
+            "cc-sub-420-c-closed",
+            engine="claude",
+            role="manager_sub",
+            parent="cc-pri-420",
+            label="420-c",
+            close_requested_at=1700000005.0,
+        )
+        fork_env = _seed_session(
+            store,
+            "cc-fork-420-1",
+            engine="claude",
+            role="manager_fork",
+            parent="cc-pri-420",
+        )
+        worker_env = _seed_session(store, "ses_worker_sub_1", role="worker")
+
+        room = Room.over(store)
+        f_short = _write_text(tmp_path, "short_sub.md", "Short message.")
+        f_long = _write_text(tmp_path, "long_sub.md", "L" * (oc_steer.MANAGER_CAP + 50))
+
+        # 1. manager_sub caller has Manager authority in manager_admission (non-asks, > MANAGER_CAP, former primary, other sub, self).
+        assert oc_steer.manager_admission(
+            room, "cc-sub-420-a", "role:primary", kind="writes", text_len=oc_steer.MANAGER_CAP + 50
+        ) == (True, None, None, None, "deliver", False)
+        assert oc_steer.manager_admission(
+            room, "cc-sub-420-a", "cc-pri-420", kind="rules", text_len=oc_steer.MANAGER_CAP + 50
+        ) == (True, None, None, None, "deliver", False)
+        assert oc_steer.manager_admission(room, "cc-sub-420-a", "cc-pri-419", kind="writes") == (
+            True, None, "status: current primary is cc-pri-420", None, "deliver", False
+        )
+        assert oc_steer.manager_admission(
+            room, "cc-sub-420-a", "cc-sub-420-b", kind="writes", text_len=oc_steer.MANAGER_CAP + 50
+        ) == (True, None, None, None, "deliver", False)
+        assert oc_steer.manager_admission(room, "cc-sub-420-a", "cc-sub-420-a", kind="writes") == (
+            True, None, None, None, "deliver", False
+        )
+        assert oc_steer.manager_admission(room, "cc-sub-420-a", "cc-sub-420-c-closed", kind="writes")[0:2] == (
+            False, "target_closed"
+        )
+        assert oc_steer.manager_admission(room, "cc-sub-420-a", "cc-pri-418-closed", kind="writes")[0:2] == (
+            False, "target_closed"
+        )
+
+        # Live CLI: manager_sub sends non-asks (> MANAGER_CAP) to primary, former primary, another sub-session, and self.
+        for key, cli, expected_to in (
+            ("sub-to-pri", ["--manager", "primary", "--writes", "--key", "sub-to-pri", "--file", str(f_long)], "role:primary"),
+            ("sub-to-420", ["--manager", "420", "--rules", "--key", "sub-to-420", "--file", str(f_long)], "cc-pri-420"),
+            ("sub-to-419", ["--manager", "419", "--writes", "--key", "sub-to-419", "--file", str(f_short)], "cc-pri-419"),
+            ("sub-to-420b", ["--manager", "420-b", "--writes", "--key", "sub-to-420b", "--file", str(f_long)], "cc-sub-420-b"),
+            ("sub-to-self", ["--manager", "420-a", "--writes", "--key", "sub-to-self", "--file", str(f_short)], "cc-sub-420-a"),
+        ):
+            rc = oc_steer.run(oc_steer.build_parser().parse_args(cli), store=store, env=sub_a_env)
+            assert rc == 0
+            row = room.message_by_key(f"steer:cc-sub-420-a:{key}")["data"]
+            assert row["to"] == expected_to
+
+        # Live CLI: --sid targeting closed manager_sub refuses target_closed via manager_admission.
+        capsys.readouterr()
+        assert oc_steer.run(
+            oc_steer.build_parser().parse_args(["--sid", "cc-sub-420-c-closed", "--writes", "--file", str(f_short)]),
+            store=store,
+            env=sub_a_env,
+        ) == oc_steer.EXIT_CLI_REFUSED
+        assert "target_closed" in capsys.readouterr().err
+
+        # 2. manager_fork stays strictly non-Manager (SE-SO-09 (iii)) against primary AND manager_sub targets.
+        for target_arg in ("role:primary", "cc-pri-420", "cc-sub-420-a"):
+            assert oc_steer.manager_admission(room, "cc-fork-420-1", target_arg, kind="writes")[0:2] == (
+                False, "non_manager_rules"
+            )
+            assert oc_steer.manager_admission(room, "cc-fork-420-1", target_arg, kind="rules")[0:2] == (
+                False, "non_manager_rules"
+            )
+            assert oc_steer.manager_admission(
+                room, "cc-fork-420-1", target_arg, kind="asks", text_len=oc_steer.MANAGER_CAP + 1
+            )[0:2] == (False, "too_long")
+            assert oc_steer.manager_admission(
+                room, "cc-fork-420-1", target_arg, kind="asks", text_len=oc_steer.MANAGER_CAP
+            ) == (True, None, None, None, "deliver", False)
+        assert oc_steer.manager_admission(room, "cc-fork-420-1", "cc-pri-419", kind="asks")[0:2] == (
+            False, "no_longer_current"
+        )
+        assert oc_steer.manager_admission(room, "cc-fork-420-1", "cc-sub-420-c-closed", kind="asks")[0:2] == (
+            False, "target_closed"
+        )
+
+        # Live CLI: manager_fork and worker targeting --manager 420-a must go through manager_admission.
+        for caller_env, caller_sid in ((fork_env, "cc-fork-420-1"), (worker_env, "ses_worker_sub_1")):
+            capsys.readouterr()
+            assert oc_steer.run(
+                oc_steer.build_parser().parse_args(["--manager", "420-a", "--writes", "--file", str(f_short)]),
+                store=store,
+                env=caller_env,
+            ) == oc_steer.EXIT_CLI_REFUSED
+            assert "non_manager_rules" in capsys.readouterr().err
+
+            capsys.readouterr()
+            assert oc_steer.run(
+                oc_steer.build_parser().parse_args(["--manager", "420-a", "--asks", "--file", str(f_long)]),
+                store=store,
+                env=caller_env,
+            ) == oc_steer.EXIT_CLI_REFUSED
+            assert "too_long" in capsys.readouterr().err
+
+            rc_ask = oc_steer.run(
+                oc_steer.build_parser().parse_args(
+                    ["--manager", "420-a", "--asks", "--key", f"ask-sub-{caller_sid}", "--file", str(f_short)]
+                ),
+                store=store,
+                env=caller_env,
+            )
+            assert rc_ask == 0
+            assert room.message_by_key(f"steer:{caller_sid}:ask-sub-{caller_sid}")["data"]["to"] == "cc-sub-420-a"
+
+        # 3. job:oc-tripwire still refused on manager_sub targets (current primary only).
+        assert oc_steer.manager_admission(
+            room, "job:oc-tripwire", "cc-sub-420-a", kind="asks", text_len=10, attested_actor=True
+        )[0:2] == (False, "no_longer_current")
+    finally:
+        store.close()

@@ -345,7 +345,7 @@ def _read_only_tx(store: Store) -> Any:
 #   id=oc-steer@manager_admission,
 #   slice_labels=opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Sole strictly read-only Manager-steer admission predicate (11-s11:103, S1 [ap:CGDE07], X-8 for oc_managers): evaluates (room, caller_id, target) over built Room + I-3 facts, permitting Manager self-sends with zero 'yourself' refusal, classifying manager_fork and attested units as non-Managers (keeping job:oc-tripwire 8000-char --asks cap), enforcing no_primary_holder / non_manager_rules / too_long / no_longer_current, and refusing target_closed on core-closed Manager rows (close_requested_at IS NOT NULL; D4-24 continuation cut by Dan [ap:CDRNX9]).,
+#   comment=Sole strictly read-only Manager-steer admission predicate (11-s11:103, S1 [ap:CGDE07], D4-24 (b) / packet-so-r20 A1, X-8 for oc_managers): evaluates (room, caller_id, target) over built Room + I-3 facts, permitting Manager self-sends with zero 'yourself' refusal, classifying role:primary and role=='manager_sub' callers as Managers while keeping manager_fork and attested units as non-Managers (keeping job:oc-tripwire 8000-char --asks cap), enforcing no_primary_holder / non_manager_rules / too_long / no_longer_current, and refusing target_closed on core-closed Manager rows (close_requested_at IS NOT NULL; D4-24 continuation cut by Dan [ap:CDRNX9]).,
 # ]
 def manager_admission(
     room: Room,
@@ -401,9 +401,12 @@ def manager_admission(
                 False,
             )
         caller_row = caller_ans["data"]
-        # Only current or former role:primary holders are Managers on built schema;
-        # role == "manager_fork" (seat is None) is explicitly a non-Manager.
-        is_manager_caller = caller_row.get("seat") == "role:primary"
+        # Current or former role:primary holders and role == "manager_sub" sub-sessions
+        # are Managers (D4-24 (b), packet-so-r20 A1); role == "manager_fork" stays non-Manager.
+        is_manager_caller = (
+            caller_row.get("seat") == "role:primary"
+            or caller_row.get("role") == "manager_sub"
+        )
 
     is_tripwire = is_attested and caller_id == "job:oc-tripwire"
 
@@ -496,7 +499,7 @@ def manager_admission(
             False,
         )
 
-    # Non-primary session row (e.g. an open manager_fork listed by oc.sh managers before D4-24 sub-session schema).
+    # Non-primary session row (manager_sub sub-session or manager_fork quick fork).
     if is_tripwire:
         return (
             False,
@@ -586,11 +589,82 @@ def _resolve_target(
             row = by_num["data"]
             return row["id"], row, None
         if _MANAGER_SUB_RE.fullmatch(low):
+            num_str, letter = low.split("-", 1)
+            num = int(num_str)
+            if num < 1:
+                return (
+                    None,
+                    None,
+                    f"invalid_argument: --manager number must be a positive integer, got {raw!r}",
+                )
+            by_num = room.seat_by_number("role:primary", num)
+            if not by_num["ok"]:
+                if by_num.get("code") == "not_found":
+                    return (
+                        None,
+                        None,
+                        f"not_found: no primary Manager session found for seat 'role:primary' number {num}",
+                    )
+                return None, None, f"{by_num.get('code')}: {by_num.get('message')}"
+            parent_id = by_num["data"]["id"]
+            target_label = f"{num:03d}-{letter}"
+            open_match: dict[str, Any] | None = None
+            closed_match: dict[str, Any] | None = None
+            cursor: str | None = None
+            seen_cursors: set[str] = set()
+            while True:
+                page = room.sessions_by_parent(
+                    parent_id,
+                    role="manager_sub",
+                    limit=200,
+                    cursor=cursor,
+                    live=False,
+                )
+                if not isinstance(page, Mapping) or not page.get("ok"):
+                    err = page.get("error") if isinstance(page, Mapping) else None
+                    code = (
+                        (page.get("code") if isinstance(page, Mapping) else None)
+                        or (err.get("code") if isinstance(err, Mapping) else None)
+                        or "room_error"
+                    )
+                    msg = (
+                        (page.get("message") if isinstance(page, Mapping) else None)
+                        or (err.get("message") if isinstance(err, Mapping) else None)
+                        or f"Room.sessions_by_parent({parent_id!r}, role='manager_sub') failed"
+                    )
+                    return None, None, f"{code}: {msg}"
+                for item in page.get("items") or ():
+                    if item.get("label") == target_label:
+                        if item.get("close_requested_at") is None:
+                            if open_match is None:
+                                open_match = item
+                        elif closed_match is None:
+                            closed_match = item
+                if not page.get("has_more"):
+                    break
+                next_cursor = page.get("next_cursor")
+                if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                    return (
+                        None,
+                        None,
+                        f"cursor_stalled: Room.sessions_by_parent({parent_id!r}, role='manager_sub') "
+                        f"signalled has_more with missing or stalled cursor ({next_cursor!r})",
+                    )
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
+            if open_match is not None:
+                return open_match["id"], open_match, None
+            if closed_match is not None:
+                return (
+                    None,
+                    None,
+                    f"target_closed: sub-session {target_label} ({closed_match['id']}) is closed",
+                )
             return (
                 None,
                 None,
-                "pending_d4_24: --manager NNN-x sub-session lookup requires D4-24 (b) distinct sub-session birth role; "
-                "pass --manager inbox|desk|primary|NNN or --sid <session_id>",
+                f"no_session_labelled: no Manager sub-session of {parent_id} (primary {num}) "
+                f"carries label {target_label!r}",
             )
         try:
             sid = vocab.parse_recipient(raw)
@@ -1000,7 +1074,8 @@ def _run_impl(
                 return EXIT_CLI_REFUSED
 
         is_manager_target = to == "role:primary" or (
-            target_sess is not None and target_sess.get("seat") == "role:primary"
+            target_sess is not None
+            and (target_sess.get("seat") == "role:primary" or target_sess.get("role") == "manager_sub")
         )
         if is_manager_target or is_tripwire_flag:
             admit_kind = "asks" if args.asks else ("rules" if args.rules else "writes")
@@ -1140,7 +1215,7 @@ def _run_impl(
 #   id=oc_steer@run,
 #   slice_labels=opc-basic,opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Single 4a+U4-P9+M2+M4 oc.sh steer execution path: --resend calls oc_room.resolve_mail once and reports its Room state and returned reason without sending or waiting; keeps --manager NNN-x pending D4-24(b), wires --about REF into messages.ref (D4-12) and --manager NNN via Room.seat_by_number('role:primary', int(NNN)), resolves caller by I-3, enforces --tripwire unconditionally (strictly job:oc-tripwire, --asks only, current role:primary only, <=8000 chars), supports kept --follow-up [ap:X] with --rules (composing follow-up [ap:X]:), pre-checks Room.message_by_key before capture, resolves target strictly by argument, validates --desk NNN and --allocator speaker flags against held I-3 seats and seat_number, enforces read-only manager_admission for Manager targets (S1 self-send admitted; core-closed Manager rows refused target_closed), runs G7 context guard via oc_ask.context_reading/context_guard on direct session targets, files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer only for new sends when requested.,
+#   comment=Single 4a+U4-P9+M2+M4 oc.sh steer execution path: --resend calls oc_room.resolve_mail once and reports its Room state and returned reason without sending or waiting; wires --about REF into messages.ref (D4-12), --manager NNN via Room.seat_by_number('role:primary', int(NNN)), and --manager NNN-x via paged Room.sessions_by_parent(P, role='manager_sub') (matching label f'{int(NNN):03d}-{x.lower()}', refusing target_closed/no_session_labelled/cursor_stalled; D4-24 (b) / packet-so-r20 A1), resolves caller by I-3, enforces --tripwire unconditionally (strictly job:oc-tripwire, --asks only, current role:primary only, <=8000 chars), supports kept --follow-up [ap:X] with --rules (composing follow-up [ap:X]:), pre-checks Room.message_by_key before capture, resolves target strictly by argument, validates --desk NNN and --allocator speaker flags against held I-3 seats and seat_number, enforces read-only manager_admission for Manager targets (role:primary and manager_sub; S1 self-send admitted; manager_sub callers are Managers while manager_fork stays non-Manager; core-closed Manager rows refused target_closed), runs G7 context guard via oc_ask.context_reading/context_guard on direct session targets, files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer only for new sends when requested.,
 # ]
 def run(
     args: argparse.Namespace,

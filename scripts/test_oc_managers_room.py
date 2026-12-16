@@ -3,8 +3,8 @@
 Covers all 7 locked Unit 8 §15 (`15-s15-FFE6L8.md:324, 328-330`) test IDs plus:
 - S1 self-send admission ([ap:JPPLWL] / [ap:CGDE07]) and Conductor -052 Ruling 1 direct
   `oc_steer.manager_admission(room, caller_id, target)` invocation (zero `getattr`/`hasattr`/`inspect`);
-- Conductor -052 Ruling 2 `Room.open_sessions(parent=primary, role='manager_fork')` and honest
-  `closed sub-sessions: not known (pending C0...)` surfacing;
+- so-r20 item 3 (A1 / D4-24 (b)) two paged `Room.sessions_by_parent(primary, role=...)` reads
+  (`role='manager_sub'` for Manager sub-sessions and `role='manager_fork'` for quick forks, open and closed);
 - Dan's G-U10-4 cut ([ap:U2PV19]) — zero Manager-private route or allowlist;
 - `Dan waits on:`, active/superseded N-1 stand-downs, `Workflowy:`, `Stores:`, `Archive:`, `--json`,
   `--session`, I-3 caller identity, exit codes (0/1/2/75), and `Store.reader()` read-only safety.
@@ -612,21 +612,35 @@ def test_sign_in_reads_login_owner_not_mail(tmp_path: Path) -> None:
 def test_sub_sessions_from_forks_read(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     store = _make_store()
     _seed_session(store, "cc-primary", engine="claude", role="manager", seat="role:primary", seat_number=417, holds_seat=1, pid=100, pid_start=1000)
-    _seed_session(store, "cc-fork-a", engine="claude", role="manager_fork", parent="cc-primary", label="417-a", socket="[ap:FKA111]", pid=101, pid_start=1010)
-    _seed_session(store, "cc-fork-b", engine="claude", role="manager_fork", parent="cc-primary", label=None, socket=None, pid=102, pid_start=1020)
-    _seed_session(store, "cc-fork-closed", engine="claude", role="manager_fork", parent="cc-primary", label="417-c", socket="[ap:FKC333]", close_requested_at=_NOW - 600, close_requested_by="cc-primary")
+    _seed_session(store, "cc-sub-a", engine="claude", role="manager_sub", parent="cc-primary", label="417-a", socket="[ap:SUBA11]", pid=101, pid_start=1010)
+    _seed_session(store, "cc-sub-b", engine="claude", role="manager_sub", parent="cc-primary", label=None, socket=None, pid=102, pid_start=1020)
+    _seed_session(store, "cc-sub-closed", engine="claude", role="manager_sub", parent="cc-primary", label="417-c", socket="[ap:SUBC33]", close_requested_at=_NOW - 600, close_requested_by="cc-primary")
+    _seed_session(store, "cc-fork-a", engine="claude", role="manager_fork", parent="cc-primary", label=None, socket="[ap:FKA111]", pid=104, pid_start=1040)
+    _seed_session(store, "cc-fork-closed", engine="claude", role="manager_fork", parent="cc-primary", label=None, socket="[ap:FKC333]", close_requested_at=_NOW - 500, close_requested_by="cc-primary")
     _seed_session(store, "cc-worker", engine="claude", role="worker", parent="cc-primary", socket="[ap:WRK111]", pid=103, pid_start=1030)
+    _seed_deadline(store, "cc-sub-a", state="waiting", wake="at:1800003600")
+    _seed_deadline(store, "cc-sub-b", state="passed", wake="at:1799999000")
     _seed_deadline(store, "cc-fork-a", state="waiting", wake="at:1800003600")
-    _seed_deadline(store, "cc-fork-b", state="passed", wake="at:1799999000")
-    _patch_room_live_reads(monkeypatch, {100: "alive", 101: "alive", 102: "gone", 103: "alive"})
+    _patch_room_live_reads(monkeypatch, {100: "alive", 101: "alive", 102: "gone", 103: "alive", 104: "alive"})
 
     room = Room(store)
+    parent_calls: list[tuple[str, str | None]] = []
+    real_by_parent = room.sessions_by_parent
+
+    def _spy_by_parent(parent: str, *, role: str | None = None, **kw: Any) -> dict[str, Any]:
+        parent_calls.append((parent, role))
+        return real_by_parent(parent, role=role, **kw)
+
+    monkeypatch.setattr(room, "sessions_by_parent", _spy_by_parent)
+
     subs = oc_managers.read_sub_sessions(room, "cc-primary", live=True)
+    assert parent_calls == [("cc-primary", "manager_sub"), ("cc-primary", "manager_fork")]
     assert subs["ok"] is True
     assert subs["closed_note"] is None
-    assert [r["id"] for r in subs["items"]] == ["cc-fork-a", "cc-fork-b", "cc-fork-closed"]
+    assert [r["id"] for r in subs["items"]] == ["cc-sub-a", "cc-sub-b", "cc-sub-closed"]
+    assert subs["items"][0]["role"] == "manager_sub"
     assert subs["items"][0]["label"] == "417-a"
-    assert subs["items"][0]["socket"] == "[ap:FKA111]"
+    assert subs["items"][0]["socket"] == "[ap:SUBA11]"
     assert subs["items"][0]["process"] == "alive"
     assert subs["items"][0]["deadline"]["passed"] is False
     assert subs["items"][0]["close_requested_at"] is None
@@ -636,10 +650,20 @@ def test_sub_sessions_from_forks_read(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert subs["items"][1]["deadline"]["passed"] is True
     assert subs["items"][1]["close_requested_at"] is None
     assert subs["items"][2]["label"] == "417-c"
-    assert subs["items"][2]["socket"] == "[ap:FKC333]"
+    assert subs["items"][2]["socket"] == "[ap:SUBC33]"
     assert subs["items"][2]["close_requested_at"] == _NOW - 600
 
-    # Use real oc_steer.manager_admission so closed forks flow into You may steer with refusal reason.
+    assert [r["id"] for r in subs["forks"]] == ["cc-fork-a", "cc-fork-closed"]
+    assert subs["forks"][0]["role"] == "manager_fork"
+    assert subs["forks"][0]["socket"] == "[ap:FKA111]"
+    assert subs["forks"][0]["process"] == "alive"
+    assert subs["forks"][0]["deadline"]["passed"] is False
+    assert subs["forks"][0]["close_requested_at"] is None
+    assert subs["forks"][1]["socket"] == "[ap:FKC333]"
+    assert subs["forks"][1]["close_requested_at"] == _NOW - 500
+
+    # Use real oc_steer.manager_admission so open/closed manager_sub and manager_fork flow into You may steer.
+    monkeypatch.setattr(room, "sessions_by_parent", real_by_parent)
     view = oc_managers.collect_view(
         room=room,
         env={"CC_CONTEXT_EXECUTION_ID": "cc-primary"},
@@ -652,30 +676,59 @@ def test_sub_sessions_from_forks_read(monkeypatch: pytest.MonkeyPatch, tmp_path:
         auth_runner=_ok_auth_runner,
         jobs_runner=_ok_jobs_runner,
     )
-    assert "cc-fork-closed" in view["you_may_steer"]["targets"]
+    assert view["you_may_steer"]["targets"] == [
+        "cc-primary",
+        "cc-sub-a",
+        "cc-sub-b",
+        "cc-sub-closed",
+        "cc-fork-a",
+        "cc-fork-closed",
+    ]
     steer_by_target = {item["target"]: item for item in view["you_may_steer"]["items"]}
+    assert steer_by_target["cc-primary"]["status"] == "allowed"
+    assert steer_by_target["cc-sub-a"]["status"] == "allowed"
+    assert steer_by_target["cc-sub-b"]["status"] == "allowed"
+    assert steer_by_target["cc-sub-closed"]["status"] == "refused"
+    assert steer_by_target["cc-sub-closed"]["code"] == "target_closed"
+    assert steer_by_target["cc-fork-a"]["status"] == "allowed"
     assert steer_by_target["cc-fork-closed"]["status"] == "refused"
     assert steer_by_target["cc-fork-closed"]["code"] == "target_closed"
 
     rendered = oc_managers.render(view)
-    assert "cc-fork-a · label=417-a · socket=[ap:FKA111] · process=alive · deadline=live" in rendered
-    assert "cc-fork-b · label=not known · socket=not recorded · process=gone · deadline=passed" in rendered
-    assert "cc-fork-closed · label=417-c · socket=[ap:FKC333] · process=not known · deadline=not recorded · closed at " in rendered
+    assert "  cc-sub-a · label=417-a · socket=[ap:SUBA11] · process=alive · deadline=live" in rendered
+    assert "  cc-sub-b · label=not known · socket=not known · process=gone · deadline=passed" in rendered
+    assert "  cc-sub-closed · label=417-c · socket=[ap:SUBC33] · process=not known · deadline=not recorded · closed at " in rendered
+    assert "  Quick forks:" in rendered
+    assert "    cc-fork-a · label=not known · socket=[ap:FKA111] · process=alive · deadline=live" in rendered
+    assert "    cc-fork-closed · label=not known · socket=[ap:FKC333] · process=not known · deadline=not recorded · closed at " in rendered
+    assert "cc-sub-closed: refused (target_closed" in rendered
     assert "cc-fork-closed: refused (target_closed" in rendered
     assert "cc-worker" not in rendered.split("Open (")[0]
     assert "closed sub-sessions: not known (pending C0" not in rendered
 
-    # Multi-page exhaustion through real Room.sessions_by_parent (>200 forks, open + closed).
+    # Multi-page exhaustion through real Room.sessions_by_parent (>200 manager_sub AND >200 manager_fork, open + closed).
     paged_store = _make_store()
     _seed_session(paged_store, "cc-primary", engine="claude", role="manager", seat="role:primary", seat_number=418, holds_seat=1)
     for idx in range(205):
+        _seed_session(
+            paged_store,
+            f"cc-sub-{idx:04d}",
+            engine="claude",
+            role="manager_sub",
+            parent="cc-primary",
+            label=f"418-sub-{idx:04d}",
+            socket=f"[ap:S{idx:05d}]",
+            close_requested_at=(_NOW - idx) if idx % 2 == 1 else None,
+            close_requested_by="cc-primary" if idx % 2 == 1 else None,
+        )
         _seed_session(
             paged_store,
             f"cc-fork-{idx:04d}",
             engine="claude",
             role="manager_fork",
             parent="cc-primary",
-            label=f"418-{idx:04d}",
+            label=None,
+            socket=f"[ap:F{idx:05d}]",
             close_requested_at=(_NOW - idx) if idx % 2 == 1 else None,
             close_requested_by="cc-primary" if idx % 2 == 1 else None,
         )
@@ -683,19 +736,32 @@ def test_sub_sessions_from_forks_read(monkeypatch: pytest.MonkeyPatch, tmp_path:
     paged_subs = oc_managers.read_sub_sessions(paged_room, "cc-primary", live=False)
     assert paged_subs["ok"] is True
     assert len(paged_subs["items"]) == 205
-    assert paged_subs["items"][0]["id"] == "cc-fork-0000"
-    assert paged_subs["items"][-1]["id"] == "cc-fork-0204"
+    assert paged_subs["items"][0]["id"] == "cc-sub-0000"
+    assert paged_subs["items"][-1]["id"] == "cc-sub-0204"
     assert sum(1 for r in paged_subs["items"] if r["close_requested_at"] is not None) == 102
+    assert len(paged_subs["forks"]) == 205
+    assert paged_subs["forks"][0]["id"] == "cc-fork-0000"
+    assert paged_subs["forks"][-1]["id"] == "cc-fork-0204"
+    assert sum(1 for r in paged_subs["forks"] if r["close_requested_at"] is not None) == 102
 
-    # Loud failure if Room.sessions_by_parent signals has_more without next_cursor.
+    # Loud failure if Room.sessions_by_parent signals has_more without next_cursor or stalls on a repeated cursor.
     monkeypatch.setattr(
         paged_room,
         "sessions_by_parent",
-        lambda *_a, **_kw: {"ok": True, "items": [{"id": "cc-fork-0000"}], "has_more": True, "next_cursor": None},
+        lambda *_a, **_kw: {"ok": True, "items": [{"id": "cc-sub-0000"}], "has_more": True, "next_cursor": None},
     )
     bad_subs = oc_managers.read_sub_sessions(paged_room, "cc-primary", live=False)
     assert bad_subs["ok"] is False
     assert "has_more without next_cursor" in (bad_subs["error"] or "")
+
+    monkeypatch.setattr(
+        paged_room,
+        "sessions_by_parent",
+        lambda *_a, **_kw: {"ok": True, "items": [{"id": "cc-sub-0000"}], "has_more": True, "next_cursor": "stuck-1"},
+    )
+    stalled_subs = oc_managers.read_sub_sessions(paged_room, "cc-primary", live=False)
+    assert stalled_subs["ok"] is False
+    assert "cursor_stalled" in (stalled_subs["error"] or "")
 
 
 # ------------------------------------------------------------------ Locked test 5
@@ -705,8 +771,10 @@ def test_you_may_steer_from_unit4_admission(monkeypatch: pytest.MonkeyPatch) -> 
     store = _make_store()
     _seed_session(store, "cc-old-primary", engine="claude", role="manager", seat="role:primary", seat_number=416, holds_seat=0)
     _seed_session(store, "cc-primary", engine="claude", role="manager", seat="role:primary", seat_number=417, holds_seat=1)
-    _seed_session(store, "cc-fork-a", engine="claude", role="manager_fork", parent="cc-primary", label="417-a")
-    _seed_session(store, "cc-old-fork", engine="claude", role="manager_fork", parent="cc-old-primary", label="416-a")
+    _seed_session(store, "cc-sub-a", engine="claude", role="manager_sub", parent="cc-primary", label="417-a", socket="[ap:SUB417A]")
+    _seed_session(store, "cc-fork-a", engine="claude", role="manager_fork", parent="cc-primary", label=None)
+    _seed_session(store, "cc-old-sub", engine="claude", role="manager_sub", parent="cc-old-primary", label="416-a", socket="[ap:SUB416A]")
+    _seed_session(store, "cc-old-fork", engine="claude", role="manager_fork", parent="cc-old-primary", label=None)
     room = Room(store)
 
     # Case 1: S1 self-send ([ap:JPPLWL] / [ap:CGDE07]) — primary calling on itself is admitted with ZERO `yourself` refusal!
@@ -718,32 +786,59 @@ def test_you_may_steer_from_unit4_admission(monkeypatch: pytest.MonkeyPatch) -> 
         calls.append((r, caller_id, target_id))
         if target_id == "cc-primary":
             return (True, None, None, None, "deliver", False)
+        if target_id == "cc-sub-a":
+            return (True, None, None, None, "deliver", False)
         if target_id == "cc-fork-a":
-            return (False, "target_closed", "sub-session is closed", "cc-primary", None, False)
+            return (False, "target_closed", "fork is closed", "cc-primary", None, False)
         return (False, "no_longer_current", "older primary", "cc-primary", None, False)
 
     res = oc_managers.read_you_may_steer(room, primary_caller, "cc-primary", subs, admission_fn=_unit4_predicate)
     assert res["ok"] is True
-    assert [(c, t) for _, c, t in calls] == [("cc-primary", "cc-primary"), ("cc-primary", "cc-fork-a")]
+    assert [(c, t) for _, c, t in calls] == [
+        ("cc-primary", "cc-primary"),
+        ("cc-primary", "cc-sub-a"),
+        ("cc-primary", "cc-fork-a"),
+    ]
     assert calls[0][0] is room
     by_target = {it["target"]: it for it in res["items"]}
     assert by_target["cc-primary"]["allowed"] is True
     assert by_target["cc-primary"]["action"] == "deliver"
     assert by_target["cc-primary"]["code"] is None
+    assert by_target["cc-sub-a"]["allowed"] is True
     assert by_target["cc-fork-a"]["allowed"] is False
     assert by_target["cc-fork-a"]["code"] == "target_closed"
     assert by_target["cc-fork-a"]["instead"] == "cc-primary"
 
-    # Case 2: Fork of an older primary includes caller's own Manager parent (deduplicated, stable order).
+    # Case 2: Fork and sub-session of an older primary each include caller's own Manager parent (deduplicated, stable order).
     old_fork_caller = oc_managers.read_caller(room, session="cc-old-fork")
     calls.clear()
     res_fork = oc_managers.read_you_may_steer(room, old_fork_caller, "cc-primary", subs, admission_fn=_unit4_predicate)
     assert [(c, t) for _, c, t in calls] == [
         ("cc-old-fork", "cc-primary"),
+        ("cc-old-fork", "cc-sub-a"),
         ("cc-old-fork", "cc-fork-a"),
         ("cc-old-fork", "cc-old-primary"),
     ]
-    assert res_fork["items"][2]["code"] == "no_longer_current"
+    assert res_fork["items"][3]["code"] == "no_longer_current"
+
+    # Case 2b: Real oc_steer.manager_admission differentiates manager_sub (Manager) vs manager_fork (non-Manager) on older primary.
+    old_sub_caller = oc_managers.read_caller(room, session="cc-old-sub")
+    res_old_sub_real = oc_managers.read_you_may_steer(room, old_sub_caller, "cc-primary", subs)
+    assert res_old_sub_real["targets"] == ["cc-primary", "cc-sub-a", "cc-fork-a", "cc-old-primary"]
+    sub_real_by_t = {it["target"]: it for it in res_old_sub_real["items"]}
+    assert sub_real_by_t["cc-primary"]["allowed"] is True
+    assert sub_real_by_t["cc-sub-a"]["allowed"] is True
+    assert sub_real_by_t["cc-fork-a"]["allowed"] is True
+    assert sub_real_by_t["cc-old-primary"]["allowed"] is True
+    assert "current primary is cc-primary" in (sub_real_by_t["cc-old-primary"]["why"] or "")
+
+    res_old_fork_real = oc_managers.read_you_may_steer(room, old_fork_caller, "cc-primary", subs)
+    fork_real_by_t = {it["target"]: it for it in res_old_fork_real["items"]}
+    assert fork_real_by_t["cc-primary"]["allowed"] is True
+    assert fork_real_by_t["cc-sub-a"]["allowed"] is True
+    assert fork_real_by_t["cc-fork-a"]["allowed"] is True
+    assert fork_real_by_t["cc-old-primary"]["allowed"] is False
+    assert fork_real_by_t["cc-old-primary"]["code"] == "no_longer_current"
 
     # Case 3: Direct call to `oc_steer.manager_admission(room, caller_id, target)` when present (Conductor -052 Ruling 1).
     direct_calls: list[tuple[str, str]] = []
@@ -751,12 +846,16 @@ def test_you_may_steer_from_unit4_admission(monkeypatch: pytest.MonkeyPatch) -> 
     def _direct_m2(r: Room, caller_id: str, target_id: str) -> tuple[bool, None, str | None, None, str, bool]:
         assert r is room
         direct_calls.append((caller_id, target_id))
-        return (True, None, "reopen and proceed" if target_id == "cc-fork-a" else None, None, "deliver", target_id == "cc-fork-a")
+        return (True, None, "reopen and proceed" if target_id == "cc-sub-a" else None, None, "deliver", target_id == "cc-sub-a")
 
     monkeypatch.setattr(oc_steer, "manager_admission", _direct_m2, raising=False)
     res_direct = oc_managers.read_you_may_steer(room, primary_caller, "cc-primary", subs)
     assert res_direct["ok"] is True
-    assert direct_calls == [("cc-primary", "cc-primary"), ("cc-primary", "cc-fork-a")]
+    assert direct_calls == [
+        ("cc-primary", "cc-primary"),
+        ("cc-primary", "cc-sub-a"),
+        ("cc-primary", "cc-fork-a"),
+    ]
     assert res_direct["items"][1]["reopen"] is True
 
     # Case 4: When `oc_steer.manager_admission` is absent (pre-M2 base), direct call raises AttributeError
