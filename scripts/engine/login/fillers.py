@@ -29,11 +29,8 @@ def email_identity(email: str) -> str:
 
 
 def _counted_claude_roles() -> tuple[str, ...]:
-    """Counted Claude seat roles from config/seat_roles.toml plus manager_fork (never manager or conductor_fork)."""
-    capped = list(seat_roles.concurrency_capped_roles())
-    if "manager_fork" not in capped:
-        capped.append("manager_fork")
-    return tuple(capped)
+    """Counted Claude seat roles exactly as config/seat_roles.toml declares them."""
+    return seat_roles.concurrency_capped_roles()
 
 
 def _load_oc_config(config_path: str | Path | None = None) -> tuple[Path, dict[str, Any]]:

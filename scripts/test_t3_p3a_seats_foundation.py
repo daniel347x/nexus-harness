@@ -35,7 +35,7 @@ def test_at_t3_06_seat_roles_bare_python3_I_stdlib_and_api():
             sys.executable, "-I", "-c",
             f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); "
             "import seat_roles; "
-            "assert seat_roles.SEAT_ROLES == ('worker', 'helper', 'base', 'desk-run', 'desk-explain', 'desk-grill', 'relay-leg', 'relay-auditor'); "
+            "assert seat_roles.SEAT_ROLES == ('worker', 'helper', 'base', 'desk-run', 'desk-explain', 'desk-grill', 'relay-leg', 'relay-auditor', 'manager_fork'); "
             "assert seat_roles.LAUNCH_ROLES == ('conductor', 'worker', 'helper', 'base', 'desk-run', 'desk-explain', 'desk-grill', 'relay-leg', 'relay-auditor'); "
             "assert not any(m == 'engine' or m.startswith('engine.') for m in sys.modules); "
             "assert seat_roles.default_fork_doorbell() == 'auto'; "
@@ -50,9 +50,12 @@ def test_at_t3_06_seat_roles_bare_python3_I_stdlib_and_api():
     assert proc.returncode == 0, f"Bare python3 -I seat_roles check failed: {proc.stderr}"
 
     seat_roles = importlib.import_module("seat_roles")
-    assert seat_roles.all_seat_roles() == ("manager", "conductor", "worker", "helper", "base", "standing", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor")
-    assert seat_roles.concurrency_capped_roles() == ("worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor")
+    assert seat_roles.all_seat_roles() == ("manager", "conductor", "worker", "helper", "base", "standing", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork")
+    assert seat_roles.concurrency_capped_roles() == ("worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork")
     assert seat_roles.launchable_roles() == ("conductor", "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor")
+    assert "manager_fork" not in seat_roles.launchable_roles()
+    assert "fork_exclusions" not in seat_roles.load_seat_roles()
+    assert not hasattr(seat_roles, "excluded_from_cap_fork_sources")
     assert set(seat_roles.launch_modes()) == {"quick", "conductor", "dispatch", "fork", "forklift", "base", "standing"}
     assert set(seat_roles.fork_kinds()) == {"quick_fork", "forklift"}
     assert set(seat_roles.route_kinds()) == {"steered", "waiting", "ask_dan", "launched", "boom", "done"}
@@ -78,20 +81,35 @@ def test_at_t3_06_seat_roles_corrupt_toml_and_subset_violations_fail_closed(tmp_
     with pytest.raises(seat_roles.InvalidSeatRolesConfig):
         seat_roles.concurrency_capped_roles(path=bad_version)
 
-    # Subset invariant violation: concurrency_capped NOT subset of launchable_by_script
+    # Manager-only roles remain forbidden in the capped cohort even though they are known.
     bad_subset = tmp_path / "bad_subset.toml"
     bad_subset.write_text(
         'schema_version = 1\n[roles]\nall = ["manager", "worker"]\n'
         'launchable_by_script = ["worker"]\nconcurrency_capped = ["manager"]\nmanager_only = ["manager"]\n',
         encoding="utf-8",
     )
-    with pytest.raises(seat_roles.InvalidSeatRolesConfig):
+    with pytest.raises(seat_roles.InvalidSeatRolesConfig, match="concurrency_capped overlap"):
         seat_roles.concurrency_capped_roles(path=bad_subset)
 
     bad_modes = tmp_path / "bad_modes.toml"
     bad_modes.write_text("schema_version = 2\n[modes]\nvalues = ['quick']\n", encoding="utf-8")
     with pytest.raises(seat_roles.InvalidLaunchModesConfig):
         seat_roles.launch_modes(path=bad_modes)
+
+
+def test_capped_fork_role_need_not_be_script_launchable_and_unknown_tables_are_inert(tmp_path):
+    seat_roles = importlib.import_module("seat_roles")
+    config = tmp_path / "fork_roles.toml"
+    config.write_text(
+        'schema_version = 1\n[roles]\nall = ["worker", "manager_fork"]\n'
+        'launchable_by_script = ["worker"]\nconcurrency_capped = ["manager_fork"]\nmanager_only = []\n'
+        '[fork_exclusions]\nexcluded_from_cap_fork_sources = ["retired_unknown_role"]\n',
+        encoding="utf-8",
+    )
+    assert seat_roles.concurrency_capped_roles(path=config) == ("manager_fork",)
+    config.write_text(config.read_text().replace('concurrency_capped = ["manager_fork"]', 'concurrency_capped = ["unknown"]'))
+    with pytest.raises(seat_roles.InvalidSeatRolesConfig, match="not a subset"):
+        seat_roles.concurrency_capped_roles(path=config)
 
 
 # ---------------------------------------------------------------------------
