@@ -55,23 +55,13 @@ import workflowy_endpoint  # noqa: E402
 CLAUDE = 'claude-opus-4-5'
 CLAUDE_46 = 'claude-opus-4-6'
 WRITER_EMAIL = 'writer@example.invalid'
+WRITER_LOGIN = login_fillers.email_identity(WRITER_EMAIL)
+WRITER_SCOPE = 'acct-uuid-c3/org-uuid-c3'
 DEFAULT_ACCOUNT: dict[str, Any] = {
     'label': 'writer-acct',
     'config_dir': None,
     'identity': f'oauth:{WRITER_EMAIL}',
     'epoch': 1,
-}
-REAL_PREFLIGHT: dict[str, Any] = {
-    'label': 'writer-acct',
-    'login': login_fillers.email_identity(WRITER_EMAIL),
-    'login_dir': 'default',
-    'login_scope': 'acct-uuid-c3/org-uuid-c3',
-    'observed_scope': 'acct-uuid-c3/org-uuid-c3',
-    'profile_ok': True,
-    'usage': {
-        'seven_day': {'utilization': 0.12},
-        'five_hour': {'utilization': 0.08},
-    },
 }
 
 _TEAM = 'fixture-team.cloudflareaccess.com'
@@ -111,7 +101,47 @@ def _stage_oc_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return cfg
 
 
-def _open_full_engine(tmp_path: Path, name: str = 'engine.sqlite3') -> EngineStore:
+def _seed_writer_login(store: EngineStore) -> None:
+    with store.write('login') as tx:
+        tx.execute(
+            'INSERT OR REPLACE INTO login_selection '
+            '(engine, label, config_dir, identity, scope, version, selected_at, selected_by) '
+            "VALUES ('claude', ?, 'default', ?, ?, 1, '2026-12-16T00:00:00Z', 'test')",
+            ('writer-acct', WRITER_LOGIN, WRITER_SCOPE),
+        )
+
+
+def _writer_auth_reader(_config_dir: str | None) -> dict[str, Any]:
+    return {
+        'loggedIn': True,
+        'authMethod': 'claude.ai',
+        'apiProvider': 'firstParty',
+        'email': WRITER_EMAIL,
+        'accountId': 'acct-uuid-c3',
+        'subscriptionType': 'max',
+        'loginExpiresAt': None,
+    }
+
+
+def _writer_bound_usage_reader(_config_dir: str | None) -> dict[str, Any]:
+    return {
+        'ok': True,
+        'auth_refused': False,
+        'profile_ok': True,
+        'usage_ok': True,
+        'scope': WRITER_SCOPE,
+        'profile_email': WRITER_EMAIL,
+        'profile_identity': WRITER_LOGIN,
+        'usage': {
+            'seven_day': {'utilization': 0.12},
+            'five_hour': {'utilization': 0.08},
+        },
+        'profile_error': None,
+        'usage_error': None,
+    }
+
+
+def _open_full_engine(tmp_path: Path, name: str = 'engine.sqlite3', *, seed_login: bool = True) -> EngineStore:
     store = EngineStore.open(tmp_path / name, create=True)
     state_schema.ensure(store)
     alloc_schema.ensure(store)
@@ -122,6 +152,8 @@ def _open_full_engine(tmp_path: Path, name: str = 'engine.sqlite3') -> EngineSto
     login_schema.ensure(store)
     app_schema.ensure(store)
     operations_ensure(store)
+    if seed_login:
+        _seed_writer_login(store)
     return store
 
 
@@ -273,17 +305,14 @@ def _real_build_with_fake_cli(script: Path, *, seen_builder_kwargs: list[dict[st
 class _SocketpairHostConnection:
     """Synchronous HostConnection adapter driving real Host.connection over an AF_UNIX socketpair."""
 
-    def __init__(self, host: host_mod.Host, *, bridge_preflight: dict[str, Any] | None = None, on_call=None):
+    def __init__(self, host: host_mod.Host, *, on_call=None):
         self.host = host
-        self.bridge_preflight = bridge_preflight
         self.on_call = on_call
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     def call(self, method: str, **params: Any) -> dict[str, Any]:
         self.calls.append((method, dict(params)))
         wire_params = dict(params)
-        if self.bridge_preflight is not None and method == 'launch' and 'preflight' not in wire_params:
-            wire_params['preflight'] = dict(self.bridge_preflight)
 
         async def _exchange() -> dict[str, Any]:
             tail_task = asyncio.create_task(channels.tail_tick(self.host))
@@ -526,7 +555,7 @@ def test_note_writer_route_mints_operation_id_forwards_dan_door_and_enforces_one
             'text': 'Polished',
             'model': CLAUDE_46,
             'effort': effort,
-            'account': REAL_PREFLIGHT['login'],
+            'account': WRITER_LOGIN,
             'seconds': 0.1,
             'durationMs': 100,
             'usage': {'input_tokens': 10, 'output_tokens': 5,
@@ -606,7 +635,7 @@ def test_admitted_start_e2e_reaches_dispatch_two_tx_and_h6_host_launch_with_outp
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """Real note_writer.write -> admitted_start -> oc_seat.dispatch_two_tx -> H6 Host.launch on private store."""
-    _stage_oc_config(tmp_path, monkeypatch)
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
     monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
     monkeypatch.setattr(identity, 'attested_unit', lambda environ=None: ('app', 'oc-manager-app'))
 
@@ -628,9 +657,12 @@ def test_admitted_start_e2e_reaches_dispatch_two_tx_and_h6_host_launch_with_outp
         root=tmp_path / 'host-root',
         socket_path=tmp_path / 'host.sock',
         engine_store=eng,
+        auth_reader=_writer_auth_reader,
+        bound_usage_reader=_writer_bound_usage_reader,
+        f1_config_path=cfg,
         launch_builder=_real_build_with_fake_cli(script, seen_builder_kwargs=builder_calls),
     )
-    conn = _SocketpairHostConnection(h, bridge_preflight=dict(REAL_PREFLIGHT))
+    conn = _SocketpairHostConnection(h)
     cwd = tmp_path / 'work'
     cwd.mkdir()
 
@@ -668,6 +700,8 @@ def test_admitted_start_e2e_reaches_dispatch_two_tx_and_h6_host_launch_with_outp
         assert rpc['program'] is None
         assert rpc['parent'] is None
         assert rpc['system_prompt'] == 'EXACT_SYSTEM_PROMPT'
+        assert 'preflight' not in rpc
+        assert 'account' not in rpc
 
         # Launch builder always received sealed_writer=True and output_tokens=4096.
         assert len(builder_calls) == 1
@@ -679,7 +713,7 @@ def test_admitted_start_e2e_reaches_dispatch_two_tx_and_h6_host_launch_with_outp
         assert reply['text'] == 'Polished note.'
         assert reply['model'] == CLAUDE_46
         assert reply['effort'] == 'high'
-        assert reply['account'] == REAL_PREFLIGHT['login']
+        assert reply['account'] == WRITER_LOGIN
         assert reply['durationMs'] == 321
         assert reply['usage'] == {
             'input_tokens': 120,
@@ -727,7 +761,7 @@ def test_admitted_start_e2e_unconfirmed_model_stays_none_and_account_is_row_logi
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """When get_settings omits applied.model, reply['model'] stays None (not known), never guessed or defaulted."""
-    _stage_oc_config(tmp_path, monkeypatch)
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
     monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
     monkeypatch.setattr(identity, 'attested_unit', lambda environ=None: ('app', 'oc-manager-app'))
 
@@ -744,9 +778,12 @@ def test_admitted_start_e2e_unconfirmed_model_stays_none_and_account_is_row_logi
         root=tmp_path / 'host-root',
         socket_path=tmp_path / 'host.sock',
         engine_store=eng,
+        auth_reader=_writer_auth_reader,
+        bound_usage_reader=_writer_bound_usage_reader,
+        f1_config_path=cfg,
         launch_builder=_real_build_with_fake_cli(script),
     )
-    conn = _SocketpairHostConnection(h, bridge_preflight=dict(REAL_PREFLIGHT))
+    conn = _SocketpairHostConnection(h)
     cwd = tmp_path / 'work'
     cwd.mkdir()
 
@@ -774,7 +811,7 @@ def test_admitted_start_e2e_unconfirmed_model_stays_none_and_account_is_row_logi
         row = eng.read('SELECT login, model, close_requested_by, drained_generation FROM sessions WHERE id = ?',
                        (reply['route']['session'],))[0]
         assert row['model'] is None
-        assert reply['account'] == row['login'] == REAL_PREFLIGHT['login']
+        assert reply['account'] == row['login'] == WRITER_LOGIN
         assert row['drained_generation'] == 1
         assert row['close_requested_by'] == 'app:oc-manager-app'
     finally:
@@ -805,7 +842,7 @@ def test_admitted_start_e2e_maps_h6_errors_by_name_and_closes_session_row(
     expected_detail: str,
 ):
     """Every H6 post-start failure maps by exact code into WriterError and leaves the row drained & closed."""
-    _stage_oc_config(tmp_path, monkeypatch)
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
     monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
     monkeypatch.setattr(identity, 'attested_unit', lambda environ=None: ('app', 'oc-manager-app'))
 
@@ -816,9 +853,12 @@ def test_admitted_start_e2e_maps_h6_errors_by_name_and_closes_session_row(
         root=tmp_path / f'host-{case}',
         socket_path=tmp_path / f'host-{case}.sock',
         engine_store=eng,
+        auth_reader=_writer_auth_reader,
+        bound_usage_reader=_writer_bound_usage_reader,
+        f1_config_path=cfg,
         launch_builder=_real_build_with_fake_cli(script),
     )
-    conn = _SocketpairHostConnection(h, bridge_preflight=dict(REAL_PREFLIGHT))
+    conn = _SocketpairHostConnection(h)
     cwd = tmp_path / f'work-{case}'
     cwd.mkdir()
 
@@ -855,17 +895,20 @@ def test_admitted_start_maps_host_exiting_unassisted_gates_and_transport_errors_
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """Proves honest fail-closed refusal mapping across K1, Dan door, K2e<->H6 preflight, host_exiting, and transport."""
-    _stage_oc_config(tmp_path, monkeypatch)
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
     monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
     monkeypatch.setattr(identity, 'attested_unit', lambda environ=None: ('app', 'oc-manager-app'))
 
-    eng = _open_full_engine(tmp_path)
+    eng = _open_full_engine(tmp_path, seed_login=False)
     room = Room.over(eng)
     script = _write_fake_writer_cli(tmp_path, filename='fake_gates.py')
     h = host_mod.Host(
         root=tmp_path / 'host-gates',
         socket_path=tmp_path / 'host-gates.sock',
         engine_store=eng,
+        auth_reader=_writer_auth_reader,
+        bound_usage_reader=_writer_bound_usage_reader,
+        f1_config_path=cfg,
         launch_builder=_real_build_with_fake_cli(script),
     )
     cwd = tmp_path / 'work-gates'
@@ -873,7 +916,7 @@ def test_admitted_start_maps_host_exiting_unassisted_gates_and_transport_errors_
 
     try:
         # 1. Ownership TOML lacking 'note_writer' -> 403 act_not_listed with 0 host calls.
-        conn_prod = _SocketpairHostConnection(h, bridge_preflight=dict(REAL_PREFLIGHT))
+        conn_prod = _SocketpairHostConnection(h)
         with monkeypatch.context() as mp:
             mp.setattr(identity, 'DEFAULT_OWNERSHIP_CONFIG', _write_ownership_without_note_writer(tmp_path))
             with pytest.raises(note_writer.WriterError) as exc_act:
@@ -914,9 +957,9 @@ def test_admitted_start_maps_host_exiting_unassisted_gates_and_transport_errors_
         )
         assert conn_prod.calls == []
 
-        # 4. Unassisted oc_seat -> real Host.launch without bridge preflight -> 503 login_not_admitted
-        #    (honestly pinning the Unit 2 K2e / Unit 3 H6 Claude F1 preflight seam).
-        conn_raw = _SocketpairHostConnection(h, bridge_preflight=None)
+        # 4. Unassisted oc_seat -> real Host.launch with no login_selection row -> fails closed
+        #    through merged first-class F1 preflight (no_claude_login_selected; zero IPC preflight).
+        conn_raw = _SocketpairHostConnection(h)
         with pytest.raises(note_writer.WriterError) as exc_pre:
             note_writer.admitted_start(
                 system='SYS', user='USR', model=CLAUDE_46, effort='high',
@@ -925,7 +968,7 @@ def test_admitted_start_maps_host_exiting_unassisted_gates_and_transport_errors_
                 catalog=oc_seat.load_provider_catalog(),
             )
         assert (exc_pre.value.code, exc_pre.value.status, exc_pre.value.detail_code) == (
-            503, 'unavailable', 'login_not_admitted'
+            502, 'claude', 'no_claude_login_selected'
         )
         assert len(conn_raw.calls) == 1
         assert 'preflight' not in conn_raw.calls[0][1]
@@ -994,7 +1037,7 @@ def test_admitted_start_e2e_gone_cancellation_before_and_after_call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """Pre-start gone starts zero sessions; post-start gone returns 499 while leaving the row drained and closed."""
-    _stage_oc_config(tmp_path, monkeypatch)
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
     monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', tmp_path / 'missing.json')
     monkeypatch.setattr(identity, 'attested_unit', lambda environ=None: ('app', 'oc-manager-app'))
 
@@ -1005,12 +1048,14 @@ def test_admitted_start_e2e_gone_cancellation_before_and_after_call(
         root=tmp_path / 'host-gone',
         socket_path=tmp_path / 'host-gone.sock',
         engine_store=eng,
+        auth_reader=_writer_auth_reader,
+        bound_usage_reader=_writer_bound_usage_reader,
+        f1_config_path=cfg,
         launch_builder=_real_build_with_fake_cli(script),
     )
     page_left = {'gone': True}
     conn = _SocketpairHostConnection(
         h,
-        bridge_preflight=dict(REAL_PREFLIGHT),
         on_call=lambda method, params, resp: page_left.__setitem__('gone', True),
     )
     cwd = tmp_path / 'work-gone'
