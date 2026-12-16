@@ -187,6 +187,26 @@ def _healthy_claude_preflight(
     }
 
 
+def _stop_generation_reply(
+    *,
+    status: str = "already_absent",
+    code: str | None = None,
+    pids: list[int] | None = None,
+    detail: str | None = None,
+    scope: str = "identity_carrying_only",
+) -> dict[str, Any]:
+    """Build a real 7-key `close_task.stop_generation` reply dict for private-store tests."""
+    return {
+        "status": status,
+        "code": code,
+        "reason": "close",
+        "pids": list(pids or []),
+        "scope": scope,
+        "detail": detail if detail is not None else f"{status} (test fixture)",
+        "unknown_proc_entries": [],
+    }
+
+
 class _RealStartHost:
     """Private-store fake HostConnection that runs real `state_sessions.start` with real F1/F3 fillers."""
 
@@ -197,6 +217,7 @@ class _RealStartHost:
         config_path: Path,
         claude_preflight: dict[str, Any] | None = None,
         parent_login_not_kept: str | None = None,
+        close_reply: dict[str, Any] | None = None,
         run_dir: Path,
         cwd: Path,
     ):
@@ -204,6 +225,7 @@ class _RealStartHost:
         self.config_path = config_path
         self.claude_preflight = claude_preflight
         self.parent_login_not_kept = parent_login_not_kept
+        self.close_reply = close_reply
         self.run_dir = run_dir
         self.cwd = cwd
         self.calls: list[tuple[str, dict[str, Any]]] = []
@@ -221,6 +243,8 @@ class _RealStartHost:
             op = method
             sid = f"cc-k2-{self._seq:04d}"
 
+        if op in ("close_session", "close"):
+            return dict(self.close_reply) if self.close_reply is not None else _stop_generation_reply()
         if op not in ("launch", "fork"):
             return {"ok": True}
 
@@ -384,6 +408,74 @@ def test_unseated_conductor_close_refusal_is_not_swallowed():
                 store, session_id="missing-session", engine="claude", caller_id="ses_primary", env=env,
             )
         assert exc.value.code == "no_session_row"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("engine", ["claude", "antigravity"])
+@pytest.mark.parametrize(
+    "reply,expect_ok",
+    [
+        (_stop_generation_reply(status="already_absent", detail="already_absent (scope emptied)"), True),
+        (_stop_generation_reply(status="orphans_ended", pids=[88], detail="orphans_ended (scope emptied)"), True),
+        (
+            _stop_generation_reply(
+                status="not_known",
+                code="process_not_known",
+                pids=[],
+                detail="not known (witness unreadable)",
+            ),
+            False,
+        ),
+        (
+            _stop_generation_reply(
+                status="close_stuck",
+                code="close_stuck",
+                pids=[42],
+                detail="close_stuck (1 pid(s) remaining)",
+            ),
+            False,
+        ),
+    ],
+)
+def test_unseated_conductor_surfaces_real_native_stop_generation_outcome(
+    tmp_path: Path, engine: str, reply: dict[str, Any], expect_ok: bool
+):
+    """WO-1 forcing proof: oc_launch._close_unseated_session through real _stop_session_engine surfaces not_known/close_stuck."""
+    import oc_launch
+    from test_oc_standing_seat import _seed_session_row
+
+    store, room = _make_full_store(tmp_path / "unseated_native_stop.sqlite3")
+    try:
+        env = _seed_primary_and_programs(store)
+        sid = f"unseated-{engine}-1"
+        _seed_session_row(store, sid, engine=engine, role="conductor", program="[ap:K2OPEN]")
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET parent='ses_primary' WHERE id=?", (sid,))
+        host = _RealStartHost(
+            store,
+            config_path=tmp_path / "unused-config.json",
+            close_reply=reply,
+            run_dir=tmp_path / "run",
+            cwd=tmp_path,
+        )
+        if expect_ok:
+            oc_launch._close_unseated_session(
+                store, session_id=sid, engine=engine, caller_id="ses_primary", env=env, host=host,
+            )
+        else:
+            with pytest.raises(oc_backend.SeatError) as exc:
+                oc_launch._close_unseated_session(
+                    store, session_id=sid, engine=engine, caller_id="ses_primary", env=env, host=host,
+                )
+            assert exc.value.code == "engine_stop_failed"
+            msg = str(exc.value)
+            assert reply["status"] in msg
+            assert str(reply["code"]) in msg
+            assert reply["detail"] in msg
+            for pid in reply["pids"]:
+                assert str(pid) in msg
+        assert room.session(sid, live=False)["data"]["close_requested_by"] == "ses_primary"
     finally:
         store.close()
 

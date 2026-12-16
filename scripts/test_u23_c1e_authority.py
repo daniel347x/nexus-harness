@@ -1,6 +1,8 @@
 """Chunk E authority proofs at the RPC boundary and real in-transaction core, never a live engine."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 import oc_backend
@@ -8,7 +10,12 @@ import oc_seat
 from engine.neon_gate import set_gate
 from engine.state import StateRefused, sessions
 from test_oc_standing_seat import _attest_unit
-from test_u2_k2_start_client_and_births import _make_full_store, _RealStartHost, _seed_primary_and_programs
+from test_u2_k2_start_client_and_births import (
+    _make_full_store,
+    _RealStartHost,
+    _seed_primary_and_programs,
+    _stop_generation_reply,
+)
 
 
 @pytest.mark.parametrize("engine", ["claude", "antigravity"])
@@ -155,5 +162,91 @@ def test_tx2_refusal_closes_waits_and_stops_started_native_generation(tmp_path, 
         closed = room.session("agy-k2-0001", live=False)["data"]
         assert closed["close_requested_at"] == 250.0
         assert room.message_by_key("test:tx2")["code"] == "not_found"
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("engine", ["claude", "antigravity"])
+@pytest.mark.parametrize(
+    "reply,expect_stop_error",
+    [
+        (_stop_generation_reply(status="already_absent", detail="already_absent (scope emptied)"), False),
+        (_stop_generation_reply(status="orphans_ended", pids=[91], detail="orphans_ended (scope emptied)"), False),
+        (
+            _stop_generation_reply(
+                status="not_known",
+                code="process_not_known",
+                pids=[],
+                detail="not known (frontend witness invalid)",
+            ),
+            True,
+        ),
+        (
+            _stop_generation_reply(
+                status="close_stuck",
+                code="close_stuck",
+                pids=[42],
+                detail="close_stuck (1 pid(s) remaining)",
+            ),
+            True,
+        ),
+    ],
+)
+def test_tx2_refusal_surfaces_real_native_stop_outcome(tmp_path, monkeypatch, engine, reply, expect_stop_error):
+    """WO-1 forcing proof: dispatch_two_tx Tx2 cleanup invokes real _stop_session_engine and surfaces not_known/close_stuck text."""
+    cfg = tmp_path / ".oc_config.json"
+    cfg.write_text(
+        json.dumps({"claude_backend": "claude-code", "claude_max_seats": 4, "claude_quota_seven_day": 0.97}),
+        encoding="utf-8",
+    )
+    store, room = _make_full_store(tmp_path / "dispatch_stop_outcome.sqlite3")
+    try:
+        primary_env = _seed_primary_and_programs(store)
+        set_gate(store, state="open", expected_version=0, caller="ses_primary", env=primary_env)
+        host = _RealStartHost(
+            store,
+            config_path=cfg,
+            close_reply=reply,
+            run_dir=tmp_path / "run",
+            cwd=tmp_path,
+        )
+
+        def refuse_m1(*args, **kwargs):
+            raise StateRefused("test_tx2_refusal", "The first input was refused")
+
+        monkeypatch.setattr(oc_seat.state_messages, "send_message", refuse_m1)
+        model = "anthropic/claude-opus-5-5" if engine == "claude" else "antigravity/gemini-4-neon"
+        with pytest.raises(oc_backend.SeatError) as exc:
+            oc_seat.dispatch_two_tx(
+                store=store,
+                room=room,
+                engine=engine,
+                role="worker",
+                program=None,
+                socket=None,
+                body="Do the assigned work",
+                m1_key=f"test:tx2:{engine}:{reply['status']}",
+                model=model,
+                variant="high" if engine == "claude" else "xhigh",
+                cwd=str(tmp_path),
+                no_wait=True,
+                env=primary_env,
+                host=host,
+                now=250.0,
+            )
+        assert exc.value.code == "test_tx2_refusal"
+        msg = str(exc.value)
+        if expect_stop_error:
+            assert "engine stop of " in msg
+            assert reply["status"] in msg
+            assert str(reply["code"]) in msg
+            assert reply["detail"] in msg
+            for pid in reply["pids"]:
+                assert str(pid) in msg
+        else:
+            assert "engine stop of " not in msg
+        expected_sid = "cc-k2-0001" if engine == "claude" else "agy-k2-0001"
+        closed = room.session(expected_sid, live=False)["data"]
+        assert closed["close_requested_at"] == 250.0
     finally:
         store.close()

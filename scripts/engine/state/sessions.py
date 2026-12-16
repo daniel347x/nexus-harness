@@ -1527,7 +1527,7 @@ def seat(
 #   id=engine.state.sessions@stop,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core stop verb returning locked {covered_seq, changed, closes, seal}: no-timeout level wait while covers is passing, Store.write(stop_write_modules) (CH-W), already-covered total no-op first, check_caller + held_program once before cover CAS, program set_stance + --done role:inbox notice, quick-lead auto-seal strictly when lifecycle=='open', unpaused, and zero keep marks (X6+X7 before X5 per F5 R35b-2 & F8 CH-W), own close/close_on_done (X6), owes_work -> X5, and single-consumer closed pairs.,
+#   comment=Core stop verb returning locked {covered_seq, changed, closes, seal}: no-timeout Room.open_state_watch/Room.message level wait while covers is passing (zero sleep/direct read), Store.write(stop_write_modules) (CH-W), already-covered total no-op first, check_caller + held_program once before cover CAS, program set_stance + --done role:inbox notice, quick-lead auto-seal strictly when lifecycle=='open', unpaused, and zero keep marks (X6+X7 before X5 per F5 R35b-2 & F8 CH-W), own close/close_on_done (X6), owes_work -> X5, and single-consumer closed pairs.,
 # ]
 def stop(
     store: Any,
@@ -1555,13 +1555,40 @@ def stop(
             f"explicit stance {stance!r} disagrees with stop kind {kind!r} (expected {mapped_stance!r})",
         )
 
-    # No-timeout level wait while covers is passing to caller (Design §3.1:45).
-    while True:
-        rows = store.read("SELECT state, passed_to FROM messages WHERE id = ?", (covers,))
-        if rows and rows[0]["state"] == "passing" and rows[0]["passed_to"] == caller:
-            time.sleep(poll_interval)
-            continue
-        break
+    # No-timeout level wait through Room's armed state watch while covers is passing to caller (Design §3.1:45);
+    # legacy `poll_interval` is accepted but never used.
+    import selectors
+
+    from ..room import Room
+
+    del poll_interval
+    room = Room(store)
+
+    def _covers_is_passing() -> bool:
+        answer = room.message(covers)
+        if not isinstance(answer, Mapping) or answer.get("ok") is not True:
+            err = answer.get("error") if isinstance(answer, Mapping) else None
+            err_map = err if isinstance(err, Mapping) else {}
+            code = (answer.get("code") if isinstance(answer, Mapping) else None) or err_map.get("code")
+            if code == "not_found":
+                return False
+            msg = (answer.get("message") if isinstance(answer, Mapping) else None) or err_map.get("message")
+            raise StateRefused(
+                str(code or "room_error"),
+                f"Room.message failed: {msg or answer!r}",
+            )
+        data = answer.get("data")
+        return isinstance(data, Mapping) and data.get("state") == "passing" and data.get("passed_to") == caller
+
+    if store.path is None and not _covers_is_passing():
+        pass
+    else:
+        with room.open_state_watch() as watch:
+            with selectors.DefaultSelector() as selector:
+                selector.register(watch.fileno(), selectors.EVENT_READ)
+                while _covers_is_passing():
+                    selector.select(timeout=None)
+                    watch.drain()
 
     write_modules = stop_write_modules(kind=kind, close=close)
     ts = time.time() if now is None else float(now)

@@ -206,7 +206,7 @@ def _read_opencode_active() -> set[str] | None:
     try:
         import oc_client
 
-        raw = oc_client.oc_get("/api/session/active", timeout=20)
+        raw = oc_client.oc_get("/api/session/active")
     except Exception:
         return None
     if isinstance(raw, dict):
@@ -6051,18 +6051,18 @@ class Room:
     #   id=engine-room@Room.open_counted,
     #   slice_labels=opc-room-api,opc-claude-seats,
     #   kind=ast,
-    #   comment=List open counted sessions for an engine (default claude) over core idx_sessions_open_engine_role using config/seat_roles.toml concurrency_capped plus manager_fork (excluding manager and conductor_fork).,
+    #   comment=List open counted sessions for an engine (default claude) over core idx_sessions_open_engine_role using strictly config/seat_roles.toml concurrency_capped roles (matching fillers._counted_claude_roles).,
     # ]
     @_query
     def open_counted(self, engine: str = "claude", *, tx: Any = None) -> dict[str, Any]:
-        """Open sessions of counted roles (`config/seat_roles.toml` `concurrency_capped` + `manager_fork`)."""
+        """Open sessions of counted roles (`config/seat_roles.toml` `concurrency_capped`)."""
         import seat_roles
 
         if engine not in _ENGINES:
             raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
         counted = list(seat_roles.concurrency_capped_roles())
-        if "manager_fork" not in counted:
-            counted.append("manager_fork")
+        if not counted:
+            return self._answer(items=[])
         marks = ", ".join("?" for _ in counted)
         sql = (
             f"SELECT * FROM sessions WHERE close_requested_at IS NULL "

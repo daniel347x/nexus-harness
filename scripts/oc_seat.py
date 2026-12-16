@@ -239,12 +239,24 @@ def _close_if_owned(store: Store, owned: bool) -> None:
 def _require_room_session(room: Room, session_id: str, *, live: bool = False) -> dict[str, Any]:
     """Read exact PK session row from Room; absent row refuses `no_session_row` by name."""
     ans = room.session(session_id, live=live)
-    if not isinstance(ans, dict) or ans.get("ok") is not True:
-        err = (ans or {}).get("error") if isinstance(ans, dict) else {}
-        code = (err or {}).get("code") or "no_session_row"
+    if not isinstance(ans, dict) or ans.get("ok") is not True or not isinstance(ans.get("data"), dict):
+        err = ans.get("error") if isinstance(ans, dict) and isinstance(ans.get("error"), dict) else {}
+        code = (
+            (ans.get("code") if isinstance(ans, dict) else None)
+            or err.get("code")
+            or ("room_unreadable" if isinstance(ans, dict) and ans.get("ok") is True else "no_session_row")
+        )
         if code == "not_found":
             code = "no_session_row"
-        msg = (err or {}).get("message") or f"session {session_id!r} has no row"
+        msg = (
+            (ans.get("message") if isinstance(ans, dict) else None)
+            or err.get("message")
+            or (
+                f"Room.session({session_id!r}) returned malformed data"
+                if isinstance(ans, dict) and ans.get("ok") is True
+                else f"session {session_id!r} has no row"
+            )
+        )
         raise oc_backend.SeatError(f"❌ {code}: {msg}", oc_backend.EXIT_ERROR, code=code)
     return dict(ans["data"])
 
@@ -469,7 +481,7 @@ def _check_neon_allowed(**kwargs: Any) -> bool:
 def agent_installed(agent: str) -> bool:
     """Check OpenCode's live /api/agent directly; failed read refuses loudly (zero ps or mtime fallback)."""
     try:
-        agents = oc_client.oc_get("/api/agent", timeout=20)
+        agents = oc_client.oc_get("/api/agent")
     except Exception as exc:  # noqa: BLE001
         raise oc_backend.SeatError(
             f"❌ OpenCode /api/agent read failed while checking {agent!r}: {exc}",
@@ -1907,6 +1919,25 @@ def _attest_app_dan_door(
     return f"app:{bare_unit}"
 
 
+def _validate_native_stop_result(engine: str, sid: str, res: Any) -> None:
+    """Require a structured `close_task.stop_generation` success reply; raise RuntimeError visibly otherwise."""
+    if not isinstance(res, Mapping):
+        raise RuntimeError(
+            f"{engine} engine stop failed for {sid} "
+            f"(status=invalid, code=invalid_reply, pids=[], detail={res!r})"
+        )
+    status = res.get("status")
+    if status in ("already_absent", "orphans_ended"):
+        return
+    code = res.get("code")
+    pids = res.get("pids")
+    detail = res.get("detail")
+    raise RuntimeError(
+        f"{engine} engine stop failed for {sid} "
+        f"(status={status!r}, code={code!r}, pids={pids!r}, detail={detail!r})"
+    )
+
+
 def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host: Any = None) -> None:
     """Stop one session's live engine after `close_requested_at` is durable; never swallow failures."""
     if engine == "opencode":
@@ -1922,11 +1953,13 @@ def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host:
         return
     if engine == "claude":
         conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-        conn.call("close_session", session_id=sid, generation=generation)
+        res = conn.call("close_session", session_id=sid, generation=generation)
+        _validate_native_stop_result("claude", sid, res)
         return
     if engine == "antigravity":
         conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-        conn.call("antigravity", operation="close", session_id=sid, generation=generation)
+        res = conn.call("antigravity", operation="close", session_id=sid, generation=generation)
+        _validate_native_stop_result("antigravity", sid, res)
         return
     raise RuntimeError(f"cannot stop session {sid}: unsupported engine {engine!r}")
 
@@ -2958,7 +2991,7 @@ def launch_manager_session(
 #   id=oc-seat@launch_manager_sub_session,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=ONE admitted Manager sub-session birth act across claude, opencode, and antigravity (A1 / U2-P5): dedupes M1 by key, attests app:oc-manager-app act 'new_manager' under Dan door 1/2, resolves parent P via Room.seat_by_number('role:primary', parent_number) (refusing not_found only; closed primary allowed; no role:primary check or seating), validates model/effort, and births role='manager_sub' with parent=P, title, M1 body, no program/socket/seat/label, and auto_resume_on_mail=0 through dispatch_two_tx.,
+#   comment=ONE admitted Manager sub-session birth act across claude, opencode, and antigravity (A1 / U2-P5): dedupes M1 by key (requiring Room.session strictly with zero fabricated defaults), attests app:oc-manager-app act 'new_manager' under Dan door 1/2, resolves parent P via Room.seat_by_number('role:primary', parent_number) (refusing not_found only; closed primary allowed; no role:primary check or seating), validates model/effort, and births role='manager_sub' with parent=P, title, M1 body, no program/socket/seat/label, and auto_resume_on_mail=0 through dispatch_two_tx.,
 # ]
 def launch_manager_sub_session(
     *,
@@ -3015,15 +3048,14 @@ def launch_manager_sub_session(
     if isinstance(existing, dict) and existing.get("ok") is True and isinstance(existing.get("data"), dict):
         row_data = existing["data"]
         sid = row_data["to"]
-        sess_ans = room.session(sid, live=False)
-        sess_data = sess_ans.get("data") if isinstance(sess_ans, dict) and sess_ans.get("ok") is True else {}
+        sess_data = _require_room_session(room, sid, live=False)
         return {
             "session": sid,
-            "parent": (sess_data or {}).get("parent"),
-            "role": (sess_data or {}).get("role") or "manager_sub",
+            "parent": sess_data.get("parent"),
+            "role": sess_data["role"],
             "message_id": row_data["id"],
             "key": m1_key,
-            "engine": (sess_data or {}).get("engine") or engine,
+            "engine": sess_data["engine"],
             "deduped": True,
         }
 
@@ -4869,7 +4901,7 @@ def cmd_resume(
 #   id=oc-seat@close_session,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=ONE close owner across all three engines: enforces Dan door 1 or 2 when an attested app:* unit closes (dan_door_required), delegates to Core I-8 sessions.request_close (with attested_actor and door) + wait_for_no_passing, and stops the recorded engine (oc_interrupt, host close_session, or host antigravity close).,
+#   comment=ONE close owner across all three engines: enforces Dan door 1 or 2 when an attested app:* unit closes (dan_door_required), delegates to Core I-8 sessions.request_close (with attested_actor and door) + wait_for_no_passing, and stops the recorded engine (oc_interrupt, host close_session, or host antigravity close) validating structured native stop outcomes (already_absent/orphans_ended) loudly.,
 # ]
 def close_session(
     sid: str,
