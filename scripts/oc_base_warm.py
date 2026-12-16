@@ -784,7 +784,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="oc.sh base_warm", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("install", help="Install and enable the oc-base-warm timer via the ONE unit registry.")
-    sub.add_parser("off", help="Disable the oc-base-warm timer without altering warm_bases rows.")
+    sub.add_parser("disable", help="Disable the oc-base-warm timer without altering warm_bases rows.")
     add = sub.add_parser("arm", help="Explicitly retain one open Claude session in warm_bases.")
     add.add_argument("session")
     add.add_argument(
@@ -793,7 +793,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=MAX_AGE,
         help="Seconds before explicit re-arming is needed; default 28800.",
     )
-    remove = sub.add_parser("release", help="Durably release one Claude session until an explicit arm.")
+    remove = sub.add_parser("release", aliases=["off"], help="Durably release one Claude session until an explicit arm.")
     remove.add_argument("session")
     st = sub.add_parser("status", help="Show retained bases via Room (--all adds released/unretained rows, --json).")
     st.add_argument("--all", action="store_true", help="also list released and unretained warm_bases rows")
@@ -806,7 +806,7 @@ def _build_parser() -> argparse.ArgumentParser:
 #   id=oc-base-warm@main,
 #   slice_labels=opc-host-store,opc-claude-seats,
 #   kind=ast,
-#   comment=CLI for oc.sh base_warm on engine.sqlite3: install/off manage oc-base-warm via X-12 unit registry (ExecStopPost=engine stopped, no start deadline; warm_bases rows stay), arm/release write warm_bases with attested caller identity, status reads bounded active horizons by default or all warm_bases rows with --all, and tick ensures WARM_SCHEMA v2 then evaluates Room.warm_bases(active_after=now) union Claude Room.seat_holders(prefix='program:') with sessions.context_at recency skip and queues warm notices through Mail.send as job:oc-base-warm.,
+#   comment=CLI on the one store: off <session> aliases per-session release with no systemd operation; install/disable manage the timer, arm/release attest the caller, status reads Room, and tick evaluates retained bases and queues real Mail warm notices.,
 # ]
 def main(
     argv: Sequence[str] | None = None,
@@ -818,19 +818,20 @@ def main(
     unit_dir: Path | None = None,
     registry_path: Path | None = None,
 ) -> int:
+    """Run per-session arm/release/off, Room status, Mail tick, or explicit timer install/disable."""
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
         if args.command == "install":
             install(enabled=True, run=run, unit_dir=unit_dir, registry_path=registry_path)
             print("Native fork base timer enabled.")
-        elif args.command == "off":
+        elif args.command == "disable":
             install(enabled=False, run=run, unit_dir=unit_dir, registry_path=registry_path)
             print("Native fork base timer disabled.")
         elif args.command == "arm":
             row = arm(args.session, max_age=args.max_age, store=store, env=env, now=now)
             print(json.dumps(row, indent=2))
-        elif args.command == "release":
+        elif args.command in ("release", "off"):
             row = release(args.session, store=store, env=env, now=now)
             print(json.dumps(row, indent=2))
         elif args.command == "status":
