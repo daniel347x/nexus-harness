@@ -310,8 +310,8 @@ def test_step6_indexes_and_room_messages_to_wake() -> None:
     store = Store.memory()
     try:
         ver = state_schema.ensure(store)
-        assert ver == 6
-        assert SCHEMA_CODE_VERSIONS["state"] == (6, "kept")
+        assert ver == 7
+        assert SCHEMA_CODE_VERSIONS["state"] == (7, "kept")
 
         msg_indexes = {row["name"] for row in store.read("PRAGMA index_list(messages)")}
         sess_indexes = {row["name"] for row in store.read("PRAGMA index_list(sessions)")}

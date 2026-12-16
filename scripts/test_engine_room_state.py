@@ -36,7 +36,7 @@ SESSIONS_47 = frozenset({
     "row", "context_target", "login", "login_dir", "login_scope", "pool", "pool_read",
 })
 
-MESSAGES_35 = frozenset({
+MESSAGES_36 = frozenset({
     "id", "key", "kind", "sender", "to", "body", "record", "reply_to",
     "supersedes", "carry_of", "wake", "delivery", "created_at", "state",
     "passed_to", "native_id", "generation", "claim_pid", "claim_start", "claim_boot",
@@ -44,6 +44,7 @@ MESSAGES_35 = frozenset({
     "replied_at", "reply_error", "refused_at", "refused_why",
     "returned_why", "body_dropped_at",
     "door", "original_text", "reply_segments_json", "author_kind",
+    "ref",
 })
 
 
@@ -719,7 +720,7 @@ def test_message_projects_31_core_fields_incl_delivery_and_body_dropped_at():
 
         m1 = room.message(mid1)
         assert m1["ok"] is True
-        assert set(m1["data"].keys()) == MESSAGES_35
+        assert set(m1["data"].keys()) == MESSAGES_36
         assert m1["data"]["delivery"] == "steer"
         assert m1["data"]["body"] == ""
         assert m1["data"]["body_dropped_at"] is None
@@ -730,7 +731,7 @@ def test_message_projects_31_core_fields_incl_delivery_and_body_dropped_at():
         assert room.message_by_key("msg-steer-1")["data"] == m1["data"]
 
         m2 = room.message(mid2)["data"]
-        assert set(m2.keys()) == MESSAGES_35
+        assert set(m2.keys()) == MESSAGES_36
         assert m2["delivery"] == "queue"
         assert m2["body"] is None
         assert m2["body_dropped_at"] == 250.5

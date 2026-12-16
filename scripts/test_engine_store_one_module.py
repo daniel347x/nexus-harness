@@ -449,7 +449,7 @@ def test_retired_names_admitted_until_cutover(tmp_path):
 
 def test_cutover_7a_runs_each_kept_schema(tmp_path):
     """P1 pending check activated in 2h: cutover.apply_7a runs every kept schema built on this branch
-    (22 non-engine kept schemas incl. state v6, desk v4, prog.boom v3, relay v2, optimizer v1, supervision v1,
+    (22 non-engine kept schemas incl. state v7, desk v4, prog.boom v3, relay v2, optimizer v1, supervision v1,
     purge v1, dev_roots v1, snapshots v1, login v1, app v1, refusals v1, operations v1, neon_gate v1,
     proxy v1, plus engine v11) idempotently with zero baton tables."""
     from engine.state import cutover
@@ -481,7 +481,7 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
         }
         assert set(rows) == set(expected_kept)
         assert rows["engine"] == (11, 11, 10)
-        assert rows["state"] == (6, 6, 6)
+        assert rows["state"] == (7, 7, 7)
         assert rows["desk"] == (4, 4, 4)
         assert rows["prog.boom"] == (3, 3, 3)
         assert rows["relay"] == (2, 2, 2)
@@ -621,7 +621,7 @@ def test_open_refuses_mnt_path():
 def test_two_static_pairs_admitted_any_other_set_refused():
     store = Store.memory()
     try:
-        assert ensure_state(store) == 6
+        assert ensure_state(store) == 7
         assert store.schema("desk", DESK_SCHEMA) == 4
         assert store.schema("alloc", ALLOC_SCHEMA) == 4
         assert store.schema("mark", MARK_SCHEMA) == 2
