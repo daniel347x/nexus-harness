@@ -1245,6 +1245,223 @@ def test_pass_one_writes_only_as_engine(tmp_path: Path) -> None:
         store.close()
 
 
+def _seed_protected_program_session(
+    tx: Any,
+    sid: str,
+    *,
+    engine: str,
+    program: str,
+    model: str | None,
+    requested_model: str,
+) -> None:
+    generation = None if engine == "opencode" else 1
+    pid = None if engine == "opencode" else 5101
+    pid_start = None if engine == "opencode" else 7101
+    boot_id = None if engine == "opencode" else "boot-test-1"
+    tx.execute(
+        """INSERT INTO sessions (
+            id, engine, program, socket, parent, role,
+            model, requested_model, requested_ladder, requested_rung,
+            generation, pid, pid_start, boot_id, binding_sha256, spool, read_offset,
+            seat, seat_number, holds_seat, seat_input,
+            covered_seq, stop_kind, stopped_at,
+            context_tokens, context_window, context_at,
+            started_at, started_by_job, close_requested_at, close_requested_by,
+            engine_session_id, program_kind, transcript_path, run_dir, run_scope,
+            drained_generation, close_on_done, label, excluded_families, prompt_source
+        ) VALUES (
+            ?, ?, ?, NULL, NULL, 'worker',
+            ?, ?, NULL, NULL,
+            ?, ?, ?, ?, NULL, NULL, NULL,
+            NULL, NULL, 0, NULL,
+            0, NULL, NULL,
+            NULL, NULL, NULL,
+            1000.0, NULL, NULL, NULL,
+            NULL, 'program', NULL, NULL, NULL,
+            NULL, 0, NULL, NULL, NULL
+        )""",
+        (sid, engine, program, model, requested_model, generation, pid, pid_start, boot_id),
+    )
+
+
+def test_engine_cli_run_pass_and_pass_one_load_declared_catalog_for_protected_program(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO 2 upper half (F5): production oc_engine run/pass/pass-one load declared catalog without caller injection."""
+    from engine import capture
+    from engine import keeper as keeper_mod
+    from engine.msg import store as msg_store_mod
+    from engine.msg import worker as worker_mod
+    from engine.purge import schema as purge_schema
+    from engine.state import process as state_process
+
+    db_path = tmp_path / "engine.sqlite3"
+    seed_store = Store.open(db_path, create=True)
+    try:
+        state_schema.ensure(seed_store)
+        supervision_schema.ensure(seed_store)
+        purge_schema.ensure(seed_store)
+        with seed_store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO programs (
+                    id, kind, title, started_at, started_by, excluded_families, lifecycle
+                ) VALUES ('[ap:PR9001]', 'full', 'Protected Program', 1000.0, 'cc-primary', '["rule:no_chinese"]', 'open')"""
+            )
+            _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1)
+            _seed_protected_program_session(
+                tx, "cc-allowed", engine="claude", program="[ap:PR9001]",
+                model="anthropic/claude-opus-5-5", requested_model="anthropic/claude-opus-5-5",
+            )
+            _seed_protected_program_session(
+                tx, "ses_oc_allowed", engine="opencode", program="[ap:PR9001]",
+                model=None, requested_model="openai/gpt-6-sol",
+            )
+            _seed_protected_program_session(
+                tx, "agy-allowed", engine="antigravity", program="[ap:PR9001]",
+                model="antigravity/gemini-4-neon", requested_model="antigravity/gemini-4-neon",
+            )
+            _seed_protected_program_session(
+                tx, "ses_oc_excluded", engine="opencode", program="[ap:PR9001]",
+                model=None, requested_model="ollama-cloud/deepseek-v4.1-flash",
+            )
+            m_claude, _ = state_messages.insert_message(
+                tx, key="k-f5-cc", kind="steer", sender="cc-primary", to="cc-allowed",
+                body="hello claude", delivery="steer", wake="now", now=1000.0,
+            )
+            m_oc, _ = state_messages.insert_message(
+                tx, key="k-f5-oc", kind="steer", sender="cc-primary", to="ses_oc_allowed",
+                body="hello opencode", delivery="steer", wake="now", now=1001.0,
+            )
+            m_neon, _ = state_messages.insert_message(
+                tx, key="k-f5-agy", kind="steer", sender="cc-primary", to="agy-allowed",
+                body="hello neon", delivery="steer", wake="now", now=1002.0,
+            )
+            m_excl, _ = state_messages.insert_message(
+                tx, key="k-f5-excl", kind="steer", sender="cc-primary", to="ses_oc_excluded",
+                body="blocked deepseek", delivery="steer", wake="now", now=1003.0,
+            )
+            ids = {
+                "claude": int(m_claude["id"]),
+                "opencode": int(m_oc["id"]),
+                "neon": int(m_neon["id"]),
+                "excluded": int(m_excl["id"]),
+            }
+    finally:
+        seed_store.close()
+
+    orig_open = Store.open
+    monkeypatch.setattr(Store, "open", classmethod(lambda cls, *_a, **_kw: orig_open(db_path)))
+    monkeypatch.setattr(identity, "load_extension_fillers", lambda *_a, **_kw: CoreExtensions(hooks={}, store_modules={}, contexts={}, pieces=()))
+    monkeypatch.setattr(state_process, "read_process", lambda *_a, **_kw: "alive")
+    monkeypatch.setattr(state_process, "capture_witness", lambda _pid: {"pid": 3001, "pid_start": 4001, "boot_id": "boot-test-1"})
+    monkeypatch.setattr(worker_mod, "DEFAULT_HALT_LOCK", tmp_path / "no-halt.lock")
+    monkeypatch.setattr(keeper_mod, "DEFAULT_HALT_LOCK", tmp_path / "no-halt.lock")
+    monkeypatch.setattr(keeper_mod, "sd_notify", lambda _msg: None)
+    monkeypatch.setattr(capture, "arm", lambda **_kw: {"armed": True, "signal": "SIGUSR2", "spool": str(tmp_path / "s.spool")})
+
+    launched_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        msg_store_mod,
+        "_default_launch_unit",
+        lambda cmd: launched_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+
+    # 1. Production `oc.sh engine pass` loads declared catalog and picks all 3 allowed holders (never the excluded one).
+    orig_keeper_init = keeper_mod.Keeper.__init__
+    seen_catalogs: list[Any] = []
+
+    def _spy_keeper_init(self: Any, store: Any, *a: Any, **kw: Any) -> None:
+        seen_catalogs.append(kw.get("catalog"))
+        kw.setdefault("halt_lock_path", tmp_path / "no-halt.lock")
+        kw.setdefault("read_proc", lambda *_a, **_kw: "alive")
+        kw.setdefault("launch_unit", lambda cmd: launched_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""))
+        kw.setdefault("notify", lambda _m: None)
+        orig_keeper_init(self, store, *a, **kw)
+
+    monkeypatch.setattr(keeper_mod.Keeper, "__init__", _spy_keeper_init)
+
+    rc_pass = oc_engine._main(["pass"])
+    assert rc_pass == 0
+    assert seen_catalogs[-1] is not None and "models" in seen_catalogs[-1]
+    launched_mids = {int(cmd[-1]) for cmd in launched_cmds}
+    assert {ids["claude"], ids["opencode"], ids["neon"]}.issubset(launched_mids)
+    assert ids["excluded"] not in launched_mids
+
+    # 2. Production `oc.sh engine run --passes 1` loads declared catalog and passes it to Keeper.
+    launched_cmds.clear()
+    rc_run = oc_engine._main(["run", "--passes", "1"])
+    assert rc_run == 0
+    assert seen_catalogs[-1] is not None and "models" in seen_catalogs[-1]
+    launched_mids_run = {int(cmd[-1]) for cmd in launched_cmds}
+    assert {ids["claude"], ids["opencode"], ids["neon"]}.issubset(launched_mids_run)
+    assert ids["excluded"] not in launched_mids_run
+
+    # 3. Production `oc.sh engine pass-one <id>` loads declared catalog and claims/delivers Claude, OpenCode, and Neon.
+    sent_hosts: list[tuple[str, dict[str, Any]]] = []
+    sent_oc: list[tuple[str, str]] = []
+    orig_pass_one = worker_mod.pass_one
+    seen_po_catalogs: list[Any] = []
+
+    def _spy_pass_one(store: Any, mid: Any, *a: Any, **kw: Any) -> dict[str, Any]:
+        seen_po_catalogs.append(kw.get("catalog"))
+        kw.setdefault("halt_lock_path", tmp_path / "no-halt.lock")
+        kw.setdefault("read_proc", lambda *_a, **_kw: "alive")
+        kw.setdefault("capture_self_witness", lambda _p: {"pid": 3001, "pid_start": 4001, "boot_id": "boot-test-1"})
+        kw.setdefault("host_send", lambda eng, payload: sent_hosts.append((eng, dict(payload))) or {"status": "written"})
+        kw.setdefault("opencode_prompt", lambda sid, text, **_k: sent_oc.append((sid, text)) or (200, {"ok": True}))
+        return orig_pass_one(store, mid, *a, **kw)
+
+    monkeypatch.setattr(worker_mod, "pass_one", _spy_pass_one)
+
+    for key in ("claude", "opencode", "neon"):
+        rc_po = oc_engine._main(["pass-one", str(ids[key])])
+        assert rc_po == 0
+        assert seen_po_catalogs[-1] is not None and "models" in seen_po_catalogs[-1]
+
+    check_store = orig_open(db_path)
+    try:
+        states = {
+            int(r["id"]): r["state"]
+            for r in check_store.read("SELECT id, state FROM messages")
+        }
+        assert states[ids["claude"]] == "passed"
+        assert states[ids["opencode"]] == "passed"
+        assert states[ids["neon"]] == "passed"
+        assert states[ids["excluded"]] == "waiting"
+    finally:
+        check_store.close()
+
+
+def test_engine_cli_run_pass_and_pass_one_fail_loudly_on_corrupt_or_missing_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO 2 upper half (F5): corrupt or missing provider catalog raises ProviderDataError loudly on run/pass/pass-one."""
+    import allocator_providers
+
+    db_path = tmp_path / "engine.sqlite3"
+    seed_store = Store.open(db_path, create=True)
+    try:
+        state_schema.ensure(seed_store)
+        supervision_schema.ensure(seed_store)
+    finally:
+        seed_store.close()
+
+    orig_open = Store.open
+    monkeypatch.setattr(Store, "open", classmethod(lambda cls, *_a, **_kw: orig_open(db_path)))
+
+    corrupt_path = tmp_path / "corrupt-providers.json"
+    corrupt_path.write_text("{not valid json", encoding="utf-8")
+    missing_path = tmp_path / "missing-providers.json"
+
+    for bad_path in (corrupt_path, missing_path):
+        monkeypatch.setattr(allocator_providers, "DATA_PATH", bad_path)
+        for argv in (["run", "--passes", "1"], ["pass"], ["pass-one", "1"]):
+            with pytest.raises(allocator_providers.ProviderDataError):
+                oc_engine._main(argv)
+
+
 def test_settle_one_records_once(tmp_path: Path) -> None:
     store = _open_store(tmp_path)
     try:

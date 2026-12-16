@@ -217,6 +217,14 @@ def _at(ts: float | None) -> str:
     return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if ts else "never"
 
 
+def _load_provider_catalog(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """Load the one declared provider catalog (`config/allocator-providers.json`), failing loudly if corrupt/unreadable."""
+    import allocator_providers
+
+    target = allocator_providers.DATA_PATH if path is None else Path(os.fspath(path))
+    return allocator_providers.load_provider_data(target)
+
+
 # ---------------------------------------------------------------------------------------------- units & install
 
 def unit_text(
@@ -1831,7 +1839,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 #   id=oc-engine@_main,
 #   slice_labels=opc-engine,opc-engine-check,opc-runtime-code,
 #   kind=ast,
-#   comment=Destination 2 engine CLI dispatcher covering run, pass, pass-one, settle-one, stop-pass, stopped, alert, infra-watch, status, capture, restart, daily, seat-cutoff, access-heal, workflowy-tab, windows-watch, and install.,
+#   comment=Destination 2 engine CLI dispatcher covering run, pass, pass-one (each loading the declared provider catalog loudly via allocator_providers.load_provider_data for X11 proofs), settle-one, stop-pass, stopped, alert, infra-watch, status, capture, restart, daily, seat-cutoff, access-heal, workflowy-tab, windows-watch, and install.,
 # ]
 def _main(argv: Sequence[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -1961,7 +1969,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
             from engine import capture
             from engine.keeper import Keeper
 
-            keeper = Keeper(store)
+            catalog = _load_provider_catalog()
+            keeper = Keeper(store, catalog=catalog)
             keeper.run(
                 passes=args.passes,
                 out=lambda text: print(text, flush=True),
@@ -1972,14 +1981,16 @@ def _main(argv: Sequence[str] | None = None) -> int:
         if args.verb == "pass":
             from engine.keeper import Keeper, line
 
-            report = Keeper(store).run_pass()
+            catalog = _load_provider_catalog()
+            report = Keeper(store, catalog=catalog).run_pass()
             print(line(report))
             return 2 if report["errors"] else 0
 
         if args.verb == "pass-one":
             from engine.msg.worker import pass_one
 
-            res = pass_one(store, args.message_id, halt_incident=args.halt_incident)
+            catalog = _load_provider_catalog()
+            res = pass_one(store, args.message_id, halt_incident=args.halt_incident, catalog=catalog)
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=1, default=str))
             else:
