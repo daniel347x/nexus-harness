@@ -343,9 +343,14 @@ def test_neon_no_project_neon_reading_or_calibration():
 
 def test_one_turn_birth_has_no_close_on_done(tmp_path):
     """R19 oc_usage_grok.refresh fails closed without check_in_s, dispatches one rowed worker with close_on_done=0, then reads live."""
-    # Fail closed on repo config/seat_roles.toml (absent "oc_usage_grok.refresh")
+    # Fail closed on a private seat_roles.toml omitting "oc_usage_grok.refresh" (zero code default)
+    missing_roles = tmp_path / "seat_roles_missing.toml"
+    missing_roles.write_text("[check_in_s]\nworker = 3600\n", encoding="utf-8")
     with pytest.raises(api.ProviderError, match="grok_refresh_check_in_s_not_configured"):
-        grok.refresh(dispatch=lambda **kw: pytest.fail("must not dispatch without check_in_s"))
+        grok.refresh(
+            seat_roles_path=missing_roles,
+            dispatch=lambda **kw: pytest.fail("must not dispatch without check_in_s"),
+        )
 
     roles = tmp_path / "seat_roles.toml"
     roles.write_text('[check_in_s]\n"oc_usage_grok.refresh" = 300\n', encoding="utf-8")

@@ -465,14 +465,19 @@ def test_daily_reports_count_retention_no_mtime_heuristic(tmp_path: Path) -> Non
 
 
 def test_sealed_retention_no_code_default_and_no_kind_coercion(tmp_path: Path) -> None:
-    """WO-14 (F6): config/archive.toml has no values; missing/unknown kind, missing table/key/file,
-    and malformed values hold cleanly with zero archival; declared exact-kind horizon archives on time."""
+    """WO-14 (F6) + Desk D-922: repo config/archive.toml declares exact horizons (full=1, quick=2);
+    empty/missing table/key/file, unknown/null kind, and malformed values hold cleanly with zero
+    archival; declared exact-kind horizon archives on time."""
     import tomllib
 
-    # Repository config/archive.toml must parse and contain an empty [archive_sealed_after_days] table.
+    # Repository config/archive.toml must parse and declare exact Desk D-922 positive integers (full=1, quick=2).
     assert D.DEFAULT_ARCHIVE_CONFIG_PATH.is_file()
     repo_parsed = tomllib.loads(D.DEFAULT_ARCHIVE_CONFIG_PATH.read_text(encoding="utf-8"))
-    assert repo_parsed == {"archive_sealed_after_days": {}}
+    assert repo_parsed == {"archive_sealed_after_days": {"full": 1, "quick": 2}}
+    assert type(repo_parsed["archive_sealed_after_days"]["full"]) is int
+    assert type(repo_parsed["archive_sealed_after_days"]["quick"]) is int
+    assert D.read_sealed_retention_window("full") == (1 * 86400.0, None, None)
+    assert D.read_sealed_retention_window("quick") == (2 * 86400.0, None, None)
     assert not hasattr(D, "DEFAULT_SEALED_RETENTION_SECONDS")
 
     store = _open_store(tmp_path)
@@ -492,32 +497,34 @@ def test_sealed_retention_no_code_default_and_no_kind_coercion(tmp_path: Path) -
         def fake_clean(prog, *, apply=False):
             return {"ok": True, "program": prog, "apply": apply}
 
-        # 1) Default repo config/archive.toml (no values): every sealed program holds with zero exports.
+        # 1) Empty [archive_sealed_after_days] in a private archive.toml: every sealed program holds with zero exports.
+        empty_cfg = _write_archive_config(tmp_path, "[archive_sealed_after_days]\n", name="empty.toml")
         mail_empty = FakeMail()
-        res_repo = run(D.run_daily(
+        res_empty = run(D.run_daily(
             FakeWF({}),
             apply=True,
             room=room,
             mail=mail_empty,
             ledger=tmp_path / "cuts.jsonl",
-            daily_dir=tmp_path / "daily-repo",
+            daily_dir=tmp_path / "daily-empty",
+            archive_config=empty_cfg,
             now_fn=lambda: now,
             export_sealed_fn=fake_export_sealed,
             clean_dev_fn=fake_clean,
             attested_actor="job:oc-archive-daily",
         ))
         assert archived_calls == []
-        by_prog = {row["program"]: row for row in res_repo["sealed"]}
+        by_prog = {row["program"]: row for row in res_empty["sealed"]}
         assert by_prog["[ap:NOKD01]"]["outcome"] == "held"
         assert by_prog["[ap:NOKD01]"]["reason"] == "program_kind_not_recorded"
         assert by_prog["[ap:FULL01]"]["outcome"] == "held"
         assert by_prog["[ap:FULL01]"]["reason"] == "sealed_retention_not_recorded:full"
         assert by_prog["[ap:QCK001]"]["outcome"] == "held"
         assert by_prog["[ap:QCK001]"]["reason"] == "sealed_retention_not_recorded:quick"
-        body_repo = mail_empty.sent[0]["body"]
-        assert "program_kind_not_recorded" in body_repo
-        assert "sealed_retention_not_recorded:full" in body_repo
-        assert "sealed_retention_not_recorded:quick" in body_repo
+        body_empty = mail_empty.sent[0]["body"]
+        assert "program_kind_not_recorded" in body_empty
+        assert "sealed_retention_not_recorded:full" in body_empty
+        assert "sealed_retention_not_recorded:quick" in body_empty
 
         # 2) Missing config file & missing table hold by name; unknown kind holds program_kind_not_recorded.
         assert D.read_sealed_retention_window("other", archive_config=tmp_path / "missing.toml")[:2] == (
