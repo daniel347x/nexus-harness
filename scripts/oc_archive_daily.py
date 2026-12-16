@@ -651,8 +651,46 @@ async def _plan_and_cut_open_program(
                 "detail": target_err_detail or "",
             })
         return row
+
     if cut_dock is not None:
-        row["target_dock"] = cut_dock
+        if apply:
+            try:
+                await cut.cache_refresh(wf)
+            except (cut.CutRefused, cut.WorkflowyToolError, oc_freeze.ArchiveRefused) as error:
+                row["outcome"] = "held"
+                reason = getattr(error, "code", None) or "cache_refresh_failed"
+                for rid in eligible:
+                    row["held_roots"].append({
+                        "root": rid,
+                        "reason": str(reason),
+                        "detail": str(error)[:200],
+                    })
+                return row
+        target_state = await status.read_root(wf, cut_dock)
+        t_err = target_state.get("error")
+        t_arch = target_state.get("archived")
+        if t_err is None and t_arch is False:
+            row["target_dock"] = cut_dock
+        elif t_err is None and t_arch is True:
+            cut_dock = None
+        else:
+            if t_err == "unreadable":
+                hold_code = "source_not_found"
+                hold_detail = f"recorded target {cut_dock}: not found"
+            elif t_err == "transient":
+                hold_code = "source_transient_error"
+                hold_detail = f"recorded target {cut_dock}: {target_state.get('detail')}"
+            else:
+                hold_code = str(t_err or "target_state_unreadable")
+                hold_detail = f"recorded target {cut_dock}: {target_state.get('detail')}"
+            row["outcome"] = "held"
+            for rid in eligible:
+                row["held_roots"].append({
+                    "root": rid,
+                    "reason": hold_code,
+                    "detail": hold_detail[:200],
+                })
+            return row
 
     if not apply:
         row["outcome"] = "would_cut"
@@ -749,7 +787,7 @@ async def _plan_and_cut_open_program(
 #   id=oc-archive-daily@run_daily,
 #   slice_labels=opc-archive,opc-trim,
 #   kind=ast,
-#   comment=Execute one daily archive step (open-program cuts using F8 Room.archive_target(P) and recording newly created acknowledged Docks via attested set_archive_target outside NEXUS I/O -> due sealed archives reading archive_sealed_after_days[kind] from config/archive.toml at the act with zero code defaults and holding unrecorded/malformed kinds -> direct oc_dev_artifacts.clean propagation -> one Mail.send receipt to role:inbox -> filename-order report retention).,
+#   comment=Execute one daily archive step (open-program cuts using F8 Room.archive_target(P) verified live vs positively archived via oc_seal_status.read_root, reusing live targets, creating and recording the next acknowledged Dock via attested set_archive_target outside NEXUS I/O when absent or positively archived, and holding fail-closed on unreadable/transient targets -> due sealed archives reading archive_sealed_after_days[kind] from config/archive.toml at the act with zero code defaults and holding unrecorded/malformed kinds -> direct oc_dev_artifacts.clean propagation -> one Mail.send receipt to role:inbox -> filename-order report retention).,
 # ]
 async def run_daily(
     wf: Any,

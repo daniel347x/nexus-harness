@@ -738,6 +738,14 @@ def test_daily_cut_uses_room_archive_target_records_created_dock_and_reuses_afte
             return {"outcome": "archived", "dock": dock}
 
         wf_16 = FakeWF({
+            ("system", "cache.refresh"): {"success": True, "deduplicated": False},
+            ("node", "scry"): lambda p: {
+                "success": True,
+                "root": {"id": "u-dk-16", "name": f"{p['root_handle']} Preset Dock", "note": "", "parent_id": "u-ms"},
+            } if p["root_handle"] == "[ap:DK0016]" else {
+                "success": False,
+                "error": {"code": "not_found", "message": f"missing {p['root_handle']}"},
+            },
             ("node", "freeze.status"): lambda p: {
                 "success": True,
                 "register": {"readable": True},
@@ -1066,3 +1074,235 @@ def test_daily_apply_default_room_open_store_none_records_created_target_without
         assert ans["data"]["set_by"] == "job:oc-archive-daily"
     finally:
         verify_room.store.close()
+
+
+def test_daily_cut_creates_next_dock_after_positively_archived_target_and_holds_on_unreadable_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 WO-2 ([ap:2ZT37W], [ap:QKZUOK]/R1):
+    - Day 1 creates+records D1, moves F1, exports+deletes D1 (archived=True).
+    - Day 2 dry run does not report archived D1 as live target_dock; Day 2 apply runs non-deduplicated
+      cache_refresh + read_root(D1), sees archived=True, creates D2, updates operations.archive_targets
+      to D2 (attested job:oc-archive-daily), moves F2 into D2, and exports D2.
+    - Recorded target whose read_root returns error='unreadable' (not_found) or 'transient' holds
+      fail-closed (source_not_found / source_transient_error) with zero dock.create and zero moves."""
+    _attest_unit_in_tmp(tmp_path, monkeypatch, "oc-archive-daily.service")
+    store = _open_store(tmp_path)
+    try:
+        now = 1_800_001_000.0
+        _seed_program(store, "[ap:OPEN20]", title="MultiDayProg", lifecycle="open")
+        room = Room.over(store)
+
+        live_nodes: dict[str, tuple[str, str | None]] = {
+            "[ap:OPEN20]": ("u-prog-20", "u-ms"),
+            "u-ms": ("u-ms", "u-root"),
+            "u-frz-d1": ("u-frz-d1", "u-prog-20"),
+            "u-frz-d2": ("u-frz-d2", "u-prog-20"),
+            "u-frz-d3": ("u-frz-d3", "u-prog-20"),
+        }
+        archived_docks: dict[str, str] = {}
+        transient_handles: set[str] = set()
+        chains: dict[str, list[str]] = {
+            "[ap:OPEN20]": ["u-root", "u-ms", "u-prog-20"],
+            "u-ms": ["u-root", "u-ms"],
+            "u-frz-d1": ["u-root", "u-ms", "u-prog-20", "u-frz-d1"],
+            "u-frz-d2": ["u-root", "u-ms", "u-prog-20", "u-frz-d2"],
+            "u-frz-d3": ["u-root", "u-ms", "u-prog-20", "u-frz-d3"],
+        }
+
+        def _scry(params: dict[str, Any]) -> dict[str, Any]:
+            h = params["root_handle"]
+            if h in transient_handles:
+                return {"success": False, "error": {"code": "daemon_timeout", "message": "transient error"}}
+            if h in archived_docks:
+                uid = archived_docks[h]
+                return {
+                    "success": True,
+                    "root": {"id": uid, "name": h, "note": "", "parent_id": "u-ms"},
+                    "archived": [{"handle": h, "uuid": uid, "archive_file": "E:\\Library\\workflowy\\d1.json", "archive_root": uid}],
+                }
+            if h in live_nodes:
+                uid, parent = live_nodes[h]
+                return {"success": True, "root": {"id": uid, "name": h, "note": "", "parent_id": parent}}
+            return {"success": False, "error": {"code": "not_found", "message": f"missing {h}"}}
+
+        def _anc(params: dict[str, Any]) -> dict[str, Any]:
+            h = params.get("node_handle") or params.get("root_handle")
+            chain = chains.get(str(h))
+            if not chain:
+                return {"success": False, "error": {"code": "not_found", "message": f"missing {h}"}}
+            return {"success": True, "rows": [{"id": x, "name": x} for x in chain]}
+
+        created_seq: list[tuple[str, str]] = []
+
+        def _create_next_dock(_params: dict[str, Any]) -> dict[str, Any]:
+            idx = len(created_seq) + 1
+            uid = f"u-dock-d{idx}"
+            ap = f"[ap:DKDAY{idx}]"
+            created_seq.append((uid, ap))
+            live_nodes[ap] = (uid, "u-ms")
+            chains[ap] = ["u-root", "u-ms", uid]
+            return {"success": True, "detail": {"uuid": uid, "ap_id": ap}}
+
+        def _make_wf(frozen_roots: list[str]) -> FakeWF:
+            def _fstatus(p: dict[str, Any]) -> dict[str, Any]:
+                h = p["handle"]
+                roots = [{"root": r} for r in frozen_roots] if h == "[ap:OPEN20]" else ([{"root": h}] if h in frozen_roots else [])
+                return {
+                    "success": True,
+                    "register": {"readable": True},
+                    "enclosing_frozen_roots": [],
+                    "pins": [],
+                    "registered_without_mark": [],
+                    "frozen_roots": roots,
+                }
+
+            return FakeWF({
+                ("system", "cache.refresh"): {"success": True, "deduplicated": False},
+                ("node", "scry"): _scry,
+                ("node", "ancestors"): _anc,
+                ("node", "freeze.status"): _fstatus,
+                ("node", "freeze.verify"): lambda p: {
+                    "success": True,
+                    "results": [{"root": h, "answer": "equal"} for h in p["handles"]],
+                },
+                ("anchor", "dock.create"): _create_next_dock,
+                ("node", "move"): {"success": True},
+            })
+
+        exported: list[str] = []
+
+        async def archiving_export(wf_, dock, **kwargs):
+            exported.append(dock)
+            # Mark exported Dock positively archived (simulating confirmed export_cut_dock deletion).
+            for ap, (uid, _parent) in list(live_nodes.items()):
+                if dock in (uid, ap):
+                    del live_nodes[ap]
+                    archived_docks[ap] = uid
+            return {"outcome": "archived", "dock": dock}
+
+        # Day 1: creates D1 ([ap:DKDAY1]), records it, moves u-frz-d1, exports+deletes D1 (now archived=True).
+        wf_day1 = _make_wf(["u-frz-d1"])
+        res_day1 = run(D.run_daily(
+            wf_day1,
+            apply=True,
+            room=room,
+            store=store,
+            mail=FakeMail(),
+            ledger=tmp_path / "cuts-20.jsonl",
+            daily_dir=tmp_path / "daily-20-d1",
+            now_fn=lambda: now,
+            cut_fn=C.apply_cut,
+            export_cut_fn=archiving_export,
+            attested_actor="job:oc-archive-daily",
+        ))
+        row_d1 = res_day1["cuts"][0]
+        assert row_d1["outcome"] == "archived"
+        assert row_d1["target_dock"] == "[ap:DKDAY1]"
+        assert row_d1["moved_roots"] == ["u-frz-d1"]
+        assert room.archive_target("[ap:OPEN20]")["data"]["dock"] == "[ap:DKDAY1]"
+        assert "[ap:DKDAY1]" in archived_docks
+
+        # Day 2 dry run: must NOT report archived D1 as live target_dock (and zero cache.refresh on dry run).
+        wf_day2_dry = _make_wf(["u-frz-d2"])
+        res_day2_dry = run(D.run_daily(
+            wf_day2_dry,
+            apply=False,
+            room=room,
+            store=store,
+            ledger=tmp_path / "cuts-20.jsonl",
+            daily_dir=tmp_path / "daily-20-d2-dry",
+            now_fn=lambda: now + 86400.0,
+            cut_fn=C.apply_cut,
+            export_cut_fn=archiving_export,
+        ))
+        row_d2_dry = res_day2_dry["cuts"][0]
+        assert row_d2_dry["outcome"] == "would_cut"
+        assert "target_dock" not in row_d2_dry
+        assert not any((f, v) == ("system", "cache.refresh") for f, v, _ in wf_day2_dry.calls)
+
+        # Day 2 apply: refreshes cache, reads D1 (archived=True), creates D2 ([ap:DKDAY2]), updates
+        # operations.archive_targets(P) to D2 (attested job:oc-archive-daily), moves F2 into D2, exports D2.
+        wf_day2 = _make_wf(["u-frz-d2"])
+        res_day2 = run(D.run_daily(
+            wf_day2,
+            apply=True,
+            room=room,
+            store=store,
+            mail=FakeMail(),
+            ledger=tmp_path / "cuts-20.jsonl",
+            daily_dir=tmp_path / "daily-20-d2",
+            now_fn=lambda: now + 86401.0,
+            cut_fn=C.apply_cut,
+            export_cut_fn=archiving_export,
+            attested_actor="job:oc-archive-daily",
+        ))
+        row_d2 = res_day2["cuts"][0]
+        assert row_d2["outcome"] == "archived"
+        assert row_d2["target_dock"] == "[ap:DKDAY2]"
+        assert row_d2["moved_roots"] == ["u-frz-d2"]
+        assert created_seq == [("u-dock-d1", "[ap:DKDAY1]"), ("u-dock-d2", "[ap:DKDAY2]")]
+        assert exported == ["u-dock-d1", "u-dock-d2"]
+        moves_d2 = [p for _, verb, p in wf_day2.calls if verb == "move"]
+        assert moves_d2 == [{"node_handle": "u-frz-d2", "parent_handle": "u-dock-d2", "position": "bottom"}]
+        rec_d2 = room.archive_target("[ap:OPEN20]")
+        assert rec_d2["ok"] is True
+        assert rec_d2["data"]["dock"] == "[ap:DKDAY2]"
+        assert rec_d2["data"]["set_by"] == "job:oc-archive-daily"
+        # Confirm non-deduplicated cache.refresh preceded read_root("[ap:DKDAY1]") on Day 2 apply.
+        call_pairs_d2 = [(f, v, p.get("root_handle")) for f, v, p in wf_day2.calls]
+        refresh_idx = next(i for i, (f, v, _) in enumerate(call_pairs_d2) if (f, v) == ("system", "cache.refresh"))
+        scry_d1_idx = next(i for i, (f, v, h) in enumerate(call_pairs_d2) if (f, v, h) == ("node", "scry", "[ap:DKDAY1]"))
+        assert refresh_idx < scry_d1_idx
+
+        # Negative proof 1: recorded target D2 returns error='unreadable' (not_found) -> holds fail-closed
+        # as source_not_found with zero dock.create and zero moves (never treats absence as archived).
+        archived_docks.pop("[ap:DKDAY2]", None)
+        live_nodes.pop("[ap:DKDAY2]", None)
+        wf_missing = _make_wf(["u-frz-d3"])
+        mail_missing = FakeMail()
+        res_missing = run(D.run_daily(
+            wf_missing,
+            apply=True,
+            room=room,
+            store=store,
+            mail=mail_missing,
+            ledger=tmp_path / "cuts-20.jsonl",
+            daily_dir=tmp_path / "daily-20-missing",
+            now_fn=lambda: now + 2 * 86400.0,
+            cut_fn=C.apply_cut,
+            export_cut_fn=archiving_export,
+            attested_actor="job:oc-archive-daily",
+        ))
+        row_miss = res_missing["cuts"][0]
+        assert row_miss["outcome"] == "held"
+        assert row_miss["moved_roots"] == []
+        assert row_miss["held_roots"][0]["reason"] == "source_not_found"
+        assert not any(verb == "dock.create" for _, verb, _ in wf_missing.calls)
+        assert not any(verb == "move" for _, verb, _ in wf_missing.calls)
+        assert room.archive_target("[ap:OPEN20]")["data"]["dock"] == "[ap:DKDAY2]"
+        assert "source_not_found" in mail_missing.sent[0]["body"]
+
+        # Negative proof 2: transient error on recorded target D2 holds fail-closed as source_transient_error.
+        transient_handles.add("[ap:DKDAY2]")
+        wf_transient = _make_wf(["u-frz-d3"])
+        res_transient = run(D.run_daily(
+            wf_transient,
+            apply=True,
+            room=room,
+            store=store,
+            mail=FakeMail(),
+            ledger=tmp_path / "cuts-20.jsonl",
+            daily_dir=tmp_path / "daily-20-transient",
+            now_fn=lambda: now + 2 * 86400.0 + 10.0,
+            cut_fn=C.apply_cut,
+            export_cut_fn=archiving_export,
+            attested_actor="job:oc-archive-daily",
+        ))
+        row_tr = res_transient["cuts"][0]
+        assert row_tr["outcome"] == "held"
+        assert row_tr["held_roots"][0]["reason"] == "source_transient_error"
+        assert not any(verb == "dock.create" for _, verb, _ in wf_transient.calls)
+        assert not any(verb == "move" for _, verb, _ in wf_transient.calls)
+    finally:
+        store.close()
