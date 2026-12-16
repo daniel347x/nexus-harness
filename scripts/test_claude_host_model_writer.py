@@ -15,7 +15,7 @@ _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-from claude_headless import antigravity, channels, host as host_mod
+from claude_headless import accounts, antigravity, channels, host as host_mod
 from claude_headless.errors import UNKNOWN_METHOD, error_code
 from engine import identity
 from engine.state import schema as state_schema, sessions as session_writers
@@ -35,6 +35,29 @@ def _bind_f1_x1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "_t
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
 
 
+_LOGIN_EMAIL = "modelwriter@example.invalid"
+_LOGIN_ID = accounts.email_identity(_LOGIN_EMAIL)
+_LOGIN_SCOPE = "acct-mw/org-mw"
+
+
+def _auth_reader(_config_dir):
+    return {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+            "email": _LOGIN_EMAIL, "accountId": "acct-mw", "subscriptionType": "max", "loginExpiresAt": None}
+
+
+def _bound_usage_reader(_config_dir):
+    return {"ok": True, "auth_refused": False, "profile_ok": True, "usage_ok": True,
+            "scope": _LOGIN_SCOPE, "profile_email": _LOGIN_EMAIL, "profile_identity": _LOGIN_ID,
+            "usage": {"seven_day": {"utilization": 0.12}, "five_hour": {"utilization": 0.05}},
+            "profile_error": None, "usage_error": None}
+
+
+@pytest.fixture(autouse=True)
+def _offline_claude_preflight(monkeypatch):
+    monkeypatch.setattr(accounts, "auth_status", _auth_reader)
+    monkeypatch.setattr(accounts, "read_bound_usage_and_profile", _bound_usage_reader)
+
+
 def _open_engine(tmp_path: Path) -> EngineStore:
     store = EngineStore.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
@@ -45,6 +68,12 @@ def _open_engine(tmp_path: Path) -> EngineStore:
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
     login_schema.ensure(store)
+    with store.write("login") as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at) "
+            "VALUES ('claude', 'mw-login', 'default', ?, ?, 1, '2026-12-16T00:00:00Z')",
+            (_LOGIN_ID, _LOGIN_SCOPE),
+        )
     neon_gate_schema.ensure(store)
     with store.write("neon_gate") as tx:
         tx.execute(
@@ -119,7 +148,7 @@ def test_claude_readback_applied_model_by_cas(tmp_path, monkeypatch):
         "        if sub == 'initialize':\n"
         "            print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':{}}}), flush=True)\n"
         "        elif sub == 'get_settings':\n"
-        "            body = {'applied':{'model':'claude-sonnet-4-6','effort':'high'},'errors':[],'withheld':False}\n"
+        "            body = {'applied':{'model':'claude-sonnet-4-6','effort':'high','apiProvider':'firstParty'},'errors':[],'withheld':False,'served_settings_state':'ok','sources':[{'source':'flagSettings'}]}\n"
         "            print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':body}}), flush=True)\n",
         encoding="utf-8",
     )
@@ -181,7 +210,7 @@ def test_readback_without_model_leaves_null(tmp_path, monkeypatch):
         "        if sub == 'initialize':\n"
         "            print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':{}}}), flush=True)\n"
         "        elif sub == 'get_settings':\n"
-        "            body = {'applied':{'effort':'high'},'errors':[],'withheld':False}\n"
+        "            body = {'applied':{'effort':'high','apiProvider':'firstParty'},'errors':[],'withheld':False,'served_settings_state':'ok','sources':[{'source':'flagSettings'}]}\n"
         "            print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':body}}), flush=True)\n",
         encoding="utf-8",
     )
@@ -237,7 +266,7 @@ def test_witness_mismatch_sets_null_by_cas(tmp_path, monkeypatch):
         "        if sub == 'initialize':\n"
         "            print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':{}}}), flush=True)\n"
         "        elif sub == 'get_settings':\n"
-        "            body = {'applied':{'model':'claude-opus-4-6','effort':'high'},'errors':[],'withheld':False}\n"
+        "            body = {'applied':{'model':'claude-opus-4-6','effort':'high','apiProvider':'firstParty'},'errors':[],'withheld':False,'served_settings_state':'ok','sources':[{'source':'flagSettings'}]}\n"
         "            print(json.dumps({'type':'control_response','response':{'subtype':'success','request_id':rid,'response':body}}), flush=True)\n"
         "            # Emit a completed assistant frame claiming a different executed model.\n"
         "            print(json.dumps({'type':'assistant','message':{'model':'claude-haiku-4-5','usage':{'input_tokens':10}}}), flush=True)\n",

@@ -154,16 +154,16 @@ def test_c1_field_ownership_toml_usage_db_and_refusals_rows_and_no_manager_app()
         assert actors_by_id[aid]["acts"] == ["own_failure"]
 
     units_by_name = {row["unit"]: row for row in raw["units"]}
-    for unit_name, timer_name in (
-        ("usage-db-sample.service", "usage-db-sample.timer"),
-        ("usage-db-backup.service", "usage-db-backup.timer"),
+    for unit_name, timer_name, halt_class in (
+        ("usage-db-sample.service", "usage-db-sample.timer", "run"),
+        ("usage-db-backup.service", "usage-db-backup.timer", "pause"),
     ):
         u = units_by_name[unit_name]
         assert u["owner_unit"] == "unit9"
         assert u["manager"] == "system"
         assert u["class"] == "timer_job"
         assert u["timer"] == timer_name
-        assert u["halt_class"] == "pause"
+        assert u["halt_class"] == halt_class
 
     refusal_fields = [row for row in raw["fields"] if row.get("block") == "engine.refusals.refusals_events"]
     assert len(refusal_fields) == 13
@@ -625,15 +625,25 @@ def test_c4_oc_room_main_clean_ast_and_surviving_verbs(tmp_path: Path, capsys: p
         elif isinstance(node, ast.Name):
             assert node.id not in forbidden_names
 
-    # No duplicate except CutoverBlocked handler in main().
-    cutover_handlers = [
+    # Kept shape: no retired CutoverBlocked handler; the cutover branch handles
+    # (CutoverRefused, BatonPublishRefused) in one tuple handler.
+    cutover_blocked_handlers = [
         node
         for node in ast.walk(main_fn)
         if isinstance(node, ast.ExceptHandler)
         and isinstance(node.type, ast.Name)
         and node.type.id == "CutoverBlocked"
     ]
-    assert len(cutover_handlers) == 1
+    assert cutover_blocked_handlers == []
+    cutover_refused_handlers = [
+        node
+        for node in ast.walk(main_fn)
+        if isinstance(node, ast.ExceptHandler)
+        and isinstance(node.type, ast.Tuple)
+        and {elt.id for elt in node.type.elts if isinstance(elt, ast.Name)}
+        >= {"CutoverRefused", "BatonPublishRefused"}
+    ]
+    assert len(cutover_refused_handlers) == 1
 
     # Run surviving verbs through oc_room.main() against a private tmp_path store (zero ImportError).
     from engine.prog import reports as prog_reports

@@ -20,6 +20,16 @@ from engine.store import StaleBuildError, Store, WriteRefused
 def _open_store() -> Store:
     store = Store.memory()
     schema.ensure(store)
+    from engine.alloc.store import Allocator
+    from engine.login import schema as login_schema
+    from engine.operations import schema as operations_schema
+    from engine.purge import schema as purge_schema
+    from engine.supervision import schema as supervision_schema
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
+    operations_schema.ensure(store)
+    Allocator(store)
     return store
 
 

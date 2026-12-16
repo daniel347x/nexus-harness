@@ -946,7 +946,7 @@ def test_memory_job_attestation_and_oc_seat_close_session_cmd_close(
                 host_calls.append((method, dict(params)))
                 return {"ok": True}
 
-        monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: oc_interrupts.append(sid))
+        monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: (oc_interrupts.append(sid), (200, {"ok": True}))[1])
         host = _Host()
 
         assert oc_seat.cmd_close(argparse.Namespace(sid="cc-claims-1"), store=store, room=room, host=host, env={}, attested_actor=True) == 0
@@ -1047,7 +1047,7 @@ def test_oc_seat_dispatch_two_tx_app_mode_all_three_engines_and_rollback(
             return {"id": f"ses_app_{oc_counter[0]}"}
 
         monkeypatch.setattr(oc_client, "oc_create_session", _fake_oc_create)
-        monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: oc_interrupts.append(sid))
+        monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: (oc_interrupts.append(sid), (200, {"ok": True}))[1])
         host = _Host()
 
         for engine, model_id in (
@@ -1161,7 +1161,7 @@ def test_oc_seat_launch_manager_session_all_three_engines_and_guards(
             return {"id": f"ses_mgr_{oc_counter[0]}"}
 
         monkeypatch.setattr(oc_client, "oc_create_session", _fake_oc_create)
-        monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: oc_interrupts.append(sid))
+        monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: (oc_interrupts.append(sid), (200, {"ok": True}))[1])
         host = _Host()
 
         # App mode on loopback refuses dan_door_required before any engine call.
