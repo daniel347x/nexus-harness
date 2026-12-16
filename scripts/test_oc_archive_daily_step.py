@@ -959,3 +959,110 @@ def test_daily_cut_uses_room_archive_target_records_created_dock_and_reuses_afte
         assert exported_docks == ["u-dock-17"]
     finally:
         store.close()
+
+
+def test_daily_apply_default_room_open_store_none_records_created_target_without_write_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 WO-1 ([ap:2ZT37W]): default CLI/systemd path run_daily(..., apply=True, room=None,
+    store=None) opens Room.open() (Store.reader(), read_only=True). Recording a newly created target
+    Dock via real apply_cut must open a dedicated writable Store, persist operations.archive_targets
+    attested as job:oc-archive-daily with zero WriteRefused, move the frozen root, and export cleanly."""
+    import engine.store as store_mod
+
+    db_path = tmp_path / "engine.sqlite3"
+    seed_store = _open_store(tmp_path)
+    try:
+        _seed_program(seed_store, "[ap:OPEN99]", title="DefaultReadOnlyPath", lifecycle="open")
+    finally:
+        seed_store.close()
+
+    monkeypatch.setattr(store_mod, "default_path", lambda: db_path)
+    _attest_unit_in_tmp(tmp_path, monkeypatch, "oc-archive-daily.service")
+
+    nodes: dict[str, tuple[str, str | None]] = {
+        "[ap:OPEN99]": ("u-prog-99", "u-ms"),
+        "u-ms": ("u-ms", "u-root"),
+        "u-frz-99": ("u-frz-99", "u-prog-99"),
+    }
+    chains: dict[str, list[str]] = {
+        "[ap:OPEN99]": ["u-root", "u-ms", "u-prog-99"],
+        "u-ms": ["u-root", "u-ms"],
+        "u-frz-99": ["u-root", "u-ms", "u-prog-99", "u-frz-99"],
+    }
+
+    def _scry(params: dict[str, Any]) -> dict[str, Any]:
+        h = params["root_handle"]
+        if h not in nodes:
+            return {"success": False, "error": {"code": "not_found", "message": f"missing {h}"}}
+        uid, parent = nodes[h]
+        return {"success": True, "root": {"id": uid, "name": h, "note": "", "parent_id": parent}}
+
+    def _anc(params: dict[str, Any]) -> dict[str, Any]:
+        h = params.get("node_handle") or params.get("root_handle")
+        chain = chains.get(str(h))
+        if not chain:
+            return {"success": False, "error": {"code": "not_found", "message": f"missing {h}"}}
+        return {"success": True, "rows": [{"id": x, "name": x} for x in chain]}
+
+    def _fstatus(p: dict[str, Any]) -> dict[str, Any]:
+        h = p["handle"]
+        roots = [{"root": "u-frz-99"}] if h in ("[ap:OPEN99]", "u-frz-99") else []
+        return {
+            "success": True,
+            "register": {"readable": True},
+            "enclosing_frozen_roots": [],
+            "pins": [],
+            "registered_without_mark": [],
+            "frozen_roots": roots,
+        }
+
+    wf = FakeWF({
+        ("system", "cache.refresh"): {"success": True, "deduplicated": False},
+        ("node", "scry"): _scry,
+        ("node", "ancestors"): _anc,
+        ("node", "freeze.status"): _fstatus,
+        ("node", "freeze.verify"): lambda p: {
+            "success": True,
+            "results": [{"root": h, "answer": "equal"} for h in p["handles"]],
+        },
+        ("anchor", "dock.create"): {"success": True, "detail": {"uuid": "u-dock-99", "ap_id": "[ap:DK0099]"}},
+        ("node", "move"): {"success": True},
+    })
+
+    exported: list[str] = []
+
+    async def ok_export(wf_, dock, **kwargs):
+        exported.append(dock)
+        return {"outcome": "archived", "dock": dock}
+
+    mail = FakeMail()
+    now = 1_800_000_500.0
+    res = run(D.run_daily(
+        wf,
+        apply=True,
+        room=None,
+        store=None,
+        mail=mail,
+        ledger=tmp_path / "cuts-99.jsonl",
+        daily_dir=tmp_path / "daily-99",
+        now_fn=lambda: now,
+        export_cut_fn=ok_export,
+    ))
+    assert len(res["cuts"]) == 1
+    row = res["cuts"][0]
+    assert row["program"] == "[ap:OPEN99]"
+    assert row["outcome"] == "archived"
+    assert row["target_dock"] == "[ap:DK0099]"
+    assert row["moved_roots"] == ["u-frz-99"]
+    assert exported == ["u-dock-99"]
+    assert len(mail.sent) == 1
+
+    verify_room = Room.open(db_path)
+    try:
+        ans = verify_room.archive_target("[ap:OPEN99]")
+        assert ans["ok"] is True
+        assert ans["data"]["dock"] == "[ap:DK0099]"
+        assert ans["data"]["set_by"] == "job:oc-archive-daily"
+    finally:
+        verify_room.store.close()

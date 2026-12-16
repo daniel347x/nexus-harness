@@ -1047,7 +1047,9 @@ async def set_cut_target(
     else:
         dock_lookup = dock_raw
 
-    attest_caller(required_seats=(f"program:{prog_handle}", "role:primary"), store=store, env=env)
+    room_store = getattr(room, "store", None) if room is not None else None
+    attest_store = store if store is not None else room_store
+    attest_caller(required_seats=(f"program:{prog_handle}", "role:primary"), store=attest_store, env=env)
     preflight_room = room if room is not None else (Room.over(store) if store is not None else None)
     _require_program_in_room(prog_handle, room=preflight_room)
 
@@ -1065,15 +1067,17 @@ async def set_cut_target(
 
     opened_store = None
     active_store = store
-    if active_store is None and room is not None:
-        room_store = getattr(room, "store", None)
-        if room_store is not None:
-            if getattr(room_store, "_mode", None) == "read_only":
-                if getattr(room_store, "path", None) is not None:
-                    opened_store = Store.open(room_store.path)
-                    active_store = opened_store
-            else:
-                active_store = room_store
+    if active_store is not None and getattr(active_store, "read_only", False):
+        store_path = getattr(active_store, "path", None)
+        opened_store = Store.open(store_path) if store_path is not None else Store.open()
+        active_store = opened_store
+    if active_store is None and room_store is not None:
+        if getattr(room_store, "read_only", False):
+            room_path = getattr(room_store, "path", None)
+            opened_store = Store.open(room_path) if room_path is not None else Store.open()
+            active_store = opened_store
+        else:
+            active_store = room_store
     if active_store is None:
         opened_store = Store.open()
         active_store = opened_store

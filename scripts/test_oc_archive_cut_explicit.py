@@ -717,3 +717,46 @@ def test_set_cut_target_validates_live_nexus_authority_and_records_in_operations
         assert room.archive_target(PROG)["data"]["dock"] == "[ap:DCK002]"
     finally:
         store.close()
+
+
+def test_set_cut_target_with_readonly_room_open_and_store_none_writes_and_attests_same_store(
+    tmp_path: Path,
+) -> None:
+    """Round-2 WO-1 ([ap:2ZT37W]): Room.open(db_path) carries a read-only Store.reader();
+    set_cut_target(..., room=ro_room, store=None) must attest against room.store and open a
+    dedicated writable Store.open(room.store.path) without WriteRefused or touching default_path."""
+    db_path = tmp_path / "engine.sqlite3"
+    seed_store = _open_store(tmp_path)
+    try:
+        _seed_program(seed_store, PROG, title="ReadOnlyRoomProg", lifecycle="open")
+        lead_env = _seed_caller(seed_store, "cc-11111111-1111-1111-1111-111111111131", seat=f"program:{PROG}")
+    finally:
+        seed_store.close()
+
+    nodes = {
+        PROG: ("u-prog", "u-root"),
+        "[ap:DCK001]": ("u-dock-1", "u-root"),
+    }
+    chains = {
+        PROG: ["u-root", "u-prog"],
+        "[ap:DCK001]": ["u-root", "u-dock-1"],
+    }
+    wf = FakeWF({
+        ("system", "cache.refresh"): {"success": True, "deduplicated": False},
+        ("node", "scry"): _scry_live(nodes),
+        ("node", "ancestors"): _ancestors_from_map(chains),
+    })
+
+    ro_room = Room.open(db_path)
+    try:
+        assert getattr(ro_room.store, "read_only", False) is True
+        res = run(C.set_cut_target(wf, PROG, "[ap:DCK001]", room=ro_room, store=None, env=lead_env, now=600.0))
+        assert res["program"] == PROG
+        assert res["dock"] == "[ap:DCK001]"
+        assert res["set_by"] == "cc-11111111-1111-1111-1111-111111111131"
+        ans = ro_room.archive_target(PROG)
+        assert ans["ok"] is True
+        assert ans["data"]["dock"] == "[ap:DCK001]"
+        assert ans["data"]["set_by"] == "cc-11111111-1111-1111-1111-111111111131"
+    finally:
+        ro_room.store.close()

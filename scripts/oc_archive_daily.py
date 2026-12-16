@@ -244,13 +244,17 @@ def _record_created_archive_target(
 
     opened_store = None
     active_store = store
+    if active_store is not None and getattr(active_store, "read_only", False):
+        store_path = getattr(active_store, "path", None)
+        opened_store = Store.open(store_path) if store_path is not None else Store.open()
+        active_store = opened_store
     if active_store is None and room is not None:
         room_store = getattr(room, "store", None)
         if room_store is not None:
-            if getattr(room_store, "_mode", None) == "read_only":
-                if getattr(room_store, "path", None) is not None:
-                    opened_store = Store.open(room_store.path)
-                    active_store = opened_store
+            if getattr(room_store, "read_only", False):
+                room_path = getattr(room_store, "path", None)
+                opened_store = Store.open(room_path) if room_path is not None else Store.open()
+                active_store = opened_store
             else:
                 active_store = room_store
     if active_store is None:
