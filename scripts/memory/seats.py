@@ -212,7 +212,7 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
 #   id=memory-seats@caller_details,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Read native memory-role and kind facts through the existing caller owner while ordinary OpenCode workers remain other; preserve Desk own-run authorization and never infer a memory role from title text.,
+#   comment=Read Claude OpenCode or Antigravity memory-role and kind facts through the existing caller owner while ordinary non-memory workers remain other; preserve Desk own-run authorization and never infer a memory role from title text.,
 # ]
 def caller_details(*, identity_reader: Callable | None = None,
                    record_reader: Callable | None = None) -> dict:
@@ -230,14 +230,14 @@ def caller_details(*, identity_reader: Callable | None = None,
         category = "terminal"
     elif who.get("kind") == "manager":
         category = "manager"
-    elif who.get("backend") in ("claude", "opencode"):
+    elif who.get("backend") in ("claude", "opencode", "antigravity"):
         if record_reader is None:
             import oc_managers
             record_reader = oc_managers.read_own
         backend = who["backend"]
         record = record_reader(backend, who["conversation"]) or {}
         labels = record.get("metadata" if backend == "opencode" else "labels") or {}
-        # Ordinary OpenCode workers keep their existing "other" category.
+        # Ordinary OpenCode and Antigravity workers keep their existing "other" category.
         # A memory seat carries both its semantic kind and memory_role at birth.
         category = (labels.get("kind") or "other") if backend == "claude" or labels.get("memory_role") else "other"
     else:
@@ -249,7 +249,7 @@ def caller_details(*, identity_reader: Callable | None = None,
 #   id=memory-seats@caller_category,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Return terminal manager or the native caller's launch kind through caller_details including OpenCode memory seats; retain other for missing role evidence.,
+#   comment=Return terminal manager or the native caller's launch kind through caller_details including OpenCode and Antigravity memory seats; retain other for missing role evidence.,
 # ]
 def caller_category(*, identity_reader: Callable | None = None,
                     record_reader: Callable | None = None) -> str:

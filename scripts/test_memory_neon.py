@@ -8,6 +8,7 @@ import pytest
 import background_seat_policy
 import oc_agy
 import oc_backend
+import oc_desk
 import oc_seat
 from memory import seats
 
@@ -146,3 +147,28 @@ def test_memory_neon_registration_unknown_retains_first_input_without_send(nativ
     with pytest.raises(oc_backend.SeatError, match="retain its first-input record"):
         start_memory(native_memory)
     assert [op for op, _ in calls] == ["launch", "state"] and first_path.is_file()
+
+
+def test_neon_desk_caller_delegates_to_the_existing_record_reader_and_keeps_own_run(monkeypatch):
+    import oc_managers
+    seen = []
+    monkeypatch.setattr(oc_managers, "caller_identity",
+                        lambda: {"conversation": EID, "backend": "antigravity", "kind": "worker"})
+
+    def read(backend, sid):
+        seen.append((backend, sid))
+        return {"labels": {"kind": "desk", "memory_role": "desk", "run": "DK-own"}}
+
+    monkeypatch.setattr(oc_managers, "read_own", read)
+    assert seats.caller_details()["category"] == "desk"
+    assert oc_desk.caller_allowed("DK-own") is None
+    assert oc_desk.caller_allowed("DK-other") == "a Desk may write only its own run"
+    assert seen == [("antigravity", EID)] * 3
+
+
+def test_ordinary_neon_worker_does_not_gain_desk_write_authority():
+    details = lambda: seats.caller_details(
+        identity_reader=lambda: {"conversation": EID, "backend": "antigravity", "kind": "worker"},
+        record_reader=lambda *args: {"labels": {"kind": "seat"}})
+    assert details()["category"] == "other"
+    assert oc_desk.caller_allowed("DK-own", caller_details=details) == "caller category other may not write Desk records"
