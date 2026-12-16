@@ -2072,6 +2072,77 @@ class Room:
             return run(snap)
 
     # @beacon[
+    #   id=engine-room@Room.sessions_by_parent,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Parent-bounded keyset-paged session reader over stored sessions.parent (open and closed children, optional role filter) via idx_sessions_parent_id (15-s15:56 Sub-sessions & [ap:MZAGJ0]): caps limit 1..500, orders id ASC with immutable cursor, zero scan/temp B-tree, projects _project_session_view incl. I-9 process.,
+    # ]
+    @_query
+    def sessions_by_parent(
+        self,
+        parent: str,
+        *,
+        role: str | None = None,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+        live: bool = True,
+    ) -> dict[str, Any]:
+        """Parent-bounded keyset-paged sessions (open and closed children) via idx_sessions_parent_id."""
+        parent = _non_empty_str(parent, "parent")
+        if role is not None:
+            role = _non_empty_str(role, "role")
+        limit = _limit(limit)
+        if limit > 500:
+            raise ValueError("limit must be at most 500")
+        after_id = self._text_cursor("sessions_by_parent", cursor)
+
+        clauses = ["parent = ?", "parent IS NOT NULL"]
+        args: list[Any] = [parent]
+        if role is not None:
+            clauses.append("role = ?")
+            args.append(role)
+        if after_id is not None:
+            clauses.append("id > ?")
+            args.append(after_id)
+        sql = (
+            "SELECT * FROM sessions INDEXED BY idx_sessions_parent_id WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY id ASC LIMIT ?"
+        )
+        args.append(limit + 1)
+
+        live_enabled = bool(live and tx is None)
+
+        def run(reader: Any) -> dict[str, Any]:
+            rows = self._sql_read(sql, args, tx=reader)
+            more = len(rows) > limit
+            page = rows[:limit]
+            oc_active: set[str] | None = None
+            oc_loaded = False
+            if live_enabled and any(r["engine"] == "opencode" for r in page):
+                oc_active = _read_opencode_active()
+                oc_loaded = True
+            items = [
+                self._project_session_view(
+                    row,
+                    reader=reader,
+                    live_enabled=live_enabled,
+                    include_opencode_messages=False,
+                    opencode_active_loaded=oc_loaded,
+                    opencode_active=oc_active,
+                )
+                for row in page
+            ]
+            next_cursor = _cursor("sessions_by_parent", items[-1]["id"]) if (more and items) else None
+            return self._answer(items=items, more=more, cursor=next_cursor)
+
+        if tx is not None:
+            return run(tx)
+        with self.store.read_snapshot() as snap:
+            return run(snap)
+
+    # @beacon[
     #   id=engine-room@Room.session_by_prefix,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
@@ -2545,13 +2616,14 @@ class Room:
     #   id=engine-room@Room.messages,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Strictly index-bounded message queries across five core index paths (to on idx_messages_to_state_id, passed_to on idx_messages_passing_passed_to/idx_messages_passed_to_state, carry_of on idx_messages_carry_of, supersedes on idx_messages_supersedes, and active state on idx_messages_state). Orders by id ASC/DESC with keyset paging and refuses unbounded or historical-unbounded calls with invalid_argument.,
+    #   comment=Strictly index-bounded message queries across core index paths (to+wake on idx_messages_to_wake_id, to on idx_messages_to_state_id, passed_to on idx_messages_passing_passed_to/idx_messages_passed_to_state, carry_of on idx_messages_carry_of, supersedes on idx_messages_supersedes, and active state on idx_messages_state). Orders by id ASC/DESC with keyset paging and refuses unbounded or historical-unbounded calls with invalid_argument.,
     # ]
     @_query
     def messages(
         self,
         *,
         to: str | None = None,
+        wake: str | None = None,
         passed_to: str | None = None,
         state: str | None = None,
         kind: str | None = None,
@@ -2567,13 +2639,17 @@ class Room:
         cursor: str | None = None,
         tx: Any = None,
     ) -> dict[str, Any]:
-        """Bounded message reads over the five locked core index paths; never table-scans messages."""
+        """Bounded message reads over locked core index paths; never table-scans messages."""
         if state is not None and state not in _MESSAGE_STATES:
             raise ValueError(f"state must be one of {', '.join(_MESSAGE_STATES)}")
         if kind is not None and kind not in _MESSAGE_KINDS:
             raise ValueError(f"kind must be one of {', '.join(_MESSAGE_KINDS)}")
         if to is not None:
             to = _non_empty_str(to, "to")
+        if wake is not None:
+            wake = _non_empty_str(wake, "wake")
+            if to is None:
+                raise ValueError("messages(wake=...) requires to")
         if passed_to is not None:
             passed_to = _non_empty_str(passed_to, "passed_to")
         if sender is not None:
@@ -2634,6 +2710,25 @@ class Room:
 
         # Path 1: to=
         if to is not None:
+            if wake is not None:
+                if limit is None:
+                    raise ValueError("messages(to=..., wake=...) requires a positive limit")
+                if limit > 500:
+                    raise ValueError("limit must be at most 500")
+                clauses = ['"to" = ?', "wake = ?", "wake IS NOT NULL"]
+                args = [to, wake]
+                if state is not None:
+                    clauses.append("state = ?")
+                    args.append(state)
+                extra_clauses(clauses, args)
+                sql = (
+                    "SELECT * FROM messages INDEXED BY idx_messages_to_wake_id WHERE "
+                    + " AND ".join(clauses)
+                    + f" ORDER BY id {direction} LIMIT ?"
+                )
+                args.append(limit + 1)
+                return finish(self._sql_read(sql, args, tx=tx))
+
             if state is None:
                 if not newest:
                     raise ValueError("messages(to=...) without state requires newest=True")
