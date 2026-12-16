@@ -3,22 +3,19 @@
 
   manifest → text   parse_manifest, block_under, render_items (every section rendered in order; any failure aborts),
                     compose (one deterministic text: no timestamps, LF-normalized)
-  OpenCode          create_session, fork_session, send, set_model, run_ended, wait_idle, tok, fmt_turn
-  park              warm: send the snapshot ONCE as the only message of a fresh session (the model replies ACK); every
-                    seat is a FORK of that session, so its prefix is byte-identical by construction and the provider's
-                    prefix cache serves it as a cache READ
+  OpenCode          create_session, fork_session, set_model, tok, fmt_turn
 
 It keeps no state. (Until Manager-Session-068 it kept packages/registry.json; removed on Dan's ruling.)
 (A two-part [package][delta] message coalesces above ~50K chars — forks replaced it.)
 """
 from __future__ import annotations
 
-import json, os, re, sys, time
+import json, os, re, sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import (Workflowy, msg_cost, msg_tokens, msg_tools, msg_type, oc_create_session, oc_fork,  # noqa: E402
-                       oc_inbox, oc_messages, oc_prompt, oc_status, oc_switch_model, oc_update_session, oc_wait)
+from oc_common import (Workflowy, msg_cost, msg_tokens, msg_tools, oc_create_session, oc_fork,  # noqa: E402
+                       oc_switch_model, oc_update_session)
 
 REPO = Path(__file__).resolve().parents[1]
 PKG_DIR = REPO / "packages"
@@ -362,61 +359,11 @@ def fork_session(source_sid: str, title: str, metadata: dict | None = None, befo
         raise SystemExit(f"❌ re-tagging fork {sid} → {code}: {str(r)[:300]}")
     return sid
 
-# @beacon[
-#   id=auto-beacon@send_parts-f16k,
-#   role=send,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Prompt one session through oc_prompt and return the admitted msg_ id; a refusal stops loudly. An optional send stamp rides in the metadata and an optional caller-chosen msg_ id (the quick starter's first input) makes a resend the same input; neither given sends exactly the old body.,
-# ]
-def send(sid: str, text: str, *, stamp: dict | None = None, id: str | None = None) -> str:
-    """Prompt a session, which runs on its own agent and model → the prompt's msg_ id. A refusal stops loudly. `stamp`
-    (oc_stamp.send_stamp) rides in the prompt's metadata; none sends exactly today's body. `id` (a msg_ id chosen and
-    recorded before the send: oc_seat.record_first_input) is the prompt's own id, so a resend after a lost reply is
-    the same input, admitted once (OpenCode returns the original item); none sends exactly today's body."""
-    pinned = {"id": id} if id else {}
-    code, item = oc_prompt(sid, text, metadata={"stamp": stamp}, **pinned) if stamp else oc_prompt(sid, text, **pinned)
-    if code != 200 or not isinstance(item, dict) or not item.get("id"):
-        raise SystemExit(f"❌ prompt to {sid} → {code}: {str(item)[:300]}")
-    return item["id"]
-
 def set_model(sid: str, model: dict) -> None:
     """Switch one session's model or thinking level ({providerID, id, variant}) before its next prompt."""
     code, r = oc_switch_model(sid, model)
     if code >= 400:
         raise SystemExit(f"❌ switching {sid} to {model} → {code}: {str(r)[:300]}")
-
-def run_ended(sid: str) -> tuple[bool, list[dict]]:
-    """(has the session's run ended?, its messages). Ended = not running, nothing pending in its inbox, and the newest
-    message is the server's `idle` marker (its `outcome`: succeeded · failed · interrupted). A fork copies its source's
-    marker, so the running and inbox checks are what keep a just-prompted fork from reading as done."""
-    ok, active = oc_status()
-    if not ok or sid in active or oc_inbox(sid):
-        return False, []
-    msgs = oc_messages(sid)
-    return bool(msgs) and msg_type(msgs[-1]) == "idle", msgs
-
-# @beacon[
-#   id=auto-beacon@wait_idle-958i,
-#   role=wait_idle,
-#   slice_labels=opc-basic,
-#   kind=ast,
-# ]
-def wait_idle(sid: str, timeout_s: int) -> list[dict]:
-    """Block until the session's run has ended (the server's wait endpoint, then run_ended) → its assistant messages."""
-    deadline = time.time() + timeout_s
-    while True:
-        left = deadline - time.time()
-        if left <= 0:
-            raise SystemExit(f"⏱️ session {sid} still busy after {timeout_s}s — inspect with oc_seat info {sid}")
-        try:
-            oc_wait(sid, timeout=int(max(5, min(left, 600))))
-        except Exception:  # noqa: BLE001  — a wait cut off by the timeout is just another lap
-            pass
-        done, msgs = run_ended(sid)
-        if done:
-            return [m for m in msgs if msg_type(m) == "assistant"]
-        time.sleep(2)
 
 def tok(m: dict) -> dict:
     """One assistant message's tokens and cost, flat."""
@@ -429,28 +376,3 @@ def fmt_turn(k: int, m: dict) -> str:
     tools = [x["name"] for x in msg_tools(m)]
     return (f"    turn {k:>2}: read={t['cache_read']:>8,}  write={t['cache_write']:>7,}  out={t['output']:>6,}"
             f"  ${t['cost']:.4f}" + (f"  tools={tools}" if tools else ""))
-
-# @beacon[
-#   id=auto-beacon@do_warm-kttq,
-#   role=warm,
-#   slice_labels=opc-basic,
-#   kind=ast,
-#   comment=Park a snapshot: a fresh top-level session whose ONLY message is the snapshot; the model replies ACK; every seat forks from it.,
-# ]
-def warm(text: str, agent: str | None, model: dict, *, title: str, metadata: dict | None = None,
-         timeout_s: int = 600, stamp: dict | None = None) -> tuple[str, dict]:
-    """PARK a snapshot: a fresh session whose only message is `text`; the model replies ACK and the session stays as it
-    is. Every seat forks from it, so a fork's prefix is byte-identical by construction and served as a cache READ.
-    `model` is {providerID, id, variant}: the thinking level is part of it, and every fork inherits it. `stamp` is the
-    snapshot message's send stamp (its prompt metadata, not its text: the prefix stays byte-identical).
-    → (session id, token counts of the ACK turn). Keeps no state: the caller records the id."""
-    sid = create_session(title, agent=agent, model=model, metadata=metadata)
-    send(sid, text, stamp=stamp)
-    asst = wait_idle(sid, timeout_s)
-    if not asst:
-        raise SystemExit(f"❌ parked session {sid} ended without an answer — inspect with oc_seat info {sid}")
-    t = tok(asst[0])
-    how = "WROTE (was cold)" if t["cache_write"] > t["cache_read"] else "READ (already warm)"
-    print(f"   parked {sid} · prefix {t['cache_read'] + t['cache_write']:,} tokens · {how}: "
-          f"write={t['cache_write']:,} read={t['cache_read']:,} · ${t['cost']:.4f}")
-    return sid, t

@@ -15,10 +15,8 @@ import posixpath
 import re
 
 ROOTS_CONFIG = Path(__file__).resolve().parents[2] / 'config' / 'claude-headless-root-search.json'
-ROOTS_ENV = 'ROOT_SEARCH_GUARD_ROOTS'
 """The setting: extra root folders (each with every ancestor), `{"extra_roots": [...]}` in ROOTS_CONFIG beside
-the host's other settings, or the environment variable (os.pathsep-separated; set, even empty, it wins). Empty
-by default (docs/root-search-guard.md)."""
+the host's other tracked settings. Empty by default."""
 REPOSITORY_PROBES = 3  # a folder of repositories: one of its first three non-hidden subfolders holds .git
 NOT_LISTED = {'tmp', 'node_modules', '__pycache__'}
 LISTED_MAX = 20
@@ -989,13 +987,10 @@ _ENV = None
 #   id=opc@root_search.configured_roots,
 #   slice_labels=opc-claude-seats,opc-runtime-code,
 #   kind=ast,
-#   comment=The root-search guard's one setting: extra root folders from ROOT_SEARCH_GUARD_ROOTS when set, else startup-pinned config/claude-headless-root-search.json, else none; read once per host process into the _ENV singleton to avoid I/O on the host asyncio loop.,
+#   comment=Reads extra root folders only from tracked config/claude-headless-root-search.json or an explicit test config path; cached by default_env once per host process. Config error behavior remains unchanged pending the Conductor ruling.,
 # ]
-def configured_roots(environ=os.environ, config=ROOTS_CONFIG):
-    """The setting's extra roots: the environment variable when set, else the config file, else none. An
-    unreadable or malformed file gives none (fewer roots only ever means fewer refusals)."""
-    if ROOTS_ENV in environ:
-        return [root for root in environ[ROOTS_ENV].split(os.pathsep) if root]
+def configured_roots(config=ROOTS_CONFIG):
+    """Read the tracked extra roots, or an explicit test config. Config failures still give none."""
     try:
         roots = json.loads(Path(config).read_text(encoding='utf-8')).get('extra_roots')
     except (OSError, ValueError, AttributeError):
