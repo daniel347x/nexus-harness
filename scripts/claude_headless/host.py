@@ -1088,7 +1088,14 @@ class NativeSession:
             )
         self._enqueue_raw(response_raw.encode("utf-8") + b"\n", "permission", {"request_id": rid})
 
+    # @beacon[
+    #   id=claude-headless@NativeSession._project_frame,
+    #   slice_labels=opc-claude-host-sessions,opc-claude-seats,
+    #   kind=ast,
+    #   comment=Sole Claude frame projector for resident output and ended nonresident spools: isolate sidechains, commit primary context and model clears with the exact frame end under R32-1, attach that byte offset to every rejected wire event, and resolve live controls or one-shot results without a second state reader.,
+    # ]
     def _project_frame(self, event: Mapping[str, Any], text: str, end_offset: int) -> None:
+        """Project a parsed frame's effects and exact byte end through the single R32-1 writer."""
         typ = event.get("type")
         is_sidechain = event.get("parent_tool_use_id") is not None or event.get("isSidechain") is True
 
@@ -2436,7 +2443,7 @@ class Host:
         stop_grace_s: float = close_task.STOP_GRACE_S,
         kill_grace_s: float = close_task.KILL_GRACE_S,
     ) -> dict[str, Any]:
-        """Resume a Claude session into generation g+1 under narrow D-3, B2, and CH-R rules."""
+        """Resume under D-3/B2/CH-R only after the prior generation's output drain is proved."""
         import model_catalog
         import oc_backend
         from engine import state as engine_state

@@ -70,18 +70,11 @@ def _seed_row(store, tmp_path, *, engine="claude", **overrides):
             login_scope=REAL_PREFLIGHT["login_scope"],
         )
     row.update(overrides)
-    login_fields = {key: row.pop(key) for key in ("login", "login_dir", "login_scope") if key in row}
     with store.write("state") as tx:
         tx.execute(
             f"INSERT INTO sessions ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
             tuple(row.values()),
         )
-    if login_fields:
-        with store.write("login") as tx:
-            tx.execute(
-                f"UPDATE sessions SET {', '.join(f'{key} = ?' for key in login_fields)} WHERE id = ?",
-                (*login_fields.values(), row["id"]),
-            )
     return row["id"]
 
 

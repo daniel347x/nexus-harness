@@ -257,10 +257,10 @@ def handle_message(message, bound_env, *, room=None, server_name=_SERVER_NAME):
 #   id=opc@serve,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Runs the stdio loop: one envelope per request id, never one for a notification, stdout protocol only.,
+#   comment=Run the shared Claude and Neon stdio loop with one fixed startup identity, one envelope per request id and no notification replies; tools read the attested Room snapshot, and stdout carries protocol output only.,
 # ]
 def serve(bound_env, stdin=None, stdout=None, *, room=None, server_name=_SERVER_NAME):
-    """Run the stdio loop until EOF on stdin; ``stdout`` is a text sink."""
+    """Serve one fixed native identity until stdin EOF, using the shared Room-backed tool handler."""
     stdin = sys.stdin.buffer if stdin is None else stdin
     output = sys.stdout if stdout is None else stdout
 
