@@ -55,10 +55,9 @@ def _as_room(room_or_store):
 
 def _snapshot_scope(room):
     """Share one read-only snapshot across multi-call Room reads when a real Store is attached."""
-    store = getattr(room, "store", None)
-    if store is not None and hasattr(store, "read_snapshot"):
-        return store.read_snapshot()
-    return nullcontext()
+    backing = getattr(room, "store", None)
+    opener = getattr(backing, "read_snapshot", None)
+    return opener() if callable(opener) else nullcontext()
 
 
 def _room_items(answer, *, query: str) -> list[dict]:
