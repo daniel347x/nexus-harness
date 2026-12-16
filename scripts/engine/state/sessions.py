@@ -563,13 +563,14 @@ def pre_effect_start(
 #   id=engine.state.sessions@start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core sessions.start writer (43 core cols incl. D-3 cwd/effort; rejects 7 F1/F3 piece cols in core_row): validates Claude/Neon absolute cwd + canonical effort (both null on OpenCode), attests caller_check or started_by_job, checks X1/X12/X6 tx.modules, requires F1 X1 on Claude/manager_fork, runs D-2 X11 plus bound X12(generation)/X1(start_key) gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12(start_key).,
+#   comment=Core sessions.start writer (43 core cols incl. D-3 cwd/effort; rejects 7 F1/F3 piece cols in core_row): validates Claude/Neon absolute cwd + canonical effort (both null on OpenCode), attests caller_check (with optional atomic require_seat hold) or started_by_job via attested_job_start / attested_peer, checks X1/X12/X6 tx.modules, requires F1 X1 on Claude/manager_fork, runs D-2 X11 plus bound X12(generation)/X1(start_key) gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12(start_key).,
 # ]
 def start(
     tx: Any,
     *,
     core_row: Mapping[str, Any],
     caller_check: Mapping[str, Any] | None = None,
+    require_seat: str | None = None,
     preflight: Mapping[str, Any] | None = None,
     start_args: Mapping[str, Any] | None = None,
     native_source: str | None = None,
@@ -578,6 +579,7 @@ def start(
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
     attested_job_start: bool = False,
+    attested_peer: str | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Insert a new core `sessions` row inside `tx`.
@@ -593,7 +595,10 @@ def start(
     if unknown_keys:
         raise StateRefused("invalid_argument", f"non-core or unknown columns in core_row: {unknown_keys}")
     if core_row.get("started_by_job") is not None:
-        raise StateRefused("invalid_argument", "started_by_job may not be supplied in core_row; use attested_job_start")
+        raise StateRefused(
+            "invalid_argument",
+            "started_by_job may not be supplied in core_row; use attested_job_start or attested_peer",
+        )
 
     sid = core_row.get("id")
     if not isinstance(sid, str) or not sid.strip():
@@ -715,11 +720,22 @@ def start(
         else:
             raise StateRefused("invalid_argument", f"invalid excluded_families: {raw_ex!r}")
 
+    if require_seat is not None:
+        if caller_check is None:
+            raise StateRefused("invalid_argument", "require_seat requires caller_check")
+        if not isinstance(require_seat, str) or not require_seat.strip() or require_seat != require_seat.strip():
+            raise StateRefused("invalid_argument", f"invalid require_seat: {require_seat!r}")
+
     caller_row: dict[str, Any] | None = None
     if caller_check is not None:
         if not isinstance(caller_check, Mapping):
             raise StateRefused("invalid_argument", "caller_check must be a mapping")
         caller_row = check_caller(tx, caller_check.get("caller"), caller_check.get("env"))
+        if require_seat is not None and not holds(tx, caller_row["id"], require_seat):
+            raise StateRefused(
+                "not_holder",
+                f"caller {caller_row['id']!r} does not hold {require_seat!r}",
+            )
         if role == "manager_fork" and caller_row["role"] != "manager":
             raise StateRefused(
                 "not_a_forking_role",
@@ -732,7 +748,44 @@ def start(
             )
 
     started_by_job: str | None = None
-    if attested_job_start:
+    if attested_peer is not None:
+        if attested_job_start or caller_check is not None:
+            raise StateRefused(
+                "invalid_argument",
+                "attested_peer is mutually exclusive with attested_job_start and caller_check",
+            )
+        if (
+            not isinstance(attested_peer, str)
+            or not attested_peer.startswith("job:")
+            or len(attested_peer) <= 4
+            or attested_peer != attested_peer.strip()
+        ):
+            raise StateRefused(
+                "invalid_argument",
+                f"unsupported attested_peer for start: {attested_peer!r}",
+            )
+        bare_unit = attested_peer[len("job:") :]
+        try:
+            actors = identity.load_non_session_actors()
+        except IdentityRefused as err:
+            raise StateRefused(err.code, err.message) from None
+        actor_row = actors.get(f"{bare_unit}.service")
+        if actor_row is None or actor_row["kind"] != "job":
+            raise StateRefused(
+                "no_authority",
+                f"attested_peer {attested_peer!r} is not a listed job actor",
+            )
+        if not (
+            "scheduled_start" in actor_row["acts"] or "standing_recover" in actor_row["acts"]
+        ):
+            raise StateRefused(
+                "act_not_listed",
+                f"{attested_peer} does not list 'scheduled_start' or 'standing_recover'",
+            )
+        if core_row.get("parent") is not None:
+            raise StateRefused("invalid_argument", "listed-job start requires parent to be None")
+        started_by_job = attested_peer
+    elif attested_job_start:
         try:
             unit_kind, bare_unit = identity.attested_unit(environ=env)
             actors = identity.load_non_session_actors()
@@ -897,7 +950,7 @@ def start(
                 caller_row["id"]
                 if caller_row is not None
                 else started_by_job
-                if attested_job_start
+                if started_by_job is not None
                 else parent_val or "engine"
             )
             _insert_row(close_at=ts, close_by=closer)
