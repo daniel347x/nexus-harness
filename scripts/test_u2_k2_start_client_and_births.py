@@ -1,0 +1,1170 @@
+"""Unit 2 K2 private-store proofs: F3 start-client closure, birth vocabulary, CQ-1 seam, and 3-engine births.
+
+Runs strictly against `tmp_path` (`Store.open(path, create=True)`) and `Store.memory()` with real production
+`config/field_ownership.toml` (all F1/F2/F3/F4/F5/F6/F8 fillers loaded) and real `config/allocator-providers.json`.
+Zero live-store, live-daemon, or network contact.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import oc_backend  # noqa: E402
+import oc_client  # noqa: E402
+import oc_seat  # noqa: E402
+import oc_usage_api  # noqa: E402
+import session_kinds  # noqa: E402
+from engine import identity, state as state_pkg  # noqa: E402
+from engine.alloc import schema as alloc_schema  # noqa: E402
+from engine.alloc.store import Allocator  # noqa: E402
+from engine.app import schema as app_schema  # noqa: E402
+from engine.desk import schema as desk_schema  # noqa: E402
+from engine.login import fillers as f1_fillers, schema as login_schema  # noqa: E402
+from engine.mark import schema as mark_schema  # noqa: E402
+from engine.neon_gate import schema as neon_gate_schema, set_gate as set_neon_gate  # noqa: E402
+from engine.operations import schema as operations_schema  # noqa: E402
+from engine.purge import schema as purge_schema  # noqa: E402
+from engine.refusals import schema as refusals_schema  # noqa: E402
+from engine.room import Room  # noqa: E402
+from engine.state import StateRefused, programs, schema as state_schema, sessions as state_sessions  # noqa: E402
+from engine.store import Store  # noqa: E402
+from engine.supervision import schema as supervision_schema  # noqa: E402
+
+
+def _make_full_store(db_path: Path | None = None) -> tuple[Store, Room]:
+    store = Store.memory() if db_path is None else Store.open(db_path, create=True)
+    state_schema.ensure(store)
+    alloc_schema.ensure(store)
+    operations_schema.ensure(store)
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
+    login_schema.ensure(store)
+    mark_schema.ensure(store)
+    app_schema.ensure(store)
+    desk_schema.ensure(store)
+    neon_gate_schema.ensure(store)
+    refusals_schema.ensure(store)
+    return store, Room.over(store)
+
+
+def _seed_primary_and_programs(store: Store) -> dict[str, str]:
+    bind_hash = hashlib.sha256(b"k2-bind-secret").hexdigest()
+    with store.write("state") as tx:
+        tx.execute(
+            """INSERT INTO sessions (
+                id, engine, role, seat, seat_number, holds_seat, covered_seq,
+                program_kind, close_on_done, started_at, requested_model
+            ) VALUES (
+                'ses_primary', 'opencode', 'manager', 'role:primary', 1, 1, 0,
+                'freestanding', 0, 100.0, 'openai/gpt-6.1-sol'
+            )"""
+        )
+        tx.execute(
+            """INSERT INTO sessions (
+                id, engine, role, model, requested_model, generation, boot_id, binding_sha256,
+                run_dir, cwd, effort, context_tokens, context_window, context_at,
+                program_kind, close_on_done, holds_seat, covered_seq, started_at
+            ) VALUES (
+                'cc-mgr-parent', 'claude', 'manager', 'anthropic/claude-opus-5-5', 'anthropic/claude-opus-5-5',
+                1, 'boot-k2', ?, '/tmp/k2-run', '/tmp/k2-cwd', 'high', 20000, 100000, 100.0,
+                'freestanding', 0, 0, 0, 100.0
+            )""",
+            (bind_hash,),
+        )
+        programs.birth(
+            tx,
+            id="[ap:K2OPEN]",
+            kind="full",
+            title="Open K2 test program",
+            started_by="ses_primary",
+            excluded_families=[],
+            env={"OPENCODE_SESSION_ID": "ses_primary"},
+            now=100.0,
+        )
+        programs.birth(
+            tx,
+            id="[ap:K2PROT]",
+            kind="full",
+            title="Protected K2 test program",
+            started_by="ses_primary",
+            excluded_families=["rule:no_chinese"],
+            env={"OPENCODE_SESSION_ID": "ses_primary"},
+            now=100.0,
+        )
+    return {"OPENCODE_SESSION_ID": "ses_primary"}
+
+
+def _seed_ladder(store: Store, *, ladder_id: str, roles: list[str], rungs: list[dict[str, Any]]) -> None:
+    env = {"OPENCODE_SESSION_ID": "ses_primary"}
+    norm_rungs = [
+        {
+            "tier": r["tier"],
+            "ordinal": r["ordinal"],
+            "agent": r.get("agent", ""),
+            "model": r.get("model", ""),
+            "effort": r.get("effort", ""),
+            "account": r.get("account", ""),
+            "route_pool": r.get("route_pool", ""),
+            "banned": r.get("banned", 0),
+        }
+        for r in rungs
+    ]
+    with store.write("alloc") as tx:
+        Allocator.create_ladder(
+            tx,
+            ladder_id=ladder_id,
+            ladder_name=ladder_id,
+            scope_kind="global",
+            scope_key="",
+            enabled=1,
+            roles_json=roles,
+            rungs=norm_rungs,
+            caller="ses_primary",
+            env=env,
+            now=101.0,
+        )
+
+
+def _openrouter_bundle(
+    *,
+    total_credits: Any = 50.0,
+    total_usage: Any = 10.0,
+    limit: Any = None,
+    limit_remaining: Any = None,
+    key_error: str | None = None,
+    credits_error: Any = None,
+) -> dict[str, Any]:
+    return {
+        "ok": key_error is None,
+        "key_error": key_error,
+        "key": None if key_error else {"data": {"name": "k2-key", "limit": limit, "limit_remaining": limit_remaining}},
+        "credits": None if credits_error else {"data": {"total_credits": total_credits, "total_usage": total_usage}},
+        "credits_error": credits_error,
+        "read_at": 1000.0,
+    }
+
+
+def _healthy_claude_preflight(
+    config_path: Path,
+    *,
+    seven_day_util: float = 0.25,
+    extra_enabled: bool = True,
+    spend_limit_reached: bool = False,
+) -> dict[str, Any]:
+    email = "dan@example.com"
+    ident = f1_fillers.email_identity(email)
+    scope = "acct-uuid-1/org-uuid-1"
+    return {
+        "label": "max1",
+        "login": ident,
+        "login_dir": "/tmp/k2-claude-login",
+        "login_scope": scope,
+        "observed_scope": scope,
+        "profile_ok": True,
+        "usage": {
+            "seven_day": {"utilization": seven_day_util * 100.0},
+            "five_hour": {"utilization": 10.0},
+            "extra_usage": {
+                "is_enabled": extra_enabled,
+                "monthly_limit": 50000,
+                "used_credits": 1000,
+                "spend_limit_reached": spend_limit_reached,
+                "disabled_reason": None,
+                "user_disabled": False,
+            },
+        },
+        "config_path": str(config_path),
+    }
+
+
+class _RealStartHost:
+    """Private-store fake HostConnection that runs real `state_sessions.start` with real F1/F3 fillers."""
+
+    def __init__(
+        self,
+        store: Store,
+        *,
+        config_path: Path,
+        claude_preflight: dict[str, Any] | None = None,
+        parent_login_not_kept: str | None = None,
+        run_dir: Path,
+        cwd: Path,
+    ):
+        self.store = store
+        self.config_path = config_path
+        self.claude_preflight = claude_preflight
+        self.parent_login_not_kept = parent_login_not_kept
+        self.run_dir = run_dir
+        self.cwd = cwd
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self._seq = 0
+
+    def call(self, method: str, **params: Any) -> dict[str, Any]:
+        self._seq += 1
+        self.calls.append((method, params))
+        if method == "antigravity":
+            engine = "antigravity"
+            op = params.get("operation")
+            sid = f"agy-k2-{self._seq:04d}"
+        else:
+            engine = "claude"
+            op = method
+            sid = f"cc-k2-{self._seq:04d}"
+
+        if op not in ("launch", "fork"):
+            return {"ok": True}
+
+        core_row: dict[str, Any] = {
+            "id": sid,
+            "engine": engine,
+            "program": params.get("program"),
+            "program_kind": params.get("program_kind") or ("program" if params.get("program") else "freestanding"),
+            "socket": params.get("socket_handle"),
+            "parent": params.get("parent"),
+            "role": params.get("role") or "worker",
+            "requested_model": params.get("model"),
+            "requested_ladder": params.get("requested_ladder"),
+            "requested_rung": params.get("requested_rung"),
+            "seat": params.get("seat"),
+            "generation": 1,
+            "boot_id": "boot-k2",
+            "binding_sha256": hashlib.sha256(sid.encode()).hexdigest(),
+            "run_dir": str(self.run_dir),
+            "cwd": str(params.get("cwd") or self.cwd),
+            "effort": params.get("effort") or "high",
+            "close_on_done": params.get("close_on_done", 1),
+            "prompt_source": params.get("prompt_source"),
+        }
+        if core_row["program"] is None and params.get("excluded_families") is not None:
+            core_row["excluded_families"] = list(params["excluded_families"])
+
+        pre: dict[str, Any] = {"config_path": str(self.config_path)}
+        if engine == "claude":
+            pre = dict(self.claude_preflight or _healthy_claude_preflight(self.config_path))
+
+        try:
+            with self.store.write(state_pkg.start_write_modules()) as tx:
+                state_sessions.start(
+                    tx,
+                    core_row=core_row,
+                    preflight=pre,
+                    start_args=params.get("start_args"),
+                    native_source=params.get("source_execution_id"),
+                    catalog=oc_seat.load_provider_catalog(),
+                    now=200.0 + self._seq,
+                )
+        except StateRefused as exc:
+            raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+
+        reply: dict[str, Any] = {"session": sid}
+        if engine == "claude" and op == "fork" and self.parent_login_not_kept is not None:
+            reply["parent_login_not_kept"] = self.parent_login_not_kept
+        return reply
+
+
+# ------------------------------------------------------------------ 1. Pooled DeepSeek walk, passed_over & notices
+
+
+def test_pooled_walk_records_pool_pool_read_prints_passed_over_and_sends_idempotent_meter_notice(
+    tmp_path: Path, monkeypatch, capsys
+):
+    store, room = _make_full_store(tmp_path / "pooled.sqlite3")
+    try:
+        env = _seed_primary_and_programs(store)
+        _seed_ladder(
+            store,
+            ladder_id="helpers-pooled",
+            roles=["helper"],
+            rungs=[
+                {"tier": "preferred", "ordinal": 1, "agent": "quick-ds41ollama-flash"},
+                {"tier": "preferred", "ordinal": 2, "agent": "quick-ds41go-flash"},
+            ],
+        )
+
+        def fake_read_provider(meter_id: str, **kw: Any) -> dict[str, Any]:
+            if meter_id == "ollama":
+                raise oc_usage_api.ProviderError("timeout contacting ollama meter")
+            if meter_id == "opencode-go":
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "windows": [
+                        {"id": "5h", "percent_used": 20},
+                        {"id": "weekly", "percent_used": 30},
+                        {"id": "monthly", "percent_used": 15},
+                    ],
+                    "provider_data": {
+                        "window_statuses": {"5h": "ok", "weekly": "ok", "monthly": "ok"},
+                    },
+                }
+            raise AssertionError(f"unexpected meter {meter_id}")
+
+        monkeypatch.setattr(oc_usage_api, "read_provider", fake_read_provider)
+        created = 0
+
+        def fake_create(**kw: Any):
+            nonlocal created
+            created += 1
+            return (200, {"id": f"ses_ds_go_{created}"})
+
+        monkeypatch.setattr(oc_client, "oc_create_session", fake_create)
+
+        for idx in (1, 2):
+            args = argparse.Namespace(
+                fork_self=False,
+                standing_role=None,
+                socket=f"[ap:SCK00{idx}]",
+                program="[ap:K2OPEN]",
+                parent_seat=None,
+                helper=True,
+                agent=None,
+                model=None,
+                variant=None,
+                ladder="helpers-pooled",
+                after_refusal=None,
+                fork_from=None,
+                before=None,
+                no_chinese=False,
+                map=None,
+                no_map=True,
+                title=f"helper {idx}",
+                row=None,
+                target=None,
+                no_auto_resume=False,
+                keep_open=False,
+                queue=False,
+                no_wait=True,
+                allow_gpt62=False,
+                key=f"quick:pooled:{idx}",
+                cwd=None,
+            )
+            rc = oc_seat.cmd_quick(args, store=store, room=room, env=env)
+            assert rc == 0
+
+        captured = capsys.readouterr()
+        assert "(pool=ollama): not_known" in captured.err
+
+        row = room.session("ses_ds_go_1", live=False)["data"]
+        assert row["pool"] == "go"
+        pr = json.loads(row["pool_read"])
+        assert pr["chosen_pool"] == "go"
+        assert pr["pools"]["ollama"]["standing"] == "not known"
+        assert pr["pools"]["go"]["standing"] == "eligible"
+
+        # Keyed pool-meter notice sent to role:primary ONCE (idempotent across both starts).
+        notices = store.read(
+            "SELECT key, kind, \"to\", delivery, sender FROM messages WHERE key LIKE 'pool-meter:ollama:%'"
+        )
+        assert len(notices) == 1
+        assert notices[0]["kind"] == "notice"
+        assert notices[0]["to"] == "role:primary"
+        assert notices[0]["delivery"] == "queue"
+        assert notices[0]["sender"] == "ses_primary"
+    finally:
+        store.close()
+
+
+# ------------------------------------------------------------------ 2. OpenRouter pre-create check & F3 X1
+
+
+@pytest.mark.parametrize(
+    "cfg_data,bundle,expected_code",
+    [
+        ({}, _openrouter_bundle(total_credits=50.0, total_usage=10.0), "openrouter_config_missing"),
+        ({"openrouter_min_remaining_usd": 5.0}, _openrouter_bundle(key_error="auth failed"), "openrouter_balance_not_known"),
+        (
+            {"openrouter_min_remaining_usd": 5.0},
+            _openrouter_bundle(limit=100.0, limit_remaining=80.0, credits_error={"status": 403, "detail": "forbidden"}),
+            "openrouter_credits_not_known",
+        ),
+        (
+            {"openrouter_min_remaining_usd": 5.0},
+            _openrouter_bundle(limit=100.0, limit_remaining=None),
+            "openrouter_key_limit_not_known",
+        ),
+        (
+            {"openrouter_min_remaining_usd": 20.0},
+            _openrouter_bundle(total_credits=25.0, total_usage=10.0),
+            "openrouter_below_minimum",
+        ),
+    ],
+)
+def test_openrouter_preflight_refuses_before_oc_create_session_with_zero_rows(
+    tmp_path: Path, monkeypatch, cfg_data: dict[str, Any], bundle: dict[str, Any], expected_code: str
+):
+    store, room = _make_full_store(tmp_path / "or_refuse.sqlite3")
+    try:
+        env = _seed_primary_and_programs(store)
+        cfg = tmp_path / ".oc_config.json"
+        cfg.write_text(json.dumps(cfg_data), encoding="utf-8")
+
+        create_calls = 0
+
+        def boom_create(**kw: Any):
+            nonlocal create_calls
+            create_calls += 1
+            return (200, {"id": "ses_should_never_exist"})
+
+        monkeypatch.setattr(oc_client, "oc_create_session", boom_create)
+
+        with pytest.raises(oc_backend.SeatError) as exc:
+            oc_seat.dispatch_two_tx(
+                store=store,
+                room=room,
+                engine="opencode",
+                role="worker",
+                program="[ap:K2OPEN]",
+                socket="[ap:SCKOR1]",
+                body="OpenRouter work",
+                m1_key="dispatch:or:refuse",
+                requested_model="openrouter/deepseek/deepseek-v4.1-flash",
+                no_wait=True,
+                env=env,
+                catalog=oc_seat.load_provider_catalog(),
+                config_path=cfg,
+                openrouter_preflight_reader=lambda: bundle,
+            )
+        assert exc.value.code == expected_code
+        assert create_calls == 0
+        assert room.session("ses_should_never_exist", live=False)["code"] == "not_found"
+    finally:
+        store.close()
+
+
+def test_openrouter_preflight_admits_above_minimum_and_records_pool_openrouter(tmp_path: Path, monkeypatch):
+    store, room = _make_full_store(tmp_path / "or_admit.sqlite3")
+    try:
+        env = _seed_primary_and_programs(store)
+        cfg = tmp_path / ".oc_config.json"
+        cfg.write_text(json.dumps({"openrouter_min_remaining_usd": 5.0}), encoding="utf-8")
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: (200, {"id": "ses_or_ok"}))
+
+        res = oc_seat.dispatch_two_tx(
+            store=store,
+            room=room,
+            engine="opencode",
+            role="worker",
+            program="[ap:K2OPEN]",
+            socket="[ap:SCKOR2]",
+            body="OpenRouter work",
+            m1_key="dispatch:or:ok",
+            requested_model="openrouter/deepseek/deepseek-v4.1-flash",
+            no_wait=True,
+            env=env,
+            catalog=oc_seat.load_provider_catalog(),
+            config_path=cfg,
+            openrouter_preflight_reader=lambda: _openrouter_bundle(total_credits=50.0, total_usage=10.0),
+        )
+        assert res["session"] == "ses_or_ok"
+        row = room.session("ses_or_ok", live=False)["data"]
+        assert row["pool"] == "openrouter"
+        assert row["pool_read"] is None
+    finally:
+        store.close()
+
+
+# ------------------------------------------------------------------ 3. Kimi R17 pre-create, ladder walk, and race
+
+
+def test_kimi_r17_refuses_pre_create_walks_ladder_refuses_explicit_and_handles_race(
+    tmp_path: Path, monkeypatch, capsys
+):
+    store, room = _make_full_store(tmp_path / "kimi.sqlite3")
+    try:
+        env = _seed_primary_and_programs(store)
+        _seed_ladder(
+            store,
+            ladder_id="worker-kimi-fallback",
+            roles=["worker"],
+            rungs=[
+                {"tier": "preferred", "ordinal": 1, "agent": "kimi31-high"},
+                {"tier": "acceptable", "ordinal": 1, "agent": "sol61-high"},
+            ],
+        )
+
+        # Seed 4 open Kimi sessions (at concurrency_limit = 4).
+        with store.write("state") as tx:
+            for i in range(1, 5):
+                tx.execute(
+                    """INSERT INTO sessions (
+                        id, engine, role, pool, requested_model, program_kind,
+                        close_on_done, holds_seat, covered_seq, started_at
+                    ) VALUES (?, 'opencode', 'worker', 'kimi', 'kimi-code-plan-global/k3.1-pro', 'freestanding', 1, 0, 0, 110.0)""",
+                    (f"ses_kimi_open_{i}",),
+                )
+
+        create_models: list[Any] = []
+
+        def fake_create(**kw: Any):
+            create_models.append(kw.get("model"))
+            return (200, {"id": f"ses_created_{len(create_models)}"})
+
+        monkeypatch.setattr(oc_client, "oc_create_session", fake_create)
+
+        # (a) Explicit --model on Kimi refuses pool_at_limit BEFORE oc_create_session (0 native sessions, no walk).
+        explicit_args = argparse.Namespace(
+            agent="sol61-high",
+            socket="[ap:SCKK1]",
+            program="[ap:K2OPEN]",
+            lead=False,
+            model="kimi-code-plan-global/k3.1-pro",
+            ladder="worker-kimi-fallback",
+            after_refusal=None,
+            variant="high",
+            cwd=None,
+            target=None,
+            title="explicit kimi",
+            no_wait=True,
+            no_auto_resume=False,
+            keep_open=False,
+            queue=False,
+            row=None,
+            allow_gpt62=False,
+            key="dispatch:kimi:explicit",
+        )
+        with pytest.raises(oc_backend.SeatError) as exc_exp:
+            oc_seat.cmd_dispatch(explicit_args, store=store, room=room, env=env)
+        assert exc_exp.value.code == "pool_at_limit"
+        assert create_models == []
+
+        # (b) Ladder walk hits Kimi pool_at_limit pre-create, moves on via refused -> succeeds on sol-2!
+        walk_args = argparse.Namespace(**{
+            **vars(explicit_args),
+            "agent": None,
+            "model": None,
+            "key": "dispatch:kimi:walk",
+            "socket": "[ap:SCKK2]",
+        })
+        rc = oc_seat.cmd_dispatch(walk_args, store=store, room=room, env=env)
+        assert rc == 0
+        assert len(create_models) == 1
+        assert create_models[0]["providerID"] == "openai"
+        walk_row = room.session("ses_created_1", live=False)["data"]
+        assert walk_row["pool"] == "chatgpt"
+        assert walk_row["requested_rung"] == "acceptable:1"
+        assert "(pool=kimi): pool_at_limit" in capsys.readouterr().err
+
+        # (c) Concurrent race past precheck (3 open -> 4th inserted during oc_create_session) closes row + interrupts.
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET close_requested_at = 120.0, close_requested_by = 'ses_primary' WHERE id = 'ses_kimi_open_4'")
+
+        interrupts: list[str] = []
+        monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: interrupts.append(sid) or (200, {}))
+
+        def racing_create(**kw: Any):
+            with store.write("state") as tx:
+                tx.execute(
+                    """INSERT INTO sessions (
+                        id, engine, role, pool, requested_model, program_kind,
+                        close_on_done, holds_seat, covered_seq, started_at
+                    ) VALUES ('ses_kimi_racer', 'opencode', 'worker', 'kimi', 'kimi-code-plan-global/k3.1-pro', 'freestanding', 1, 0, 0, 121.0)"""
+                )
+            return (200, {"id": "ses_kimi_post_refused"})
+
+        monkeypatch.setattr(oc_client, "oc_create_session", racing_create)
+        with pytest.raises(oc_backend.SeatError) as exc_race:
+            oc_seat.dispatch_two_tx(
+                store=store,
+                room=room,
+                engine="opencode",
+                role="worker",
+                program="[ap:K2OPEN]",
+                socket="[ap:SCKK3]",
+                body="raced kimi",
+                m1_key="dispatch:kimi:race",
+                requested_model="kimi-code-plan-global/k3.1-pro",
+                no_wait=True,
+                env=env,
+                catalog=oc_seat.load_provider_catalog(),
+            )
+        assert exc_race.value.code == "pool_at_limit"
+        assert interrupts == ["ses_kimi_post_refused"]
+        refused_row = room.session("ses_kimi_post_refused", live=False)["data"]
+        assert refused_row["close_requested_at"] is not None
+    finally:
+        store.close()
+
+
+# ------------------------------------------------------------------ 4. --after-refusal <S> contract
+
+
+@pytest.mark.parametrize(
+    "error_obj,expected_type,expected_status,expected_code",
+    [
+        ({"type": "provider.rate-limit", "status": 503}, "provider.rate-limit", 503, None),
+        ({"type": "provider.unknown", "status": 429}, "provider.unknown", 429, None),
+        ({"type": "provider.unknown", "status": 402}, "provider.unknown", 402, None),
+        (
+            {
+                "type": "provider.invalid-request",
+                "status": 400,
+                "response": {"body": json.dumps({"error": {"code": "GoUsageLimitError"}})},
+            },
+            "provider.invalid-request",
+            400,
+            "GoUsageLimitError",
+        ),
+        (
+            {
+                "type": "provider.invalid-request",
+                "status": 400,
+                "response": {"body": "[prefill_cap_refused] prefill cap exceeded"},
+            },
+            "provider.invalid-request",
+            400,
+            "prefill_cap_refused",
+        ),
+    ],
+)
+def test_after_refusal_accepts_all_three_locked_classes_and_records_pool_read(
+    tmp_path: Path, monkeypatch, error_obj: dict[str, Any], expected_type: str, expected_status: int, expected_code: str | None
+):
+    store, room = _make_full_store(tmp_path / "after_ok.sqlite3")
+    try:
+        env = _seed_primary_and_programs(store)
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, role, pool, requested_model, program_kind,
+                    close_on_done, holds_seat, covered_seq, started_at
+                ) VALUES (
+                    'ses_refused_go', 'opencode', 'helper', 'go', 'opencode-go/deepseek-v4.1-flash',
+                    'freestanding', 1, 0, 0, 110.0
+                )"""
+            )
+        _seed_ladder(
+            store,
+            ladder_id="helpers-after",
+            roles=["helper"],
+            rungs=[
+                {"tier": "preferred", "ordinal": 1, "agent": "quick-ds41go-flash"},
+                {"tier": "acceptable", "ordinal": 1, "agent": "quick-sol61-high"},
+            ],
+        )
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: (200, {"id": "ses_after_winner"}))
+
+        def fake_recent(sid: str, n: int = 1, type: str | None = None):
+            assert sid == "ses_refused_go" and n == 1 and type == "assistant"
+            return [{"id": "msg_err", "model": {"providerID": "opencode-go", "id": "deepseek-v4.1-flash"}, "error": error_obj}]
+
+        args = argparse.Namespace(
+            fork_self=False,
+            standing_role=None,
+            socket="[ap:SCKA1]",
+            program="[ap:K2OPEN]",
+            parent_seat=None,
+            helper=True,
+            agent=None,
+            model=None,
+            variant=None,
+            ladder="helpers-after",
+            after_refusal="ses_refused_go",
+            fork_from=None,
+            before=None,
+            no_chinese=False,
+            map=None,
+            no_map=True,
+            title="after refusal",
+            row=None,
+            target=None,
+            no_auto_resume=False,
+            keep_open=False,
+            queue=False,
+            no_wait=True,
+            allow_gpt62=False,
+            key="quick:after:ok",
+            cwd=None,
+        )
+        rc = oc_seat.cmd_quick(args, store=store, room=room, env=env, recent_messages_fn=fake_recent)
+        assert rc == 0
+
+        # Non-pooled surviving rung STILL carries all 5 locked after-refusal keys in sessions.pool_read!
+        row = room.session("ses_after_winner", live=False)["data"]
+        assert row["pool"] == "chatgpt"
+        pr = json.loads(row["pool_read"])
+        assert pr["after_refusal_session"] == "ses_refused_go"
+        assert pr["refused_pool"] == "go"
+        assert pr["refused_error_type"] == expected_type
+        assert pr["refused_status"] == expected_status
+        assert pr["refused_provider_code"] == expected_code
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "case_name,pool_val,recent_fn",
+    [
+        (
+            "unmatched_400",
+            "go",
+            lambda sid, n=1, type=None: [
+                {"model": {"providerID": "opencode-go"}, "error": {"type": "provider.invalid-request", "status": 400, "response": {"body": '{"error":{"code":"malformed_schema"}'}}}
+            ],
+        ),
+        (
+            "prose_at_capacity",
+            "go",
+            lambda sid, n=1, type=None: [
+                {"model": {"providerID": "opencode-go"}, "error": {"type": "provider.invalid-request", "status": 400, "response": {"body": "upstream is at capacity; usage limit reached"}}}
+            ],
+        ),
+        (
+            "tool_execution",
+            "go",
+            lambda sid, n=1, type=None: [
+                {"model": {"providerID": "opencode-go"}, "error": {"type": "tool.execution", "status": 429}}
+            ],
+        ),
+        (
+            "null_pool",
+            None,
+            lambda sid, n=1, type=None: [
+                {"model": {"providerID": "opencode-go"}, "error": {"type": "provider.rate-limit", "status": 429}}
+            ],
+        ),
+        (
+            "missing_error",
+            "go",
+            lambda sid, n=1, type=None: [{"id": "msg_ok", "model": {"providerID": "opencode-go"}}],
+        ),
+        (
+            "unreadable_opencode",
+            "go",
+            lambda sid, n=1, type=None: (_ for _ in ()).throw(oc_client.OpenCodeError(502, "bad-gw", "down")),
+        ),
+    ],
+)
+def test_after_refusal_rejects_unconfirmed_cases(tmp_path: Path, case_name: str, pool_val: str | None, recent_fn):
+    store, room = _make_full_store(tmp_path / f"after_bad_{case_name}.sqlite3")
+    try:
+        _seed_primary_and_programs(store)
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, role, pool, requested_model, program_kind,
+                    close_on_done, holds_seat, covered_seq, started_at
+                ) VALUES ('ses_bad_ref', 'opencode', 'helper', ?, 'opencode-go/deepseek-v4.1-flash', 'freestanding', 1, 0, 0, 110.0)""",
+                (pool_val,),
+            )
+        with pytest.raises(oc_backend.SeatError) as exc:
+            oc_seat._resolve_after_refusal(
+                "ses_bad_ref",
+                room=room,
+                catalog=oc_seat.load_provider_catalog(),
+                recent_messages_fn=recent_fn,
+            )
+        assert exc.value.code == "after_refusal_not_confirmed"
+    finally:
+        store.close()
+
+
+# ------------------------------------------------------------------ 5. _run_opencode_self_fork pool carry & R17
+
+
+def test_opencode_self_fork_carries_caller_pool_blocks_r17_before_fork_and_needs_no_f3_active_flag(
+    tmp_path: Path, monkeypatch
+):
+    store, room = _make_full_store(tmp_path / "self_fork.sqlite3")
+    try:
+        _seed_primary_and_programs(store)
+        cfg = tmp_path / ".oc_config.json"
+        cfg.write_text(json.dumps({"fork_context_limit": 0.65, "max_live_manager_forks": 12}), encoding="utf-8")
+
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, role, pool, requested_model, program_kind,
+                    close_on_done, holds_seat, covered_seq, started_at
+                ) VALUES ('ses_mgr_kimi', 'opencode', 'manager', 'kimi', 'kimi-code-plan-global/k3.1-pro', 'freestanding', 0, 0, 0, 110.0)"""
+            )
+
+        monkeypatch.setattr(
+            oc_client,
+            "oc_recent_messages",
+            lambda sid, n=2, type=None: [
+                {"id": "msg_now", "time": {}},
+                {
+                    "id": "msg_prev",
+                    "time": {"completed": 1000},
+                    "model": {"providerID": "kimi-code-plan-global", "id": "k3.1-pro"},
+                    "tokens": {"input": 10000, "cache": {"read": 0}},
+                },
+            ],
+        )
+        monkeypatch.setattr(
+            oc_client,
+            "oc_models",
+            lambda: [{"providerID": "kimi-code-plan-global", "id": "k3.1-pro", "limit": {"context": 200000, "input": 100000}}],
+        )
+
+        fork_calls = 0
+
+        def fake_fork(sid: str, before: str | None = None):
+            nonlocal fork_calls
+            fork_calls += 1
+            return (200, {"id": f"ses_kimi_fork_{fork_calls}"})
+
+        monkeypatch.setattr(oc_client, "oc_fork", fake_fork)
+
+        # Admitted self-fork carries caller.pool='kimi' through real F1+F3 fillers!
+        res = oc_seat.start_manager_fork(
+            title="kimi fork 1",
+            before="msg_now",
+            no_wait=True,
+            environ={"OPENCODE_SESSION_ID": "ses_mgr_kimi"},
+            store=store,
+            room=room,
+            config_path=cfg,
+            catalog=oc_seat.load_provider_catalog(),
+        )
+        assert res["session"] == "ses_kimi_fork_1"
+        assert room.session("ses_kimi_fork_1", live=False)["data"]["pool"] == "kimi"
+
+        # Fill remaining 2 slots so 4 open Kimi sessions exist (ses_mgr_kimi + ses_kimi_fork_1 + 2 more).
+        with store.write("state") as tx:
+            for i in (2, 3):
+                tx.execute(
+                    """INSERT INTO sessions (
+                        id, engine, role, pool, requested_model, program_kind,
+                        close_on_done, holds_seat, covered_seq, started_at
+                    ) VALUES (?, 'opencode', 'worker', 'kimi', 'kimi-code-plan-global/k3.1-pro', 'freestanding', 1, 0, 0, 115.0)""",
+                    (f"ses_kimi_pad_{i}",),
+                )
+
+        # Next self-fork refuses pool_at_limit inside pre_effect_start BEFORE oc_fork is called!
+        before_calls = fork_calls
+        with pytest.raises(oc_backend.SeatError) as exc_lim:
+            oc_seat.start_manager_fork(
+                title="kimi fork blocked",
+                before="msg_now",
+                no_wait=True,
+                environ={"OPENCODE_SESSION_ID": "ses_mgr_kimi"},
+                store=store,
+                room=room,
+                config_path=cfg,
+                catalog=oc_seat.load_provider_catalog(),
+            )
+        assert exc_lim.value.code == "pool_at_limit"
+        assert fork_calls == before_calls
+    finally:
+        store.close()
+
+
+# ------------------------------------------------------------------ 6. Real private-store births across all 3 engines + protections + CQ-1
+
+
+def test_real_private_store_births_all_three_engines_protections_and_cq1_seam(tmp_path: Path, monkeypatch, capsys):
+    db_path = tmp_path / "births.sqlite3"
+    run_dir = tmp_path / "runs"
+    cwd = tmp_path / "cwd"
+    run_dir.mkdir()
+    cwd.mkdir()
+    cfg = tmp_path / ".oc_config.json"
+    cfg.write_text(
+        json.dumps({
+            "claude_backend": "claude-code",
+            "claude_max_seats": 1,
+            "claude_quota_seven_day": 0.97,
+            "max_live_manager_forks": 1,
+            "fork_context_limit": 0.65,
+            "openrouter_min_remaining_usd": 5.0,
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(oc_backend, "CONFIG_PATH", cfg)
+
+    store, room = _make_full_store(db_path)
+    try:
+        env = _seed_primary_and_programs(store)
+        set_neon_gate(store, state="open", expected_version=0, caller="ses_primary", env=env, now=105.0)
+
+        # (a) OpenCode real birth (with X11 exclusion enforced on protected program).
+        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: (200, {"id": "ses_birth_oc"}))
+        res_oc = oc_seat.dispatch_two_tx(
+            store=store,
+            room=room,
+            engine="opencode",
+            role="worker",
+            program="[ap:K2PROT]",
+            socket="[ap:SCKOC1]",
+            body="opencode work",
+            m1_key="birth:oc:1",
+            requested_model="openai/gpt-6.1-sol",
+            no_wait=True,
+            env=env,
+            catalog=oc_seat.load_provider_catalog(),
+        )
+        assert res_oc["session"] == "ses_birth_oc"
+        assert room.session("ses_birth_oc", live=False)["data"]["pool"] == "chatgpt"
+        assert room.message(res_oc["message_id"])["data"]["to"] == "ses_birth_oc"
+        assert room.message(res_oc["ring_id"])["data"]["kind"] == "ring"
+
+        with pytest.raises(oc_backend.SeatError) as exc_x11:
+            oc_seat.dispatch_two_tx(
+                store=store,
+                room=room,
+                engine="opencode",
+                role="worker",
+                program="[ap:K2PROT]",
+                socket="[ap:SCKOC2]",
+                body="blocked",
+                m1_key="birth:oc:blocked",
+                requested_model="opencode-go/deepseek-v4.1-flash",
+                no_wait=True,
+                env=env,
+                catalog=oc_seat.load_provider_catalog(),
+            )
+        assert exc_x11.value.code == "not_proved"
+
+        # (b) Claude real birth through injected HostConnection running real F1 X1 (seat cap, D5 quota, prompt_source, attested_job_start).
+        host = _RealStartHost(
+            store,
+            config_path=cfg,
+            claude_preflight=_healthy_claude_preflight(cfg),
+            run_dir=run_dir,
+            cwd=cwd,
+        )
+        res_cl = oc_seat.dispatch_two_tx(
+            store=store,
+            room=room,
+            engine="claude",
+            role="worker",
+            program="[ap:K2OPEN]",
+            socket="[ap:SCKCL1]",
+            body="claude work",
+            m1_key="birth:claude:1",
+            model="anthropic/claude-opus-5-5",
+            requested_model="anthropic/claude-opus-5-5",
+            variant="high",
+            cwd=str(cwd),
+            system_prompt="Quick worker prompt",
+            prompt_source="deadbeef1234",
+            no_wait=True,
+            env=env,
+            catalog=oc_seat.load_provider_catalog(),
+            host=host,
+        )
+        cl_row = room.session(res_cl["session"], live=False)["data"]
+        assert cl_row["engine"] == "claude"
+        assert cl_row["prompt_source"] == "deadbeef1234"
+        assert cl_row["login"] == f1_fillers.email_identity("dan@example.com")
+        assert host.calls[-1][0] == "launch"
+        assert host.calls[-1][1]["prompt_source"] == "deadbeef1234"
+
+        # Dan's F1 Claude seat cap refuses second counted Claude worker at cap=1!
+        with pytest.raises(oc_backend.SeatError) as exc_cap:
+            oc_seat.dispatch_two_tx(
+                store=store,
+                room=room,
+                engine="claude",
+                role="worker",
+                program="[ap:K2OPEN]",
+                socket="[ap:SCKCL2]",
+                body="second claude",
+                m1_key="birth:claude:2",
+                model="anthropic/claude-opus-5-5",
+                requested_model="anthropic/claude-opus-5-5",
+                variant="high",
+                cwd=str(cwd),
+                no_wait=True,
+                env=env,
+                catalog=oc_seat.load_provider_catalog(),
+                host=host,
+            )
+        assert exc_cap.value.code == "claude_seat_cap_reached"
+
+        # Raise cap to 5 and verify F1 D5 quota refuses when seven_day >= 0.97 and extra_usage disabled!
+        cfg.write_text(
+            json.dumps({
+                "claude_backend": "claude-code",
+                "claude_max_seats": 5,
+                "claude_quota_seven_day": 0.97,
+                "max_live_manager_forks": 1,
+                "fork_context_limit": 0.65,
+                "openrouter_min_remaining_usd": 5.0,
+            }),
+            encoding="utf-8",
+        )
+        host.claude_preflight = _healthy_claude_preflight(cfg, seven_day_util=0.98, extra_enabled=False)
+        with pytest.raises(oc_backend.SeatError) as exc_quota:
+            oc_seat.dispatch_two_tx(
+                store=store,
+                room=room,
+                engine="claude",
+                role="worker",
+                program="[ap:K2OPEN]",
+                socket="[ap:SCKCL3]",
+                body="exhausted quota",
+                m1_key="birth:claude:3",
+                model="anthropic/claude-opus-5-5",
+                requested_model="anthropic/claude-opus-5-5",
+                variant="high",
+                cwd=str(cwd),
+                no_wait=True,
+                env=env,
+                catalog=oc_seat.load_provider_catalog(),
+                host=host,
+            )
+        assert exc_quota.value.code == "quota_exhausted"
+
+        # Restore healthy quota and prove CQ-1 Host.fork `parent_login_not_kept` verbatim printing + Manager fork limit!
+        host.claude_preflight = _healthy_claude_preflight(cfg)
+        host.parent_login_not_kept = "parent login not kept: no subscription room"
+        mgr_env = {
+            "CC_CONTEXT_EXECUTION_ID": "cc-mgr-parent",
+            "CC_CONTEXT_GENERATION": "1",
+            "CC_CONTEXT_BINDING": "k2-bind-secret",
+        }
+        capsys.readouterr()
+        fork_res = oc_seat.start_manager_fork(
+            title="mgr fork 1",
+            no_wait=True,
+            environ=mgr_env,
+            store=store,
+            room=room,
+            host=host,
+            config_path=cfg,
+            catalog=oc_seat.load_provider_catalog(),
+        )
+        assert fork_res["parent_login_not_kept"] == "parent login not kept: no subscription room"
+        assert "parent login not kept: no subscription room" in capsys.readouterr().err
+
+        # Second Manager self-fork hits F1 max_live_manager_forks=1!
+        with pytest.raises(oc_backend.SeatError) as exc_mf:
+            oc_seat.start_manager_fork(
+                title="mgr fork 2",
+                no_wait=True,
+                environ=mgr_env,
+                store=store,
+                room=room,
+                host=host,
+                config_path=cfg,
+                catalog=oc_seat.load_provider_catalog(),
+            )
+        assert exc_mf.value.code == "manager_fork_limit_reached"
+
+        # (c) Antigravity / Neon real birth (open gate admitted, closed gate refused, background Neon ban enforced).
+        res_neon = oc_seat.dispatch_two_tx(
+            store=store,
+            room=room,
+            engine="antigravity",
+            role="worker",
+            program="[ap:K2PROT]",
+            socket="[ap:SCKNE1]",
+            body="neon work",
+            m1_key="birth:neon:1",
+            model="antigravity/gemini-4-neon",
+            requested_model="antigravity/gemini-4-neon",
+            variant="xhigh",
+            cwd=str(cwd),
+            no_wait=True,
+            env=env,
+            catalog=oc_seat.load_provider_catalog(),
+            host=host,
+        )
+        assert room.session(res_neon["session"], live=False)["data"]["engine"] == "antigravity"
+
+        set_neon_gate(store, state="closed", expected_version=1, caller="ses_primary", env=env, now=150.0)
+        with pytest.raises(oc_backend.SeatError) as exc_ng:
+            oc_seat.dispatch_two_tx(
+                store=store,
+                room=room,
+                engine="antigravity",
+                role="worker",
+                program="[ap:K2PROT]",
+                socket="[ap:SCKNE2]",
+                body="neon blocked",
+                m1_key="birth:neon:2",
+                model="antigravity/gemini-4-neon",
+                requested_model="antigravity/gemini-4-neon",
+                variant="xhigh",
+                cwd=str(cwd),
+                no_wait=True,
+                env=env,
+                catalog=oc_seat.load_provider_catalog(),
+                host=host,
+            )
+        assert exc_ng.value.code == "neon_gate_closed"
+
+        # Background Neon ban via cmd_quick standing role.
+        bg_args = argparse.Namespace(
+            fork_self=False,
+            standing_role="inbox",
+            socket="[ap:SCKBG1]",
+            program=None,
+            parent_seat=None,
+            helper=False,
+            agent="quick-neon-xhigh",
+            model="antigravity/gemini-4-neon",
+            variant="xhigh",
+            ladder=None,
+            after_refusal=None,
+            fork_from=None,
+            before=None,
+            no_chinese=False,
+            map=None,
+            no_map=True,
+            title="bg neon",
+            row=None,
+            target=None,
+            no_auto_resume=False,
+            keep_open=False,
+            queue=False,
+            no_wait=True,
+            allow_gpt62=False,
+            key="birth:neon:bg",
+            cwd=str(cwd),
+        )
+        with pytest.raises(oc_backend.SeatError) as exc_bg:
+            oc_seat.cmd_quick(bg_args, store=store, room=room, host=host, env=env)
+        assert exc_bg.value.code == "neon_forbidden_for_background"
+
+        # (d) CLI parser pins CQ-1 (--login omitted everywhere) and --after-refusal on create/dispatch/quick.
+        ap = oc_seat.build_parser()
+        sub = next(a for a in ap._actions if hasattr(a, "choices") and isinstance(a.choices, dict))
+        for name, sp in sub.choices.items():
+            flags = {opt for act in sp._actions for opt in act.option_strings}
+            assert "--login" not in flags, f"--login must stay omitted on {name}"
+            if name in ("create", "dispatch", "quick"):
+                assert "--after-refusal" in flags, f"--after-refusal missing on {name}"
+
+        # (e) attested_job_start forwarding on Claude launch RPC.
+        monkeypatch.setattr(identity, "attested_unit", lambda environ=None: ("job", "oc-engine-daily"))
+        host.calls.clear()
+        res_job = oc_seat.dispatch_two_tx(
+            store=store,
+            room=room,
+            engine="claude",
+            role="worker",
+            program="[ap:K2OPEN]",
+            socket="[ap:SCKJB1]",
+            body="scheduled job work",
+            m1_key="birth:claude:job",
+            model="anthropic/claude-opus-5-5",
+            requested_model="anthropic/claude-opus-5-5",
+            variant="high",
+            cwd=str(cwd),
+            no_wait=True,
+            attested_job_start=True,
+            env={},
+            catalog=oc_seat.load_provider_catalog(),
+            host=host,
+        )
+        assert res_job["ring_id"] is None
+        assert host.calls[-1][1]["attested_job_start"] is True
+
+        # (f) session_kinds catalog loads cleanly with zero oc_stamp import.
+        assert "manager" in session_kinds.catalog()
+        assert "oc_stamp" not in sys.modules
+    finally:
+        store.close()

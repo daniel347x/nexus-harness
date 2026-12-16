@@ -41,6 +41,7 @@ import oc_seat_posture  # noqa: E402
 import seat_roles  # noqa: E402
 import session_ids  # noqa: E402
 from engine import identity, state as state_pkg  # noqa: E402
+from engine.alloc import fillers as f3_fillers  # noqa: E402
 from engine.identity import IdentityRefused  # noqa: E402
 from engine.refusals.store import record_refusal_after_rollback  # noqa: E402
 from engine.room import Room  # noqa: E402
@@ -664,21 +665,21 @@ def _positive_nonbool_int(val: Any) -> int | None:
     return val
 
 
-def read_opencode_self_fork_fill(
+def _read_opencode_self_fork_fill_detail(
     parent_id: str,
     *,
     before: str,
-) -> tuple[float | None, str | None]:
+) -> tuple[float | None, str | None, float | None, int | None]:
     """LOCKED R9 / F1+F3 §3.13: one bounded GET /api/session/:id/message?order=desc&type=assistant&limit=2
     paired with direct live exact (providerID, id) match from oc_client.oc_models().
-    Never calls oc_common or reads static JSON; any absence returns (None, reason) — never 0.
+    Never calls oc_common or reads static JSON; any absence returns (None, reason, None, None) — never 0.
     """
     try:
         msgs = oc_client.oc_recent_messages(parent_id, n=2, type="assistant")
     except Exception as exc:  # noqa: BLE001
-        return None, f"oc_recent_messages failed: {exc}"
+        return None, f"oc_recent_messages failed: {exc}", None, None
     if not isinstance(msgs, list):
-        return None, "oc_recent_messages returned non-list payload"
+        return None, "oc_recent_messages returned non-list payload", None, None
 
     chosen: dict[str, Any] | None = None
     for raw in msgs:
@@ -698,32 +699,32 @@ def read_opencode_self_fork_fill(
         break
 
     if chosen is None:
-        return None, "no completed assistant message with tokens before calling step"
+        return None, "no completed assistant message with tokens before calling step", None, None
 
     model_obj = chosen.get("model")
     if not isinstance(model_obj, dict):
-        return None, "completed assistant message carries no model object"
+        return None, "completed assistant message carries no model object", None, None
     provider_id = model_obj.get("providerID")
     model_id = model_obj.get("id")
     if not isinstance(provider_id, str) or not provider_id or not isinstance(model_id, str) or not model_id:
-        return None, "completed assistant message lacks exact model (providerID, id)"
+        return None, "completed assistant message lacks exact model (providerID, id)", None, None
 
     toks = chosen["tokens"]
     cache = toks.get("cache") if isinstance(toks.get("cache"), dict) else {}
     inp = toks.get("input")
     cread = cache.get("read", 0)
     if isinstance(inp, bool) or not isinstance(inp, (int, float)) or inp < 0:
-        return None, "assistant message tokens.input is missing or invalid"
+        return None, "assistant message tokens.input is missing or invalid", None, None
     if isinstance(cread, bool) or not isinstance(cread, (int, float)) or cread < 0:
-        return None, "assistant message tokens.cache.read is invalid"
+        return None, "assistant message tokens.cache.read is invalid", None, None
     used_tokens = float(inp) + float(cread)
 
     try:
         models = oc_client.oc_models()
     except Exception as exc:  # noqa: BLE001
-        return None, f"oc_models() failed: {exc}"
+        return None, f"oc_models() failed: {exc}", None, None
     if not isinstance(models, list):
-        return None, "oc_models() returned non-list payload"
+        return None, "oc_models() returned non-list payload", None, None
 
     matched_model: dict[str, Any] | None = None
     for entry in models:
@@ -735,11 +736,11 @@ def read_opencode_self_fork_fill(
             matched_model = entry
             break
     if matched_model is None:
-        return None, f"live GET /api/model omits exact ({provider_id!r}, {model_id!r})"
+        return None, f"live GET /api/model omits exact ({provider_id!r}, {model_id!r})", None, None
 
     limit_obj = matched_model.get("limit")
     if not isinstance(limit_obj, dict):
-        return None, f"live GET /api/model entry ({provider_id!r}, {model_id!r}) lacks limit"
+        return None, f"live GET /api/model entry ({provider_id!r}, {model_id!r}) lacks limit", None, None
     ctx_lim = _positive_nonbool_int(limit_obj.get("context"))
     inp_lim = _positive_nonbool_int(limit_obj.get("input"))
     if inp_lim is not None and (ctx_lim is None or inp_lim < ctx_lim):
@@ -747,9 +748,27 @@ def read_opencode_self_fork_fill(
     elif ctx_lim is not None:
         window = ctx_lim
     else:
-        return None, f"live GET /api/model entry ({provider_id!r}, {model_id!r}) has no positive limit.input/limit.context"
+        return (
+            None,
+            f"live GET /api/model entry ({provider_id!r}, {model_id!r}) has no positive limit.input/limit.context",
+            None,
+            None,
+        )
 
-    return used_tokens / float(window), None
+    return used_tokens / float(window), None, used_tokens, window
+
+
+def read_opencode_self_fork_fill(
+    parent_id: str,
+    *,
+    before: str,
+) -> tuple[float | None, str | None]:
+    """LOCKED R9 / F1+F3 §3.13: one bounded GET /api/session/:id/message?order=desc&type=assistant&limit=2
+    paired with direct live exact (providerID, id) match from oc_client.oc_models().
+    Never calls oc_common or reads static JSON; any absence returns (None, reason) — never 0.
+    """
+    used, why_unknown, _tokens, _window = _read_opencode_self_fork_fill_detail(parent_id, before=before)
+    return used, why_unknown
 
 
 def check_fork_room(
@@ -840,6 +859,519 @@ def _record_seat_refusal(
     )
 
 
+_WALK_ADMISSION_REFUSAL_CODES: frozenset[str] = frozenset({
+    "pool_at_limit",
+    "openrouter_config_missing",
+    "openrouter_balance_not_known",
+    "openrouter_credits_not_known",
+    "openrouter_key_limit_not_known",
+    "openrouter_below_minimum",
+    "seat_cap",
+    "claude_seat_cap_reached",
+    "claude_quota",
+    "quota_exhausted",
+    "quota_not_known",
+    "annual_login_refused",
+    "login_not_admitted",
+    "provider_auth_refused",
+    "neon_gate_closed",
+    "no_neon_gate_recorded",
+    "neon_gate_invalid",
+    "unknown_coverage",
+})
+
+
+def _extract_opencode_session_id(created: Any, *, op: str) -> str:
+    """Extract the minted OpenCode session id from either a real `(status, body)` tuple or a mapping."""
+    if isinstance(created, tuple) and len(created) == 2:
+        status, body = created
+        if not (isinstance(status, int) and not isinstance(status, bool) and 200 <= status < 300):
+            raise oc_backend.SeatError(
+                f"❌ OpenCode {op} failed (HTTP {status}): {body}",
+                oc_backend.EXIT_ERROR,
+                code=f"opencode_{op}_failed",
+            )
+        data = body if isinstance(body, Mapping) else {}
+    elif isinstance(created, Mapping):
+        data = created
+    else:
+        data = {}
+    new_id = str(data.get("id") or "")
+    if not new_id:
+        raise oc_backend.SeatError(
+            f"❌ OpenCode {op} returned no session id",
+            oc_backend.EXIT_ERROR,
+            code="opencode_missing_id",
+        )
+    return new_id
+
+
+def _slug_meter_reason(reason: Any) -> str:
+    """Normalize a pool-meter failure reason into a deterministic ASCII key segment."""
+    slug = re.sub(r"[^a-z0-9._-]+", "-", str(reason or "").strip().lower()).strip("-")
+    return slug[:64] or "unreadable"
+
+
+def _print_passed_over(
+    passed_over: Sequence[Mapping[str, Any]],
+    *,
+    seen: set[tuple[Any, ...]] | None = None,
+) -> None:
+    """Print each passed-over ladder/pool entry visibly on stderr (concise, factual, one line per entry)."""
+    for entry in passed_over or ():
+        if not isinstance(entry, Mapping):
+            continue
+        rung = entry.get("rung") or entry.get("agent") or entry.get("model") or "?"
+        pool = entry.get("pool")
+        reason = str(entry.get("reason") or "passed_over")
+        detail = str(entry.get("detail") or "").strip()
+        key = (rung, pool, reason, detail)
+        if seen is not None:
+            if key in seen:
+                continue
+            seen.add(key)
+        pool_part = f" (pool={pool})" if pool else ""
+        detail_part = f" — {detail}" if detail and detail != reason else ""
+        print(f"passed over {rung}{pool_part}: {reason}{detail_part}", file=sys.stderr, flush=True)
+
+
+def _send_pool_meter_notices(
+    store: Store,
+    *,
+    pool_read: Mapping[str, Any] | None,
+    passed_over: Sequence[Mapping[str, Any]] = (),
+    env: Mapping[str, Any] | None = None,
+    attested_job_start: bool = False,
+    sent_keys: set[str] | None = None,
+    now: float | None = None,
+) -> list[str]:
+    """Send idempotent keyed `pool-meter:<pool>:<reason>` notices to `role:primary` on failed pool meter reads."""
+    failures: list[tuple[str, str, str]] = []
+    seen_local: set[str] = set()
+
+    def _add(pool_name: Any, reason_text: Any) -> None:
+        if not isinstance(pool_name, str) or not pool_name.strip():
+            return
+        p = pool_name.strip()
+        reason_str = str(reason_text or "unreadable").strip() or "unreadable"
+        key = f"pool-meter:{p}:{_slug_meter_reason(reason_str)}"
+        if key in seen_local or (sent_keys is not None and key in sent_keys):
+            return
+        seen_local.add(key)
+        failures.append((key, p, reason_str))
+
+    if isinstance(pool_read, Mapping):
+        pools_map = pool_read.get("pools")
+        if isinstance(pools_map, Mapping):
+            for pool_name, standing in pools_map.items():
+                if isinstance(standing, Mapping) and standing.get("standing") == "not known":
+                    _add(pool_name, standing.get("reason"))
+
+    for entry in passed_over or ():
+        if isinstance(entry, Mapping) and entry.get("reason") == "not_known" and entry.get("pool"):
+            _add(entry.get("pool"), entry.get("detail") or entry.get("reason"))
+
+    if not failures:
+        return []
+
+    caller_id: str | None = None
+    if not attested_job_start:
+        try:
+            caller_id = identity.session_identity(env)
+        except IdentityRefused:
+            caller_id = None
+
+    emitted: list[str] = []
+    with store.write("state") as tx:
+        for key, pool_name, reason_str in failures:
+            body = f"Pool meter read failed for {pool_name}: {reason_str} (passed over by choose_seat)"
+            if caller_id is not None:
+                state_messages.send_message(
+                    tx,
+                    kind="notice",
+                    body=body,
+                    key=key,
+                    to="role:primary",
+                    delivery="queue",
+                    sender=caller_id,
+                    env=env,
+                    now=now,
+                )
+            else:
+                state_messages.send_message(
+                    tx,
+                    kind="notice",
+                    body=body,
+                    key=key,
+                    to="role:primary",
+                    delivery="queue",
+                    system_sender="engine",
+                    now=now,
+                )
+            if sent_keys is not None:
+                sent_keys.add(key)
+            emitted.append(key)
+    return emitted
+
+
+def _merge_pool_read(
+    pool_read: Mapping[str, Any] | None,
+    after_refusal_meta: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Merge choose_seat's `pool_read` with `--after-refusal` metadata without dropping either."""
+    if pool_read is None and after_refusal_meta is None:
+        return None
+    merged: dict[str, Any] = dict(pool_read) if isinstance(pool_read, Mapping) else {}
+    if isinstance(after_refusal_meta, Mapping):
+        merged.update(after_refusal_meta)
+    return merged
+
+
+def _call_provider_for_session(
+    sess_data: Mapping[str, Any],
+    msg_info: Mapping[str, Any],
+    *,
+    pool: str,
+    catalog: Mapping[str, Any] | None = None,
+    provider_data_path: Path | str | None = None,
+) -> str | None:
+    """Resolve OpenCode `call_provider` strictly from message model.providerID, requested_model, or provider table."""
+    model_obj = msg_info.get("model")
+    if isinstance(model_obj, Mapping):
+        pid = model_obj.get("providerID")
+        if isinstance(pid, str) and pid.strip():
+            return pid.strip()
+    req_model = sess_data.get("requested_model")
+    if isinstance(req_model, str) and "/" in req_model:
+        head = req_model.split("/", 1)[0].strip()
+        if head:
+            return head
+    providers_map: Any = catalog.get("providers") if isinstance(catalog, Mapping) else None
+    if not isinstance(providers_map, Mapping):
+        try:
+            providers_map = allocator_providers.load_provider_data(provider_data_path).get("providers")
+        except allocator_providers.ProviderDataError:
+            providers_map = None
+    if isinstance(providers_map, Mapping):
+        for row in providers_map.values():
+            if isinstance(row, Mapping) and row.get("subscription_family") == pool:
+                cp = row.get("call_provider")
+                if isinstance(cp, str) and cp.strip():
+                    return cp.strip()
+    return None
+
+
+def _resolve_after_refusal(
+    sid: str,
+    *,
+    room: Room,
+    catalog: Mapping[str, Any] | None = None,
+    provider_data_path: Path | str | None = None,
+    recent_messages_fn: Callable[..., Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Verify `--after-refusal <S>` per Design §3.10.2: Room.session + 1 bounded assistant read + F3 validator."""
+    ans = room.session(sid, live=False)
+    if not isinstance(ans, dict) or ans.get("ok") is not True or not isinstance(ans.get("data"), dict):
+        raise oc_backend.SeatError(
+            f"❌ after_refusal_not_confirmed: session {sid!r} has no Room row "
+            "(error_type=None status=None code=none)",
+            oc_backend.EXIT_ERROR,
+            code="after_refusal_not_confirmed",
+        )
+    data = ans["data"]
+    if data.get("engine") != "opencode":
+        raise oc_backend.SeatError(
+            f"❌ after_refusal_not_confirmed: session {sid!r} runs on {data.get('engine')!r}, not 'opencode' "
+            "(error_type=None status=None code=none)",
+            oc_backend.EXIT_ERROR,
+            code="after_refusal_not_confirmed",
+        )
+    raw_pool = data.get("pool")
+    if not isinstance(raw_pool, str) or not raw_pool.strip():
+        raise oc_backend.SeatError(
+            f"❌ after_refusal_not_confirmed: session {sid!r} has no recorded pool "
+            "(error_type=None status=None code=none)",
+            oc_backend.EXIT_ERROR,
+            code="after_refusal_not_confirmed",
+        )
+    pool = raw_pool.strip()
+
+    fetch = oc_client.oc_recent_messages if recent_messages_fn is None else recent_messages_fn
+    try:
+        msgs = fetch(sid, n=1, type="assistant")
+    except Exception as exc:  # noqa: BLE001 — unreadable OpenCode answer refuses after_refusal_not_confirmed
+        raise oc_backend.SeatError(
+            f"❌ after_refusal_not_confirmed: failed reading newest assistant message for {sid!r}: {exc} "
+            "(error_type=None status=None code=none)",
+            oc_backend.EXIT_ERROR,
+            code="after_refusal_not_confirmed",
+        ) from None
+    if not isinstance(msgs, list) or not msgs or not isinstance(msgs[0], Mapping):
+        raise oc_backend.SeatError(
+            f"❌ after_refusal_not_confirmed: session {sid!r} has no assistant message "
+            "(error_type=None status=None code=none)",
+            oc_backend.EXIT_ERROR,
+            code="after_refusal_not_confirmed",
+        )
+    msg = msgs[0]
+    info = msg.get("info") if isinstance(msg.get("info"), Mapping) else msg
+    err = info.get("error") if isinstance(info.get("error"), Mapping) else (
+        msg.get("error") if isinstance(msg.get("error"), Mapping) else None
+    )
+    call_provider = _call_provider_for_session(
+        data,
+        info,
+        pool=pool,
+        catalog=catalog,
+        provider_data_path=provider_data_path,
+    )
+    try:
+        verdict = f3_fillers.validate_after_refusal_error(
+            err,
+            call_provider=call_provider,
+            pool=pool,
+            path=provider_data_path,
+        )
+    except StateRefused as exc:
+        raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+
+    refused_entry = {
+        "session": sid,
+        "pool": pool,
+        "reason": "after_refusal",
+        "detail": (
+            f"{verdict['refused_error_type']} "
+            f"status={verdict['refused_status']} "
+            f"code={verdict['refused_provider_code'] or 'none'}"
+        ),
+    }
+    after_refusal_meta = {
+        "after_refusal_session": sid,
+        "refused_pool": verdict["refused_pool"],
+        "refused_error_type": verdict["refused_error_type"],
+        "refused_status": verdict["refused_status"],
+        "refused_provider_code": verdict["refused_provider_code"],
+    }
+    return refused_entry, after_refusal_meta
+
+
+def _resolve_opencode_pool_and_openrouter(
+    *,
+    requested_model: str | None,
+    pool: str | None,
+    provider_data_path: Path | str | None,
+) -> tuple[str | None, bool]:
+    """Resolve OpenCode pool & OpenRouter cash status via allocator_providers (fail-closed)."""
+    try:
+        declared = allocator_providers.pool_for_model(requested_model, path=provider_data_path)
+    except allocator_providers.ProviderDataError as exc:
+        raise StateRefused("provider_data_unreadable", str(exc)) from None
+
+    if pool is not None:
+        if not isinstance(pool, str) or not pool.strip() or pool != pool.strip():
+            raise StateRefused("invalid_argument", f"pool must be a trimmed non-empty string, got {pool!r}")
+        if declared is not None and pool != declared:
+            raise StateRefused(
+                "invalid_argument",
+                f"supplied pool {pool!r} does not match declared pool {declared!r} for {requested_model!r}",
+            )
+        eff_pool: str | None = pool
+    else:
+        eff_pool = declared
+
+    is_openrouter = eff_pool == "openrouter"
+    if not is_openrouter and requested_model is not None:
+        try:
+            is_openrouter = allocator_providers.is_openrouter_cash_model(requested_model, path=provider_data_path)
+        except allocator_providers.ProviderDataError as exc:
+            raise StateRefused("provider_data_unreadable", str(exc)) from None
+    return eff_pool, is_openrouter
+
+
+def _precheck_opencode_f3(
+    *,
+    store: Store,
+    room: Room | None,
+    eff_pool: str | None,
+    is_openrouter: bool,
+    preflight: Mapping[str, Any],
+    config_path: Path | str | None,
+    provider_data_path: Path | str | None,
+) -> None:
+    """Pre-create F3 checks before oc_create_session so refused fresh starts create zero native sessions.
+
+    F3 X1 inside sessions.start's BEGIN IMMEDIATE transaction remains the sole authoritative serialized gate.
+    """
+    if is_openrouter:
+        f3_fillers.evaluate_openrouter_admission(
+            preflight.get("openrouter"),
+            config_path=config_path,
+        )
+    if eff_pool is not None:
+        try:
+            limit = allocator_providers.pool_start_gate(eff_pool, path=provider_data_path)
+        except allocator_providers.ProviderDataError as exc:
+            raise StateRefused("pool_start_gate_unreadable", str(exc)) from None
+        if limit is not None:
+            active_room = room if room is not None else Room.over(store)
+            open_ans = active_room.open_sessions(engine="opencode", live=False)
+            if not isinstance(open_ans, dict) or open_ans.get("ok") is not True:
+                err = (open_ans or {}).get("error") if isinstance(open_ans, dict) else {}
+                raise StateRefused(
+                    (err or {}).get("code") or "unknown_coverage",
+                    (err or {}).get("message") or "failed to read open OpenCode sessions for pool start gate",
+                )
+            ids = [
+                str(item["id"])
+                for item in (open_ans.get("items") or ())
+                if isinstance(item, Mapping) and item.get("pool") == eff_pool
+            ]
+            if len(ids) >= limit:
+                raise StateRefused(
+                    "pool_at_limit",
+                    f"pool {eff_pool!r} has reached concurrency limit {limit}: "
+                    f"{len(ids)} open session(s) ({', '.join(ids)})",
+                    details={
+                        "pool": eff_pool,
+                        "limit": limit,
+                        "count": len(ids),
+                        "sessions": ids,
+                    },
+                )
+
+
+def _walk_choose_seat_and_start(
+    *,
+    store: Store,
+    room: Room,
+    role: str,
+    program: str | None,
+    agent: str | None,
+    model: str | None,
+    variant: str | None,
+    neon_allowed: bool,
+    ladder: str | None = None,
+    exclusions: Sequence[str] | None = None,
+    catalog: Mapping[str, Any] | None = None,
+    after_refusal: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    attested_job_start: bool = False,
+    provider_data_path: Path | str | None = None,
+    recent_messages_fn: Callable[..., Any] | None = None,
+    start_fn: Callable[[oc_seat_posture.SeatChoice, dict[str, Any] | None, bool], dict[str, Any]],
+) -> tuple[oc_seat_posture.SeatChoice, dict[str, Any]]:
+    """Run choose_seat -> pre-native start with at-most-once-per-rung move-on on admission refusals."""
+    refused: list[dict[str, Any]] = []
+    after_refusal_meta: dict[str, Any] | None = None
+    if after_refusal:
+        ref_entry, after_refusal_meta = _resolve_after_refusal(
+            after_refusal,
+            room=room,
+            catalog=catalog,
+            provider_data_path=provider_data_path,
+            recent_messages_fn=recent_messages_fn,
+        )
+        refused.append(ref_entry)
+
+    seen_passed: set[tuple[Any, ...]] = set()
+    sent_meter_keys: set[str] = set()
+    tried_rungs: set[tuple[Any, ...]] = set()
+
+    while True:
+        try:
+            choice = oc_seat_posture.choose_seat(
+                role,
+                program,
+                agent,
+                model,
+                variant,
+                neon_allowed,
+                refused=refused,
+                ladder=ladder,
+                exclusions=exclusions,
+                room=room,
+                catalog=catalog,
+            )
+        except oc_seat_posture.SeatChoiceError as exc:
+            _send_pool_meter_notices(
+                store,
+                pool_read=None,
+                passed_over=exc.passed_over,
+                env=env,
+                attested_job_start=attested_job_start,
+                sent_keys=sent_meter_keys,
+            )
+            _print_passed_over(exc.passed_over, seen=seen_passed)
+            _record_seat_refusal(
+                store,
+                act="start",
+                code=exc.code,
+                model=model,
+                program=program,
+                detail=str(exc),
+            )
+            raise
+
+        _send_pool_meter_notices(
+            store,
+            pool_read=choice.pool_read,
+            passed_over=choice.passed_over,
+            env=env,
+            attested_job_start=attested_job_start,
+            sent_keys=sent_meter_keys,
+        )
+        _print_passed_over(choice.passed_over, seen=seen_passed)
+
+        can_walk = (model is None) and (choice.ladder is not None)
+        rung_key = (choice.rung, choice.agent, choice.model, choice.pool)
+        if can_walk and rung_key in tried_rungs:
+            msg = f"ladder_exhausted ({choice.ladder}): rung {choice.rung or choice.agent} already tried"
+            _record_seat_refusal(
+                store,
+                act="start",
+                code="ladder_exhausted",
+                model=choice.model,
+                pool=choice.pool,
+                program=program,
+                detail=msg,
+            )
+            raise oc_backend.SeatError(f"❌ {msg}", oc_backend.EXIT_ERROR, code="ladder_exhausted")
+        tried_rungs.add(rung_key)
+
+        merged_pool_read = _merge_pool_read(choice.pool_read, after_refusal_meta)
+        try:
+            res = start_fn(choice, merged_pool_read, not can_walk)
+        except oc_backend.SeatError as exc:
+            if (
+                can_walk
+                and not getattr(exc, "_after_m1", False)
+                and exc.code in _WALK_ADMISSION_REFUSAL_CODES
+            ):
+                ref_item = {
+                    "rung": choice.rung,
+                    "agent": choice.agent,
+                    "model": choice.model,
+                    "pool": choice.pool,
+                    "reason": exc.code,
+                    "detail": str(exc),
+                }
+                refused.append(ref_item)
+                _print_passed_over([ref_item], seen=seen_passed)
+                continue
+            if can_walk and not getattr(exc, "_refusal_recorded", False):
+                _record_seat_refusal(
+                    store,
+                    act="start",
+                    code=exc.code,
+                    model=choice.model,
+                    pool=choice.pool,
+                    program=program,
+                    detail=str(exc),
+                )
+            raise
+        return choice, res
+
+
 def _start_engine_session(
     *,
     store: Store,
@@ -873,6 +1405,15 @@ def _start_engine_session(
     system_prompt: str | None = None,
     require_seat: str | None = None,
     prompt_source: str | None = None,
+    pool: str | None = None,
+    pool_read: Mapping[str, Any] | None = None,
+    preflight: Mapping[str, Any] | None = None,
+    config_path: Path | str | None = None,
+    provider_data_path: Path | str | None = None,
+    openrouter_preflight_reader: Callable[..., dict[str, Any]] | None = None,
+    room: Room | None = None,
+    record_refusal: bool = True,
+    reply_out: dict[str, Any] | None = None,
 ) -> str:
     """Execute Tx 1 session birth on the resolved engine and return the new session id."""
     start_args: dict[str, Any] = {
@@ -895,8 +1436,51 @@ def _start_engine_session(
     }
     if fork_base is not None:
         start_args["fork_from"] = fork_base
+    if pool is not None:
+        start_args["pool"] = pool
+    if pool_read is not None:
+        start_args["pool_read"] = dict(pool_read)
 
     if engine == "opencode":
+        eff_preflight: dict[str, Any] = dict(preflight) if isinstance(preflight, Mapping) else {}
+        if pool is not None and "pool" not in eff_preflight:
+            eff_preflight["pool"] = pool
+        if pool_read is not None and "pool_read" not in eff_preflight:
+            eff_preflight["pool_read"] = dict(pool_read)
+        if config_path is not None and "config_path" not in eff_preflight:
+            eff_preflight["config_path"] = str(config_path)
+        if provider_data_path is not None and "provider_data_path" not in eff_preflight:
+            eff_preflight["provider_data_path"] = str(provider_data_path)
+
+        eff_config_path = eff_preflight.get("config_path")
+        eff_provider_path = eff_preflight.get("provider_data_path")
+        try:
+            eff_pool, is_openrouter = _resolve_opencode_pool_and_openrouter(
+                requested_model=requested_model,
+                pool=eff_preflight.get("pool"),
+                provider_data_path=eff_provider_path,
+            )
+        except StateRefused as exc:
+            if record_refusal:
+                _record_seat_refusal(
+                    store,
+                    act="start",
+                    code=exc.code,
+                    engine="opencode",
+                    model=requested_model or model,
+                    pool=pool,
+                    program=program,
+                    caller=caller_id,
+                    detail=exc.message,
+                )
+            err = oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code)
+            err._refusal_recorded = record_refusal  # type: ignore[attr-defined]
+            raise err from None
+
+        if is_openrouter and "openrouter" not in eff_preflight:
+            reader = f3_fillers.read_openrouter_preflight if openrouter_preflight_reader is None else openrouter_preflight_reader
+            eff_preflight["openrouter"] = reader()
+
         start_key = f"start:{uuid.uuid4().hex}"
         if fork_base is not None:
             try:
@@ -907,19 +1491,24 @@ def _start_engine_session(
                         engine="opencode",
                         native_source=fork_base,
                         start_args=start_args,
+                        preflight=eff_preflight or None,
                     )
             except StateRefused as exc:
-                _record_seat_refusal(
-                    store,
-                    act="start",
-                    code=exc.code,
-                    engine="opencode",
-                    model=requested_model or model,
-                    program=program,
-                    caller=caller_id,
-                    detail=exc.message,
-                )
-                raise
+                if record_refusal:
+                    _record_seat_refusal(
+                        store,
+                        act="start",
+                        code=exc.code,
+                        engine="opencode",
+                        model=requested_model or model,
+                        pool=eff_pool,
+                        program=program,
+                        caller=caller_id,
+                        detail=exc.message,
+                    )
+                err = oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code)
+                err._refusal_recorded = record_refusal  # type: ignore[attr-defined]
+                raise err from None
             try:
                 created = oc_client.oc_fork(fork_base, before=before)
             except Exception as exc:  # noqa: BLE001
@@ -942,8 +1531,34 @@ def _start_engine_session(
                     oc_backend.EXIT_ERROR,
                     code="opencode_fork_failed",
                 ) from None
-            new_id = str(created.get("id") or "")
+            new_id = _extract_opencode_session_id(created, op="fork")
         else:
+            try:
+                _precheck_opencode_f3(
+                    store=store,
+                    room=room,
+                    eff_pool=eff_pool,
+                    is_openrouter=is_openrouter,
+                    preflight=eff_preflight,
+                    config_path=eff_config_path,
+                    provider_data_path=eff_provider_path,
+                )
+            except StateRefused as exc:
+                if record_refusal:
+                    _record_seat_refusal(
+                        store,
+                        act="start",
+                        code=exc.code,
+                        engine="opencode",
+                        model=requested_model or model,
+                        pool=eff_pool,
+                        program=program,
+                        caller=caller_id,
+                        detail=exc.message,
+                    )
+                err = oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code)
+                err._refusal_recorded = record_refusal  # type: ignore[attr-defined]
+                raise err from None
             model_dict = None
             if requested_model and "/" in requested_model:
                 parts = oc_backend.model_parts(requested_model)
@@ -963,13 +1578,7 @@ def _start_engine_session(
                     oc_backend.EXIT_ERROR,
                     code="opencode_create_failed",
                 ) from None
-            new_id = str(created.get("id") or "")
-        if not new_id:
-            raise oc_backend.SeatError(
-                "❌ OpenCode returned no session id",
-                oc_backend.EXIT_ERROR,
-                code="opencode_missing_id",
-            )
+            new_id = _extract_opencode_session_id(created, op="create")
         core_row: dict[str, Any] = {
             "id": new_id,
             "engine": "opencode",
@@ -993,6 +1602,7 @@ def _start_engine_session(
                     core_row=core_row,
                     caller_check={"caller": caller_id, "env": env} if caller_id is not None else None,
                     require_seat=require_seat,
+                    preflight=eff_preflight or None,
                     start_args=start_args,
                     native_source=fork_base,
                     start_key=start_key,
@@ -1002,39 +1612,47 @@ def _start_engine_session(
                     attested_job_start=attested_job_start,
                 )
         except StateRefused as exc:
-            _record_seat_refusal(
-                store,
-                act="start",
-                code=exc.code,
-                engine="opencode",
-                model=requested_model or model,
-                program=program,
-                session=new_id,
-                caller=caller_id,
-                detail=exc.message,
-            )
-            raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+            if record_refusal:
+                _record_seat_refusal(
+                    store,
+                    act="start",
+                    code=exc.code,
+                    engine="opencode",
+                    model=requested_model or model,
+                    pool=eff_pool,
+                    program=program,
+                    session=new_id,
+                    caller=caller_id,
+                    detail=exc.message,
+                )
+            err = oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code)
+            err._refusal_recorded = record_refusal  # type: ignore[attr-defined]
+            raise err from None
         if res.get("refused"):
-            _record_seat_refusal(
-                store,
-                act="start",
-                code=res["code"],
-                engine="opencode",
-                model=requested_model or model,
-                program=program,
-                session=new_id,
-                caller=caller_id,
-                detail=res.get("message"),
-            )
+            if record_refusal:
+                _record_seat_refusal(
+                    store,
+                    act="start",
+                    code=res["code"],
+                    engine="opencode",
+                    model=requested_model or model,
+                    pool=eff_pool,
+                    program=program,
+                    session=new_id,
+                    caller=caller_id,
+                    detail=res.get("message"),
+                )
             try:
                 oc_client.oc_interrupt(new_id)
             except Exception:  # noqa: BLE001 — best-effort interrupt of refused OpenCode session
                 pass
-            raise oc_backend.SeatError(
+            err = oc_backend.SeatError(
                 f"❌ {res['code']}: {res['message']}",
                 oc_backend.EXIT_ERROR,
                 code=res["code"],
             )
+            err._refusal_recorded = record_refusal  # type: ignore[attr-defined]
+            raise err
         return new_id
 
     # Claude or Antigravity: call host B2 launch/fork IPC with ONE canonical model, effort, cwd, system_prompt.
@@ -1099,6 +1717,13 @@ def _start_engine_session(
     if engine == "claude":
         rpc_verb = "fork" if fork_base is not None else "launch"
         reply = conn.call(rpc_verb, **rpc_params)
+        if fork_base is not None and isinstance(reply, Mapping):
+            not_kept = reply.get("parent_login_not_kept")
+            if isinstance(not_kept, str) and not_kept.strip():
+                line = not_kept.strip()
+                print(line, file=sys.stderr, flush=True)
+                if reply_out is not None:
+                    reply_out["parent_login_not_kept"] = line
     else:
         op = "fork" if fork_base is not None else "launch"
         rpc_verb = f"antigravity({op})"
@@ -1217,6 +1842,13 @@ def dispatch_two_tx(
     system_prompt: str | None = None,
     require_seat: str | None = None,
     prompt_source: str | None = None,
+    pool: str | None = None,
+    pool_read: Mapping[str, Any] | None = None,
+    preflight: Mapping[str, Any] | None = None,
+    config_path: Path | str | None = None,
+    provider_data_path: Path | str | None = None,
+    openrouter_preflight_reader: Callable[..., dict[str, Any]] | None = None,
+    record_refusal: bool = True,
 ) -> dict[str, Any]:
     """Two-transaction dispatch: check M1 key → Tx 1 session row → Tx 2 M1 + ring + X8 fillers → optional watch."""
     from engine.state import _write_modules_for, close_write_modules, seat_write_modules
@@ -1466,6 +2098,7 @@ def dispatch_two_tx(
     )
 
     # Tx 1: create session row.
+    host_reply_meta: dict[str, Any] = {}
     sid = _start_engine_session(
         store=store,
         engine=engine,
@@ -1498,6 +2131,15 @@ def dispatch_two_tx(
         system_prompt=system_prompt,
         require_seat=require_seat,
         prompt_source=prompt_source,
+        pool=pool,
+        pool_read=pool_read,
+        preflight=preflight,
+        config_path=config_path,
+        provider_data_path=provider_data_path,
+        openrouter_preflight_reader=openrouter_preflight_reader,
+        room=room,
+        record_refusal=record_refusal,
+        reply_out=host_reply_meta,
     )
 
     # Tx 2: insert M1 (or seat case 2 with M1 for standing_role) + dispatcher I-10 ring + registered X8 hooks.
@@ -1659,11 +2301,14 @@ def dispatch_two_tx(
             detail=f"{exc.message}{close_note}",
             at=now,
         )
-        raise oc_backend.SeatError(
+        err = oc_backend.SeatError(
             f"❌ {exc.code}: {exc.message}{close_note}",
             oc_backend.EXIT_ERROR,
             code=exc.code,
-        ) from None
+        )
+        err._after_m1 = True  # type: ignore[attr-defined]
+        err._refusal_recorded = True  # type: ignore[attr-defined]
+        raise err from None
 
     result: dict[str, Any] = {
         "session": sid,
@@ -1673,6 +2318,8 @@ def dispatch_two_tx(
         "deduped": False,
         "engine": engine,
     }
+    if host_reply_meta.get("parent_login_not_kept"):
+        result["parent_login_not_kept"] = host_reply_meta["parent_login_not_kept"]
     if x8_results:
         result["x8"] = x8_results
     if not no_wait:
@@ -1965,7 +2612,8 @@ def _run_opencode_self_fork(
     env: Mapping[str, Any] | None,
     config_path: Path | None,
     catalog: Mapping[str, Any] | None,
-    f3_active: bool = False,
+    provider_data_path: Path | str | None = None,
+    openrouter_preflight_reader: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """LOCKED R22 / F1+F3 §3.13 four-step OpenCode self-fork; bare shell without --before refuses by name."""
     caller_id = caller_row["id"]
@@ -1979,7 +2627,7 @@ def _run_opencode_self_fork(
     before_id = str(before).strip()
 
     # Step 1: Preflight (I-3 already attested, R9 bounded fill + live oc_models, max_live_manager_forks).
-    used, why_unknown = read_opencode_self_fork_fill(caller_id, before=before_id)
+    used, why_unknown, used_tokens, fill_window = _read_opencode_self_fork_fill_detail(caller_id, before=before_id)
     check_fork_room(
         used,
         override_context=override_context,
@@ -1995,6 +2643,7 @@ def _run_opencode_self_fork(
     req_model = caller_row.get("requested_model")
     req_ladder = caller_row.get("requested_ladder")
     req_rung = caller_row.get("requested_rung")
+    caller_pool = caller_row.get("pool")
     start_key = f"self-fork:{caller_id}:{before_id}:{uuid.uuid4().hex[:8]}"
     start_args: dict[str, Any] = {
         "role": fork_role,
@@ -2009,7 +2658,44 @@ def _run_opencode_self_fork(
         "max_live_manager_forks": max_forks,
         "auto_resume_on_mail": 0,
     }
-    preflight_info = {"used_fraction": used, "override_context": override_context, "before": before_id}
+    if caller_pool is not None:
+        start_args["pool"] = caller_pool
+    preflight_info: dict[str, Any] = {
+        "used_fraction": used,
+        "override_context": override_context,
+        "before": before_id,
+    }
+    if used_tokens is not None and fill_window is not None:
+        preflight_info["fork_context"] = {"tokens": used_tokens, "window": fill_window}
+    if config_path is not None:
+        preflight_info["config_path"] = str(config_path)
+    if provider_data_path is not None:
+        preflight_info["provider_data_path"] = str(provider_data_path)
+    if caller_pool is not None:
+        preflight_info["pool"] = caller_pool
+
+    try:
+        _eff_pool, is_openrouter = _resolve_opencode_pool_and_openrouter(
+            requested_model=req_model,
+            pool=caller_pool,
+            provider_data_path=provider_data_path,
+        )
+    except StateRefused as exc:
+        _record_seat_refusal(
+            store,
+            act="self_fork",
+            code=exc.code,
+            engine="opencode",
+            model=req_model,
+            pool=caller_pool,
+            program=program,
+            caller=caller_id,
+            detail=exc.message,
+        )
+        raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+    if is_openrouter:
+        reader = f3_fillers.read_openrouter_preflight if openrouter_preflight_reader is None else openrouter_preflight_reader
+        preflight_info["openrouter"] = reader()
 
     # Step 2: Pre-effect transaction (BEGIN IMMEDIATE via Store.write, X12 + X1 pre-effect gates + caller/count check).
     try:
@@ -2099,13 +2785,7 @@ def _run_opencode_self_fork(
             code="opencode_fork_failed",
         ) from None
 
-    new_id = str((forked or {}).get("id") or "")
-    if not new_id:
-        raise oc_backend.SeatError(
-            "❌ opencode_fork_failed: OpenCode fork returned no session id",
-            oc_backend.EXIT_ERROR,
-            code="opencode_fork_failed",
-        )
+    new_id = _extract_opencode_session_id(forked, op="fork")
 
     # Step 4: Row-insert transaction (post_create_refusal_mode=True -> closed row + X6 + interrupt on race/close).
     core_row: dict[str, Any] = {
@@ -2122,13 +2802,7 @@ def _run_opencode_self_fork(
         "seat": None,
         "close_on_done": 0,
     }
-    base_write_mod = state_pkg.start_write_modules()
-    if f3_active:
-        mod_set = set(base_write_mod) if isinstance(base_write_mod, tuple) else {base_write_mod}
-        mod_set.add("alloc")
-        write_mod: str | tuple[str, ...] = tuple(sorted(mod_set))
-    else:
-        write_mod = base_write_mod
+    write_mod = state_pkg.start_write_modules()
     race_refused: dict[str, Any] | None = None
     open_fork_ids: list[str] = []
     with store.write(write_mod) as tx:
@@ -2265,7 +2939,8 @@ def _start_self_fork(
     host: Any = None,
     config_path: Path | None = None,
     catalog: Mapping[str, Any] | None = None,
-    f3_active: bool = False,
+    provider_data_path: Path | str | None = None,
+    openrouter_preflight_reader: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Unified self-fork across Claude, Neon, and OpenCode (LOCKED R9 + LOCKED R22)."""
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
@@ -2332,7 +3007,8 @@ def _start_self_fork(
                 env=env,
                 config_path=config_path,
                 catalog=eff_catalog,
-                f3_active=f3_active,
+                provider_data_path=provider_data_path,
+                openrouter_preflight_reader=openrouter_preflight_reader,
             )
             out.setdefault("program", caller_row.get("program"))
             return out
@@ -2405,7 +3081,7 @@ def _start_self_fork(
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Manager self-fork (role=manager_fork) across Claude, Neon, and OpenCode: attests caller via I-3, enforces LOCKED R9 fork_context_limit + --override-context, and executes LOCKED R22 OpenCode --before 4-step contract or host whole-conversation fork with zero transcript search.,
+#   comment=Manager self-fork (role=manager_fork) across Claude, Neon, and OpenCode: attests caller via I-3, enforces LOCKED R9 fork_context_limit + --override-context, forwards caller.pool and OpenRouter preflight on OpenCode with zero dead alloc widening, and surfaces Claude host parent_login_not_kept.,
 # ]
 def start_manager_fork(
     *,
@@ -2424,7 +3100,8 @@ def start_manager_fork(
     host: Any = None,
     config_path: Path | None = None,
     catalog: Mapping[str, Any] | None = None,
-    f3_active: bool = False,
+    provider_data_path: Path | str | None = None,
+    openrouter_preflight_reader: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Start a Manager self-fork (role='manager_fork') under R9 and R22."""
     return _start_self_fork(
@@ -2444,7 +3121,8 @@ def start_manager_fork(
         host=host,
         config_path=config_path,
         catalog=catalog,
-        f3_active=f3_active,
+        provider_data_path=provider_data_path,
+        openrouter_preflight_reader=openrouter_preflight_reader,
     )
 
 
@@ -2452,7 +3130,7 @@ def start_manager_fork(
 #   id=oc-seat@start_conductor_fork,
 #   slice_labels=opc-claude-seats,opc-fork-lane,opc-room-api,opc-data-questions,
 #   kind=ast,
-#   comment=Conductor self-fork (role=conductor_fork) across Claude, Neon, and OpenCode: attests caller via I-3, enforces LOCKED R9 fork_context_limit + --override-context, and executes LOCKED R22 OpenCode --before 4-step contract or host whole-conversation fork with zero transcript search.,
+#   comment=Conductor self-fork (role=conductor_fork) across Claude, Neon, and OpenCode: attests caller via I-3, enforces LOCKED R9 fork_context_limit + --override-context, forwards caller.pool and OpenRouter preflight on OpenCode with zero dead alloc widening, and surfaces Claude host parent_login_not_kept.,
 # ]
 def start_conductor_self_fork(
     *,
@@ -2470,7 +3148,8 @@ def start_conductor_self_fork(
     host: Any = None,
     config_path: Path | None = None,
     catalog: Mapping[str, Any] | None = None,
-    f3_active: bool = False,
+    provider_data_path: Path | str | None = None,
+    openrouter_preflight_reader: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Start a Conductor self-fork (role='conductor_fork') under R9 and R22."""
     return _start_self_fork(
@@ -2489,7 +3168,8 @@ def start_conductor_self_fork(
         host=host,
         config_path=config_path,
         catalog=catalog,
-        f3_active=f3_active,
+        provider_data_path=provider_data_path,
+        openrouter_preflight_reader=openrouter_preflight_reader,
     )
 
 
@@ -2526,7 +3206,7 @@ def _read_manifest_block(handle: str) -> str:
 #   id=oc-seat@cmd_create,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create a seat base (role=base) via oc_seat_posture.choose_seat + background_seat_policy.neon_allowed, single backend_for call, and Core sessions.start + M1 manifest prompt (recording requested_model/requested_ladder/requested_rung); zero seat-base map file or sb- handles, prints the base's session id.,
+#   comment=Create a seat base (role=base) via _walk_choose_seat_and_start (choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi start-client wiring), single backend_for per attempt, and Core sessions.start + M1 manifest prompt.,
 # ]
 def cmd_create(
     a: argparse.Namespace,
@@ -2538,6 +3218,10 @@ def cmd_create(
     env: Mapping[str, Any] | None = None,
     manifest_text: str | None = None,
     receipt: dict[str, Any] | None = None,
+    config_path: Path | str | None = None,
+    provider_data_path: Path | str | None = None,
+    openrouter_preflight_reader: Callable[..., dict[str, Any]] | None = None,
+    recent_messages_fn: Callable[..., Any] | None = None,
 ) -> int:
     """Start a seat base (`role='base'`) and print its session id."""
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
@@ -2546,61 +3230,81 @@ def cmd_create(
         neon_allowed = _check_neon_allowed(
             own=background_seat_policy.Classification(launcher="oc_seat.create"),
         )
-        choice = oc_seat_posture.choose_seat(
-            "base",
-            a.program,
-            a.agent,
-            a.model,
-            a.variant,
-            neon_allowed,
-            room=target_room,
-            catalog=eff_catalog,
-        )
-        engine = _route_once(choice.agent, choice.model)
-        validated = _validate_engine_launch_choice(
-            engine,
-            agent=choice.agent,
-            model=choice.model,
-            variant=choice.variant,
-            allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
-        )
-        eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
-        eff_req_model = validated["canonical_model"]
-        eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
-        eff_agent = validated.get("agent") or choice.agent
-        eff_cwd = (
-            (getattr(a, "cwd", None) or str(CAST_CWD))
-            if engine == "claude"
-            else (getattr(a, "cwd", None) if engine == "antigravity" else None)
-        )
-        eff_prompt = _compose_system_prompt(engine, mode="cast", agent=eff_agent)
         manifest = manifest_text if manifest_text is not None else _read_manifest_block(a.manifest_ap)
         body = f"Seat base ({a.role}) for {a.program}\n\n{manifest}"
-        res = dispatch_two_tx(
+        m1_key = f"create:{a.program}:{a.manifest_ap}:{uuid.uuid4().hex[:8]}"
+
+        def _attempt_create(
+            choice: oc_seat_posture.SeatChoice,
+            merged_pool_read: dict[str, Any] | None,
+            record_refusal: bool,
+        ) -> dict[str, Any]:
+            engine = _route_once(choice.agent, choice.model)
+            validated = _validate_engine_launch_choice(
+                engine,
+                agent=choice.agent,
+                model=choice.model,
+                variant=choice.variant,
+                allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
+            )
+            eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
+            eff_req_model = validated["canonical_model"]
+            eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
+            eff_agent = validated.get("agent") or choice.agent
+            eff_cwd = (
+                (getattr(a, "cwd", None) or str(CAST_CWD))
+                if engine == "claude"
+                else (getattr(a, "cwd", None) if engine == "antigravity" else None)
+            )
+            eff_prompt = _compose_system_prompt(engine, mode="cast", agent=eff_agent)
+            return dispatch_two_tx(
+                store=target_store,
+                room=target_room,
+                engine=engine,
+                role="base",
+                program=a.program,
+                socket=a.manifest_ap,
+                body=body,
+                m1_key=m1_key,
+                delivery="steer",
+                model=eff_model,
+                requested_model=eff_req_model,
+                requested_ladder=choice.ladder,
+                requested_rung=choice.rung,
+                variant=eff_effort,
+                title=f"base ({a.role}) · {a.program}",
+                agent=eff_agent,
+                no_auto_resume=True,
+                close_on_done=0,
+                no_wait=True,
+                env=env,
+                catalog=eff_catalog,
+                host=host,
+                cwd=eff_cwd,
+                system_prompt=eff_prompt,
+                pool=choice.pool,
+                pool_read=merged_pool_read,
+                config_path=config_path,
+                provider_data_path=provider_data_path,
+                openrouter_preflight_reader=openrouter_preflight_reader,
+                record_refusal=record_refusal,
+            )
+
+        choice, res = _walk_choose_seat_and_start(
             store=target_store,
             room=target_room,
-            engine=engine,
             role="base",
             program=a.program,
-            socket=a.manifest_ap,
-            body=body,
-            m1_key=f"create:{a.program}:{a.manifest_ap}:{uuid.uuid4().hex[:8]}",
-            delivery="steer",
-            model=eff_model,
-            requested_model=eff_req_model,
-            requested_ladder=choice.ladder,
-            requested_rung=choice.rung,
-            variant=eff_effort,
-            title=f"base ({a.role}) · {a.program}",
-            agent=eff_agent,
-            no_auto_resume=True,
-            close_on_done=0,
-            no_wait=True,
-            env=env,
+            agent=a.agent,
+            model=a.model,
+            variant=a.variant,
+            neon_allowed=neon_allowed,
             catalog=eff_catalog,
-            host=host,
-            cwd=eff_cwd,
-            system_prompt=eff_prompt,
+            after_refusal=getattr(a, "after_refusal", None),
+            env=env,
+            provider_data_path=provider_data_path,
+            recent_messages_fn=recent_messages_fn,
+            start_fn=_attempt_create,
         )
         if receipt is not None:
             receipt.update({
@@ -2769,6 +3473,8 @@ def cmd_fork(
             host=host,
             fork_base=base_id,
             cwd=getattr(a, "cwd", None),
+            pool=base_row.get("pool") if engine == "opencode" else None,
+            config_path=config_path,
         )
         if receipt is not None:
             receipt.update({
@@ -2789,7 +3495,7 @@ def cmd_fork(
 #   id=oc-seat@cmd_dispatch,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Dispatch a fresh program worker or lead seat in two transactions (sessions.start then M1 + dispatcher I-10 ring) via oc_seat_posture.choose_seat + background_seat_policy.neon_allowed (recording requested_model/requested_ladder/requested_rung), setting close_on_done=0 for --lead/--keep-open else 1, populating Contract C receipt directly, with single RB-3 backend_for call, Core X11 admission across all three engines, listed-job act-5 support, and Desk D-648 pt 2 delivery watch.,
+#   comment=Dispatch a fresh program worker or lead seat in two transactions via _walk_choose_seat_and_start (choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi pre-create and X1 wiring), setting close_on_done=0 for --lead/--keep-open else 1, with single RB-3 backend_for per attempt, Core X11 admission, listed-job act-5 support, and Desk D-648 pt 2 delivery watch.,
 # ]
 def cmd_dispatch(
     a: argparse.Namespace,
@@ -2801,6 +3507,10 @@ def cmd_dispatch(
     env: Mapping[str, Any] | None = None,
     attested_job_start: bool = False,
     receipt: dict[str, Any] | None = None,
+    config_path: Path | str | None = None,
+    provider_data_path: Path | str | None = None,
+    openrouter_preflight_reader: Callable[..., dict[str, Any]] | None = None,
+    recent_messages_fn: Callable[..., Any] | None = None,
 ) -> int:
     """Dispatch a fresh program worker or lead seat in two transactions."""
     target_store, target_room, owned = _open_store_and_room(store=store, room=room)
@@ -2813,65 +3523,85 @@ def cmd_dispatch(
                 launcher="oc_seat.dispatch",
             ),
         )
-        choice = oc_seat_posture.choose_seat(
-            role,
-            a.program,
-            a.agent,
-            getattr(a, "model", None),
-            getattr(a, "variant", None),
-            neon_allowed,
-            ladder=getattr(a, "ladder", None),
-            room=target_room,
-            catalog=eff_catalog,
-        )
-        engine = _route_once(choice.agent, choice.model)
-        validated = _validate_engine_launch_choice(
-            engine,
-            agent=choice.agent,
-            model=choice.model,
-            variant=choice.variant,
-            allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
-        )
-        eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
-        eff_req_model = validated["canonical_model"]
-        eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
-        eff_agent = validated.get("agent") or choice.agent
-        eff_cwd = (
-            (getattr(a, "cwd", None) or str(CAST_CWD))
-            if engine == "claude"
-            else (getattr(a, "cwd", None) if engine == "antigravity" else None)
-        )
-        eff_prompt = _compose_system_prompt(engine, mode="cast", agent=eff_agent)
         body = f"Dispatch ({role}) for program {a.program} · socket {a.socket}"
         m1_key = getattr(a, "key", None) or f"dispatch:{a.program}:{a.socket}"
-        res = dispatch_two_tx(
+
+        def _attempt_dispatch(
+            choice: oc_seat_posture.SeatChoice,
+            merged_pool_read: dict[str, Any] | None,
+            record_refusal: bool,
+        ) -> dict[str, Any]:
+            engine = _route_once(choice.agent, choice.model)
+            validated = _validate_engine_launch_choice(
+                engine,
+                agent=choice.agent,
+                model=choice.model,
+                variant=choice.variant,
+                allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
+            )
+            eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
+            eff_req_model = validated["canonical_model"]
+            eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
+            eff_agent = validated.get("agent") or choice.agent
+            eff_cwd = (
+                (getattr(a, "cwd", None) or str(CAST_CWD))
+                if engine == "claude"
+                else (getattr(a, "cwd", None) if engine == "antigravity" else None)
+            )
+            eff_prompt = _compose_system_prompt(engine, mode="cast", agent=eff_agent)
+            return dispatch_two_tx(
+                store=target_store,
+                room=target_room,
+                engine=engine,
+                role=role,
+                program=a.program,
+                socket=a.socket,
+                body=body,
+                m1_key=m1_key,
+                delivery="queue" if getattr(a, "queue", False) else "steer",
+                model=eff_model,
+                requested_model=eff_req_model,
+                requested_ladder=choice.ladder,
+                requested_rung=choice.rung,
+                variant=eff_effort,
+                title=getattr(a, "title", None),
+                agent=eff_agent,
+                row=getattr(a, "row", None),
+                target=getattr(a, "target", None),
+                no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
+                close_on_done=0 if (getattr(a, "lead", False) or getattr(a, "keep_open", False)) else 1,
+                no_wait=bool(getattr(a, "no_wait", False)),
+                env=env,
+                attested_job_start=attested_job_start,
+                catalog=eff_catalog,
+                host=host,
+                cwd=eff_cwd,
+                system_prompt=eff_prompt,
+                pool=choice.pool,
+                pool_read=merged_pool_read,
+                config_path=config_path,
+                provider_data_path=provider_data_path,
+                openrouter_preflight_reader=openrouter_preflight_reader,
+                record_refusal=record_refusal,
+            )
+
+        choice, res = _walk_choose_seat_and_start(
             store=target_store,
             room=target_room,
-            engine=engine,
             role=role,
             program=a.program,
-            socket=a.socket,
-            body=body,
-            m1_key=m1_key,
-            delivery="queue" if getattr(a, "queue", False) else "steer",
-            model=eff_model,
-            requested_model=eff_req_model,
-            requested_ladder=choice.ladder,
-            requested_rung=choice.rung,
-            variant=eff_effort,
-            title=getattr(a, "title", None),
-            agent=eff_agent,
-            row=getattr(a, "row", None),
-            target=getattr(a, "target", None),
-            no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
-            close_on_done=0 if (getattr(a, "lead", False) or getattr(a, "keep_open", False)) else 1,
-            no_wait=bool(getattr(a, "no_wait", False)),
+            agent=a.agent,
+            model=getattr(a, "model", None),
+            variant=getattr(a, "variant", None),
+            neon_allowed=neon_allowed,
+            ladder=getattr(a, "ladder", None),
+            catalog=eff_catalog,
+            after_refusal=getattr(a, "after_refusal", None),
             env=env,
             attested_job_start=attested_job_start,
-            catalog=eff_catalog,
-            host=host,
-            cwd=eff_cwd,
-            system_prompt=eff_prompt,
+            provider_data_path=provider_data_path,
+            recent_messages_fn=recent_messages_fn,
+            start_fn=_attempt_dispatch,
         )
         if receipt is not None:
             receipt.update({
@@ -2892,7 +3622,7 @@ def cmd_dispatch(
 #   id=oc-seat@cmd_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Start a quick worker/helper, standing role, OpenCode --fork-from/--before fork, or Manager --fork-self via the one chooser oc_seat_posture.choose_seat + background_seat_policy.neon_allowed (one-hop parent seat/row inheritance, D-2 rung pin, R4 freestanding exclusions), single backend_for routing, Core X11 admission, close_on_done=0 for --fork-self/--standing-role/--keep-open else 1, Contract C receipt population, LOCKED R9/R22 self-fork, and Desk D-648 pt 2 delivery watch.,
+#   comment=Start a quick worker/helper, standing role, OpenCode --fork-from/--before fork, or Manager --fork-self via _walk_choose_seat_and_start (choose_seat + --after-refusal + passed_over + pool-meter notices + at-most-once rung move-on + F3 pool/pool_read/OpenRouter/Kimi start-client wiring), one-hop parent seat/row inheritance, single backend_for per attempt, Core X11 admission, LOCKED R9/R22 self-fork, and Desk D-648 pt 2 delivery watch.,
 # ]
 def cmd_quick(
     a: argparse.Namespace,
@@ -2905,6 +3635,9 @@ def cmd_quick(
     env: Mapping[str, Any] | None = None,
     attested_job_start: bool = False,
     receipt: dict[str, Any] | None = None,
+    provider_data_path: Path | str | None = None,
+    openrouter_preflight_reader: Callable[..., dict[str, Any]] | None = None,
+    recent_messages_fn: Callable[..., Any] | None = None,
 ) -> int:
     """Start a quick worker/helper, standing role, or Manager self-fork."""
     if getattr(a, "fork_self", False):
@@ -2926,6 +3659,8 @@ def cmd_quick(
             host=host,
             config_path=config_path,
             catalog=catalog,
+            provider_data_path=provider_data_path,
+            openrouter_preflight_reader=openrouter_preflight_reader,
         )
         if receipt is not None:
             receipt.update({
@@ -3009,6 +3744,10 @@ def cmd_quick(
                 host=host,
                 fork_base=fork_from,
                 before=before,
+                pool=src_row.get("pool"),
+                config_path=config_path,
+                provider_data_path=provider_data_path,
+                openrouter_preflight_reader=openrouter_preflight_reader,
             )
             if receipt is not None:
                 receipt.update({
@@ -3031,36 +3770,6 @@ def cmd_quick(
             parent_seat=parent_row.get("seat") if parent_row else None,
             parent_row=parent_row.get("row") if parent_row else None,
         )
-        choice = oc_seat_posture.choose_seat(
-            chooser_role,
-            program,
-            getattr(a, "agent", None),
-            getattr(a, "model", None),
-            getattr(a, "variant", None),
-            neon_allowed,
-            ladder=getattr(a, "ladder", None),
-            exclusions=freestanding_exclusions,
-            room=target_room,
-            catalog=eff_catalog,
-        )
-        engine = _route_once(choice.agent, choice.model)
-        validated = _validate_engine_launch_choice(
-            engine,
-            agent=choice.agent,
-            model=choice.model,
-            variant=choice.variant,
-            allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
-        )
-        eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
-        eff_req_model = validated["canonical_model"]
-        eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
-        eff_agent = validated.get("agent") or choice.agent
-        eff_cwd = (
-            (getattr(a, "cwd", None) or str(QUICK_DIR))
-            if engine == "claude"
-            else (getattr(a, "cwd", None) if engine == "antigravity" else None)
-        )
-        eff_prompt = _compose_system_prompt(engine, mode="quick", agent=eff_agent)
         maps_note = ""
         if getattr(a, "map", None) and not getattr(a, "no_map", False):
             maps_note = " · maps: " + ", ".join(a.map)
@@ -3068,37 +3777,87 @@ def cmd_quick(
         if program:
             body += f" · program {program}"
         m1_key = getattr(a, "key", None) or f"quick:{program or 'freestanding'}:{a.socket}"
-        res = dispatch_two_tx(
+
+        def _attempt_quick(
+            choice: oc_seat_posture.SeatChoice,
+            merged_pool_read: dict[str, Any] | None,
+            record_refusal: bool,
+        ) -> dict[str, Any]:
+            engine = _route_once(choice.agent, choice.model)
+            validated = _validate_engine_launch_choice(
+                engine,
+                agent=choice.agent,
+                model=choice.model,
+                variant=choice.variant,
+                allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
+            )
+            eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
+            eff_req_model = validated["canonical_model"]
+            eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
+            eff_agent = validated.get("agent") or choice.agent
+            eff_cwd = (
+                (getattr(a, "cwd", None) or str(QUICK_DIR))
+                if engine == "claude"
+                else (getattr(a, "cwd", None) if engine == "antigravity" else None)
+            )
+            eff_prompt = _compose_system_prompt(engine, mode="quick", agent=eff_agent)
+            return dispatch_two_tx(
+                store=target_store,
+                room=target_room,
+                engine=engine,
+                role=role,
+                program=program,
+                socket=a.socket,
+                body=body,
+                m1_key=m1_key,
+                delivery="queue" if getattr(a, "queue", False) else "steer",
+                parent=parent_seat,
+                model=eff_model,
+                requested_model=eff_req_model,
+                requested_ladder=choice.ladder,
+                requested_rung=choice.rung,
+                variant=eff_effort,
+                title=getattr(a, "title", None),
+                agent=eff_agent,
+                row=getattr(a, "row", None),
+                target=getattr(a, "target", None),
+                standing_role=standing_role,
+                excluded_families=freestanding_exclusions,
+                no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
+                close_on_done=0 if (standing_role or getattr(a, "keep_open", False)) else 1,
+                no_wait=bool(getattr(a, "no_wait", False)),
+                env=env,
+                attested_job_start=attested_job_start,
+                catalog=eff_catalog,
+                host=host,
+                cwd=eff_cwd,
+                system_prompt=eff_prompt,
+                pool=choice.pool,
+                pool_read=merged_pool_read,
+                config_path=config_path,
+                provider_data_path=provider_data_path,
+                openrouter_preflight_reader=openrouter_preflight_reader,
+                record_refusal=record_refusal,
+            )
+
+        choice, res = _walk_choose_seat_and_start(
             store=target_store,
             room=target_room,
-            engine=engine,
-            role=role,
+            role=chooser_role,
             program=program,
-            socket=a.socket,
-            body=body,
-            m1_key=m1_key,
-            delivery="queue" if getattr(a, "queue", False) else "steer",
-            parent=parent_seat,
-            model=eff_model,
-            requested_model=eff_req_model,
-            requested_ladder=choice.ladder,
-            requested_rung=choice.rung,
-            variant=eff_effort,
-            title=getattr(a, "title", None),
-            agent=eff_agent,
-            row=getattr(a, "row", None),
-            target=getattr(a, "target", None),
-            standing_role=standing_role,
-            excluded_families=freestanding_exclusions,
-            no_auto_resume=bool(getattr(a, "no_auto_resume", False)),
-            close_on_done=0 if (standing_role or getattr(a, "keep_open", False)) else 1,
-            no_wait=bool(getattr(a, "no_wait", False)),
+            agent=getattr(a, "agent", None),
+            model=getattr(a, "model", None),
+            variant=getattr(a, "variant", None),
+            neon_allowed=neon_allowed,
+            ladder=getattr(a, "ladder", None),
+            exclusions=freestanding_exclusions,
+            catalog=eff_catalog,
+            after_refusal=getattr(a, "after_refusal", None),
             env=env,
             attested_job_start=attested_job_start,
-            catalog=eff_catalog,
-            host=host,
-            cwd=eff_cwd,
-            system_prompt=eff_prompt,
+            provider_data_path=provider_data_path,
+            recent_messages_fn=recent_messages_fn,
+            start_fn=_attempt_quick,
         )
         if receipt is not None:
             receipt.update({
@@ -4105,7 +4864,7 @@ def cmd_report(a: argparse.Namespace, *, store: Store | None = None, env: Mappin
 #   id=oc-seat@parser,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Build the Destination 2 oc_seat CLI parser for create, fork (--base/--self with --before and --override-context), quick (--fork-self/--fork-from/--standing-role/--no-chinese/--override-context), dispatch, resume (--follow-up, no --socket), state, info, cancel, close, list, socket, forks, resolve, and report.,
+#   comment=Build the Destination 2 oc_seat CLI parser for create/dispatch/quick (with --after-refusal, zero --login per R15/CQ-1), fork (--base/--self with --before and --override-context), resume (--follow-up, no --socket), state, info, cancel, close, list, socket, forks, resolve, and report.,
 # ]
 def build_parser() -> argparse.ArgumentParser:
     """Construct the Destination 2 seat CLI parser."""
@@ -4116,6 +4875,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--program", required=True, help="program root handle")
     c.add_argument("--agent", required=True, help="registered agent name")
     c.add_argument("--model", help="override agent provider/model")
+    c.add_argument("--after-refusal", metavar="SID", help="pass over confirmed refused OpenCode session SID's pool")
     c.add_argument("--allow-gpt62", action="store_true", help=gpt62_launch_guard.OVERRIDE_HELP)
     c.add_argument("--role", required=True, choices=("lead", "helper"), help="base opening wording")
     c.add_argument("--manifest-ap", required=True, help="seat-base node holding ## Manifest block")
@@ -4165,6 +4925,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--no-chinese", action="store_true", help="freestanding start: store excluded_families=['rule:no_chinese']")
     q.add_argument("--model", help="override provider/model")
     q.add_argument("--ladder", help="allocator ladder name for seat choice")
+    q.add_argument("--after-refusal", metavar="SID", help="pass over confirmed refused OpenCode session SID's pool")
     q.add_argument("--variant", choices=VARIANTS, help="thinking level")
     q.add_argument("--cwd", help="explicit working directory (Claude/Neon)")
     q.add_argument("--target", type=float, help="context target fraction")
@@ -4187,6 +4948,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--lead", action="store_true", help="start as a lead seat")
     d.add_argument("--model", help="override agent provider/model")
     d.add_argument("--ladder", help="allocator ladder name for seat choice")
+    d.add_argument("--after-refusal", metavar="SID", help="pass over confirmed refused OpenCode session SID's pool")
     d.add_argument("--variant", choices=VARIANTS, help="thinking level")
     d.add_argument("--cwd", help="explicit working directory (Claude/Neon)")
     d.add_argument("--target", type=float, help="context target fraction")
