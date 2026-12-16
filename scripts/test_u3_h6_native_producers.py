@@ -483,7 +483,7 @@ def test_host_launch_sealed_one_shot_writer_over_existing_launch_ipc(
             assert res["writer_result"] == {
                 "text": "Polished summary.",
                 "model": "anthropic/claude-opus-4-6",
-                "account": "writer-acct",
+                "account": REAL_PREFLIGHT["login"],
                 "duration_ms": 321,
                 "usage": {"input_tokens": 120, "output_tokens": 45},
                 "is_error": False,
@@ -515,6 +515,7 @@ def test_host_launch_sealed_one_shot_writer_over_existing_launch_ipc(
             assert row["drained_generation"] == 1
             assert row["close_requested_at"] is None
             assert row["close_requested_by"] is None
+            assert res["writer_result"]["account"] == row["login"]
 
             sup_rows = eng.read("SELECT * FROM session_supervision WHERE session = ?", (exec_id,))
             assert len(sup_rows) == 1
@@ -534,17 +535,17 @@ def test_host_launch_sealed_one_shot_writer_over_existing_launch_ipc(
         eng.close()
 
 
-def test_host_launch_sealed_writer_assistant_text_and_init_account_fallback(
+def test_host_launch_sealed_writer_unconfirmed_model_is_none_and_account_is_row_login(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """When result field is absent, assistant text blocks are used; account falls back to initialize account.email."""
+    """When get_settings omits applied.model, writer_result.model is None (never from modelUsage); account is sessions.login."""
     _stage_oc_config(tmp_path, monkeypatch)
     monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", tmp_path / "missing.json")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     eng = _open_full_engine(tmp_path)
     script = _write_fake_writer_cli(
         tmp_path,
-        filename="fake_assistant_fallback.py",
+        filename="fake_unconfirmed_model.py",
         assistant_text="From assistant block.",
         result_field=None,
         omit_get_settings_model=True,
@@ -573,14 +574,22 @@ def test_host_launch_sealed_writer_assistant_text_and_init_account_fallback(
                         "sealed_writer": True,
                         "one_shot_user": "hello",
                         "preflight": dict(REAL_PREFLIGHT),
+                        "account": {"label": "ignored-caller-label", "identity": "oauth:ignored"},
                     },
                 },
             )
             assert resp["ok"] is True, resp
-            wr = resp["result"]["writer_result"]
+            res = resp["result"]
+            exec_id = res["execution_id"]
+            row = eng.read("SELECT login, model FROM sessions WHERE id = ?", (exec_id,))[0]
+            assert row["model"] is None
+            assert res["model"] is None
+            wr = res["writer_result"]
             assert wr["text"] == "From assistant block."
-            assert wr["model"] == "anthropic/claude-opus-4-6"
-            assert wr["account"] == "writer@example.invalid"
+            # Fake CLI emitted modelUsage={claude-opus-4-6: ...}, yet model stays None because get_settings did not confirm it.
+            assert wr["model"] is None
+            # Account comes solely from the sessions row's login verified by X4, never account['label'] or raw email.
+            assert wr["account"] == row["login"] == REAL_PREFLIGHT["login"]
         finally:
             tail_task.cancel()
             await asyncio.gather(tail_task, return_exceptions=True)
@@ -615,9 +624,32 @@ def test_host_launch_sealed_writer_releases_launch_lock_during_turn(
         filename="fake_ordinary.py",
     )
 
-    def _dispatch_builder(session_dir: Path, **kw: Any) -> dict[str, Any]:
-        target_script = slow_script if kw.get("sealed_writer") else ordinary_script
-        return _real_build_with_fake_cli(target_script)(session_dir, **kw)
+    def _dispatch_builder(
+        session_dir: Path,
+        *,
+        native_uuid: str,
+        cwd: str,
+        model: str,
+        effort: str,
+        system_prompt: str,
+        resume: bool = False,
+        generation: int = 1,
+        sealed_writer: bool = False,
+        output_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        target_script = slow_script if sealed_writer else ordinary_script
+        return _real_build_with_fake_cli(target_script)(
+            session_dir,
+            native_uuid=native_uuid,
+            cwd=cwd,
+            model=model,
+            effort=effort,
+            system_prompt=system_prompt,
+            resume=resume,
+            generation=generation,
+            sealed_writer=sealed_writer,
+            output_tokens=output_tokens,
+        )
 
     h = host_mod.Host(
         root=tmp_path / "host-root",
@@ -1520,4 +1552,151 @@ def test_host_initialize_x4_wrong_reply_shape_fails_loudly(
         asyncio.run(scenario_double())
     finally:
         h_double.close_stores()
+        eng.close()
+
+
+# ---------------------------------------------------------------------------
+# H6 Leg 2b · Launch builder one-signature call & strict failure proof
+# ---------------------------------------------------------------------------
+
+
+def test_host_launch_builder_always_receives_sealed_writer_and_output_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Host.launch always passes sealed_writer & output_tokens to launch_builder; wrong-signature double raises TypeError."""
+    _stage_oc_config(tmp_path, monkeypatch)
+    cfg_path = _stage_workflowy_config(tmp_path)
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    eng = _open_full_engine(tmp_path)
+    script = _write_fake_writer_cli(tmp_path, filename="fake_builder_sig.py")
+    builder_calls: list[dict[str, Any]] = []
+
+    def _strict_real_sig_builder(
+        session_dir: Path,
+        *,
+        native_uuid: str,
+        cwd: str,
+        model: str,
+        effort: str,
+        system_prompt: str,
+        resume: bool,
+        generation: int,
+        sealed_writer: bool,
+        output_tokens: int | None,
+    ) -> dict[str, Any]:
+        builder_calls.append(
+            {
+                "sealed_writer": sealed_writer,
+                "output_tokens": output_tokens,
+                "resume": resume,
+                "generation": generation,
+            }
+        )
+        return _real_build_with_fake_cli(script)(
+            session_dir,
+            native_uuid=native_uuid,
+            cwd=cwd,
+            model=model,
+            effort=effort,
+            system_prompt=system_prompt,
+            resume=resume,
+            generation=generation,
+            sealed_writer=sealed_writer,
+            output_tokens=output_tokens,
+        )
+
+    def _old_sig_builder(
+        session_dir: Path,
+        *,
+        native_uuid: str,
+        cwd: str,
+        model: str,
+        effort: str,
+        system_prompt: str,
+        resume: bool = False,
+        generation: int = 1,
+    ) -> dict[str, Any]:
+        return {"argv": [sys.executable, "-u", str(script)], "env": dict(os.environ)}
+
+    h_strict = host_mod.Host(
+        root=tmp_path / "host-builder-strict",
+        socket_path=tmp_path / "host-builder-strict.sock",
+        engine_store=eng,
+        launch_builder=_strict_real_sig_builder,
+    )
+    h_old = host_mod.Host(
+        root=tmp_path / "host-builder-old",
+        socket_path=tmp_path / "host-builder-old.sock",
+        engine_store=eng,
+        launch_builder=_old_sig_builder,
+    )
+
+    async def scenario() -> None:
+        tail_task = asyncio.create_task(channels.tail_tick(h_strict))
+        try:
+            # 1. Ordinary launch passes sealed_writer=False, output_tokens=None unconditionally.
+            ord_res = await h_strict.launch(
+                cwd=str(tmp_path),
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="ord",
+                role="worker",
+                preflight=dict(REAL_PREFLIGHT),
+                account=dict(DEFAULT_ACCOUNT),
+                await_confirmation=True,
+            )
+            ord_sess = h_strict.sessions[ord_res["native_uuid"]]
+            await h_strict.stop_session(
+                ord_res["execution_id"], 1, witness=ord_res["process_witness"], reason="close"
+            )
+            await ord_sess.drained_event.wait()
+
+            # 2. Sealed-writer launch passes sealed_writer=True, output_tokens=2048 unconditionally.
+            sealed_res = await h_strict.launch(
+                cwd=str(tmp_path),
+                model="anthropic/claude-opus-4-6",
+                effort="high",
+                system_prompt="sealed",
+                role="worker",
+                close_on_done=1,
+                sealed_writer=True,
+                output_tokens=2048,
+                one_shot_user="hi",
+                preflight=dict(REAL_PREFLIGHT),
+                account=dict(DEFAULT_ACCOUNT),
+            )
+            assert sealed_res["writer_result"]["account"] == REAL_PREFLIGHT["login"]
+            assert sealed_res["writer_result"]["model"] == "anthropic/claude-opus-4-6"
+
+            assert builder_calls == [
+                {"sealed_writer": False, "output_tokens": None, "resume": False, "generation": 1},
+                {"sealed_writer": True, "output_tokens": 2048, "resume": False, "generation": 1},
+            ]
+
+            # 3. Wrong-signature launch_builder omitting sealed_writer/output_tokens fails loudly with TypeError.
+            bad_uid = str(uuid.uuid4())
+            bad_eid = f"cc-{bad_uid}"
+            with pytest.raises(TypeError, match="sealed_writer"):
+                await h_old.launch(
+                    native_uuid=bad_uid,
+                    cwd=str(tmp_path),
+                    model="anthropic/claude-opus-4-6",
+                    effort="high",
+                    system_prompt="old",
+                    role="worker",
+                    preflight=dict(REAL_PREFLIGHT),
+                    account=dict(DEFAULT_ACCOUNT),
+                )
+            bad_row = eng.read("SELECT close_requested_by FROM sessions WHERE id = ?", (bad_eid,))[0]
+            assert bad_row["close_requested_by"] == "claude-host"
+        finally:
+            tail_task.cancel()
+            await asyncio.gather(tail_task, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h_strict.close_stores()
+        h_old.close_stores()
         eng.close()

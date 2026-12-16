@@ -19,7 +19,6 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 import fcntl
 import hashlib
-import inspect
 import json
 import logging
 import os
@@ -180,26 +179,6 @@ def _extract_claude_usage(usage: Mapping[str, Any] | None) -> int | None:
     if not any(type(v) is int for v in parts):
         return None
     return sum(v for v in parts if type(v) is int and v >= 0)
-
-
-def _extract_initialize_account_email(reply: Mapping[str, Any] | None) -> str | None:
-    """Return account.email from a native initialize control response, or None if absent."""
-    if not isinstance(reply, Mapping):
-        return None
-    candidates: list[Mapping[str, Any]] = [reply]
-    outer = reply.get("response")
-    if isinstance(outer, Mapping):
-        candidates.append(outer)
-        inner = outer.get("response")
-        if isinstance(inner, Mapping):
-            candidates.append(inner)
-    for container in candidates:
-        acct = container.get("account")
-        if isinstance(acct, Mapping):
-            email = acct.get("email")
-            if isinstance(email, str) and email.strip():
-                return email.strip()
-    return None
 
 
 def validate_protected_readback(
@@ -1662,27 +1641,18 @@ class Host:
             process: channels.Process | None = None
             try:
                 if self.launch_builder is not None:
-                    builder_kwargs: dict[str, Any] = {
-                        "native_uuid": sid,
-                        "cwd": cwd,
-                        "model": bare_model,
-                        "effort": effort,
-                        "system_prompt": system_prompt,
-                        "resume": False,
-                        "generation": 1,
-                    }
-                    try:
-                        sig = inspect.signature(self.launch_builder)
-                        has_var_kw = any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                        )
-                        if has_var_kw or "sealed_writer" in sig.parameters:
-                            builder_kwargs["sealed_writer"] = sealed_writer
-                        if has_var_kw or "output_tokens" in sig.parameters:
-                            builder_kwargs["output_tokens"] = output_tokens
-                    except (TypeError, ValueError):
-                        pass
-                    spec = self.launch_builder(session_dir, **builder_kwargs)
+                    spec = self.launch_builder(
+                        session_dir,
+                        native_uuid=sid,
+                        cwd=cwd,
+                        model=bare_model,
+                        effort=effort,
+                        system_prompt=system_prompt,
+                        resume=False,
+                        generation=1,
+                        sealed_writer=sealed_writer,
+                        output_tokens=output_tokens,
+                    )
                     if not (session_dir / "prompt.md").is_file():
                         launch_mod._write_private(session_dir / "prompt.md", system_prompt.encode("utf-8"))
                     if not (session_dir / "settings.json").is_file():
@@ -1869,7 +1839,6 @@ class Host:
             execution_id=execution_id,
             witness_dict=witness_dict,
             one_shot_user=one_shot_user,
-            account=account,
             launch_reply=launch_reply,
         )
 
@@ -1880,15 +1849,12 @@ class Host:
         execution_id: str,
         witness_dict: dict[str, Any],
         one_shot_user: str,
-        account: Mapping[str, Any] | None,
         launch_reply: dict[str, Any],
     ) -> dict[str, Any]:
         """Await one sealed one-shot Claude writer turn outside launch_lock; stop generation cleanly in finally."""
-        import oc_backend
-
         try:
             try:
-                await self._initialize_session(session, is_new_start=True, raise_on_error=True)
+                admitted_login = await self._initialize_session(session, is_new_start=True, raise_on_error=True)
             except SendBusy as err:
                 extra = dict(error_extra(err))
                 extra.setdefault("execution_id", execution_id)
@@ -1935,9 +1901,9 @@ class Host:
             if stop_res.get("status") in ("orphans_ended", "already_absent"):
                 await session.drained_event.wait()
 
-        is_error = bool(frame_res.get("is_error"))
-        text = frame_res.get("text") if isinstance(frame_res.get("text"), str) else ""
-        subtype = frame_res.get("subtype")
+        is_error = frame_res["is_error"]
+        text = frame_res["text"]
+        subtype = frame_res["subtype"]
         if is_error:
             raise SendBusy(
                 "claude_writer_error",
@@ -1951,34 +1917,16 @@ class Host:
                 extra={"execution_id": execution_id, "generation": 1, "subtype": subtype},
             )
 
-        confirmed_model: str | None = getattr(session, "confirmed_canonical_model", None)
-        if confirmed_model is None:
-            mu = frame_res.get("model_usage")
-            if isinstance(mu, Mapping) and len(mu) == 1:
-                raw_m = next(iter(mu.keys()))
-                if isinstance(raw_m, str) and raw_m.strip():
-                    try:
-                        confirmed_model = oc_backend.canonical_model_id("claude", raw_m.strip())
-                    except oc_backend.SeatError:
-                        confirmed_model = None
-
-        account_label: str | None = None
-        if isinstance(account, Mapping):
-            raw_acct = account.get("label") or account.get("identity")
-            if isinstance(raw_acct, str) and raw_acct.strip():
-                account_label = raw_acct.strip()
-        if account_label is None:
-            account_label = _extract_initialize_account_email(getattr(session, "initialize_reply", None))
-
+        confirmed_model = session.confirmed_canonical_model
         reply = dict(launch_reply)
-        reply["model"] = getattr(session, "confirmed_canonical_model", None)
-        reply["route_supported"] = bool(getattr(session, "route_supported", False))
+        reply["model"] = confirmed_model
+        reply["route_supported"] = bool(session.route_supported)
         reply["writer_result"] = {
             "text": text,
             "model": confirmed_model,
-            "account": account_label,
-            "duration_ms": frame_res.get("duration_ms"),
-            "usage": frame_res.get("usage"),
+            "account": admitted_login,
+            "duration_ms": frame_res["duration_ms"],
+            "usage": frame_res["usage"],
             "is_error": False,
             "subtype": subtype,
         }
@@ -2309,7 +2257,7 @@ class Host:
         *,
         is_new_start: bool = False,
         raise_on_error: bool = False,
-    ) -> None:
+    ) -> str | None:
         from engine import identity as engine_identity, state as engine_state
         from engine.room import _SnapshotTx
 
@@ -2318,12 +2266,13 @@ class Host:
         except Exception:
             if raise_on_error:
                 raise
-            return
+            return None
         if not isinstance(reply, Mapping) or reply.get("status") != "success":
             if raise_on_error:
                 raise SendBusy("initialize_failed", f"Claude initialize control failed: {reply!r}")
-            return
+            return None
         session.initialize_reply = dict(reply)
+        admitted_login: str | None = None
 
         if self.engine_store is not None:
             exts = engine_identity.load_extension_fillers()
@@ -2349,6 +2298,7 @@ class Host:
                                 expected_scope=expected_scope,
                                 reply=init_body,
                             )
+                        admitted_login = expected_identity
                 except Exception:
                     session.ready = False
                     session.closing = True
@@ -2372,7 +2322,7 @@ class Host:
                             )
                     if raise_on_error:
                         raise
-                    return
+                    return None
 
         if raise_on_error:
             settings_reply = await session.run_control("get_settings", {})
@@ -2382,6 +2332,7 @@ class Host:
         else:
             await session.verify_initial_settings()
         session.ready = True
+        return admitted_login
 
     # @beacon[
     #   id=opc@Host.resume,
