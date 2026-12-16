@@ -17,6 +17,7 @@ import pytest
 import oc_ring
 from engine.msg.store import Mail
 from engine.msg.worker import pass_one
+from engine.operations import schema as operations_schema
 from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import StateRefused
@@ -48,6 +49,7 @@ def _open_store(tmp_path: Path) -> Store:
     state_schema.ensure(store)
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
+    operations_schema.ensure(store)
     return store
 
 

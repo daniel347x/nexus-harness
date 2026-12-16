@@ -14,6 +14,7 @@ import oc_engine
 import seat_roles
 from engine import identity
 from engine.msg.worker import pass_one
+from engine.operations import schema as operations_schema
 from engine.purge import schema as purge_schema
 from engine.room import Room
 from engine.state import (
@@ -44,6 +45,7 @@ def _open_store(tmp_path: Path, *, with_supervision: bool = True) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
     purge_schema.ensure(store)
+    operations_schema.ensure(store)
     if with_supervision:
         ensure_supervision(store)
     return store

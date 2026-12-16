@@ -254,16 +254,18 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
     assert not ({"piece", "config_path", "extensions"} & rw_params)
 
     # Production config/field_ownership.toml registers F6 (desk: X8/X14/X18), F2 (purge: X6/X12),
-    # F5 (supervision: X1/X2/X3/X5/X6/X13/X19/X20), F1 (login: X1/X3/X4/X13/X15), and F4 (app: X14).
+    # F5 (supervision: X1/X2/X3/X5/X6/X13/X19/X20), F1 (login: X1/X3/X4/X13/X15), F4 (app: X14),
+    # and F8 (operations: X1/X5/X7/X21).
     prod_exts = load_extension_fillers()
     assert isinstance(prod_exts, CoreExtensions)
-    assert prod_exts.pieces == frozenset({"F1", "F2", "F4", "F5", "F6"})
-    assert {p for p, _ in prod_exts.hooks_for("X1")} == {"F1", "F5"}
+    assert prod_exts.pieces == frozenset({"F1", "F2", "F4", "F5", "F6", "F8"})
+    assert {p for p, _ in prod_exts.hooks_for("X1")} == {"F1", "F5", "F8"}
     assert {p for p, _ in prod_exts.hooks_for("X2")} == {"F5"}
     assert {p for p, _ in prod_exts.hooks_for("X3")} == {"F1", "F5"}
     assert {p for p, _ in prod_exts.hooks_for("X4")} == {"F1"}
-    assert {p for p, _ in prod_exts.hooks_for("X5")} == {"F5"}
+    assert {p for p, _ in prod_exts.hooks_for("X5")} == {"F5", "F8"}
     assert {p for p, _ in prod_exts.hooks_for("X6")} == {"F2", "F5"}
+    assert {p for p, _ in prod_exts.hooks_for("X7")} == {"F8"}
     assert {p for p, _ in prod_exts.hooks_for("X8")} == {"F6"}
     assert {p for p, _ in prod_exts.hooks_for("X12")} == {"F2"}
     assert {p for p, _ in prod_exts.hooks_for("X13")} == {"F1", "F5"}
@@ -272,10 +274,11 @@ def test_load_extension_fillers_builds_bound_registry_and_rejects_broken_declare
     assert {p for p, _ in prod_exts.hooks_for("X18")} == {"F6"}
     assert {p for p, _ in prod_exts.hooks_for("X19")} == {"F5"}
     assert {p for p, _ in prod_exts.hooks_for("X20")} == {"F5"}
-    assert prod_exts.hooks_for("X7") == ()
-    assert seal_write_modules() == ("purge", "state", "supervision")
+    assert {p for p, _ in prod_exts.hooks_for("X21")} == {"F8"}
+    assert seal_write_modules() == ("operations", "purge", "state", "supervision")
     assert callable(require_executable_filler("F1", "X1"))
     assert callable(require_executable_filler("F4", "X14"))
+    assert callable(require_executable_filler("F8", "X7"))
     with pytest.raises(StateRefused) as exc_info:
         require_executable_filler("F3", "X7")
     assert exc_info.value.code == "required_piece_missing:F3"

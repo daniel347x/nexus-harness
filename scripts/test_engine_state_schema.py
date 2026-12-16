@@ -418,7 +418,7 @@ def test_only_state_writes_the_three_tables():
         assert other_modules == [
             "engine", "seats", "desk", "alloc", "mark", "prog", "relay", "warm",
             "optimizer", "purge", "supervision", "operations", "dev_roots", "snapshots",
-            "login", "app", "refusals",
+            "login", "app", "refusals", "neon_gate",
         ]
         refused_writes = (
             "INSERT INTO programs(id) VALUES ('[ap:P99999]')",
