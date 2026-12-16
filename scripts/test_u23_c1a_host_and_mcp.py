@@ -151,9 +151,9 @@ def test_native_start_authority_is_checked_inside_sessions_start(
     async def scenario():
         with pytest.raises(StateRefused) as refused:
             if engine == "claude":
-                await host.dispatch(operation, params)
+                await host.dispatch({"method": operation, "params": params})
             else:
-                await host.dispatch("antigravity", {"operation": operation, **params})
+                await host.dispatch({"method": "antigravity", "params": {"operation": operation, **params}})
         assert refused.value.code == failure
 
     try:

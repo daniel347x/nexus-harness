@@ -273,7 +273,7 @@ def test_reader_failure_does_not_record_drain_or_release_x12(tmp_path, monkeypat
             eng, tmp_path, pid=proof["pid"], pid_start=proof["pid_start"],
             boot_id=proof["boot_id"], spool=str(directory / "stdout.bin"), read_offset=0,
         )
-        with eng.write(("state", "purge")) as tx:
+        with eng.write(("purge", "state")) as tx:
             on_purge_fence(
                 tx, phase="start", session=execution_id, engine="claude",
                 source="cc-private-source", generation=1,
@@ -328,7 +328,7 @@ def test_nonresident_resume_projects_spool_before_recording_drain(tmp_path, monk
         eng, tmp_path, pid=123, pid_start=1, boot_id=h.own_witness["boot_id"],
         spool=str(spool), read_offset=0, run_dir=str(_birth_snapshot(tmp_path)),
     )
-    with eng.write(("state", "purge")) as tx:
+    with eng.write(("purge", "state")) as tx:
         on_purge_fence(
             tx, phase="start", session=execution_id, engine="claude",
             source="cc-private-source", generation=1,
