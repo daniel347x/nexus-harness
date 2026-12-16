@@ -21,9 +21,53 @@ for _p in (str(PANE_DIR), str(SCRIPTS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import app_metadata  # noqa: E402
 import chatgpt_accounts as ca  # noqa: E402
 import oc_usage  # noqa: E402
 import server  # noqa: E402
+
+
+class AppMetadataRolesTests(unittest.TestCase):
+    _STANDING_FIXTURE = (
+        '[role.allocator]\n'
+        'title = "Allocator"\ndock = "[ap:5HJ140]"\ntemplate = "[ap:S9M5VD]"\n'
+        'ladder = "allocator_agent"\nrow = "MGR_TOOL.allocator"\ntarget = "role:allocator"\ngrace = 300\n'
+        '[role.inbox]\n'
+        'title = "Inbox"\ndock = "5d596123"\ntemplate = "[ap:MUYUJ9]"\n'
+        'ladder = "inbox_agent"\nrow = "MGR_TOOL.inbox"\ntarget = "role:inbox"\ngrace = 300\n'
+    )
+
+    def _copy_config(self, dest: Path, *, omit: str | None = None) -> None:
+        for name in ("models.json", "allocator-providers.json", "seat_roles.toml",
+                     "actors.toml", "workflowy_pointers.toml", "native_surface.toml"):
+            if name != omit:
+                (dest / name).write_bytes((app_metadata.REPO / "config" / name).read_bytes())
+        (dest / "standing_roles.toml").write_text(self._STANDING_FIXTURE, encoding="utf-8")
+
+    def test_build_metadata_projects_roles_from_seat_roles_and_actors_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            self._copy_config(cfg)
+            payload = app_metadata.build_metadata(config_dir=cfg, commit="a" * 40)
+        roles = payload["stamp_rows"]["roles"]
+        self.assertTrue(all(set(row) == {"seat_role_id", "display_label"} for row in roles))
+        by_id = {row["seat_role_id"]: row["display_label"] for row in roles}
+        self.assertEqual(by_id["manager"], "Manager")
+        self.assertEqual(by_id["conductor"], "Conductor")
+        self.assertEqual(by_id["worker"], "Worker")
+        self.assertEqual(by_id["dan"], "Dan")
+        self.assertEqual(by_id["desk"], "Desk")
+        self.assertIn("helper", by_id)
+        self.assertIsNone(by_id["helper"])
+
+        for missing in ("seat_roles.toml", "actors.toml"):
+            with self.subTest(missing=missing):
+                with tempfile.TemporaryDirectory() as td:
+                    cfg = Path(td)
+                    self._copy_config(cfg, omit=missing)
+                    with self.assertRaises(app_metadata.MetadataUnavailableError) as caught:
+                        app_metadata.build_metadata(config_dir=cfg, commit="a" * 40)
+                    self.assertEqual(Path(caught.exception.source).name, missing)
 
 
 class ChatGptUsageSeamTests(unittest.TestCase):
