@@ -40,7 +40,7 @@ def _ensure_store() -> None:
     from engine.state import schema as state_schema
     from engine.store import Store
 
-    with Store.open(_engine_path()) as store:
+    with Store.open(_engine_path(), create=True) as store:
         state_schema.ensure(store)
         purge_schema.ensure(store)
         mark_schema.ensure(store)
@@ -49,7 +49,7 @@ def _ensure_store() -> None:
 def _write(sql: str, args: tuple = ()) -> None:
     from engine.store import Store
 
-    with Store.open(_engine_path()) as store:
+    with Store.open(_engine_path(), create=True) as store:
         with store.write("state") as tx:
             tx.execute(sql, args)
 
