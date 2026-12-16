@@ -456,7 +456,7 @@ def login_evidence(
     """Return strictly separated live active selection, Codex distinctness, and R11 proxy_exchanges evidence.
 
     Propagates RegistryError loudly when chatgpt-accounts.json is absent or malformed.
-    Never reads chatgpt_login_observations, never classifies by age thresholds, and never decodes secrets.
+    Reads R11 proxy_exchanges directly via Room without age thresholds or secret decoding.
     """
     del now  # zero age-threshold classification; retained only for pinned caller signature compatibility
     registry = load_registry(path)

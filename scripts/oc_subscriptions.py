@@ -1667,7 +1667,7 @@ def _chatgpt_account_id(ctx: Context, credential_id: Any) -> str | None:
 #   id=oc-subscriptions@_switch_chatgpt,
 #   slice_labels=opc-provider-billing,
 #   kind=ast,
-#   comment=ChatGPT switch adapter delegating strictly to rebuilt R18 oc_chatgpt_accounts.use_account (zero chatgpt_readiness, zero verification turn, propagating switched/unchanged/conflict/not_known/failed verbatim).,
+#   comment=ChatGPT switch adapter delegating strictly to rebuilt R18 oc_chatgpt_accounts.use_account (zero verification turn, propagating switched/unchanged/conflict/not_known/failed verbatim).,
 # ]
 def _switch_chatgpt(
     item: Account,
@@ -1717,7 +1717,7 @@ SWITCHES: dict[str, Callable] = {"claude": _switch_claude, "chatgpt": _switch_ch
 #   id=oc-subscriptions@switch_account,
 #   slice_labels=opc-basic,opc-claude-seats,opc-provider-billing,
 #   kind=ast,
-#   comment=Route explicit account switches across providers: Claude via Room.login_selection + oc_claude_accounts.use, ChatGPT via R18 oc_chatgpt_accounts.use_account, and Neon manual `agy acp --login` instructions only (zero declare_neon or mode='record').,
+#   comment=Route explicit account switches across providers: Claude via Room.login_selection + oc_claude_accounts.use, ChatGPT via R18 oc_chatgpt_accounts.use_account, and Neon manual `agy acp --login` instructions only (zero declaration writes).,
 # ]
 def switch_account(
     ref: str,
@@ -1948,7 +1948,7 @@ def _compact_snapshot(result: dict, *, include_all: bool = False) -> dict:
 #   id=oc-subscriptions@snapshot_command,
 #   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Print read-only concise subscription snapshot JSON with zero --refresh-only or pace projections; propagates malformed registry errors loudly and exits non-zero when no selected account reading is ok.,
+#   comment=Print read-only concise subscription snapshot JSON with zero read-time renewals or pace projections; propagates malformed registry errors loudly and exits non-zero when no selected account reading is ok.,
 # ]
 def _snapshot_command(args: argparse.Namespace) -> int:
     try:
@@ -2213,7 +2213,7 @@ def _check_command(as_json: bool, *, path: str | Path | None = None, ctx: Contex
 #   id=oc-subscriptions@main,
 #   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=CLI entry point for oc.sh subscriptions list|check|snapshot|use|enroll: read-only display verbs with zero --refresh-only or compat discovery, R16 directory-locked enroll, and explicit built-owner switch dispatch.,
+#   comment=CLI entry point for oc.sh subscriptions list|check|snapshot|use|enroll: read-only display verbs with zero read-time renewals or compat discovery, R16 directory-locked enroll, and explicit built-owner switch dispatch.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="oc.sh subscriptions", description=__doc__.splitlines()[0])
