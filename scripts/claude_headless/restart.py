@@ -56,6 +56,68 @@ _read_process = _process_state.read_process
 REFUSED_EXIT = 3
 ERROR_EXIT = 1
 OPERATIONS_LIMIT = 10
+_FALLBACK_POWERSHELL = "/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe"
+
+
+def _resolve_powershell() -> str:
+    found = shutil.which("powershell.exe")
+    if found:
+        return found
+    if Path(_FALLBACK_POWERSHELL).is_file():
+        return _FALLBACK_POWERSHELL
+    return "powershell.exe"
+
+
+def _popup_powershell_argv(title: str, text: str) -> list[str]:
+    """Build non-blocking powershell.exe argv for a Win32 system-modal topmost MessageBox (161-a)."""
+    t = str(text).replace("\x00", "").replace("'", "''")[:1500]
+    ttl = str(title).replace("\x00", "").replace("'", "''")[:200]
+    ps = f"[void](New-Object -ComObject WScript.Shell).Popup('{t}', 0, '{ttl}', 0x1000 + 0x40)"
+    return [_resolve_powershell(), "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps]
+
+
+# @beacon[
+#   id=opc@claude_show_restart_popup,
+#   slice_labels=opc-basic,opc-claude-restart,
+#   kind=ast,
+#   comment=Fire-and-forget topmost Windows pop-up via powershell.exe WScript.Shell.Popup (system-modal 0x1000+0x40, never blocking) on terminal Claude host restart outcomes; strictly no-op under OC_TEST_ISOLATION=1 or pytest and swallows missing-binary OSError.,
+# ]
+def show_restart_popup(
+    title: str,
+    text: str,
+    *,
+    env: Mapping[str, Any] | None = None,
+    popen: Callable[..., Any] | None = None,
+) -> bool:
+    """Show one non-blocking topmost Windows pop-up from WSL; strict no-op under test isolation."""
+    eff_env = os.environ if env is None else env
+    if eff_env.get("OC_TEST_ISOLATION") == "1" or "PYTEST_CURRENT_TEST" in eff_env:
+        return False
+    spawn = subprocess.Popen if popen is None else popen
+    try:
+        spawn(
+            _popup_powershell_argv(title, text),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
+def _notify_terminal_outcome(
+    title: str,
+    text: str,
+    *,
+    notifier: Callable[[str, str], Any] | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> None:
+    if notifier is not None:
+        notifier(title, text)
+    else:
+        show_restart_popup(title, text, env=env)
 
 
 class RestartRefused(RuntimeError):
@@ -975,9 +1037,14 @@ def validate_warm_options(parser: argparse.ArgumentParser, args: argparse.Namesp
 #   id=opc@claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Synchronous CLI entry for warm restart, --account LABEL [--expected-active LABEL], --compact-store [--warm] [--host-already-stopped], --status ID, and --operations over restart_record.py; zero recovery/detached-worker/settlement paths.,
+#   comment=Synchronous CLI entry for warm restart, --account LABEL [--expected-active LABEL], --compact-store [--warm] [--host-already-stopped], --status ID, and --operations over restart_record.py; fires one non-blocking topmost Windows pop-up on terminal restart outcomes (never on --status/--operations) with zero detached workers or settlement loops.,
 # ]
-def main(argv: Sequence[str] | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    notifier: Callable[[str, str], Any] | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     validate_warm_options(parser, args)
@@ -1023,21 +1090,50 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"REFUSED ({exc.code}): {exc}", file=sys.stderr)
         if exc.report is not None:
             print(json.dumps(exc.report, ensure_ascii=False))
+        pre_stop = exc.report is None or exc.code in (
+            "restart_in_progress",
+            "transition_in_progress",
+            "host_lock_held",
+        )
+        title = "Claude host restart: NOT RUN" if pre_stop else "Claude host restart: FAILED"
+        body = (
+            restart_record.warm_outcome_text(exc.report)
+            if exc.report is not None
+            else f"NOT RUN ({exc.code}): {exc}"
+        )
+        _notify_terminal_outcome(title, body, notifier=notifier, env=env)
         return REFUSED_EXIT
     except RestartError as exc:
         print(f"ERROR ({exc.code}): {exc}", file=sys.stderr)
         if exc.report is not None:
             print(json.dumps(exc.report, ensure_ascii=False))
+        timed_out = "timeout" in str(exc.code).lower() or isinstance(
+            exc.__cause__, (TimeoutError, subprocess.TimeoutExpired)
+        )
+        title = "Claude host restart: TIMED OUT" if timed_out else "Claude host restart: FAILED"
+        body = (
+            restart_record.warm_outcome_text(exc.report)
+            if exc.report is not None
+            else f"FAILED ({exc.code}): {exc}"
+        )
+        _notify_terminal_outcome(title, body, notifier=notifier, env=env)
         return ERROR_EXIT
     except KeyboardInterrupt:
         return 130
     except Exception as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        timed_out = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
+        title = "Claude host restart: TIMED OUT" if timed_out else "Claude host restart: FAILED"
+        _notify_terminal_outcome(title, f"{type(exc).__name__}: {exc}", notifier=notifier, env=env)
         return ERROR_EXIT
 
-    print(restart_record.warm_outcome_text(report), file=sys.stderr)
+    summary = restart_record.warm_outcome_text(report)
+    print(summary, file=sys.stderr)
     print(json.dumps(report, ensure_ascii=False))
-    return 0 if report.get("phase") == "completed" else ERROR_EXIT
+    completed = report.get("phase") == "completed"
+    title = "Claude host restart: DONE" if completed else "Claude host restart: FAILED"
+    _notify_terminal_outcome(title, summary, notifier=notifier, env=env)
+    return 0 if completed else ERROR_EXIT
 
 
 if __name__ == "__main__":

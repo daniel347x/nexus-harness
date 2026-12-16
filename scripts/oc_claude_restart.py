@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import contextlib
 import json
 from pathlib import Path
@@ -137,7 +137,7 @@ def close_covered(
 #   id=opc@oc_claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,opc-runtime-compat,
 #   kind=ast,
-#   comment=Synchronous restart CLI: --close-covered reports closed/kept/failed from real Room and cmd_close and exits nonzero on any failed close; all other verbs delegate to the existing restart owner with no new worker or wait loop.,
+#   comment=Synchronous restart CLI: --close-covered reports closed/kept/failed from real Room and cmd_close with zero pop-up and exits nonzero on any failed close; all other verbs delegate to the single restart owner (which fires one non-blocking terminal topmost Windows pop-up on restart outcomes) with no new worker or wait loop.,
 # ]
 def main(
     argv: Sequence[str] | None = None,
@@ -146,6 +146,7 @@ def main(
     room: Room | None = None,
     host: Any = None,
     env: Mapping[str, Any] | None = None,
+    notifier: Callable[[str, str], Any] | None = None,
 ) -> int:
     """Run close-covered with a nonzero exit on failed closes, or delegate to the synchronous restart CLI."""
     argv_list = list(sys.argv[1:] if argv is None else argv)
@@ -177,7 +178,12 @@ def main(
         except Exception as exc:
             print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
             return restart.ERROR_EXIT
-    return restart.main(argv_list)
+    delegate_kw: dict[str, Any] = {}
+    if notifier is not None:
+        delegate_kw["notifier"] = notifier
+    if env is not None:
+        delegate_kw["env"] = env
+    return restart.main(argv_list, **delegate_kw)
 
 
 if __name__ == "__main__":

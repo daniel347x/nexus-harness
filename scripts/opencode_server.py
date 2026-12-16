@@ -60,7 +60,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import fcntl
 import json
 import math
@@ -949,37 +949,222 @@ def restart_proxy(cfg: dict) -> None:
         raise RuntimeError(f'payload proxy reload failed (systemctl reload {PROXY_UNIT}, exit {r.returncode})')
 
 
+_NON_RESTART_MODES = frozenset({
+    '--check', '--activate', '--after-stop', '--cancel-request',
+    '--recover-run', '--request-status', '--drain-ready',
+    '--install-restart-unit', '-h', '--help',
+})
+_FALLBACK_POWERSHELL = '/mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0/powershell.exe'
+
+
+def _resolve_powershell() -> str:
+    found = shutil.which('powershell.exe')
+    if found:
+        return found
+    if Path(_FALLBACK_POWERSHELL).is_file():
+        return _FALLBACK_POWERSHELL
+    return 'powershell.exe'
+
+
+def _popup_powershell_argv(title: str, text: str) -> list[str]:
+    """Build non-blocking powershell.exe argv for a Win32 system-modal topmost MessageBox (161-a)."""
+    t = str(text).replace('\x00', '').replace("'", "''")[:1500]
+    ttl = str(title).replace('\x00', '').replace("'", "''")[:200]
+    ps = f"[void](New-Object -ComObject WScript.Shell).Popup('{t}', 0, '{ttl}', 0x1000 + 0x40)"
+    return [_resolve_powershell(), '-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps]
+
+
+# @beacon[
+#   id=oc-server@show_restart_popup,
+#   slice_labels=opc-basic,opc-opencode-sessions,
+#   kind=ast,
+#   comment=Fire-and-forget topmost Windows pop-up via powershell.exe WScript.Shell.Popup (system-modal 0x1000+0x40, never blocking) at terminal restart outcomes; strictly no-op under OC_TEST_ISOLATION=1 or pytest and swallows missing-binary OSError.,
+# ]
+def show_restart_popup(
+    title: str,
+    text: str,
+    *,
+    env: Mapping[str, Any] | None = None,
+    popen: Callable[..., Any] | None = None,
+) -> bool:
+    """Show one non-blocking topmost Windows pop-up from WSL; strict no-op under test isolation."""
+    eff_env = os.environ if env is None else env
+    if eff_env.get('OC_TEST_ISOLATION') == '1' or 'PYTEST_CURRENT_TEST' in eff_env:
+        return False
+    spawn = subprocess.Popen if popen is None else popen
+    try:
+        spawn(
+            _popup_powershell_argv(title, text),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except OSError:
+        return False
+
+
+def _format_opencode_restart_popup(
+    outcome: str,
+    *,
+    detail: str = '',
+    run_id: str | None = None,
+    request_ids: Sequence[str] | None = None,
+) -> tuple[str, str]:
+    """Format concise terminal restart pop-up (title, body) from the owner's recorded outcome."""
+    meta_parts: list[str] = []
+    if run_id:
+        meta_parts.append(f'Run: {run_id}')
+    if request_ids:
+        meta_parts.append('Requests: ' + ', '.join(str(r) for r in request_ids))
+    meta = ('\n' + ' · '.join(meta_parts)) if meta_parts else ''
+    extra = ('\n\n' + detail.strip()) if detail and detail.strip() else ''
+
+    if outcome == 'degraded':
+        return (
+            'OpenCode restart: DONE, NO WORKFLOWY',
+            'OpenCode restarted and its agents can be reached, but Workflowy MCP is not connected '
+            f'(its daemon was unreachable). Start the daemon, then restart again.{meta}{extra}',
+        )
+    if outcome in ('ok', 'completed'):
+        return (
+            'OpenCode restart: DONE',
+            f'OpenCode restarted and is ready.{meta}{extra}',
+        )
+    if outcome == 'not_run':
+        return (
+            'OpenCode restart: NOT RUN',
+            f'OpenCode restart did not run.{meta}{extra}',
+        )
+    if outcome == 'timed_out':
+        return (
+            'OpenCode restart: TIMED OUT',
+            f'OpenCode restart timed out.{meta}{extra}',
+        )
+    if outcome == 'not known':
+        return (
+            'OpenCode restart: FAILED',
+            f'OpenCode restart outcome is not known (error after restart started).{meta}{extra}',
+        )
+    return (
+        'OpenCode restart: FAILED',
+        f'OpenCode restart failed.{meta}{extra}',
+    )
+
+
+def _notify_opencode_restart(
+    outcome: str,
+    *,
+    detail: str = '',
+    run_id: str | None = None,
+    request_ids: Sequence[str] | None = None,
+    notifier: Callable[[str, str], Any] | None = None,
+    env: Mapping[str, Any] | None = None,
+) -> None:
+    title, body = _format_opencode_restart_popup(
+        outcome,
+        detail=detail,
+        run_id=run_id,
+        request_ids=request_ids,
+    )
+    if notifier is not None:
+        notifier(title, body)
+    else:
+        show_restart_popup(title, body, env=env)
+
+
+def _is_direct_restart_argv(raw: Sequence[str]) -> bool:
+    for token in raw:
+        flag = token.split('=', 1)[0]
+        if flag in _NON_RESTART_MODES:
+            return False
+    return True
+
+
+def _has_rotatable_opencode_log(data_dir: Path | None = None) -> bool:
+    """Return True iff ~/.local/share/opencode/log/opencode.log is a non-empty regular file (never checks mtime)."""
+    log_path = (HOME / '.local/share/opencode' if data_dir is None else Path(data_dir)) / 'log' / 'opencode.log'
+    if log_path.is_symlink() or not log_path.is_file():
+        return False
+    try:
+        return log_path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+# @beacon[
+#   id=oc-server@rotate_stopped_opencode_log,
+#   slice_labels=opc-opencode-sessions,opc-stores,
+#   kind=ast,
+#   comment=Design §3.9.7 offline log rotation called ONLY while OpenCode is stopped: atomically replaces ~/.local/share/opencode/log/opencode.log -> opencode.log.1 keeping 1 prior log, no-op if absent/symlink/empty, never by st_mtime.,
+# ]
+def rotate_stopped_opencode_log(data_dir: Path | None = None) -> dict[str, Any]:
+    """Rotate opencode.log -> opencode.log.1 while OpenCode is stopped (1 prior log kept; never checks mtime)."""
+    base = HOME / '.local/share/opencode' if data_dir is None else Path(data_dir)
+    log_dir = base / 'log'
+    current_log = log_dir / 'opencode.log'
+    prior_log = log_dir / 'opencode.log.1'
+    if current_log.is_symlink() or not current_log.is_file():
+        return {'rotated': False, 'reason': 'absent', 'bytes': 0, 'prior_path': str(prior_log)}
+    before = current_log.stat().st_size
+    if before == 0:
+        return {'rotated': False, 'reason': 'empty', 'bytes': 0, 'prior_path': str(prior_log)}
+    os.replace(current_log, prior_log)
+    print(
+        f'OpenCode offline log rotation: {current_log.name} → {prior_log.name} ({before:,} bytes; 1 prior log kept).',
+        flush=True,
+    )
+    return {'rotated': True, 'reason': 'rotated', 'bytes': before, 'prior_path': str(prior_log)}
+
+
 # @beacon[
 #   id=oc-server@maintain_stopped_store,
 #   slice_labels=opc-opencode-sessions,opc-stores,
 #   kind=ast,
-#   comment=At the restart owner's already stopped interval, remove the old snapshot store when snapshots are disabled and run only a requested offline VACUUM. No session row is deleted and no new scheduler or progress registry is introduced. The Manager requests the first compaction after the Keep trim and later ones only for file_divergent.,
+#   comment=At the restart owner's already stopped interval, remove the old snapshot store when snapshots are disabled, rotate ~/.local/share/opencode/log/opencode.log -> opencode.log.1 offline (1 prior log kept, never by st_mtime), and run only a requested offline VACUUM. No session row is deleted and no new scheduler or progress registry is introduced.,
 # ]
-def maintain_stopped_store(cfg: dict, *, compact_store: bool = False) -> None:
-    """The restart owner calls this only after its exact service stop, never on activation or a config-only check."""
+def maintain_stopped_store(cfg: dict, *, compact_store: bool = False) -> dict[str, Any]:
+    """The restart owner calls this only after its exact service stop (or when already stopped), never while running."""
     data = HOME / '.local/share/opencode'
     snapshots = data / 'snapshot'
+    snapshots_removed = False
     if cfg.get('snapshots') is False and snapshots.exists():
         started = time.monotonic()
         shutil.rmtree(snapshots)
+        snapshots_removed = True
         print(f'OpenCode snapshot store removed while stopped ({time.monotonic() - started:.2f} s).', flush=True)
+    log_result = rotate_stopped_opencode_log(data)
     database = data / 'opencode.db'
+    compacted = False
+    db_before: int | None = None
+    db_after: int | None = None
     if compact_store and database.is_file():
         before, started = database.stat().st_size, time.monotonic()
+        db_before = before
         connection = sqlite3.connect(database)
         try:
             connection.execute('VACUUM')
         finally:
             connection.close()
-        print(f'OpenCode offline VACUUM: {before:,} → {database.stat().st_size:,} bytes '
+        db_after = database.stat().st_size
+        compacted = True
+        print(f'OpenCode offline VACUUM: {before:,} → {db_after:,} bytes '
               f'({time.monotonic() - started:.2f} s); session rows unchanged.', flush=True)
+    return {
+        'snapshots_removed': snapshots_removed,
+        'log_rotation': log_result,
+        'compacted': compacted,
+        'db_bytes_before': db_before,
+        'db_bytes_after': db_after,
+    }
 
 
 # @beacon[
 #   id=oc-server@replace_service,
 #   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,opc-pty,opc-runtime-compat,
 #   kind=ast,
-#   comment=Replaces OpenCode via systemctl reload oc-payload-proxy.service, HTTP-only PTY handoff, verified pidfd stop, service settings, optional offline store maintenance, opencode service start/restart exit status, and ONE GET /api/info PID read (zero 60 s sleep poll).,
+#   comment=Replaces OpenCode via systemctl reload oc-payload-proxy.service, HTTP-only PTY handoff, verified pidfd stop, service settings, offline store maintenance (snapshot cleanup, opencode.log -> opencode.log.1 rotation, optional VACUUM strictly while stopped), opencode service start/restart exit status, and ONE GET /api/info PID read (zero 60 s sleep poll).,
 # ]
 def replace_service(old_pid: int | None, *, warm: bool, cfg: dict,
                     compact_store: bool = False) -> tuple[int, set[str] | None]:
@@ -995,12 +1180,16 @@ def replace_service(old_pid: int | None, *, warm: bool, cfg: dict,
         # The handoff is asked of the old server before its stop; its shells then outlive it in the process daemon.
         handoff, why = request_pty_handoff(old_pid)
         handed = running_shell_jobs() if handoff else set()
-    maintenance = compact_store or (cfg.get('snapshots') is False and (HOME / '.local/share/opencode/snapshot').exists())
+    maintenance = (
+        compact_store
+        or (cfg.get('snapshots') is False and (HOME / '.local/share/opencode/snapshot').exists())
+        or _has_rotatable_opencode_log()
+    )
     stopped = bool(old_pid) and (warm or handoff is not None or maintenance)
     if stopped:
         stop_service_warm(old_pid, label)
     ensure_service_settings()
-    if maintenance:
+    if maintenance and (not old_pid or stopped):
         try:
             maintain_stopped_store(cfg, compact_store=compact_store)
         except (OSError, sqlite3.Error) as error:
@@ -1321,7 +1510,7 @@ def _list_waiting_restart_requests(room: Room) -> list[dict[str, Any]]:
 #   id=oc-server@drain_ready_opencode_restarts,
 #   slice_labels=opc-basic,opc-opencode-sessions,opc-engine,
 #   kind=ast,
-#   comment=Serial oc-opencode-restart.service executor (--drain-ready): marks prior started runs 'not known', cancels closed or I-9 preflight-gone waiting requesters without guessing 'not known', claims the ready cohort in one short tx, invokes warm restart strictly outside SQLite, and records completed/refused/'not known'.,
+#   comment=Serial oc-opencode-restart.service executor (--drain-ready): marks prior started runs 'not known', cancels closed or I-9 preflight-gone waiting requesters without guessing 'not known', claims the ready cohort in one short tx, invokes warm restart strictly outside SQLite, records completed/refused/'not known', and fires one non-blocking topmost Windows pop-up on terminal outcome (never on noop).,
 # ]
 def drain_ready_opencode_restarts(
     *,
@@ -1333,6 +1522,7 @@ def drain_ready_opencode_restarts(
     boot_id_path: Path | str = BOOT_ID_PATH,
     proc_root: Path | None = None,
     restart_runner: Callable[[], Any] | None = None,
+    notifier: Callable[[str, str], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one serial oc-opencode-restart.service drain pass with all restart I/O outside SQLite."""
     eff_env = os.environ if env is None else env
@@ -1409,10 +1599,15 @@ def drain_ready_opencode_restarts(
 
         # 4. Strictly OUTSIDE any SQLite transaction, execute warm restart once.
         restart_started = False
+        service_outcome: str | None = None
 
         def _mark_started() -> None:
             nonlocal restart_started
             restart_started = True
+
+        def _record_outcome(value: str) -> None:
+            nonlocal service_outcome
+            service_outcome = value
 
         def _default_warm_runner() -> int:
             warm_args = argparse.Namespace(
@@ -1424,28 +1619,41 @@ def drain_ready_opencode_restarts(
                 port=None,
                 compact_store=False,
             )
-            return _run_service_operation(warm_args, on_restart_start=_mark_started)
+            return _run_service_operation(
+                warm_args,
+                on_restart_start=_mark_started,
+                on_outcome=_record_outcome,
+            )
 
         runner = _default_warm_runner if restart_runner is None else restart_runner
         outcome_state: str
         answer: dict[str, Any]
+        popup_outcome: str | None = None
         try:
             res = runner()
         except BlockingIOError:
             outcome_state = 'not known' if restart_started else 'refused'
+            popup_outcome = 'not known' if restart_started else 'not_run'
             answer = {
                 'request_ids': request_ids,
                 'exit_code': 1,
                 'error': 'another restart is running (lock held)',
             }
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            outcome_state = 'not known'
+            popup_outcome = 'timed_out'
+            answer = {'request_ids': request_ids, 'exit_code': 1, 'error': str(exc)}
         except RestartOutcomeUncertainError as exc:
             outcome_state = 'not known'
+            popup_outcome = 'not known'
             answer = {'request_ids': request_ids, 'exit_code': 1, 'error': str(exc)}
         except (OSError, urllib.error.URLError, subprocess.SubprocessError, OpenCodeError) as exc:
             outcome_state = 'not known'
+            popup_outcome = 'not known'
             answer = {'request_ids': request_ids, 'exit_code': 1, 'error': str(exc)}
         except (ValueError, RuntimeError) as exc:
             outcome_state = 'not known' if restart_started else 'refused'
+            popup_outcome = 'not known' if restart_started else 'failed'
             answer = {'request_ids': request_ids, 'exit_code': 1, 'error': str(exc)}
         else:
             if isinstance(res, Mapping):
@@ -1462,13 +1670,27 @@ def drain_ready_opencode_restarts(
                     answer['receipt'] = res['receipt']
                 if res.get('error') is not None:
                     answer['error'] = str(res['error'])
+                receipt_outcome = (
+                    res.get('outcome')
+                    or (res['receipt'].get('outcome') if isinstance(res.get('receipt'), Mapping) else None)
+                )
+                if outcome_state == 'completed':
+                    popup_outcome = 'degraded' if receipt_outcome == 'degraded' else 'ok'
+                elif receipt_outcome in ('not_run', 'timed_out'):
+                    popup_outcome = str(receipt_outcome)
+                elif outcome_state == 'not known':
+                    popup_outcome = 'not known'
+                else:
+                    popup_outcome = 'failed'
             else:
                 exit_code = 0 if res is None else int(res)
                 if exit_code == 0:
                     outcome_state = 'completed'
+                    popup_outcome = 'degraded' if service_outcome == 'degraded' else 'ok'
                     answer = {'request_ids': request_ids, 'exit_code': 0}
                 else:
                     outcome_state = 'refused'
+                    popup_outcome = 'failed'
                     answer = {
                         'request_ids': request_ids,
                         'exit_code': exit_code,
@@ -1481,6 +1703,14 @@ def drain_ready_opencode_restarts(
             state=outcome_state,
             answer=answer,
             now=now,
+        )
+        _notify_opencode_restart(
+            popup_outcome or outcome_state,
+            detail=str(answer.get('error') or ''),
+            run_id=inv_id,
+            request_ids=request_ids,
+            notifier=notifier,
+            env=eff_env,
         )
         return {
             'status': outcome_state,
@@ -1558,6 +1788,7 @@ def _run_service_operation(
     args: argparse.Namespace,
     *,
     on_restart_start: Callable[[], None] | None = None,
+    on_outcome: Callable[[str], None] | None = None,
 ) -> int:
     """Execute the existing --check, --activate, --warm, or default OpenCode restart path unchanged."""
     check_only, activate, warm = args.check, args.activate, args.warm
@@ -1664,6 +1895,8 @@ def _run_service_operation(
                   'the daemon on Windows, then restart OpenCode again.', flush=True)
             if want_json or receipt_file:
                 _receipt_mod().emit_receipt('degraded', receipt_file=receipt_file)
+            if on_outcome is not None:
+                on_outcome('degraded')
             return 0
         raise RuntimeError('OpenCode is up, but Workflowy MCP is NOT connected. Inspect /api/mcp; do not infer '
                            'daemon readiness from HTTP 200.')
@@ -1680,6 +1913,8 @@ def _run_service_operation(
     print('wsl bash -lc "opencode"')
     if want_json or receipt_file:
         _receipt_mod().emit_receipt('ok', receipt_file=receipt_file)
+    if on_outcome is not None:
+        on_outcome('ok')
     return 0
 
 
@@ -1687,9 +1922,13 @@ def _run_service_operation(
 #   id=auto-beacon@main-o7pk,
 #   slice_labels=opc-basic,opc-runtime-code,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Owns candidate probe, install, activate, warm, guarded OpenCode service replacement, and stop-gated restart request client (--after-stop, --cancel-request, --recover-run, --request-status, --drain-ready, --install-restart-unit) without active-list refusals, strand sweeps, or sleep/poll loops.,
+#   comment=Owns candidate probe, install, activate, warm, guarded OpenCode service replacement (with offline log rotation and terminal topmost Windows pop-up), and stop-gated restart request client (--after-stop, --cancel-request, --recover-run, --request-status, --drain-ready, --install-restart-unit) without active-list refusals, strand sweeps, or sleep/poll loops.,
 # ]
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    notifier: Callable[[str, str], Any] | None = None,
+) -> int:
     parser = argparse.ArgumentParser(prog='restart_oc_server.sh', description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = parser.add_mutually_exclusive_group()
@@ -1802,6 +2041,7 @@ def main(argv: list[str] | None = None) -> int:
         res = drain_ready_opencode_restarts(
             invocation_id=args.invocation_id,
             store_path=args.store_path,
+            notifier=notifier,
         )
         if args.json:
             print(json.dumps(res, sort_keys=True), flush=True)
@@ -1820,33 +2060,61 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Installed OpenCode restart units in {res['unit_dir']}: {', '.join(res['units'])}", flush=True)
         return 0
 
-    return _run_service_operation(args)
+    direct_outcome: str | None = None
+
+    def _record_direct_outcome(value: str) -> None:
+        nonlocal direct_outcome
+        direct_outcome = value
+
+    rc = _run_service_operation(args, on_outcome=_record_direct_outcome)
+    if not args.check and not args.activate and direct_outcome is not None:
+        _notify_opencode_restart(direct_outcome, notifier=notifier)
+    return rc
 
 
-def cli_main(argv: list[str] | None = None) -> int:
+def cli_main(
+    argv: list[str] | None = None,
+    *,
+    notifier: Callable[[str, str], Any] | None = None,
+) -> int:
     raw = sys.argv[1:] if argv is None else list(argv)
     want_json = '--json' in raw
     receipt_file = _extract_receipt_file(raw)
+    direct_restart = _is_direct_restart_argv(raw)
     try:
-        return main(argv)
+        return main(argv, notifier=notifier)
     except BlockingIOError:
         msg = 'another restart is running (lock held)'
         print(f'RESTART FAILED / NOT READY: {msg}', file=sys.stderr, flush=True)
         if want_json or receipt_file:
             rec = _receipt_mod()
             rec.emit_receipt('not_run', receipt_file=receipt_file, error=rec.make_error('operation_failed', msg))
+        if direct_restart:
+            _notify_opencode_restart('not_run', detail=msg, notifier=notifier)
+        return 1
+    except (TimeoutError, subprocess.TimeoutExpired) as e:
+        print(f'RESTART FAILED / NOT READY: {e}', file=sys.stderr, flush=True)
+        if want_json or receipt_file:
+            rec = _receipt_mod()
+            rec.emit_receipt('failed', receipt_file=receipt_file, error=rec.make_error(e))
+        if direct_restart:
+            _notify_opencode_restart('timed_out', detail=str(e), notifier=notifier)
         return 1
     except (StateRefused, IdentityRefused) as e:
         print(f'{e.code}: {e.message}', file=sys.stderr, flush=True)
         if receipt_file:
             rec = _receipt_mod()
             rec.emit_receipt('failed', receipt_file=receipt_file, error=rec.make_error(e))
+        if direct_restart:
+            _notify_opencode_restart('failed', detail=f'{e.code}: {e.message}', notifier=notifier)
         return 1
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, OpenCodeError) as e:
         print(f'RESTART FAILED / NOT READY: {e}', file=sys.stderr, flush=True)
         if want_json or receipt_file:
             rec = _receipt_mod()
             rec.emit_receipt('failed', receipt_file=receipt_file, error=rec.make_error(e))
+        if direct_restart:
+            _notify_opencode_restart('failed', detail=str(e), notifier=notifier)
         return 1
 
 

@@ -2467,6 +2467,16 @@ STREAM_EPOCHS_KEEP_CLOSED_KEY = "stream_epochs_keep_closed"
 STREAM_NATIVE_KEEP_CLOSED_KEY = "stream_native_keep_closed"
 
 
+def default_state_dir() -> Path:
+    """Canonical live state directory holding supervisor.json and stream-epochs/."""
+    return Path.home() / ".local" / "state" / "opencode-payload-proxy"
+
+
+def default_native_root() -> Path:
+    """Canonical live directory holding stream-native/<nativeEpoch>/ folders."""
+    return Path.home() / ".local" / "state" / "opencode-companion" / "stream-native"
+
+
 class RetentionConfigError(ValueError):
     """Fail-closed configuration refusal for §3.9.7 stream disk retention (zero code defaults, zero env overrides)."""
 

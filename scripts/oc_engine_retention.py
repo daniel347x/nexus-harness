@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Core engine store retention runner (`job:oc-engine-retention`, §5.6 / §3.10.5 / §3.14.6).
+"""Core engine and stream store retention runner (`job:oc-engine-retention`, §3.9.7 / §5.6 / §3.10.5 / §3.14.6).
 
-Orchestrates the three independent single-module retention steps without cross-module
+Orchestrates independent single-module retention steps without cross-module
 transactions or code defaults:
 1. ``message_bodies`` (``Store.write("state")``): pages ``Room.droppable_bodies``, invokes
    core ``engine.state.messages.drop_body`` for rows older than fail-closed
@@ -11,6 +11,14 @@ transactions or code defaults:
    over fail-closed ``proxy_exchange_retention_days`` in ``scripts/.oc_config.json``.
 3. ``refusals_events`` (``Store.write("refusals")``): loops ``refusals.store.prune_refusals``
    over the fixed 30-day horizon.
+4. ``stream_epochs`` (Unit 3 ``proxy/stream_observation.prune_closed_epochs``, enabled by
+   ``--include-stream-stores`` or explicit stream paths in ``oc-engine-retention.service``):
+   prunes closed ``stream-epochs/<epoch>.json`` snapshots over fail-closed
+   ``stream_epochs_keep_closed`` in ``scripts/.oc_config.json``.
+5. ``stream_native`` (Unit 3 ``proxy/stream_observation.prune_closed_native_epochs``, enabled
+   by ``--include-stream-stores`` or explicit stream paths in ``oc-engine-retention.service``):
+   prunes closed ``stream-native/<nativeEpoch>/`` folders over fail-closed
+   ``stream_native_keep_closed`` in ``scripts/.oc_config.json``.
 
 Each step fails closed independently; exiting ``4`` if any step refuses while still running
 the remaining independent steps.
@@ -271,11 +279,138 @@ def prune_refusals_all(
     }
 
 
+def _stream_observation():
+    """Import Unit 3's stdlib-only proxy/stream_observation module on demand."""
+    proxy_dir = str(Path(__file__).resolve().parent.parent / "proxy")
+    if proxy_dir not in sys.path:
+        sys.path.insert(0, proxy_dir)
+    import stream_observation  # type: ignore[import-not-found]
+    return stream_observation
+
+
+def _require_engine_retention_unit(env: Mapping[str, Any] | None, *, step_name: str) -> None:
+    try:
+        unit_kind, bare_unit = identity.attested_unit(environ=env)
+    except IdentityRefused as err:
+        raise StateRefused(err.code, err.message) from None
+    if (unit_kind, bare_unit) != ("job", "oc-engine-retention"):
+        raise StateRefused(
+            "no_authority",
+            f"only job:oc-engine-retention may prune {step_name}, got {unit_kind}:{bare_unit}",
+        )
+
+
+# @beacon[
+#   id=oc-engine-retention@prune_stream_epochs,
+#   slice_labels=opc-engine,opc-stores,opc-proxy-plugins,
+#   kind=ast,
+#   comment=Invokes Unit 3 proxy/stream_observation.prune_closed_epochs under job:oc-engine-retention attestation with fail-closed stream_epochs_keep_closed (zero default/env) and reports pruned and kept counts.,
+# ]
+def prune_stream_epochs(
+    *,
+    config_path: str | Path | None = None,
+    state_dir: str | Path | None = None,
+    current_invocation_id: str | None = None,
+    invocation_reader: Any = None,
+    process_reader: Any = None,
+    env: Mapping[str, Any] | None = None,
+    attested_actor: bool = True,
+) -> dict[str, Any]:
+    """Run Unit 3's fail-closed ``prune_closed_epochs`` over ``stream-epochs/``."""
+    obs = _stream_observation()
+    if attested_actor:
+        _require_engine_retention_unit(env, step_name="stream_epochs")
+    eff_state_dir = obs.default_state_dir() if state_dir is None else Path(state_dir)
+    res = obs.prune_closed_epochs(
+        eff_state_dir,
+        config_path=config_path,
+        current_invocation_id=current_invocation_id,
+        invocation_reader=invocation_reader,
+        process_reader=obs.read_process if process_reader is None else process_reader,
+    )
+    errors = list(res.get("errors") or [])
+    status = str(res.get("status") or "unknown")
+    out: dict[str, Any] = {
+        "ok": status != "unlink_error" and not errors,
+        "step": "stream_epochs",
+        "status": status,
+        "state_dir": str(eff_state_dir),
+        "keep_closed": int(res["keep_closed"]),
+        "kept_live": len(res.get("kept_live") or []),
+        "kept_closed": len(res.get("kept_closed") or []),
+        "deleted": len(res.get("deleted") or []),
+        "deleted_epochs": list(res.get("deleted") or []),
+        "held_invalid": len(res.get("held_invalid") or []),
+        "errors": errors,
+    }
+    if not out["ok"]:
+        out["code"] = status
+        out["error"] = f"{len(errors)} stream-epochs unlink error(s): {errors[0].get('error', '')}" if errors else status
+    return out
+
+
+# @beacon[
+#   id=oc-engine-retention@prune_stream_native,
+#   slice_labels=opc-engine,opc-stores,opc-proxy-plugins,
+#   kind=ast,
+#   comment=Invokes Unit 3 proxy/stream_observation.prune_closed_native_epochs under job:oc-engine-retention attestation with fail-closed stream_native_keep_closed (zero default/env) and reports pruned, kept, and missing-owner counts.,
+# ]
+def prune_stream_native(
+    *,
+    config_path: str | Path | None = None,
+    state_dir: str | Path | None = None,
+    native_root: str | Path | None = None,
+    current_invocation_id: str | None = None,
+    invocation_reader: Any = None,
+    process_reader: Any = None,
+    env: Mapping[str, Any] | None = None,
+    attested_actor: bool = True,
+) -> dict[str, Any]:
+    """Run Unit 3's fail-closed ``prune_closed_native_epochs`` over ``stream-native/``."""
+    obs = _stream_observation()
+    if attested_actor:
+        _require_engine_retention_unit(env, step_name="stream_native")
+    eff_state_dir = obs.default_state_dir() if state_dir is None else Path(state_dir)
+    eff_native_root = obs.default_native_root() if native_root is None else Path(native_root)
+    res = obs.prune_closed_native_epochs(
+        eff_state_dir,
+        eff_native_root,
+        config_path=config_path,
+        current_invocation_id=current_invocation_id,
+        invocation_reader=invocation_reader,
+        process_reader=obs.read_process if process_reader is None else process_reader,
+    )
+    errors = list(res.get("errors") or [])
+    status = str(res.get("status") or "unknown")
+    held_missing = list(res.get("held_missing_owner") or [])
+    out: dict[str, Any] = {
+        "ok": status != "rmtree_error" and not errors,
+        "step": "stream_native",
+        "status": status,
+        "state_dir": str(eff_state_dir),
+        "native_root": str(eff_native_root),
+        "keep_closed": int(res["keep_closed"]),
+        "kept_referenced": len(res.get("kept_referenced") or []),
+        "kept_live": len(res.get("kept_live") or []),
+        "kept_closed": len(res.get("kept_closed") or []),
+        "deleted": len(res.get("deleted") or []),
+        "deleted_epochs": list(res.get("deleted") or []),
+        "held_missing_owner": len(held_missing),
+        "held_missing_owner_epochs": held_missing,
+        "coverage": list(res.get("coverage") or []),
+        "errors": errors,
+    }
+    if not out["ok"]:
+        out["code"] = status
+        out["error"] = f"{len(errors)} stream-native rmtree error(s): {errors[0].get('error', '')}" if errors else status
+    return out
+
+
 # @beacon[
 #   id=oc-engine-retention@run_retention,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=Runs the three independent single-module retention steps (message_bodies over fail-closed message_body_retention_days + PRAGMA incremental_vacuum, proxy_exchanges over fail-closed proxy_exchange_retention_days, refusals_events fixed 30 days), isolating failures per step so one unconfigured or refused step never skips the others.,
+#   comment=Runs independent single-module retention steps (message_bodies over fail-closed message_body_retention_days + PRAGMA incremental_vacuum, proxy_exchanges over fail-closed proxy_exchange_retention_days, refusals_events fixed 30 days, plus optional/daily Unit 3 stream_epochs and stream_native over fail-closed stream_*_keep_closed), isolating failures per step so one unconfigured or refused step never skips the others.,
 # ]
 def run_retention(
     store: Store,
@@ -284,11 +419,18 @@ def run_retention(
     now: float | None = None,
     env: Mapping[str, Any] | None = None,
     attested_actor: bool = True,
+    include_stream_stores: bool = False,
+    stream_state_dir: str | Path | None = None,
+    stream_native_root: str | Path | None = None,
+    stream_invocation_id: str | None = None,
+    stream_invocation_reader: Any = None,
+    stream_process_reader: Any = None,
 ) -> dict[str, Any]:
-    """Execute all three independent single-module retention steps and return a structured report."""
+    """Execute independent single-module retention steps and return a structured report."""
     now_ts = _validate_now(now)
     steps: dict[str, dict[str, Any]] = {}
-    step_calls = (
+    run_stream = include_stream_stores or stream_state_dir is not None or stream_native_root is not None
+    step_calls: list[tuple[str, Any]] = [
         (
             "message_bodies",
             lambda: prune_message_bodies(
@@ -317,11 +459,50 @@ def run_retention(
                 attested_actor=attested_actor,
             ),
         ),
+    ]
+    caught_errors: tuple[type[BaseException], ...] = (
+        RetentionConfigError,
+        ProxyConfigError,
+        StateRefused,
+        IdentityRefused,
+        StoreError,
     )
+    if run_stream:
+        obs = _stream_observation()
+        caught_errors = (*caught_errors, obs.RetentionConfigError)
+        step_calls.extend(
+            [
+                (
+                    "stream_epochs",
+                    lambda: prune_stream_epochs(
+                        config_path=config_path,
+                        state_dir=stream_state_dir,
+                        current_invocation_id=stream_invocation_id,
+                        invocation_reader=stream_invocation_reader,
+                        process_reader=stream_process_reader,
+                        env=env,
+                        attested_actor=attested_actor,
+                    ),
+                ),
+                (
+                    "stream_native",
+                    lambda: prune_stream_native(
+                        config_path=config_path,
+                        state_dir=stream_state_dir,
+                        native_root=stream_native_root,
+                        current_invocation_id=stream_invocation_id,
+                        invocation_reader=stream_invocation_reader,
+                        process_reader=stream_process_reader,
+                        env=env,
+                        attested_actor=attested_actor,
+                    ),
+                ),
+            ]
+        )
     for name, fn in step_calls:
         try:
             steps[name] = fn()
-        except (RetentionConfigError, ProxyConfigError, StateRefused, IdentityRefused, StoreError) as err:
+        except caught_errors as err:
             steps[name] = {
                 "ok": False,
                 "step": name,
@@ -337,7 +518,10 @@ def run_retention(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="oc.sh engine_retention",
-        description="Run core engine store retention (message bodies, proxy exchanges, refusals).",
+        description=(
+            "Run core engine store retention (message bodies, proxy exchanges, refusals) "
+            "and optionally Unit 3 stream disk retention (stream-epochs, stream-native)."
+        ),
     )
     parser.add_argument(
         "--config",
@@ -350,6 +534,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PATH",
         help="Explicit engine.sqlite3 path (default: Store.open() default path, create=False).",
+    )
+    parser.add_argument(
+        "--include-stream-stores",
+        action="store_true",
+        help="Also run Unit 3 stream-epochs and stream-native retention (fail-closed stream_*_keep_closed).",
+    )
+    parser.add_argument(
+        "--stream-state-dir",
+        default=None,
+        metavar="PATH",
+        help="Explicit proxy state directory holding supervisor.json and stream-epochs/ (enables stream retention).",
+    )
+    parser.add_argument(
+        "--stream-native-root",
+        default=None,
+        metavar="PATH",
+        help="Explicit stream-native/ root directory (enables stream retention).",
     )
     parser.add_argument(
         "--json",
@@ -373,6 +574,19 @@ def _render_report(report: Mapping[str, Any]) -> str:
                     f"proxy_exchanges: ok · days={step['retention_days']} "
                     f"examined={step['examined']} deleted={step['deleted']} batches={step['batches']}"
                 )
+            elif name == "stream_epochs":
+                lines.append(
+                    f"stream_epochs: {step['status']} · keep_closed={step['keep_closed']} "
+                    f"deleted={step['deleted']} kept_live={step['kept_live']} "
+                    f"kept_closed={step['kept_closed']} held_invalid={step['held_invalid']}"
+                )
+            elif name == "stream_native":
+                lines.append(
+                    f"stream_native: {step['status']} · keep_closed={step['keep_closed']} "
+                    f"deleted={step['deleted']} kept_referenced={step['kept_referenced']} "
+                    f"kept_live={step['kept_live']} kept_closed={step['kept_closed']} "
+                    f"held_missing_owner={step['held_missing_owner']}"
+                )
             else:
                 lines.append(
                     f"refusals_events: ok · examined={step['examined']} "
@@ -387,7 +601,7 @@ def _render_report(report: Mapping[str, Any]) -> str:
 #   id=oc-engine-retention@main,
 #   slice_labels=opc-engine,opc-data-map,
 #   kind=ast,
-#   comment=CLI entry point for job:oc-engine-retention (oc.sh engine_retention): opens Store.open(create=False) refusing store_missing/store_maintenance with exit 4, runs all 3 independent single-module retention steps, and exits 0 iff every step succeeds (else 4 with REFUSED lines on stderr).,
+#   comment=CLI entry point for job:oc-engine-retention (oc.sh engine_retention): opens Store.open(create=False) refusing store_missing/store_maintenance with exit 4, runs independent retention steps (3 engine.sqlite3 steps plus Unit 3 stream_epochs/stream_native when --include-stream-stores or stream paths are supplied), and exits 0 iff every step succeeds (else 4 with REFUSED lines on stderr).,
 # ]
 def main(
     argv: list[str] | None = None,
@@ -396,10 +610,17 @@ def main(
     config_path: str | Path | None = None,
     env: Mapping[str, Any] | None = None,
     now: float | None = None,
+    stream_state_dir: str | Path | None = None,
+    stream_native_root: str | Path | None = None,
+    stream_invocation_id: str | None = None,
+    stream_invocation_reader: Any = None,
+    stream_process_reader: Any = None,
 ) -> int:
     """Run ``oc.sh engine_retention`` and return ``0`` if all steps succeed, else ``4``."""
     args = build_parser().parse_args(argv)
     eff_config = args.config if args.config is not None else config_path
+    eff_stream_state_dir = args.stream_state_dir if args.stream_state_dir is not None else stream_state_dir
+    eff_stream_native_root = args.stream_native_root if args.stream_native_root is not None else stream_native_root
 
     owned_store: Store | None = None
     try:
@@ -419,6 +640,12 @@ def main(
             now=now,
             env=env,
             attested_actor=True,
+            include_stream_stores=bool(args.include_stream_stores),
+            stream_state_dir=eff_stream_state_dir,
+            stream_native_root=eff_stream_native_root,
+            stream_invocation_id=stream_invocation_id,
+            stream_invocation_reader=stream_invocation_reader,
+            stream_process_reader=stream_process_reader,
         )
     finally:
         if owned_store is not None:
