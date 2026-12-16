@@ -219,7 +219,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--force-context", action="store_true", help="override G7 land-by context refusal")
     ap.add_argument("--under", metavar="AP", default=None, help="with --rules: delegation handle [ap:X]")
     ap.add_argument("--adds-file", metavar="F", default=None, help="with --rules: sender's own reading ('-' = stdin)")
-    ap.add_argument("--follow-up", metavar="AP", default=None, help="PENDING 4h: follow-up Anchor Point [ap:X]")
+    ap.add_argument(
+        "--follow-up",
+        metavar="AP",
+        default=None,
+        help="with --rules: Dan's follow-up Anchor Point [ap:X] (opens body with 'follow-up [ap:X]:')",
+    )
     ap.add_argument("--no-reminder", action="store_true", help="omit worker steers_received reminder")
     ap.add_argument("--desk", metavar="NNN", default=None, help="speak as Desk-NNN")
     ap.add_argument("--allocator", action="store_true", help="speak as Seat allocator")
@@ -350,8 +355,6 @@ def _check_pending_flags(args: argparse.Namespace) -> str | None:
         return "pending_4h: --note lands in checkpoint 4h (U4-P17, packet-u4k 11-s11-BVE3OL.md:103, :154)"
     if getattr(args, "note_id", None) is not None:
         return "pending_4h: --note-id lands in checkpoint 4h (U4-P17, packet-u4k 11-s11-BVE3OL.md:103, :154)"
-    if getattr(args, "follow_up", None) is not None:
-        return "pending_4h: --follow-up lands in checkpoint 4h (U4-P17, packet-u4k 11-s11-BVE3OL.md:103, :154)"
     return None
 
 
@@ -640,8 +643,12 @@ def _compose_body(
     caller_id: str,
     caller_sess: Mapping[str, Any] | None,
     under_ap: str | None,
+    follow_up_ap: str | None = None,
 ) -> str:
     body = close_relayed_ask(text)
+    if follow_up_ap is not None:
+        if not re.match(rf"^\s*follow-up\s+{re.escape(follow_up_ap)}\s*:", body, re.I):
+            body = f"follow-up {follow_up_ap}: {body}"
     if getattr(args, "tripwire", False):
         return compose(body, False, None, sender=TRIPWIRE_SENDER, reply=None, adds=adds_text)
     if getattr(args, "allocator", False):
@@ -737,6 +744,21 @@ def _run_impl(
             under_ap = vocab.parse_record_ap(raw_under)
         except vocab.InvalidEnvelope as exc:
             _err(f"REFUSED: invalid_argument: --under: {exc}")
+            return EXIT_CLI_REFUSED
+
+    follow_up_ap: str | None = None
+    raw_follow_up = getattr(args, "follow_up", None)
+    if raw_follow_up is not None:
+        if not isinstance(raw_follow_up, str) or not raw_follow_up.strip():
+            _err("REFUSED: invalid_argument: --follow-up must not be empty")
+            return EXIT_CLI_REFUSED
+        if not args.rules:
+            _err("REFUSED: invalid_argument: --follow-up requires --rules")
+            return EXIT_CLI_REFUSED
+        try:
+            follow_up_ap = vocab.parse_record_ap(raw_follow_up.strip())
+        except vocab.InvalidEnvelope as exc:
+            _err(f"REFUSED: invalid_argument: --follow-up: {exc}")
             return EXIT_CLI_REFUSED
 
     supersedes_id: int | None = None
@@ -1001,6 +1023,7 @@ def _run_impl(
             caller_id=caller_id,
             caller_sess=caller_sess,
             under_ap=under_ap,
+            follow_up_ap=follow_up_ap,
         )
 
         if getattr(args, "dry_run", False):
@@ -1098,7 +1121,7 @@ def _run_impl(
 #   id=oc_steer@run,
 #   slice_labels=opc-basic,opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Single 4a+U4-P9+M2 oc.sh steer execution path: rejects cut and pending flags visibly, resolves caller by I-3, enforces --tripwire unconditionally (strictly job:oc-tripwire, --asks only, current role:primary only, <=8000 chars), pre-checks Room.message_by_key before capture, resolves target strictly by argument, validates --desk NNN and --allocator speaker flags against held I-3 seats and seat_number, enforces read-only manager_admission for Manager targets (S1 self-send admitted; closed former primary refused pending_d4_24), files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
+#   comment=Single 4a+U4-P9+M2 oc.sh steer execution path: rejects cut and pending flags visibly, resolves caller by I-3, enforces --tripwire unconditionally (strictly job:oc-tripwire, --asks only, current role:primary only, <=8000 chars), supports kept --follow-up [ap:X] with --rules (composing follow-up [ap:X]:), pre-checks Room.message_by_key before capture, resolves target strictly by argument, validates --desk NNN and --allocator speaker flags against held I-3 seats and seat_number, enforces read-only manager_admission for Manager targets (S1 self-send admitted; closed former primary refused pending_d4_24), files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
 # ]
 def run(
     args: argparse.Namespace,

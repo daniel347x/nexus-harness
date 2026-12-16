@@ -1028,7 +1028,7 @@ def test_manager_empty_or_whitespace_refused_loudly(
         store.close()
 
 
-def test_pending_4h_follow_up_and_standalone_note_id_refused_loudly(
+def test_pending_4h_standalone_note_id_refused_loudly(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -1043,8 +1043,6 @@ def test_pending_4h_follow_up_and_standalone_note_id_refused_loudly(
             raise AssertionError("must not capture on pending_4h refusal")
 
         cases = [
-            (["--manager", "--rules", "--follow-up", "[ap:FLW001]", "--record", "--file", str(f)], "--follow-up"),
-            (["--manager", "--writes", "--follow-up", "", "--file", str(f)], "--follow-up"),
             (["--manager", "--writes", "--note-id", "n-standalone", "--record", "--file", str(f)], "--note-id"),
             (["--manager", "--writes", "--note-id", "", "--file", str(f)], "--note-id"),
         ]
@@ -1060,6 +1058,93 @@ def test_pending_4h_follow_up_and_standalone_note_id_refused_loudly(
 
         assert captures == []
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+    finally:
+        store.close()
+
+
+def test_follow_up_validates_ap_requires_rules_and_composes_opening(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WO 16 / F14: kept --follow-up [ap:X] validates AP handle, requires --rules, and composes follow-up [ap:X]:."""
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store, "[ap:PRGFLW]", notes_ap="[ap:NOTEFL]")
+        mgr_env = _seed_session(
+            store, "cc-mgr-445", engine="claude", role="manager", seat="role:primary", seat_number=445, holds_seat=1
+        )
+        f_plain = _write_text(tmp_path, "flw.md", '"Also add the missing regression test."')
+        f_prefixed = _write_text(tmp_path, "flw_pre.md", 'follow-up [ap:FLW001]: "Already opened."')
+        captures: list[tuple[str, str]] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            raise AssertionError("must not capture on invalid --follow-up")
+
+        # 1. Empty or malformed AP handle refuses exit 2 (never pending_4h).
+        for bad_ap in ("", "   ", "not-an-ap", "deadbeef", "[ap:]"):
+            capsys.readouterr()
+            rc = oc_steer.run(
+                oc_steer.build_parser().parse_args(
+                    ["[ap:PRGFLW]", "--rules", "--follow-up", bad_ap, "--record", "--file", str(f_plain)]
+                ),
+                store=store,
+                env=mgr_env,
+                capture=forbid_capture,
+            )
+            err = capsys.readouterr().err
+            assert rc == 2
+            assert "invalid_argument" in err
+            assert "--follow-up" in err
+            assert "pending_4h" not in err
+
+        # 2. Non---rules (--writes / --asks) refuses exit 2 (never pending_4h).
+        for non_rules in ("--writes", "--asks"):
+            capsys.readouterr()
+            rc = oc_steer.run(
+                oc_steer.build_parser().parse_args(
+                    ["[ap:PRGFLW]", non_rules, "--follow-up", "[ap:FLW001]", "--record", "--file", str(f_plain)]
+                ),
+                store=store,
+                env=mgr_env,
+                capture=forbid_capture,
+            )
+            err = capsys.readouterr().err
+            assert rc == 2
+            assert "--follow-up requires --rules" in err
+            assert "pending_4h" not in err
+
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+
+        # 3. Valid --rules --follow-up [ap:flw001] normalizes AP handle and composes follow-up [ap:FLW001]: opening.
+        rc_ok = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["[ap:PRGFLW]", "--rules", "--follow-up", "[ap:flw001]", "--key", "flw-ok", "--file", str(f_plain)]
+            ),
+            store=store,
+            env=mgr_env,
+        )
+        assert rc_ok == 0
+        row = Room.over(store).message_by_key("steer:cc-mgr-445:flw-ok")["data"]
+        assert row["kind"] == "steer"
+        assert row["to"] == "program:[ap:PRGFLW]"
+        assert row["body"] == (
+            'Dan rules: follow-up [ap:FLW001]: "Also add the missing regression test." (relayed by Manager-Session-445)'
+        )
+
+        # 4. Text already opening with follow-up [ap:FLW001]: is not double-prefixed.
+        rc_pre = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["[ap:PRGFLW]", "--rules", "--follow-up", "[ap:FLW001]", "--key", "flw-pre", "--file", str(f_prefixed)]
+            ),
+            store=store,
+            env=mgr_env,
+        )
+        assert rc_pre == 0
+        row_pre = Room.over(store).message_by_key("steer:cc-mgr-445:flw-pre")["data"]
+        assert row_pre["body"].count("follow-up [ap:FLW001]:") == 1
+        assert row_pre["body"].startswith('Dan rules: follow-up [ap:FLW001]: "Already opened."')
     finally:
         store.close()
 
