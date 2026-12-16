@@ -5528,6 +5528,26 @@ class Room:
         )
         return self._answer(data=dict(rows[0]) if rows else None)
 
+    # ------------------------------------------------------------------
+    # F3 neon_gate module reader (Design §3.11, I-4)
+    # ------------------------------------------------------------------
+
+    # @beacon[
+    #   id=engine-room@Room.neon_gate,
+    #   slice_labels=opc-room-api,opc-neon-host,
+    #   kind=ast,
+    #   comment=Sole read path for the singleton neon_gate row from Store module neon_gate via PK lookup (WHERE id = 1); returns 4-field dict or None when empty, and unknown_coverage when table is absent.,
+    # ]
+    @_query
+    def neon_gate(self, *, tx: Any = None) -> dict[str, Any]:
+        """Read the singleton `neon_gate` row (`None` if no row is recorded yet; `unknown_coverage` if table absent)."""
+        rows = self._sql_read(
+            "SELECT state, set_at, set_by, version FROM neon_gate WHERE id = 1",
+            (),
+            tx=tx,
+        )
+        return self._answer(data=dict(rows[0]) if rows else None)
+
     # @beacon[
     #   id=engine-room@Room.login_signins,
     #   slice_labels=opc-room-api,opc-claude-seats,

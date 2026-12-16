@@ -193,7 +193,19 @@ def test_no_prompt_refusal_and_no_enumeration(
         monkeypatch,
         default_socket=default_sock,
         log=calls,
-        reply={"gate": {"state": "open", "epoch": 2, "caller": "cc-mgr"}, "closed": [], "not_settled": []},
+        reply={
+            "ok": True,
+            "action": "open",
+            "recorded": True,
+            "gate": {
+                "state": "open",
+                "set_at": "2026-12-15T12:00:00Z",
+                "set_by": "cc-mgr",
+                "version": 2,
+            },
+            "closed": [],
+            "not_settled": [],
+        },
     )
 
     # Ambient host socket env override is ignored; blank explicit socket refuses.
@@ -231,7 +243,12 @@ def test_no_prompt_refusal_and_no_enumeration(
         _insert_session(store, "agy-live", seat="program:[ap:NS0010]", holds_seat=1, program="[ap:NS0010]")
         _insert_passing_prompt(store, "agy-live")
 
-        env = {"CC_CONTEXT_EXECUTION_ID": "cc-mgr", "CC_CONTEXT_BINDING": "tok-1"}
+        env = {
+            "CC_CONTEXT_EXECUTION_ID": "cc-mgr",
+            "CC_CONTEXT_GENERATION": "1",
+            "CC_CONTEXT_BINDING": "tok-1",
+            "UNRELATED_SECRET": "must-not-forward",
+        }
         rc_drain = oc_neon_switch.main(["drain", "--session", "agy-live", "--json"], env=env)
         assert rc_drain == 0
         capsys.readouterr()
@@ -244,7 +261,7 @@ def test_no_prompt_refusal_and_no_enumeration(
         assert "decider" not in drain_call["kwargs"]
 
         calls.clear()
-        rc_open = oc_neon_switch.main(["gate", "open", "--json"], env=env)
+        rc_open = oc_neon_switch.main(["gate", "open", "--expected-version", "1", "--json"], env=env)
         assert rc_open == 0
         capsys.readouterr()
         open_call = [c for c in calls if c["method"] == "antigravity"][0]
@@ -253,11 +270,40 @@ def test_no_prompt_refusal_and_no_enumeration(
             "operation": "neon_gate",
             "action": "open",
             "caller": "cc-mgr",
-            "binding": "tok-1",
+            "env": {
+                "CC_CONTEXT_EXECUTION_ID": "cc-mgr",
+                "CC_CONTEXT_GENERATION": "1",
+                "CC_CONTEXT_BINDING": "tok-1",
+            },
+            "expected_version": 1,
         }
         assert "account" not in open_call["kwargs"]
+        assert "UNRELATED_SECRET" not in open_call["kwargs"]["env"]
         health_call = [c for c in calls if c["method"] == "health"][0]
         assert "deadline" not in health_call["kwargs"]
+
+        # Negative --expected-version refuses loudly with exit 2 and ZERO host calls.
+        calls.clear()
+        rc_neg = oc_neon_switch.main(["gate", "close", "--expected-version", "-1", "--json"], env=env)
+        assert rc_neg == 2
+        assert calls == []
+        assert json.loads(capsys.readouterr().out)["error"]["code"] == "invalid_argument"
+
+        # Plain text formatting follows §3.11 fields (zero legacy epoch/reason) and shows not recorded when absent.
+        assert oc_neon_switch._format_gate({"ok": True, "recorded": False, "gate": None}) == "gate: not recorded"
+        fmt = oc_neon_switch._format_gate({
+            "ok": True,
+            "recorded": True,
+            "gate": {
+                "state": "closed",
+                "set_at": "2026-12-15T12:00:00Z",
+                "set_by": "cc-mgr",
+                "version": 3,
+            },
+        })
+        assert "gate: closed (version=3)" in fmt
+        assert "set_at: 2026-12-15T12:00:00Z · set_by: cc-mgr" in fmt
+        assert "epoch=" not in fmt and "reason:" not in fmt
 
         # Removed legacy CLI flags are rejected by argparse (exit 2).
         for bad_argv in (
@@ -305,7 +351,17 @@ def test_caller_by_identity(
         monkeypatch,
         default_socket=tmp_path / "host.sock",
         log=calls,
-        reply={"gate": {"state": "open", "epoch": 3}},
+        reply={
+            "ok": True,
+            "action": "status",
+            "recorded": True,
+            "gate": {
+                "state": "open",
+                "set_at": "2026-12-15T12:00:00Z",
+                "set_by": "cc-1",
+                "version": 3,
+            },
+        },
     )
 
     # Mutating CLI commands refuse missing/multiple identity BEFORE contacting the host.
@@ -463,3 +519,107 @@ def test_quiet_check_named_or_program_seats_only(
         assert "scope" not in out4
     finally:
         store.close()
+
+
+def test_gate_real_host_round_trip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Real Host + engine.sqlite3 Unix-socket round-trip for oc_neon_switch gate status/open/close."""
+    import asyncio
+    import threading
+    import tempfile
+    import shutil
+
+    from claude_headless import host as real_host_mod
+    from engine.neon_gate import schema as neon_gate_schema
+
+    short_dir = Path(tempfile.mkdtemp(prefix="ns-", dir="/tmp"))
+    eng = Store.open(tmp_path / "engine.sqlite3")
+    ensure_state(eng)
+    neon_gate_schema.ensure(eng)
+    token = "tok-real-rt"
+    _insert_session(
+        eng,
+        "cc-mgr-rt",
+        engine="claude",
+        role="manager",
+        seat="role:primary",
+        holds_seat=1,
+        generation=1,
+        binding_sha256=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+    )
+    sock = short_dir / "h.sock"
+    ready = threading.Event()
+    stop_holder: dict[str, Any] = {}
+    h = real_host_mod.Host(root=short_dir / "host", socket_path=sock, engine_store=eng)
+
+    def _serve() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        stop_holder["loop"] = loop
+
+        async def _run() -> None:
+            server = await asyncio.start_unix_server(h.connection, path=str(sock))
+            stop_holder["server"] = server
+            ready.set()
+            async with server:
+                try:
+                    await server.serve_forever()
+                except asyncio.CancelledError:
+                    pass
+
+        task = loop.create_task(_run())
+        stop_holder["task"] = task
+        try:
+            loop.run_until_complete(task)
+        finally:
+            loop.close()
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    ready.wait()
+    try:
+        mgr_env = {
+            "CC_CONTEXT_EXECUTION_ID": "cc-mgr-rt",
+            "CC_CONTEXT_GENERATION": "1",
+            "CC_CONTEXT_BINDING": token,
+        }
+        # Empty table -> status prints "gate: not recorded".
+        assert oc_neon_switch.main(["gate", "status", "--socket", str(sock)], env={}) == 0
+        assert capsys.readouterr().out.strip() == "gate: not recorded"
+
+        # Open with CAS expected_version=0 -> v1 open.
+        assert oc_neon_switch.main(
+            ["gate", "open", "--expected-version", "0", "--socket", str(sock), "--json"],
+            env=mgr_env,
+        ) == 0
+        opened = json.loads(capsys.readouterr().out)
+        assert opened["ok"] is True
+        assert opened["gate"]["state"] == "open"
+        assert opened["gate"]["version"] == 1
+        assert opened["gate"]["set_by"] == "cc-mgr-rt"
+
+        # Stale CAS expected_version=0 refuses gate_version_mismatch.
+        assert oc_neon_switch.main(
+            ["gate", "close", "--expected-version", "0", "--socket", str(sock), "--json"],
+            env=mgr_env,
+        ) == 1
+        err = json.loads(capsys.readouterr().out)
+        assert err["ok"] is False
+        assert err["error"]["code"] == "gate_version_mismatch"
+
+        # Close with CAS expected_version=1 -> v2 closed, plain text displays §3.11 fields.
+        assert oc_neon_switch.main(
+            ["gate", "close", "--expected-version", "1", "--socket", str(sock)],
+            env=mgr_env,
+        ) == 0
+        text_out = capsys.readouterr().out
+        assert "gate: closed (version=2)" in text_out
+        assert "set_by: cc-mgr-rt" in text_out
+    finally:
+        loop = stop_holder.get("loop")
+        task = stop_holder.get("task")
+        if loop is not None and task is not None:
+            loop.call_soon_threadsafe(task.cancel)
+        thread.join()
+        h.close_stores()
+        eng.close()
+        shutil.rmtree(short_dir, ignore_errors=True)
