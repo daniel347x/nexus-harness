@@ -191,32 +191,42 @@ def evaluate_wake(
         raw_mid = wake[len("covered:") :].strip()
         if not raw_mid.isdigit() or int(raw_mid) <= 0:
             return False, None, None
-        target = tx.execute(
-            "SELECT state, passed_to, passed_seq FROM messages WHERE id = ?",
+        root = tx.execute(
+            "SELECT COALESCE(carry_of, id) AS root_id FROM messages WHERE id = ?",
             (int(raw_mid),),
         ).fetchone()
-        if target is None:
+        if root is None:
             return False, None, None
+        # A later cover cannot release an input whose newest carry is still waiting.
+        target = tx.execute(
+            """SELECT id, "to", state, passed_to, passed_seq FROM messages
+               WHERE id = ? OR carry_of = ? ORDER BY id DESC LIMIT 1""",
+            (root["root_id"], root["root_id"]),
+        ).fetchone()
         if target["state"] == "returned":
             return True, ("returned" if is_ring else None), None
-        if target["state"] == "passed" and target["passed_to"] is not None:
+        target_sid = target["passed_to"] if target["passed_to"] is not None else target["to"]
+        sess = tx.execute("SELECT * FROM sessions WHERE id = ?", (target_sid,)).fetchone()
+        if sess is None and target["passed_to"] is None:
             sess = tx.execute(
-                """SELECT engine, pid, pid_start, boot_id, covered_seq, stop_kind, close_requested_at
-                   FROM sessions WHERE id = ?""",
-                (target["passed_to"],),
+                "SELECT * FROM sessions WHERE seat = ? AND holds_seat = 1",
+                (target["to"],),
             ).fetchone()
-            if sess is None:
-                return False, None, None
+        if sess is None:
+            return False, None, None
+        if target["state"] == "passed" and target["passed_to"] is not None:
             if target["passed_seq"] is not None and sess["covered_seq"] >= target["passed_seq"]:
                 stop_kind = sess["stop_kind"] if sess["stop_kind"] in _VALID_STOP_KINDS else "done"
                 return True, (f"covered:{stop_kind}" if is_ring else None), None
-            if sess["close_requested_at"] is not None:
-                return True, ("closed" if is_ring else None), None
-            if sess["engine"] in ("claude", "antigravity"):
-                pstate = read_proc(sess["pid"], sess["pid_start"], sess["boot_id"])
-                if pstate == "gone":
-                    detail = _gone_reason(sess["boot_id"], boot_id_path=boot_id_path)
-                    return True, ("gone" if is_ring else None), detail
+        if sess["close_requested_at"] is not None:
+            return True, ("closed" if is_ring else None), None
+        if sess["engine"] in ("claude", "antigravity"):
+            pstate = read_proc(
+                sess["pid"], sess["pid_start"], sess["boot_id"], boot_id_path=boot_id_path
+            )
+            if pstate == "gone":
+                detail = _gone_reason(sess["boot_id"], boot_id_path=boot_id_path)
+                return True, ("gone" if is_ring else None), detail
         return False, None, None
     if wake.startswith("gone:"):
         target_sid = wake[len("gone:") :].strip()
