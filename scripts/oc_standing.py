@@ -1327,9 +1327,15 @@ def _list_all_program_waits(room: Room) -> list[dict[str, Any]]:
             label="Room.program_waits",
         )
         items.extend(ans.get("items") or [])
-        next_cursor = ans.get("cursor")
-        if not ans.get("more") or next_cursor is None:
+        if not ans.get("has_more"):
             break
+        next_cursor = ans.get("next_cursor")
+        if not next_cursor:
+            raise StandingError(
+                "room_error",
+                "Room.program_waits signalled has_more without next_cursor",
+                exit_code=EXIT_REFUSED,
+            )
         cursor = str(next_cursor)
     return items
 

@@ -1,9 +1,9 @@
 schema_version = 1
 
 [roles]
-all = ["manager", "conductor", "worker", "helper", "base", "standing", "desk-run", "desk-explain", "desk-grill"]
-launchable_by_script = ["conductor", "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill"]
-concurrency_capped = ["worker", "helper", "base", "desk-run", "desk-explain", "desk-grill"]
+all = ["manager", "conductor", "worker", "helper", "base", "standing", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor"]
+launchable_by_script = ["conductor", "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor"]
+concurrency_capped = ["worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor"]
 manager_only = ["manager"]
 
 [fork_exclusions]
