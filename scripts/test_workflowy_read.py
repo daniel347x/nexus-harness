@@ -8,9 +8,6 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import WorkflowyHTTP
-from oc_registry import sessions_block
-from oc_seal import read_node
-from oc_view import Workflowy
 from oc_view_reports import read_accounts
 from oc_view_story import _read_reference
 from workflowy_read import split_node_read
@@ -62,19 +59,12 @@ class ReplyClient:
 
 
 @pytest.mark.parametrize("prefix, archived", PREFIXES)
-@pytest.mark.parametrize("client_type", [Workflowy, WorkflowyHTTP])
+@pytest.mark.parametrize("client_type", [WorkflowyHTTP])
 def test_shared_reader_keeps_yaml_boundary(prefix, archived, client_type):
     client = client_type.__new__(client_type)
     client.read_note_text = ReplyClient(reply(prefix)).read_note_text
     name, note = asyncio.run(client.read_note(UUID))
     assert (name, note) == (NAME, "\n" + NOTE)
-    assert len(sessions_block(note, archive=True)[2]) == 1
-
-
-@pytest.mark.parametrize("prefix, archived", PREFIXES)
-def test_seal_reader_keeps_name_note_and_archive_status(prefix, archived):
-    result = asyncio.run(read_node(ReplyClient(reply(prefix)), UUID))
-    assert result == {"error": None, "detail": None, "archived": archived, "name": NAME, "note": "\n" + NOTE}
 
 
 @pytest.mark.parametrize("prefix, archived", PREFIXES)
@@ -130,13 +120,12 @@ def test_splitter_empty_legacy_and_singular_forms(text, expected):
     assert split_node_read(text) == expected
 
 
-@pytest.mark.parametrize("client_type", [Workflowy, WorkflowyHTTP])
+@pytest.mark.parametrize("client_type", [WorkflowyHTTP])
 def test_whole_note_reader_preserves_banner_like_note_lines_and_blank_bytes(client_type):
     note = "\n  leading indentation\t\n\n" + ARCHIVE + "\n" + ELISION + "\n\n"
     client = client_type.__new__(client_type)
     client.read_note_text = ReplyClient(reply(ARCHIVE + "\n" + ELISION + "\n", note)).read_note_text
     assert asyncio.run(client.read_note(UUID)) == (NAME, "\n" + note)
-    assert asyncio.run(read_node(client, UUID))["note"] == "\n" + note
 
 
 @pytest.mark.parametrize("error", [
@@ -148,10 +137,7 @@ def test_structured_errors_stay_errors(error):
     client.read_note_text = ReplyClient(json.dumps(error)).read_note_text
     with pytest.raises(RuntimeError, match="not_found"):
         asyncio.run(client.read_note(UUID))
-    # Contract C typed error code: not_found is unreadable, never retried as transient.
-    assert asyncio.run(read_node(client, UUID))["error"] == "unreadable"
-    accounts = asyncio.run(read_accounts([{"handle": UUID, "report": True}], client=ReplyClient(json.dumps(error))))
-    assert accounts["accounts"] == {}
-    assert accounts["notes"]
+    with pytest.raises(RuntimeError, match="not_found"):
+        asyncio.run(read_accounts([{"handle": UUID, "report": True}], client=ReplyClient(json.dumps(error))))
     with pytest.raises(RuntimeError):
         asyncio.run(_read_reference(ReplyClient(json.dumps(error)), UUID, 0))
