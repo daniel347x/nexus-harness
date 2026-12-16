@@ -57,11 +57,13 @@ def test_mf4_publish_same_folder_replace_and_readback(tmp_path, monkeypatch):
     assert not list(path.parent.glob('.*.tmp'))
 
 
-def test_mf5_publish_tolerates_fchmod(tmp_path, monkeypatch):
-    monkeypatch.setattr(os, 'fchmod', lambda *args: (_ for _ in ()).throw(OSError('DrvFs modes')))
+def test_mf5_publish_propagates_fchmod_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, 'fchmod', lambda *args: (_ for _ in ()).throw(PermissionError('fchmod denied')))
     path = tmp_path / 'library' / 'marks.json'
-    mark_files.publish(path, b'{}')
-    assert path.read_bytes() == b'{}'
+    with pytest.raises(PermissionError, match='fchmod denied'):
+        mark_files.publish(path, b'{}')
+    assert not path.exists()
+    assert not list(path.parent.glob('.*.tmp'))
 
 
 def test_mf6_preserve_bytes_name_and_io_failure(tmp_path, monkeypatch):
@@ -135,11 +137,10 @@ def test_u03_preservation_fault_never_changes_source(tmp_path, monkeypatch, faul
     assert sorted(p.name for p in tmp_path.iterdir()) == ['marks.json']
 
 
-def test_u03_preservation_uses_verified_publication_and_drvfs_tolerance(tmp_path, monkeypatch):
+def test_u03_preservation_uses_verified_publication_and_propagates_fchmod(tmp_path, monkeypatch):
     path = tmp_path / 'marks.json'
     path.write_bytes(b'[]\n')
     events, fsync, replace = [], os.fsync, os.replace
-    monkeypatch.setattr(os, 'fchmod', lambda *args: (_ for _ in ()).throw(OSError('DrvFs modes')))
     def synced(fd):
         events.append('fsync')
         return fsync(fd)
@@ -153,6 +154,12 @@ def test_u03_preservation_uses_verified_publication_and_drvfs_tolerance(tmp_path
     saved = mark_files.preserve_unreadable(path)
     assert events == ['fsync', 'replace']
     assert saved.read_bytes() == path.read_bytes() == b'[]\n'
+
+    monkeypatch.setattr(os, 'fchmod', lambda *args: (_ for _ in ()).throw(OSError('fchmod failed')))
+    with pytest.raises(OSError, match='fchmod failed'):
+        mark_files.preserve_unreadable(path)
+    assert path.read_bytes() == b'[]\n'
+    assert not list(tmp_path.glob('.*.tmp'))
 
 
 def test_mf7_lock_home_and_modes(tmp_path, monkeypatch):
