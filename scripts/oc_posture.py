@@ -9,8 +9,10 @@
 Posture decides nothing and writes nothing:
 - Queue, active holds, spikes, program lifecycle/pause/shows, and session roles come from Room (`engine.sqlite3`).
 - Usage spend comes from `usage.sqlite` opened strictly read-only (`?mode=ro`), as recorded with zero projections.
-- Provider meters come directly from registered built-in provider readers (or `not_known` naming the failure);
-  Claude meter and selected logins report `not known` until F1 locks.
+- Provider meters come directly from F1 `oc_usage.claude_accounts_usage` and registered built-in provider
+  readers (or `not_known` naming the failure); selected logins come directly from `Room.login_selection()`
+  (Claude) and live `chatgpt_accounts.opencode_active()` matched to `chatgpt-accounts.json` (ChatGPT), or
+  `not known` on replay or failure.
 """
 from __future__ import annotations
 
@@ -541,10 +543,203 @@ def aggregate_spend(
     return {"programs": programs, "outside": lanes, "usd": totals}
 
 
-# ----------------------------------------------------------------------------- direct provider meters
+# ----------------------------------------------------------------------------- direct provider meters & selected logins
 
-def read_provider_meters(*, providers: list[str] | None = None, now: float | None = None) -> list[dict]:
-    """Query built-in registered provider meters directly via oc_usage_api.read_provider (Claude pending F1)."""
+def _normalize_claude_windows(windows) -> list[dict]:
+    out: list[dict] = []
+    for win in windows or ():
+        if not isinstance(win, dict):
+            continue
+        row = dict(win)
+        if row.get("percent_used") is None and row.get("percent") is not None:
+            row["percent_used"] = row["percent"]
+        if not row.get("id"):
+            row["id"] = row.get("label") or row.get("kind")
+        out.append(row)
+    return out
+
+
+def _read_claude_meters(
+    *,
+    room=None,
+    now: float | None = None,
+    registry_path: str | Path | None = None,
+    fetch=None,
+    auth_runner=None,
+) -> list[dict]:
+    """Read enrolled Claude accounts directly via F1 oc_usage.claude_accounts_usage."""
+    import oc_usage
+
+    try:
+        rows = oc_usage.claude_accounts_usage(
+            fetch=fetch,
+            now=now,
+            registry_path=Path(registry_path) if registry_path is not None else None,
+            room=room,
+            auth_runner=auth_runner,
+        )
+    except Exception as exc:
+        return [{
+            "provider": "claude",
+            "family": "claude",
+            "status": "not_known",
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "windows": [],
+            "balances": [],
+        }]
+    if not rows:
+        return [{
+            "provider": "claude",
+            "family": "claude",
+            "status": "not_known",
+            "ok": False,
+            "error": "no enrolled Claude accounts",
+            "windows": [],
+            "balances": [],
+        }]
+    readings: list[dict] = []
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        label = item.get("label")
+        raw = item.get("reading") if isinstance(item.get("reading"), dict) else {}
+        account = dict(raw["account"]) if isinstance(raw.get("account"), dict) else {
+            "label": label,
+            "active": item.get("selected"),
+        }
+        if account.get("label") is None and label is not None:
+            account["label"] = label
+        windows = _normalize_claude_windows(raw.get("windows"))
+        if raw.get("ok") is True:
+            readings.append({
+                "provider": "claude",
+                "family": "claude",
+                "status": "ok",
+                "ok": True,
+                "account": account,
+                "source": raw.get("source"),
+                "observed_at": raw.get("observed_at"),
+                "error": None,
+                "windows": windows,
+                "balances": [],
+                "provider_data": {
+                    k: raw[k]
+                    for k in ("plan", "extra_usage", "extra_usage_enabled", "opus_separate", "metrics")
+                    if k in raw
+                },
+                "notes": list(raw.get("notes") or ()),
+            })
+        else:
+            status = str(raw.get("status") or item.get("status") or "not_known")
+            err = raw.get("error") or status or "Claude usage read failed"
+            readings.append({
+                "provider": "claude",
+                "family": "claude",
+                "status": status,
+                "ok": False,
+                "account": account,
+                "source": raw.get("source"),
+                "observed_at": raw.get("observed_at"),
+                "error": str(err),
+                "windows": windows,
+                "balances": [],
+                "provider_data": {
+                    k: raw[k]
+                    for k in ("needs_login", "not_enrolled")
+                    if k in raw
+                },
+                "notes": list(raw.get("notes") or ()),
+            })
+    return readings
+
+
+def _read_selected_claude(*, room=None) -> str:
+    """Read selected Claude login strictly from Room.login_selection()."""
+    owned = room is None
+    if owned:
+        try:
+            room = _open_room()
+        except Exception as exc:
+            return f"not known ({type(exc).__name__}: {' '.join(str(exc).split())[:200]})"
+    try:
+        try:
+            ans = room.login_selection()
+        except Exception as exc:
+            return f"not known ({type(exc).__name__}: {' '.join(str(exc).split())[:200]})"
+    finally:
+        if owned:
+            room.store.close()
+    if not isinstance(ans, dict) or ans.get("error") or ans.get("ok") is False:
+        return f"not known ({_answer_error(ans)})"
+    data = ans.get("data")
+    if data is None:
+        return "not known (unrecorded)"
+    if not isinstance(data, dict):
+        return "not known (invalid login_selection payload)"
+    label = data.get("label") if isinstance(data.get("label"), str) and data.get("label").strip() else None
+    identity = data.get("identity") if isinstance(data.get("identity"), str) and data.get("identity").strip() else None
+    if label and identity and identity != label:
+        return f"{label} ({identity})"
+    if label:
+        return label
+    if identity:
+        return identity
+    return "not known (empty login_selection row)"
+
+
+def _read_selected_chatgpt(*, registry_path: str | Path | None = None, get=None) -> str:
+    """Read live active OpenAI credential via chatgpt_accounts.opencode_active() matched to chatgpt-accounts.json."""
+    import chatgpt_accounts
+
+    try:
+        active = chatgpt_accounts.opencode_active(get=get)
+    except Exception as exc:
+        return f"not known ({type(exc).__name__}: {' '.join(str(exc).split())[:200]})"
+    if not isinstance(active, dict) or not active.get("known"):
+        raw_detail = (
+            active.get("detail")
+            if isinstance(active, dict) and active.get("detail")
+            else "active OpenAI credential unavailable"
+        )
+        detail = str(raw_detail).removeprefix("not_known: ").strip()
+        return f"not known ({detail})"
+    cred_id = active.get("credential_id")
+    try:
+        registry = chatgpt_accounts.load_registry(registry_path)
+    except chatgpt_accounts.RegistryError as exc:
+        return f"{cred_id} (registry: {exc.public_detail})"
+    except Exception as exc:
+        return f"{cred_id} (registry: {type(exc).__name__})"
+    bound = chatgpt_accounts.active_binding(registry, active)
+    if bound.get("label"):
+        return f"{bound['label']} ({cred_id})"
+    return f"{cred_id} (unmapped)"
+
+
+def read_selected_logins(
+    *,
+    room=None,
+    chatgpt_registry_path: str | Path | None = None,
+    chatgpt_get=None,
+) -> dict[str, str]:
+    """Read live selected logins strictly from their owners (Room.login_selection + chatgpt_accounts.opencode_active)."""
+    return {
+        "claude": _read_selected_claude(room=room),
+        "chatgpt": _read_selected_chatgpt(registry_path=chatgpt_registry_path, get=chatgpt_get),
+    }
+
+
+def read_provider_meters(
+    *,
+    providers: list[str] | None = None,
+    now: float | None = None,
+    room=None,
+    claude_registry_path: str | Path | None = None,
+    claude_fetch=None,
+    claude_auth_runner=None,
+) -> list[dict]:
+    """Query F1 Claude usage and built-in registered provider meters directly at the act."""
     import oc_usage_api
 
     if providers is None and not oc_usage_api.PROVIDERS:
@@ -553,17 +748,17 @@ def read_provider_meters(*, providers: list[str] | None = None, now: float | Non
 
     names = list(providers) if providers is not None else oc_usage_api.active_providers()
     meters = meter_families()
-    readings: list[dict] = [
-        {
-            "provider": "claude",
-            "family": "claude",
-            "status": "not_known",
-            "ok": False,
-            "error": "pending F1 design",
-            "windows": [],
-            "balances": [],
-        }
-    ]
+    readings: list[dict] = []
+    if providers is None or "claude" in names:
+        readings.extend(
+            _read_claude_meters(
+                room=room,
+                now=now,
+                registry_path=claude_registry_path,
+                fetch=claude_fetch,
+                auth_runner=claude_auth_runner,
+            )
+        )
     for name in names:
         if name == "claude":
             continue
@@ -623,7 +818,7 @@ def read_provider_meters(*, providers: list[str] | None = None, now: float | Non
 #   id=oc-posture@build_posture,
 #   slice_labels=opc-allocator-agent,opc-neon-usage,opc-allocator,
 #   kind=ast,
-#   comment=Assemble strictly read-only, write-nothing posture from Room (programs, allocator queue/holds/spikes, session roles), read-only usage.sqlite spend, and direct provider meters; decides no bands/proposals/runaways/hold releases, marks absent queue rows not recorded and unreadable pauses unknown, reports selected logins not known pending F1, and emits drift only for stored contradictions.,
+#   comment=Assemble strictly read-only, write-nothing posture from Room (programs, allocator queue/holds/spikes, session roles, Claude login_selection), read-only usage.sqlite spend, direct F1 Claude and built-in provider meters, and live ChatGPT active selection; decides no bands/proposals/runaways/hold releases, marks absent queue rows not recorded and unreadable pauses unknown, keeps replay=True free of live engine calls, and emits drift only for stored contradictions.,
 # ]
 def build_posture(
     conn: sqlite3.Connection,
@@ -636,8 +831,13 @@ def build_posture(
     room_programs: dict[str, dict] | None = None,
     session_roles: dict[str, str | None] | None = None,
     provider_readings: list[dict] | None = None,
+    claude_registry_path: str | Path | None = None,
+    claude_fetch=None,
+    claude_auth_runner=None,
+    chatgpt_registry_path: str | Path | None = None,
+    chatgpt_get=None,
 ) -> dict:
-    """Assemble first-class posture values from Room, read-only spend, and direct provider meters."""
+    """Assemble first-class posture values from Room, read-only spend, direct provider meters, and live selected logins."""
     if queue is None:
         if queue_source == "none":
             queue = {"entries": [], "spikes": [], "warnings": []}
@@ -654,9 +854,22 @@ def build_posture(
     elif replay:
         meters = []
     else:
-        meters = read_provider_meters(now=now)
+        meters = read_provider_meters(
+            now=now,
+            room=room,
+            claude_registry_path=claude_registry_path,
+            claude_fetch=claude_fetch,
+            claude_auth_runner=claude_auth_runner,
+        )
 
-    selected = {"claude": "not known", "chatgpt": "not known"}
+    if replay:
+        selected = {"claude": "not known", "chatgpt": "not known"}
+    else:
+        selected = read_selected_logins(
+            room=room,
+            chatgpt_registry_path=chatgpt_registry_path,
+            chatgpt_get=chatgpt_get,
+        )
 
     calls = read_spend(conn, now - SPEND_WINDOW, now)
     spend = aggregate_spend(calls, room=room, session_roles=session_roles)
@@ -871,7 +1084,7 @@ def render(report: dict, *, show_all: bool = False) -> str:
             continue
         parts = []
         for win in item.get("windows") or ():
-            used = win.get("percent_used")
+            used = win.get("percent_used") if win.get("percent_used") is not None else win.get("percent")
             reset = hm(win.get("resets_at")) if isinstance(win.get("resets_at"), (int, float)) else (win.get("resets_at") or "—")
             parts.append(f"{win.get('id') or win.get('label') or '?'}: {_f(used)}% used (resets {reset})")
         for bal in item.get("balances") or ():
