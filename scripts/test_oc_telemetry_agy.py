@@ -205,3 +205,37 @@ def test_the_digest_counts_the_neon_leg_as_a_primary(neon):
     row = next(r for r in d["sessions"] if r["sid"] == SID)
     assert (row["primary"], row["primary_by"], row["backend"]) == (True, "row IMPL.primary", "antigravity")
     assert d["critical_path"]["primary_sessions"] == [SID]
+
+
+@pytest.mark.parametrize("missing_engine_sid", [None, "", "   "])
+def test_missing_neon_engine_session_id_raises_copy_unavailable_never_substitutes_sid(tmp_path, missing_engine_sid):
+    """WO-2: load_steps refuses absent/blank Neon engine_session_id with CopyUnavailableError, never s['sid']."""
+    import agy_records
+
+    transcript = _write_transcript(tmp_path)
+    store = Store.memory()
+    ensure_state(store)
+    with store.write("state") as tx:
+        tx.execute("INSERT INTO programs (id, kind) VALUES ('[ap:PROGAA]', 'quick')")
+        tx.execute(
+            "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, started_at, stopped_at, "
+            "label, model, program, socket, row, transcript_path, engine_session_id) "
+            "VALUES (?, 'antigravity', 'implementer', 0, 0, 0, ?, ?, '⚡ quick worker', 'gemini-4-neon', "
+            "'[ap:PROGAA]', '[ap:SOCKAA]', 'IMPL.primary', ?, ?)",
+            (SID, T0, T0 + 211, str(transcript), missing_engine_sid),
+        )
+    inv = T.Inventory(room=Room.over(store))
+    try:
+        row = inv.get(SID, live=False)
+        assert row["transcript_path"] == str(transcript)
+        with pytest.raises(agy_records.CopyUnavailableError, match="engine_session_id"):
+            T.load_steps(inv, row)
+        res = T.phase_run(inv, [row])
+        assert res["sessions"] == []
+        assert res["problems"] == []
+        assert len(res["unsupported"]) == 1
+        assert res["unsupported"][0]["sid"] == SID
+        assert "engine_session_id" in res["unsupported"][0]["reason"]
+    finally:
+        inv.close()
+        store.close()

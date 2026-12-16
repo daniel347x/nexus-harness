@@ -2196,19 +2196,20 @@ BOOM_SEAT_LAUNCHERS = ("oc_view.answer", "oc_view.research", "boom_answerer", "b
 
 def boom_seat_caller(env=None, *, room: Any = None) -> str | None:
     """Identify whether the calling process is a Boom seat strictly via I-3 session_identity + Room.session(S)."""
-    from engine.identity import session_identity
+    from engine.identity import IdentityRefused, session_identity
     from engine.room import Room
 
-    identity = session_identity(env=os.environ if env is None else env)
-    if identity is None or not identity.session_id:
+    try:
+        sid = session_identity(os.environ if env is None else env)
+    except IdentityRefused:
         return None
     owned = room is None
     active_room = Room.open() if owned else room
     try:
-        ans = active_room.session(identity.session_id, live=False)
+        ans = active_room.session(sid, live=False)
         if _room_error_code(ans) == "not_found":
             return None
-        _require_room_ok(ans, f"Room.session({identity.session_id})")
+        _require_room_ok(ans, f"Room.session({sid})")
         data = ans.get("data") if isinstance(ans.get("data"), dict) else {}
     finally:
         if owned:
