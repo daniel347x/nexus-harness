@@ -257,7 +257,14 @@ def test_worktree_add_and_remove_lifecycle_authorization_and_proc_checks(
         # Zombie PID with matching cmdline/cwd is skipped (OS fact Z).
         _add_fake_proc(world["proc_root"], 4002, cwd=wt1, cmdline=f"rg\x00{wt1}\x00".encode(), stat_state="Z")
 
-        # Simulated EACCES on a live own-UID /proc/<pid>/cwd holds fail-closed as proc_unreadable!
+        # Unreadable /proc root itself still holds fail-closed as proc_unreadable!
+        with pytest.raises(WT.WorktreeRefused) as missing_proc:
+            WT.remove(str(wt1), store=store, env=env_creator, proc_root=tmp_path / "no-such-proc", self_pid=4001)
+        assert missing_proc.value.code == "proc_unreadable"
+
+        # Desk D-744 rev 1: simulated EACCES on a live own-UID /proc/<pid>/cwd does NOT hold
+        # when no positive match exists, counts proc_unreadable == 1 honestly, and NEVER aborts
+        # scanning later PIDs for positive cwd/cmdline matches!
         _add_fake_proc(world["proc_root"], 4003, cwd=tmp_path, cmdline=b"gpg-agent\x00--supervised\x00")
         real_readlink = os.readlink
 
@@ -267,14 +274,20 @@ def test_worktree_add_and_remove_lifecycle_authorization_and_proc_checks(
             return real_readlink(p, *a, **kw)
 
         monkeypatch.setattr(os, "readlink", eacces_readlink)
-        with pytest.raises(WT.WorktreeRefused) as unread:
+        # Positive readable cwd on later PID 4004 still holds alongside EACCES PID 4003.
+        _add_fake_proc(world["proc_root"], 4004, cwd=wt1, cmdline=b"bash\x00")
+        with pytest.raises(WT.WorktreeRefused) as cwd_after_eacces:
             WT.remove(str(wt1), store=store, env=env_creator, proc_root=world["proc_root"], self_pid=4001)
-        assert unread.value.code == "proc_unreadable"
-        monkeypatch.setattr(os, "readlink", real_readlink)
-        # Clean 4003 up so removal can proceed.
-        for child in (world["proc_root"] / "4003").iterdir():
+        assert cwd_after_eacces.value.code == "proc_cwd_in_use"
+        # Positive readable cmdline on later PID 4004 also still holds alongside EACCES PID 4003.
+        _add_fake_proc(world["proc_root"], 4004, cwd=tmp_path, cmdline=f"rg\x00foo\x00{wt1}/README.md\x00".encode())
+        with pytest.raises(WT.WorktreeRefused) as cmd_after_eacces:
+            WT.remove(str(wt1), store=store, env=env_creator, proc_root=world["proc_root"], self_pid=4001)
+        assert cmd_after_eacces.value.code == "proc_cmdline_in_use"
+        # Remove busy PID 4004, keeping EACCES PID 4003 live: removal MUST succeed with proc_unreadable == 1.
+        for child in (world["proc_root"] / "4004").iterdir():
             child.unlink()
-        (world["proc_root"] / "4003").rmdir()
+        (world["proc_root"] / "4004").rmdir()
 
         # Unmerged commit still allowed on explicit worktree remove (no uncontracted merge gate!).
         _commit(wt1, "local_only.txt", "wip\n", "local unmerged")
@@ -290,7 +303,13 @@ def test_worktree_add_and_remove_lifecycle_authorization_and_proc_checks(
         assert removed["ok"] is True
         assert removed["state"] == "removed"
         assert removed["removed_by"] == "ses_lead"
+        assert removed["proc_unreadable"] == 1
         assert not wt1.exists()
+
+        monkeypatch.setattr(os, "readlink", real_readlink)
+        for child in (world["proc_root"] / "4003").iterdir():
+            child.unlink()
+        (world["proc_root"] / "4003").rmdir()
 
         after = room.dev_roots(root_path=os.path.realpath(wt1))["items"][0]
         assert after["state"] == "removed"
@@ -309,6 +328,7 @@ def test_worktree_add_and_remove_lifecycle_authorization_and_proc_checks(
         )
         assert removed2["ok"] is True
         assert removed2["removed_by"] == "ses_primary"
+        assert removed2["proc_unreadable"] == 0
         assert not wt2.exists()
     finally:
         store.close()
@@ -559,10 +579,11 @@ def test_worktree_cli_via_isolated_oc_engine_dir(
     assert rc_rm == 0
     out_rm = json.loads(capsys.readouterr().out)
     assert out_rm["ok"] is True and out_rm["state"] == "removed"
+    assert out_rm["proc_unreadable"] == 0
     assert not wt_cli.exists()
 
 
-def test_proc_check_other_uid_cwd_vs_cmdline_and_clean_eacces_hold(
+def test_proc_check_other_uid_cwd_vs_cmdline_and_clean_eacces_count(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -583,7 +604,8 @@ def test_proc_check_other_uid_cwd_vs_cmdline_and_clean_eacces_hold(
             scratch_root=world["scratch_root"],
         )
 
-        # Other-UID PID (my_uid != st_uid): unreadable cwd does NOT hold, while matching cmdline DOES hold.
+        # Other-UID PID (my_uid != st_uid): unreadable cwd does NOT hold or increment proc_unreadable,
+        # while matching cmdline DOES hold.
         _add_fake_proc(world["proc_root"], 5001, cwd=tmp_path, cmdline=b"/sbin/init\x00")
         real_readlink = os.readlink
 
@@ -593,26 +615,80 @@ def test_proc_check_other_uid_cwd_vs_cmdline_and_clean_eacces_hold(
             return real_readlink(p, *a, **kw)
 
         monkeypatch.setattr(os, "readlink", eacces_5001)
-        ok_other, code_other, _ = DA.check_proc_in_use(
+        ok_other, code_other, _, unread_other = DA.check_proc_in_use(
             str(sc),
             proc_root=world["proc_root"],
             self_pid=9999,
             my_uid=os.geteuid() + 1,
         )
-        assert ok_other is True and code_other == ""
+        assert ok_other is True and code_other == "" and unread_other == 0
 
         # Same other-UID PID with cmdline referencing sc MUST hold.
         _add_fake_proc(world["proc_root"], 5001, cwd=tmp_path, cmdline=f"root-tool\x00--dir={sc}\x00".encode())
-        ok_cmd, code_cmd, _ = DA.check_proc_in_use(
+        ok_cmd, code_cmd, _, unread_cmd = DA.check_proc_in_use(
             str(sc),
             proc_root=world["proc_root"],
             self_pid=9999,
             my_uid=os.geteuid() + 1,
         )
-        assert ok_cmd is False and code_cmd == "proc_cmdline_in_use"
+        assert ok_cmd is False and code_cmd == "proc_cmdline_in_use" and unread_cmd == 0
 
-        # Own-UID live PID with EACCES on cwd holds dev_artifacts clean with proc_unreadable count.
+        # Unreadable /proc root itself still holds dev_artifacts clean fail-closed.
+        res_bad_root = DA.clean(
+            "[ap:SEAL99]",
+            apply=True,
+            store=store,
+            env={"OPENCODE_SESSION_ID": "ses_w"},
+            repos_root=world["repos_root"],
+            scratch_root=world["scratch_root"],
+            proc_root=tmp_path / "unreadable-proc-root",
+            self_pid=9999,
+        )
+        assert res_bad_root["removed"] == []
+        assert res_bad_root["held_by_reason"] == {"proc_unreadable": 1}
+        assert sc.exists()
+
+        # Desk D-744 rev 1: own-UID PID 5001 with EACCES on cwd PLUS positive readable cwd/cmdline
+        # on later PID 5002 STILL holds dev_artifacts clean while reporting proc_unreadable == 1.
         _add_fake_proc(world["proc_root"], 5001, cwd=tmp_path, cmdline=b"gpg-agent\x00--supervised\x00")
+        _add_fake_proc(world["proc_root"], 5002, cwd=sc, cmdline=b"bash\x00")
+        res_busy_cwd = DA.clean(
+            "[ap:SEAL99]",
+            apply=True,
+            store=store,
+            env={"OPENCODE_SESSION_ID": "ses_w"},
+            repos_root=world["repos_root"],
+            scratch_root=world["scratch_root"],
+            proc_root=world["proc_root"],
+            self_pid=9999,
+        )
+        assert res_busy_cwd["removed"] == []
+        assert res_busy_cwd["held_by_reason"] == {"proc_cwd_in_use": 1}
+        assert res_busy_cwd["proc_unreadable"] == 1
+        assert sc.exists()
+
+        _add_fake_proc(world["proc_root"], 5002, cwd=tmp_path, cmdline=f"rg\x00foo\x00{sc}/x\x00".encode())
+        res_busy_cmd = DA.clean(
+            "[ap:SEAL99]",
+            apply=True,
+            store=store,
+            env={"OPENCODE_SESSION_ID": "ses_w"},
+            repos_root=world["repos_root"],
+            scratch_root=world["scratch_root"],
+            proc_root=world["proc_root"],
+            self_pid=9999,
+        )
+        assert res_busy_cmd["removed"] == []
+        assert res_busy_cmd["held_by_reason"] == {"proc_cmdline_in_use": 1}
+        assert res_busy_cmd["proc_unreadable"] == 1
+        assert sc.exists()
+
+        for child in (world["proc_root"] / "5002").iterdir():
+            child.unlink()
+        (world["proc_root"] / "5002").rmdir()
+
+        # Own-UID live PID 5001 with EACCES on cwd alone does NOT hold: DA.clean removes sc
+        # and reports held == [] and proc_unreadable == 1 honestly.
         res = DA.clean(
             "[ap:SEAL99]",
             apply=True,
@@ -623,9 +699,41 @@ def test_proc_check_other_uid_cwd_vs_cmdline_and_clean_eacces_hold(
             proc_root=world["proc_root"],
             self_pid=9999,
         )
-        assert res["removed"] == []
-        assert res["held_by_reason"] == {"proc_unreadable": 1}
-        assert sc.exists()
+        assert res["held"] == []
+        assert res["held_by_reason"] == {}
+        assert len(res["removed"]) == 1
+        assert res["proc_unreadable"] == 1
+        assert not sc.exists()
+
+        # Explicit --path clean also succeeds alongside EACCES PID 5001 and reports proc_unreadable == 1
+        # in both preview (apply=False) and removal (apply=True) outputs.
+        hand_wt = world["scratch_root"] / "hand-eacces-wt"
+        _git(world["primary"], "worktree", "add", "-q", "-b", "hand-eacces-br", str(hand_wt), "origin/main")
+        res_path_dry = DA.clean(
+            path=str(hand_wt),
+            apply=False,
+            store=store,
+            env={"OPENCODE_SESSION_ID": "ses_w"},
+            proc_root=world["proc_root"],
+            self_pid=9999,
+        )
+        assert res_path_dry["held"] == []
+        assert len(res_path_dry["would_remove"]) == 1
+        assert res_path_dry["proc_unreadable"] == 1
+        assert hand_wt.exists()
+
+        res_path_apply = DA.clean(
+            path=str(hand_wt),
+            apply=True,
+            store=store,
+            env={"OPENCODE_SESSION_ID": "ses_w"},
+            proc_root=world["proc_root"],
+            self_pid=9999,
+        )
+        assert res_path_apply["held"] == []
+        assert len(res_path_apply["removed"]) == 1
+        assert res_path_apply["proc_unreadable"] == 1
+        assert not hand_wt.exists()
     finally:
         store.close()
 

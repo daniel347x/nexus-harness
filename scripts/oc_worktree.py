@@ -7,8 +7,11 @@
 Dispatched by `scripts/oc.sh` (`oc_worktree.py`). Every created worktree commits one
 `dev_roots(kind='worktree', state='active')` row in Store module `dev_roots` once
 `git -C <repo> worktree add` succeeds; removal verifies an attested caller (creator,
-program lead, or `role:primary`), git cleanliness, and a fail-closed `/proc` check
-before running `git -C <repo_path> worktree remove` and marking `state='removed'`.
+program lead, or `role:primary`), git cleanliness, and a single OS `/proc` check
+(positive readable matches and unreadable `/proc` root hold fail-closed; unreadable
+per-PID `/proc/<pid>` entries are counted honestly in `proc_unreadable` without
+holding, Desk D-744 rev 1) before running `git -C <repo_path> worktree remove`
+and marking `state='removed'`.
 """
 from __future__ import annotations
 
@@ -185,7 +188,7 @@ def add(
 #   id=oc_worktree@remove,
 #   slice_labels=opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Remove one tracked worktree via git -C repo_path worktree remove and mark its dev_roots row removed: verifies Room.dev_roots row, I-3 caller authorization (creator, program lead, or role:primary), git clean (no change/untracked/stash), and fail-closed /proc check.,
+#   comment=Remove one tracked worktree via git -C repo_path worktree remove and mark its dev_roots row removed: verifies Room.dev_roots row, I-3 caller authorization (creator, program lead, or role:primary), git clean (no change/untracked/stash), and single OS /proc check (positive readable matches and unreadable /proc root hold fail-closed; unreadable per-PID entries reported honestly in proc_unreadable without holding, Desk D-744 rev 1).,
 # ]
 def remove(
     path: str,
@@ -268,7 +271,7 @@ def remove(
         if not ok:
             raise WorktreeRefused(code, detail)
 
-        ok, code, detail = dev_roots_lib.check_proc_in_use(
+        ok, code, detail, proc_unreadable = dev_roots_lib.check_proc_in_use(
             canon_root,
             proc_root=proc_root,
             self_pid=self_pid,
@@ -298,6 +301,7 @@ def remove(
             "state": "removed",
             "removed_at": now_iso,
             "removed_by": caller,
+            "proc_unreadable": proc_unreadable,
         }
     finally:
         if opened_store is not None:
