@@ -1,7 +1,7 @@
 """Manual-paste browser adapter for Claude Code's monthly sign-in (F1 §3.8).
 
 All annual setup-token machinery is deleted; `renew_login` verifies engine auth status and bound
-provider profile scope, and writes `login_signins(label, signed_in_at, signed_in_by)` inside
+provider profile scope, and writes `login_signins(label, signed_in_at)` inside
 `Store.write("login")`.
 """
 from __future__ import annotations
@@ -128,14 +128,13 @@ def run_login_flow(argv: list[str], env: dict[str, str], request_code: Callable[
 #   id=opc@renew_claude_login,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Renew an enrolled monthly Claude login folder through the native browser flow, verify engine auth status and bound provider profile scope against enrollment, and record login_signins(label, signed_in_at, signed_in_by) inside Store.write('login').,
+#   comment=Renew an enrolled monthly Claude login folder through the native browser flow, verify engine auth status and bound provider profile scope against enrollment, and record login_signins(label, signed_in_at) inside Store.write('login').,
 # ]
 def renew_login(
     label: str,
     request_code: Callable[[str], str],
     *,
     store: Any = None,
-    signed_in_by: str = "operator",
     registry_file: str | Path | None = None,
     flow_runner: Callable[[list[str], dict[str, str], Callable[[str], str]], None] | None = None,
     auth_reader: Callable[[str | None], dict[str, Any]] | None = None,
@@ -196,7 +195,7 @@ def renew_login(
         target_store = Store.open()
         owned_store = True
     try:
-        rec = accounts.record_signin(label, store=target_store, signed_in_by=signed_in_by, now=now)
+        rec = accounts.record_signin(label, store=target_store, now=now)
     finally:
         if owned_store:
             target_store.close()
@@ -208,5 +207,4 @@ def renew_login(
         "scope": scope,
         "login_expires_at": actual.get("loginExpiresAt"),
         "signed_in_at": rec["signed_in_at"],
-        "signed_in_by": rec["signed_in_by"],
     }

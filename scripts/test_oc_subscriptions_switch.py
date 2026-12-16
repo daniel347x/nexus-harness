@@ -38,8 +38,8 @@ def test_claude_switch_uses_room_login_selection_and_oc_claude_accounts_use(tmp_
     login_schema.ensure(store)
     with store.write("login") as tx:
         tx.execute(
-            "INSERT INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at, selected_by) "
-            "VALUES ('claude', 'home', 'default', 'h@example.com', 'acc/org', 3, '2026-12-15T00:00:00Z', 'cc-1')"
+            "INSERT INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at) "
+            "VALUES ('claude', 'home', 'default', 'h@example.com', 'acc/org', 3, '2026-12-15T00:00:00Z')"
         )
     called = []
 

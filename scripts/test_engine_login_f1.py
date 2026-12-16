@@ -234,7 +234,6 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
             target_a,
             0,
             store=store,
-            selected_by="activation",
             registry_file=reg,
             auth_reader=lambda d: auth_map[d],
             profile_reader=lambda d: prof_map[d],
@@ -246,7 +245,6 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
             target_a,
             0,
             store=store,
-            selected_by="activation",
             registry_file=reg,
             auth_reader=lambda d: auth_map[d],
             profile_reader=lambda d: prof_map[d],
@@ -264,7 +262,6 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
             target_b,
             1,
             store=store,
-            selected_by="cc-primary",
             registry_file=reg,
             auth_reader=lambda d: auth_map[d],
             profile_reader=lambda d: prof_map[d],
@@ -277,7 +274,6 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
                 target_a,
                 1,
                 store=store,
-                selected_by="cc-other",
                 registry_file=reg,
                 auth_reader=lambda d: auth_map[d],
                 profile_reader=lambda d: prof_map[d],
@@ -292,7 +288,6 @@ def test_accounts_commit_selection_cas_fixed_target_and_no_legacy_reconstruction
                 target_a,
                 2,
                 store=store,
-                selected_by="cc-other",
                 registry_file=reg,
                 auth_reader=lambda d: auth_map[d],
                 profile_reader=lambda d: prof_map[d],
@@ -545,16 +540,22 @@ def test_f1_x3_x4_x13_x15_fillers_and_renew_login_records_signin(tmp_path: Path)
             "personal",
             lambda _url: "code#state",
             store=store,
-            signed_in_by="dan",
             registry_file=reg,
             flow_runner=lambda _argv, _env, cb: cb("https://claude.ai/oauth/authorize?code=true"),
             auth_reader=lambda _d: _ok_auth(EMAIL_A),
             profile_reader=lambda _d: _ok_profile(EMAIL_A, SCOPE_A),
             now=1700000000.0,
         )
-        assert res["label"] == "personal" and res["signed_in_by"] == "dan"
+        assert res["label"] == "personal" and set(res) == {
+            "label",
+            "config_dir",
+            "identity",
+            "scope",
+            "login_expires_at",
+            "signed_in_at",
+        }
         signins = Room(store).login_signins()["items"]
-        assert len(signins) == 1 and signins[0]["label"] == "personal" and signins[0]["signed_in_by"] == "dan"
+        assert len(signins) == 1 and signins[0]["label"] == "personal" and set(signins[0]) == {"label", "signed_in_at"}
     finally:
         store.close()
 
@@ -669,6 +670,11 @@ def test_host_use_account_and_account_status_attestation(tmp_path: Path, monkeyp
 
         # Peer-attested job:oc-login-watch admitted over peer_sock.
         monkeypatch.setattr(
+            accounts,
+            "prepare_shared_directory",
+            lambda directory, *, mirror_preferences=True, **kw: {"shared": [], "private": []},
+        )
+        monkeypatch.setattr(
             identity,
             "attested_peer_unit",
             lambda _sock, *, required_act=None, config_path=None: ("job", "oc-login-watch"),
@@ -682,7 +688,15 @@ def test_host_use_account_and_account_status_attestation(tmp_path: Path, monkeyp
             profile_reader=lambda d: _ok_profile(EMAIL_A, SCOPE_A) if d is None else _ok_profile(EMAIL_B, SCOPE_B),
         )
         assert res2["outcome"] == "committed" and res2["version"] == 2
-        assert res2["selection"]["selected_by"] == "job:oc-login-watch"
+        assert set(res2["selection"]) == {
+            "engine",
+            "label",
+            "config_dir",
+            "identity",
+            "scope",
+            "version",
+            "selected_at",
+        }
 
         # account_status reads Room + registry only.
         st = asyncio.run(host.dispatch({"method": "account_status", "params": {"registry_file": str(reg)}}))

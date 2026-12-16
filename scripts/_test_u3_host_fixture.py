@@ -79,15 +79,14 @@ def seed_login_selection(
     scope: str = "acct/org",
     version: int = 1,
     selected_at: float = 1000.0,
-    selected_by: str = "cc-test-seed",
 ) -> None:
-    """Seed one login_selection row using the live 8-column Destination 2 schema."""
+    """Seed one login_selection row using the live 7-column Destination 2 §3.8 schema."""
     with store.write("login") as tx:
         tx.execute(
             "INSERT OR REPLACE INTO login_selection "
-            "(engine, label, config_dir, identity, scope, version, selected_at, selected_by) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (engine, label, config_dir, identity_value, scope, version, selected_at, selected_by),
+            "(engine, label, config_dir, identity, scope, version, selected_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (engine, label, config_dir, identity_value, scope, version, selected_at),
         )
 
 

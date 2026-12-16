@@ -105,8 +105,8 @@ def _seed_writer_login(store: EngineStore) -> None:
     with store.write('login') as tx:
         tx.execute(
             'INSERT OR REPLACE INTO login_selection '
-            '(engine, label, config_dir, identity, scope, version, selected_at, selected_by) '
-            "VALUES ('claude', ?, 'default', ?, ?, 1, '2026-12-16T00:00:00Z', 'test')",
+            '(engine, label, config_dir, identity, scope, version, selected_at) '
+            "VALUES ('claude', ?, 'default', ?, ?, 1, '2026-12-16T00:00:00Z')",
             ('writer-acct', WRITER_LOGIN, WRITER_SCOPE),
         )
 

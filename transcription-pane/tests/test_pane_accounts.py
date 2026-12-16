@@ -173,7 +173,7 @@ def test_use_calls_unit_threes_commit_selection_directly_and_lazily(monkeypatch)
                         or {**target, 'epoch': 2})
     answer = claude_accounts.AccountSwitch().use('work')
     assert calls == [({'label': 'work', 'config_dir': '/f', 'identity': 'id'}, 1,
-                      {'store': store, 'selected_by': 'app:oc-manager-app'})]
+                      {'store': store})]
     assert store.closed is True
     assert answer['selected']['epoch'] == 2 and answer['changed'] is True
 

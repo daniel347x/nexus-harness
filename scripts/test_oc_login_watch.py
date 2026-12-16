@@ -165,8 +165,8 @@ def _seed_session(store: Store, cfg: Path, sid: str, *, role: str, login_id: str
 def _select(store: Store, *, label: str, config_dir: str, ident: str, scope: str, version: int = 1) -> None:
     with store.write("login") as tx:
         tx.execute(
-            """INSERT INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at, selected_by)
-               VALUES ('claude', ?, ?, ?, ?, ?, '2026-12-15T12:00:00Z', 'activation')
+            """INSERT INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at)
+               VALUES ('claude', ?, ?, ?, ?, ?, '2026-12-15T12:00:00Z')
                ON CONFLICT(engine) DO UPDATE SET
                    label=excluded.label, config_dir=excluded.config_dir,
                    identity=excluded.identity, scope=excluded.scope, version=excluded.version""",
@@ -243,7 +243,7 @@ def test_notices_go_to_inbox(tmp_path: Path) -> None:
     store, reg, cfg, folder_b = _setup_env(tmp_path)
     try:
         _select(store, label="work", config_dir=folder_b, ident=ID_B, scope=SCOPE_B, version=1)
-        accounts.record_signin("work", store=store, signed_in_by="dan", now=NOW - 10 * 86400)
+        accounts.record_signin("work", store=store, now=NOW - 10 * 86400)
         sent: list[dict] = []
         oc_login_watch.run_once(
             store=store,
@@ -268,7 +268,7 @@ def test_sign_in_age_reminder_never_claims_expiry(tmp_path: Path) -> None:
     """Locked ID: sign-in age reminder states age only and never claims an expiry time."""
     store, reg, cfg, _folder_b = _setup_env(tmp_path)
     try:
-        accounts.record_signin("personal", store=store, signed_in_by="dan", now=NOW - 9 * 86400)
+        accounts.record_signin("personal", store=store, now=NOW - 9 * 86400)
         sent: list[dict] = []
         oc_login_watch.run_once(
             store=store,
