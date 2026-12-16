@@ -1,13 +1,12 @@
 """9d attribution witnesses on the rebuilt v7 usage ledger.
 
-Attribution is declared, never inferred. A session's program root and role are Room's: `usage_db_sources` copies
-them, `usage_db_lines` labels one line from that program's kind (a helper inherits its parent's line),
+Attribution is declared, never inferred. A session's program root, standing seat and role are Room's:
+`usage_db_sources` copies them, `usage_db_lines` labels one line from that program's kind (a helper inherits its parent's line),
 `usage_db_report` totals by program, and `usage_db_claude` reads a transcript only at the path Room records. A
 pre-cutover row keeps the values it already carried.
 
-The deleted readers this file used to lean on — `engine.meta.vocab`, `oc_stamp`, `usage_db_sources.role()`,
-`oc_view_usage`, `oc_view_now`, `program_cards`, `session_kinds`, `claude_headless` — are gone with the v6 build, and
-nothing here reaches for them."""
+The retired role ladder and `engine.meta.vocab` are not attribution sources. The standing-seat witness also
+checks the real CLI and pane usage projections against the classified private ledger."""
 from __future__ import annotations
 
 import importlib.util
@@ -242,6 +241,92 @@ class Reporting(unittest.TestCase):
         line = dict(self.db.execute("SELECT * FROM session_lines WHERE session_id='ses-boom'").fetchone())
         self.assertEqual((line["line"], line["line_basis"]), (None, "no program"))
         self.assertEqual((line["kind"], line["kind_basis"]), ("not recorded", "not recorded"))
+
+
+def test_real_room_standing_seats_file_spend_under_their_declared_lanes(tmp_path, monkeypatch):
+    """WO-6: program-less standing births, not synthetic lane programs, reach both spend readers."""
+    from engine.room import Room as EngineRoom
+    from engine.state import start_write_modules
+    from engine.state import schema as state_schema, sessions as state_sessions
+    from engine.store import Store
+    import oc_view_usage
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "transcription-pane"))
+    import pane_tokens
+
+    with Store.memory() as private:
+        state_schema.ensure(private)
+        room = EngineRoom.over(private)
+        db = connect(tmp_path / "usage.sqlite")
+        try:
+            for number, name in enumerate(("desk", "inbox", "allocator"), 1):
+                sid = f"ses-private-standing-{number}"
+                with private.write(start_write_modules()) as tx:
+                    state_sessions.start(tx, core_row={
+                        "id": sid, "engine": "opencode", "program": None, "program_kind": "freestanding",
+                        "seat": f"role:{name}", "role": "standing", "close_on_done": 0,
+                        "excluded_families": [], "label": f"Unrelated label {number}",
+                    }, now=START + 5)
+                born = room.session(sid, live=False)
+                assert born["ok"] is True
+                assert born["data"]["program"] is None
+                assert born["data"]["seat"] == f"role:{name}"
+                db.execute("INSERT INTO ingest_sessions(session_id, engine, discovered_at) VALUES (?,?,?)",
+                           (sid, "opencode", START))
+                _add_call(db, sid, number)
+            result = classify_sessions(db, room)
+            assert result["errors"] == []
+            db.commit()
+            rows = {r["id"]: dict(r) for r in db.execute("SELECT * FROM sessions")}
+            for number, name in enumerate(("desk", "inbox", "allocator"), 1):
+                row = rows[f"ses-private-standing-{number}"]
+                assert (row["program_root"], row["attribution_kind"], row["attribution_source"],
+                        row["attribution"], row["seat_role"]) == (
+                            f"lane:{name}", "lane", "room", "Room session.seat", "standing")
+                program = dict(db.execute("SELECT * FROM programs WHERE id=?", (f"lane:{name}",)).fetchone())
+                assert program["unit_kind"] == "lane"
+                assert program["name"] == f"{name.capitalize()} agent"
+
+            cli = oc_view_usage.build_usage(db, START, END, room=room)
+            lanes = {r["lane"]: r for r in cli["rows"]}
+            assert set(lanes) == {"desk", "inbox", "allocator"}
+            assert lanes["desk"]["title"] == "Desk agent"
+            assert all(r["total"]["api_proxy_usd"] == 1.0 for r in lanes.values())
+
+            pane = pane_tokens.compute(db, pane_tokens.plan({
+                "schemaVersion": 1, "from": START, "to": END, "bucket": 300,
+            }), clock=lambda: END)
+            pane_rows = {r["key"]: r for r in pane["rows"]}
+            assert set(pane_rows) == {"lane:desk", "lane:inbox", "lane:allocator"}
+            assert pane_rows["lane:desk"]["label"] == "Desk agent"
+            assert all(r["tokens"] == 1050 and r["trips"] == 1 for r in pane_rows.values())
+        finally:
+            db.close()
+
+
+def test_standing_lane_never_comes_from_a_title_role_or_id_prefix(tmp_path):
+    """Only an exact recoverable seat counts; a recorded program always keeps ownership."""
+    sessions = {
+        "desk-looking-id": record("desk-looking-id", role="desk", label="Desk agent"),
+        "ses-primary": record("ses-primary", role="standing", seat="role:primary", label="Desk-001"),
+        "ses-unknown": record("ses-unknown", role="standing", seat="role:desk-old", label="Desk-002"),
+        "ses-case": record("ses-case", role="standing", seat="role:Desk", label="Desk-003"),
+        "ses-program": record("ses-program", program=PROG, seat="role:desk"),
+    }
+    db = connect(tmp_path / "usage.sqlite")
+    try:
+        for sid in sessions:
+            db.execute("INSERT INTO ingest_sessions(session_id, engine, discovered_at) VALUES (?,?,?)",
+                       (sid, "opencode", START))
+        assert classify_sessions(db, Room(sessions))["errors"] == []
+        rows = {r["id"]: dict(r) for r in db.execute("SELECT * FROM sessions")}
+        for sid in set(sessions) - {"ses-program"}:
+            assert rows[sid]["program_root"] is None
+            assert rows[sid]["attribution_kind"] == rows[sid]["attribution_source"] == "unattributed"
+        assert rows["ses-program"]["program_root"] == PROG
+        assert rows["ses-program"]["attribution"] == "Room session record"
+    finally:
+        db.close()
 
 
 class ClaudeTranscripts(unittest.TestCase):

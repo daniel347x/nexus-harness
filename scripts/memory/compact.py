@@ -272,12 +272,17 @@ def build_copy(source, destination, cfg, *, now_ms: int | None = None):
 #   id=opc-memory@compact_index,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Explicit operator conversion stops both memory timers, drains the existing ingest lock, retains a complete read-only-source backup, proves the new windowed compact file and swaps atomically; copy proofs touch neither timers nor the configured live index.,
+#   comment=Explicit operator conversion stops and restarts both memory timers through the X-12 registry-declared managers, drains the existing ingest lock, retains a complete read-only-source backup, proves the new compact file and swaps atomically; copy proofs touch neither timers nor the configured live index.,
 # ]
-def run(args, cfg):
-    """Convert only on explicit request; the Manager supplies the quiet moment."""
+def run(args, cfg, *, registry_path=None):
+    """Convert in the operator's quiet moment, using the unit owner's registry manager routing."""
     if args.copy:
         return build_copy(Path(args.copy).expanduser(), Path(args.output).expanduser(), cfg)
+    pair_managers = units._resolve_managers(registry_path=registry_path)
+    timer_groups = [
+        (manager, tuple(timer for timer in units.TIMERS if pair_managers[timer] == manager))
+        for manager in dict.fromkeys(pair_managers.values())
+    ]
     index = Path(cfg["index_path"])
     state = Path(cfg["state_dir"])
     state.mkdir(parents=True, exist_ok=True)
@@ -285,7 +290,8 @@ def run(args, cfg):
     retained = index.with_name(index.name + ".pre-compact-" + stamp)
     temporary = temporary_file(index.parent, index.name + ".compact-")
     try:
-        units._sudo("systemctl", "stop", *units.TIMERS)
+        for manager, timers in timer_groups:
+            units._run_systemctl(manager, "stop", *timers)
         with (state / "ingest.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             # Online backup includes every committed WAL page without changing the source.
@@ -311,4 +317,5 @@ def run(args, cfg):
             return result
     finally:
         remove_temporary(temporary)
-        units._sudo("systemctl", "start", *units.TIMERS)
+        for manager, timers in timer_groups:
+            units._run_systemctl(manager, "start", *timers)

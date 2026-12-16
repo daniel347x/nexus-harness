@@ -8,7 +8,8 @@ User=@USER@
 Group=@USER@
 Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
-# Three minutes after History's capture (:10 :25 :40 :55). Skips itself (exit 0) while another ingest runs.
+# Three minutes after History's capture (:10 :25 :40 :55). Exit 1 (INGEST_LOCK_HELD) is a non-fault lock skip.
+SuccessExitStatus=1
 ExecStart=/bin/bash "@OC_SH@" mem ingest
 ExecStopPost=/bin/bash "@OC_SH@" engine stopped
 # Hung-run limit: measured 2026-12-15 from systemd system journal 2026-12-11T00:58:17Z..2026-12-15T11:09:42Z

@@ -204,7 +204,7 @@ def env(tmp_path, monkeypatch):
         "workflowy": {"working_parent": "[ap:U3KYEY]"},
     }
     monkeypatch.setattr(claims, "_now", lambda: NOW)
-    monkeypatch.setattr(claims, "_ingest", lambda levels: None)
+    monkeypatch.setattr(claims, "_ingest", lambda levels, **kwargs: None)
     add_turn(db)
     yield Namespace(repo=repo, db=db, cfg=cfg, root=tmp_path)
     db.close()
@@ -1303,6 +1303,61 @@ def test_ingest_uses_only_the_declared_exit_codes(env, monkeypatch, capsys, retu
                            "--levels", "1,2", "--no-embed"]
     assert calls[0][1] == {"capture_output": True, "text": True}
     assert capsys.readouterr().err == ""
+
+
+def test_post_commit_lock_skip_keeps_add_confirm_and_revoke_successful(env, monkeypatch, capsys):
+    """WO-4: a busy refresh cannot turn an emitted, durable claim commit into a failure."""
+    import subprocess
+    import oc_mem
+
+    monkeypatch.setattr(claims, "_ingest", REAL_INGEST)
+    real_run = subprocess.run
+    refreshes = []
+
+    def run(command, **kwargs):
+        if command[:4] != ["bash", str(claims.REPO / "scripts/oc.sh"), "mem", "ingest"]:
+            return real_run(command, **kwargs)
+        assert command[4:] == ["--levels", "4", "--no-embed"]
+        assert kwargs == {"capture_output": True, "text": True}
+        # At the refresh boundary the authoritative row and its Git render already exist.
+        row = contents(env)[0]
+        assert row["id"] in env.repo.show("memory/claims/audits-and-findings.md")
+        refreshes.append((row, env.repo.head()))
+        # Deliberately misleading prose: the exit code alone decides the lock skip.
+        return subprocess.CompletedProcess(command, oc_mem.INGEST_LOCK_HELD, "fatal failure", "")
+
+    monkeypatch.setattr(claims.subprocess, "run", run)
+    assert add(env, draft()) == 0
+    addition = capsys.readouterr()
+    assert "Claim committed; memory refresh skipped" in addition.err
+    added = json.loads(addition.out.splitlines()[-1])
+    ident = added["written"][0]["id"]
+    assert added["commit"] == refreshes[-1][1]
+    assert refreshes[-1][0]["state"] == "active"
+
+    args = Namespace(store=env.db, claim_id=ident, by_turn=REF, json=True, reason="Dan replaced the rule.")
+    assert claims.cmd_claim_confirm(args, env.cfg) == 0
+    confirmed = capsys.readouterr()
+    assert "Claim committed; memory refresh skipped" in confirmed.err
+    assert json.loads(confirmed.out)["claim"]["confirmed_at"] == "2026-12-02T12:00:00Z"
+
+    assert claims.cmd_claim_revoke(args, env.cfg) == 0
+    revoked = capsys.readouterr()
+    assert "Claim committed; memory refresh skipped" in revoked.err
+    assert json.loads(revoked.out)["claim"]["state"] == "revoked"
+    assert refreshes[-1][0]["state"] == "revoked"
+    assert len(refreshes) == 3
+    assert len({commit for _row, commit in refreshes}) == 3
+
+
+@pytest.mark.parametrize("returncode", [2, 7, -15])
+def test_post_commit_refresh_still_reports_real_failures(env, monkeypatch, returncode):
+    """Only INGEST_LOCK_HELD is informational, never an arbitrary failure or signal."""
+    monkeypatch.setattr(claims, "_ingest", REAL_INGEST)
+    monkeypatch.setattr(claims.subprocess, "run", lambda *args, **kwargs: Namespace(
+        returncode=returncode, stdout="another ingest holds the lock", stderr=""))
+    with pytest.raises(RuntimeError, match=f"Memory ingest exited {returncode}:"):
+        claims._ingest("4", post_commit=True)
 
 
 def test_held_ingest_lock_refuses_loudly_and_preserves_anchor(env, monkeypatch, capsys):

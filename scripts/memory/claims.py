@@ -156,14 +156,17 @@ def _record_run(cfg, run, *, written=(), refused=(), superseded=(), commit=None,
         claims.update_run(record["run"], summary=summary)
 
 
-def _ingest(levels: str) -> None:
-    """Refresh by the owner's exit contract; output is diagnostic, never outcome state."""
-    from oc_mem import INGEST_SUCCESS, INGEST_UNBUILT_ONLY
+def _ingest(levels: str, *, post_commit: bool = False) -> None:
+    """Refresh by exit code; only an explicitly post-commit refresh may skip a held lock."""
+    from oc_mem import INGEST_LOCK_HELD, INGEST_SUCCESS, INGEST_UNBUILT_ONLY
 
     command = ["bash", str(REPO / "scripts/oc.sh"), "mem", "ingest",
                "--levels", levels, "--no-embed"]
     done = subprocess.run(command, capture_output=True, text=True)
     text = (done.stdout or "") + (done.stderr or "")
+    if post_commit and done.returncode == INGEST_LOCK_HELD:
+        print("Claim committed; memory refresh skipped because another ingest holds the lock.", file=sys.stderr)
+        return
     if done.returncode not in (INGEST_SUCCESS, INGEST_UNBUILT_ONLY):
         raise RuntimeError(f"Memory ingest exited {done.returncode}: {text.strip()}")
     if text.strip():
@@ -272,10 +275,10 @@ class DigestBundle:
 #   id=memory-claims@cmd_claim_add,
 #   slice_labels=opc-memory,opc-desk-rulings,
 #   kind=ast,
-#   comment=Writes verified level-4 claims for the claim writer (I-3 started_by_job='job:oc-mem-claims') or a terminal: verifies quotations against the index, enforces mem_claim_runs.state='running' whenever --run is supplied (refusing run_not_running), commits rows to claims.sqlite3 first, then submits one strictly one-way S10 topic render request whose applier reads only ClaimsStore.,
+#   comment=Writes verified level-4 claims for the claim writer (I-3 started_by_job='job:oc-mem-claims') or a terminal: verifies quotations, enforces mem_claim_runs.state='running' for --run, commits claims.sqlite3, then requests its one-way S10 topic render; a post-commit ingest lock skip is informational by exit code.,
 # ]
 def cmd_claim_add(args, cfg, *, room=None, env=None) -> int:
-    """Verify quotations against the index, commit to SQLite, then request a one-way render."""
+    """Verify, commit and render claims; a held post-commit refresh lock is informational."""
     dry = getattr(args, "dry_run", False)
     if dry:
         category, sid = _caller_identity(room=room, env=env)
@@ -374,11 +377,12 @@ def cmd_claim_add(args, cfg, *, room=None, env=None) -> int:
     lines.extend(f"{claim['id']} · {claim['topic']} · {claim['heading']}" for claim in accepted)
     _emit(args, data, "\n".join(lines))
     if accepted and not dry:
-        _ingest("4")
+        _ingest("4", post_commit=True)
     return 1 if refused else 0
 
 
 def _change_claim(args, cfg, operation, *, room=None, env=None) -> int:
+    """Commit and render a claim change; a held post-commit refresh lock is informational."""
     allowed = _allowed(args, room=room, env=env)
     if allowed is None:
         return 1
@@ -423,7 +427,7 @@ def _change_claim(args, cfg, operation, *, room=None, env=None) -> int:
         raise ValueError(failed.error) from None
     sha = None if done.get("commit") in (None, "noop") else done.get("commit")
     _emit(args, {"claim": updated, "commit": sha}, f"{ident} · {operation} · commit {sha or 'unchanged'}")
-    _ingest("4")
+    _ingest("4", post_commit=True)
     return 0
 
 
