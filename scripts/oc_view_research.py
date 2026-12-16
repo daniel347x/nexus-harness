@@ -810,8 +810,7 @@ def _prepare_tool_research(run: dict, bundle: dict, tools: dict) -> dict:
     target = str(run.get("target") or run.get("program"))
     asked = f'"{target}"' if re.fullmatch(r"\[ap:[A-Za-z0-9]+\]", target) else shlex.quote(target)
     launcher = shlex.quote(str(stable_entry("scripts/oc.sh", origin=__file__)))
-    check = f" --check-model {shlex.quote(str(run['checkModel']))}" if run.get("checkModel") else ""
-    ask_flags = f"--max 540 --when-idle 300 --check-answer{check}"
+    ask_flags = "--wait --max 540"
     sources = scratch / "other-sources.json"
     earlier_files = [row["path"] for row in thread.get("offered") or [] if row.get("path")]
 

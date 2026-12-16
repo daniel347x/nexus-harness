@@ -1542,8 +1542,8 @@ async def run_result_pages(args: argparse.Namespace, handles: list[str], *, room
 
             lines.append(
                 f"A question about a fork's result goes to the fork itself, not the boom (it answers about "
-                f"programs): bash {stable_entry('scripts/oc.sh', origin=__file__)} ask {fork} --max 540 "
-                f"--when-idle 300 <<'EOF' … EOF"
+                f"programs): bash {stable_entry('scripts/oc.sh', origin=__file__)} ask {fork} --wait --max 540 "
+                f"<<'EOF' … EOF"
             )
     print("\n".join(lines))
     return 0 if any("error" not in v for v in views) else 2
@@ -2196,19 +2196,20 @@ BOOM_SEAT_LAUNCHERS = ("oc_view.answer", "oc_view.research", "boom_answerer", "b
 
 def boom_seat_caller(env=None, *, room: Any = None) -> str | None:
     """Identify whether the calling process is a Boom seat strictly via I-3 session_identity + Room.session(S)."""
-    from engine.identity import session_identity
+    from engine.identity import IdentityRefused, session_identity
     from engine.room import Room
 
-    identity = session_identity(env=os.environ if env is None else env)
-    if identity is None or not identity.session_id:
+    try:
+        sid = session_identity(os.environ if env is None else env)
+    except IdentityRefused:
         return None
     owned = room is None
     active_room = Room.open() if owned else room
     try:
-        ans = active_room.session(identity.session_id, live=False)
+        ans = active_room.session(sid, live=False)
         if _room_error_code(ans) == "not_found":
             return None
-        _require_room_ok(ans, f"Room.session({identity.session_id})")
+        _require_room_ok(ans, f"Room.session({sid})")
         data = ans.get("data") if isinstance(ans.get("data"), dict) else {}
     finally:
         if owned:
@@ -2241,32 +2242,6 @@ def _combiner_model(value):
         raise argparse.ArgumentTypeError(str(error)) from None
 
 
-def _default_check_model() -> str:
-    """Read --check-model's default from model_catalog.claude_launch_descriptor (zero oc_ask dependency)."""
-    import model_catalog
-
-    desc = model_catalog.claude_launch_descriptor()
-    choice = desc.get("launch_default") or desc.get("default")
-    if isinstance(choice, dict) and choice.get("model"):
-        effort = choice.get("effort")
-        return f"{choice['model']}:{effort}" if effort else str(choice["model"])
-    if isinstance(choice, str) and choice.strip():
-        return choice.strip()
-    raise RuntimeError("check_model_not_declared: claude_launch_descriptor missing launch_default")
-
-
-def _check_model(value):
-    """--check-model MODEL[:EFFORT] -> 'model:effort' via shared sealed_choice (zero oc_ask dependency)."""
-    from oc_view_summary import sealed_choice
-
-    if not str(value or "").strip():
-        raise argparse.ArgumentTypeError("a Claude model id is required, e.g. claude-opus-5-5:xhigh")
-    try:
-        return ":".join(sealed_choice(value, "xhigh"))
-    except ValueError as error:
-        raise argparse.ArgumentTypeError(str(error)) from None
-
-
 def _sealed_model(ap, value, parse, default):
     """Sealed call model: explicit flag or declared default (zero environment twins)."""
     if value is not None:
@@ -2281,7 +2256,7 @@ def _sealed_model(ap, value, parse, default):
 #   id=oc-view@main,
 #   slice_labels=opc-basic,opc-boom,
 #   kind=ast,
-#   comment=CLI entry point for oc.sh view: routes usage, history, find, NOW, running, recent, and named views strictly over Room with --programless/--exclusions Boom scope flags, model_catalog --check-model default, and zero legacy env overrides or pre-cutover gates.,
+#   comment=CLI entry point for oc.sh view: routes usage, history, find, NOW, running, recent, and named views strictly over Room with --programless/--exclusions Boom scope flags and zero legacy env overrides or pre-cutover gates.,
 # ]
 def main(argv: list[str] | None = None) -> None:
     """Route usage, selectors and accounts through Room and Boom's declared contracts."""
@@ -2320,8 +2295,6 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--helper-agent", metavar="AGENT", default=None, help="gatherer helper override")
     ap.add_argument("--combiner-model", metavar="MODEL[:EFFORT]", type=_combiner_model, default=None,
                     help=f"question selector (default {TOOL_COMBINER_MODEL})")
-    ap.add_argument("--check-model", metavar="MODEL[:EFFORT]", type=_check_model, default=None,
-                    help="ask checker (default from model_catalog)")
     ap.add_argument("--programless", action="store_true",
                     help="explicitly declare a programless Boom/research run")
     ap.add_argument("--exclusions", metavar="FAMILIES", default=None,
@@ -2417,7 +2390,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.tools:
             args.research_agent = runs[0].get("researchAgent")
             args.answer_agent, args.helper_agent = runs[0].get("answerAgent"), runs[0].get("helperAgent")
-            args.check_model, args.combiner_model = runs[0].get("checkModel"), runs[0].get("combinerModel")
+            args.combiner_model = runs[0].get("combinerModel")
         args.wait_on_runs = [(run["program"], run["runId"]) for run in runs]
     from oc_view_cache import effective_hint
 
@@ -2435,7 +2408,6 @@ def main(argv: list[str] | None = None) -> None:
             ("--answer-agent", args.answer_agent),
             ("--helper-agent", args.helper_agent),
             ("--combiner-model", args.combiner_model),
-            ("--check-model", args.check_model),
         )
         if given is not None
     ]
@@ -2452,7 +2424,6 @@ def main(argv: list[str] | None = None) -> None:
                 "has --combiner-model"
             )
         args.combiner_model = _sealed_model(ap, args.combiner_model, _combiner_model, TOOL_COMBINER_MODEL)
-        args.check_model = _sealed_model(ap, args.check_model, _check_model, _default_check_model())
     args.lines_explicit = any(a == "--lines" or a.startswith("--lines=") for a in argv)
     if args.recent < 0 or args.lines < 1 or args.conductors < 1 or args.finished < 0:
         ap.error("--recent/--finished must be nonnegative and --lines/--conductors must be positive")
@@ -2523,7 +2494,7 @@ def main(argv: list[str] | None = None) -> None:
             ap.error(
                 f"{classic[0]} belongs to the named-program/--recent views; the NOW view takes --since, -v, --all, "
                 "--json, --records, --no-summary, --summary-model, --tools, --answer-agent, --research-agent, "
-                "--helper-agent, --combiner-model, --check-model, --programless, --exclusions, --hint, --hint-file, "
+                "--helper-agent, --combiner-model, --programless, --exclusions, --hint, --hint-file, "
                 "--keep-under, --prompt-author, --refresh, --wait, --wait-on and --no-workflowy"
             )
         if args.verbose and args.summary:

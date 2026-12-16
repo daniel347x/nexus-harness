@@ -913,7 +913,7 @@ class Inventory:
 #   id=oc-telemetry@load_steps,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Stateless conversation loader dispatching strictly on Room engine to claude_records, agy_records, or opencode_records (zero local cache, zero legacy DBs, zero prefix guessing).,
+#   comment=Stateless conversation loader dispatching strictly on Room engine to claude_records, agy_records, or opencode_records (zero local cache, zero legacy DBs, zero prefix guessing, refusing missing Neon engine_session_id with CopyUnavailableError).,
 # ]
 def load_steps(inv: Inventory, s: dict, use_cache: bool = False) -> tuple[list[dict], str]:
     """Read compact steps strictly from the session's engine decoder; never caches and never guesses engine."""
@@ -932,9 +932,14 @@ def load_steps(inv: Inventory, s: dict, use_cache: bool = False) -> tuple[list[d
         tp = s.get("transcript_path")
         if not tp:
             raise agy_records.CopyUnavailableError(f"copy unavailable: {s['sid']} has no transcript_path")
+        engine_sid = s.get("engine_session_id")
+        if not isinstance(engine_sid, str) or not engine_sid.strip():
+            raise agy_records.CopyUnavailableError(
+                f"copy unavailable: {s['sid']} has no recorded engine_session_id"
+            )
         conv = agy_records.read_conversation(
             tp,
-            engine_session_id=s.get("engine_session_id") or s["sid"],
+            engine_session_id=engine_sid.strip(),
             host_session_id=s["sid"],
             retained=s.get("run_dir"),
             include_tool_bodies=True,
