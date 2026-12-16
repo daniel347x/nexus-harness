@@ -2650,3 +2650,174 @@ def test_cmd_status_and_run_dry_run_room_only_over_open_done_released(tmp_path, 
         assert json.loads(capsys.readouterr().out)["error"]["code"] == "item_claimed"
     finally:
         store.close()
+
+
+def test_relay_from_primary_key_replay_transfer_kind_check(tmp_path, monkeypatch):
+    """WO-20: relay_from_primary compares request transfer_kind strictly; reusing primary_relay key with --revises refuses relay_key_mismatch."""
+    store, room, desk, _cfg = _open_world(tmp_path)
+    try:
+        _patch_opencode_sessions(monkeypatch, "ses_desk_run")
+        shared_body = "Shared explicit relay body from file F."
+
+        # 1. Primary relays a passed role:primary ask with key K and explicit body F (no --revises -> primary_relay).
+        m_pri = _insert_passed_message(
+            store, key="ask:wo20:1", kind="ask", sender="ses_asker", to="role:primary", passed_to="ses_primary", passed_seq=1
+        )
+        rel1 = desk.relay_from_primary(
+            [m_pri], key="wo20-k", body=shared_body, caller="ses_primary", env=_env("ses_primary"), now=200.0
+        )
+        assert rel1["created"] is True
+        rel1_mid = rel1["relay_message_id"]
+        assert room.desk_relay_for_root(m_pri)["data"]["transfer_kind"] == "primary_relay"
+
+        # Exact replay of primary_relay returns created=False.
+        rel1_rep = desk.relay_from_primary(
+            [m_pri], key="wo20-k", body=shared_body, caller="ses_primary", env=_env("ses_primary"), now=205.0
+        )
+        assert rel1_rep["created"] is False and rel1_rep["relay_message_id"] == rel1_mid
+
+        # 2. Desk processes and finishes ruling DR-prior (custodian stays role:desk).
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state='passed', passed_to='ses_desk', passed_seq=1, passed_at=210.0 WHERE id=?",
+                (rel1_mid,),
+            )
+        r1 = desk.start_run(
+            "ses_desk",
+            [rel1_mid],
+            run_id="DK-20261215-000950",
+            engine="opencode",
+            requested_model="openai/gpt-6-sol",
+            env=_env("ses_desk"),
+            catalog=_CATALOG,
+            now=215.0,
+        )
+        dr1, _, _ = desk.commit_ruling(
+            "DK-20261215-000950",
+            m_pri,
+            _draft_payload(outcome="decided", root_message_id=m_pri),
+            deliver="answer",
+            caller=r1["desk_session"],
+            env=_env(r1["desk_session"]),
+            now=220.0,
+        )
+        desk.finish_run("DK-20261215-000950", caller=r1["desk_session"], env=_env(r1["desk_session"]), now=225.0)
+
+        # 3. Reusing key K + identical body F WITH --revises DR-prior MUST refuse relay_key_mismatch (not silently return created=False!).
+        with pytest.raises(StateRefused) as exc_rev_reuse:
+            desk.relay_from_primary(
+                [m_pri],
+                key="wo20-k",
+                revises=dr1["id"],
+                body=shared_body,
+                caller="ses_primary",
+                env=_env("ses_primary"),
+                now=230.0,
+            )
+        assert exc_rev_reuse.value.code == "relay_key_mismatch"
+        assert room.desk_relay_for_root(m_pri)["data"]["transfer_kind"] == "primary_relay"
+
+        # 4. Fresh key with --revises DR-prior creates primary_revision; exact replay returns created=False;
+        # reusing that key without --revises refuses relay_key_mismatch.
+        rev1 = desk.relay_from_primary(
+            [m_pri],
+            key="wo20-k-rev",
+            revises=dr1["id"],
+            body=shared_body,
+            caller="ses_primary",
+            env=_env("ses_primary"),
+            now=235.0,
+        )
+        assert rev1["created"] is True
+        latest_rev = room.desk_relay_for_root(m_pri)["data"]
+        assert latest_rev["transfer_kind"] == "primary_revision"
+        assert latest_rev["from_seat"] == "role:desk"
+
+        rev1_rep = desk.relay_from_primary(
+            [m_pri],
+            key="wo20-k-rev",
+            revises=dr1["id"],
+            body=shared_body,
+            caller="ses_primary",
+            env=_env("ses_primary"),
+            now=240.0,
+        )
+        assert rev1_rep["created"] is False and rev1_rep["relay_message_id"] == rev1["relay_message_id"]
+
+        with pytest.raises(StateRefused) as exc_plain_reuse:
+            desk.relay_from_primary(
+                [m_pri],
+                key="wo20-k-rev",
+                revises=None,
+                body=shared_body,
+                caller="ses_primary",
+                env=_env("ses_primary"),
+                now=245.0,
+            )
+        assert exc_plain_reuse.value.code == "relay_key_mismatch"
+
+        # 5. Case (1) primary-custody revision (--revises after to-manager returns custody to role:primary)
+        # records transfer_kind='primary_revision' so exact replay returns created=False and non-revision replay refuses.
+        m_pri2 = _insert_passed_message(
+            store, key="ask:wo20:2", kind="ask", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=2
+        )
+        r2 = desk.start_run(
+            "ses_desk",
+            [m_pri2],
+            run_id="DK-20261215-000951",
+            engine="opencode",
+            requested_model="openai/gpt-6-sol",
+            env=_env("ses_desk"),
+            catalog=_CATALOG,
+            now=250.0,
+        )
+        dr2, _, _ = desk.commit_ruling(
+            "DK-20261215-000951",
+            m_pri2,
+            _draft_payload(outcome="to-manager", root_message_id=m_pri2),
+            deliver="to-manager",
+            caller=r2["desk_session"],
+            env=_env(r2["desk_session"]),
+            now=255.0,
+        )
+        desk.finish_run("DK-20261215-000951", caller=r2["desk_session"], env=_env(r2["desk_session"]), now=260.0)
+        assert room.desk_relay_for_root(m_pri2)["data"]["to_seat"] == "role:primary"
+
+        rev2 = desk.relay_from_primary(
+            [m_pri2],
+            key="wo20-k-pri-rev",
+            revises=dr2["id"],
+            body=shared_body,
+            caller="ses_primary",
+            env=_env("ses_primary"),
+            now=265.0,
+        )
+        assert rev2["created"] is True
+        latest_rev2 = room.desk_relay_for_root(m_pri2)["data"]
+        assert latest_rev2["from_seat"] == "role:primary"
+        assert latest_rev2["transfer_kind"] == "primary_revision"
+
+        rev2_rep = desk.relay_from_primary(
+            [m_pri2],
+            key="wo20-k-pri-rev",
+            revises=dr2["id"],
+            body=shared_body,
+            caller="ses_primary",
+            env=_env("ses_primary"),
+            now=270.0,
+        )
+        assert rev2_rep["created"] is False and rev2_rep["relay_message_id"] == rev2["relay_message_id"]
+
+        with pytest.raises(StateRefused) as exc_pri_rev_mismatch:
+            desk.relay_from_primary(
+                [m_pri2],
+                key="wo20-k-pri-rev",
+                revises=None,
+                body=shared_body,
+                caller="ses_primary",
+                env=_env("ses_primary"),
+                now=275.0,
+            )
+        assert exc_pri_rev_mismatch.value.code == "relay_key_mismatch"
+    finally:
+        store.close()
