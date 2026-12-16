@@ -1043,3 +1043,481 @@ def test_claude_delete_guard_notice_failure_never_overturns_denial(
     finally:
         h.close_stores()
         eng.close()
+
+
+# ---------------------------------------------------------------------------
+# H6 Leg 2a · F1 X4 one-shape call & reply proofs (no inspect probe, no cascade)
+# ---------------------------------------------------------------------------
+
+_X4_TEST_OVERRIDE: Any = None
+
+
+def _make_f1_with_x4_override(ctx: Any) -> dict[str, Any]:
+    """Real importable factory (zero fake sys.modules) preserving F1 X1/X3/X13/X15 while swapping X4."""
+    hooks = login_fillers.build_fillers(ctx)
+    assert _X4_TEST_OVERRIDE is not None
+    hooks["X4"] = _X4_TEST_OVERRIDE
+    return hooks
+
+
+def _stage_f1_x4_override_toml(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, x4_fn: Any) -> Path:
+    from engine import identity as engine_identity
+
+    monkeypatch.setattr(sys.modules[__name__], "_X4_TEST_OVERRIDE", x4_fn)
+    cfg = tmp_path / "field_ownership_x4_test.toml"
+    cfg.write_text(
+        '[[extension_fillers]]\n'
+        'piece = "F1"\n'
+        f'factory = "{__name__}:_make_f1_with_x4_override"\n'
+        'interfaces = ["X1", "X3", "X4", "X13", "X15"]\n'
+        'store_modules = []\n\n'
+        '[[message_key_families]]\n'
+        'piece = "F1"\n'
+        'prefixes = ["claude-refusal:"]\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(engine_identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+    return cfg
+
+
+def _write_wrong_reply_shape_cli(
+    tmp_path: Path,
+    *,
+    filename: str = "fake_wrong_reply_shape.py",
+    applied_model: str = "claude-opus-4-6",
+    account_email: str = WRITER_EMAIL,
+    org_uuid: str = "org-uuid-h6",
+) -> Path:
+    """Emit a single-wrapped initialize control_response (missing nested 'response' body)."""
+    script = tmp_path / filename
+    script.write_text(
+        "import json, sys\n"
+        f"MODEL = {applied_model!r}\n"
+        f"EMAIL = {account_email!r}\n"
+        f"ORG_UUID = {org_uuid!r}\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'model': MODEL}), flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    line = line.strip()\n"
+        "    if not line:\n"
+        "        continue\n"
+        "    msg = json.loads(line)\n"
+        "    if msg.get('type') == 'control_request':\n"
+        "        rid = msg['request_id']\n"
+        "        sub = msg['request']['subtype']\n"
+        "        if sub == 'initialize':\n"
+        "            # Wrong shape: account/org placed directly on control_response.response (no inner response).\n"
+        "            print(json.dumps({'type': 'control_response', 'response': {\n"
+        "                'subtype': 'success',\n"
+        "                'request_id': rid,\n"
+        "                'account': {'email': EMAIL},\n"
+        "                'stored_login_organization_uuid': ORG_UUID,\n"
+        "            }}), flush=True)\n"
+        "        elif sub == 'get_settings':\n"
+        "            body = {'applied': {'model': MODEL, 'effort': 'high'}, 'errors': [], 'withheld': False, 'apiProvider': 'firstParty'}\n"
+        "            print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': body}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    return script
+
+
+def test_host_initialize_calls_real_f1_x4_with_expected_identity_scope_and_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real-config sealed-writer launch calls F1 X4 with expected_identity, expected_scope, and unwrapped body."""
+    _stage_oc_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", tmp_path / "missing.json")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    eng = _open_full_engine(tmp_path)
+
+    real_build_fillers = login_fillers.build_fillers
+    x4_calls: list[dict[str, Any]] = []
+
+    def _spying_build_fillers(ctx: Any) -> dict[str, Any]:
+        hooks = real_build_fillers(ctx)
+        real_x4 = hooks["X4"]
+
+        def _spy_x4(
+            tx: Any = None,
+            *,
+            phase: str = "initialize",
+            session: str | None = None,
+            generation: int | None = None,
+            expected_identity: str | None = None,
+            expected_scope: str | None = None,
+            reply: Any = None,
+            exclude_message_id: int | None = None,
+        ) -> dict[str, Any]:
+            x4_calls.append(
+                {
+                    "phase": phase,
+                    "session": session,
+                    "generation": generation,
+                    "expected_identity": expected_identity,
+                    "expected_scope": expected_scope,
+                    "reply": reply,
+                    "exclude_message_id": exclude_message_id,
+                }
+            )
+            return real_x4(
+                tx,
+                phase=phase,
+                session=session,
+                generation=generation,
+                expected_identity=expected_identity,
+                expected_scope=expected_scope,
+                reply=reply,
+                exclude_message_id=exclude_message_id,
+            )
+
+        hooks["X4"] = _spy_x4
+        return hooks
+
+    monkeypatch.setattr(login_fillers, "build_fillers", _spying_build_fillers)
+
+    ok_script = _write_fake_writer_cli(
+        tmp_path,
+        filename="fake_x4_ok.py",
+        account_email=WRITER_EMAIL,
+        org_uuid="org-uuid-h6",
+        assistant_text="Verified X4.",
+        result_field="Verified X4.",
+    )
+    bad_org_script = _write_fake_writer_cli(
+        tmp_path,
+        filename="fake_x4_bad_org.py",
+        account_email=WRITER_EMAIL,
+        org_uuid="org-WRONG",
+        assistant_text="Should never run.",
+        result_field="Should never run.",
+    )
+
+    h_ok = host_mod.Host(
+        root=tmp_path / "host-x4-ok",
+        socket_path=tmp_path / "host-x4-ok.sock",
+        engine_store=eng,
+        launch_builder=_real_build_with_fake_cli(ok_script),
+    )
+    h_bad = host_mod.Host(
+        root=tmp_path / "host-x4-bad",
+        socket_path=tmp_path / "host-x4-bad.sock",
+        engine_store=eng,
+        launch_builder=_real_build_with_fake_cli(bad_org_script),
+    )
+
+    async def scenario() -> None:
+        t1 = asyncio.create_task(channels.tail_tick(h_ok))
+        t2 = asyncio.create_task(channels.tail_tick(h_bad))
+        try:
+            # 1. Matching real-config sealed-writer launch passes both expectations and exact unwrapped body.
+            resp_ok = await _rpc_over_socketpair(
+                h_ok,
+                {
+                    "method": "launch",
+                    "params": {
+                        "cwd": str(tmp_path),
+                        "model": "anthropic/claude-opus-4-6",
+                        "effort": "high",
+                        "system_prompt": "sys",
+                        "role": "worker",
+                        "close_on_done": 1,
+                        "sealed_writer": True,
+                        "output_tokens": 2048,
+                        "one_shot_user": "verify x4",
+                        "preflight": dict(REAL_PREFLIGHT),
+                        "account": dict(DEFAULT_ACCOUNT),
+                    },
+                },
+            )
+            assert resp_ok["ok"] is True, resp_ok
+            exec_ok = resp_ok["result"]["execution_id"]
+            assert len(x4_calls) == 1
+            assert x4_calls[0] == {
+                "phase": "initialize",
+                "session": exec_ok,
+                "generation": 1,
+                "expected_identity": REAL_PREFLIGHT["login"],
+                "expected_scope": REAL_PREFLIGHT["login_scope"],
+                "reply": {
+                    "account": {"email": WRITER_EMAIL},
+                    "stored_login_organization_uuid": "org-uuid-h6",
+                },
+                "exclude_message_id": None,
+            }
+
+            # 2. Mismatched org_uuid is refused by real F1 X4 with initialize_org_mismatch and failed-start close.
+            uid_bad = str(uuid.uuid4())
+            exec_bad = f"cc-{uid_bad}"
+            resp_bad = await _rpc_over_socketpair(
+                h_bad,
+                {
+                    "method": "launch",
+                    "params": {
+                        "native_uuid": uid_bad,
+                        "cwd": str(tmp_path),
+                        "model": "anthropic/claude-opus-4-6",
+                        "effort": "high",
+                        "system_prompt": "sys",
+                        "role": "worker",
+                        "close_on_done": 1,
+                        "sealed_writer": True,
+                        "one_shot_user": "should fail x4",
+                        "preflight": dict(REAL_PREFLIGHT),
+                        "account": dict(DEFAULT_ACCOUNT),
+                    },
+                },
+            )
+            assert resp_bad["ok"] is False, resp_bad
+            assert resp_bad["code"] == "initialize_org_mismatch", resp_bad
+            row_bad = eng.read(
+                "SELECT close_requested_by, drained_generation FROM sessions WHERE id = ?",
+                (exec_bad,),
+            )[0]
+            assert row_bad["close_requested_by"] == "claude-host"
+            assert row_bad["drained_generation"] == 1
+        finally:
+            t1.cancel()
+            t2.cancel()
+            await asyncio.gather(t1, t2, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h_ok.close_stores()
+        h_bad.close_stores()
+        eng.close()
+
+
+def test_host_initialize_x4_wrong_signature_double_fails_loudly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An X4 double omitting expected_identity/expected_scope raises TypeError instead of being probed/tolerated."""
+    _stage_oc_config(tmp_path, monkeypatch)
+    cfg_path = _stage_workflowy_config(tmp_path)
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    entered: list[dict[str, Any]] = []
+
+    def _wrong_sig_x4(tx: Any, *, phase: str, session: str, generation: int, reply: Any = None) -> None:
+        entered.append({"phase": phase, "session": session, "generation": generation, "reply": reply})
+
+    _stage_f1_x4_override_toml(tmp_path, monkeypatch, _wrong_sig_x4)
+    eng = _open_full_engine(tmp_path)
+    script = _write_fake_writer_cli(tmp_path, filename="fake_x4_sig.py")
+    h = host_mod.Host(
+        root=tmp_path / "host-x4-sig",
+        socket_path=tmp_path / "host-x4-sig.sock",
+        engine_store=eng,
+        launch_builder=_real_build_with_fake_cli(script),
+    )
+
+    async def scenario() -> None:
+        tail_task = asyncio.create_task(channels.tail_tick(h))
+        try:
+            # 1. Direct Host.launch(..., await_confirmation=True) raises TypeError loudly.
+            uid1 = str(uuid.uuid4())
+            exec1 = f"cc-{uid1}"
+            with pytest.raises(TypeError, match="expected_identity"):
+                await h.launch(
+                    native_uuid=uid1,
+                    cwd=str(tmp_path),
+                    model="anthropic/claude-opus-4-6",
+                    effort="high",
+                    system_prompt="sys",
+                    role="worker",
+                    preflight=dict(REAL_PREFLIGHT),
+                    account=dict(DEFAULT_ACCOUNT),
+                    await_confirmation=True,
+                )
+            sess1 = h.sessions.get(uid1)
+            if sess1 is not None:
+                await sess1.drained_event.wait()
+            assert entered == []
+            row1 = eng.read("SELECT close_requested_by, drained_generation FROM sessions WHERE id = ?", (exec1,))[0]
+            assert row1["close_requested_by"] == "claude-host"
+            assert row1["drained_generation"] == 1
+
+            # 2. Sealed-writer IPC launch also fails loudly with initialize_failed naming TypeError.
+            uid2 = str(uuid.uuid4())
+            exec2 = f"cc-{uid2}"
+            resp = await _rpc_over_socketpair(
+                h,
+                {
+                    "method": "launch",
+                    "params": {
+                        "native_uuid": uid2,
+                        "cwd": str(tmp_path),
+                        "model": "anthropic/claude-opus-4-6",
+                        "effort": "high",
+                        "system_prompt": "sys",
+                        "role": "worker",
+                        "close_on_done": 1,
+                        "sealed_writer": True,
+                        "one_shot_user": "hello",
+                        "preflight": dict(REAL_PREFLIGHT),
+                        "account": dict(DEFAULT_ACCOUNT),
+                    },
+                },
+            )
+            assert resp["ok"] is False, resp
+            assert resp["code"] == "initialize_failed", resp
+            assert "TypeError" in resp["message"], resp
+            assert "expected_identity" in resp["message"], resp
+            assert entered == []
+            row2 = eng.read("SELECT close_requested_by, drained_generation FROM sessions WHERE id = ?", (exec2,))[0]
+            assert row2["close_requested_by"] == "claude-host"
+            assert row2["drained_generation"] == 1
+        finally:
+            tail_task.cancel()
+            await asyncio.gather(tail_task, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+def test_host_initialize_x4_wrong_reply_shape_fails_loudly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A single-wrapped or flat initialize reply fails loudly with KeyError instead of cascading."""
+    _stage_oc_config(tmp_path, monkeypatch)
+    cfg_path = _stage_workflowy_config(tmp_path)
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    eng = _open_full_engine(tmp_path)
+    bad_reply_script = _write_wrong_reply_shape_cli(tmp_path)
+
+    # 1. With REAL config/field_ownership.toml F1 X4: single-wrapped reply raises KeyError('response').
+    h_real = host_mod.Host(
+        root=tmp_path / "host-bad-reply-real",
+        socket_path=tmp_path / "host-bad-reply-real.sock",
+        engine_store=eng,
+        launch_builder=_real_build_with_fake_cli(bad_reply_script),
+    )
+
+    async def scenario_real() -> None:
+        tail_task = asyncio.create_task(channels.tail_tick(h_real))
+        try:
+            uid1 = str(uuid.uuid4())
+            exec1 = f"cc-{uid1}"
+            with pytest.raises(KeyError, match="response"):
+                await h_real.launch(
+                    native_uuid=uid1,
+                    cwd=str(tmp_path),
+                    model="anthropic/claude-opus-4-6",
+                    effort="high",
+                    system_prompt="sys",
+                    role="worker",
+                    preflight=dict(REAL_PREFLIGHT),
+                    account=dict(DEFAULT_ACCOUNT),
+                    await_confirmation=True,
+                )
+            sess1 = h_real.sessions.get(uid1)
+            if sess1 is not None:
+                await sess1.drained_event.wait()
+            row1 = eng.read("SELECT close_requested_by, drained_generation FROM sessions WHERE id = ?", (exec1,))[0]
+            assert row1["close_requested_by"] == "claude-host"
+            assert row1["drained_generation"] == 1
+
+            uid2 = str(uuid.uuid4())
+            exec2 = f"cc-{uid2}"
+            resp = await _rpc_over_socketpair(
+                h_real,
+                {
+                    "method": "launch",
+                    "params": {
+                        "native_uuid": uid2,
+                        "cwd": str(tmp_path),
+                        "model": "anthropic/claude-opus-4-6",
+                        "effort": "high",
+                        "system_prompt": "sys",
+                        "role": "worker",
+                        "close_on_done": 1,
+                        "sealed_writer": True,
+                        "one_shot_user": "hello",
+                        "preflight": dict(REAL_PREFLIGHT),
+                        "account": dict(DEFAULT_ACCOUNT),
+                    },
+                },
+            )
+            assert resp["ok"] is False, resp
+            assert resp["code"] == "initialize_failed", resp
+            assert "KeyError" in resp["message"], resp
+            assert "response" in resp["message"], resp
+            row2 = eng.read("SELECT close_requested_by, drained_generation FROM sessions WHERE id = ?", (exec2,))[0]
+            assert row2["close_requested_by"] == "claude-host"
+            assert row2["drained_generation"] == 1
+        finally:
+            tail_task.cancel()
+            await asyncio.gather(tail_task, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario_real())
+    finally:
+        h_real.close_stores()
+
+    # 2. Even with a permissive real-signature X4 double, wrong reply shape raises KeyError before X4 runs.
+    seen_calls: list[dict[str, Any]] = []
+
+    def _permissive_real_sig_x4(
+        tx: Any = None,
+        *,
+        phase: str = "initialize",
+        session: str | None = None,
+        generation: int | None = None,
+        expected_identity: str | None = None,
+        expected_scope: str | None = None,
+        reply: Any = None,
+        exclude_message_id: int | None = None,
+    ) -> dict[str, Any]:
+        seen_calls.append(
+            {
+                "phase": phase,
+                "session": session,
+                "generation": generation,
+                "expected_identity": expected_identity,
+                "expected_scope": expected_scope,
+                "reply": reply,
+                "exclude_message_id": exclude_message_id,
+            }
+        )
+        return {"ok": True}
+
+    _stage_f1_x4_override_toml(tmp_path, monkeypatch, _permissive_real_sig_x4)
+    h_double = host_mod.Host(
+        root=tmp_path / "host-bad-reply-double",
+        socket_path=tmp_path / "host-bad-reply-double.sock",
+        engine_store=eng,
+        launch_builder=_real_build_with_fake_cli(bad_reply_script),
+    )
+
+    async def scenario_double() -> None:
+        tail_task = asyncio.create_task(channels.tail_tick(h_double))
+        try:
+            uid3 = str(uuid.uuid4())
+            with pytest.raises(KeyError, match="response"):
+                await h_double.launch(
+                    native_uuid=uid3,
+                    cwd=str(tmp_path),
+                    model="anthropic/claude-opus-4-6",
+                    effort="high",
+                    system_prompt="sys",
+                    role="worker",
+                    preflight=dict(REAL_PREFLIGHT),
+                    account=dict(DEFAULT_ACCOUNT),
+                    await_confirmation=True,
+                )
+            sess3 = h_double.sessions.get(uid3)
+            if sess3 is not None:
+                await sess3.drained_event.wait()
+            assert seen_calls == []
+        finally:
+            tail_task.cancel()
+            await asyncio.gather(tail_task, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario_double())
+    finally:
+        h_double.close_stores()
+        eng.close()

@@ -2338,31 +2338,17 @@ class Host:
                         )
                         expected_identity = sess_rows[0]["login"] if sess_rows else None
                         expected_scope = sess_rows[0]["login_scope"] if sess_rows else None
-                        outer = reply.get("response") if isinstance(reply, Mapping) else None
-                        init_body = (
-                            outer.get("response")
-                            if isinstance(outer, Mapping) and isinstance(outer.get("response"), Mapping)
-                            else (outer if isinstance(outer, Mapping) else reply)
-                        )
+                        init_body = reply["response"]["response"]
                         for _piece, hook in x4_hooks:
-                            x4_kwargs: dict[str, Any] = {
-                                "phase": "initialize",
-                                "session": session.execution_id,
-                                "generation": session.generation,
-                                "reply": init_body,
-                            }
-                            try:
-                                hsig = inspect.signature(hook)
-                                h_var_kw = any(
-                                    p.kind == inspect.Parameter.VAR_KEYWORD for p in hsig.parameters.values()
-                                )
-                                if h_var_kw or "expected_identity" in hsig.parameters:
-                                    x4_kwargs["expected_identity"] = expected_identity
-                                if h_var_kw or "expected_scope" in hsig.parameters:
-                                    x4_kwargs["expected_scope"] = expected_scope
-                            except (TypeError, ValueError):
-                                pass
-                            hook(ro_tx, **x4_kwargs)
+                            hook(
+                                ro_tx,
+                                phase="initialize",
+                                session=session.execution_id,
+                                generation=session.generation,
+                                expected_identity=expected_identity,
+                                expected_scope=expected_scope,
+                                reply=init_body,
+                            )
                 except Exception:
                     session.ready = False
                     session.closing = True
