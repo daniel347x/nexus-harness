@@ -55,6 +55,7 @@ from usage_db_store import (
     SCHEMA_VERSION,
     UsageSchemaMismatchError,
     connect,
+    record_meter_build,
     schema_version,
     state_get,
     state_put,
@@ -89,7 +90,7 @@ def _close_room(room) -> None:
 #   id=usage-db@build,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=Rebuilt v7 usage ledger build: verifies PRAGMA user_version == 7, discovers sessions via Room.sessions_born, ingests unsettled OpenCode/Claude/Neon sessions through native decoders, folds dated tap, R11 login, F4/R11 refusals, phases, lines, direct catalog prices (named error preserving unpriced calls on failure), quota sample, bounds, and owner-fact settlement, then post-commit retires closed-day tap files and runs run_daily + incremental_vacuum.,
+#   comment=Rebuilt v7 usage ledger build: verifies PRAGMA user_version == 7, discovers sessions via Room.sessions_born, ingests unsettled OpenCode/Claude/Neon sessions through native decoders, folds dated tap, R11 login, F4/R11 refusals, phases, lines, direct catalog prices (named error preserving unpriced calls on failure), quota sample, bounds, owner-fact settlement, and writes the N-5 meter_builds row (canonical gap set + predecessor-compared changed bit + finished_at) atomically at the build commit, then post-commit retires closed-day tap files and runs run_daily + incremental_vacuum.,
 # ]
 def build(
     db,
@@ -102,6 +103,7 @@ def build(
     catalog_fetcher=None,
     mail_send=None,
     sampler=None,
+    registry_path=None,
 ):
     """Run one complete v7 usage build over Room + engine decoders and commit marks atomically."""
     from usage_db_claude import ingest_claude
@@ -178,13 +180,39 @@ def build(
         if owns_room:
             _close_room(active_room)
 
+    from oc_meter_check import LOOKBACK as METER_LOOKBACK, canonical_gaps_json, inspect_db as inspect_meter_db
+
+    meter_report = inspect_meter_db(
+        db,
+        since=until - METER_LOOKBACK,
+        until=until,
+        registry_path=registry_path,
+    )
+    gaps_json = canonical_gaps_json(meter_report)
+    finished_at = time.time()
     receipt["new_calls"] = db.execute("SELECT count(*) FROM calls").fetchone()[0] - before
     receipt["total_calls"] = db.execute("SELECT count(*) FROM calls").fetchone()[0]
-    receipt["seconds"] = time.time() - started
-    build_id = db.execute(
-        "INSERT INTO builds(started_at,completed_at,since,until,program,receipt) VALUES (?,?,?,?,?,?)",
-        (started, time.time(), since, until, program_arg, json.dumps(receipt)),
-    ).lastrowid
+    receipt["seconds"] = finished_at - started
+    build_id = int(
+        db.execute(
+            "INSERT INTO builds(started_at,completed_at,since,until,program,receipt) VALUES (?,?,?,?,?,?)",
+            (started, finished_at, since, until, program_arg, json.dumps(receipt)),
+        ).lastrowid
+    )
+    meter_row = record_meter_build(
+        db,
+        build_id=build_id,
+        gaps_json=gaps_json,
+        finished_at=finished_at,
+    )
+    receipt["build_id"] = build_id
+    receipt["meter_build"] = {
+        "build_id": build_id,
+        "changed": int(meter_row["changed"]),
+        "gaps": len(json.loads(meter_row["gaps_json"])),
+        "finished_at": float(finished_at),
+    }
+    db.execute("UPDATE builds SET receipt=? WHERE id=?", (json.dumps(receipt), build_id))
     state_put(db, BUILD_KEY, max(until, state_get(db, BUILD_KEY, 0)))
     db.commit()
 
@@ -412,10 +440,10 @@ EXIT_LOCKED = 75
 #   id=usage-db@main,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=The v7 usage CLI shares one per-ledger lock between builds and applied horizon passes; fixed DEFAULT_DB (tests pass --db), read-only commands open readonly=True with zero DDL, pace uses pure display_pace, committed builds invoke oc_meter_check.after_build, and SQLite lock errors return exit 75.,
+#   comment=The v7 usage CLI shares one per-ledger lock between builds and applied horizon passes; fixed DEFAULT_DB (tests pass --db), read-only commands open readonly=True with zero DDL, pace uses pure display_pace, committed builds invoke oc_meter_check.after_build(args.db, through=build_id) directly and loudly, and SQLite lock errors return exit 75.,
 # ]
 def main(argv=None):
-    """Dispatch v7 usage ledger commands and invoke oc_meter_check.after_build after committed builds."""
+    """Dispatch v7 usage ledger commands and invoke oc_meter_check.after_build(db, through=build_id) after committed builds."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -566,7 +594,7 @@ def main(argv=None):
                 with build_lock(args.db):
                     result = build(db, args, since, until)
                 from oc_meter_check import after_build
-                result["meter_check"] = after_build(args.db)
+                result["meter_check"] = after_build(args.db, through=result["build_id"])
                 if args.json:
                     print(json.dumps(result, indent=2))
                 return 0 if result.get("quota", {}).get("ok") else 2

@@ -35,9 +35,53 @@ from usage_db_store import (
 DAY = 86400
 DETAIL_HORIZON_DAYS = 30
 READINGS_HORIZON_DAYS = 45
+DEFAULT_USAGE_CONFIG = Path(__file__).resolve().parent.parent / "config" / "usage.json"
+METER_BUILD_RETENTION_KEY = "meter_build_retention_days"
 ORPHAN = "unattributed:usage"
 REFUSALS_UNTIL_KEY = "refusals:until"
 QUOTA_UNTIL_KEY = "quota:until"
+
+
+class UsageConfigError(ValueError):
+    """Fail-closed configuration error for config/usage.json (zero code defaults, zero env overrides)."""
+
+
+def read_meter_build_retention_days(config_path: str | Path | None = None) -> int:
+    """Read required positive integer meter_build_retention_days from config/usage.json; fail loudly if absent."""
+    cfg_path = DEFAULT_USAGE_CONFIG if config_path is None else Path(config_path)
+    try:
+        raw_text = cfg_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise UsageConfigError(f"usage_config_missing: {cfg_path}") from None
+    except (OSError, UnicodeDecodeError) as error:
+        raise UsageConfigError(f"usage_config_invalid: cannot read {cfg_path}: {error}") from None
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError as error:
+        raise UsageConfigError(f"usage_config_invalid: invalid JSON in {cfg_path}: {error}") from None
+    if not isinstance(parsed, dict):
+        raise UsageConfigError(f"usage_config_invalid: {cfg_path} must be a JSON object")
+    if METER_BUILD_RETENTION_KEY not in parsed:
+        raise UsageConfigError(f"meter_build_retention_days_missing: {METER_BUILD_RETENTION_KEY} absent from {cfg_path}")
+    value = parsed[METER_BUILD_RETENTION_KEY]
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise UsageConfigError(
+            f"meter_build_retention_days_invalid: {METER_BUILD_RETENTION_KEY} must be a positive integer in {cfg_path}, got {value!r}"
+        )
+    return value
+
+
+# @beacon[
+#   id=usage-db-horizon@prune_meter_builds,
+#   slice_labels=opc-stores,opc-usage-store,
+#   kind=ast,
+#   comment=Prune N-5 meter_builds rows strictly by their own finished_at under fail-closed meter_build_retention_days from config/usage.json (zero code default, zero sent bit or cursor).,
+# ]
+def prune_meter_builds(db, *, now: float, config_path: str | Path | None = None) -> int:
+    """Delete meter_builds rows whose own finished_at is older than meter_build_retention_days."""
+    days = read_meter_build_retention_days(config_path)
+    cutoff = float(now) - days * DAY
+    return int(db.execute("DELETE FROM meter_builds WHERE finished_at<?", (cutoff,)).rowcount)
 
 CLOCKS = {
     "calls": "timestamp",
@@ -441,11 +485,13 @@ def _live_bytes(db) -> int:
 #   id=usage-db-horizon@fold,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=O(1) order-closed 30-day detail fold: folds strictly final+order-closed rows per population (Claude/Neon) or contiguous pre-open prefix advancing ingest_sessions.fold_anchor_id (OpenCode), thins aged readings past each source until mark, and runs PRAGMA incremental_vacuum.,
+#   comment=O(1) order-closed 30-day detail fold: folds strictly final+order-closed rows per population (Claude/Neon) or contiguous pre-open prefix advancing ingest_sessions.fold_anchor_id (OpenCode), thins aged readings past each source until mark, prunes N-5 meter_builds by finished_at under fail-closed config/usage.json meter_build_retention_days, and runs PRAGMA incremental_vacuum.,
 # ]
-def fold(db, *, now=None, apply: bool = False) -> dict:
-    """Plan by default; apply folds one session per transaction and runs PRAGMA incremental_vacuum."""
+def fold(db, *, now=None, apply: bool = False, config_path: str | Path | None = None) -> dict:
+    """Plan by default; apply folds one session per transaction, prunes aged meter_builds, and runs PRAGMA incremental_vacuum."""
     now = time.time() if now is None else float(now)
+    meter_days = read_meter_build_retention_days(config_path)
+    meter_cutoff = now - meter_days * DAY
     cutoff = now - DETAIL_HORIZON_DAYS * DAY
     refusals_cutoff = _window_cutoff(db, cutoff, REFUSALS_UNTIL_KEY)
     counts = Counter(dict.fromkeys(CLOCKS, 0))
@@ -460,15 +506,20 @@ def fold(db, *, now=None, apply: bool = False) -> dict:
             counts[table] += len(planned[table])
 
     thin = _reading_deletes(db, now)
+    would_prune_meter_builds = int(
+        db.execute("SELECT count(*) FROM meter_builds WHERE finished_at<?", (meter_cutoff,)).fetchone()[0]
+    )
     result = {
         "ok": True,
         "applied": False,
         "cutoff": cutoff,
         "would_fold": dict(counts),
         "would_thin": {t: len(ids) for t, ids in thin.items()},
+        "would_prune_meter_builds": would_prune_meter_builds,
         "folded_sessions": 0,
         "rows_folded": 0,
         "thinned_rows": 0,
+        "pruned_meter_builds": 0,
         "live_bytes_before": _live_bytes(db),
         "error": "",
     }
@@ -489,6 +540,7 @@ def fold(db, *, now=None, apply: bool = False) -> dict:
                         f"DELETE FROM {table} WHERE rowid IN (SELECT value FROM json_each(?))",
                         (json.dumps(ids),),
                     ).rowcount
+            result["pruned_meter_builds"] = prune_meter_builds(db, now=now, config_path=config_path)
         if db.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
             db.execute("PRAGMA auto_vacuum=INCREMENTAL")
             db.execute("VACUUM")
@@ -506,10 +558,12 @@ def fold(db, *, now=None, apply: bool = False) -> dict:
         raise
 
 
-def run_daily(db, *, now=None):
-    """Run the UTC daily fold + incremental_vacuum once per UTC day."""
+def run_daily(db, *, now=None, config_path: str | Path | None = None):
+    """Run the UTC daily fold + meter_builds retention + incremental_vacuum once per UTC day."""
     now = time.time() if now is None else float(now)
     day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
     if state_get(db, "horizon_last_day") == day:
         return None
-    return fold(db, now=now, apply=True)
+    if config_path is None:
+        return fold(db, now=now, apply=True)
+    return fold(db, now=now, apply=True, config_path=config_path)
