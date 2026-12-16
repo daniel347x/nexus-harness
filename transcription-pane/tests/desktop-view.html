@@ -1,327 +1,100 @@
-<!doctype html><meta charset="utf-8"><title>The desktop View pane — actual Manager App page (Claude and OpenCode mode), actual sidebar page, actual View page, inert transport</title>
+<!doctype html><meta charset="utf-8"><title>Desktop accounts and View on the actual current shell — inert transport</title>
 <style>body{margin:0}#pane{width:1400px;height:1000px;border:0;display:block}pre{white-space:pre-wrap}</style>
-<iframe id="pane" title="Actual pane markup, inert transport"></iframe><pre id="results">running…</pre>
-<!-- stageb:retired-assets --><script>
-/* Stage B: the retired V1 assets answer an empty 200 so a fixture never injects a 404 page as script or markup. */
-(()=>{const REAL=globalThis.fetch.bind(globalThis);
-const DEAD=new Set(['conversation-presenter.css','conversation-presenter.js','conversation-rounds.js','conversation-row.js','conversation-selection.js','conversation.js','m-programs.html','m-programs.css','running-strip.js','running-strip.css','running-gauges.js','program-shape.js','program-reports.css','running-menu-fixture.js']);
-globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(input&&input.url)||String(input);let base='';
-  try{base=new URL(url,location.href).pathname.split('/').pop()||'';}catch(_){base='';}
-  if(DEAD.has(base))return new Response('',{status:200,headers:{'Content-Type':'text/plain'}});
-  return REAL(input,init);};})();
-</script>
+<iframe id="pane" title="Actual editor and sessions markup, inert transport"></iframe><pre id="results">running…</pre>
 <script src="view-roots-fake.js"></script>
 <script>
-// The actual index.html (app.js) at 1400 px in Claude mode, its sessions frame holding the actual sessions.html
-// (sessions.js, handle-links.js) and, in that page's View pane right of the conversation, the actual glimpse.html (marks.js,
-// view-history.js, glimpse.js, handle-links.js) in desktop-view-frame; then OpenCode mode's sheet over the editor page, the same View
-// page in its own desktop-view-frame. Only fetch, localStorage, the clipboard and the two View frames' navigation are
-// replaced (a frame given src gets the same page as srcdoc, its query inlined, as view-history.html does). Handles in
-// the conversation and the sidebar are pressed at their own on-screen boxes, through handle-links.js.
+// Retired V1 sidebar, conversation, reopen witness, mailbox and OpenCode-sheet checks are gone.
+// Keep the account-switch oracle and the shared View visibility/refresh checks, not a second V2 acceptance suite.
 (async()=>{
-  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
-  const until=async(fn,what='fixture wait',n=900)=>{for(let i=0;i<n;i++){try{if(fn())return true;}catch(_){}await sleep(10);}throw new Error(what+' did not settle');};
-  const witnessOnly=new URLSearchParams(location.search).get('reopen-witness')==='1';
-  function publishResults() {
-    window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks};
-    document.body.dataset.testPassed=String(testResults.failed===0&&checks.length>0);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
-  }
-    const fx=window.fx={requests:[],markWrites:[],unknown:[],viewSrcs:[],viewStore:new Map(),renders:[],errors:[],copies:[],mail:{epoch:'mail',revision:0,selection:null},channels:[],statusReads:[],heldRenders:[]};
-    fx.writerTurn=(await (await fetch('fixtures/view-writer-turns.json')).json()).desktop;
-  fx.roots=viewRootsFake();
-  // ?shot=turn|view-open|popup|socket|reveal|sheet stops the run there, leaving that state on screen for a Chrome screenshot
-  // (bash scripts/headless_chrome.sh --window-size=1400,1000 --screenshot=… …/desktop-view.html?shot=turn).
-  const SHOT=new URLSearchParams(location.search).get('shot'),shot=name=>{if(SHOT===name)throw Object.assign(new Error('stopped for the '+name+' screenshot'),{shot:true});};
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what='fixture wait')=>{for(let i=0;i<900;i++){if(fn())return;await sleep(10);}throw Error(what+' did not settle');};
+  const safe=s=>s.replace(/<\/script/gi,'<\\/script');
+  const base=new URL('../static/',location.href),read=async name=>{
+    const r=await fetch(new URL(name,base));if(!r.ok)throw Error(name+' HTTP '+r.status);return r.text();
+  };
+  const fx=window.fx={requests:[],errors:[],accountPosts:[],defaultPosts:[],accountOperation:null,accountPhase:'waiting',accountDetail:'',
+    channels:[],viewSrcs:[],viewStore:new Map(),statusReads:[],heldRenders:[],markWrites:[],roots:viewRootsFake()};
+  const json=data=>new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
   try{
-    const base=new URL('../static/',location.href),read=async name=>(name==='sessions.js'||name==='m.js'?await (await fetch(new URL('conversation-selection.js',base))).text()+'\n':'')+(name==='conversation.js'?await fetch(new URL('conversation-row.js',base)).then(async r=>r.ok?(await r.text())+'\n':''):'')+await (await fetch(new URL(name,base))).text()+
-      (name==='conversation.js'?await fetch(new URL('conversation-rounds.js',base)).then(async r=>{if(r.status===404)return '';if(!r.ok)throw Error('Rounds loader response: '+r.status);return '\n'+await r.text();}):'')+
-      (name==='conversation.js'||name==='sessions.css'?await fetch(new URL(name==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
-    const contextService = await read('context-service.js');
-    const [html, conversationReader, app, defaults, refineCore, refineSettings, refineView, inspector, reading, historyHTML, model, viewer, historyCSS, linksJS, glimpseHTML, glimpseJS, accountsJS]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'tool-inspector.js', 'tool-reading.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css', 'handle-links.js', 'glimpse.html', 'glimpse.js', 'account-switch.js'].map(read));
-    const historyJS=model+'\n'+viewer;
-    const sharedBase=new URL('../static/',base);
-    const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
-    const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32);
-    // ---- the inventory: a Manager with a 140-row conversation, and a freestanding quick worker with a socket
-    const t={schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),leafRef:ref('L'),fileEpoch:ref('E'),
-      scope:'main',source:'host',uuid:'11111111-1111-4111-8111-111111111111',leafUuid:null,title:'Manager-Session-185',sessionLabel:'Manager-Session-185',role:'Manager',generation:1,
-      executionId:'cc-11111111-1111-4111-8111-111111111111',contextIdentity:ref('C'),capabilities:{history:true,nativeInput:false,controls:false}};
-    const manager={...t,account:{label:'personal',epoch:0},displayRole:'manager',cwd:'fixture only',status:'ready',lifecycle:'live',createdAt:1000,scopes:[{scopeRef:t.scopeRef,label:'main'}]};
-    const qw={source:'host',role:'worker',displayRole:'quick-worker',uuid:'22222222-2222-4222-8222-222222222222',executionId:'cc-22222222-2222-4222-8222-222222222222',generation:1,
-      targetRef:ref('U'),sessionRef:ref('K'),scopes:[{scopeRef:ref('N'),label:'main'}],title:'⚡ quick worker · the desktop View pane',createdAt:1100,lifecycle:'live',
-      capabilities:{},liveState:{},socket:'[ap:SOCKQW]',managerSession:'210',lineage:{program:null,kind:'seat',quick:true,managerSession:'210',title:'⚡ quick worker · the desktop View pane'}};
-    const N=140,TAIL=100,TIME=1792300000;
-    const CALL=ref('Q');  // row 137's tool call, the one the inspector holds
-    const ev=n=>({recordRef:'r'+n,uuid:'uuid-'+n,seq:n,time:TIME+n*60,kind:n%2?'assistant':'user',status:'stored',
-      calls:n===137?[{id:'toolu_137',block:0,callRef:CALL,name:'Bash',status:'completed',time:TIME+n*60,resultTime:TIME+n*60+2,inputBytes:12,outputBytes:34,previewData:{command:'ls'}}]:[],
-      text:n===131?'Read [ap:TURN31] before the next step.':n===5?'An early handle [ap:EARLY5].':'row '+n+' text',
-      ...(n===135?{thinking:[{blockIndex:0,availability:'stored',text:'thinking about [ap:THINK1] here'}]}:{})});
-    const page=(from,count=40,q=t)=>{const events=[];if(q===t)for(let n=from;n<Math.min(N,from+count);n++)events.push(ev(n));const more=q===t && from+count<N;
-      return env({...t,sessionRef:q.sessionRef,scopeRef:q.scopeRef,events,branches:[],diagnostics:[],traces:[],status:'complete',change:'snapshot',hasMore:more,
-        ...(more?{nextCursor:'c'+(from+count)}:{}),deltaCursor:ref('D'),targetInfo:t,liveState:{status:'ready'}});};
-    fx.accountPosts=[];fx.defaultPosts=[];fx.accountOperation=null;fx.accountPhase='waiting';fx.accountDetail='';
+    fx.metadata=await (await fetch('/api/app/metadata')).json();
+    const names=['index.html','app.js','app-metadata.js','refine-defaults.js','refine-core.js','refine-settings.js','refine-view.js','context-service.js','account-switch.js','sessions.html','glimpse.html'];
+    const assets=Object.fromEntries(await Promise.all(names.map(async n=>[n,await read(n)])));
     fx.transport=async(url,opts={})=>{
-      fx.requests.push(String(url));const u=new URL(String(url),'http://inert'),q=Object.fromEntries(u.searchParams),body=opts.body?JSON.parse(opts.body):null;let d;
-      if((opts.method || 'GET')!=='GET'&&/^\/api\/(marks|item-stars)(\/|$)/.test(u.pathname))fx.markWrites.push(String(url));
-      if(u.pathname==='/api/claude/accounts')d=env({available:true,selected:{label:fx.accountSelected||'personal',identity:{email:'personal@fixture.invalid',plan:'Max'}},
+      fx.requests.push(String(url));const u=new URL(String(url),location.href),q=Object.fromEntries(u.searchParams),body=opts.body?JSON.parse(opts.body):null;
+      if(u.pathname==='/api/app/metadata')return json(fx.metadata);
+      if(u.pathname==='/api/claude/accounts')return json({schemaVersion:1,backend:'claude',available:true,
+        selected:{label:fx.accountSelected||'personal',identity:{email:'personal@fixture.invalid',plan:'Max'}},
         accounts:[{label:'personal',enrolled:true},{label:'work',enrolled:true}],operation:fx.accountOperation,
         running_accounts_available:true,running_accounts:[{label:'personal',epoch:0,count:2}]});
-      else if(u.pathname==='/api/claude/account-default'&&opts.method==='POST'){
-        fx.defaultPosts.push(body);fx.accountSelected=body.account;d={action:'default_only',changed:true,restarted:false};
+      if(u.pathname==='/api/claude/account-default'&&opts.method==='POST'){
+        fx.defaultPosts.push(body);fx.accountSelected=body.account;return json({action:'default_only',changed:true,restarted:false});
       }
-      else if(u.pathname==='/api/usage'){
+      if(u.pathname==='/api/usage'){
         const work=q.account==='work',now=Date.now()/1000;
-        if(!['personal','work'].includes(q.account))throw new Error('account quota must be explicitly labelled');
-        d={schemaVersion:1,backend:'usage',ageSeconds:42,now,refreshing:false,claude:{ok:true,account:{label:q.account},windows:[
+        if(!['personal','work'].includes(q.account))throw Error('account quota must be explicitly labelled');
+        return json({schemaVersion:1,backend:'usage',ageSeconds:42,now,refreshing:false,claude:{ok:true,account:{label:q.account},windows:[
           {kind:'weekly_all',label:'weekly',percent:work?81:45,resets_at:now+(work?172800:50400)},
-          {kind:'weekly_scoped',label:'Fable weekly',percent:work?63:40,resets_at:now+(work?259200:50400)}]}};
+          {kind:'weekly_scoped',label:'Fable weekly',percent:work?63:40,resets_at:now+(work?259200:50400)}]}});
       }
-      else if(u.pathname==='/api/claude/account-switch'&&opts.method==='POST'){
-        fx.accountPosts.push(body);d=env({operation:fx.accountOperation={id:body.operationId,account:body.account,phase:fx.accountPhase,detail:fx.accountDetail}});
+      if(u.pathname==='/api/claude/account-switch'){
+        if(opts.method==='POST'){fx.accountPosts.push(body);fx.accountOperation={id:body.operationId,account:body.account,phase:fx.accountPhase,detail:fx.accountDetail};}
+        return json({schemaVersion:1,backend:'claude',operation:fx.accountOperation});
       }
-      else if(u.pathname==='/api/claude/account-switch')d=env({operation:fx.accountOperation});
-      else if(u.pathname==='/api/claude/sessions')d=env({sessions:[manager,qw],status:'complete',hasMore:false});
-      else if(u.pathname==='/api/pins')d={schemaVersion:1,pins:{}};
-      else if(u.pathname==='/api/claude/events'){
-        if(q.sessionRef!==t.sessionRef)d=page(0,40,{sessionRef:q.sessionRef,scopeRef:q.scopeRef});
-        else if(q.cursor===ref('D'))d=page(N);  // the live tail's delta: nothing new
-        else if(q.fromSeq!==undefined)d=page(Number(q.fromSeq));
-        else if(q.cursor && /^c\d+$/.test(q.cursor))d=page(Number(q.cursor.slice(1)));
-        else if(fx.shortManagerOpen){fx.shortManagerOpen=false;d=page(TAIL,34);}
-        else d=page(TAIL);
-      }
-      else if(u.pathname==='/api/opencode/programs')d={schemaVersion:1,backend:'opencode',status:'complete',error:null,sessions:[]};
-      else if(u.pathname==='/api/tool-selection')d=fx.mail;
-      else if(u.pathname==='/api/claude/launch-defaults')d=env({name:'Manager-Session-211',model:'claude-opus-5-5',effort:'high'});
-      else if(u.pathname==='/api/active-session')d={sessionId:'ses_fixture',title:'CodeNomad',age_s:0,revision:1};
-      else if(u.pathname==='/oc/api/session/ses_fixture')d={data:{title:'CodeNomad',agent:'manager'}};
-      else if(u.pathname.startsWith('/api/claude/context')){const text='[USER]\nprose\n\n---\n\n[ASSISTANT]\nreply';d=env({...t,text,bytes:text.length,turns:2,users:1,readAt:Date.now(),targetRevision:Number(q.targetRevision),status:'stored'});}
-      else {fx.unknown.push(String(url));return new Response(JSON.stringify({error:'fixture: no route'}),{status:404});}
-      return new Response(JSON.stringify(d));
+      if(u.pathname==='/api/v2/managers')return json({ok:true,managers:[]});
+      if(u.pathname==='/api/v2/programs')return json({ok:true,programs:[],recent_sessions:[],freestanding_sessions:[]});
+      if(u.pathname==='/api/v2/marks')return json({ok:true,sessions:{},tag_defs:[]});
+      if(u.pathname==='/api/v2/rounds')return json({ok:true,rounds:[],tag_defs:[]});
+      throw Error('No real transport permitted: '+url);
     };
     const mock=owner=>`
-      window.fixture={errors:[],owner:${JSON.stringify(owner)}};addEventListener('error',e=>fixture.errors.push(String(e.message||e.target?.src||'resource error')));
+      window.fixture={errors:[],owner:${JSON.stringify(owner)}};
+      addEventListener('error',e=>fixture.errors.push(String(e.message||e.target?.src||'resource error')));
       addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.message||e.reason)));
       const fx=top.fx;window.fetch=(...args)=>fx.transport(...args);
-      Object.defineProperty(window,'localStorage',{value:{getItem:k=>fixture.store?.get(k)??null,setItem:(k,v)=>(fixture.store||=new Map()).set(k,String(v)),removeItem:k=>fixture.store?.delete(k)}});
-      Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>fx.copies.push(text)}});
+      window.opcAppMetadata={get:()=>fx.metadata,ready:()=>Promise.resolve(fx.metadata)};
+      const store=new Map();Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
       window.BroadcastChannel=class{constructor(){fx.channels.push(this);}postMessage(data){for(const other of fx.channels)if(other!==this)queueMicrotask(()=>other.onmessage?.({data}));}close(){}};`;
-    // A View frame given src (the code's own lazy load) gets the actual View page as srcdoc, its query inlined.
-    const viewDouble=`(()=>{const vf=document.getElementById('desktop-view-frame');if(!vf)return;let src=null;
-      const go=url=>{src=String(url);top.fx.viewSrcs.push([window.fixture.owner,src]);vf.srcdoc=top.fx.viewPage(src);};
-      Object.defineProperty(vf,'src',{configurable:true,get:()=>src||'',set:go});
-      const get=vf.getAttribute.bind(vf),set=vf.setAttribute.bind(vf);vf.getAttribute=n=>n==='src'?src:get(n);vf.setAttribute=(n,v)=>n==='src'?go(v):set(n,v);})();`;
-    // The View page's own transport: the catalog and the daemon's render (a node's Markdown starts with its full name).
     const viewMock=`
       const fx=top.fx;
-      addEventListener('error',e=>fx.errors.push('view: '+String(e.message||e.target?.src||'resource error')));
-      addEventListener('unhandledrejection',e=>fx.errors.push('view rejection: '+String(e.reason?.message||e.reason)));
-      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return fx.viewStore.size;},key:i=>[...fx.viewStore.keys()][i]??null,
-        getItem:k=>fx.viewStore.has(k)?fx.viewStore.get(k):null,setItem:(k,v)=>fx.viewStore.set(k,String(v)),removeItem:k=>fx.viewStore.delete(k)}});
-      const realFetch=window.fetch.bind(window),json=(status,body)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
+      addEventListener('error',e=>fx.errors.push('View: '+String(e.message||e.target?.src||'resource error')));
+      addEventListener('unhandledrejection',e=>fx.errors.push('View rejection: '+String(e.reason?.message||e.reason)));
+      Object.defineProperty(window,'localStorage',{value:{get length(){return fx.viewStore.size;},key:i=>[...fx.viewStore.keys()][i]??null,
+        getItem:k=>fx.viewStore.get(k)??null,setItem:(k,v)=>fx.viewStore.set(k,String(v)),removeItem:k=>fx.viewStore.delete(k)}});
       window.fetch=async(url,options={})=>{
-        const u=new URL(String(url),top.location.href);
-        if(u.pathname.startsWith('/nexus-md/'))return realFetch(url,options);
-         if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[],groups:[],errors:[]});
-         if(u.pathname==='/api/glimpse/refresh-activity'){fx.statusReads.push({owner:window.frameElement?.id,signal:options.signal});return json(200,{
-           schemaVersion:1,brokerInstance:'fixture broker',availability:'recent',source:{producerInstance:'fixture producer',sequence:1,observedAt:'2026-12-06T09:00:00Z'},
-           receivedAt:'2026-12-06T09:00:00.100Z',ageMsUpperBound:100,freshForMs:5000,facts:{mapJobs:1,cache:'idle',finalCachePending:false}});}
-         if(u.pathname==='/api/view/roots'){const r=fx.roots.handle(options.method||'GET',options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
-         // The page's Recent roots go through the marks layer (marks.js, the view-roots kind); saved views stay off here (an older server's 404).
-         if(u.pathname==='/api/marks/view-roots'){const r=fx.roots.mark(options.method||'GET',u.searchParams,options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
-          if(u.pathname==='/api/marks/view-saved')return json(404,{schemaVersion:1,status:'missing',error:'no mark kind view-saved'});
-         if(u.pathname==='/api/glimpse/writer'){const body=JSON.parse(options.body);(fx.writers||=[]).push(body);return json(200,{found:true,turn:fx.writerTurn,message:'Opened the writing conversation for '+body.handle+' at its newest row.'});}
-         if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const v=body.value||{},h=v.node||v.subtree||v.dock||'spec';
-           if(fx.holdRender)await new Promise(resolve=>fx.heldRenders.push(resolve));
-          const markdown='# '+h+' 📋 The node called '+h+'\\n\\nBody of '+h+' links [ap:LINKA1].\\n';
-          return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-10-23T09:00:00Z',request:body});}
-        throw new Error('No real transport permitted: '+url);
-      };`;
-    fx.viewPage=url=>{
-      const search=url.includes('?')?url.slice(url.indexOf('?')):'';
-      let out=glimpseHTML.replace('<script>',()=>'<script>'+safe(viewMock)+'<\/script>\n  <script>');
-      if(search){const js=glimpseJS.replace("globalThis.location?.search || ''",()=>JSON.stringify(search));if(js===glimpseJS)throw new Error('glimpse.js no longer reads location.search');
-        out=out.replace(/<script src="\/glimpse\.js"[^>]*><\/script>/,()=>'<script>'+safe(js)+'<\/script>');}
-      return out.replace(/(src|href)="\/(?!nexus-md\/)([^"]+)"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
-    };
-    // ---- the editor page in Claude mode, then the sidebar page in its frame
-    const frame=document.getElementById('pane');
-    frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(viewDouble)}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineSettings + '\n' + contextService)}<\/script><script>${safe(refineView)}<\/script><script>${safe(accountsJS)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,wire,initializeTargetState};wire();initializeTargetState();')}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
-    await new Promise(r=>frame.onload=r);await sleep(80);
-    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id);
-    if(!w.fixture.api)throw new Error('The editor fixture did not initialize: '+w.fixture.errors.join('; '));
-    w.fixture.api.setBackend('claude');
-    async function initSessionsFrame() {
-      const inner=el('claude-sessions-frame');
-      const markup=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-        .replace('</body>',()=>`<script>${safe(mock('sessions'))}<\/script><script>${safe(viewDouble)}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(conversationReader)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script><script>${safe(linksJS)}<\/script></body>`);
-      inner.srcdoc=markup;await new Promise(r=>inner.onload=r);await sleep(80);
-    }
-    async function runReopenScrollWitness(inner) {
-      const hw=inner.contentWindow,hd=hw.document,api=hw.fixture.api,state=api.state;
-      const viewport=hd.getElementById('history-viewport'),host=hd.getElementById('history-events');
-      const identity=api.identityOf(manager);
-      const nodes=()=>[...host.querySelectorAll('article.history-event')];
-      const rows=mounted=>{
-        const byNode=new Map([...state.rows.values()].map(row=>[row.node,row]));
-        return mounted.map(node=>byNode.get(node));
-      };
-      const anchor=(node,row)=>({key:row.key,recordRef:row.speakEvent.recordRef,seq:row.seq,
-        offset:node.getBoundingClientRect().top-viewport.getBoundingClientRect().top});
-      const idle=()=>!state.loading&&!state.edgeBusy&&!state.navPending&&!state.blocked&&!api.conversationSnapshot().renewal;
-      const managerReads=requests=>requests.filter(url=>{
-        const u=new URL(url,location.href);
-        return u.pathname==='/api/claude/events'&&u.searchParams.get('sessionRef')===t.sessionRef&&u.searchParams.get('cursor')!==ref('D');
-      });
-      const image=()=>{
-        const snap=api.conversationSnapshot(),rect=viewport.getBoundingClientRect();
-        return {generation:state.generation,modelId:snap.modelId,bindingRevision:snap.bindingRevision,epoch:snap.epoch,
-          viewId:snap.viewId,viewOnly:state.viewOnly,coverage:snap.coverage,top:viewport.scrollTop,
-          clientWidth:viewport.clientWidth,readingWidth:state.readingWidth,clientHeight:viewport.clientHeight,
-          hostBox:host.getBoundingClientRect().toJSON(),
-          visible:rect.width>0&&rect.height>0&&hd.visibilityState==='visible'&&hw.getComputedStyle(viewport).visibility==='visible',
-          ownTop:state.readingOwnTop,idle:idle(),edgeBusy:state.edgeBusy,navPending:state.navPending,blocked:state.blocked,
-          loadingMode:state.loadingMode,reading:snap.reading,follow:snap.follow,
-          paused:!state.follow&&state.followPaused&&hd.getElementById('history-follow').getAttribute('aria-pressed')==='false',
-          stamp:state.scrollIntent};
-      };
-      const eligible=s=>s.visible&&s.clientWidth>0&&s.clientHeight>0&&s.clientWidth===s.readingWidth&&s.top===0&&
-        (s.ownTop===null||Math.abs(s.ownTop-s.top)>=1)&&s.coverage.lo===TAIL&&s.coverage.hi===133&&
-        s.coverage.earlierKnown&&!api.atStart()&&s.idle&&s.paused&&s.viewId===identity&&s.viewOnly===identity;
-      const atTime=(time,action)=>{
-        const now=hw.Date.now;
-        hw.Date.now=()=>time;
-        try{return action();}finally{hw.Date.now=now;}
-      };
-      const require=(ok,why)=>{if(!ok)throw new Error(why);};
-      const inputs=[],results=[];
-      let scroll=null,deliveries=0,suppressedScrolls=0;
-      const countInput=e=>inputs.push({type:e.type,trusted:e.isTrusted,time:hw.Date.now(),generation:state.generation});
-      const inputTypes=['pointerdown','wheel','touchmove','keydown'];
-      const isolateScroll=e=>{if(e===scroll)deliveries++;else{suppressedScrolls++;e.stopImmediatePropagation();}};
-      const stampInput=()=>{
-        const time=hw.Date.now(),count=inputs.length;
-        atTime(time,()=>viewport.dispatchEvent(new hw.PointerEvent('pointerdown',
-          {bubbles:true,pointerId:7,pointerType:'mouse',isPrimary:true,button:0,buttons:1})));
-        require(inputs.length===count+1&&state.scrollIntent===time,'the viewport did not stamp the single pointerdown');
-        return {event:inputs.at(-1),stamp:state.scrollIntent};
-      };
-      viewport.addEventListener('scroll',isolateScroll,true);
-      for(const type of inputTypes)viewport.addEventListener(type,countInput,true);
-      try {
-        for(const arm of ['stale','fresh']) {
-          let phase='seed';
-          const observed={arm};
-          const inputStart=inputs.length,suppressedStart=suppressedScrolls;
-          try {
-            // Each arm starts with the ordinary Manager reply, not the preceding arm's rows.
-            await until(()=>[...hd.querySelectorAll('#sessions-pinned .session-open, #sessions-list .session-open')]
-              .some(node=>node.textContent.includes(manager.title)),'the fixture Manager is listed');
-            const seedOffset=fx.requests.length;
-            fx.shortManagerOpen=false;
-            await api.browse(manager,null,null,{readOnly:true,reload:true});
-            api.setFollow(false,{byScroll:true});
-            phase='previous run';
-            let lastBox=null;
-            await until(()=>{
-              const sample=observed.seed=image(),box=sample.hostBox;
-              if(!sample.visible||!sample.idle||!sample.paused||sample.viewId!==identity||sample.viewOnly!==identity||
-                state.session?.sessionRef!==t.sessionRef||sample.coverage.lo!==TAIL||sample.coverage.hi!==N-1||
-                !(sample.clientWidth>0&&box.width>0&&box.height>0)) {
-                lastBox=null;return false;
-              }
-              const settled=lastBox&&lastBox.width===box.width&&lastBox.height===box.height&&lastBox.clientWidth===sample.clientWidth;
-              lastBox={width:box.width,height:box.height,clientWidth:sample.clientWidth};
-              return settled;
-            },'settled ordinary Manager reply before '+arm+' reopen');
-            observed.seedReads=managerReads(fx.requests.slice(seedOffset));
-            const ordinary=rows(nodes());
-            require(ordinary.length===N-TAIL&&ordinary.every((row,i)=>row?.seq===TAIL+i)&&
-              observed.seedReads.length===1&&!['cursor','fromSeq'].some(key=>new URL(observed.seedReads[0],location.href).searchParams.has(key)),
-              'the prior run did not mount the ordinary Manager reply');
-            viewport.scrollTop=200;
-            observed.previous=image();
-            require(observed.previous.top>0,'the reset must start from a nonzero scroll top');
-            if(arm==='stale')observed.input=stampInput();
-            const inputAtReset=inputs.length,openOffset=fx.requests.length,previousNodes=nodes();
-            phase='short reopen';
-            fx.shortManagerOpen=true;
-            await api.browse(manager,null,null,{readOnly:true,reload:true});
-            await until(()=>eligible(observed.reopen=image()),'eligible short reopen for '+arm);
-            const before=nodes(),run=rows(before),openReads=managerReads(fx.requests.slice(openOffset));
-            observed.reopenReads=openReads;
-            observed.inputCounts={beforeReset:inputAtReset-inputStart,afterReset:inputs.length-inputAtReset};
-            require(observed.reopen.generation===observed.previous.generation+1&&
-              run.length===34&&run.every((row,i)=>row?.seq===TAIL+i)&&previousNodes.every(node=>!node.isConnected),
-              'the reopen did not replace the previous run with the short page');
-            require(observed.reopen.clientWidth===observed.seed.clientWidth&&
-              observed.reopen.hostBox.width>0&&observed.reopen.hostBox.height>0&&observed.reopen.hostBox.height<observed.seed.hostBox.height,
-              'the short reply did not shrink the actual content box at the same viewport width');
-            require(!fx.shortManagerOpen&&openReads.length===1&&
-              !['cursor','fromSeq'].some(key=>new URL(openReads[0],location.href).searchParams.has(key)),
-              'the short open did not perform exactly its initial history read');
-            require(observed.inputCounts.beforeReset===(arm==='stale'?1:0)&&observed.inputCounts.afterReset===0,
-              'unexpected viewport input before the controlled fresh input or scroll');
-            if(arm==='fresh')observed.input=stampInput();
-            observed.preimage=image();
-            observed.anchorBefore=anchor(before[0],run[0]);
-            observed.requestOffset=fx.requests.length;
-            const markOffset=fx.markWrites.length,deliveredAt=observed.input.stamp+100,count=deliveries;
-            phase='controlled scroll';
-            require(eligible(observed.preimage)&&inputs.length===inputStart+1&&
-              observed.input.event.generation===(arm==='stale'?observed.previous.generation:observed.preimage.generation),
-              'the controlled scroll did not have the required preimage and input generation');
-            scroll=new hw.Event('scroll');
-            atTime(deliveredAt,()=>viewport.dispatchEvent(scroll));
-            observed.delivery={time:deliveredAt,trusted:scroll.isTrusted,count:deliveries-count,edgeBusy:state.edgeBusy,loadingMode:state.loadingMode};
-            scroll=null;
-            const started=observed.delivery.edgeBusy;
-            require(observed.delivery.count===1&&(!started||observed.delivery.loadingMode==='older'),
-              'the controlled scroll was not delivered once on the Earlier edge');
-            phase='settlement';
-            if(started)await until(idle,'the controlled Earlier walk to settle');
-            const after=nodes(),positioned=rows(after),retainedAt=after.indexOf(before[0]);
-            observed.after=image();
-            observed.requests=fx.requests.slice(observed.requestOffset);
-            observed.earlierRequests=managerReads(observed.requests);
-            observed.markWrites=fx.markWrites.slice(markOffset);
-            observed.retainedInOrder=retainedAt>=0&&before.every((node,i)=>node.isConnected&&after[retainedAt+i]===node);
-            observed.sameNodes=observed.retainedInOrder&&before.length===after.length;
-            observed.prepended=retainedAt<0?null:positioned.slice(0,retainedAt).map(row=>row?.seq);
-            observed.contiguous=positioned.every((row,i)=>row?.seq===positioned[0]?.seq+i);
-            observed.anchorAfter=retainedAt<0?null:anchor(after[retainedAt],positioned[retainedAt]);
-            require(inputs.length===inputStart+1&&observed.after.idle&&observed.after.paused&&
-              observed.after.viewId===identity&&observed.after.viewOnly===identity&&observed.after.generation===observed.preimage.generation&&
-              !observed.markWrites.length&&!w.fixture.errors.length&&!hw.fixture.errors.length&&!fx.errors.length,
-              'unexpected input, lane, ownership, marks or page errors after scroll');
-            const earlier=started&&observed.earlierRequests.length>0&&observed.after.coverage.lo<TAIL&&
-              observed.prepended?.length===TAIL-observed.after.coverage.lo&&observed.contiguous&&
-              observed.retainedInOrder&&observed.after.coverage.hi===133;
-            const passed=arm==='stale'?!started&&!observed.earlierRequests.length&&observed.sameNodes:!!earlier;
-            results.push({label:arm==='stale'?'stale input does not authorize Earlier':'fresh input loads Earlier',passed,observed});
-          } catch(e) {
-            results.push({label:'invalid witness',passed:false,observed,phase,reason:e.message});
-          } finally {
-            observed.inputs=inputs.slice(inputStart);
-            observed.suppressedScrolls=suppressedScrolls-suppressedStart;
-          }
+        const u=new URL(String(url),top.location.href),json=(status,body)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
+        if(u.pathname==='/api/app/metadata')return json(200,fx.metadata);
+        if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[],groups:[],errors:[]});
+        if(u.pathname==='/api/glimpse/refresh-activity'){fx.statusReads.push(options.signal);return json(200,{
+          schemaVersion:1,brokerInstance:'fixture broker',availability:'recent',source:{producerInstance:'fixture producer',sequence:1,observedAt:'2026-12-06T09:00:00Z'},
+          receivedAt:'2026-12-06T09:00:00.100Z',ageMsUpperBound:100,freshForMs:5000,facts:{mapJobs:1,cache:'idle',finalCachePending:false}});}
+        if(u.pathname==='/api/marks/view-roots'){const r=fx.roots.mark(options.method||'GET',u.searchParams,options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
+        if(u.pathname==='/api/marks/view-saved')return json(404,{schemaVersion:1,status:'missing',error:'no mark kind view-saved'});
+        if(u.pathname==='/api/glimpse/render'){
+          const body=JSON.parse(options.body);if(fx.holdRender)await new Promise(resolve=>fx.heldRenders.push(resolve));
+          return json(200,{schemaVersion:1,markdown:'# Current View\\n\\nThe held document.',bytes:34,renderedAt:'2026-12-06T09:00:00Z',request:body});
         }
-      } finally {
-        viewport.removeEventListener('scroll',isolateScroll,true);
-        for(const type of inputTypes)viewport.removeEventListener(type,countInput,true);
-      }
-      for(const {label,passed,observed,phase,reason} of results) {
-        const name=label==='invalid witness'?
-          `desktop reopen fixture: invalid witness (${observed.arm}, ${phase}): ${reason}`:`desktop reopen: ${label}`;
-        checks.push({name:name+' '+JSON.stringify(observed),passed});
-      }
-    }
-    if(witnessOnly) {
-      await initSessionsFrame();
-      await runReopenScrollWitness(el('claude-sessions-frame'));
-      publishResults();return;
-    }
+        throw Error('No real transport permitted: '+url);
+      };`;
+    const assetUrl=path=>path.startsWith('/v2/')?'/manager-v2/static/'+path.slice(4):'/transcription-pane/static/'+path.replace(/^\//,'');
+    const viewPage=assets['glimpse.html'].replace('<head>',()=>'<head><script>'+safe(viewMock)+'<\/script>')
+      .replace(/(src|href)="\/(?!nexus-md\/)([^"]+)"/g,(_,a,p)=>a+'="'+assetUrl('/'+p)+'"');
+    const viewDouble=`(()=>{const vf=document.getElementById('desktop-view-frame');if(!vf)return;let src='';
+      const go=url=>{src=String(url);top.fx.viewSrcs.push(src);vf.srcdoc=top.fx.viewPage;};
+      Object.defineProperty(vf,'src',{get:()=>src,set:go});const get=vf.getAttribute.bind(vf);
+      vf.getAttribute=n=>n==='src'?(src||null):get(n);})();`;
+    fx.viewPage=viewPage;
+    const frame=document.getElementById('pane');
+    // The editor account controls use the actual wire path, without starting unrelated provider/host services.
+    frame.srcdoc=assets['index.html'].replace('<head>',()=>'<head><base href="'+base.href+'">').replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,'')
+      .replace(/<template data-opc-defer>|<\/template>/g,'')
+      .replace(/(src|href)="\/(?!nexus-md\/)([^"]+)"/g,(_,a,p)=>a+'="'+assetUrl('/'+p)+'"')
+      .replace('</body>',()=>[mock('editor'),assets['app-metadata.js'],...['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','refine-view.js','account-switch.js'].map(n=>assets[n]),
+        assets['app.js'].replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,wire,initializeTargetState};wire();initializeTargetState();']
+        .map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+    await new Promise(r=>frame.onload=r);await until(()=>frame.contentWindow.fixture?.api,'editor initialization');
+    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id);
+    w.fixture.api.setBackend('claude');
     {
       const root=el('claude-account'),a=sel=>root.querySelector(sel),personal=a('[data-account="personal"]'),work=a('[data-account="work"]');
       const details=a('[data-account-details]'),switcher=a('[data-account-switch]');
@@ -379,313 +152,33 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       await accountApi.refresh();details.open=false;el('usage-toggle').click();
     }
     const inner=el('claude-sessions-frame');
-    await initSessionsFrame();
-    const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id),api=hw.fixture.api;
-    // A session's row: in the list, or pinned above it (the selected Manager). Its ▤ opens the conversation.
-    const rowOpen=text=>[...hd.querySelectorAll('#sessions-pinned .session-open, #sessions-list .session-open')].find(b=>b.textContent.includes(text));
-    const openRow=text=>rowOpen(text).closest('.session-item').querySelector('.session-conversation').click();
-    await until(()=>rowOpen('Manager-Session-185'),'the Manager row');
-    check('desktop session row shows its actual generation login',rowOpen('Manager-Session-185').closest('.session-item').textContent.includes('login personal'));
-    openRow('Manager-Session-185');
-    await until(()=>he('history-events').querySelectorAll('article.history-event').length===40,'the conversation tail');
-    const box=n=>n.getBoundingClientRect(),inside=(a,b)=>a.top>=b.top-1&&a.bottom<=b.bottom+1&&a.left>=b.left-1&&a.right<=b.right+1;
-    // 📄 View is the header's fifth pane toggle, its pane a column of its own right of the conversation.
-    const viewToggle=d.querySelector('[data-pane-toggle="view"]'),viewOn=()=>hd.documentElement.classList.contains('view-on')&&he('desktop-view').getClientRects().length>0;
-    check('Claude mode at 1400 px: View starts hidden (its header toggle unpressed) and not loaded; no View switch in the conversation column',
-      !viewOn()&&viewToggle.getAttribute('aria-pressed')==='false'&&fx.viewSrcs.length===0&&!he('history-switch').getClientRects().length&&!he('pane-conversation'));
-    // ---- a handle in the conversation (a real press on its box): View comes forward, rooted at that turn
-    const rowOf=seq=>[...api.state.rows.values()].find(r=>r.seq===seq);
-    api.setFollow(false,{byScroll:true});
-    const viewport=he('history-viewport');viewport.scrollTop+=box(rowOf(131).node).top-box(viewport).top-200;await sleep(40);
-    const leftAt=viewport.scrollTop;
-    // The line being read is the middle of the view: the row there and the innermost block in it (sessions.js readingPoint).
-    // A width change keeps that line (4eebbec); real CDP frames let ResizeObserver restore it before paint.
-    const READING_BLOCKS='p,li,pre,table,blockquote,h1,h2,h3,h4,h5,h6,summary,.event-label,.tool-bar';
-    const middleLine=()=>{const v=viewport,y=v.getBoundingClientRect().top+v.clientTop+v.clientHeight/2;
-      const row=[...he('history-events').children].find(n=>{const r=n.getBoundingClientRect();return r.height>0&&r.bottom>y;});
-      if(!row)return null;
-      let block=row;
-      for(const n of row.querySelectorAll(READING_BLOCKS)){const r=n.getBoundingClientRect();if(!r.height||r.bottom<=y)continue;if(r.top>y){if(block===row)block=n;break;}block=n;}
-      const at=n=>{const r=n.getBoundingClientRect();return Math.max(0,(y-r.top)/r.height);};
-      return {row,block,frac:at(block)};
-    };
-    const lineRead=middleLine();
-    const at=(doc,el,token)=>{const walker=doc.createTreeWalker(el,doc.defaultView.NodeFilter.SHOW_TEXT);
-      for(let n=walker.nextNode();n;n=walker.nextNode()){const i=n.data.indexOf(token);if(i<0)continue;const r=doc.createRange();r.setStart(n,i);r.setEnd(n,i+token.length);const b=r.getClientRects()[0];return {x:b.left+b.width/2,y:b.top+b.height/2};}
-      throw new Error('no '+token+' on screen');};
-    const press=(win,p)=>{const doc=win.document,target=doc.elementFromPoint(p.x,p.y);
-      for(const type of ['pointerdown','pointerup'])target.dispatchEvent(new win.PointerEvent(type,{bubbles:true,cancelable:true,clientX:p.x,clientY:p.y,pointerId:7,isPrimary:true,pointerType:'mouse',button:0,buttons:type==='pointerdown'?1:0}));
-      target.dispatchEvent(new win.MouseEvent('click',{bubbles:true,cancelable:true,clientX:p.x,clientY:p.y}));};
-    press(hw,at(hd,rowOf(131).node,'[ap:TURN31]'));
-    await until(()=>he('desktop-view-frame').contentWindow?.opcGlimpseView?.history()?.root()?.kind==='turn','the View page rooted at the turn');
-    let gw=he('desktop-view-frame').contentWindow,gd=gw.document,g=id=>gd.getElementById('g-'+id),view=gw.opcGlimpseView,hist=view.history();
-    // The root as the inner-history sheet's root card shows it (the name opens the sheet; read, closed again), and the
-    // root's pop-up as Dan reaches it (the name, then that root card).
-    const rootCard=()=>{const shut=g('hist-sheet').hidden;if(shut)g('now').click();const c=g('hist-list').querySelector('[data-index="0"]');
-      const out={title:c.querySelector('.g-hcard-title').textContent,sub:[...c.querySelectorAll('.g-hcard-sub,.g-hcard-source')].map(n=>n.textContent).join(' · ')};
-      if(shut)g('hist-close').click();return out;};
-    const openPos=()=>{if(g('hist-sheet').hidden)g('now').click();g('hist-list').querySelector('[data-index="0"]').click();};
-    await until(()=>!view.state.busy,'the root name rendered');
-    await until(()=>!view.state.busy&&hist.root().name,'the first render');
-    const src=fx.viewSrcs[0]?.[1]||'',turnQ=JSON.parse(new URLSearchParams(src.slice(src.indexOf('?'))).get('turn')||'null');
-    check('the first handle loads View in its pane with the handle, where it came from and its turn (seq, uuid, kind, the session) in the URL',
-      fx.viewSrcs.length===1&&fx.viewSrcs[0][0]==='sessions'&&src.startsWith('/glimpse.html?handle=%5Bap%3ATURN31%5D')&&/&from=outside&where=the\+conversation&turn=/.test(src)&&
-      turnQ.seq===131&&turnQ.uuid==='uuid-131'&&turnQ.kind==='assistant'&&turnQ.session.kind==='manager'&&turnQ.session.title==='Manager-Session-185'&&
-      turnQ.session.descriptor.identity==='host:'+t.executionId);
-    const vbox=box(he('desktop-view')),hbox=box(he('history'));
-    const geo=JSON.stringify({v:[vbox.top,vbox.left,vbox.right,vbox.bottom].map(Math.round),h:[hbox.top,hbox.left,hbox.right,hbox.bottom].map(Math.round),
-      vp:[box(viewport).top,box(viewport).bottom].map(Math.round),inert:[viewport.inert,he('history-topbar').inert]});
-    check('📄 View is on (its toggle pressed, remembered): its own column right of the conversation and as tall, the conversation still on screen beside it, never inert '+geo,
-      viewOn()&&viewToggle.getAttribute('aria-pressed')==='true'&&w.localStorage.getItem('pane_view_pane_v1')==='shown'&&vbox.left>=hbox.right&&Math.abs(vbox.top-hbox.top)<2&&
-      Math.abs(vbox.bottom-hbox.bottom)<2&&vbox.width>300&&hbox.width>150&&!inside(box(viewport),vbox)&&!viewport.inert&&!he('history-topbar').inert);
-    const clock=new Date((TIME+131*60)*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
-    check('the View page knows it is the desktop\'s (data-view-embed="desktop", history key …:desktop) and its root is the turn: 💬 Manager-Session-185 · assistant · time',
-      gd.documentElement.dataset.viewEmbed==='desktop'&&fx.viewStore.has('pane_view_history_v1:desktop')&&hist.state.entries.length===1&&
-      rootCard().title.startsWith('[ap:TURN31] 📋')&&rootCard().sub.includes('💬 Manager-Session-185 · assistant · '+clock)&&g('now-title').textContent.startsWith('[ap:TURN31] 📋'));
-    await hist.settled();hist.openRoots();await sleep(20);
-    const recent=g('roots-list').querySelector('.g-rcard'),rt=recent.querySelector('.g-hcard-title'),rd=recent.querySelector('.g-hcard-sub'),rs=recent.querySelector('.g-hcard-source');
-    check('desktop Recent roots: real node name first, its description smaller on the second line, Manager source and handle third',
-      rt.textContent.startsWith('[ap:TURN31] 📋')&&rd.textContent.startsWith('Body of [ap:TURN31]')&&rs.textContent.includes('💬 Manager-Session-185')&&rs.textContent.includes('[ap:TURN31]')&&
-      rt.getBoundingClientRect().top<rd.getBoundingClientRect().top&&rd.getBoundingClientRect().top<rs.getBoundingClientRect().top&&
-      parseFloat(gw.getComputedStyle(rd).fontSize)<parseFloat(gw.getComputedStyle(rt).fontSize));
-    check('desktop Recent roots: card contains every child; description and source are single lines, source shares the action row',
-      [...recent.querySelectorAll('*')].every(n=>!n.getClientRects().length||inside(box(n),box(recent)))&&
-      gw.getComputedStyle(rd).whiteSpace==='nowrap'&&gw.getComputedStyle(rs).whiteSpace==='nowrap'&&rs.parentElement.classList.contains('g-rcard-foot'));
-    hist.closeRoots();
-    const nav=box(g('hist-nav'));
-    check('the desktop layout: one header row at the top ('+Math.round(nav.height)+' px: ‹ the name › ⋯ maximize, mouse-sized), no Controls bar, then the document',
-      !gd.querySelector('header,#g-cache,#g-catalog-status,#g-ctl,#g-ctl-toggle,#g-hist-row,#g-roots')&&nav.top<=12&&nav.height<=40&&nav.height>=28&&
-      box(g('scroll')).top>=nav.bottom&&[g('back'),g('now'),g('fwd'),g('menu-open'),g('max')].every(b=>Math.abs(box(b).top-box(g('back')).top)<2));
-    shot('turn');
-    g('menu-open').click();await sleep(20);
-    const items=[...g('menu').querySelectorAll('[role^="menuitem"]')].filter(b=>b.getClientRects().length);
-    check('desktop density: ⋯ drops its menu, mouse-sized items (min '+gw.getComputedStyle(items[0]).minHeight+', 14 px names), the document reads at 13 px, no sideways page',
-      !g('menu').hidden&&items.length>=9&&items.every(b=>gw.getComputedStyle(b).minHeight==='32px'&&gw.getComputedStyle(b).fontSize==='14px')&&gw.getComputedStyle(g('doc')).fontSize==='13px'&&gd.documentElement.scrollWidth<=gd.documentElement.clientWidth+1);
-    shot('view-open');
-    g('menu-open').click();await sleep(20);
-    // ---- View never covers the conversation: hiding View leaves it exactly as it was left; Following survives View too
-    // A width change (4eebbec) keeps the middle line, not numeric scrollTop. Wait on that real reading position,
-    // then check it to the same 2px bound as before; a tall block merely overlapping the view is not enough.
-    viewToggle.click();await sleep(30);
-    const lineHeld=()=>{const after=middleLine();return !!lineRead&&!!after&&after.row===lineRead.row&&after.block===lineRead.block&&
-      Math.abs(after.frac-lineRead.frac)*after.block.getBoundingClientRect().height<=2;};
-    await until(lineHeld,'the middle reading line after View hides');
-    const rowIndex=lineRead?[...he('history-events').children].indexOf(lineRead.row)+1:0;
-    check('📄 View toggled off: View goes (still loaded), the middle reading line stays within 2px, still Paused and never inert (row '+rowIndex+
-      ', scrollTop '+leftAt+' → '+viewport.scrollTop+')',
-      !viewOn()&&viewToggle.getAttribute('aria-pressed')==='false'&&!api.state.follow&&!viewport.inert&&fx.viewSrcs.length===1&&
-      lineHeld());
-    api.setFollow(true);await sleep(60);viewToggle.click();await sleep(30);
-    // The live reader stamps the next row's position, including on a delta.
-    api.reconcile([{recordRef:'live1',uuid:'uuid-live1',seq:N,kind:'assistant',status:'stored',text:'a later reply while View was up',calls:[]}],'delta',t.fileEpoch);await sleep(30);
-    viewToggle.click();await sleep(10);viewToggle.click();await sleep(30);
-    check('Following survives View: a reply that arrived beside it is at the bottom, still Following; View shown again, never reloaded',api.state.follow&&
-      viewport.scrollHeight-viewport.scrollTop-viewport.clientHeight<24&&he('history-follow').getAttribute('aria-pressed')==='true'&&viewOn()&&fx.viewSrcs.length===1);
-    // First moves the viewport, not the resident window. Show of the turn is now a resident jump.
-    const historyEvents=he('history-events'),mounted=()=>[...historyEvents.querySelectorAll('article.history-event')];
-    const coverage=nodes=>{
-      const seqs=new Map([...api.state.rows.values()].map(r=>[r.node,r.seq]));
-      const positioned=nodes.map(n=>seqs.get(n)).filter(Number.isSafeInteger);
-      return {lo:positioned[0],hi:positioned.at(-1),count:positioned.length,
-        contiguous:positioned.every((seq,i)=>seq===positioned[0]+i)};
-    };
-    const retains=(before,after)=>before.every((node,i)=>node.isConnected&&after.indexOf(node)>(i?after.indexOf(before[i-1]):-1));
-    const historyReads=from=>fx.requests.slice(from).filter(u=>u.startsWith('/api/claude/events?')&&
-      new URL(u,location.href).searchParams.get('cursor')!==ref('D')); // background live delta is not a history page
-    const viewControls=()=>viewOn()&&viewToggle.getAttribute('aria-pressed')==='true'&&!viewToggle.disabled&&
-      el('view-sheet').hidden&&fx.viewSrcs.length===1&&he('desktop-view-frame').contentWindow===gw&&
-      hist.root()?.turn?.uuid==='uuid-131'&&['back','now','fwd','menu-open','max'].every(id=>g(id).getClientRects().length>0)&&
-      !g('now').disabled&&!g('menu-open').disabled&&!g('max').disabled&&!viewport.inert;
-    const tail=mounted(),firstReads=fx.requests.length,firstMarks=fx.markWrites.length,generation=api.state.generation;
-    check('before ⤒ First, row 131 is resident and row 0 is not',tail.includes(rowOf(131)?.node)&&!rowOf(0));
-    he('nav-start').click();
-    await until(()=>!api.state.loading&&!api.state.navPending,'⤒ First');
-    const firstRun=mounted(),first={
-      coverage:coverage(firstRun),retained:retains(tail,firstRun),sameGeneration:api.state.generation===generation,
-      row0Y:rowOf(0)?box(rowOf(0).node).top-box(viewport).top:null,
-      row131Below:!!rowOf(131)&&box(rowOf(131).node).top>=box(viewport).bottom-1,
-      reads:historyReads(firstReads),marks:fx.markWrites.slice(firstMarks),viewControls:viewControls(),following:api.state.follow
-    };
-    check('⤒ First lands on row 0, keeps row 131 below the viewport, and retains the contiguous ordered run without writing marks '+JSON.stringify(first),
-      firstRun[0]===rowOf(0)?.node&&rowOf(0)?.node.matches('.turn-user')&&Math.abs(first.row0Y-6)<=2&&first.row131Below&&
-      first.retained&&first.sameGeneration&&first.coverage.lo===0&&first.coverage.hi===N&&first.coverage.contiguous&&
-      first.reads.length>0&&!first.marks.length&&first.viewControls&&!first.following);
-    openPos();
-    check('the turn root\'s pop-up offers Show in conversation and says where it was tapped',!g('pos').hidden&&!g('pos-turn').hidden&&
-      g('pos-body').textContent.includes('tapped in the Manager\'s conversation · its assistant'));
-    shot('popup');
-    const reads=fx.requests.length,marks=fx.markWrites.length,turn131=rowOf(131).node;g('pos-turn').click();
-    await until(()=>historyEvents.querySelector('.reveal-flash'),'the turn shown again');
-    const showRun=mounted(),flash=[...historyEvents.querySelectorAll('.reveal-flash')],r=box(turn131),v=box(viewport);
-    const centerDelta=(r.top+r.bottom)/2-(v.top+viewport.clientTop+viewport.clientHeight/2);
-    const maxTop=viewport.scrollHeight-viewport.clientHeight,idealTop=viewport.scrollTop+centerDelta;
-    const show={exactFlash:flash.length===1&&flash[0]===turn131&&rowOf(131)?.node===turn131,
-      inView:inside(r,v),centerDelta,scrollTop:viewport.scrollTop,idealTop,maxTop,
-      sameRun:showRun.length===firstRun.length&&retains(firstRun,showRun),sameGeneration:api.state.generation===generation,
-      reads:historyReads(reads),marks:fx.markWrites.slice(marks),viewControls:viewControls(),popupClosed:g('pos').hidden,following:api.state.follow};
-    check('Show in conversation: row 131 alone flashes at its centered landing (subject to the scroll bounds), no history page or mark write, View intact '+JSON.stringify(show),
-      show.exactFlash&&show.inView&&Math.abs(show.scrollTop-Math.max(0,Math.min(show.maxTop,show.idealTop)))<=2&&
-      show.sameRun&&show.sameGeneration&&!show.reads.length&&!show.marks.length&&show.viewControls&&show.popupClosed&&!show.following);
-    // ---- a thinking turn: its thinking opens again
-    const think=rowOf(135).thinking[0].node;think.open=true;rowOf(135).node.scrollIntoView({block:'center'});await sleep(20);
-    press(hw,at(hd,think,'[ap:THINK1]'));
-    await until(()=>hist.root()?.handle==='[ap:THINK1]'&&!view.state.busy,'the thinking root');
-    check('a handle in thinking: a fresh root, the turn\'s kind thinking; the frame already loaded is told, not reloaded',hist.root().kind==='turn'&&hist.root().turn.kind==='thinking'&&
-      fx.viewSrcs.length===1&&viewOn()&&rootCard().title.startsWith('[ap:THINK1] 📋')&&rootCard().sub.includes(' · thinking · '));
-    think.open=false;openPos();g('pos-turn').click();
-    await until(()=>think.classList.contains('reveal-flash')||rowOf(135).node.classList.contains('reveal-flash'),'the thinking turn shown');
-    check('Show in conversation for a thinking turn opens its thinking again and flashes the turn; View stays',think.open&&inside(box(rowOf(135).node),box(viewport))&&viewOn());
-    // ---- the sidebar: a session row's socket is a Programs root; a card's line is shown in the sidebar while View stays
-    // The quick worker lives in its own section, folded like every home section until opened; open it as Dan does.
-    await until(()=>hd.querySelector('#sessions-list h3[data-anchor="h:folder:quick-worker"]'),'the quick worker section');
-    hd.querySelector('#sessions-list h3[data-anchor="h:folder:quick-worker"]').click();
-    await until(()=>hd.querySelector('#sessions-list')?.textContent.includes('[ap:SOCKQW]'),'the quick worker row');
-    const socketRow=()=>[...hd.querySelectorAll('#sessions-list .session-open')].find(b=>b.textContent.includes('[ap:SOCKQW]'));
-    const socketBeforeScroll=socketRow();socketBeforeScroll.scrollIntoView({block:'center'});
-    // Exercise the reported interleaving through the real sidebar painter, not a stale-node simulation.
-    api.inventory(true);
-    // A real inventory repaint may replace the row while scrolling settles. Measure the current mounted row,
-    // not the pre-scroll node, and require the handle's actual hit target on two settled observations.
-    let socketPoint=null,lastSocketPoint=null;
-    await until(()=>{
-      const current=socketRow();if(!current?.isConnected)return false;
-      const point=at(hd,current,'[ap:');
-      const hit=hd.elementFromPoint(point.x,point.y),matches=hit&&(hit===current||current.contains(hit));
-      const settled=matches&&lastSocketPoint&&Math.abs(lastSocketPoint.x-point.x)<1&&Math.abs(lastSocketPoint.y-point.y)<1;
-      lastSocketPoint=point;if(settled)socketPoint=point;return settled;
-    },'the actual socket row and visible handle settled');
-    // The fourth row action leaves less name room: hit the handle's visible start, not its clipped midpoint.
-    check('the socket-link measurement belongs to the fresh connected sidebar row after an intervening actual inventory repaint',
-      !socketBeforeScroll.isConnected&&socketRow()!==socketBeforeScroll&&socketRow()?.isConnected&&socketPoint&&
-      socketRow().contains(hd.elementFromPoint(socketPoint.x,socketPoint.y)));
-    press(hw,socketPoint);
-    await until(()=>hist.root()?.handle==='[ap:SOCKQW]'&&hist.root().kind==='socket'&&!view.state.busy,'the socket root');
-    check('a session row\'s socket in the sidebar: View shows a Programs root with that session active (⌂ [ap:SOCKQW] · Quick worker); the conversation untouched',
-      viewOn()&&hist.root().from==='programs'&&hist.root().active===qw.executionId&&
-      rootCard().title.startsWith('[ap:SOCKQW] 📋')&&rootCard().sub.includes('Quick worker')&&api.state.session?.executionId===t.executionId);
-    openPos();await sleep(10);
-    const leaf=g('pos-body').querySelector('.g-pos-leaf');
-    check('its pop-up: the sidebar\'s tree pruned to the socket (Quick workers and helpers, one card, you came from here), "show it in the sidebar"',
-      !!leaf&&g('pos-body').querySelector('.g-pos-program').textContent==='Quick workers and helpers'&&g('pos-body').querySelectorAll('.g-pos-card').length===1&&
-      !!g('pos-body').querySelector('.g-pos-here')&&g('pos-body').textContent.includes('Tap a line: show it in the sidebar.'));
-    shot('socket');
-    // Scroll the list away first, so the reveal has to bring the row back into view.
-    he('sessions-scroll').scrollTop=he('sessions-scroll').scrollHeight;
-    leaf.querySelector('.g-pos-name').click();
-    try { await until(()=>[...hd.querySelectorAll('#sessions-list .reveal-flash')].some(n=>n.textContent.includes('[ap:SOCKQW]')),'the sidebar flash'); }
-    catch(e) { throw new Error(e.message+(hw.fixture.errors.length?' ['+hw.fixture.errors.slice(-1)[0]+']':'')); }
-    const flashed=[...hd.querySelectorAll('#sessions-list .reveal-flash')].find(n=>n.textContent.includes('[ap:SOCKQW]'));
-    check('Select in sidebar: View stays on screen (pop-ups closed), the row is scrolled into the list and flashes, no glance, no conversation change',
-      viewOn()&&g('pos').hidden&&inside(box(flashed),box(he('sessions-scroll')))&&
-      !hd.querySelector('#sessions-list .glance')&&api.state.session?.executionId===t.executionId);
-    shot('reveal');
-    // ---- entries, and a deliberate open from the sidebar brings the conversation forward
-    press(gw,at(gd,g('doc'),'[ap:LINKA1]'));
-    await until(()=>hist.state.entries.length===2&&!view.state.busy,'entry 2');
-    check('a handle in View\'s document adds an entry (kept in the desktop\'s store)',hist.state.cursor===1&&JSON.parse(fx.viewStore.get('pane_view_history_v1:desktop')).entries.length===2);
-    openRow('Manager-Session-185');await sleep(30);
-    check('opening a session from the sidebar (its ▤ icon) shows it in the conversation, View staying on screen beside it',viewOn()&&api.state.session?.executionId===t.executionId);
-    // ---- the editor around: a handle in the inspector, and the header's 📄 View
-    w.opcOpenInView('[ap:INSP01]',{node:el('inspector-output')});
-    await until(()=>hist.root()?.handle==='[ap:INSP01]'&&!view.state.busy,'the inspector root');
-    check('a handle in the inspector (the editor page) opens in the View pane, "tapped in the inspector"; no tab, no sheet',
-      viewOn()&&hist.root().where==='the inspector'&&el('view-sheet').hidden&&fx.viewSrcs.length===1&&(openPos(),true)&&
-      g('pos-body').textContent.includes('tapped in the inspector'));
-    g('pos-close').click();g('hist-close').click();
-    // ---- the inspector holding a call: a deliberate reopen of the same conversation can start on a short page.
-    // The held call survives that reopen but is genuinely absent until the continuation adds its row.
-    await until(()=>rowOf(137)?.calls[0]?.node,'row 137\'s tool bar');
-    const bar137=()=>rowOf(137).calls[0].node;bar137().click();  // a deliberate Inspect (the fixture never ACKs it)
-    fx.mail={epoch:'mail',revision:1,selection:{backend:'claude',callRef:CALL,fileEpoch:t.fileEpoch,toolName:'Bash',identity:{}}};
-    await until(()=>w.opcToolInspector.heldCallRef()===CALL,'the inspector holds row 137\'s call');
-    api.setFollow(false,{byScroll:true});fx.shortManagerOpen=true;
-    await api.browse(api.state.session,api.state.scope,null,{reload:true});
-    await until(()=>!fx.shortManagerOpen&&!api.state.loading,'the deliberate short-page reopen');
-    const shortRun=mounted(),short=coverage(shortRun);
-    check('the short-page reopen leaves the inspector holding the same call, but row 137 is genuinely not resident',
-      w.opcToolInspector.heldCallRef()===CALL&&short.lo===TAIL&&short.hi===133&&short.contiguous&&!!api.state.next&&!rowOf(137)&&!api.state.follow);
-    w.opcOpenInView('[ap:INSP02]',{node:el('inspector-output')});
-    await until(()=>hist.root()?.handle==='[ap:INSP02]'&&!view.state.busy,'the inspector\'s turn root');
-    const clock137=new Date((TIME+137*60)*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
-    check('a handle in the inspector holding a call roots View at that call\'s turn (remembered at Inspect, its row not resident): 💬 Manager-Session-185 · Bash call · time',
-      viewOn()&&hist.root().kind==='turn'&&hist.root().turn.seq===137&&hist.root().turn.kind==='tool'&&hist.root().turn.call==='toolu_137'&&
-      rootCard().title.startsWith('[ap:INSP02] 📋')&&rootCard().sub.includes('💬 Manager-Session-185 · Bash call · '+clock137)&&fx.viewSrcs.length===1);
-    const inspects=fx.requests.filter(u=>u.includes('/api/claude/inspect')).length,toolReads=fx.requests.length,toolMarks=fx.markWrites.length;
-    openPos();g('pos-turn').click();
-    await until(()=>rowOf(137)?.calls[0]?.node.classList.contains('reveal-flash'),'the tool turn shown');
-    const toolRun=mounted(),toolFlash=[...historyEvents.querySelectorAll('.reveal-flash')],tool={
-      coverage:coverage(toolRun),retained:retains(shortRun,toolRun),reads:historyReads(toolReads),marks:fx.markWrites.slice(toolMarks),
-      exactFlash:toolFlash.length===1&&toolFlash[0]===bar137(),inside:inside(box(bar137()),box(viewport)),
-      inspectDelta:fx.requests.filter(u=>u.includes('/api/claude/inspect')).length-inspects
-    };
-    check('its unloaded Show in conversation bridges to the exact in-view tool bar and flashes it beside View; no Inspect or mark write '+JSON.stringify(tool),
-      viewOn()&&g('pos').hidden&&fx.viewSrcs.length===1&&tool.inside&&tool.exactFlash&&tool.retained&&
-      tool.coverage.lo===TAIL&&tool.coverage.hi===N-1&&tool.coverage.contiguous&&tool.reads.length>0&&!tool.marks.length&&!tool.inspectDelta);
-    w.opcOpenInView('[ap:INSP03]',{node:el('inspector-output')});
-    await until(()=>hist.root()?.handle==='[ap:INSP03]'&&!view.state.busy,'the on-screen inspector root');
-    check('with the call\'s row on screen the inspector\'s handle roots at the same turn',hist.root().turn?.seq===137&&hist.root().turn?.uuid==='uuid-137');
-    viewToggle.click();await sleep(20);viewToggle.click();await sleep(20);
-    check('the header\'s 📄 View toggle hides and shows the View pane in Claude mode, never reloading it, no sheet',viewToggle.tagName==='BUTTON'&&viewOn()&&
-      viewToggle.getAttribute('aria-pressed')==='true'&&el('view-sheet').hidden&&fx.viewSrcs.length===1&&!el('glimpse-link'));
-     fx.holdRender=true;
-     const panePoint=view.returnPoint(),heldPane=view.state.held,panePending=view.openHandle('[ap:WAIT01]');await until(()=>g('refresh-status').textContent.includes('map refresh'),'pane pending observation');
-     const paneMarkCount=fx.markWrites.length;
-     view.toggleMaximized(true);
-     check('Refresh status: Maximized desktop pane shows observation while retaining the held document and composer',
-       g('refresh-status').getClientRects().length>0&&view.state.held===heldPane&&view.state.busy&&!el('transcript').disabled);
-     viewToggle.click();const afterHide=fx.statusReads.length;
-     he('desktop-view-frame').dispatchEvent(new hw.Event('load'));await sleep(20);
-     check('Refresh status: a late desktop pane load while hidden starts no observer',fx.statusReads.length===afterHide&&view.state.busy);
-     viewToggle.click();await until(()=>fx.statusReads.length>afterHide,'pane status resume');
-     fx.holdRender=false;fx.heldRenders.shift()();await panePending;view.toggleMaximized(false);
-     check('Refresh status: desktop pane render settles independently with no mark writes',g('refresh-status').hidden&&fx.markWrites.length===paneMarkCount);
-     await view.restorePoint(panePoint);
-     // ---- OpenCode mode: no conversation column, View is a sheet over the editor page, with Close
-    w.fixture.api.setBackend('opencode');await sleep(40);
-    viewToggle.click();
-    const sheetFrame=()=>el('desktop-view-frame');
-    await until(()=>sheetFrame().contentWindow?.opcGlimpseView?.history()?.root()&&!sheetFrame().contentWindow.opcGlimpseView.state.busy,'the sheet\'s View');
-    const sw=sheetFrame().contentWindow,sview=sw.opcGlimpseView,sbox=box(el('view-sheet'));
-    check('OpenCode mode: 📄 View opens the sheet over the whole editor page, loaded once (no handle), the desktop history taken up from its store',
-      !el('view-sheet').hidden&&el('claude-viewer').hidden&&sbox.width>=d.documentElement.clientWidth-1&&sbox.height>=d.documentElement.clientHeight-1&&
-      fx.viewSrcs.length===2&&fx.viewSrcs[1][0]==='editor'&&fx.viewSrcs[1][1]==='/glimpse.html'&&sw.document.documentElement.dataset.viewEmbed==='desktop'&&
-      sview.history().root().handle==='[ap:INSP03]');
-    w.opcOpenInView('[ap:OCMODE]',{node:el('transcript')});
-    await until(()=>sview.history().root()?.handle==='[ap:OCMODE]'&&!sview.state.busy,'the sheet root');
-    check('a handle clicked in OpenCode mode reroots the sheet\'s View ("tapped in the editor"), the frame told, not reloaded',
-      !el('view-sheet').hidden&&sview.history().root().where==='the editor'&&fx.viewSrcs.length===2);
-     shot('sheet');
-     fx.holdRender=true;const sheetPoint=sview.returnPoint(),sheetHeld=sview.state.held,sheetPending=sview.openHandle('[ap:WAIT02]');
-     const sg=id=>sw.document.getElementById('g-'+id);
-     await until(()=>sg('refresh-status').textContent.includes('map refresh'),'sheet pending observation');
-     check('Refresh status: OpenCode sheet has the same shared presenter and held content',sview.state.busy&&sview.state.held===sheetHeld&&sg('refresh-status').getClientRects().length>0);
-     el('view-sheet-close').click();
-     const sheetHiddenReads=fx.statusReads.length;sheetFrame().dispatchEvent(new w.Event('load'));await sleep(20);
-     check('Refresh status: late sheet load after Close cannot resume status or cancel rendering',fx.statusReads.length===sheetHiddenReads&&sview.state.busy);
-     check('Close takes the sheet away and gives dictation its focus back',el('view-sheet').hidden&&d.activeElement===el('transcript'));
-     viewToggle.click();await sleep(10);
-     fx.holdRender=false;fx.heldRenders.shift()();await sheetPending;
-     await sview.restorePoint(sheetPoint);
-    d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
-    check('Escape closes the sheet too',el('view-sheet').hidden);
-    // ---- back in Claude mode: the View pane, on screen again, takes up the history the sheet changed
-    w.fixture.api.setBackend('claude');await sleep(40);
-    await until(()=>hist.root()?.handle==='[ap:OCMODE]'&&!view.state.busy,'the pane resumes');
-    check('the two desktop Views share one history: on screen again, the View pane takes up the sheet\'s newer root and renders it',
-      viewOn()&&hist.state.entries.length===1&&fx.renders.at(-1).value.node==='[ap:OCMODE]'&&fx.viewSrcs.length===2);
-    // U45: a resolver-produced dual-device turn opens another conversation through the real desktop bridge.
-    openRow('[ap:SOCKQW]');await until(()=>api.state.session?.executionId===qw.executionId&&!api.state.loading,'worker before writer');
-    const targetBinding=()=>JSON.stringify(Object.fromEntries(['backend','executionId','opencodeSessionId','generation','targetRef','sessionRef','scopeRef'].map(k=>[k,w.fixture.api.state.claudeTarget?.[k]])));
-    await hist.settled();const beforeWriter=JSON.stringify(hist.state),viewStoreBefore=JSON.stringify([...fx.viewStore]),targetBefore=targetBinding(),draftBefore=el('transcript').value;
-    g('menu-open').click();check('desktop writer item is visible for this node',!g('menu-writer').hidden&&g('menu-writer').getClientRects().length>0);
-    g('menu-writer').click();await until(()=>api.state.session?.executionId===t.executionId&&rowOf(139)?.node.classList.contains('reveal-flash'),'writer conversation opened');
-    check('desktop writer opens the right conversation at its newest row read-only, without changing Send draft or View histories '+JSON.stringify({viewOnly:api.state.viewOnly,targetSame:targetBinding()===targetBefore,draftSame:el('transcript').value===draftBefore,historySame:JSON.stringify(hist.state)===beforeWriter,storeSame:JSON.stringify([...fx.viewStore])===viewStoreBefore,view:viewOn(),writers:fx.writers.length}),
-      api.state.viewOnly==='host:'+t.executionId&&targetBinding()===targetBefore&&el('transcript').value===draftBefore&&
-      JSON.stringify(hist.state)===beforeWriter&&JSON.stringify([...fx.viewStore])===viewStoreBefore&&viewOn()&&fx.writers.length===1);
-    check('no page errors ['+[...w.fixture.errors,...hw.fixture.errors,...fx.errors].join('; ')+']',!w.fixture.errors.length&&!hw.fixture.errors.length&&!fx.errors.length);
-    await runReopenScrollWitness(inner);
-  }catch(e){if(e.shot)checks.push({name:e.message,passed:true});else if(!checks.some(c=>!c.passed))
-    checks.push({name:(witnessOnly||checks.length===52?'desktop reopen fixture: invalid witness (both, initialization): ':'fixture: ')+e.message,passed:false});}
-  publishResults();
+    let page=assets['sessions.html'].replace(/(src|href)="\/(?!nexus-md\/)([^"]+)"/g,(_,a,p)=>a+'="'+assetUrl('/'+p)+'"');
+    page=page.replace('<head>',()=>'<head><script>'+safe(mock('sessions'))+'<\/script>');
+    page=page.replace('<template data-opc-defer>',()=>'<script>'+safe(viewDouble)+'<\/script><template data-opc-defer>'+
+      ['markdown.js','v2-marks-client.js','v2-programs-pane.js','v2-conversation-core.js','v2-rounds-pane.js'].map(n=>'<script src="/manager-v2/static/'+n+'"><\/script>').join(''));
+    inner.srcdoc=page;await new Promise(r=>inner.onload=r);
+    const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id);
+    await until(()=>he('v2-conv-host').querySelector('.v2-mount'),'current desktop shell');
+    const toggle=el('view-toggle')||d.querySelector('[data-pane-toggle="view"]');
+    check('Desktop View starts hidden and unloaded beside the current V2 conversation',!hd.documentElement.classList.contains('view-on')&&fx.viewSrcs.length===0);
+    toggle.click();await until(()=>he('desktop-view-frame').contentWindow?.opcGlimpseView,'shared View page');
+    const view=he('desktop-view-frame').contentWindow.opcGlimpseView,g=id=>he('desktop-view-frame').contentDocument.getElementById('g-'+id);
+    check('The header toggles the actual desktop View column without an OpenCode sheet',hd.documentElement.classList.contains('view-on')&&fx.viewSrcs.length===1&&el('view-sheet').hidden);
+    await view.openHandle('[ap:START1]');const held=view.state.held;
+    fx.holdRender=true;const pending=view.openHandle('[ap:WAIT01]');
+    await until(()=>fx.heldRenders.length&&g('refresh-status').textContent.includes('map refresh'),'pending refresh observation');
+    view.toggleMaximized(true);
+    check('Refresh status: Maximized desktop View retains the held document and usable composer',view.state.busy&&view.state.held===held&&g('refresh-status').getClientRects().length>0&&!el('transcript').disabled);
+    toggle.click();const reads=fx.statusReads.length;
+    he('desktop-view-frame').dispatchEvent(new hw.Event('load'));await sleep(30);
+    check('Refresh status: a late hidden desktop load cannot restart observation or cancel the render',fx.statusReads.length===reads&&view.state.busy);
+    toggle.click();await until(()=>fx.statusReads.length>reads,'observer resumes');
+    fx.holdRender=false;fx.heldRenders.shift()();await pending;view.toggleMaximized(false);
+    check('Refresh status: the desktop render settles independently without reloading View',g('refresh-status').hidden&&!view.state.busy&&fx.viewSrcs.length===1);
+    check('No page errors or real requests occurred',!w.fixture.errors.length&&!hw.fixture.errors.length&&!fx.errors.length);
+  }catch(e){checks.push({name:'Fixture completion: '+e.message,passed:false,detail:String(e.stack)});}
+  window.testResults={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,errors:fx.errors};
+  document.body.dataset.testPassed=String(testResults.failed===0&&checks.length>0);
+  document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
 })();
 </script>

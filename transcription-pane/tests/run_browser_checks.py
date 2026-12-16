@@ -291,17 +291,22 @@ class NexusMdAlias:
 
 
 class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
-    tag_close_metadata = None
-
     def log_message(self, *args):
         pass
 
     def do_GET(self):
-        if self.path == '/transcription-pane/tests/v2-tag-close-metadata.json' and self.tag_close_metadata is not None:
+        if urlsplit(self.path).path in ('/api/app/metadata', '/transcription-pane/tests/v2-tag-close-metadata.json'):
+            # Build only when a real fixture requests it. Runner unit tests mock the HTTP server and stay offline.
+            repo = Path(__file__).resolve().parents[2]
+            metadata = subprocess.check_output(
+                [sys.executable, '-c', 'import json, app_metadata; print(json.dumps(app_metadata.build_metadata()))'],
+                cwd=repo, env={**os.environ, 'PYTHONPATH': os.pathsep.join((str(repo / 'transcription-pane'), str(repo / 'scripts')))},
+                timeout=60,
+            )
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
-            self.wfile.write(self.tag_close_metadata)
+            self.wfile.write(metadata)
             return
         if self.path.startswith('/sessions'):
             self.send_response(204)  # Initial lazy navigation; fixture replaces it.
@@ -372,7 +377,7 @@ def write_provenance(receipt, args, repo, runner):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Every browser launch — both non-CDP --dump-dom suites and CDP drivers (run_tap/run_sidebar_click/run_markdown/run_phone_device_browser.cjs) — routes strictly through scripts/headless_chrome.sh (--full-chrome, private /tmp/oc-chrome-* profile, --headless=new) with Linux Node and refuses Windows .exe binaries. Layout and native dialog checks use real frames where required. phone-running, phone-storage and phone-journal select focused paths in the existing phone Manager fixture; the storage baseline is opt-in evidence only. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds. The Starred hide witness counts geometry reads of folded note bodies on desktop hide/show and phone leave/return. U23's seven query-isolated suites are aliases onto existing fixtures that build that fixture's real frames and run only their piece's checks. The v2-tag-close and tag-filter-and fixtures get the real declarative App metadata for current Rounds and Saved views. provenance.json in the receipt names the Linux wrapper/node pair and served asset trees.,
+#   comment=Runs actual markup on ephemeral HTTP with isolated profiles and receipts. Every browser launch — both non-CDP --dump-dom suites and CDP drivers (run_tap/run_sidebar_click/run_markdown/run_phone_device_browser.cjs) — routes strictly through scripts/headless_chrome.sh (--full-chrome, private /tmp/oc-chrome-* profile, --headless=new) with Linux Node and refuses Windows .exe binaries. Layout and native dialog checks use real frames where required. The phone storage and journal aliases share the finite current-shell fixture; retired V1 delivery journals are not executed. Class-restoration controls are opt-in evidence only. Each opt-in desktop scale case selects one size and records a collection timeout as a non-run. Observer budgets are not product thresholds. The Starred hide witness counts geometry reads of folded note bodies on desktop hide/show and phone leave/return. U23's seven query-isolated suites are aliases onto existing fixtures that build that fixture's real frames and run only their piece's checks. FixtureFiles serves the real declarative App metadata on demand for desktop, phone, Rounds and Saved views without runner-start IO. provenance.json in the receipt names the Linux wrapper/node pair and served asset trees.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -386,14 +391,6 @@ def main():
     native = browser_pair(parser, args)
     suites = tuple(args.suite or SUITES)
     repo = Path(__file__).resolve().parents[2]
-    if 'v2-tag-close' in suites or 'tag-filter-and' in suites:
-        # This new fixture uses the server's real descriptors, not a second marks schema or a live API.
-        metadata = subprocess.check_output(
-            [sys.executable, '-c', 'import json, app_metadata; print(json.dumps(app_metadata.build_metadata()))'],
-            cwd=repo, env={**os.environ, 'PYTHONPATH': os.pathsep.join((str(repo / 'transcription-pane'), str(repo / 'scripts')))},
-            timeout=60,
-        )
-        FixtureFiles.tag_close_metadata = metadata
     receipt = receipt_dir(args.receipt_dir)
     write_provenance(receipt, args, repo, Path(__file__).name)
     sweep_profiles()
