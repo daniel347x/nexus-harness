@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from datetime import datetime, timezone
+import io
 import json
 from pathlib import Path
 import sqlite3
@@ -683,47 +684,124 @@ def _program_meta_set(room: Room, a: dict, *, env=None) -> dict:
     return room._answer(data=res)
 
 
-def _room_close(room: Room, a: dict, *, env=None) -> dict:
-    from engine import state as state_pkg
-    from engine.state import sessions as state_sessions
+class _LazyFactoryWF:
+    """Open an injected async wf_factory lazily on call so store commits land before any Workflowy I/O."""
 
-    with room.store.write(state_pkg.close_write_modules()) as tx:
-        res = state_sessions.request_close(tx, session=a["target"], env=env)
+    def __init__(self, factory):
+        self._factory = factory
+
+    async def call(self, family: str, verb: str, params: dict):
+        async with self._factory() as client:
+            return await client.call(family, verb, params)
+
+
+def _room_close(room: Room, a: dict, *, env=None, host=None) -> dict:
+    import oc_backend
+    import oc_seat
+
+    try:
+        res = oc_seat.close_session(
+            a["target"],
+            store=room.store,
+            room=room,
+            host=host,
+            env=env,
+        )
+    except RuntimeError as exc:
+        raise oc_backend.SeatError(
+            f"engine_stop_failed: {exc}",
+            oc_backend.EXIT_ERROR,
+            code="engine_stop_failed",
+        ) from exc
     return room._answer(data=res)
 
 
-def _room_pause(room: Room, a: dict, *, undo: bool, env=None) -> dict:
-    from engine.state import programs as state_programs
+def _room_pause(
+    room: Room,
+    a: dict,
+    *,
+    undo: bool,
+    env=None,
+    wf=None,
+    wf_factory=None,
+    cards_sync=None,
+) -> dict:
+    import oc_pause
 
     pid = _canonical_program(a["target"])
     if undo:
-        paused_until, pause_why, pause_ref = None, None, None
+        ns = argparse.Namespace(
+            program=pid,
+            until=None,
+            forever=False,
+            clear=True,
+            status=False,
+            why=None,
+            ref=None,
+            db=None,
+            json=True,
+            dry_run=False,
+        )
     else:
-        paused_until = a.get("until") or "forever"
+        raw_until = a.get("until")
+        is_forever = raw_until is None or (isinstance(raw_until, str) and raw_until.strip().lower() == "forever")
         if a.get("why_file") is not None:
             pause_why = _read_text_arg(a["why_file"]).strip() or None
         else:
             pause_why = a.get("why")
         pause_ref = _canonical_program(a["ref"]) if a.get("ref") else None
-    with room.store.write("state") as tx:
-        res = state_programs.set_pause(
-            tx,
-            id=pid,
-            paused_until=paused_until,
-            pause_why=pause_why,
-            pause_ref=pause_ref,
-            env=env,
+        ns = argparse.Namespace(
+            program=pid,
+            until=None if is_forever else raw_until,
+            forever=is_forever,
+            clear=False,
+            status=False,
+            why=pause_why,
+            ref=pause_ref,
+            db=None,
+            json=True,
+            dry_run=False,
         )
-    return room._answer(data=res)
+    oc_pause.check_args(ns)
+    reply = oc_pause.PauseReply("clear" if undo else "pause", ns.core, None, True, out=io.StringIO())
+    eff_wf = wf if wf is not None else (_LazyFactoryWF(wf_factory) if wf_factory is not None else None)
+    asyncio.run(
+        oc_pause.act(
+            ns,
+            reply,
+            store=room.store,
+            env=env,
+            wf=eff_wf,
+            cards_sync=cards_sync,
+        )
+    )
+    pause_data = dict(reply.data.get("pause") or {})
+    return room._answer(data={"id": pid, **pause_data, "warnings": list(reply.data.get("warnings") or ())})
 
 
-def _seal_program(room: Room, a: dict, *, env=None) -> dict:
-    from engine import state as state_pkg
-    from engine.state import programs as state_programs
+def _seal_program(
+    room: Room,
+    a: dict,
+    *,
+    env=None,
+    wf=None,
+    wf_factory=None,
+    engine_stop=None,
+) -> dict:
+    import oc_seal
 
     pid = _canonical_program(a["target"])
-    with room.store.write(state_pkg.seal_write_modules()) as tx:
-        res = state_programs.seal(tx, id=pid, env=env)
+    eff_wf = wf if wf is not None else (_LazyFactoryWF(wf_factory) if wf_factory is not None else None)
+    res = asyncio.run(
+        oc_seal.seal(
+            program=pid,
+            env=env,
+            store=room.store,
+            room=room,
+            wf=eff_wf,
+            engine_stop=engine_stop,
+        )
+    )
     return room._answer(data=res)
 
 
@@ -1882,9 +1960,9 @@ def dispatch(room: Room, args, *, env=None, wf_factory=None) -> dict:
     if verb == "close":
         return _room_close(room, a, env=env)
     if verb in ("pause", "unpause"):
-        return _room_pause(room, a, undo=(verb == "unpause"), env=env)
+        return _room_pause(room, a, undo=(verb == "unpause"), env=env, wf_factory=wf_factory)
     if verb == "seal":
-        return _seal_program(room, a, env=env)
+        return _seal_program(room, a, env=env, wf_factory=wf_factory)
     if verb == "reopen":
         return _reopen_program(room, a, env=env)
     if verb == "mail":
@@ -2257,7 +2335,7 @@ def present(answer: dict, verb: str) -> str:
         )
     elif verb == "seal" and data:
         lines.append(
-            f"{data.get('id') or '?'} · {'sealed' if data.get('sealed') else 'already sealed'}"
+            f"{data.get('id') or data.get('program') or '?'} · {'sealed' if data.get('sealed') else 'already sealed'}"
             f" · closed {len(data.get('closed') or ())} · returned {len(data.get('returned') or ())} · as of {at}"
         )
     elif verb == "reopen" and data:
@@ -2461,7 +2539,7 @@ def _format_cutover(answer: dict) -> str:
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=CLI entry point for Destination 2 oc.sh room: opens strict Room.open for reads and Store.open(create=False) for I-3 attested writes including mail resolve (only cutover --apply creates via apply_7a); isolates relay roots, session, and cutover --apply; uses the current Mail and Relay error vocabularies without retired migration or owner-alive exception imports and propagates core resolution refusals through typed JSON/text exits (2 invalid_argument, 3 auth/identity refusal, 4 conflict/store_missing, 5 unknown_coverage/not_known, 75 stale_build).,
+#   comment=CLI entry point for Destination 2 oc.sh room: opens strict Room.open for reads and Store.open(create=False) for I-3 attested writes including mail resolve, seal (delegated to oc_seal.seal), close (delegated to oc_seat.close_session), and pause/unpause (delegated to oc_pause.act); isolates relay roots, session, and cutover --apply; maps StateRefused, SealRefusal, SeatError, and Mail/Relay errors to typed JSON/text exits (2 invalid_argument, 3 auth/identity refusal, 4 conflict/store_missing, 5 unknown_coverage/not_known, 75 stale_build).,
 # ]
 def main(argv=None, *, env=None, wf_factory=None) -> int:
     """Dispatch once through Room or an existing writable Store, using current domain errors and typed JSON/text."""
@@ -2561,6 +2639,8 @@ def main(argv=None, *, env=None, wf_factory=None) -> int:
     from engine.seats.forks import SeatsConflict, SeatsInvalidForkReport
     from engine.state import StateRefused
     from engine.store import ProgNotMigrated
+    from oc_backend import SeatError
+    from oc_seal import Refusal as SealRefusal
 
     try:
         db_path = getattr(args, "db", None)
@@ -2574,6 +2654,11 @@ def main(argv=None, *, env=None, wf_factory=None) -> int:
         answer = _failure("stale_build", str(error), coverage={"store": "stale_build"})
     except (StateRefused, IdentityRefused) as error:
         answer = _failure(error.code, error.message, data=getattr(error, "details", None))
+    except SealRefusal as error:
+        code = "invalid_argument" if error.cls == "usage" else error.cls
+        answer = _failure(code, error.message, data=error.details or None)
+    except SeatError as error:
+        answer = _failure(error.code or "invalid_argument", str(error))
     except RelayNotFound as error:
         answer = _failure("not_found", str(error))
     except (RelayConflict, SeatsConflict) as error:

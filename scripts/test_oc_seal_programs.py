@@ -814,17 +814,50 @@ def test_rerun_refuses_and_lists_closed_sessions_not_gone(tmp_path: Path) -> Non
         store.close()
 
 
-def test_room_seal_calls_oc_seal_seal(tmp_path: Path) -> None:
-    """Named expected-red owned by Unit 2 B9 (oc_room._seal_program not yet re-pointed to oc_seal.seal)."""
+def test_room_seal_calls_oc_seal_seal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Locked B9: oc_room._seal_program delegates directly to oc_seal.seal (commit + stop_cohort + finish)."""
     import oc_room
 
     store = _open_store(tmp_path)
     try:
         _seed_program(store, PROG, lifecycle="open")
-        _seed_session(store, "ses_mgr", program=None, seat="role:primary", holds_seat=1)
+        _seed_session(store, "ses_lead", program=PROG, seat=f"program:{PROG}", holds_seat=1)
+        env = _seed_session(store, "ses_mgr", program=None, seat="role:primary", holds_seat=1)
         room = Room.over(store)
-        ans = oc_room._seal_program(room, {"target": PROG})
+
+        wf = _FakeWorkflowy({
+            ("anchor", "point.capture"): {"success": True, "detail": {"ap_id": "[ap:SEAL99]"}},
+        })
+        stopped: list[tuple[str, int | None]] = []
+        seal_calls: list[str] = []
+        real_seal = oc_seal.seal
+
+        async def _spy_seal(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            seal_calls.append(str(kwargs.get("program")))
+            return await real_seal(*args, **kwargs)
+
+        monkeypatch.setattr(oc_seal, "seal", _spy_seal)
+        ans = oc_room._seal_program(
+            room,
+            {"target": PROG},
+            env=env,
+            wf=wf,
+            engine_stop=lambda sid, gen: stopped.append((sid, gen)),
+        )
+        assert seal_calls == [PROG]
         assert ans["ok"] is True
+        data = ans["data"]
+        assert data["program"] == PROG
+        assert data["sealed"] is True
+        assert data["already_sealed"] is False
+        assert data["closed"] == [("ses_lead", 1)]
+        assert data["tenures_ended"] == [f"program:{PROG}"]
+        assert data["seal_ap"] == "[ap:SEAL99]"
+        assert stopped == [("ses_lead", 1)]
+        assert any((f, v) == ("anchor", "point.capture") for f, v, _p in wf.calls)
+        assert all((f, v) not in {("node", "read"), ("node", "scry"), ("glimpse", "run")} for f, v, _p in wf.calls)
+        assert room.program(PROG, live=False)["data"]["lifecycle"] == "sealed"
+        assert room.session("ses_lead", live=False)["data"]["close_requested_at"] is not None
     finally:
         store.close()
 
