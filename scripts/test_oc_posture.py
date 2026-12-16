@@ -436,7 +436,9 @@ def test_read_provider_meters_reports_claude_not_known_and_direct_readings(tmp_p
         claude_auth_runner=fake_claude_auth,
     )
     by_prov = {r["provider"]: r for r in readings}
-    assert by_prov["claude"]["status"] == "not_known" and "F1" in by_prov["claude"]["error"]
+    assert by_prov["claude"]["status"] == "not_known"
+    assert "pending F1" not in by_prov["claude"]["error"]
+    assert "auth status" in by_prov["claude"]["error"]
     assert by_prov["ollama"]["status"] == "ok" and by_prov["ollama"]["windows"][0]["percent_used"] == 12.5
     assert by_prov["openrouter"]["status"] == "not_known" and "socket timeout" in by_prov["openrouter"]["error"]
     assert by_prov["kimi"]["status"] == "not_known" and "auth expired" in by_prov["kimi"]["error"]

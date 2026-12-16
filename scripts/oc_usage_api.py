@@ -159,7 +159,7 @@ def _catalog_defaults(name: str, spec: dict[str, Any]) -> dict[str, Any]:
 
 def _credential_get(route: str) -> Any:
     import oc_client
-    return oc_client.oc_get(route)
+    return oc_client.oc_get(route, timeout=None)
 
 
 def _error_name(error: BaseException) -> str:

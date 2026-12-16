@@ -134,19 +134,18 @@ def test_grok_refresh_dispatches_one_rowed_worker_without_close_on_done_then_rea
 def test_grok_usage_uses_no_hardcoded_local_http_timeout(monkeypatch):
     import oc_client
 
-    oc_calls: list[tuple[tuple, dict]] = []
     cred_rows = _cred_get()
-
-    def fake_oc_get(path, *args, **kwargs):
-        oc_calls.append(((path, *args), dict(kwargs)))
-        assert "timeout" not in kwargs and args == ()
-        return cred_rows(path)
-
+    seen_urlopen: list[dict] = []
     seen_timeouts: list[object] = []
+    base_url = "http://127.0.0.1:4096"
 
     class _Resp:
+        def __init__(self, payload: bytes, status: int = 200):
+            self._payload = payload
+            self.status = status
+
         def read(self, _n: int = -1) -> bytes:
-            return json.dumps(GROK_BODY).encode("utf-8")
+            return self._payload
 
         def __enter__(self):
             return self
@@ -154,17 +153,30 @@ def test_grok_usage_uses_no_hardcoded_local_http_timeout(monkeypatch):
         def __exit__(self, *_a):
             return False
 
+    def fake_urlopen(req, timeout="UNSET"):
+        assert req.full_url.startswith(base_url + "/")
+        route = req.full_url[len(base_url):]
+        seen_urlopen.append({"url": req.full_url, "route": route, "timeout": timeout})
+        payload = json.dumps({"data": cred_rows(route)}).encode("utf-8")
+        return _Resp(payload, status=200)
+
     class _Opener:
         def open(self, _req, timeout=None):
             seen_timeouts.append(timeout)
-            return _Resp()
+            return _Resp(json.dumps(GROK_BODY).encode("utf-8"))
 
-    monkeypatch.setattr(oc_client, "oc_get", fake_oc_get)
+    monkeypatch.setattr(oc_client, "auth_header", lambda **_kw: "Basic b3BlbmNvZGU6dGVzdA==")
+    monkeypatch.setattr(oc_client, "_base_url", lambda **_kw: base_url)
+    monkeypatch.setattr(oc_client.urllib.request, "urlopen", fake_urlopen)
     monkeypatch.setattr(api.urllib.request, "build_opener", lambda *a: _Opener())
 
     reading = grok.grok_usage(now=NOW)
     assert reading["ok"] is True and reading["windows"][0]["percent_used"] == 35
-    assert [c[0] for c in oc_calls] == [("/api/integration",), ("/api/credential",)]
+    assert [(row["route"], row["timeout"]) for row in seen_urlopen] == [
+        ("/api/integration", None),
+        ("/api/credential", None),
+    ]
+    assert all(row["timeout"] is None for row in seen_urlopen)
     assert seen_timeouts == [None]
 
 

@@ -258,8 +258,9 @@ def test_no_hardcoded_local_http_deadlines_across_usage_api_and_oc_usage(monkeyp
     seen_open: list[dict] = []
 
     class _Resp:
-        def __init__(self, payload: bytes):
+        def __init__(self, payload: bytes, status: int = 200):
             self._payload = payload
+            self.status = status
 
         def read(self, _n: int = -1) -> bytes:
             return self._payload
@@ -282,18 +283,29 @@ def test_no_hardcoded_local_http_deadlines_across_usage_api_and_oc_usage(monkeyp
     assert api.http_json("https://example.invalid/b", {}) == KIMI_BODY
     assert [row["timeout"] for row in seen_open] == [None, None]
 
-    # active_api_key with default get calls oc_client.oc_get with NO timeout= kwarg.
-    oc_calls: list[tuple[tuple, dict]] = []
+    # active_api_key with default get runs end-to-end through real oc_client.oc_get -> oc_call -> oc_raw
+    # and reaches urllib.request.urlopen with timeout=None (never oc_client's 60s default or 8s/20s).
+    seen_urlopen: list[dict] = []
+    base_url = "http://127.0.0.1:4096"
 
-    def fake_oc_get(path, *args, **kwargs):
-        oc_calls.append(((path, *args), dict(kwargs)))
-        assert "timeout" not in kwargs and args == ()
-        return route_data(credentials(), path)
+    def fake_urlopen(req, timeout="UNSET"):
+        assert req.full_url.startswith(base_url + "/")
+        route = req.full_url[len(base_url):]
+        seen_urlopen.append({"url": req.full_url, "route": route, "timeout": timeout})
+        payload = json.dumps({"data": route_data(credentials(), route)}).encode("utf-8")
+        return _Resp(payload, status=200)
 
-    monkeypatch.setattr(oc_client, "oc_get", fake_oc_get)
+    monkeypatch.setattr(oc_client, "auth_header", lambda **_kw: "Basic b3BlbmNvZGU6dGVzdA==")
+    monkeypatch.setattr(oc_client, "_base_url", lambda **_kw: base_url)
+    monkeypatch.setattr(oc_client.urllib.request, "urlopen", fake_urlopen)
+
     key, acct = api.active_api_key("kimi-code-plan-global")
     assert key == KIMI_KEY and acct["identity"] == "cred_fixture"
-    assert [c[0] for c in oc_calls] == [("/api/integration",), ("/api/credential",)]
+    assert [(row["route"], row["timeout"]) for row in seen_urlopen] == [
+        ("/api/integration", None),
+        ("/api/credential", None),
+    ]
+    assert all(row["timeout"] is None for row in seen_urlopen)
 
     # active_api_key has one declared 1-arg get(route) interface and zero _call_credential_get probing.
     assert not hasattr(api, "_call_credential_get")
@@ -304,8 +316,14 @@ def test_no_hardcoded_local_http_deadlines_across_usage_api_and_oc_usage(monkeyp
     )
     assert key2 == KIMI_KEY and seen_one_arg == ["/api/integration", "/api/credential"]
 
-    # read_provider default fetch passes timeout=None (never a hardcoded 8s/20s deadline).
+    # read_provider default fetch and default credential_get both pass timeout=None end-to-end.
     seen_open.clear()
+    seen_urlopen.clear()
     reading = api.read_provider("kimi", now=NOW)
     assert reading["ok"] is True
+    assert [(row["route"], row["timeout"]) for row in seen_urlopen] == [
+        ("/api/integration", None),
+        ("/api/credential", None),
+    ]
+    assert all(row["timeout"] is None for row in seen_urlopen)
     assert len(seen_open) == 1 and seen_open[0]["timeout"] is None
