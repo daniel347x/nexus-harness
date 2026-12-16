@@ -110,7 +110,8 @@ SELF_INFRA_UNITS = frozenset({f"{INFRA_WATCH}.service", f"{INFRA_WATCH}.timer"})
 
 DAILY_KIND = "engine-daily"
 DAILY_SEAT: dict[str, Any] = {
-    "model": "anthropic/claude-opus-5-5",
+    "agent": "quick-sol61-xhigh",
+    "model": "openai/gpt-6.1-sol",
     "effort": "xhigh",
     "context_target": 0.6,
 }
@@ -1345,7 +1346,7 @@ def _default_start_daily_seat(
     choice = oc_seat_posture.choose_seat(
         role="worker",
         program=None,
-        agent=None,
+        agent=DAILY_SEAT.get("agent"),
         model=DAILY_SEAT["model"],
         variant=DAILY_SEAT["effort"],
         neon_allowed=False,

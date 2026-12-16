@@ -690,3 +690,18 @@ def test_run_quick_fresh_walks_past_kimi_pool_at_limit_and_openrouter_below_mini
         assert wrow["requested_rung"] == "last_resort:0"
     finally:
         store.close()
+
+
+def test_select_models_and_opencode_default_use_ordinary_sol_during_claude_freeze():
+    """Keep-both 7300bae71: omitted quick Conductor and opencode.json default stay off Claude."""
+    import json
+    from pathlib import Path
+
+    assert oc_quick.select_models() == ("quick-sol61-fast-xhigh", "openai/gpt-6.1-sol", "xhigh")
+    assert oc_quick.select_models(conductor_speed="fast") == (
+        "quick-sol61-fast-xhigh",
+        "openai/gpt-6.1-sol-fast",
+        "xhigh",
+    )
+    cfg = json.loads((Path(oc_quick.__file__).resolve().parent.parent / "config" / "opencode.json").read_text("utf-8"))
+    assert cfg["model"] == "openai/gpt-6.1-sol#high"

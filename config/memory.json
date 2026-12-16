@@ -8,7 +8,7 @@
   "stream_roots": {"residue": "[ap:3J7T4A]", "field-notes": "[ap:YQFR9H]", "board": "[ap:QHUADA]", "sub-session-page": "1a58a7e3"},
   "l6_docks": [],
   "workflowy": {"permission_page": "[ap:9CZAZP]", "desk_page": "[ap:DGIFE2]", "working_parent": "[ap:U3KYEY]"},
-  "desk_reports": {"dock": "[ap:S1GYXQ]", "writer": "quick-opus55-xhigh", "for": ["to-dan"]},
+  "desk_reports": {"dock": "[ap:S1GYXQ]", "writer": "quick-sol61-xhigh", "for": ["to-dan"]},
   "half_life_days": {"1": 21, "2": 21, "3": 30, "5": 14},
   "time_floor": 0.35,
   "fresh_days": 30,
@@ -28,10 +28,10 @@
     "reembed_interval_minutes": 60
   },
   "seats": {
-    "desk": {"model": "anthropic/claude-opus-5-5", "effort": "xhigh", "context_target": 0.6},
-    "proxy": {"model": "anthropic/claude-opus-5-5", "effort": "high", "context_target": 0.6},
-    "claim_writer": {"model": "anthropic/claude-opus-5-5", "effort": "xhigh", "context_target": 0.6},
-    "helper_agent": "quick-ds41ollama-flash", "company_helper_agent": "quick-haiku55-high"
+    "desk": {"agent": "quick-sol61-xhigh", "model": "openai/gpt-6.1-sol", "effort": "xhigh", "context_target": 0.6},
+    "proxy": {"agent": "quick-sol61-xhigh", "model": "openai/gpt-6.1-sol", "effort": "xhigh", "context_target": 0.6},
+    "claim_writer": {"agent": "quick-sol61-xhigh", "model": "openai/gpt-6.1-sol", "effort": "xhigh", "context_target": 0.6},
+    "helper_agent": "quick-ds41ollama-flash", "company_helper_agent": "quick-sol61-medium"
   },
   "company_pattern": "Acme Internal|\\[ap:CONF01\\]|confidential-project",
   "first_fill_days": 7

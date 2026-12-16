@@ -47,7 +47,8 @@ ROOT_TAGS = [
 ]
 ROUTES = ("fork", "fresh", "scouted")
 SOL_MODELS = {"standard": "openai/gpt-6.1-sol", "fast": "openai/gpt-6.1-sol-fast"}
-DEFAULT_MODEL, DEFAULT_VARIANT, DEFAULT_WORKER = "anthropic/claude-opus-5-5", "xhigh", "quick-sol61-fast-xhigh"
+# Reserve Claude for Managers and their own forks during the December 16 freeze.
+DEFAULT_MODEL, DEFAULT_VARIANT, DEFAULT_WORKER = "openai/gpt-6.1-sol", "xhigh", "quick-sol61-fast-xhigh"
 SOL_CONDUCTOR_VARIANT = "xhigh"
 QUICK_PAGE = oc_launch.QUICK_PAGE
 
@@ -64,7 +65,7 @@ SKYVIEW_HANDLE = re.compile(
 #   id=oc-quick@select_models,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve explicit quick-program worker and Conductor model/thinking flags from arguments only without reading runtime or engine state.,
+#   comment=Resolve explicit quick-program worker and Conductor model/thinking flags from arguments only without reading runtime or engine state; omitted selectors default to ordinary GPT-6.1 Sol xhigh for the Conductor during the Claude freeze and GPT-6.1 Sol Fast xhigh for the worker.,
 # ]
 def select_models(
     *,

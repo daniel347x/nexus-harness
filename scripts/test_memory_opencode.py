@@ -104,15 +104,25 @@ def test_a_policy_refusal_becomes_a_named_seat_error_before_any_dispatch(tmp_pat
     assert dispatch.calls == []
 
 
-@pytest.mark.parametrize("model", ["openai/gpt-5.5", "openai/o4"])
 @pytest.mark.parametrize("kind", ["desk", "proxy"])
-def test_dan_forbids_gpt_for_the_desk_and_its_proxy_before_any_dispatch(tmp_path, kind, model):
-    agent_file(tmp_path, kind, "The doctrine.")
+def test_neon_desk_and_proxy_background_exclusion_precedes_dispatch(tmp_path, kind):
     dispatch = Dispatcher()
-    with pytest.raises(oc_backend.SeatError, match="forbids GPT"):
-        seats.start_seat(kind, tmp_path, "Do nothing.", model=model, repo_root=tmp_path, dispatch=dispatch,
-                         check_policy=lambda **kw: None, resolve_backend=lambda ref: "opencode")
+    with pytest.raises(oc_backend.SeatError, match="Neon"):
+        seats.start_seat(kind, tmp_path, "Do nothing.", agent="quick-neon-xhigh", repo_root=tmp_path,
+                         dispatch=dispatch, resolve_backend=lambda ref: "antigravity")
     assert dispatch.calls == []
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-6.1-sol", "openai/o4"])
+@pytest.mark.parametrize("kind", ["desk", "proxy"])
+def test_gpt_desk_and_proxy_launch_through_the_dispatcher(tmp_path, kind, model):
+    agent_file(tmp_path, kind, f"The {kind} doctrine.")
+    receipt, dispatch, policies, backends = launch(kind, root=tmp_path, model=model, effort="xhigh")
+    assert receipt["execution_id"] == "ses_desk"
+    assert backends == [model]
+    call, = dispatch.calls
+    assert call["engine"] == "opencode" and call["model"] == model and call["variant"] == "xhigh"
+    assert policies == [{"backend": "opencode", "row": "MGR_TOOL", "launcher": f"memory.{kind}"}]
 
 
 def test_a_non_gpt_desk_model_is_allowed(tmp_path):

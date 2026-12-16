@@ -37,7 +37,7 @@ from workflowy_invocation import tool_error, tool_error_code
 NAME_CHARS = 60
 TRIGGERS = ("stop", "wave", "discretion", "request", "desk")
 TITLE = "🖼️ HTML report · "
-WRITER_AGENT = "quick-opus55-xhigh"
+WRITER_AGENT = "quick-sol61-xhigh"   # Claude freeze; seat quick still resolves the allocator's prose writer policy
 FIRST = "**HTML report** · "
 BRIEFING = "## How this page is written and landed"
 NO_BRIEF = ("None was written. This is the program's own report (trigger: {trigger}). "

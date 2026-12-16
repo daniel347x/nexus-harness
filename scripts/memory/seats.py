@@ -20,7 +20,7 @@ KIND_ROWS: dict[str, str] = {
 #   id=memory-seats@start_seat,
 #   slice_labels=opc-memory,opc-runtime-code,
 #   kind=ast,
-#   comment=Starts registered memory seats strictly through U2-P5 (oc_seat.dispatch_two_tx) with RB-3 oc_backend.backend_for, explicit declared --row, and background_seat_policy.check_launch(backend=..., own=Classification(row=..., launcher=f'memory.{kind}')), enforcing Dan's Neon background ban and no-GPT Desk/proxy ruling with zero direct host calls or first-input files.,
+#   comment=Starts registered memory seats strictly through U2-P5 (oc_seat.dispatch_two_tx) with RB-3 oc_backend.backend_for, explicit declared --row, and background_seat_policy.check_launch(backend=..., own=Classification(row=..., launcher=f'memory.{kind}')), enforcing Dan's Neon background ban with zero direct host calls or first-input files; GPT Desk and proxy seats use the existing OpenCode path during Dan's Claude freeze.,
 # ]
 def start_seat(
     kind: str,
@@ -49,9 +49,10 @@ def start_seat(
 ) -> dict[str, Any]:
     """Start one memory seat synchronously through U2-P5 and return its execution receipt.
 
-    All settings are explicit arguments; this module never loads memory.config.
+    All settings are explicit arguments; this module never loads memory.config. GPT Desk
+    and proxy seats use the existing OpenCode path during Dan's Claude freeze.
     """
-    from oc_backend import SeatError, agent_front_matter, backend_for
+    from oc_backend import SeatError, backend_for
 
     target_ref = agent if agent else model
     if not target_ref:
@@ -72,14 +73,6 @@ def start_seat(
             check_launch(backend=backend, own=Classification(row=resolved_row, launcher=launcher))
     except ValueError as error:
         raise SeatError(f"❌ {error}") from None
-
-    selected = agent_front_matter(agent).get("model") if agent else model
-    if kind in ("desk", "proxy") and selected:
-        from oc_client import parse_model_ref
-
-        ref = parse_model_ref(selected)
-        if ref["providerID"] == "openai" or ref["id"].startswith(("openai/", "gpt-")):
-            raise SeatError("❌ Dan forbids GPT for the Desk and its proxy; choose Grok or Kimi.")
 
     if system_prompt is not None:
         system = system_prompt

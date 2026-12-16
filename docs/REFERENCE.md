@@ -1978,13 +1978,13 @@ read-back when the write outcome is unknown), and does not block the Conductor l
 compact Contract C JSON receipt as the last line of stdout, and `--continuations` / `--board` are accepted for older
 callers and ignored (quick programs have no worker-start cap and no Board rows).
 
-`oc.sh quick` launches a **GPT-6.1 Sol worker** and a **Claude Opus 5.5/xhigh Conductor** (Claude Code, Dan's Max
-subscription). **GPT speed has no
+During the December 16 Claude freeze, `oc.sh quick` launches a **GPT-6.1 Sol worker** and an
+**ordinary GPT-6.1 Sol/xhigh Conductor**, reserving Claude for Managers and their own forks. **GPT speed has no
 default:** at each launch and steer, choose Fast (the priority tier — about 2.5 times ordinary Sol's subscription usage for the
 same work) or ordinary non-Fast Sol at the same thinking level, by how the current week is going — program load
 and the risk of running out of allotment before the next reset. State it explicitly:
 `--worker-speed fast|standard`, `--worker-thinking low|medium|high|xhigh|max`,
-`--conductor-speed fast|standard` (a Sol Conductor instead, default xhigh), and
+`--conductor-speed fast|standard` (default thinking xhigh), and
 `--conductor-thinking low|medium|high|xhigh|max` (`--variant` still works). If neither `--worker` nor
 `--worker-speed` is given, the launcher falls back mechanically to Fast/xhigh; that fallback is not the policy default.
 Existing selectors remain; do not combine `--worker` with worker dimension flags, or `--model` with `--conductor-speed`.

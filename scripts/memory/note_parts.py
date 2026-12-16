@@ -20,7 +20,7 @@ LABELS = {"**Dan's words:**": "dan", "**Topic summary:**": "summary",
           "**Opening overview:**": "overview"}
 ENVELOPE = re.compile(r"\A<!-- app-note-parts:v1 sha256=([a-f0-9]{64}) -->\n")
 VERSION = 1
-MODEL = "claude-opus-5-5"
+MODEL = "openai/gpt-6.1-sol"
 EFFORT = "high"
 SYSTEM = """Classify the authorship of saved notes from Dan's Manager App.
 The note writer combines Dan's cleaned own commentary with its generated topic
@@ -143,7 +143,7 @@ def labelled(text: str) -> list[dict] | None:
 
 
 def sealed_call(system, user, *, cfg=None):
-    """Reuse the App's sealed Max call directly, not its HTTP service."""
+    """Reuse the shared sealed writer on ordinary Sol, not the App's HTTP service."""
     import sys
     from pathlib import Path
 
@@ -171,7 +171,7 @@ def response_notes(text: str) -> dict:
 #   id=opc-memory@note_parts.classify,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Classifies every changed unlabelled note in packed sealed Opus high calls with exact covering-span checks and resumable content-hash receipts; retries a failed note once then keeps it as flagged L3 text.,
+#   comment=Classifies every changed unlabelled note in packed sealed Sol high calls with exact covering-span checks and resumable content-hash receipts; retries a failed note once then keeps it as flagged L3 text.,
 # ]
 def classify(notes: list[dict], *, call=sealed_call, cfg=None) -> tuple[dict, dict]:
     """Batch the first pass; retry only failed notes once, never guess L1."""

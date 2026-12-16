@@ -38,6 +38,7 @@ GO_SOURCE = (
 FABLE_52_SOURCE = "https://platform.claude.com/docs/en/models/fable-5-2/overview (cache write: the 5-minute rate)"
 CLAUDE_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing (reviewed 2026-11-17; base context and 5-minute cache write)"
 OPENROUTER_DS41_SOURCE = "https://openrouter.ai/api/v1/models (reviewed 2026-11-17; exact -1017 listing, not the routed invoice)"
+OPENROUTER_DS41_1214_SOURCE = "https://openrouter.ai/api/v1/models (reviewed 2026-12-16; exact -1214 listing, not the routed invoice)"
 OLLAMA_SOURCE = (
     "https://ollama.com/pricing (reviewed 2026-11-18; stored at the full peak rate, double weekdays "
     "12:00-18:00 UTC, so off-peak estimates err high; no cache-write price published, charged at the "
@@ -72,12 +73,19 @@ LIST_PRICES = {
     ("opencode-go", "deepseek-v4-pro"): ({"input": 0.66, "cache_read": 0.022, "cache_write": 0.66, "output": 1.98}, GO_SOURCE),
     ("ollama-cloud", "deepseek-v4.1-flash"): (dict(FLASH_FULL), OLLAMA_SOURCE),
     ("ollama-cloud", "deepseek-v4.1-flash:1017"): (dict(FLASH_FULL), OLLAMA_SOURCE),
+    ("ollama-cloud", "deepseek-v4.1-flash:1214"): (dict(FLASH_FULL), OLLAMA_SOURCE),
     ("commandcode", "deepseek/deepseek-v4.1-flash"): (dict(FLASH_FULL), CMDCODE_SOURCE),
     ("commandcode", "deepseek/deepseek-v4.1-flash-fast"): (
         {"input": 0.32, "cache_read": 0.016, "cache_write": 0.32, "output": 1.16}, CMDCODE_FAST_SOURCE
     ),
     ("opendesign", "deepseek-v4.1-flash"): (
         {"input": 0.15, "cache_read": 0.003, "cache_write": 0.15, "output": 0.60}, OPENDESIGN_SOURCE
+    ),
+    ("opendesign", "deepseek-v4.1-flash-1214"): (
+        {"input": 0.15, "cache_read": 0.003, "cache_write": 0.15, "output": 0.60}, OPENDESIGN_SOURCE
+    ),
+    ("openrouter", "deepseek/deepseek-v4.1-flash-1214"): (
+        {"input": 0.036, "cache_read": 0.010, "cache_write": 0.036, "output": 0.50}, OPENROUTER_DS41_1214_SOURCE
     ),
     ("openrouter", "deepseek/deepseek-v4.1-flash-1017"): (
         {"input": 0.036, "cache_read": 0.010, "cache_write": 0.036, "output": 0.50}, OPENROUTER_DS41_SOURCE
