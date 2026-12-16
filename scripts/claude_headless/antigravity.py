@@ -7,7 +7,8 @@ Single OS-process owner per Neon generation:
 - Launches each Neon generation inside a dedicated transient system scope directly under static
   ``engine-room.slice`` via ``sudo -n /usr/bin/busctl --system`` ``StartTransientUnit``
   (``CollectMode=inactive-or-failed``), with zero ``--timeout`` flag, zero polling, and zero
-  unscoped fallback, waiting only on ``JobRemoved`` or ``/proc/<pid>/cgroup``.
+  unscoped fallback, pre-subscribing to unprivileged system D-Bus ``JobRemoved`` before the call
+  and attesting ``/proc/<pid>/cgroup`` before releasing the exec gate.
 - Enforces one-prompt-at-a-time ``I-12`` delivery (accepting ``delivery='steer'|'queue'``) and
   commits coupled ``messages.replied_at`` / ``reply_error`` / ``neon-reply-error:`` notice in
   the exact ``sessions.record_output`` transaction under R32-1's two-case generation fence.
@@ -29,9 +30,12 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shlex
 import signal
+import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -101,6 +105,15 @@ _VALIDATION_NEXT_STEP = (
 )
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
 _JOB_PATH_RE = re.compile(r'o\s+"(/org/freedesktop/systemd1/job/\d+)"')
+SYSTEM_BUS_SOCKET = "/run/dbus/system_bus_socket"
+_DBUS_JOB_REMOVED_MATCH = (
+    "type='signal',sender='org.freedesktop.systemd1',path='/org/freedesktop/systemd1',"
+    "interface='org.freedesktop.systemd1.Manager',member='JobRemoved'"
+)
+_DBUS_SYSTEMD_OWNER_MATCH = (
+    "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',"
+    "interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.systemd1'"
+)
 
 IMPLEMENTED_OPERATIONS: tuple[str, ...] = (
     "close",
@@ -507,56 +520,396 @@ def read_attested_run_scope(
     return None
 
 
+def _dbus_pad(pos: int, align: int) -> int:
+    rem = pos % align
+    return 0 if rem == 0 else align - rem
+
+
+def _dbus_enc_str(buf: bytearray, text: str) -> None:
+    raw = text.encode("utf-8")
+    buf.extend(b"\x00" * _dbus_pad(len(buf), 4))
+    buf.extend(struct.pack("<I", len(raw)))
+    buf.extend(raw)
+    buf.append(0)
+
+
+def _dbus_enc_sig(buf: bytearray, sig: str) -> None:
+    raw = sig.encode("ascii")
+    buf.append(len(raw))
+    buf.extend(raw)
+    buf.append(0)
+
+
+def _dbus_enc_field(buf: bytearray, code: int, sig: str, value: Any) -> None:
+    buf.extend(b"\x00" * _dbus_pad(len(buf), 8))
+    buf.append(code)
+    _dbus_enc_sig(buf, sig)
+    if sig in ("s", "o"):
+        _dbus_enc_str(buf, str(value))
+    elif sig == "g":
+        _dbus_enc_sig(buf, str(value))
+    elif sig == "u":
+        buf.extend(b"\x00" * _dbus_pad(len(buf), 4))
+        buf.extend(struct.pack("<I", int(value)))
+    else:
+        raise ValueError(f"unsupported D-Bus header field signature: {sig!r}")
+
+
+def _dbus_pack_call(
+    serial: int,
+    dest: str,
+    path: str,
+    iface: str,
+    member: str,
+    sig: str = "",
+    body: bytes = b"",
+) -> bytes:
+    fields = bytearray()
+    _dbus_enc_field(fields, 1, "o", path)
+    _dbus_enc_field(fields, 2, "s", iface)
+    _dbus_enc_field(fields, 3, "s", member)
+    _dbus_enc_field(fields, 6, "s", dest)
+    if sig:
+        _dbus_enc_field(fields, 8, "g", sig)
+    hdr = bytearray(struct.pack("<BBBBII", ord("l"), 1, 0, 1, len(body), serial))
+    hdr.extend(struct.pack("<I", len(fields)))
+    hdr.extend(fields)
+    hdr.extend(b"\x00" * _dbus_pad(len(hdr), 8))
+    return bytes(hdr) + body
+
+
+def _dbus_recv_exact(sock: socket.socket, count: int) -> bytes:
+    if count == 0:
+        return b""
+    chunks: list[bytes] = []
+    got = 0
+    while got < count:
+        chunk = sock.recv(count - got)
+        if not chunk:
+            raise EOFError("system D-Bus socket reached EOF")
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+def _dbus_read_u32(data: bytes, pos: int, endian: str) -> tuple[int, int]:
+    pos += _dbus_pad(pos, 4)
+    return struct.unpack_from(endian + "I", data, pos)[0], pos + 4
+
+
+def _dbus_read_str(data: bytes, pos: int, endian: str) -> tuple[str, int]:
+    length, pos = _dbus_read_u32(data, pos, endian)
+    text = data[pos : pos + length].decode("utf-8", errors="replace")
+    return text, pos + length + 1
+
+
+def _dbus_read_sig(data: bytes, pos: int) -> tuple[str, int]:
+    length = data[pos]
+    pos += 1
+    sig = data[pos : pos + length].decode("ascii")
+    return sig, pos + length + 1
+
+
+def _dbus_read_msg(sock: socket.socket) -> tuple[str, int, int, dict[int, Any], bytes]:
+    fixed = _dbus_recv_exact(sock, 16)
+    endian_byte = fixed[0]
+    if endian_byte == ord("l"):
+        endian = "<"
+    elif endian_byte == ord("B"):
+        endian = ">"
+    else:
+        raise RuntimeError(f"invalid D-Bus endian byte: {endian_byte!r}")
+    msg_type, _flags, version, body_len, serial, fields_len = struct.unpack(endian + "BBBIII", fixed[1:])
+    if version != 1:
+        raise RuntimeError(f"unsupported D-Bus protocol version: {version!r}")
+    pad_len = _dbus_pad(16 + fields_len, 8)
+    fields_raw = _dbus_recv_exact(sock, fields_len + pad_len)[:fields_len]
+    body = _dbus_recv_exact(sock, body_len) if body_len else b""
+    fields: dict[int, Any] = {}
+    pos = 0
+    while pos < len(fields_raw):
+        pos += _dbus_pad(pos, 8)
+        code = fields_raw[pos]
+        pos += 1
+        sig, pos = _dbus_read_sig(fields_raw, pos)
+        if sig in ("s", "o"):
+            val, pos = _dbus_read_str(fields_raw, pos, endian)
+        elif sig == "g":
+            val, pos = _dbus_read_sig(fields_raw, pos)
+        elif sig == "u":
+            val, pos = _dbus_read_u32(fields_raw, pos, endian)
+        else:
+            raise RuntimeError(f"unexpected D-Bus header field signature: {sig!r}")
+        fields[code] = val
+    return endian, msg_type, serial, fields, body
+
+
+def _dbus_decode_job_removed(endian: str, body: bytes) -> tuple[int, str, str, str]:
+    job_id, pos = _dbus_read_u32(body, 0, endian)
+    job_path, pos = _dbus_read_str(body, pos, endian)
+    unit, pos = _dbus_read_str(body, pos, endian)
+    result, _ = _dbus_read_str(body, pos, endian)
+    return job_id, job_path, unit, result
+
+
+def _dbus_decode_name_owner_changed(endian: str, body: bytes) -> tuple[str, str, str]:
+    name, pos = _dbus_read_str(body, 0, endian)
+    old_owner, pos = _dbus_read_str(body, pos, endian)
+    new_owner, _ = _dbus_read_str(body, pos, endian)
+    return name, old_owner, new_owner
+
+
+class SystemdJobSubscriber:
+    """Unprivileged stdlib AF_UNIX D-Bus subscriber for systemd ``JobRemoved`` with zero polling or deadlines."""
+
+    def __init__(
+        self,
+        *,
+        socket_path: str | os.PathLike[str] = SYSTEM_BUS_SOCKET,
+        sock: socket.socket | None = None,
+    ) -> None:
+        self._socket_path = os.fspath(socket_path)
+        self._sock: socket.socket | None = sock
+        self._serial = 0
+        self._subscribed = False
+        self.kept_results: dict[str, str] = {}
+        self.disconnected: str | None = None
+
+    def _dispatch_message(self, endian: str, msg_type: int, fields: dict[int, Any], body: bytes) -> None:
+        if msg_type != 4:
+            return
+        iface = fields.get(2)
+        member = fields.get(3)
+        path = fields.get(1)
+        sig = fields.get(8)
+        if (
+            iface == "org.freedesktop.systemd1.Manager"
+            and member == "JobRemoved"
+            and path == "/org/freedesktop/systemd1"
+            and sig == "uoss"
+        ):
+            _job_id, job_path, _unit, result = _dbus_decode_job_removed(endian, body)
+            self.kept_results[job_path] = result
+        elif (
+            iface == "org.freedesktop.DBus"
+            and member == "NameOwnerChanged"
+            and path == "/org/freedesktop/DBus"
+            and sig == "sss"
+        ):
+            name, _old_owner, new_owner = _dbus_decode_name_owner_changed(endian, body)
+            if name == "org.freedesktop.systemd1" and not new_owner:
+                self.disconnected = self.disconnected or "systemd manager disconnected"
+
+    def _read_one(self) -> tuple[str, int, dict[int, Any], bytes]:
+        sock = self._sock
+        if sock is None:
+            raise RuntimeError("system D-Bus subscriber is closed")
+        try:
+            endian, msg_type, _serial, fields, body = _dbus_read_msg(sock)
+        except (EOFError, OSError) as exc:
+            self.disconnected = self.disconnected or f"system D-Bus connection closed ({exc})"
+            raise RuntimeError(self.disconnected) from exc
+        self._dispatch_message(endian, msg_type, fields, body)
+        return endian, msg_type, fields, body
+
+    def _call(
+        self,
+        dest: str,
+        path: str,
+        iface: str,
+        member: str,
+        sig: str = "",
+        body: bytes = b"",
+    ) -> tuple[str, int, dict[int, Any], bytes]:
+        sock = self._sock
+        if sock is None:
+            raise RuntimeError("system D-Bus subscriber is closed")
+        self._serial += 1
+        serial = self._serial
+        try:
+            sock.sendall(_dbus_pack_call(serial, dest, path, iface, member, sig, body))
+        except OSError as exc:
+            self.disconnected = self.disconnected or f"system D-Bus send failed ({exc})"
+            raise RuntimeError(self.disconnected) from exc
+        while True:
+            endian, msg_type, fields, rbody = self._read_one()
+            if msg_type in (2, 3) and fields.get(5) == serial:
+                return endian, msg_type, fields, rbody
+            if self.disconnected is not None:
+                raise RuntimeError(f"system D-Bus disconnected during {iface}.{member}: {self.disconnected}")
+
+    def subscribe(self) -> None:
+        """Authenticate on the system bus, install JobRemoved/disconnect matches, and call Manager.Subscribe()."""
+        if self._sock is None:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.connect(self._socket_path)
+            except BaseException:
+                sock.close()
+                raise
+            self._sock = sock
+        sock = self._sock
+        uid_hex = str(os.geteuid()).encode("ascii").hex().encode("ascii")
+        sock.sendall(b"\x00AUTH EXTERNAL " + uid_hex + b"\r\n")
+        auth_line = bytearray()
+        while not auth_line.endswith(b"\r\n"):
+            chunk = sock.recv(1)
+            if not chunk:
+                raise RuntimeError("system D-Bus closed during SASL EXTERNAL auth")
+            if len(auth_line) >= 4096:
+                raise RuntimeError("system D-Bus SASL EXTERNAL reply exceeded 4096 bytes")
+            auth_line.extend(chunk)
+        if not auth_line.startswith(b"OK "):
+            detail = bytes(auth_line).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"system D-Bus SASL EXTERNAL auth refused: {detail!r}")
+        sock.sendall(b"BEGIN\r\n")
+
+        _e, mtype, fields, _b = self._call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "Hello",
+        )
+        if mtype != 2:
+            raise RuntimeError(f"system D-Bus Hello failed: {fields.get(4)!r}")
+
+        for rule in (_DBUS_JOB_REMOVED_MATCH, _DBUS_SYSTEMD_OWNER_MATCH):
+            body = bytearray()
+            _dbus_enc_str(body, rule)
+            _e, mtype, fields, _b = self._call(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "AddMatch",
+                "s",
+                bytes(body),
+            )
+            if mtype != 2:
+                raise RuntimeError(f"system D-Bus AddMatch failed: {fields.get(4)!r}")
+
+        _e, mtype, fields, _b = self._call(
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "Subscribe",
+        )
+        if mtype != 2:
+            raise RuntimeError(f"systemd Manager.Subscribe failed: {fields.get(4)!r}")
+        self._subscribed = True
+        if self.disconnected is not None:
+            raise RuntimeError(f"system D-Bus disconnected during subscribe: {self.disconnected}")
+
+    def _drain_buffered(self, job_path: str) -> None:
+        sock = self._sock
+        if sock is None:
+            return
+        while (
+            job_path not in self.kept_results
+            and self.disconnected is None
+            and select.select([sock], [], [], 0.0)[0]
+        ):
+            self._read_one()
+
+    def _get_job_live(self, job_path: str) -> bool:
+        body = bytearray()
+        _dbus_enc_str(body, "org.freedesktop.systemd1.Job")
+        _dbus_enc_str(body, "State")
+        _e, mtype, fields, _b = self._call(
+            "org.freedesktop.systemd1",
+            job_path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            "ss",
+            bytes(body),
+        )
+        if mtype == 2:
+            return True
+        err_name = str(fields.get(4) or "")
+        if err_name == "org.freedesktop.DBus.Error.UnknownObject":
+            return False
+        raise RuntimeError(f"systemd Properties.Get(State) failed for {job_path}: {err_name}")
+
+    def wait_for_job(self, job_path: str) -> str:
+        """Wait for ``JobRemoved`` on this pre-subscribed connection; fail closed on non-done, unseen-gone, or disconnect."""
+        if job_path not in self.kept_results:
+            self._drain_buffered(job_path)
+        if job_path in self.kept_results:
+            result = self.kept_results[job_path]
+            if result != "done":
+                raise RuntimeError(f"StartTransientUnit job {job_path} finished with {result!r}")
+            return result
+        if self.disconnected is not None:
+            raise RuntimeError(f"systemd D-Bus disconnected before JobRemoved for {job_path}: {self.disconnected}")
+
+        # Ordered FIFO barrier on the same subscribed D-Bus connection: any JobRemoved emitted
+        # before systemd processes Properties.Get arrives strictly ahead of its reply.
+        is_live = self._get_job_live(job_path)
+        if job_path in self.kept_results:
+            result = self.kept_results[job_path]
+            if result != "done":
+                raise RuntimeError(f"StartTransientUnit job {job_path} finished with {result!r}")
+            return result
+        if self.disconnected is not None:
+            raise RuntimeError(f"systemd D-Bus disconnected before JobRemoved for {job_path}: {self.disconnected}")
+        if not is_live:
+            raise RuntimeError(f"StartTransientUnit job {job_path} ended without JobRemoved signal")
+
+        while job_path not in self.kept_results and self.disconnected is None:
+            self._read_one()
+        if job_path in self.kept_results:
+            result = self.kept_results[job_path]
+            if result != "done":
+                raise RuntimeError(f"StartTransientUnit job {job_path} finished with {result!r}")
+            return result
+        raise RuntimeError(f"systemd D-Bus disconnected before JobRemoved for {job_path}: {self.disconnected}")
+
+    def close(self) -> None:
+        sock = self._sock
+        if sock is None:
+            return
+        try:
+            if self._subscribed and self.disconnected is None:
+                try:
+                    self._call(
+                        "org.freedesktop.systemd1",
+                        "/org/freedesktop/systemd1",
+                        "org.freedesktop.systemd1.Manager",
+                        "Unsubscribe",
+                    )
+                except (OSError, RuntimeError):
+                    pass
+        finally:
+            self._subscribed = False
+            self._sock = None
+            sock.close()
+
+
 def wait_job_removed(
     job_path: str,
     *,
-    monitor_popen: Callable[..., Any] | None = None,
+    subscriber: Any = None,
+    subscriber_factory: Callable[[], Any] | None = None,
 ) -> str:
-    """Wait on ``JobRemoved`` without polling; terminate and reap our monitor without a deadline."""
-    argv = [
-        "/usr/bin/busctl",
-        "--system",
-        "monitor",
-        "--json=short",
-        "--match=type='signal',sender='org.freedesktop.systemd1',"
-        "interface='org.freedesktop.systemd1.Manager',member='JobRemoved'",
-    ]
-    popen = monitor_popen or subprocess.Popen
-    proc = popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    """Wait on ``JobRemoved`` over an unprivileged subscribed D-Bus connection with zero polling or deadlines."""
+    owned = subscriber is None
+    active = (subscriber_factory or SystemdJobSubscriber)() if owned else subscriber
     try:
-        stdout = proc.stdout
-        if stdout is None:
-            raise RuntimeError("busctl monitor stdout unavailable")
-        for line in stdout:
-            raw = line.strip()
-            if not raw:
-                continue
-            try:
-                msg = json.loads(raw)
-            except ValueError:
-                continue
-            payload = msg.get("payload") if isinstance(msg, dict) else None
-            data = payload.get("data") if isinstance(payload, dict) else None
-            # JobRemoved signature: (u id, o job, s unit, s result)
-            if isinstance(data, list) and len(data) >= 4 and data[1] == job_path:
-                result = str(data[3])
-                if result != "done":
-                    raise RuntimeError(f"StartTransientUnit job {job_path} finished with {result!r}")
-                return result
-        raise RuntimeError(f"busctl monitor ended before JobRemoved for {job_path}")
+        if owned:
+            active.subscribe()
+        result = active.wait_for_job(job_path)
+        if result != "done":
+            raise RuntimeError(f"StartTransientUnit job {job_path} finished with {result!r}")
+        return result
     finally:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-        proc.wait()
+        if owned:
+            active.close()
 
 
 # @beacon[
 #   id=opc-neon-host@spawn_in_transient_scope,
 #   slice_labels=opc-neon-host,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Spawn one Neon child gated before exec in a transient scope under static engine-room.slice via busctl StartTransientUnit, wait on JobRemoved with no local deadline, attest /proc/<pid>/cgroup, kill and reap a failed child without a timer or unscoped fallback, and mark positive pre-exec before_process_ran=True strictly when use_exec_gate=True fails and reaps its un-exec'd wrapper before releasing the gate.,
+#   comment=Spawn one Neon child gated before exec in a transient scope under static engine-room.slice: pre-subscribe to unprivileged system D-Bus JobRemoved before busctl StartTransientUnit (zero --timeout, zero polling, zero busctl monitor), wait via FIFO-ordered subscriber, fail closed on non-done or unattested /proc/<pid>/cgroup (killing and reaping the child with before_process_ran=True strictly when use_exec_gate=True fails before releasing the gate).,
 # ]
 def spawn_in_transient_scope(
     argv: list[str],
@@ -572,9 +925,10 @@ def spawn_in_transient_scope(
     proc: Path = PROC,
     busctl_runner: Callable[..., Any] | None = None,
     job_waiter: Callable[[str], str] | None = None,
+    job_subscriber_factory: Callable[[], Any] | None = None,
     popen_factory: Callable[..., Any] | None = None,
     use_exec_gate: bool = True,
-) -> tuple[subprocess.Popen[Any], str | None]:
+) -> tuple[subprocess.Popen[Any], str]:
     """Place Neon child in its static-parent scope before exec; kill and reap failed starts without a deadline."""
     gate_r: int | None = None
     gate_w: int | None = None
@@ -613,17 +967,31 @@ def spawn_in_transient_scope(
 
         busctl_argv = build_start_transient_unit_argv(scope_unit, child.pid, parent_slice=parent_slice)
         runner = busctl_runner or subprocess.run
-        res = runner(busctl_argv, capture_output=True, text=True, check=False)
-        if getattr(res, "returncode", 1) != 0:
-            err_msg = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
-            raise RuntimeError(f"StartTransientUnit failed (rc={getattr(res, 'returncode', None)}): {err_msg}")
+        subscriber = None if job_waiter is not None else (job_subscriber_factory or SystemdJobSubscriber)()
+        try:
+            if subscriber is not None:
+                # Subscribe BEFORE StartTransientUnit so fast local scope completion cannot outrun JobRemoved.
+                subscriber.subscribe()
+            res = runner(busctl_argv, capture_output=True, text=True, check=False)
+            if getattr(res, "returncode", 1) != 0:
+                err_msg = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
+                raise RuntimeError(f"StartTransientUnit failed (rc={getattr(res, 'returncode', None)}): {err_msg}")
 
-        job_path = parse_start_transient_job_path(getattr(res, "stdout", "") or "")
-        if job_path is not None:
-            waiter = job_waiter or wait_job_removed
-            wait_res = waiter(job_path)
+            raw_stdout = getattr(res, "stdout", "") or ""
+            job_path = parse_start_transient_job_path(raw_stdout)
+            if job_path is None:
+                raise RuntimeError(f"StartTransientUnit returned no job path: {raw_stdout.strip()!r}")
+
+            if subscriber is not None:
+                wait_res = wait_job_removed(job_path, subscriber=subscriber)
+            else:
+                assert job_waiter is not None
+                wait_res = job_waiter(job_path)
             if wait_res != "done":
                 raise RuntimeError(f"StartTransientUnit JobRemoved returned {wait_res!r} for {job_path}")
+        finally:
+            if subscriber is not None:
+                subscriber.close()
 
         attested_scope = read_attested_run_scope(
             child.pid,
@@ -631,6 +999,11 @@ def spawn_in_transient_scope(
             parent_slice=parent_slice,
             proc=proc,
         )
+        if attested_scope is None:
+            raise RuntimeError(
+                f"StartTransientUnit scope {parent_slice}/{scope_unit} not attested in "
+                f"{Path(proc) / str(child.pid) / 'cgroup'}"
+            )
         if gate_w is not None:
             gate_released = True
             os.write(gate_w, b"\x01")
