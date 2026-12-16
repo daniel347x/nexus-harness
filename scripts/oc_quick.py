@@ -590,7 +590,7 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=oc-quick@_run_quick,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Validate quick or full launch flags and exclusions, call backend_for once per start, validate runtimes with that single backend answer, create Workflowy root/job, birth program + seat Conductor in one Core transaction (I-11 + I-6 case 3 + Desk D-648 point 2 M1 watch), and start optional fresh/fork quick worker via oc_seat.dispatch_two_tx.,
+#   comment=Validate quick or full launch flags and exclusions, call backend_for once per start, validate runtimes with that single backend answer, create Workflowy root/job, birth program + seat Conductor in one Core transaction (I-11 + I-6 case 3 + Desk D-648 point 2 M1 watch), and start optional fork quick worker via oc_seat.dispatch_two_tx or fresh quick worker via oc_seat._walk_choose_seat_and_start with F3 pool/pool_read/preflight forwarding and keyed pool-meter notices.,
 # ]
 def _run_quick(
     ap: argparse.ArgumentParser,
@@ -602,6 +602,9 @@ def _run_quick(
     catalog: Mapping[str, Any] | None = None,
     env: Mapping[str, Any] | None = None,
     queue_act: Callable[[Any], Any] | None = None,
+    config_path: Path | str | None = None,
+    provider_data_path: Path | str | None = None,
+    openrouter_preflight_reader: Callable[..., dict[str, Any]] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     if a.full:
         for flag in ("route", "fork_from", "before", "worker", "worker_speed", "worker_thinking"):
@@ -781,53 +784,71 @@ def _run_quick(
                         oc_backend.EXIT_ERROR,
                         code=exc.code,
                     ) from exc
-                choice = oc_seat_posture.choose_seat(
-                    "worker",
-                    root,
-                    a.worker,
-                    None,
-                    None,
-                    neon_allowed,
-                    room=target_room,
-                    catalog=catalog,
-                )
-                chosen_engine = oc_seat._route_once(choice.agent, choice.model)
-                validated = oc_seat._validate_engine_launch_choice(
-                    chosen_engine,
-                    agent=choice.agent,
-                    model=choice.model,
-                    variant=choice.variant,
-                )
-                eff_model = validated["canonical_model"] if chosen_engine in ("claude", "antigravity") else choice.model
-                eff_req_model = validated["canonical_model"]
-                eff_effort = validated["effort"] if chosen_engine in ("claude", "antigravity") else choice.variant
-                eff_agent = validated.get("agent") or choice.agent
-                eff_cwd = str(oc_seat.QUICK_DIR) if chosen_engine == "claude" else None
-                eff_prompt = oc_seat._compose_system_prompt(chosen_engine, mode="quick", agent=eff_agent)
-                worker_res = oc_seat.dispatch_two_tx(
+
+                def _attempt_fresh_worker(
+                    choice: oc_seat_posture.SeatChoice,
+                    merged_pool_read: dict[str, Any] | None,
+                    record_refusal: bool,
+                ) -> dict[str, Any]:
+                    chosen_engine = oc_seat._route_once(choice.agent, choice.model)
+                    validated = oc_seat._validate_engine_launch_choice(
+                        chosen_engine,
+                        agent=choice.agent,
+                        model=choice.model,
+                        variant=choice.variant,
+                        allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
+                    )
+                    eff_model = validated["canonical_model"] if chosen_engine in ("claude", "antigravity") else choice.model
+                    eff_req_model = validated["canonical_model"]
+                    eff_effort = validated["effort"] if chosen_engine in ("claude", "antigravity") else choice.variant
+                    eff_agent = validated.get("agent") or choice.agent
+                    eff_cwd = str(oc_seat.QUICK_DIR) if chosen_engine == "claude" else None
+                    eff_prompt = oc_seat._compose_system_prompt(chosen_engine, mode="quick", agent=eff_agent)
+                    return oc_seat.dispatch_two_tx(
+                        store=target_store,
+                        room=target_room,
+                        engine=chosen_engine,
+                        role="worker",
+                        program=root,
+                        socket=job,
+                        body=f"Your socket is {job}: read it in full and follow it.",
+                        m1_key=f"quick-worker:{root}:{job}",
+                        agent=eff_agent,
+                        model=eff_model,
+                        requested_model=eff_req_model,
+                        requested_ladder=choice.ladder,
+                        requested_rung=choice.rung,
+                        variant=eff_effort,
+                        title=a.title,
+                        row=a.row,
+                        close_on_done=1,
+                        no_wait=a.no_wait,
+                        env=env,
+                        catalog=catalog,
+                        host=host,
+                        cwd=eff_cwd,
+                        system_prompt=eff_prompt,
+                        pool=choice.pool,
+                        pool_read=merged_pool_read,
+                        config_path=config_path,
+                        provider_data_path=provider_data_path,
+                        openrouter_preflight_reader=openrouter_preflight_reader,
+                        record_refusal=record_refusal,
+                    )
+
+                _choice, worker_res = oc_seat._walk_choose_seat_and_start(
                     store=target_store,
                     room=target_room,
-                    engine=chosen_engine,
                     role="worker",
                     program=root,
-                    socket=job,
-                    body=f"Your socket is {job}: read it in full and follow it.",
-                    m1_key=f"quick-worker:{root}:{job}",
-                    agent=eff_agent,
-                    model=eff_model,
-                    requested_model=eff_req_model,
-                    requested_ladder=choice.ladder,
-                    requested_rung=choice.rung,
-                    variant=eff_effort,
-                    title=a.title,
-                    row=a.row,
-                    close_on_done=1,
-                    no_wait=a.no_wait,
-                    env=env,
+                    agent=a.worker,
+                    model=None,
+                    variant=None,
+                    neon_allowed=neon_allowed,
                     catalog=catalog,
-                    host=host,
-                    cwd=eff_cwd,
-                    system_prompt=eff_prompt,
+                    env=env,
+                    provider_data_path=provider_data_path,
+                    start_fn=_attempt_fresh_worker,
                 )
             worker_sid = worker_res["session"]
             state = "running"

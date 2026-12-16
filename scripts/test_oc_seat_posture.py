@@ -134,7 +134,7 @@ def test_closed_families_reads_room_policy_and_refuses_errors(tmp_path: Path, mo
         store.close()
 
 
-def test_helper_rungs_and_step_down_respect_closed_cash_and_forbid_neon():
+def test_helper_rungs_and_step_down_respect_closed_pools_and_forbid_neon():
     ladders = {
         "helpers": {
             "preferred": ["ds41go-flash", "neon-xhigh"],
@@ -143,11 +143,20 @@ def test_helper_rungs_and_step_down_respect_closed_cash_and_forbid_neon():
     }
     assert sp.helper_rungs(ladders) == ["ds41go-flash", "neon-xhigh", "ds41-flash", "sol61-xhigh"]
 
+    # With cash_route_closed retired (WO-9), openrouter rung is admitted when openrouter is not closed.
     rung = sp.step_down("quick-ds41go-flash", {"go"}, ladders, forbid_neon=True)
     assert rung is not None
-    assert rung.agent == "quick-sol61-xhigh"
+    assert rung.agent == "quick-ds41-flash"
+    assert rung.family == "openrouter"
     assert any("neon_forbidden_for_background" in p for p in rung.passed)
-    assert any("cash_route_closed" in p for p in rung.passed)
+    assert all("cash_route_closed" not in p for p in rung.passed)
+
+    # Closing the openrouter pool still skips ds41-flash cleanly onto sol61-xhigh.
+    rung_closed = sp.step_down("quick-ds41go-flash", {"go", "openrouter"}, ladders, forbid_neon=True)
+    assert rung_closed is not None
+    assert rung_closed.agent == "quick-sol61-xhigh"
+    assert any("neon_forbidden_for_background" in p for p in rung_closed.passed)
+    assert any("openrouter closed" in p for p in rung_closed.passed)
 
     ordinary = sp.step_down("quick-ds41go-flash", {"go"}, ladders, forbid_neon=False)
     assert ordinary is not None
