@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from typing import Any, Callable, Mapping, Sequence
 
 import oc_archive_cut as cut
@@ -34,13 +35,15 @@ import oc_freeze
 import oc_seal_status as status
 
 __all__ = [
+    "DEFAULT_ARCHIVE_CONFIG_PATH",
     "DEFAULT_DAILY_REPORTS_KEEP",
-    "DEFAULT_SEALED_RETENTION_SECONDS",
     "DailyArchiveRefused",
+    "VALID_PROGRAM_KINDS",
     "attest_daily_job",
     "format_receipt_body",
     "main",
     "prune_daily_reports",
+    "read_sealed_retention_window",
     "report_dir",
     "run_daily",
     "systemd_status",
@@ -48,10 +51,8 @@ __all__ = [
 ]
 
 DEFAULT_DAILY_REPORTS_KEEP = 30
-DEFAULT_SEALED_RETENTION_SECONDS: dict[str, int] = {
-    "full": 7 * 86400,
-    "quick": 2 * 86400,
-}
+DEFAULT_ARCHIVE_CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "archive.toml"
+VALID_PROGRAM_KINDS: frozenset[str] = frozenset({"full", "quick"})
 _SYSTEMD_PROPERTIES = (
     "Id",
     "ActiveState",
@@ -198,19 +199,156 @@ def _room_open_sessions(room: Any, program_handle: str) -> list[dict[str, Any]]:
     return list(page.get("items") or ())
 
 
+def _room_archive_target(room: Any, program_handle: str) -> tuple[str | None, str | None, str | None]:
+    """Read F8 Room.archive_target(P) fail-closed.
+
+    Returns (dock_handle, error_code, error_detail):
+    - recorded target: (dock, None, None)
+    - absent target (code == 'not_found'): (None, None, None)
+    - any other Room error or malformed payload: (None, code, detail)
+    """
+    ans = room.archive_target(program_handle)
+    if not isinstance(ans, dict):
+        return None, "archive_target_unreadable", f"Room.archive_target({program_handle}) returned non-dict"
+    if ans.get("ok") is True and not ans.get("error"):
+        data = ans.get("data")
+        dock = data.get("dock") if isinstance(data, dict) else None
+        if isinstance(dock, str) and dock.strip():
+            return dock.strip(), None, None
+        return (
+            None,
+            "archive_target_unreadable",
+            f"Room.archive_target({program_handle}) returned malformed data: {data!r}",
+        )
+    err = ans.get("error") if isinstance(ans.get("error"), dict) else {}
+    code = str(ans.get("code") or err.get("code") or "archive_target_unreadable")
+    msg = str(ans.get("message") or err.get("message") or ans)
+    if code == "not_found":
+        return None, None, None
+    return None, code, f"Room.archive_target({program_handle}): {msg}"
+
+
+def _record_created_archive_target(
+    program_handle: str,
+    dock_handle: str,
+    *,
+    store: Any = None,
+    room: Any = None,
+    environ: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Record an acknowledged created target Dock in operations.archive_targets outside NEXUS I/O."""
+    from engine.operations.store import set_archive_target
+    from engine.state import StateRefused
+    from engine.store import Store
+
+    opened_store = None
+    active_store = store
+    if active_store is not None and getattr(active_store, "read_only", False):
+        store_path = getattr(active_store, "path", None)
+        opened_store = Store.open(store_path) if store_path is not None else Store.open()
+        active_store = opened_store
+    if active_store is None and room is not None:
+        room_store = getattr(room, "store", None)
+        if room_store is not None:
+            if getattr(room_store, "read_only", False):
+                room_path = getattr(room_store, "path", None)
+                opened_store = Store.open(room_path) if room_path is not None else Store.open()
+                active_store = opened_store
+            else:
+                active_store = room_store
+    if active_store is None:
+        opened_store = Store.open()
+        active_store = opened_store
+    try:
+        try:
+            return set_archive_target(
+                active_store,
+                program=program_handle,
+                dock=dock_handle,
+                attested_actor=True,
+                act="archive_target",
+                env=environ,
+                now=now,
+            )
+        except StateRefused as error:
+            raise cut.CutRefused(error.code, error.message) from None
+    finally:
+        if opened_store is not None:
+            opened_store.close()
+
+
 def _default_dev_clean(program_handle: str, *, apply: bool = False) -> dict[str, Any]:
     import oc_dev_artifacts
 
     return oc_dev_artifacts.clean(program_handle, apply=apply)
 
 
-def _retention_window(kind: str | None, overrides: Mapping[str, float] | None) -> float:
-    table = dict(DEFAULT_SEALED_RETENTION_SECONDS)
-    if overrides:
-        table.update(overrides)
-    if kind in table:
-        return float(table[kind])
-    return float(table["full"])
+def read_sealed_retention_window(
+    kind: Any,
+    *,
+    archive_config: str | Path | None = None,
+) -> tuple[float | None, str | None, str | None]:
+    """Read archive_sealed_after_days[kind] from config/archive.toml at the act (zero code default)."""
+    if kind is None or not isinstance(kind, str) or kind not in VALID_PROGRAM_KINDS:
+        return (
+            None,
+            "program_kind_not_recorded",
+            f"program kind is not recorded or unknown: {kind!r}",
+        )
+
+    cfg_path = Path(archive_config) if archive_config is not None else DEFAULT_ARCHIVE_CONFIG_PATH
+    try:
+        raw_text = cfg_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return (
+            None,
+            f"sealed_retention_not_recorded:{kind}",
+            f"archive retention config missing: {cfg_path}",
+        )
+    except OSError as error:
+        return (
+            None,
+            f"sealed_retention_malformed:{kind}",
+            f"archive retention config unreadable ({cfg_path}): {error}",
+        )
+
+    try:
+        parsed = tomllib.loads(raw_text)
+    except (tomllib.TOMLDecodeError, ValueError) as error:
+        return (
+            None,
+            f"sealed_retention_malformed:{kind}",
+            f"archive retention config malformed ({cfg_path}): {error}",
+        )
+
+    table = parsed.get("archive_sealed_after_days")
+    if table is None:
+        return (
+            None,
+            f"sealed_retention_not_recorded:{kind}",
+            f"[archive_sealed_after_days] table missing in {cfg_path}",
+        )
+    if not isinstance(table, dict):
+        return (
+            None,
+            f"sealed_retention_malformed:{kind}",
+            f"[archive_sealed_after_days] is not a table in {cfg_path}",
+        )
+    if kind not in table:
+        return (
+            None,
+            f"sealed_retention_not_recorded:{kind}",
+            f"archive_sealed_after_days[{kind!r}] not recorded in {cfg_path}",
+        )
+    raw_days = table[kind]
+    if type(raw_days) is not int or raw_days <= 0:
+        return (
+            None,
+            f"sealed_retention_malformed:{kind}",
+            f"archive_sealed_after_days[{kind!r}] must be a positive integer in {cfg_path}, got {raw_days!r}",
+        )
+    return float(raw_days * 86400), None, None
 
 
 def format_receipt_body(report: Mapping[str, Any]) -> str:
@@ -244,10 +382,11 @@ def format_receipt_body(report: Mapping[str, Any]) -> str:
                 extra = f" detail={held.get('detail')}"
             lines.append(f"    held root {held.get('root')}: {reason}{extra}")
     sealed_rows = report.get("sealed") or []
-    lines.append(f"sealed ({len(sealed_rows)} due program(s)):")
+    lines.append(f"sealed ({len(sealed_rows)} program(s)):")
     for item in sealed_rows:
         lines.append(
             f"  {item.get('program')}: outcome={item.get('outcome')}"
+            + (f" reason={item['reason']}" if item.get("reason") else "")
             + (f" file={item['file']}" if item.get("file") else "")
             + (f" detail={item['detail']}" if item.get("detail") else "")
         )
@@ -324,8 +463,11 @@ async def _plan_and_cut_open_program(
     prog_row: Mapping[str, Any],
     *,
     room: Any,
+    store: Any,
     apply: bool,
     actor: str | None,
+    environ: Mapping[str, Any] | None,
+    now_fn: Callable[[], float],
     ledger: str | Path | None,
     library_dir: str | Path | None,
     ledger_hold: dict[str, Any] | None,
@@ -499,19 +641,71 @@ async def _plan_and_cut_open_program(
         row["outcome"] = "held" if row["held_roots"] else "no_frozen_roots"
         return row
 
+    cut_dock, target_err_code, target_err_detail = _room_archive_target(room, prog_handle)
+    if target_err_code is not None:
+        row["outcome"] = "held"
+        for rid in eligible:
+            row["held_roots"].append({
+                "root": rid,
+                "reason": target_err_code,
+                "detail": target_err_detail or "",
+            })
+        return row
+
+    if cut_dock is not None:
+        if apply:
+            try:
+                await cut.cache_refresh(wf)
+            except (cut.CutRefused, cut.WorkflowyToolError, oc_freeze.ArchiveRefused) as error:
+                row["outcome"] = "held"
+                reason = getattr(error, "code", None) or "cache_refresh_failed"
+                for rid in eligible:
+                    row["held_roots"].append({
+                        "root": rid,
+                        "reason": str(reason),
+                        "detail": str(error)[:200],
+                    })
+                return row
+        target_state = await status.read_root(wf, cut_dock)
+        t_err = target_state.get("error")
+        t_arch = target_state.get("archived")
+        if t_err is None and t_arch is False:
+            row["target_dock"] = cut_dock
+        elif t_err is None and t_arch is True:
+            cut_dock = None
+        else:
+            if t_err == "unreadable":
+                hold_code = "source_not_found"
+                hold_detail = f"recorded target {cut_dock}: not found"
+            elif t_err == "transient":
+                hold_code = "source_transient_error"
+                hold_detail = f"recorded target {cut_dock}: {target_state.get('detail')}"
+            else:
+                hold_code = str(t_err or "target_state_unreadable")
+                hold_detail = f"recorded target {cut_dock}: {target_state.get('detail')}"
+            row["outcome"] = "held"
+            for rid in eligible:
+                row["held_roots"].append({
+                    "root": rid,
+                    "reason": hold_code,
+                    "detail": hold_detail[:200],
+                })
+            return row
+
     if not apply:
         row["outcome"] = "would_cut"
         return row
 
-    # Cut eligible roots into recorded archive_cut_dock if present, else create one local Dock beside program root.
-    cut_dock = prog_row.get("archive_cut_dock")
+    # Cut eligible roots into Room.archive_target(P) when recorded; otherwise create one local Dock
+    # via acknowledged dock.create and record its acknowledged handle in operations.archive_targets
+    # in a short Store transaction outside NEXUS I/O.
     try:
         if cut_dock:
             cut_res = await cut_fn(
                 wf,
                 prog_handle,
                 eligible,
-                target=str(cut_dock),
+                target=cut_dock,
                 apply=True,
                 room=room,
                 ledger=ledger,
@@ -522,6 +716,28 @@ async def _plan_and_cut_open_program(
             parent_id = prog_node.get("parent_id")
             if not parent_id:
                 raise cut.CutRefused("parent_missing", f"program {prog_handle} has no parent_id for cut Dock")
+
+            recorded_target = False
+
+            def _on_target_created(new_id: str, new_ap: str | None) -> None:
+                nonlocal recorded_target
+                handle = (new_ap or new_id or "").strip()
+                if not handle:
+                    raise cut.CutRefused(
+                        "container_create_uncertain",
+                        f"cut for {prog_handle} did not acknowledge a created target Dock handle",
+                    )
+                _record_created_archive_target(
+                    prog_handle,
+                    handle,
+                    store=store,
+                    room=room,
+                    environ=environ,
+                    now=float(now_fn()),
+                )
+                row["target_dock"] = handle
+                recorded_target = True
+
             cut_res = await cut_fn(
                 wf,
                 prog_handle,
@@ -533,9 +749,19 @@ async def _plan_and_cut_open_program(
                 room=room,
                 ledger=ledger,
                 actor=actor,
+                on_target_created=_on_target_created,
             )
+            if not recorded_target:
+                ack_dock = cut_res.get("dock")
+                ack_ap = cut_res.get("dock_ap")
+                if not isinstance(ack_ap, str) or not ack_ap.strip():
+                    ack_ap = None
+                if not isinstance(ack_dock, str) or not ack_dock.strip():
+                    ack_dock = ""
+                _on_target_created(ack_dock, ack_ap)
+
         row["moved_roots"] = list(cut_res.get("moved") or ())
-        dock_id = cut_res.get("dock")
+        dock_id = cut_res.get("dock") or cut_dock
         if dock_id and row["moved_roots"]:
             exp_res = await export_cut_fn(
                 wf,
@@ -551,8 +777,9 @@ async def _plan_and_cut_open_program(
             row["outcome"] = "cut"
     except (cut.CutRefused, oc_freeze.ArchiveRefused) as error:
         row["outcome"] = "held"
+        reason = getattr(error, "code", None) or "refused_delete"
         for rid in eligible:
-            row["held_roots"].append({"root": rid, "reason": "refused_delete", "detail": str(error)[:200]})
+            row["held_roots"].append({"root": rid, "reason": str(reason), "detail": str(error)[:200]})
     return row
 
 
@@ -560,7 +787,7 @@ async def _plan_and_cut_open_program(
 #   id=oc-archive-daily@run_daily,
 #   slice_labels=opc-archive,opc-trim,
 #   kind=ast,
-#   comment=Execute one daily archive step (open-program cuts -> due sealed archives -> direct oc_dev_artifacts.clean propagation with zero pending stub catch -> one Mail.send receipt to role:inbox -> filename-order report retention).,
+#   comment=Execute one daily archive step (open-program cuts using F8 Room.archive_target(P) verified live vs positively archived via oc_seal_status.read_root, reusing live targets, creating and recording the next acknowledged Dock via attested set_archive_target outside NEXUS I/O when absent or positively archived, and holding fail-closed on unreadable/transient targets -> due sealed archives reading archive_sealed_after_days[kind] from config/archive.toml at the act with zero code defaults and holding unrecorded/malformed kinds -> direct oc_dev_artifacts.clean propagation -> one Mail.send receipt to role:inbox -> filename-order report retention).,
 # ]
 async def run_daily(
     wf: Any,
@@ -573,7 +800,7 @@ async def run_daily(
     library_dir: str | Path | None = None,
     daily_dir: str | Path | None = None,
     keep_reports: int = DEFAULT_DAILY_REPORTS_KEEP,
-    retention_seconds: Mapping[str, float] | None = None,
+    archive_config: str | Path | None = None,
     now_fn: Callable[[], float] = time.time,
     cut_fn: Callable[..., Any] | None = None,
     export_cut_fn: Callable[..., Any] | None = None,
@@ -645,8 +872,11 @@ async def run_daily(
                 wf,
                 prow,
                 room=active_room,
+                store=store,
                 apply=apply,
                 actor=actor,
+                environ=environ,
+                now_fn=now_fn,
                 ledger=ledger,
                 library_dir=library_dir,
                 ledger_hold=ledger_hold,
@@ -665,7 +895,18 @@ async def run_daily(
             sealed_at = prow.get("sealed_at")
             if not isinstance(sealed_at, (int, float)) or isinstance(sealed_at, bool):
                 continue
-            window = _retention_window(prow.get("kind"), retention_seconds)
+            window, hold_reason, hold_detail = read_sealed_retention_window(
+                prow.get("kind"),
+                archive_config=archive_config,
+            )
+            if hold_reason is not None or window is None:
+                report["sealed"].append({
+                    "program": prog_handle,
+                    "outcome": "held",
+                    "reason": hold_reason or f"sealed_retention_not_recorded:{prow.get('kind')}",
+                    "detail": hold_detail or "",
+                })
+                continue
             if (started_ts - float(sealed_at)) < window:
                 continue
 
@@ -679,11 +920,15 @@ async def run_daily(
                     actor=actor or "job:oc-archive-daily",
                 )
             except (sealed.SealedArchiveRefused, sealed.Hold, cut.CutRefused, oc_freeze.ArchiveRefused) as error:
-                report["sealed"].append({
+                held_entry: dict[str, Any] = {
                     "program": prog_handle,
                     "outcome": "held",
                     "detail": str(error)[:300],
-                })
+                }
+                err_code = getattr(error, "code", None)
+                if err_code:
+                    held_entry["reason"] = str(err_code)
+                report["sealed"].append(held_entry)
                 continue
 
             report["sealed"].append(sealed_res)
@@ -747,7 +992,7 @@ async def run_daily(
 #   id=oc-archive-daily@main,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=CLI entrypoint for oc.sh archive_daily ([--apply] | --status): dry run by default, --apply attests job:oc-archive-daily and runs open-program cuts (holding every Room.open_sessions socket including OpenCode not known), due sealed program archiving, dev_artifacts clean, one Mail.send receipt to role:inbox, and filename-order report retention; --status prints systemd's own facts for oc-archive-daily.{timer,service} only.,
+#   comment=CLI entrypoint for oc.sh archive_daily ([--apply] | --status): dry run by default, --apply attests job:oc-archive-daily and runs open-program cuts (holding every Room.open_sessions socket including OpenCode not known), due sealed program archiving from config/archive.toml with zero code defaults, dev_artifacts clean, one Mail.send receipt to role:inbox, and filename-order report retention; --status prints systemd's own facts for oc-archive-daily.{timer,service} only.,
 # ]
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
@@ -761,6 +1006,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--ledger", type=Path, default=None, help="explicit cuts.jsonl path")
     parser.add_argument("--library-dir", type=Path, default=None, help="explicit ManagerLibrary directory")
     parser.add_argument("--daily-dir", type=Path, default=None, help="explicit archive/daily report directory")
+    parser.add_argument("--archive-config", type=Path, default=None, help="explicit archive.toml path")
     parser.add_argument("--keep-reports", type=int, default=DEFAULT_DAILY_REPORTS_KEEP, help="daily reports to retain")
     args = parser.parse_args(argv)
 
@@ -780,6 +1026,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ledger=args.ledger,
                     library_dir=args.library_dir,
                     daily_dir=args.daily_dir,
+                    archive_config=args.archive_config,
                     keep_reports=args.keep_reports,
                 )
 

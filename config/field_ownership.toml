@@ -155,7 +155,7 @@ acts = ["own_failure", "drop_body"]
 id = "job:oc-archive-daily"
 kind = "job"
 unit = "oc-archive-daily.service"
-acts = ["own_failure", "notice", "dev_artifacts_clean"]
+acts = ["own_failure", "notice", "dev_artifacts_clean", "archive_target"]
 
 [[non_session_actors]]
 id = "job:oc-phone-links"

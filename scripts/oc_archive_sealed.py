@@ -4,12 +4,13 @@
     oc.sh archive_sealed "[ap:P]" [--apply]
 
 Dry run by default. Attests role:primary via aligned I-3, checks Room.program(P).lifecycle
-== "sealed" and zero active Room.marks(kind="keep", subject="program:[ap:P]"), runs a
-non-deduplicated cache refresh, distinguishes positive archived=True (already_archived,
-exit 0) from unreadable (source_not_found, exit 1) and transient (source_transient_error,
-exit 1), exports verified using -retry-N without overwriting kept files, verifies a witness
-non-deduplicated refresh + comparable() check, and deletes strictly via
-oc_freeze.archive_delete with unconditional verified_export.
+== "sealed", zero active Room.marks(kind="keep", subject="program:[ap:P]"), and zero open
+sessions in Room.open_sessions(program=P, live=False) (including OpenCode process ==
+"not known"), runs a non-deduplicated cache refresh, distinguishes positive archived=True
+(already_archived, exit 0) from unreadable (source_not_found, exit 1) and transient
+(source_transient_error, exit 1), exports verified using -retry-N without overwriting kept
+files, verifies a witness non-deduplicated refresh + comparable() check, and deletes strictly
+via oc_freeze.archive_delete with unconditional verified_export.
 
 Also exports the shared verified-export and comparison helpers consumed by oc_carry_forward.
 """
@@ -226,7 +227,7 @@ async def _witness_records(wf: Any, root_id: str, *, library_dir: str | Path | N
 
 
 # -----------------------------------------------------------------------------
-# Room checks (lifecycle == 'sealed' & zero active program keep mark)
+# Room checks (lifecycle == 'sealed', zero active keep mark, zero open sessions)
 # -----------------------------------------------------------------------------
 
 
@@ -277,6 +278,66 @@ def _check_room_sealed_and_unkept(prog_handle: str, *, room: Any = None) -> dict
             if not cursor:
                 raise SealedArchiveRefused("marks_unreadable", "Room.marks signalled has_more without next_cursor")
 
+        # Check Room.open_sessions(program=prog_handle, live=False) fail-closed
+        # (paging to completion if paginated; refusing any close_requested_at IS NULL row,
+        # including OpenCode process == 'not known').
+        sess_cursor: str | None = None
+        seen_cursors: set[str] = set()
+        while True:
+            if sess_cursor is None:
+                sess_page = active.open_sessions(program=prog_handle, live=False)
+            else:
+                sess_page = active.open_sessions(program=prog_handle, live=False, cursor=sess_cursor)
+            if not isinstance(sess_page, dict) or sess_page.get("ok") is not True or sess_page.get("error"):
+                err = (
+                    sess_page.get("error")
+                    if isinstance(sess_page, dict) and isinstance(sess_page.get("error"), dict)
+                    else {}
+                )
+                code = (
+                    (sess_page.get("code") if isinstance(sess_page, dict) else None)
+                    or err.get("code")
+                    or "open_sessions_unreadable"
+                )
+                msg = (
+                    (sess_page.get("message") if isinstance(sess_page, dict) else None)
+                    or err.get("message")
+                    or str(sess_page)
+                )
+                raise SealedArchiveRefused(str(code), f"Room.open_sessions({prog_handle}): {msg}")
+            raw_items = sess_page.get("items")
+            if raw_items is None:
+                sess_items: list[Any] = []
+            elif isinstance(raw_items, (list, tuple)):
+                sess_items = list(raw_items)
+            else:
+                raise SealedArchiveRefused(
+                    "open_sessions_unreadable",
+                    f"Room.open_sessions({prog_handle}) returned non-list items",
+                )
+            for row in sess_items:
+                if not isinstance(row, dict):
+                    raise SealedArchiveRefused(
+                        "open_sessions_unreadable",
+                        f"Room.open_sessions({prog_handle}) returned malformed session row",
+                    )
+                if row.get("close_requested_at") is None:
+                    sid = row.get("id") or "<unknown>"
+                    raise SealedArchiveRefused(
+                        "program_has_open_sessions",
+                        f"program {prog_handle} still has open session {sid} (close_requested_at IS NULL)",
+                    )
+            if not sess_page.get("has_more"):
+                break
+            next_cursor = sess_page.get("next_cursor")
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                raise SealedArchiveRefused(
+                    "open_sessions_unreadable",
+                    f"Room.open_sessions({prog_handle}) signalled has_more without an advancing next_cursor",
+                )
+            seen_cursors.add(next_cursor)
+            sess_cursor = next_cursor
+
         return pdata
     finally:
         if opened is not None:
@@ -292,7 +353,7 @@ def _check_room_sealed_and_unkept(prog_handle: str, *, room: Any = None) -> dict
 #   id=oc-archive-sealed@export_sealed_root,
 #   slice_labels=opc-archive,opc-history,
 #   kind=ast,
-#   comment=Explicit protected export and deletion of one sealed program root: attests role:primary via aligned I-3 (or receives attested daily-job actor), enforces Room.program lifecycle=='sealed' and zero active Room.marks(kind='keep') without any private lock, runs non-deduplicated cache.refresh + oc_seal_status.read_root (positive archived=True exits 0 as already_archived with zero CH-P-16 echo; unreadable refuses source_not_found; transient refuses source_transient_error), checks NEXUS freeze register pins/register integrity, computes canonical <stem>.json directly before retry_path (-retry-1/-retry-2) without overwriting kept files, runs witness cache.refresh + comparable() check, and deletes strictly via oc_freeze.archive_delete keeping the verified file on refusal or lost reply.,
+#   comment=Explicit protected export and deletion of one sealed program root: attests role:primary via aligned I-3 (or receives attested daily-job actor), enforces Room.program lifecycle=='sealed', zero active Room.marks(kind='keep'), and zero unclosed sessions in Room.open_sessions(program=P, live=False) fail-closed (including OpenCode process=='not known', paging if paginated) without any private lock, runs non-deduplicated cache.refresh + oc_seal_status.read_root (positive archived=True exits 0 as already_archived with zero CH-P-16 echo; unreadable refuses source_not_found; transient refuses source_transient_error), checks NEXUS freeze register pins/register integrity, computes canonical <stem>.json directly before retry_path (-retry-1/-retry-2) without overwriting kept files, runs witness cache.refresh + comparable() check, and deletes strictly via oc_freeze.archive_delete keeping the verified file on refusal or lost reply.,
 # ]
 async def export_sealed_root(
     wf: Any,
