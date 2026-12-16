@@ -915,7 +915,7 @@ def _project_report(row: sqlite3.Row) -> dict[str, Any]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-data-map,opc-engine,
 #   kind=ast,
-#   comment=Strictly read-only query authority over core state tables (47 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_answer_for/answers_for, recovery_work, halt_recovery_session), Desk v4 bounded readers (8 F6 operational + 6 kept Desk readers), F5 supervision readers (deadline, auto_resume_intent, recovered_generation, unit_notice), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
+#   comment=Strictly read-only query authority over core state tables (47 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_answer_for/answers_for, recovery_work, halt_recovery_session), Desk v4 bounded readers (9 F6 operational incl. desk_released_items + 6 kept Desk readers), F5 supervision readers (deadline, auto_resume_intent, recovered_generation, unit_notice), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
 # ]
 class Room:
     """One strictly read-only query path over engine.sqlite3 (I-4)."""
@@ -3669,6 +3669,53 @@ class Room:
             items=[dict(r) for r in page],
             more=more,
             cursor=_cursor("desk_items_for_source", [int(page[-1]["root_message_id"]), page[-1]["run_id"]]) if more else None,
+        )
+
+    @_query
+    def desk_released_items(
+        self,
+        *,
+        root_id: int | str | None = None,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Paged released desk_run_items via desk_run_items_root_released ((root_message_id ASC, run_id DESC))."""
+        rid = _parse_message_id(root_id) if root_id is not None else None
+        lim = self._desk_limit(limit)
+        after = _uncursor("desk_released_items", cursor)
+        if after is not None and not (
+            isinstance(after, list)
+            and len(after) == 2
+            and type(after[0]) is int
+            and isinstance(after[1], str)
+            and bool(after[1])
+        ):
+            raise ValueError("invalid cursor for this question")
+        if rid is not None and after is not None and after[0] != rid:
+            raise ValueError("invalid cursor for this question")
+        clauses = ["state = 'released'"]
+        args: list[Any] = []
+        if rid is not None:
+            clauses.append("root_message_id = ?")
+            args.append(rid)
+            if after is not None:
+                clauses.append("run_id < ?")
+                args.append(after[1])
+        elif after is not None:
+            clauses.append("root_message_id >= ? AND (root_message_id > ? OR run_id < ?)")
+            args.extend((after[0], after[0], after[1]))
+        rows = self._sql_read(
+            f"SELECT * FROM desk_run_items INDEXED BY desk_run_items_root_released "
+            f"WHERE {' AND '.join(clauses)} ORDER BY root_message_id ASC, run_id DESC LIMIT ?",
+            (*args, lim + 1),
+            tx=tx,
+        )
+        more, page = len(rows) > lim, rows[:lim]
+        return self._answer(
+            items=[dict(r) for r in page],
+            more=more,
+            cursor=_cursor("desk_released_items", [int(page[-1]["root_message_id"]), page[-1]["run_id"]]) if more else None,
         )
 
     @_query

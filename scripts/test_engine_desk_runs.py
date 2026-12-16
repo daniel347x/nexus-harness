@@ -2446,3 +2446,207 @@ def test_cmd_wake_sends_at_timer_as_attested_session(tmp_path, capsys):
         assert row["body"] == "Follow up on pending check."
     finally:
         store.close()
+
+
+def test_room_desk_released_items_bounded_keyset_and_errors(tmp_path, monkeypatch):
+    """WO-2: Room.desk_released_items uses desk_run_items_root_released with deterministic keyset paging and <=500 bound."""
+    store, room, desk, _cfg = _open_world(tmp_path)
+    try:
+        _patch_opencode_sessions(monkeypatch, "ses_desk_run")
+
+        # Empty store returns empty page on both multi-root and single-root queries.
+        empty_all = room.desk_released_items()
+        assert empty_all["ok"] is True and empty_all["items"] == []
+        assert empty_all["has_more"] is False and empty_all["next_cursor"] is None
+        empty_one = room.desk_released_items(root_id=999999)
+        assert empty_one["ok"] is True and empty_one["items"] == []
+        assert empty_one["has_more"] is False and empty_one["next_cursor"] is None
+
+        m1 = _insert_passed_message(store, key="ask:relp:1", kind="ask", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=1)
+        m2 = _insert_passed_message(store, key="ask:relp:2", kind="ask", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=2)
+        m3 = _insert_passed_message(store, key="ask:relp:3", kind="ask", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=3)
+
+        # Run 801 releases m1 and m2.
+        desk.start_run("ses_desk", [m1, m2], run_id="DK-20261215-000801", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=300.0)
+        desk.close_run("DK-20261215-000801", reason="timed_out", caller="ses_desk", env=_env("ses_desk"), now=305.0)
+
+        # Run 802 releases m1 a second time and m3 once.
+        desk.start_run("ses_desk", [m1, m3], run_id="DK-20261215-000802", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=310.0)
+        desk.close_run("DK-20261215-000802", reason="superseded", caller="ses_desk", env=_env("ses_desk"), now=315.0)
+
+        # Run 803 finishes m2 (done) — only state='released' rows appear in desk_released_items.
+        r3 = desk.start_run("ses_desk", [m2], run_id="DK-20261215-000803", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=320.0)
+        desk.commit_ruling("DK-20261215-000803", m2, _draft_payload(outcome="decided", root_message_id=m2), deliver="answer", caller=r3["desk_session"], env=_env(r3["desk_session"]), now=325.0)
+        desk.finish_run("DK-20261215-000803", caller=r3["desk_session"], env=_env(r3["desk_session"]), now=330.0)
+
+        # Multi-root keyset paging (limit=1) follows (root_message_id ASC, run_id DESC) exactly.
+        expected = [
+            (m1, "DK-20261215-000802"),
+            (m1, "DK-20261215-000801"),
+            (m2, "DK-20261215-000801"),
+            (m3, "DK-20261215-000802"),
+        ]
+        got: list[tuple[int, str]] = []
+        cursor = None
+        for idx in range(len(expected)):
+            page = room.desk_released_items(limit=1, cursor=cursor)
+            assert page["ok"] is True
+            assert len(page["items"]) == 1
+            row = page["items"][0]
+            assert row["state"] == "released"
+            got.append((row["root_message_id"], row["run_id"]))
+            if idx < len(expected) - 1:
+                assert page["has_more"] is True and page["next_cursor"] is not None
+            else:
+                assert page["has_more"] is False and page["next_cursor"] is None
+            cursor = page["next_cursor"]
+        assert got == expected
+
+        # Multi-root limit=2 produces exact same sequence in two pages.
+        p1 = room.desk_released_items(limit=2)
+        assert p1["ok"] is True and p1["has_more"] is True
+        p2 = room.desk_released_items(limit=2, cursor=p1["next_cursor"])
+        assert p2["ok"] is True and p2["has_more"] is False and p2["next_cursor"] is None
+        assert [(r["root_message_id"], r["run_id"]) for r in (p1["items"] + p2["items"])] == expected
+
+        # Single-root paging accepts int or "M-<id>" and descends by run_id.
+        s1 = room.desk_released_items(root_id=f"M-{m1}", limit=1)
+        assert s1["ok"] is True and s1["has_more"] is True
+        assert s1["items"][0]["run_id"] == "DK-20261215-000802"
+        s2 = room.desk_released_items(root_id=m1, limit=1, cursor=s1["next_cursor"])
+        assert s2["ok"] is True and s2["has_more"] is False and s2["next_cursor"] is None
+        assert s2["items"][0]["run_id"] == "DK-20261215-000801"
+
+        # Passing a cursor for a different root refuses invalid_argument.
+        wrong_root_cur = room.desk_released_items(root_id=m2, limit=1, cursor=s1["next_cursor"])
+        assert wrong_root_cur["ok"] is False and wrong_root_cur["code"] == "invalid_argument"
+
+        # Hard limit enforcement (1..500), bad root_id, and malformed/wrong-kind cursor refuse invalid_argument.
+        assert room.desk_released_items(limit=500)["ok"] is True
+        for bad_lim in (0, -1, 501, True):
+            res = room.desk_released_items(limit=bad_lim)
+            assert res["ok"] is False and res["code"] == "invalid_argument"
+        for bad_root in (0, -5, "not-an-id", True):
+            res = room.desk_released_items(root_id=bad_root)
+            assert res["ok"] is False and res["code"] == "invalid_argument"
+        bad_cur = room.desk_released_items(cursor="not-a-cursor")
+        assert bad_cur["ok"] is False and bad_cur["code"] == "invalid_argument"
+        other_cur = room.desk_items_for_source(m1, limit=1)["next_cursor"]
+        assert other_cur is not None
+        wrong_kind = room.desk_released_items(cursor=other_cur)
+        assert wrong_kind["ok"] is False and wrong_kind["code"] == "invalid_argument"
+    finally:
+        store.close()
+
+    # Absent desk tables fail closed with unknown_coverage (no sqlite_master probe).
+    bare = Store.memory()
+    try:
+        missing = Room.over(bare).desk_released_items()
+        assert missing["ok"] is False and missing["code"] == "unknown_coverage"
+    finally:
+        bare.close()
+
+
+def test_cmd_status_and_run_dry_run_room_only_over_open_done_released(tmp_path, monkeypatch, capsys):
+    """WO-2: oc_desk._preview_batch_items and cmd_status read strictly via Room with bounded released paging."""
+    oc_desk_text = (REPO / "scripts/oc_desk.py").read_text(encoding="utf-8")
+    assert "FROM desk_" not in oc_desk_text
+    assert "snap.read(" not in oc_desk_text
+
+    store, room, desk, cfg = _open_world(tmp_path)
+    try:
+        counter = _patch_opencode_sessions(monkeypatch, "ses_desk_run")
+        m_done = _insert_passed_message(store, key="ask:st:done", kind="ask", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=1)
+        m_rel = _insert_passed_message(store, key="ask:st:rel", kind="ask", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=2)
+        m_open = _insert_passed_message(store, key="ask:st:open", kind="ask", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=3)
+        m_new = _insert_passed_message(store, key="ask:st:new", kind="ask", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=4)
+
+        # m_done: released once, then retried and finished done (must NOT appear as released_roots or uncovered).
+        desk.start_run("ses_desk", [m_done], run_id="DK-20261215-000900", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=295.0)
+        desk.close_run("DK-20261215-000900", reason="timed_out", caller="ses_desk", env=_env("ses_desk"), now=297.0)
+        r_done = desk.start_run("ses_desk", [m_done], run_id="DK-20261215-000901", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=300.0)
+        desk.commit_ruling("DK-20261215-000901", m_done, _draft_payload(outcome="decided", root_message_id=m_done), deliver="answer", caller=r_done["desk_session"], env=_env(r_done["desk_session"]), now=305.0)
+        desk.finish_run("DK-20261215-000901", caller=r_done["desk_session"], env=_env(r_done["desk_session"]), now=310.0)
+
+        # m_rel: released twice (902 then 903) — latest prior_released_run_id must be 903.
+        desk.start_run("ses_desk", [m_rel], run_id="DK-20261215-000902", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=315.0)
+        desk.close_run("DK-20261215-000902", reason="timed_out", caller="ses_desk", env=_env("ses_desk"), now=320.0)
+        desk.start_run("ses_desk", [m_rel], run_id="DK-20261215-000903", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=325.0)
+        desk.close_run("DK-20261215-000903", reason="superseded", caller="ses_desk", env=_env("ses_desk"), now=330.0)
+
+        # m_open: currently open in run 904.
+        desk.start_run("ses_desk", [m_open], run_id="DK-20261215-000904", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=335.0)
+        spawns_before = counter["n"]
+
+        # Default cmd_status: open_runs=[904], uncovered=[m_rel, m_new], released_roots=[m_rel @ 903].
+        rc_st = oc_desk.cmd_status(argparse.Namespace(run=None, json=True), cfg, desk_session="ses_desk", desk=desk)
+        assert rc_st == 0
+        st = json.loads(capsys.readouterr().out)
+        assert [r["run_id"] for r in st["open_runs"]] == ["DK-20261215-000904"]
+        assert [it["root_message_id"] for it in st["uncovered_items"]] == [m_rel, m_new]
+        assert st["released_roots"] == [
+            {"root_message_id": m_rel, "source_message_id": m_rel, "prior_released_run_id": "DK-20261215-000903"}
+        ]
+        assert st["released_has_more"] is False
+        assert st["released_next_cursor"] is None
+
+        # Explicit bounded released paging on cmd_status (released_limit=1) pages without unbounded scan.
+        rc_p1 = oc_desk.cmd_status(
+            argparse.Namespace(run=None, released_limit=1, released_cursor=None, json=True),
+            cfg,
+            desk_session="ses_desk",
+            desk=desk,
+        )
+        assert rc_p1 == 0
+        st_p1 = json.loads(capsys.readouterr().out)
+        # First released row in index order is m_done (already done -> filtered out), has_more is True.
+        assert st_p1["released_roots"] == []
+        assert st_p1["released_has_more"] is True and st_p1["released_next_cursor"] is not None
+
+        rc_p2 = oc_desk.cmd_status(
+            argparse.Namespace(run=None, released_limit=1, released_cursor=st_p1["released_next_cursor"], json=True),
+            cfg,
+            desk_session="ses_desk",
+            desk=desk,
+        )
+        assert rc_p2 == 0
+        st_p2 = json.loads(capsys.readouterr().out)
+        assert st_p2["released_roots"] == [
+            {"root_message_id": m_rel, "source_message_id": m_rel, "prior_released_run_id": "DK-20261215-000903"}
+        ]
+        assert st_p2["released_has_more"] is True and st_p2["released_next_cursor"] is not None
+
+        # cmd_run --dry-run skips m_done, surfaces prior_released_run_id on m_rel, keeps m_new, spawns nothing.
+        rc_dry = oc_desk.cmd_run(
+            argparse.Namespace(from_messages=[f"M-{m_done}", f"M-{m_rel}", f"M-{m_new}"], run_id=None, dry_run=True, json=True),
+            cfg,
+            caller="ses_desk",
+            read_desk_page=lambda _h: "Desk standing instructions.",
+            conversation=lambda _c, _p: "",
+            env=_env("ses_desk"),
+            desk=desk,
+        )
+        assert rc_dry == 0
+        dry = json.loads(capsys.readouterr().out)
+        assert dry["dry_run"] is True
+        assert [(it["root_message_id"], it["prior_released_run_id"]) for it in dry["items"]] == [
+            (m_rel, "DK-20261215-000903"),
+            (m_new, None),
+        ]
+        assert "Prior released run: DK-20261215-000903" in dry["message"]
+        assert counter["n"] == spawns_before
+
+        # cmd_run --dry-run on an open root refuses item_claimed via Room.desk_open_item_for_root.
+        rc_claimed = oc_desk.cmd_run(
+            argparse.Namespace(from_messages=[f"M-{m_open}"], run_id=None, dry_run=True, json=True),
+            cfg,
+            caller="ses_desk",
+            read_desk_page=lambda _h: "Desk standing instructions.",
+            conversation=lambda _c, _p: "",
+            env=_env("ses_desk"),
+            desk=desk,
+        )
+        assert rc_claimed == 1
+        assert json.loads(capsys.readouterr().out)["error"]["code"] == "item_claimed"
+    finally:
+        store.close()
