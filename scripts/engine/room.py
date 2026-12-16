@@ -467,7 +467,7 @@ def _project_session_core(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _project_message(row: sqlite3.Row) -> dict[str, Any]:
-    """Project all 35 columns of `messages` (31 core + 4 F4 door/provenance columns)."""
+    """Project all 36 columns of `messages` (31 core + 4 F4 door/provenance + 1 D4-12 ref)."""
     return {
         "id": row["id"],
         "key": row["key"],
@@ -504,6 +504,7 @@ def _project_message(row: sqlite3.Row) -> dict[str, Any]:
         "original_text": row["original_text"],
         "reply_segments_json": row["reply_segments_json"],
         "author_kind": row["author_kind"],
+        "ref": row["ref"],
     }
 
 
@@ -2639,7 +2640,7 @@ class Room:
     #   id=engine-room@Room.messages,
     #   slice_labels=opc-room-api,opc-data-map,
     #   kind=ast,
-    #   comment=Strictly index-bounded message queries across core index paths (to+wake on idx_messages_to_wake_id, to on idx_messages_to_state_id, passed_to on idx_messages_passing_passed_to/idx_messages_passed_to_state, carry_of on idx_messages_carry_of, supersedes on idx_messages_supersedes, and active state on idx_messages_state). Orders by id ASC/DESC with keyset paging and refuses unbounded or historical-unbounded calls with invalid_argument.,
+    #   comment=Strictly index-bounded message queries across core index paths (to+wake on idx_messages_to_wake_id, to on idx_messages_to_state_id, passed_to on idx_messages_passing_passed_to/idx_messages_passed_to_state, carry_of on idx_messages_carry_of, supersedes on idx_messages_supersedes, ref on idx_messages_ref newest-first, and active state on idx_messages_state). Orders by id ASC/DESC with keyset paging and refuses unbounded or historical-unbounded calls with invalid_argument.,
     # ]
     @_query
     def messages(
@@ -2653,6 +2654,7 @@ class Room:
         sender: str | None = None,
         carry_of: int | str | None = None,
         supersedes: int | str | None = None,
+        ref: str | None = None,
         generation: int | None = None,
         after_seq: int | None = None,
         after_id: int | str | None = None,
@@ -2677,6 +2679,8 @@ class Room:
             passed_to = _non_empty_str(passed_to, "passed_to")
         if sender is not None:
             sender = _non_empty_str(sender, "sender")
+        if ref is not None:
+            ref = _non_empty_str(ref, "ref")
         carry_of_id = _parse_message_id(carry_of) if carry_of is not None else None
         supersedes_id = _parse_message_id(supersedes) if supersedes is not None else None
         if generation is not None and (isinstance(generation, bool) or not isinstance(generation, int)):
@@ -2692,11 +2696,12 @@ class Room:
         cursor_id = self._id_cursor("messages", cursor)
         after_mid = _parse_message_id(after_id) if after_id is not None else None
 
-        primaries = sum(x is not None for x in (to, passed_to, carry_of_id, supersedes_id))
+        primaries = sum(x is not None for x in (to, passed_to, carry_of_id, supersedes_id, ref))
         if primaries > 1:
-            raise ValueError("pass at most one of to, passed_to, carry_of, supersedes")
+            raise ValueError("pass at most one of to, passed_to, carry_of, supersedes, ref")
 
-        direction = "DESC" if newest else "ASC"
+        effective_newest = True if ref is not None else newest
+        direction = "DESC" if effective_newest else "ASC"
 
         def extra_clauses(clauses: list[str], args: list[Any]) -> None:
             if kind is not None:
@@ -2718,7 +2723,7 @@ class Room:
                 clauses.append("id > ?")
                 args.append(after_mid)
             if cursor_id is not None:
-                clauses.append("id < ?" if newest else "id > ?")
+                clauses.append("id < ?" if effective_newest else "id > ?")
                 args.append(cursor_id)
 
         def finish(rows: list[sqlite3.Row]) -> dict[str, Any]:
@@ -2866,9 +2871,27 @@ class Room:
                 args.append(limit + 1)
             return finish(self._sql_read(sql, args, tx=tx))
 
-        # Path 5: active state alone
+        # Path 5: ref= (D4-12 newest-first over partial index idx_messages_ref)
+        if ref is not None:
+            clauses = ["ref = ?", "ref IS NOT NULL"]
+            args = [ref]
+            if state is not None:
+                clauses.append("state = ?")
+                args.append(state)
+            extra_clauses(clauses, args)
+            sql = (
+                "SELECT * FROM messages INDEXED BY idx_messages_ref WHERE "
+                + " AND ".join(clauses)
+                + " ORDER BY id DESC"
+            )
+            if limit is not None:
+                sql += " LIMIT ?"
+                args.append(limit + 1)
+            return finish(self._sql_read(sql, args, tx=tx))
+
+        # Path 6: active state alone
         if state is None:
-            raise ValueError("unbounded messages query refused: supply to, passed_to, carry_of, supersedes, or an active state")
+            raise ValueError("unbounded messages query refused: supply to, passed_to, carry_of, supersedes, ref, or an active state")
         if state not in _ACTIVE_MESSAGE_STATES:
             raise ValueError("historical state queries (passed/returned) require to or passed_to and a positive limit")
         clauses = ["state = ?"]

@@ -1599,6 +1599,15 @@ column = "author_kind"
 owner_script = "engine.app.fillers.x14_record_door_and_provenance"
 moment = "on X14 phase='record' inside Mail.send: derived strictly from attested (sender, kind, door) ('dan_app', 'app_notice', 'agent', 'job', 'author_not_recorded'); NULL on carry rows"
 
+[[fields]]
+block = "engine.state.messages"
+field = "ref"
+plane = "managed"
+table = "messages"
+column = "ref"
+owner_script = "Mail.send (sending script)"
+moment = "at message insert from sender's own --about REF argument (D4-12, CQ-2); free sender reference, NULL when omitted"
+
 # --- cutover (2 rows; structural key cutover.id excluded) ---
 
 [[fields]]

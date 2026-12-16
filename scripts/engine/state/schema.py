@@ -214,6 +214,11 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
         'CREATE INDEX IF NOT EXISTS idx_messages_to_wake_id ON messages("to", wake, id) WHERE wake IS NOT NULL',
         "CREATE INDEX IF NOT EXISTS idx_sessions_parent_id ON sessions(parent, id) WHERE parent IS NOT NULL",
     ),
+    # Step 7 (C2 · D4-12 CQ-2 [ap:OG7C7M]): nullable messages.ref (zero default) + partial index idx_messages_ref.
+    (
+        "ALTER TABLE messages ADD COLUMN ref TEXT",
+        "CREATE INDEX IF NOT EXISTS idx_messages_ref ON messages(ref) WHERE ref IS NOT NULL",
+    ),
 )
 
 
@@ -221,7 +226,7 @@ STATE_SCHEMA: tuple[tuple[str, ...], ...] = (
 #   id=engine.state.schema@ensure,
 #   slice_labels=opc-data-map,opc-stores,
 #   kind=ast,
-#   comment=Applies 6-step STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (6) atomically inside one state transaction.,
+#   comment=Applies 7-step STATE_SCHEMA through Store.schema('state', ...) raising writer and reader floors to len(STATE_SCHEMA) (7) atomically inside one state transaction.,
 # ]
 def ensure(store: Store) -> int:
     """Install the core `state` schema and raise its writer/reader floors to `len(STATE_SCHEMA)`."""

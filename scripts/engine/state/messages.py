@@ -97,6 +97,7 @@ def _insert_message_impl(
     supersedes: int | None = None,
     carry_of: int | None = None,
     wake: str | None = None,
+    ref: str | None = None,
     door: str | None = None,
     original_text: str | None = None,
     reply_segments_json: str | None = None,
@@ -107,6 +108,11 @@ def _insert_message_impl(
 ) -> tuple[dict[str, Any], bool]:
     if not isinstance(key, str) or not key.strip():
         raise StateRefused("invalid_argument", "message key must be a non-empty string")
+    norm_ref: str | None = None
+    if ref is not None:
+        if not isinstance(ref, str) or not ref.strip():
+            raise StateRefused("invalid_argument", f"ref must be a non-empty string or None, got {ref!r}")
+        norm_ref = ref.strip()
 
     existing = tx.execute("SELECT * FROM messages WHERE key = ?", (key,)).fetchone()
     if existing is not None:
@@ -231,13 +237,13 @@ def _insert_message_impl(
             wake, delivery, created_at, state,
             passed_to, native_id, generation, claim_pid, claim_start, claim_boot,
             claims, rang_on, marked_at, passed_at, passed_seq,
-            replied_at, reply_error, refused_at, refused_why, returned_why, body_dropped_at
+            replied_at, reply_error, refused_at, refused_why, returned_why, body_dropped_at, ref
         ) VALUES (
             ?, ?, ?, ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?,
             NULL, NULL, NULL, NULL, NULL, NULL,
             0, NULL, NULL, NULL, NULL,
-            NULL, NULL, NULL, NULL, ?, NULL
+            NULL, NULL, NULL, NULL, ?, NULL, ?
         )""",
         (
             key,
@@ -254,6 +260,7 @@ def _insert_message_impl(
             ts,
             state,
             returned_why,
+            norm_ref,
         ),
     )
     new_id = cur.lastrowid
@@ -283,7 +290,7 @@ def _insert_message_impl(
 #   id=engine.state.messages@insert_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Sole SQL INSERT into messages: enforces key idempotency, explicit delivery (steer|queue), no_program refusal on missing program: target, ring X12 session_fence, X14 wake/record hooks (CH-F4-1 optional provenance pass-through + Rule 7 F4 on non-carry when app kept), and immediate returned/sealed state on sealed programs.,
+#   comment=Sole SQL INSERT into messages: enforces key idempotency, explicit delivery (steer|queue), optional free sender reference ref (D4-12), no_program refusal on missing program: target, ring X12 session_fence, X14 wake/record hooks (CH-F4-1 optional provenance pass-through + Rule 7 F4 on non-carry when app kept), and immediate returned/sealed state on sealed programs.,
 # ]
 def insert_message(
     tx: Any,
@@ -299,13 +306,14 @@ def insert_message(
     supersedes: int | None = None,
     carry_of: int | None = None,
     wake: str | None = None,
+    ref: str | None = None,
     door: str | None = None,
     original_text: str | None = None,
     reply_segments_json: str | None = None,
     author_kind: str | None = None,
     now: float | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Sole SQL INSERT into `messages`, writing core columns and passing CH-F4-1 provenance to X14 record."""
+    """Sole SQL INSERT into `messages`, writing core columns, optional `ref`, and passing CH-F4-1 provenance to X14 record."""
     return _insert_message_impl(
         tx,
         key=key,
@@ -319,6 +327,7 @@ def insert_message(
         supersedes=supersedes,
         carry_of=carry_of,
         wake=wake,
+        ref=ref,
         door=door,
         original_text=original_text,
         reply_segments_json=reply_segments_json,
@@ -331,7 +340,7 @@ def insert_message(
 #   id=engine.state.messages@send_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core message-send entry point (delegated to by engine.msg.store.Mail.send): attests session caller or kernel-attested unit + listed act (or system sender), maps verb-boundary delivery default, enforces X18 answer-obligation gate (Rule 7 F6 when desk kept, Rule 5 core holder check when absent), and forwards CH-F4-1 provenance into insert_message.,
+#   comment=Core message-send entry point (delegated to by engine.msg.store.Mail.send): attests session caller or kernel-attested unit + listed act (or system sender), maps verb-boundary delivery default, enforces X18 answer-obligation gate (Rule 7 F6 when desk kept, Rule 5 core holder check when absent), and forwards optional ref (D4-12) and CH-F4-1 provenance into insert_message.,
 # ]
 def send_message(
     tx: Any,
@@ -346,6 +355,7 @@ def send_message(
     reply_to: int | None = None,
     supersedes: int | None = None,
     wake: str | None = None,
+    ref: str | None = None,
     door: str | None = None,
     original_text: str | None = None,
     reply_segments_json: str | None = None,
@@ -465,6 +475,7 @@ def send_message(
         reply_to=eff_reply_to,
         supersedes=eff_supersedes,
         wake=wake,
+        ref=ref,
         door=effective_door,
         original_text=original_text,
         reply_segments_json=reply_segments_json,
