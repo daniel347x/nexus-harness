@@ -1,6 +1,6 @@
 # Session history
 
-> Destination 2 draft against locked F2 and Unit 7 contracts at `d2/part2 @ 51fe65433`. Final source-edge reconciliation belongs to Unit 10 checkpoint 10d; this branch activates nothing.
+> Destination 2 guide reconciled against joined F2, Unit 7, `G1` (`2d83ecb7f`), `G2` (`cd8e2baf1`) and `J2` (`b9ab748e7`) at `d2/part2 @ c0d11e6e1`.
 
 `bash scripts/oc.sh history …` keeps reduced conversations from Claude Code, OpenCode and Antigravity/Neon in `archive.sqlite3`. It is conversation history, not current program or session state. Ask `oc.sh room` for that state; History never decides it from transcripts, titles, cards or archive metadata.
 
@@ -50,7 +50,7 @@ oc.sh history rebuild --from-exports EXPORTS --to NEW_ARCHIVE
 
 Use the exact key the command prints. A session's engine comes from its recorded row; these example keys illustrate names, not a routing algorithm. `archive` and `verify` retain their explicit selectors and dry-run forms. A failed source or malformed existing backup is reported by name, not interpreted as an empty archive. A complete-line source boundary is not guessed from file age.
 
-The 15-minute `oc-history-capture.timer` and daily `oc-history-sweep.timer` run independently of the App. Capture keeps changed conversation content; sweep runs the owned capture/export/purge work. Each watched run has its own systemd deadline and stop report. Unit installation is the Manager's act, not a side effect of reading History.
+The 15-minute `oc-history-capture.timer` and daily `oc-history-sweep.timer` run independently of the App. Capture keeps changed conversation content; sweep runs the owned capture/export/purge work. Each watched run has its own systemd deadline and stop report. Unit installation (`scripts/history_capture_units.py`) validates both timers against `config/field_ownership.toml` via `oc_tripwire.check_timer_registry_for_enable` and is the Manager's act, not a side effect of reading History.
 
 ## Purging a live copy
 
@@ -86,4 +86,4 @@ Stars, Keep, bookmarks, notes and read marks remain available through their sing
 
 `oc.sh worktree add` records a developer root with the owning program; the corresponding cleanup reads `dev_roots`, not a folder's age or a prose artifact list. Generated snapshots likewise have recorded handles in `snapshots`; their titles never authorize deletion.
 
-Sealing, Workflowy cutting and conversation purging are separate acts. `oc.sh seal` records the lifecycle and closes its exact cohort; daily archiving handles retained sealed roots. Workflowy archival deletion still requires the verified-export contract. See [program cards](program-cards.md), [backup](backup.md) and [nexus-data](nexus-data.md).
+Sealing, Workflowy cutting and conversation purging are separate acts. `oc.sh seal` records the lifecycle and closes its exact cohort; daily archiving handles retained sealed roots and `oc.sh archive_sealed` publishes verified whole-program archive facts to `operations.program_archives` (`G1`). Workflowy archival deletion still requires the verified-export contract. See [program cards](program-cards.md), [backup](backup.md) and [nexus-data](nexus-data.md).

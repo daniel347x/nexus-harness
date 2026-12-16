@@ -1,6 +1,6 @@
 # Adding a subscription provider
 
-> Destination 2 draft reconciled against joined Unit 6 (`A3`, `A4`, `F1`/`F3`) code at `d2/part2 @ 271adb461`; pending 10d source-edge reconciliation and C7 activation.
+> Destination 2 guide reconciled against joined Unit 6 (`A2`–`A6`, `F1`/`F3`) and `K2` (`9e5a8063d`) code at `d2/part2 @ c0d11e6e1`.
 
 A new plan or second account joins the existing provider catalog, subscription registry, native authentication, usage reader and seat chooser. Do not build a private meter or a second pool-selection path. The operating entry is [ap:TT2OT8]; Unit 6 [ap:HC042L] and Database Design [ap:CQBBJZ] own the contract. Architecture: [provider billing](architecture/opc-provider-billing.md), [pool choice](architecture/opc-pool-choice.md) and [allocator](architecture/opc-allocator.md).
 

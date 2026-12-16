@@ -1,6 +1,6 @@
 # Manager memory and the Desk
 
-> Destination 2 draft reconciled against joined Unit 9 memory, `8a` (`F6`/`[ap:95BZJ7]`/`common-base-r19`), Unit 8 and `sw1-b` code at `d2/part2 @ 271adb461`; pending 10d source-edge reconciliation and C7 activation.
+> Destination 2 guide reconciled against joined Unit 9 memory, `8a` (`F6`/`[ap:95BZJ7]`/`common-base-r19`), Unit 8, `J2` (`b9ab748e7`) and `sw1-b` code at `d2/part2 @ c0d11e6e1`.
 
 The memory searches Dan's dated words and their evidence. It does not decide current program, session or message state; `oc.sh room` is that read path. The Manager has no memory-maintenance duty.
 
@@ -49,7 +49,7 @@ L2's program filtering uses `Room.programs` roots, never a title/tag classifier.
 
 ## The five-minute Desk flow
 
-Routine program replies and bare `--manager` sends go to `role:inbox`; explicit `--manager desk` goes to `role:desk`. Both scheduled seats use `period_s = 300`. Direct `--manager primary` reaches `role:primary`. `oc.sh inbox relay` transfers selected items with structured custody, not a prose batch code.
+Routine program replies and bare `--manager` sends go to `role:inbox`; explicit `--manager desk` goes to `role:desk`. Both scheduled seats use `period_s = 300`. Direct `--manager primary` reaches `role:primary`. `oc.sh inbox_agent relay` transfers selected items with structured custody, not a prose batch code.
 
 The `role:desk` holder dispatches; it does not rule the batch itself. `oc.sh desk run --from-messages …` starts a fresh `desk-run` session through U2-P5, with `desk_runs`, `desk_run_items`, M1 and the dispatcher's `covered:M1` ring. Direct or carried rings are wakes, not batch items.
 

@@ -1,6 +1,6 @@
 # Where the tokens go
 
-> Destination 2 draft reconciled against joined Unit 9 (`U9-P8`/`U9-P11`), Unit 6 (`A3`/`A4`), `H3` (`proxy_exchanges`), and `F4` (`refusals_events`) code at `d2/part2 @ 271adb461`; pending 10d source-edge reconciliation and C7 activation.
+> Destination 2 guide reconciled against joined `O4` (`N-5 meter_builds`, `config/usage.json`), `J2` (`f7fca0c0a`), Unit 9 (`U9-P8`/`U9-P11`), Unit 6 (`A3`/`A4`), `H3` (`proxy_exchanges`), and `F4` (`refusals_events`) code at `d2/part2 @ c0d11e6e1`.
 
 `oc.sh usage_db` keeps incremental model-call and tool/turn analytics in `~/.local/state/opencode-companion/usage.sqlite`. It is an accounting store, not the program/session state owner. `oc.sh usage` reads provider meters; `oc.sh room` reads managed state. No amount of recorded token traffic proves that a session is alive, idle or done.
 
@@ -81,11 +81,11 @@ These are system units with the configured user:
 
 | Unit | Work | Halt class |
 |---|---|---|
-| `usage-db-build` | Every 15 minutes: gap-complete ingest, meter/coverage work, own-store retention and the N-5 run outcome. | `pause` |
+| `usage-db-build` | Every 15 minutes: gap-complete ingest, meter/coverage work, own-store retention and the N-5 `meter_builds` row (`config/usage.json` `meter_build_retention_days: 30`). | `pause` |
 | `usage-db-sample` | Every 5 minutes: provider meter samples. | `run` |
 | `usage-db-backup` | Daily backup through SQLite's online backup API. | `pause` |
 
-Each watched job has its declared literal systemd run deadline and stop report. Only the `run` sampler service has the tripwire `ExecStartPre=` registry check; build and backup do not. `usage_db timers --install` is the explicit installer, not a read-time side effect. Read logs with system `journalctl -u usage-db-build -u usage-db-sample -u usage-db-backup`.
+Each watched job has its declared literal systemd run deadline (`TimeoutStartSec=3600` / `TimeoutStopSec=3600`) and stop report. `usage_db timers --install` is the explicit installer, not a read-time side effect: it validates all three timers against `config/field_ownership.toml` via `oc_tripwire.check_timer_registry_for_enable` and renders from static `scripts/systemd/usage-db-*.{service,timer}` templates. Read logs with system `journalctl -u usage-db-build -u usage-db-sample -u usage-db-backup`.
 
 `oc.sh meter_check --json` reads coverage; the builder's admitted notice uses keyed Mail, not a private notification queue. `job:usage-db-build` reports what it did or failed to read. A notice's delivery state is Room's fact.
 

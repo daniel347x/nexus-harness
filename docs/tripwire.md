@@ -1,6 +1,6 @@
 # The sentinel tripwire
 
-> Destination 2 draft reconciled against locked Unit 8, F5/F8, chrsw-b and `[ap:95BZJ7]` contracts at `d2/part2 @ 271adb461`; `O9`/`O10` client edges remain pending 10d source-edge reconciliation and C7 activation.
+> Destination 2 guide reconciled against joined `O9`/`O10` (`scripts/oc_tripwire.py`, `scripts/oc_tripwire_drill.py`), F5/F8, chrsw-b, `[ap:95BZJ7]`, and Dan's `[ap:CDRNX9]` Cut 6 at `d2/part2 @ c0d11e6e1`.
 
 The tripwire complements [backups](backup.md) and the [delete guard](delete-guard.md). A sentinel's deletion or move trips the watcher. Existing command scopes are frozen and running turns interrupted; recovery can still use the ordinary memory-capped shell before the halt is lifted. This is Route (a), not a command whitelist or a second recovery tool.
 
@@ -39,17 +39,17 @@ oc.sh tripwire install [--mode M]
 1. Record the incident's halt and freeze each existing leaf `oc-mem-*.scope`. Keep the parent tools slice unfrozen so later recovery commands can run in new scopes.
 2. Stop the witnessed outside processes working in the tripped zone, sparing the agents and every declared Engine Room service. Unverifiable identity is reported as `not known`, never signalled.
 3. Pause the units declared `pause` in the one pinned registry. Freeze active services and pass/resume units as the contract names them.
-4. Interrupt through OpenCode's native interface and `Host.dispatch('interrupt_all')`. The host admits the latter only from `job:oc-tripwire` through I-3 peer attestation: kernel `SO_PEERPIDFD`, option 77, plus the declared system-unit and namespace checks. No agent-hosting unit gains job authority.
+4. Interrupt through OpenCode's native interface (`GET /api/session/active` + `POST /interrupt`) and Claude's `Host.dispatch('interrupt_all')`. The host admits the latter only from `job:oc-tripwire` through I-3 peer attestation: kernel `SO_PEERPIDFD`, option 77, plus the declared system-unit and namespace checks. No agent-hosting unit gains job authority. **Neon (Antigravity) honestly records `not_available`** (session-level `engine-room.slice` scope stays; per-command Neon tool wrapping and fabricated Neon interrupts were cut by Dan under `[ap:CDRNX9]` Cut 6).
 5. Freeze existing leaf scopes a second time after the interrupts, before sending the trip notice. Record the exact outcomes.
 6. The watcher runs its notice act as `job:oc-tripwire`: direct keyed `Mail.send` to `role:primary`, with the incident, recovery commands and Dan's standing word [ap:9P73OJ]. The popup and recorded errors do not replace the message row.
 
-The one timer registry is `config/field_ownership.toml`, including each unit's manager and `halt_class` (`pause` or `run`). Every timer installer checks its unit against that registry at enable/update time (no separate `check-unit` verb). A pre-run `ExecStartPre=` check belongs strictly to the three `run` observer services: `usage-db-sample`, `oc-upgrade-watch` and `oc-infra-watch`. It is never added to a `pause` service or any `wsl-backup-*` service.
+The one timer registry is `config/field_ownership.toml`, including each unit's manager and `halt_class` (`pause` or `run`; the six `run` services are `usage-db-sample`, `oc-upgrade-watch`, `oc-infra-watch`, `oc-access-heal`, `oc-windows-watch`, and `oc-workflowy-tab`). Every timer installer enforces the registry at enable/update time through `oc_tripwire.check_timer_registry_for_enable` (no separate `check-unit` verb and no `ExecStartPre=` wrapper on any service).
 
 ## What can work while halted
 
 The Manager and its recovery worker retain full capped shell access: investigate, use the whole of `oc.sh backup restore`, stop/start the relevant owner, explicitly close a session with `oc.sh seat close ‹S›`, and request `oc.sh tripwire resume`. No uncapped escape or special MCP adapter is needed.
 
-Dan's standing recovery instruction [ap:9P73OJ] calls for an Opus 5.5 max recovery fork, or a forklifted quick program when the Manager's context is low. The primary starts it through the normal quick self-fork door (`oc.sh seat quick --fork-self`, with `--override-context` when context requires an override; `scripts/oc_seat.py`), the appropriate row, and the ordinary start protections. The `O9`/`O10` `--halt-recovery` client wiring remains pending 10d reconciliation.
+Dan's standing recovery instruction [ap:9P73OJ] calls for an Opus 5.5 max recovery fork, or a forklifted quick program when the Manager's context is low. The primary starts it through the joined `--halt-recovery` door (`oc.sh seat quick --fork-self [--forklift] --halt-recovery [--override-context] --model anthropic/claude-opus-5-5 --variant max`, `scripts/oc_tripwire.py` / `scripts/oc_seat.py`), with the appropriate row and ordinary start protections.
 
 The X-13 registration is `operations.halt_recovery_sessions`: the primary's halt-recovery start records the incident/session pair at X1, and its child starts inherit registration there. It is not inferred from a title, a parent walk or a message key.
 
@@ -74,6 +74,6 @@ Re-running the request resumes the watcher's recorded phases. After the outcome,
 
 Read `tripwire status` and `incidents/‹iid›.json` with its Markdown account first. Use Room for message and session state, backup status for the vault's receipts, and the OS for unit/process facts. A suspected command or a displayed label is not authority to kill it.
 
-The drill uses its own sentinels, fake endpoints and dummy work; it authorizes no live recovery. Tests use isolated paths, never Dan's stores. A Windows-side deletion is detected by the Windows task; WSL inotify alone cannot provide E: coverage.
+The drill (`oc.sh tripwire drill [--popup]`, `scripts/oc_tripwire_drill.py`) exercises the real watcher on isolated scratch (`FakeHost` framed `!Q` `interrupt_all`, fake OpenCode server, and real Windows `oc_tripwire_watch.ps1 -Run` over its user-ACL named pipe) with dummy sentinels; it authorizes no live recovery. Tests use isolated paths, never Dan's stores. A Windows-side deletion is detected by the Windows task; WSL inotify alone cannot provide E: coverage.
 
 **Tolerated under [ap:HAOAN5] and Desk D-676 point 3:** ordinary mail to the current primary is delivered during halt; an OpenCode recovery claim dying after its mark and a rare uncertain-delivery notice can wait for the halt to lift or explicit Mail resolution. If the primary dies while automatic recovery is paused, an operator starts or re-seats it directly. No special halted-mode settler is added.
