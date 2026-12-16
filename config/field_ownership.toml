@@ -283,6 +283,31 @@ kind = "job"
 unit = "wsl-backup-weekly.service"
 acts = ["own_failure", "notice", "backup_deadline"]
 
+# Unit 9 system job actors (16-s16-X4XSGN.md:301-311; K1 central residual)
+[[non_session_actors]]
+id = "job:oc-census"
+kind = "job"
+unit = "oc-census.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-export"
+kind = "job"
+unit = "oc-export.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-vitals"
+kind = "job"
+unit = "oc-vitals.service"
+acts = ["own_failure"]
+
+[[non_session_actors]]
+id = "job:oc-wfsize"
+kind = "job"
+unit = "oc-wfsize.service"
+acts = ["own_failure", "notice"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
@@ -341,7 +366,8 @@ owner_unit = "unit9"
 manager = "system"
 class = "timer_job"
 timer = "usage-db-sample.timer"
-halt_class = "pause"
+# U6-P15 satisfied: Unit 6 A3 (51ce10863) deleted oc_usage_wake.py, codex_login, and read-time renewals (15-s15:161).
+halt_class = "run"
 
 [[units]]
 unit = "usage-db-backup.service"
@@ -509,6 +535,95 @@ owner_unit = "unit8"
 manager = "system"
 class = "timer_job"
 timer = "wsl-backup-weekly.timer"
+halt_class = "pause"
+
+# Final X-12 C7 timer_job units (15-s15-FFE6L8.md:160, 16-s16-X4XSGN.md:301-311; K1 central residual)
+[[units]]
+unit = "usage-db-build.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "usage-db-build.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-allocator-loop.service"
+owner_unit = "unit6"
+manager = "system"
+class = "timer_job"
+timer = "oc-allocator-loop.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-archive-daily.service"
+owner_unit = "unit7"
+manager = "system"
+class = "timer_job"
+timer = "oc-archive-daily.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-census.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-census.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-export.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-export.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-history-capture.service"
+owner_unit = "unit7"
+manager = "system"
+class = "timer_job"
+timer = "oc-history-capture.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-history-sweep.service"
+owner_unit = "unit7"
+manager = "system"
+class = "timer_job"
+timer = "oc-history-sweep.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-mem-claims.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-mem-claims.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-mem-ingest.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-mem-ingest.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-vitals.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-vitals.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-wfsize.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-wfsize.timer"
 halt_class = "pause"
 
 [[fields]]
