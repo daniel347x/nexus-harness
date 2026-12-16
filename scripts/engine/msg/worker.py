@@ -359,6 +359,54 @@ def _read_deadline_claim_evidence(
     }
 
 
+def _read_fork_report_for_ring(
+    tx: Any,
+    row: Mapping[str, Any],
+    root: Mapping[str, Any],
+) -> dict[str, str | None] | None:
+    """Read recorded single-store `seats_fork_reports` handles for a `covered:<id>` manager_fork ring."""
+    if row["kind"] != "ring" and root["kind"] != "ring":
+        return None
+    wake = root.get("wake")
+    if not isinstance(wake, str) or not wake.startswith("covered:"):
+        return None
+    raw_mid = wake[len("covered:") :].strip()
+    if not raw_mid.isascii() or not raw_mid.isdigit() or int(raw_mid) <= 0:
+        return None
+    origin = tx.execute(
+        'SELECT id, "to", passed_to FROM messages WHERE id = ?',
+        (int(raw_mid),),
+    ).fetchone()
+    if origin is None:
+        return None
+    fork_sid = origin["passed_to"] or origin["to"]
+    if not isinstance(fork_sid, str) or not fork_sid:
+        return None
+    srow = tx.execute("SELECT role FROM sessions WHERE id = ?", (fork_sid,)).fetchone()
+    if srow is None or srow["role"] != "manager_fork":
+        return None
+    try:
+        rep = tx.execute(
+            "SELECT receipt_ap, human_page_ap FROM seats_fork_reports WHERE fork_session = ?",
+            (fork_sid,),
+        ).fetchone()
+    except sqlite3.OperationalError as err:
+        if "no such table" in str(err).lower():
+            return None
+        raise
+    if rep is None:
+        return None
+    receipt_ap = rep["receipt_ap"].strip() if isinstance(rep["receipt_ap"], str) and rep["receipt_ap"].strip() else None
+    human_page_ap = (
+        rep["human_page_ap"].strip()
+        if isinstance(rep["human_page_ap"], str) and rep["human_page_ap"].strip()
+        else None
+    )
+    if receipt_ap is None and human_page_ap is None:
+        return None
+    return {"receipt_ap": receipt_ap, "human_page_ap": human_page_ap}
+
+
 def compose_delivered_text(
     row: Mapping[str, Any],
     root: Mapping[str, Any],
@@ -366,8 +414,10 @@ def compose_delivered_text(
     rang_on: str | None = None,
     gone_detail: str | None = None,
     deadline_claim: Mapping[str, Any] | None = None,
+    fork_report: Mapping[str, Any] | None = None,
+    tx: Any = None,
 ) -> str:
-    """Compose delivered input text with `[M-<id>]`, claim-time deadline evidence, held `rang_on`, and ask answer command."""
+    """Compose delivered input text with `[M-<id>]`, claim-time deadline evidence, held `rang_on`, manager_fork report APs, and ask answer command."""
     prefix = f"[M-{row['id']}]"
     if deadline_claim is not None:
         uncovered_items = list(deadline_claim.get("uncovered") or ())
@@ -397,6 +447,21 @@ def compose_delivered_text(
             condition_line = f"(rang_on: {eff_rang_on})"
         if condition_line not in text:
             text = f"{text}\n{condition_line}"
+    eff_fork_report = fork_report
+    if eff_fork_report is None and tx is not None:
+        eff_fork_report = _read_fork_report_for_ring(tx, row, root)
+    if (row["kind"] == "ring" or root["kind"] == "ring") and eff_fork_report:
+        report_parts: list[str] = []
+        receipt_ap = eff_fork_report.get("receipt_ap")
+        human_page_ap = eff_fork_report.get("human_page_ap")
+        if isinstance(receipt_ap, str) and receipt_ap.strip():
+            report_parts.append(f"receipt_ap: {receipt_ap.strip()}")
+        if isinstance(human_page_ap, str) and human_page_ap.strip():
+            report_parts.append(f"human_page_ap: {human_page_ap.strip()}")
+        if report_parts:
+            report_line = " · ".join(report_parts)
+            if report_line not in text:
+                text = f"{text}\n{report_line}"
     if row["kind"] == "ask" or root["kind"] == "ask":
         answer_line = f"Answer this ask by running: {ROOM_ANSWER_CMD} M-{root['id']} --file <path>"
         text = f"{text}\n{answer_line}"
@@ -493,7 +558,7 @@ def _record_not_known_with_notice(
 #   id=msg@pass_one,
 #   slice_labels=opc-mail,
 #   kind=ast,
-#   comment=U4-P3 per-claim pass process: X-13 halt.lock preflight outside SQLite, loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), BEGIN IMMEDIATE CAS claim rechecking all step-3 predicates (I-9 alive/generation on Claude/Neon, stored-fact on OpenCode, X11, first-input gate, Neon one-prompt, X21 when halted, bound X3 hooks) and reading claim-time uncovered inputs via idx_messages_owes_work for deadline:<S>:<n> rings, composes delivered text with every held rang_on condition and claim-time deadline evidence, mark-before-write CAS, native delivery forwarding to oc_client.oc_prompt or Claude/Neon I-12 send, and witness-checked outcome commit (passed+seq+carry, refused->waiting/sealed, or not known+notice).,
+#   comment=U4-P3 per-claim pass process: X-13 halt.lock preflight outside SQLite, loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), BEGIN IMMEDIATE CAS claim rechecking all step-3 predicates (I-9 alive/generation on Claude/Neon, stored-fact on OpenCode, X11, first-input gate, Neon one-prompt, X21 when halted, bound X3 hooks) and reading claim-time uncovered inputs via idx_messages_owes_work for deadline:<S>:<n> rings plus single-store seats_fork_reports receipt_ap/human_page_ap for manager_fork covered: rings, composes delivered text with every held rang_on condition and claim-time evidence, mark-before-write CAS, native delivery forwarding to oc_client.oc_prompt or Claude/Neon I-12 send, and witness-checked outcome commit (passed+seq+carry, refused->waiting/sealed, or not known+notice).,
 # ]
 def pass_one(
     store: Store,
@@ -567,6 +632,7 @@ def pass_one(
     rang_on: str | None = None
     gone_detail: str | None = None
     deadline_claim: dict[str, Any] | None = None
+    fork_report: dict[str, str | None] | None = None
     claim_refused_reason: str | None = None
 
     try:
@@ -648,6 +714,7 @@ def pass_one(
             rang_on = r_on
             gone_detail = g_detail
             deadline_claim = _read_deadline_claim_evidence(tx, claimed_row, root_row, claim_ts=ts)
+            fork_report = _read_fork_report_for_ring(tx, claimed_row, root_row)
 
             for _piece, hook in loaded_exts.hooks_for("X3"):
                 hook(
@@ -679,6 +746,7 @@ def pass_one(
         rang_on=rang_on,
         gone_detail=gone_detail,
         deadline_claim=deadline_claim,
+        fork_report=fork_report,
     )
 
     # 3. Mark transaction BEFORE calling any adapter (CAS on own witness).

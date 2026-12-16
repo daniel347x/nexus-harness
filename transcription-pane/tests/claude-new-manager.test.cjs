@@ -311,6 +311,9 @@ test('the launch form closes before the request settles and an OpenCode launch o
   const pending = f.api.launchNewManager();
   await settle();
   assert.equal(f.el('claude-new-manager-form').hidden, true);
+  assert.match(f.el('claude-new-status').textContent, /Close any live primary Manager first/);
+  assert.match(f.el('claude-new-status').textContent, /409 primary_already_seated/);
+  assert.doesNotMatch(f.el('claude-new-status').textContent, /keeps running untouched/);
   assert.equal(f.api.state.claudeTarget.uuid, OLD);
   assert.equal(server.sends.length, 0);
   release();
@@ -319,6 +322,18 @@ test('the launch form closes before the request settles and an OpenCode launch o
   assert.equal(f.box.value, 'unsent dictation');
   assert.equal(server.sends.length, 0);
   assert.match(f.el('claude-new-status').textContent, /Manager-Session-183 launched · session /);
+
+  // ↳ Sub-session launch keeps "<previous> keeps running untouched." because it never takes role:primary.
+  let releaseSub;
+  const heldSub = new Promise(resolve => { releaseSub = resolve; });
+  const sub = setup({managerNames: [['Manager-Session-219']], primarySeatNumber: 219, holdLaunch: heldSub});
+  await sub.f.api.openNewSub();
+  const pendingSub = sub.f.api.launchNewSub();
+  await settle();
+  assert.match(sub.f.el('claude-new-status').textContent, /Manager-Session-182 keeps running untouched\./);
+  releaseSub();
+  await pendingSub;
+  await settle();
 
   const oc = setup();
   oc.f.el('manager-new-runtime').value = 'opencode';
