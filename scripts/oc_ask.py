@@ -481,7 +481,7 @@ def _resolve_target(
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,opc-addressing,opc-mail,
 #   kind=ast,
-#   comment=Send one kind='ask' message through Mail.send with delivery='queue' on every engine after I-3 caller resolution and Room.message_by_key pre-check, or re-attach read-only via --wait-on using 2b Room.message / Room.message_by_key / Room.messages(supersedes=...).,
+#   comment=Send one kind='ask' message through Mail.send with delivery='queue' and wake=None (so F6 X14 schedules role:inbox/role:desk and core defaults other targets to 'now') after I-3 caller resolution and Room.message_by_key pre-check, or re-attach read-only via --wait-on using 2b Room.message / Room.message_by_key / Room.messages(supersedes=...).,
 # ]
 def ask(
     a: argparse.Namespace,
@@ -622,7 +622,7 @@ def ask(
                 to=to,
                 delivery="queue",
                 record=record_ap,
-                wake="now",
+                wake=None,
                 env=env,
             )
         except (StateRefused, vocab.MailError) as err:

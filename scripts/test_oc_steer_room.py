@@ -2109,3 +2109,52 @@ def test_manager_admission_is_the_callable_read_managers_calls(tmp_path: Path) -
         assert len(res_fork_to_pri) == 6 and res_fork_to_pri[0] is True and res_fork_to_pri[4] == "deliver"
     finally:
         store.close()
+
+
+def test_steer_passes_wake_none_so_f6_x14_schedules_inbox_and_desk(tmp_path: Path) -> None:
+    """WO 13 / F11: oc_steer passes wake=None so F6 X14 schedules role:inbox/role:desk on 5m ticks and others get 'now'."""
+    import math
+    import time
+
+    src = Path(oc_steer.__file__).read_text(encoding="utf-8")
+    assert 'wake="now"' not in src
+    assert "wake='now'" not in src
+
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_x14_steer")
+        _seed_session(
+            store, "cc-x14-pri", engine="claude", role="manager", seat="role:primary", seat_number=435, holds_seat=1
+        )
+        _seed_session(store, "ses_x14_worker", role="worker")
+        _seed_program(store, "[ap:PRGS14]")
+        f = _write_text(tmp_path, "x14.md", "Scheduled steer wake check.")
+
+        for key, cli in (
+            ("s-bare", ["--manager", "--writes", "--key", "s-bare", "--file", str(f)]),
+            ("s-inb", ["--manager", "inbox", "--writes", "--key", "s-inb", "--file", str(f)]),
+            ("s-dsk", ["--manager", "desk", "--writes", "--key", "s-dsk", "--file", str(f)]),
+        ):
+            before = time.time()
+            rc = oc_steer.run(oc_steer.build_parser().parse_args(cli), store=store, env=caller_env)
+            after = time.time()
+            assert rc == 0
+            row = Room.over(store).message_by_key(f"steer:ses_x14_steer:{key}")["data"]
+            assert row["wake"].startswith("at:"), row
+            tick = int(row["wake"][3:])
+            assert tick % 300 == 0
+            lo = (int(math.floor(before)) // 300 + 1) * 300
+            hi = (int(math.floor(after)) // 300 + 1) * 300
+            assert lo <= tick <= hi
+
+        for key, cli in (
+            ("s-pri", ["--manager", "primary", "--asks", "--key", "s-pri", "--file", str(f)]),
+            ("s-prg", ["[ap:PRGS14]", "--writes", "--key", "s-prg", "--file", str(f)]),
+            ("s-sid", ["--sid", "ses_x14_worker", "--writes", "--key", "s-sid", "--file", str(f)]),
+        ):
+            rc = oc_steer.run(oc_steer.build_parser().parse_args(cli), store=store, env=caller_env)
+            assert rc == 0
+            row = Room.over(store).message_by_key(f"steer:ses_x14_steer:{key}")["data"]
+            assert row["wake"] == "now", row
+    finally:
+        store.close()

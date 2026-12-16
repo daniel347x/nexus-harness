@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 import pytest
@@ -14,8 +16,7 @@ import oc_ask
 from engine import identity
 from engine.msg.store import Mail
 from engine.room import Room
-from engine.state import StateRefused
-from engine.state import schema as state_schema
+from engine.state import StateRefused, VALID_EXTENSION_INTERFACES, cutover
 from engine.store import Store
 
 
@@ -25,7 +26,14 @@ def _sha256(secret: str) -> str:
 
 def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "u4_4a_ask.sqlite3", create=True)
-    state_schema.ensure(store)
+    exts = identity.load_extension_fillers()
+    required_schemas = {"state"}
+    for iface in VALID_EXTENSION_INTERFACES:
+        for piece, _hook in exts.hooks_for(iface):
+            required_schemas.update(exts.store_modules_for(piece, iface))
+    for schema_name, ensure_fn in cutover.KEPT_SCHEMA_ENSURERS:
+        if schema_name in required_schemas:
+            ensure_fn(store)
     return store
 
 
@@ -569,10 +577,11 @@ def test_answer_refused_when_non_session_sender(
         mail = Mail(store)
 
         # Non-session sender (attested listed job) -> no_reply_address
+        real_cfg = (Path(__file__).resolve().parent.parent / "config" / "field_ownership.toml").read_text(encoding="utf-8")
+        fillers_prefix = real_cfg.split("[[non_session_actors]]", 1)[0].rstrip()
         cfg = tmp_path / "field_ownership.toml"
         cfg.write_text(
-            "extension_fillers = []\n"
-            "message_key_families = []\n\n"
+            f"{fillers_prefix}\n\n"
             "[[non_session_actors]]\n"
             'id = "job:oc-tripwire"\n'
             'kind = "job"\n'
@@ -921,5 +930,47 @@ def test_observe_answer_reports_dropped_or_null_answer_body_honestly(tmp_path: P
         assert rc2 == 4
         assert got2 is None
         assert any("not recorded" in line for line in lines2)
+    finally:
+        store.close()
+
+
+def test_ask_passes_wake_none_so_f6_x14_schedules_inbox_and_desk(tmp_path: Path) -> None:
+    """WO 13 / F11: oc_ask passes wake=None so F6 X14 schedules role:inbox/role:desk on 5m ticks and others get 'now'."""
+    src = Path(oc_ask.__file__).read_text(encoding="utf-8")
+    assert 'wake="now"' not in src
+    assert "wake='now'" not in src
+
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_x14_asker")
+        _seed_session(store, "cc-x14-target", engine="claude")
+        _seed_program(store, "[ap:PRGX14]")
+        qf = _write_q(tmp_path, "qx14.md", "Scheduled wake check.")
+
+        for key, cli in (
+            ("x14-inb", ["--manager", "inbox", "--file", str(qf), "--no-record", "--key", "x14-inb"]),
+            ("x14-dsk", ["--manager", "desk", "--file", str(qf), "--no-record", "--key", "x14-dsk"]),
+        ):
+            before = time.time()
+            rc = oc_ask.ask(oc_ask.build_parser().parse_args(cli), store=store, env=asker_env, out=lambda _s: None)
+            after = time.time()
+            assert rc == 0
+            row = Room.over(store).message_by_key(f"ask:ses_x14_asker:{key}")["data"]
+            assert row["wake"].startswith("at:"), row
+            tick = int(row["wake"][3:])
+            assert tick % 300 == 0
+            lo = (int(math.floor(before)) // 300 + 1) * 300
+            hi = (int(math.floor(after)) // 300 + 1) * 300
+            assert lo <= tick <= hi
+
+        for key, cli in (
+            ("x14-pri", ["--manager", "primary", "--file", str(qf), "--no-record", "--key", "x14-pri"]),
+            ("x14-prg", ["[ap:PRGX14]", "--file", str(qf), "--no-record", "--key", "x14-prg"]),
+            ("x14-sid", ["cc-x14-target", "--file", str(qf), "--no-record", "--key", "x14-sid"]),
+        ):
+            rc = oc_ask.ask(oc_ask.build_parser().parse_args(cli), store=store, env=asker_env, out=lambda _s: None)
+            assert rc == 0
+            row = Room.over(store).message_by_key(f"ask:ses_x14_asker:{key}")["data"]
+            assert row["wake"] == "now", row
     finally:
         store.close()
