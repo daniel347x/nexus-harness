@@ -128,7 +128,7 @@ class Lanes(unittest.TestCase):
         self.assertEqual(lane_display_name("unattributed", roles={}), "Unattributed")
 
     def test_the_standing_role_reader_reads_a_role_table_of_held_roles_only(self):
-        from usage_db_sources import standing_roles, standing_seat_role
+        from usage_db_sources import STANDING_ROLES_PATH, standing_roles, standing_seat_role
 
         # Real config/standing_roles.toml declares [role.*] and resolves default lane_display_name without error.
         shipped = standing_roles()
@@ -142,14 +142,9 @@ class Lanes(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         path = Path(tmp.name) / "standing_roles.toml"
-        path.write_text(
-            "[role.inbox]\ntitle = 'Inbox'\n"
-            "[role.allocator]\ntitle = 'Allocator'\n"
-            "[role.primary]\nadopt = 'manager-sessions'\n"
-            "[role.watch]\nelect = 'mgr-watch'\n",
-            encoding="utf-8",
-        )
-        self.assertEqual(sorted(standing_roles(path=path)), ["allocator", "inbox"])
+        # The owner's current schema requires all four roles and their complete launch metadata.
+        path.write_text(STANDING_ROLES_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+        self.assertEqual(sorted(standing_roles(path=path)), ["allocator", "desk", "inbox"])
         self.assertEqual(standing_seat_role("inbox"), "inbox agent")
         self.assertEqual(standing_seat_role("allocator"), "allocator")
 
@@ -249,6 +244,7 @@ def test_real_room_standing_seats_file_spend_under_their_declared_lanes(tmp_path
     from engine.state import start_write_modules
     from engine.state import schema as state_schema, sessions as state_sessions
     from engine.store import Store
+    from engine.supervision import schema as supervision_schema
     import oc_view_usage
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "transcription-pane"))
@@ -256,6 +252,7 @@ def test_real_room_standing_seats_file_spend_under_their_declared_lanes(tmp_path
 
     with Store.memory() as private:
         state_schema.ensure(private)
+        supervision_schema.ensure(private)
         room = EngineRoom.over(private)
         db = connect(tmp_path / "usage.sqlite")
         try:
@@ -266,7 +263,7 @@ def test_real_room_standing_seats_file_spend_under_their_declared_lanes(tmp_path
                         "id": sid, "engine": "opencode", "program": None, "program_kind": "freestanding",
                         "seat": f"role:{name}", "role": "standing", "close_on_done": 0,
                         "excluded_families": [], "label": f"Unrelated label {number}",
-                    }, now=START + 5)
+                    }, attested_peer="job:oc-standing-recover", now=START + 5)
                 born = room.session(sid, live=False)
                 assert born["ok"] is True
                 assert born["data"]["program"] is None
