@@ -1738,6 +1738,11 @@ three timers (`--print`
 shows the units and the commands); `sudo systemctl start oc-engine` starts the keeper. At boot its first recovery waits until OpenCode, the Claude host and a Workflowy tab
 answer. The sentinel tripwire's halt freezes it. `oc.sh standing ensure [--dry-run]` is one recovery pass, the keeper's own look and by hand;
 `scripts/start_after_reboot.sh` still runs it after waiting briefly for those three, harmlessly beside the keeper.
+The unit's `ProtectSystem=full` gives the keeper its own copy of the mounts, taken when it starts. Its Workflowy
+client reads the daemon's `broker_token` under `/mnt/c` (`oc_view._token_candidates`). So when `/mnt/c` drops with
+`Input/output error` and is remounted by hand, the remount does not reach a running keeper: its meta and mirror steps
+keep raising `no Workflowy MCP bearer token found` until `oc.sh engine restart` (2026-12-15). A unit run by a timer
+gets a fresh copy of the mounts each time it starts.
 
 **The engine check** (`oc.sh engine check`, `scripts/oc_engine.py`; the system timer `oc-engine-check.timer`, every
 minute) watches the keeper from outside it. When the keeper has not been seen passing for five minutes (the heartbeat's
