@@ -5,8 +5,8 @@ daemon, the processes and sessions), so "is it the machine?" is a lookup, not an
 no alarms, no actions, never a session list through the Claude host.
 
 - **Writer:** the system timer `oc-vitals.timer` at :30 past every minute runs `oc.sh vitals --sample`
-  (`oc-vitals.service`, a oneshot from published `origin/main`). Install: `oc.sh vitals --install` (as the user; it
-  calls `sudo -n`; safe to rerun); `--status` (exit 1 unless installed, enabled and a record under 3 minutes old);
+  (`oc-vitals.service`, a oneshot from published `origin/main`). Install: `oc.sh vitals --install` (as the user; validates
+  `oc-vitals.timer` against `config/field_ownership.toml` via `oc_tripwire.check_timer_registry_for_enable`, calls `sudo -n`, safe to rerun); `--status` (exit 1 unless installed, enabled and a record under 3 minutes old);
   `--uninstall` (the log stays).
 - **Log:** `~/.local/state/opencode-companion/vitals/YYYY-MM-DD.jsonl`, one file per UTC day; the first sample of a
   day gzips every closed day (`.jsonl.gz`) and deletes days older than 120. About 2.4 KB a record (3.4 MB a day

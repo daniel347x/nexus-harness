@@ -1,6 +1,6 @@
 # Delete guard
 
-> Destination 2 draft against locked Unit 3, Unit 8 and F5/F8 contracts at `d2/part2 @ 51fe65433`; pending 10d source-edge reconciliation and C7 activation.
+> Destination 2 guide reconciled against joined `O11` (`scripts/oc_delete_guard.py`), Unit 3, Unit 8 and F5/F8 at `d2/part2 @ c0d11e6e1` (active `H7` retained-seam line marked for the final changed-dependency check).
 
 An agent shell delete is checked before execution. `scripts/claude_headless/delete_guard.py` and `delete_guard_shell.py` own the static shell/path policy; `scripts/oc_delete_guard.py` is the bridge; `scripts/backup/decisions.py` owns approved decisions. The guard stays fail-closed. Its review route is the Desk, not a separate reviewer process.
 
@@ -24,7 +24,7 @@ N-3, `operations.delete_guard_mode`, is the live mode fact in `engine.sqlite3`. 
 
 ```text
 oc.sh delete_guard mode
-oc.sh delete_guard mode enforce|shadow|off
+oc.sh delete_guard mode enforce|shadow|off [--expected-version N]
 oc.sh delete_guard status
 oc.sh delete_guard check --cwd DIR -- COMMAND
 oc.sh delete_guard check --with-decisions -- COMMAND

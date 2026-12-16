@@ -1,6 +1,6 @@
 # The Conductor's return loop
 
-> Destination 2 guide reconciled against joined `oc.sh ring` (`e55334dcf`), `oc.sh step` (`727400dbd`), Desk `8a`, and Dan's `[ap:U2PV19]` cut at `d2/part2 @ 271adb461`; `M2`/`M3`, `O1` and `O5` client edges remain pending 10d source-edge reconciliation and C7 activation.
+> Destination 2 guide reconciled against joined `oc.sh ring` (`e55334dcf`), `oc.sh step` (`727400dbd`), Desk `8a`, `O1` (`oc_standing.py`), `O5` (`oc_relay.py`), Dan's `[ap:U2PV19]` cut, and Dan's `[ap:CDRNX9]` Cut 7 at `d2/part2 @ c0d11e6e1` (active Unit 4 Chain 1 seam on `oc_ask.py`, `oc_steer.py`, `oc_ring.py`, `oc_engine.py` remains marked for the final changed-dependency check).
 
 Under Destination 2, one engine store (`engine.sqlite3`), one read path (`Room` / `oc.sh room`), one Mail queue and one engine loop carry every job dispatch, completion ring and Conductor wake. There is no Switchboard, no automatic commitment table, no `oc_step` baton journal, and no caller-owned waiting shell.
 
@@ -60,8 +60,10 @@ Dan's `[ap:U2PV19]` ruling kept the `fork_return` lane while removing automatic 
 
 Routine program replies and bare `--manager` messages arrive at `role:inbox` and relay to `role:desk` on the clock-aligned five-minute schedule (`X14`, `period_s = 300`). `role:desk` dispatches fresh `desk-run` sessions via `oc.sh desk run --from-messages M-a …` (`U2-P5` + `X8`), and asks are answered through `oc.sh room answer M-‹n› --file F` (see [memory.md](memory.md)).
 
-## Pending 10d client edges
+## Reconciled operational clients (`O1`, `O5`, and `steer`)
 
-The exact operator flags for the still-joining operational clients — `M2`/`M3` (`oc.sh steer` quiet notes `--note`/`--note-id` and loop delivery details), `O1` standing-seat recovery (`oc.sh standing`), and `O5` relay-series step/check clients ([relay.md](relay.md)) — are reconciled against the final merged `d2/part2` tip in Unit 10 checkpoint `10d`.
+- **Non-interrupting steers (`oc.sh steer`):** Dan cut `steer` quiet-note flags under `[ap:CDRNX9]` (Cut 7); non-interrupting delivery uses kept `oc.sh steer … --asks --queue` (`--queue` sets `delivery='queue'` on every engine; `--asks` defaults to `delivery='queue'`). Active Unit 4 Chain 1 cleanup on `oc_ask.py`, `oc_steer.py`, `oc_ring.py` and `oc_engine.py` stays marked for the final changed-dependency check.
+- **Standing seats (`O1`, `scripts/oc_standing.py`):** `oc.sh standing holder|hand-over|recover|stop|wait-on|check-in` owns standing-role tenures, `oc-standing-recover.{service,timer}` recovers eligible dead recoverable roles, and `oc-check-in.{service,timer}` runs `oc.sh standing check-in` for `role:inbox`.
+- **Relay series (`O5`, `scripts/oc_relay.py`):** `oc.sh relay start|step|status` drives format-3 series through `RelayStore` and `Room.dev_roots` with explicit Conductor-owned `oc.sh relay step` acts and single-ring stage arming (zero daemon or polling loop; see [relay.md](relay.md)).
 
 For the veto, Tower, refusal and remediation doctrine, read its live owners: [ap:QBVKQP], [ap:3OYGGK], [ap:6EKDRI] §4.0 and [ap:3XGMY1] §6.

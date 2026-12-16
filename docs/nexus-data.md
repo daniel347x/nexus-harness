@@ -1,6 +1,6 @@
 # nexus-data: Workflowy and artifacts in Git
 
-> Destination 2 draft against locked Unit 9 U9-P4 and Unit 7 contracts at `d2/part2 @ 51fe65433`; pending 10d source-edge reconciliation and C7 activation.
+> Destination 2 guide reconciled against joined Unit 9 U9-P4, Unit 7, and `J2` (`d10e19196` X-12 timer registry gate) at `d2/part2 @ c0d11e6e1`.
 
 `oc.sh export` keeps a readable Git copy of current programs, explicitly opted-in Docks and their artifacts. Git is for reading and going back in time; the Manager Library's verified JSON archives are the Workflowy restore copy. Managed state is read through Room, not reconstructed from exported Markdown.
 
@@ -71,7 +71,7 @@ oc.sh export timer --install|--on|--off|--status
 
 The exporter commits exact changed paths, one unit per commit; unchanged content creates no commit. `job:oc-export` reports its own work or failure with an act-2 notice. Every pass records `last_run_at`, `last_ok_at`, `outcome` and `error` in `status.json`; a failed status write is a loud failure, not a successful run with stale status. An unreadable status file is reported as `status_unreadable`.
 
-Scheduled runs use non-blocking run admission and skip when another owns it. Explicit checkpoints and foreground writers take the OS lock directly; there is no lock-wait deadline or sleep retry. Watched units use only their declared systemd run deadline and stop report.
+Scheduled runs use non-blocking run admission and skip when another owns it. `oc.sh export timer --install` validates `oc-export.timer` against `config/field_ownership.toml` via `oc_tripwire.check_timer_registry_for_enable`. Explicit checkpoints and foreground writers take the OS lock directly; there is no lock-wait deadline or sleep retry. Watched units use only their declared systemd run deadline and stop report.
 
 ## Before archived material leaves Workflowy
 

@@ -94,10 +94,10 @@ writes: … (from Sentinel tripwire, not Dan)`, straight to the current primary,
   The meter uses whole points, rounded up, and resets at the billing period end; above 100% it reads 100 used / 0 left
   with an exhaustion note. At 100% Grok refuses (overage off); no overage balance is shown. The reader uses the saved
   xAI subscription OAuth, not the metered API key. When that key is active, the sole subscription is still readable and
-  marked inactive. Expired or rejected tokens show an auth-needed or stale reading while the meter wake makes one tiny
-  Grok call through OpenCode, which renews its own OAuth (`oc.sh usage --wake grok` by hand); the reader itself never
-  refreshes, rotates or activates a credential. This replaces the scratch
-  `grok-sub/grok_check.py billing` reader.
+  marked inactive. Expired or rejected tokens show an auth-needed or stale reading; explicit renewal uses
+  `oc.sh usage --provider grok --renew` (`oc_usage_grok.refresh`, dispatching one rowed OpenCode Grok turn and reading
+  the live meter at that act). Ordinary reads and timers never refresh, rotate or activate a credential. This replaces
+  the scratch `grok-sub/grok_check.py billing` reader.
 - **OpenRouter prepaid credit:** the plain output shows the lifetime balance remaining of total credit and current-key
   usage, or use `oc.sh usage --provider openrouter`. The balance is `total_credits - total_usage`, never resets, and
   warns below the registry's `warn_below_usd` (default $50); a configured key limit is separate. A `/credits` 403 leaves
@@ -421,15 +421,14 @@ conversation (`--manager`), labelled with its true sender.
   ruling relayed), `--adds-file F` (`-` = stdin when `--file` is a file) appends the Manager's own reading below his
   words under `Manager-Session-‹yours› adds (its reading, not Dan's):`. `--asks` (alias `--writes`) sends a non-ruling
   message labelled as the sender's (`Manager-Session-‹yours› writes:`, `Conductor -NNN of [ap:P] writes:`,
-  `worker on [ap:S] writes:`). `--note` with `--note-id ID` records a quiet note in `📁 Working notes` and queues it
-  for the Conductor's next real wake without sending now (a retry with the same `--note-id` reuses the record and line;
-  Dan's words, rulings, and relayed questions still go at once). Fixed script identities: `--allocator` (`Seat allocator`,
-  never `--rules`), `--tripwire` (`Sentinel tripwire`, `--manager --asks` to the current primary only, up to 8,000
-  chars), and `--desk NNN` (`Desk-NNN`, `--rules` only with `--under DESK_PERMISSION` to a program, `--asks` to a
-  program or `--manager primary` up to 64,000 chars for whole stamped rulings; never Dan's). `--session NNN[-x]` sets a
-  Manager's stamp (else `scripts/.oc_config.json → manager_session`, else prompt; `--remember` writes it to
-  `scripts/.oc_config.json`; a session known not to be a Manager is labelled as itself and its `--session` is ignored
-  for a program or refused for a Manager).
+  `worker on [ap:S] writes:`). For non-interrupting delivery, use `--asks --queue` (`--queue` sets `delivery='queue'`
+  on every engine; `--asks` defaults to `delivery='queue'`; Dan cut `steer` quiet-note flags under `[ap:CDRNX9]`). Fixed
+  script identities: `--allocator` (`Seat allocator`, never `--rules`), `--tripwire` (`Sentinel tripwire`,
+  `--manager --asks` to the current primary only, up to 8,000 chars), and `--desk NNN` (`Desk-NNN`, `--rules` only with
+  `--under DESK_PERMISSION` to a program, `--asks` to a program or `--manager primary` up to 64,000 chars for whole
+  stamped rulings; never Dan's). Caller identity and Manager stamps come solely from I-3 session attestation and Room
+  (retired at C7: `--session`/`--remember` stamp persistence in `scripts/.oc_config.json`; remaining Unit 4 Chain 1
+  cleanup on `oc_steer.py` pending-flag stubs waits for the final changed-dependency check).
 - **Recording & worker steers:** `--record` captures the steer as `📨 Steer · …` (`#prog-steer--expand`) in the
   program's `📁 Working notes` else root (worker steer: under `--socket`, else ConductorState `in_flight`, else root;
   Manager steer: in the target session's Dock; non-Manager to Manager: always recorded — worker, lead seat or helper
@@ -451,7 +450,7 @@ conversation (`--manager`), labelled with its true sender.
 
 ## The boom
 
-> Deferred to `10d`: `O3` / Unit 8–9 boom operational client flags reconcile after final `d2/part2` merge; retained here untouched so unbuilt changes are not described as built.
+> Reconciled against joined `O3` (`scripts/oc_boom.py`, `config/boom.json`, `scripts/engine/prog/boom.py` schema `prog.boom` v3, `oc-boom.{service,timer}` with D-782 `TimeoutStartSec=21540` / `TimeoutStopSec=21540`) and Dan's `[ap:CDRNX9]` Cut 1 at `d2/part2 @ c0d11e6e1`; `oc_view.py` retains a Unit 9 Cut-1 answer-checker CLI flag cleanup seam for the final changed-dependency check.
 
 For burn rather than status, `oc.sh view --usage --since 6h` reads the SQLite ledger in seconds without a model
 or agent. It splits provider spend by named program and Manager lane, gives the window and ledger freshness,
@@ -469,10 +468,9 @@ each program's kind, first and last activity in Eastern time, and total agents a
 parked seat bases, using History's count when larger, and marked `≥` when a source was unreadable).
 Manager jobs show their kind and observed activity range too; JSON keeps `agentCount`, `updatedAt` and `firstAt`,
 and adds `programKind`, `lastAt` (milliseconds), `firstAtEt` and `lastAtEt` (Eastern time strings).
-An idle OpenCode session with its own running shell is `bg-wait`, like Claude background waits: it counts as
-live in NOW, `--running` and their JSON/detail views, not as idle or stuck after the ten-minute quiet grace.
-One bounded shell-registry read covers only loaded directories, never booting evicted folders; unreadable
-coverage is a note and UNKNOWN, not evidence of idle or live. Card verdicts and the quiet-grace rule are unchanged. `--records`
+Live session states come strictly from `Room`'s recorded `shows` field (`starting`, `busy`, `recovering`, `waiting`,
+`idle`, `attention`, `gone`, `unknown`), never from a shell-registry scan or a ten-minute quiet-grace timer; an
+unreadable source is reported as `unknown` with a note, never as idle or live. `--records`
 adds each listed program's cache-only records line. `-v` expands every running or needs-you program (or each
 `oc.sh view "[ap:PROG]" -v`, whatever its age) into the card's Purpose | Progress | Result | Owed, the records pointers,
 the current Conductor's newest five assistant messages (and every one of its newest round) and latest tool call,
@@ -494,19 +492,12 @@ stay distinct (code: implemented, tested, reviewed, accepted, activated; a docum
 reviewed, approved, sent). `--no-summary` leaves the account out: none is shown or built and no
 model or agent runs, a question or tool mode included (every other account option yields to it), while
 `-v` still shows the rest of each block at once; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` selects the standing account's sealed
-writer (default `claude-opus-5-5:high`, an unsuffixed model retains medium; refused beside a question).
-During a Claude crunch, `sealed_models` in `config/claude-crunch.json` can choose
-other writers: the first crunch chose ordinary `openai/gpt-6.1-sol` for the standing writer and selector at xhigh and
-the ask checker at high. That crunch ended and its file was retired on 2026-12-13 (`8cd82b088`), so the Claude
-choices and print route apply. Explicit flags and their environment overrides still
-win. `sealed_opencode: true` enables only OpenCode's public
-`experimental.generate.text` stopgap: one stateless combined prompt, explicit
-model and effort, no tools, MCP or session history. Its reply has no usage,
-resolved-model echo or native receipt id; records identify the requested route,
-not a captured account. A client timeout or closed page does not prove server
-cancellation. No automatic retry or Claude fallback is added by the harness.
-Setting `sealed_opencode` to `false`, or removing those settings, restores the
-existing Claude choices and print route.
+writer (default `claude-opus-5-5:high`, an unsuffixed model retains medium; refused beside a question). Explicit flags
+and their environment overrides win over defaults. During Claude-less days, an enabled `crunch_overlay:boom` ladder in
+`engine.sqlite3` (`oc.sh room allocator ladders --scope crunch_overlay:boom`) replaces the boom gatherer/answerer
+ladders without any crunch JSON file. `sealed_opencode` (OpenCode's public `experimental.generate.text` stopgap: one
+stateless combined prompt, explicit model and effort, no tools, MCP or session history, no automatic retry or Claude
+fallback) stays opt-in only.
 
 `--research-agent AGENT` or `OC_VIEW_RESEARCH_AGENT` selects the gatherer for standing-account builds over the
 budget and for every question (the `boom_gatherers` ladder, initially Grok 4.7 xhigh, then GLM 5.4 max;
@@ -723,7 +714,7 @@ invented reports/waves. **Every consolidator's FINAL is guaranteed:** each `⚖�
 else its own gate record's `artifact: Consolidation`) is a whole `consolidation` record in history order beside its
 scope's legs and decisions, never dropped by the soft target and counted in the one measured total that routes the
 build; so is each open scope's current PREFIX (the newest at a scope with no FINAL; a superseded PREFIX is left out,
-with its reason) and a quick program's `quick_state.history_summary`. An unfilled `⚖️ DISPATCHED · CONSOLIDATION`
+with its reason) and a quick program's recorded history summary. An unfilled `⚖️ DISPATCHED · CONSOLIDATION`
 socket is only its prompt. **Every leg Result is guaranteed:** on a full program each `prog-result` worker socket's
 Result section (from its first `Result`/`PARTIAL` heading) is a whole `leg` record in history order beside its
 Conductor's reports, never dropped by the soft target and counted in the one measured total that routes the build;
@@ -740,33 +731,27 @@ fresh-socket stdlib HTTP client for complete large replies, avoiding the SDK cli
 sockets after gatherer/writer waits. References absent from the program inventory use whole shallow cached notes
 first, retaining archive provenance and the supported whole-note fallback. **The packet renders the program's own
 material only** (Dan, 2026-11-16): reference expansion follows explicit ownership alone (the seed's records, the
-registry's Briefs and reports, the quick job, the `quick_state`/`conductor_state` pointers of its own notes), even
+registry's Briefs and reports, the quick job, and the program's own state/record pointers), even
 outside discovery; a link a note merely names is never read. Both modes read the program's earlier-record Docks.
 Every block's heading starts with its id, `### B0001 · ‹class› · ‹handle› · ‹title› …` (the changes file's are
 `C0001` …).
 
-Scripts own shared `~/.local/state/opencode-companion/view-summaries/v2/<program UUID>/`: one self-contained
-`gathering.md`/`gathering.json`, `program.json`, `threads.json` (follow-up decisions), small
-`accounts/<full SHA-256 key>/entry.json` and `runs/<run id>/run.json` receipts. The key serializes
-`[canonical program UUID, effective question or null]` as fixed compact UTF-8 JSON; a question's key adds, in
-order, the attached earlier questions' keys (a follow-up; `{"all": …}` when the gatherer picks) and the `"tools"`
-marker. The gathering is always the latest
-**deterministic packet**, whichever route wrote the account; a gatherer's selection belongs to its account entry
-(`manifest`, `build`). Each entry's `build`
-records the route, kind (full or delta), the request (`summary` or `tools`), the direct estimate, the changes
-estimate, the final prompt estimate, the writer's actual input tokens, the base (a question's full build that replaced
-its delta names the old answer it attached, `"attached": "related"`; a question's delta adds `delta`: its changes and
-files) and any ceiling trimming; `deltaCount` and `lastFullAt` sit beside it. Atomic
-local publication/flock claims coalesce work; owner loss resumes the same run and reconciles known effects. Large
-run files live under `__repos/oc-scratch/opencode-companion/boom-research/<run id>/`, not per account.
-Successful publication removes transient scratch. One six-hour-throttled global sweep covers **all** owned
-program caches and run scratch after seven idle days, including abandoned programs: the packet, `threads.json`
-and finished runs by the program's last use, each account by its own (a question's entry unused for a week is gone,
-so the selector sees only that week's questions; the older ones reach the gatherer from the history). It never
-removes the history (`questions/`): it first writes the record of every stored question lacking one, and keeps an
-entry whose record could not be written. It protects the standing fallback (or newest usable other if none),
-active owners and waits. The boom's seat sockets (the gatherer's and the answering agent's, with their 💬 Q&As),
-`🧾 Answer` nodes, older answer APs, marker APs and native History are not cache garbage.
+**Destination 2 Boom authority (`O3`, `scripts/engine/prog/boom.py`, `scripts/oc_boom.py`, `config/boom.json`):**
+Boom's managed metadata lives in `engine.sqlite3` (`prog_boom_*` tables, schema `prog.boom` v3): every transition is
+one `Store.write("prog")` transaction enforcing single-owner execution under I-9 process witnesses, `(started_at,
+run_id)` CAS publication/failure fencing, and a post-COMMIT 0-byte `boom.wake` doorbell on every transition into a
+terminal state (`ready`, `failed`, `cancelled`). Heavy content blobs stay on disk under
+`~/.local/state/opencode-companion/view-summaries/v2/<program UUID>/` (`gathering.md`, `accounts/`, `questions/`) and
+`__repos/oc-scratch/opencode-companion/boom-research/<run id>/`, referenced by path and SHA-256. The system timer
+`oc-boom.timer` / `oc-boom.service` (`TimeoutStartSec=21540` and `TimeoutStopSec=21540` per Desk D-782 / Dan
+`[ap:ERSQ0A]`) runs **`oc.sh boom step [--config config/boom.json] [--root PATH] [--scratch PATH] [--json]`**, driving
+one synchronous pass (`Boom.drive_step`: I-9 dead-owner reconciliation, non-detached awaited `oc.sh view_run --run`
+worker children, detail retention configured solely by `config/boom.json`'s `boom_detail_retention_s: 86400` with no
+code default, I-9 waiter/blob retention, and inline reclaim); **`oc.sh boom reclaim [--limit 32] [--root PATH]
+[--scratch PATH] [--json]`** fsyncs permanent question records first and reclaims confined idle blobs directly.
+The cache key serializes `[canonical program UUID, effective question or null]` as compact UTF-8 JSON (a question's key
+adds the attached earlier questions' keys in order and `"tools"`). Seven-day idle sweep never deletes permanent question
+history (`questions/`), seat sockets, `🧾 Answer` nodes, or native History.
 
 **Every boom seat's lifecycle.** Seats come from Dan's editable seat ladders page [ap:UM3CSW]:
 `boom_gatherers` (`grok47sub-xhigh`, then `glm54sub-max`, the DeepSeek pools, and `neon-xhigh` as last resort;
@@ -844,7 +829,7 @@ after the one named program. Each refusal is one line: *a question goes to one p
 -v shows every program's standing account*; `--tools` with no question, *--tools answers a question: the standing
 account needs no tools*; a handle after the flag is an invalid size, never swallowed; `--summary-model` beside a
 question, *--summary-model names the standing account's writer, which a question never calls: the combiner has
---combiner-model*; `--answer-agent`, `--helper-agent`, `--combiner-model` or `--check-model` with no question,
+--combiner-model*; `--answer-agent`, `--helper-agent` or `--combiner-model` with no question,
 *… belongs to a question (tool mode)*; `--no-summary` wins. SIZE is `small` 60K, `medium` 150K, `large` 250K (the default) or a token count from
 30K to 300K (`180K`, `180000`): the direct budget D, the selection aim 0.8·D, and the ceiling C = 1.5·D on the
 answering agent's first message. It is a cost knob, never part of the key: a stored answer is shown whatever size
@@ -876,7 +861,7 @@ under `## Gathered for this question`, the newest Conductor messages, the thread
 anything, read-only, and writes only its `answer.md` and optional `unchecked.md`; it never steers, starts helpers or
 a summary build. The answer file, not chat, is what Dan receives. The presence of `unchecked.md` marks it partial
 and its contents are shown verbatim; chat markers and answer length decide nothing. Both agents are told to ask the program's agents (the Conductor first;
-`oc.sh ask … --max 540 --when-idle 300 --check-answer`), a running one through its Conductor (a chained ask), each
+`oc.sh ask … --max 540` — active Unit 4 Chain 1 seam on `oc_ask.py`), a running one through its Conductor (a chained ask), each
 answer labelled as that agent's word. Their sockets, `🔬 Boom research · …` and `🧰 Boom answer · …`, go in the
 caller's receipt Dock, each with its brief and its asks' 💬 Q&As; inside the program only a chained ask writes, the
 Conductor's own 💬 Q&A under the asked worker's socket.
@@ -923,19 +908,17 @@ model takes `xhigh`; under both, an enabled `crunch_overlay:boom` ladder in `eng
 the boom):
 `--answer-agent` ·
 `OC_VIEW_ANSWER_AGENT`, `--research-agent` · `OC_VIEW_RESEARCH_AGENT`, `--helper-agent` · `OC_VIEW_HELPER_AGENT`
-(the gatherer's helpers, `quick-ds41go-flash`; `quick-haiku55-high` under the no-Chinese rule), `--combiner-model` ·
-`OC_VIEW_COMBINER_MODEL`, `--check-model` · `OC_VIEW_CHECK_MODEL` (the answer checker the agents' ask lines name,
-`claude-haiku-5-5:xhigh`). Gatherer fallbacks use the shared lifecycle and named ladder, not a refusal word list.
+(the gatherer's helpers, `quick-ds41go-flash`; `quick-haiku55-high` under the no-Chinese rule), and `--combiner-model` ·
+`OC_VIEW_COMBINER_MODEL` (Dan cut the separate answer-checker flags under `[ap:CDRNX9]`). Gatherer fallbacks use the shared lifecycle and named ladder, not a refusal word list.
 The Max quota is checked before gathering only for a fresh Claude
 answering rung; a claimed seat is collected without another admission check. A failed start, including a full
 seat cap, follows the same one-fallback table; there is no separate cap retry loop. A boom seat (launcher `oc_view.answer` or
 `oc_view.research`) is refused any summary build, because a build from inside one would recurse; it looks at a
 program only with `-v --no-summary`.
 
-Publication is local. **JSON creates no Workflowy AP** and exposes null `update.result`/`update.doorbell`; poll
-the same view. Text callers without `--wait` may get a marker-only AP and the existing `seat wait --socket`
-descriptor; the owner completes the marker at either terminal outcome, and marker failure is only a warning. A
-caller closing does not cancel work.
+Publication is local through `engine.sqlite3` (`prog_boom_*`) and `boom.wake`. **Neither JSON nor text creates a
+Workflowy marker AP:** callers wait with `oc.sh view --wait-on RUN --wait …` (observing `Room.boom_run` and
+`boom.wake`). A caller closing does not cancel work.
 
 `oc.sh view --json` projects that same NOW snapshot as one UTF-8 JSON object on stdout, with no modal,
 progress or wake footer; the compact list makes no model call. `oc.sh view --json -v "[ap:PROG]"` returns
@@ -1041,10 +1024,10 @@ default: only the Navigator's human accounts, falling back to every human accoun
 `tags`: the `--tags` family slice, default `prog`, and giving `--tags` implies `--modal tags`; all but `all` are
 chronological created-ascending); `--tab` names the target Workflowy tab (default `BOOM`); `--no-modal` skips the modal
 push; `--show-tools` includes one-line tool-call markers in session tails.
-**Both backends:** Claude Code sessions (`cc-…`, on the headless host) appear wherever OpenCode sessions do. The host's
-records supply title, ownership links (program, socket, dispatching conductor) and live status (`busy`, `bg-wait` =
-only background tasks, `starting`, `recovering`, `unknown`, with the host's reasons); each session's native Claude Code
-transcript supplies its messages (`scripts/oc_claude_view.py`), now including words delivered mid-turn.
+**All three backends:** Claude Code (`cc-…`), OpenCode (`ses_…`) and Antigravity/Neon (`agy-…`) sessions appear wherever
+`oc.sh view` lists sessions. `Room` supplies title, ownership links (program, socket, parent) and recorded `shows`
+status (`busy`, `waiting`, `starting`, `recovering`, `idle`, `attention`, `gone`, `unknown`, with host/engine reasons);
+each session's native transcript decoder (`claude_records`, `opencode_records`, `agy_records`) supplies its messages.
 `oc.sh peek --sid cc-…` and `oc.sh search` read the same copies in the same order: live first, then History's
 reduced copy, with `--original` preferring the verified full original over History; every block and summary names
 the copy read, and `--sid` also takes History's `claude:cc-…` / `opencode:ses_…` keys. An unreachable host is said
@@ -1288,457 +1271,62 @@ concern at 95% (about 473,388), separately from the reported 1,048,576 native wi
 
 ## Watch coverage and the primary's check-in
 
-> Deferred to `10d`: `O1` / `M2`–`M3` standing watch and check-in operational client flags reconcile after final `d2/part2` merge.
+> Reconciled against joined `O1` (`scripts/oc_standing.py`, `oc-check-in.{service,timer}`), `O2` (`scripts/oc_managers.py`), and `I-10` (`scripts/oc_ring.py`) at `d2/part2 @ c0d11e6e1` (active Unit 4 Chain 1 seam on `oc_ring.py`).
 
-`oc.sh managers` keeps **page election** separate from **coverage**. The newest open `#mgr-watch` page is
-selected; with none open, the inbox's holder is the watch (`Watch: the inbox agent Inbox-NNN, as no sub-session carries
-#mgr-watch`). The watch is a **role** of the standing seats (`config/standing_roles.toml`, spec [ap:D0GOY0] §11.3,
-§13, §16): its `check-in` is a duty the engine's keeper wakes on whoever holds the role when it is due, and **no one
-arms a watch timer**. Its `Watch:` / JSON `watch` projection is Seats' one reading of that role: `covering`,
-`overdue`, `stopped` or `unknown`, plus `covering`, `owner`, `revision`, `acknowledged_by`, `last_check_at`,
-`next_wake_at`. Only **covering** transfers the primary's recurring check-in and self-started quota loop: the watch
-covers while its check-in is not late (done within 10 minutes of being due) and the keeper runs.
+Destination 2 retires the separate `#mgr-watch` role, background timer shells, coverage notices, and the legacy watch queue. Check-ins and timed wakes run on two first-class mechanisms:
 
-- `oc.sh session sub --watch`, run by the sub-session's own conversation, opens the watch's tenure on it
-  (`Manager-Session-NNN-x`, its page); `session close NNN-x` ends it, and the inbox holds the watch again. `oc.sh
-  managers` reconciles the same election from its reading (a page tagged by hand), as it adopts the primary.
-- **The check-in:** the keeper delivers `Check-in due: run the check, then oc.sh standing done watch check-in, then dispose the watch queue: oc.sh standing items watch.` to the
-  watch's holder at the due time; the holder runs its sweep and ends it with **`oc.sh standing done watch check-in`**
-  (`--next 10m` for an earlier one; at most 2 h), which sets the next due time. A holder that has not reported is
-  reminded once 10 minutes after its wake, then once a period. If the role changes hands between the wake and `done`,
-  the new holder is woken; the retired one's `done` is refused (`You are retired: …`, exit 6).
-- A primary keeps its own check-in only while programs need it and **no watch covers**:
-  `oc.sh timer 45m --check-in --label "program check-in"` in its own background shell prints the current coverage
-  instruction when it rings. Plain `oc.sh timer 45m --label "…"` keeps its one-shot sleep/print behavior exactly. The
-  old watch, inbox, progress, stand-down and coverage-ack timer modes are gone.
-- **Coverage notices:** when the watch's coverage changes (covering ↔ not), the keeper sends the **current primary**,
-  never the inbox, one `WATCH COVERAGE NOTICE` at once under a new revision; a handover that keeps it covering sends
-  nothing, and an unacknowledged notice also reaches a new primary. On a notice, re-read `oc.sh managers --json`.
-  While covering, stop **only your own** check-in and self-started quota tasks (Claude Code: `TaskStop` on your own
-  task; OpenCode: your own background shell); let an active sweep finish. On fallback, check programs and every
-  subscription's quota (`oc.sh usage`) **at once**, then restore your own cadence under [ap:XLM018]. Never revive
-  `quota50.py`. Keep Dan's separately requested reminders and any deliberately requested faster stall loop.
-- After acting, the current primary runs **`oc.sh standing ack REV`** with the revision the notice names; a stale
-  revision does nothing and says to re-read.
+- **Scheduled hourly check-in (`oc-check-in.timer` / `oc-check-in.service`, `job:oc-check-in`):** runs **`oc.sh standing check-in [--json]`** (`scripts/oc_standing.py`), sending one keyed scheduled check-in notice directly to `role:inbox` via `Mail.send`. No agent arms a background sleep loop for check-ins.
+- **Explicit timed wakes (`oc.sh ring --at`):** when a Manager or other session needs a one-shot reminder at a future time, it records **`oc.sh ring --at TIME [--note-file F] [--key K] [--json]`** (`scripts/oc_ring.py`, `wake='at:‹canonical›'`, default key `timer:‹waiter›:‹canonical›`; `TIME` accepts `+‹N›‹s|m|h|d›`, ISO-8601, or positive epoch seconds) rather than holding a background shell open.
+- **Read-only operational overview (`oc.sh managers [--session ‹sid›] [--json]`, `scripts/oc_managers.py`, O2):** projects each standing role (`primary`, `inbox`, `desk`, `allocator`) from `Room.seat`, `Room.session`, `Room.deadline`, `Room.standing_stand_down` (`N-1`), and `Room.seat_latest_number`; `Dan waits on:` from `Room.program_waits` (`N-2`); open sub-sessions (`role="manager_fork"`); `You may steer:` from Unit 4's sole predicate `oc_steer.manager_admission`; open sessions; Workflowy size (`oc_wfsize.status()`); store census (`oc_census.status()`); archive status (`oc_archive_daily`); sign-in (`Room.login_selection()` + `claude_headless.accounts`); and live `systemctl show` / `schtasks.exe` job rows. Unavailable reads display visibly as `not known (‹reason›)`.
 
 ## The inbox agent
 
-> Deferred to `10d`: `M2`–`M3` / `O1` inbox-agent operational client flags reconcile after final `d2/part2` merge.
+> Reconciled against joined `4d` (`scripts/oc_inbox_agent.py`), `M1`–`M3` (`scripts/oc_desk.py`, `scripts/oc_room.py`), and `O1` (`scripts/oc_standing.py`) at `d2/part2 @ c0d11e6e1`.
 
-`oc.sh inbox_agent` (`scripts/oc_inbox_agent.py`) runs Dan's inbox agent, Inbox-001, -002, …: one cheap standing
-session that takes the programs' messages to the Manager.
-Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08PJ3].
+`oc.sh inbox_agent` (`scripts/oc_inbox_agent.py`) is the Destination 2 client for `role:inbox`, built strictly on `engine.sqlite3` via `Room` and F6 `Desk.record_inbox_relay` (zero private `log.jsonl`, zero `state.json`, zero Switchboard watches, zero `B0007.N` prose batch replies, and zero private delivery table). Its Dock is 📥 INBOX under the Manager Sessions root; its job page is [ap:Z08PJ3].
 
-- **Lifecycle**, as the allocator agent's: `start --page "[ap:P]" [--agent … | --model grok|kimi|gpt] [--successor-of ID]`,
-  `status [--json]` (covering · starting · overdue · stopped, exit 0 · 3 · 4 · 5; `oc.sh managers` prints it as
-  `Inbox:`), `beat`, `stop --session ID`. Its queue and the watches live in the engine's store; its history in
-  `~/.local/state/opencode-companion/inbox-agent/log.jsonl` and the store's journal (`oc.sh standing migrate --apply`
-  carried the old `state.json` in and renamed it `state.json.migrated`).
-- **Routing:** while it covers or is starting, a non-Manager's bare `oc.sh steer --manager` or `--manager NNN` naming
-  the current primary reaches it, tagged `📥N`, as do the Seat allocator's usual notices. A script's notice (its
-  sender's fixed label, the allocator's headline kind) or a message opening `MESSAGE FOR DAN`, `For Dan` or `RTM
-  question · halt` takes its class from the delivery table first (*Standing agent seats*, below): what the table sends
-  at once (the tripwire, the allocator's `money` and `runaway` notices, those openings) goes straight to the primary
-  whoever is on duty, what it logs only is journalled and never sent, and the rest reach the Manager on duty as before
-  (an inbox item records its class). Explicit conversation IDs,
-  Manager-to-Manager steers and the inbox and allocator's own routes are unchanged. `oc.sh managers` names it on
-  `Programs ask:`. It reads overdue when an item waits 20
-  minutes for its disposition, when a due batch is not out 10 minutes after its time, or when its session is gone;
-  then every message goes straight to the current primary. While it covers, a primary's own messages
-  to programs say `reply with oc.sh steer --manager`, so replies are batched too.
-- **Dispositions** (the inbox's own verbs): `done N --note-file F` settles bookkeeping, `reply N --file F` answers it on the sender's own
-  route as `Inbox-NNN writes:`, `hold N --text-file F [--recommends-file R] [--urgent]` puts it in the next batch or sends it at
-  once, as the delivery table says, and `rule N --file F` is its own ruling on a halt the halt bar clearly answers,
-  `Inbox-NNN rules, under [ap:9YT8P2]:` (Dan's standing permission; logged `ruled`). Any other `--rules` from it is
-  refused. **`hold`'s class:** a class recorded where the item entered (a ring, a notice) decides, whatever `--urgent`
-  says; otherwise a held message of a program Dan waits on or a critical one goes at once, to the Desk first (its
-  question, or a HALT stated only in its words: *The batch*, below), and `--urgent` (free text whose own words are an
-  at-once row) goes at once with the primary's copy first; the rest wait for the batch. `hold` records the kind that
-  decided (`delivery_kind`), and says when the table's class is not what `--urgent` asked and when an at-once item goes
-  to the Desk first. It takes no cadence (no `--every`): the window is the table's.
-- **The batch:** the role's batch duty (`engine.seats.batch.advance`, one step per pass of the engine's keeper; `tick
-  --now` runs it by hand; no background process) sends one `📦 Batch B0007` to the primary's holder once its turn is
-  closed, at the window's stored due time: the delivery table's window after the window opened (15 minutes, always;
-  nothing reads the posture). One batch is out at a time, except that an urgent item (one the table sends at once)
-  goes now, with whatever else waits, as `⚡ Urgent B0008`: it waits neither for the primary's turn to close nor for
-  an earlier batch's reply. Before the primary sees a composed batch, it is offered once to the Desk (`oc.sh desk run`,
-  spec [ap:UPUFQU] §8.10, P3 [ap:Y1I5DT] §E3.1) in a detached transient user unit (`oc-desk-offer-<token>`,
-  `engine/seats/offer_wrapper.py`) so the keeper pass never waits on a Desk start; `batch.reconcile_offers` settles
-  outcomes on a later pass, using monotonic CAS ownership on `seats_batches` (`offering → claimed → accepted |
-  released | withdrawn`) and `batch.confirm_offer` (enforced by `desk rule` and `desk finish`, and by P4 S10
-  `gitwriter.drain` before commit) so no withdrawn Desk run can rule or finish while the primary also holds the
-  batch: the Desk keeps the items it accepts, and the primary gets the rest under their own positions
-  (`B0141.2`), the head saying how many went to the Desk. An urgent batch goes to the primary at once first, then its items are offered;
-  the Desk answers what it takes. A program's question goes the other way (Dan, [ap:C7XHYT]): a message the inbox held
-  by the table's `hold` row (a program's question, or a HALT stated only in its words; a recorded HALT rings as itself)
-  and a watch's `question` ring are left out of that copy and offered to the Desk first, as the allocator's own notices
-  are (below); what the Desk does not take, whatever the reason, reaches the primary at once, and a batch whose only
-  urgent items are these has no copy (`engine.seats.batch._desk_first`). Each offered item carries `primary_copy`,
-  whether the primary was sent it at once: a delivery fact, never a sign that Dan read it. An item held before these
-  kinds were recorded keeps its copy. An item a standing role answers is never
-  offered, except the allocator's own notices ([ap:F8AWGW]): while someone holds the allocator, each is offered
-  under its current holder's page and left out of an urgent batch's at-once copy (with no urgent item that keeps the
-  copy, the batch is offered first). Only the offer is readdressed: the stored item, and what the primary gets when the Desk
-  does not take it, keep `role:allocator`.
-  A Desk that cannot start, fails, never answers within 120 s (with host-receipt confirmation before withdrawing a
-  claimed launch), or leaves an unstarted offer past 180 s leaves the whole batch to the primary:
-  nothing is dropped and no offer is retried. Each line shows where its answer goes, a program's root or a standing role by name
-  (`→ allocator`). The primary answers in its own chat, one line per item: `B0007.N → TARGET: …`, with
-  `(rules, under [ap:X])` or `(Dan rules)` after the target for a ruling, `B0007.N (noted)`, or `B0007 (hold)`. The
-  finish notice points to `(noted)` to settle it without waking the Conductor. The duty reads the reply from the
-  primary's conversation and sends each reply line verbatim, once, under the primary's own label, naming the inbox in
-  the tail: `(from Manager-Session-NNN via Inbox-NNN, not Dan; …)`: a role's to its holder now (an old page of it
-  redirects), a program's through `oc_steer`. Only those lines are sent; a reply without one is asked about once,
-  never guessed; unanswered items ride the next batch, and an item the inbox never disposed of rides it after 40
-  minutes, marked `not seen by the inbox`. The primary answers an allocator notice to the allocator role, never a page.
-- **Watches** (the engine's, `engine.switchboard.watches`, spec [ap:D0GOY0] §15; the inbox arms nothing): every
-  Conductor start (`oc.sh launch`, `oc.sh quick`, a forklift's, a self-resume) registers its program, owned by the
-  Manager on duty and resolved when it rings, whether or not the inbox covers; by hand, `watch (SESSION | "[ap:PROG]")
-  [--program "[ap:P]"] [--by WHO]` (SESSION `cc-…`, `ses_…` or an exact `agy-‹uuid›`), `unwatch`, `watches [--json]`
-  (the keeper, and each live watch). An `agy-` seat rings `finished` only on a done turn whose required delivery is
-  complete and whose socket's newest Result or PARTIAL carries its own attribution line (`oc_agy.collection`'s rule);
-  anything else is attention, and attention while its native writer may still run says so: never start a replacement.
-  Its last words are that Result, or the host's reasons; never a `seat wait` on it. The keeper looks
-  at each watched Conductor or seat every pass, follows a handover to the program's newest Conductor, and journals each
-  new input with its **cause**, read from its send stamp: the inbox's relay, a question (`oc.sh ask`), Dan's ruling, a
-  Manager's steer, a launch or resume, a notice, a message from inside the program, or unknown. A turn end **rings only
-  when the program's facts changed**: a finish the watch has not said (a new Result, a rewritten card Result, a second
-  landing on its socket; the same finish read again, however its socket reads, rings once only) or a new Owed entry
-  (`[ap:X] finished, Result ready: [ap:R]`), a HALT or a question (`[ap:X] halted: ‹question›`), a PARTIAL, or a death
-  (gone). After
-  Dan's or a Manager's word with nothing changed and no background wait it rings once (`stopped without a next step
-  after ‹cause›`), unless the program's facts already hold its finish: then its Conductor only rested after answering
-  (logged), or it stopped again on the same open waits (without a typed identity, the same open question) that already
-  rang: then it only rested (logged). In doubt
-  (an unknown cause, unreadable facts) or when the session needs attention it rings, whatever the
-  cause; a turn that ended on an error its backend recorded (a provider's refusal, a context overflow; a deliberate
-  interrupt is only attention) is an error stop, its error named. A relay, an `oc.sh ask`, a resume or a notice that
-  changed nothing is logged, never rung; a repeat never rings. **A halt is told once per typed open wait** (U04, spec
-  [ap:06TT8A] §6.7). What a program waits on is Program Core's reading (`rules.open_waits`), never its `status`, which
-  keeps its word: open work still reads `running`, and `running` never means nothing is waited on. Where every open
-  wait has a typed identity (a quick program's halt question, or a decision the Docket wrote), a halt rings only when a
-  new open wait joins (a removal or a reorder never does): a changed question rings, and on the same open waits a
-  net-new Owed row still rings while an Owed only reworded or shrunk does not. Each new wait rings once, its once key
-  `told:‹id›:halt:‹program›` recorded right after the ring; one the record already told (the card record's open stop
-  episode, its once key, or the decision that converted it) rests (`its open wait(s) were already told`), so a
-  Conductor handover or a keeper restart tells nothing again, and a wait that carries a Docket decision is never the
-  watch's to tell. A question rewritten only in its spacing is the same wait; the same question asked after its episode
-  ended is a new one ([program cards](program-cards.md)). A
-  full program halted on its card and a quick halt naming no question have no typed identity, and a program whose
-  waits do not read `ok` cannot show one: their stops are classified exactly as before (a full program's re-stop after
-  Dan's or a Manager's word still rings `stalled`; a new matter on its card is never silenced). Then every readable
-  Conductor stop on open waits that read `ok` (no death, error stop, attention or background wait; a card wait counts;
-  the program neither finished nor sealed) is recorded through `ProgramCards.stop`, the card record's one writer, as
-  the halt's episode in its local `stop` (when the halt began, else unknown; how many stops; the last; its open
-  waits: [program cards](program-cards.md)). Restores: losing the engine store alone re-tells nothing; losing the card
-  record alone re-tells nothing while the watch still holds the halt; after a restore of the card record to before the
-  halt's first stop plus a stretch back at work, that one halt can be told once more, and a program with no card record
-  has the same limitation (accepted risk, [ap:JCAAXD]). Any re-telling with no card restore (a handover, a keeper
-  restart, a store-only restore), or any halt left untold, is outside that risk and must be reported. It is an open
-  seam for the Docket, the later owner of typed telling ([ap:5LF7GV]): a told identity that survives a card restore
-  belongs with its typed records. Each turn end is one journal event (`socket.landed`,
-  `seat.halted` for a HALT, PARTIAL or question, `seat.gone`, `seat.failed` for an error stop, `seat.stalled`,
-  `seat.rested`, `seat.waiting`), classed by the delivery table with its program's class: a finish, HALT, question,
-  death or error stop of a program Dan waits on (`oc.sh standing wait-on`) or a critical one goes to the primary at
-  once (an urgent item the keeper sends on its next pass, whoever is on duty; its item records the ring's own kind,
-  `ring_kind`, and a question goes to the Desk first: *The batch*), and a finish sent at once ends Dan's
-  wait on it; any other ring is held for the batch, whoever is on duty (a HALT held while the inbox covers also tells
-  the inbox to apply its halt bar: `rule N` when it clearly answers, else it rides the batch); a rest or a wait is
-  logged only (one
-  the table sends anyway, as a table that does not load does, reads as resting or waiting, never as a stop, and
-  supersedes nothing). A stop the check-in already holds is one item, and a newer ring supersedes the watch's earlier
-  stop still only held. A
-  watched seat's
-  notice names its session ID and known socket, and carries an explicit `For the human → [ap:H]` from the Result
-  when present; a last-words teaser fits whole sentences in at most 160 characters. `status` counts the watched
-  programs (`watching`).
-- **History:** `log [--since 6h] [--limit 50 | --all] [-v] [--json]` reads `log.jsonl` (every item, hold, desk offer,
-  batch and relay, each message the delivery table logs only, each waited-on mark set, cleared or ended, kept for good)
-  and the engine's watch outcomes together (each ring with its class, `seat.rested`, `conductor.gone`), capped to the
-  newest 50 events by default with `+N more events · --all` (`--since 0 --all` for everything; `-v`/`--verbose` adds
-  low-level engine journal traces such as `steer.arrived`, `seat.started`, `seat.ended`, `seat.waiting`, `leg.changed`,
-  `action.done` and `context_watchdog` for watch debugging; `RECORD_ONLY` rows and `return_clock` heartbeats are never
-  shown); `log --batch B0141` prints one batch whole: its items and text, when it was composed, sent (to whom) and
-  answered, the primary's reply and every relay. After each batch the day's history goes to `📜 Inbox log ·
-  YYYY-MM-DD` under the inbox's session page (readable in the Manager App's 📄 View). Failed relays show why.
-  `queue` lists the open items.
-- **The hourly check-in:** while no `#mgr-watch` page is open the inbox is the watch (*Watch coverage*, above): the
-  bare `oc.sh view`, `-v --since 1h --no-summary` only for a candidate, quota (`oc.sh usage`) unless the allocator
-  covers, and each finding into the batch with `finding KEY --text-file F [--program "[ap:P]"] [--urgent] [--again |
-  --known]`: a new item (sender `Inbox-NNN check-in`) held once per KEY, its successor included. A quiet check sends
-  nothing. Its job: [ap:Z08PJ3] *The hourly check-in*.
+- **Kept verbs (6):**
+  - `oc.sh inbox_agent status [--json]`: reads `Room.seat('role:inbox')`, `Room.session(holder)` I-9 process state, and optional display-only `Room.deadline(holder)` (exit `0` alive, `3` not known, `4` gone or `close_requested`, `5` no holder).
+  - `oc.sh inbox_agent beat [--json]`: verifies via I-3 (`check_caller` + `holds(..., 'role:inbox')`) that the attested caller holds `role:inbox` (refuses `--session`).
+  - `oc.sh inbox_agent show M-‹n› [--json]`: reads one message row via `Room.message(n)`.
+  - `oc.sh inbox_agent queue [--json]`: bounded keyset `Room.messages(to='role:inbox', state=..., after_id=..., limit=50)` loop over `('waiting', 'passed', 'not known')` in one read snapshot.
+  - `oc.sh inbox_agent log [--since SPEC] [--limit N] [--window T] [--publish --parent "[ap:CORE]"] [-v] [--json]`: newest-first `Room.messages(to='role:inbox', ...)` across all five closed states (or indexed by `--window T`); `--publish --parent "[ap:CORE]"` captures the rendered Room answer via `oc_view.WorkflowyHTTP`.
+  - `oc.sh inbox_agent relay --to desk|primary --items M-‹a›[,M-‹b›...] [--file PATH] --key KEY [--json]`: transfers passed `role:inbox` items to `role:desk` or `role:primary` through F6 `Desk.record_inbox_relay` in one `("desk", "state")` transaction.
+- **Five-minute Desk intake flow:** routine program replies and bare `oc.sh steer --manager` sends arrive at `role:inbox`; explicit `--manager desk` goes to `role:desk`, and `--manager primary` goes straight to `role:primary`. `oc.sh inbox_agent relay` moves selected items into `role:desk` (or `role:primary`) with structured `desk_relays` custody; `role:desk` dispatches fresh `desk-run` sessions via `oc.sh desk run --from-messages M-‹a› …` (`U2-P5` + `X8`), and asks are answered with `oc.sh room answer M-‹n› --file F` (see [memory.md](memory.md)).
+- **Lifecycle and completion rings:** standing-seat lifecycle (`holder`, `hand-over`, `recover`, `stop`, `wait-on`, `check-in`) belongs to `oc.sh standing` below. Program completion wakes use `oc.sh ring --on M-‹n›` and `oc.sh card --‹outcome› --covers M-‹n›` rather than Switchboard watches (see [conductor-return-loop.md](conductor-return-loop.md)).
 
 ## Standing agent seats and recovery
 
-> Deferred to `10d`: `O1` / `O2` / `O11` standing-seat, recovery and engine-loop operational client flags reconcile after final `d2/part2` merge.
+> Reconciled against joined `O1` (`scripts/oc_standing.py`, `oc-standing-recover.{service,timer}`, `oc-check-in.{service,timer}`), `O2` (`scripts/oc_managers.py`), `O9` (`scripts/oc_tripwire.py`), and Unit 4 (`scripts/oc_engine.py`, `scripts/engine/capture.py`) at `d2/part2 @ c0d11e6e1` (active Unit 4 Chain 1 seam on `oc_engine.py` and `windows_duties.py`).
 
-The inbox, the allocator, the primary and the watch are **roles** of the standing seats core (`scripts/engine/seats`,
-spec [ap:D0GOY0]; declared in `config/standing_roles.toml`): each is held by one session at a time, its tenures
-numbered by the role alone (Inbox-040, Allocator-060), and only a handover changes the holder. The role's queue (the
-inbox's items, batches, 📥N and B-number counters, batch window) is the role's, in the engine's store. **What reaches
-Dan, and when,** is one table beside it, `config/delivery.toml` (spec §17, Dan's ruling [ap:5SZ1TM]), read only by
-`engine.seats.policy`: every message to the Manager on duty, from where it is already structured (a watch's event, a
-notice sender's label or the allocator's headline kind, a message opening for Dan or an RTM halt, the inbox's
-disposition) and with its program's class (waited on, critical), goes **at once** (straight to the primary), in the
-**batch** (within the table's window, 15 minutes, always) or to the **log only** (journalled, never sent). A message no
-row names goes in the batch; a table that does not load sends everything in the batch, its window 15 minutes. Each
-process reads the table once, at its start: a changed table takes effect at the keeper's restart (a command reads it
-at once), and a table the keeper cannot read is its heartbeat's error, shown by `oc.sh engine status` and told by the
-engine check.
+The primary, inbox, desk and allocator are the four standing roles declared in `config/standing_roles.toml` (`scripts/oc_standing.py`, Unit 8 `O1`). All live standing state lives in `engine.sqlite3` via `Room`, core `sessions`/`messages` writers, `operations` stand-down (`N-1`) and program-wait (`N-2`) tables, F5 deadlines, Unit 6 `choose_seat` / `background_seat_policy` (Neon is forbidden for standing and background roles, including direct `--agent` and `--to agy-…` overrides; the human primary Manager is adopted, not started as a background role), and U2-P5 start/close helpers.
 
-- `oc.sh standing holder ROLE [--json]`: who holds the role now (number, session, page, since).
-- `oc.sh standing hand-over ROLE [--carry FILE] [--agent quick-…] [--page P] [--to SESSION]`: ends the tenure and
-  opens the next: the first rung on the role's ladder [ap:UM3CSW] outside `hot` and `wall` (else the first `hot`;
-  all at `wall`: said, and the first taken; unreadable: the declared fallback, Grok 4.7 high for the inbox, Opus 5.5
-  max for the allocator), a page in the role's Dock from its launch template with the next number filled in,
-  the start (`oc.sh seat quick --standing-role ROLE`), then one stand-down line to the predecessor.
-  Neon is forbidden for every standing or background role, including direct `--agent` and `--to agy-…` overrides;
-  the choice skips Neon even in old cached ladders. `--to` otherwise adopts an existing session.
-  The human primary Manager is adopted, not started as a background role, and is unchanged by this policy.
-- `oc.sh standing stop ROLE`: stands the role down (no successor; programs' messages reach the primary).
-- `oc.sh standing health [ROLE] [--json]`: one reading per role (covering · starting · overdue · stopped · unknown):
-  the same reading `oc.sh managers` and the App's Standing agents list show. Every role reads `unknown` while the
-  engine's keeper has not run for five minutes (`oc.sh managers` says so first).
-- `oc.sh standing done ROLE DUTY [--next 15m]`: from the holder's own session, its report that a duty's work is
-  complete (`done watch check-in`, `done allocator wake`); the next due is the duty's period from now, or `--next`
-  (at most 2 h). Duties are the role's: the keeper wakes whoever holds the role when one is due, so a handover
-  strands nothing, and no agent arms a timer for a role duty.
-- `oc.sh standing ack REV`: the primary acknowledges the watch's coverage notice of revision REV (above).
-- `oc.sh standing items watch [--json]`: open session and census items, each with its
-  default disposition. The same watch holder gets an `items` nudge every 30 minutes
-  while work remains undisposed; a key is raised once until its cause ends.
-- `oc.sh standing item watch N --as close|stay|dan|owner|release|steer|todo|default
-  [--until ISO] [--force] [--why REF]`: only the watch holder disposes. `stay` needs
-  an expiry; `steer` and `todo` record an act the holder already performed and need
-  its handle in `--why`. `owner` sends a card naming the terminal act and the
-  final-close deadline to the session's nearest live owner: a job's live Conductor
-  (as `Standing seats writes:`), else the Manager on duty; a Manager's goes to the
-  Desk, else Dan. A departure from the default, and explicit `--force`, needs
-  `--why`. An owner refusal records nothing. A stay whose hold ends, or a `dan`,
-  `owner`, `steer` or `todo` seven days old, reopens if its cause remains, except
-  `close_stuck`, `release_stuck`, `class_unknown`, `work_cut_by_close` and
-  `envelope_unreviewed`, which have no term. A default is judged again when its
-  program's state changes, so a job's item becomes `close` once its program is done.
-  Stale, pending or absent card evidence ends neither a cause nor a stay: only a
-  current card can prove removal or early hold release. Explicit `--until` expiry
-  still reopens a stay without a current card.
-- `oc.sh standing item raise|clear --json FILE|-`: the census's one JSON array of
-  items or keys, with an opaque scalar generation. An unopenable store exits
-  non-zero and writes nothing. Census reasons do not use the session catalogue.
-  The census producer sets `detail.after_arrival: true` once the destination
-  declares arrival: `dan` then replaces the default steer to `detail.owner`;
-  Workflowy lines always default to `dan`. No arrival registry is added.
-- After 24 hours the keeper hands a still-new watch item on by its default: `close`
-  or `owner` to the session's owner, as `owner` does, else to Dan when no owner can
-  be named; `dan` (such as `close_stuck` and `release_stuck`) to Dan. It disposes it
-  as `keeper`, reference `undisposed:24h`, unattested, with the path taken. It
-  releases an orphaned hold itself (`keeper`, `orphaned:24h`). An item with no
-  default ends by the host's rule. An OpenCode item still standing at its deadline
-  (48 hours with no boundary) gets OpenCode's own abort from the keeper, never on a
-  Manager, a held session or one active within 48 hours. Cards to the Manager, the
-  Desk and Dan enter the inbox's existing batch under the delivery-table kind
-  `watch-item`; they do not wake the inbox model.
-- `oc.sh seat cancel ses_… --note TEXT`: OpenCode's own abort of the session's turn
-  (the owner card's OpenCode terminal act); it never closes or deletes the session.
-- `oc.sh managers` prints `Reaping:`: the host's `health.lifecycle` resident and
-  past-grace counts beside Meta's watch queue count and oldest current item age.
-  Missing readings show `unknown`, never zero. Neon's stall and context watchdog
-  read Meta's stored card boundary and context, with no host call of their own.
-- `oc.sh standing delivery [--json]`: the delivery table in words, class by class, as the inbox's job page carries it;
-  a table that does not load says why.
-- `oc.sh standing wait-on ["[ap:PROG]" [--clear]] [--json]`: the Manager's mark that Dan is waiting on a program
-  (`seats_waits`): while it stands, the program's finish, HALT, death or error stop reaches the primary at once, and
-  its question (a `question` ring, or a message the inbox holds) goes at once to the Desk first, reaching the primary
-  at once if the Desk does not take it. The delivery of its finish at once clears it by itself (`inbox_agent log`: `⏳ … Dan's wait on it ends`); a
-  HALT or an error stop leaves it standing; `--clear` clears it now. With no program it lists the marks in one line, as `oc.sh managers` shows them
-  (`Dan waits on:`, only while one stands). A program whose status-page entry [ap:153CP4] says `class: critical` is
-  sent at once the same way, unmarked.
-- `oc.sh standing migrate [--apply]`: the release's one-time move of the two registries into the store, numbered as
-  their pages are titled, with the inbox's queue (an open window cut to the delivery table's) and its watches (open
-  ones stay open; ones that rang rest with the kind they rang, so the same state never rings again); `--apply` writes
-  once (a second run changes nothing) and renames both state files `state.json.migrated`.
-- A role's page or session of any tenure is a record that redirects: `oc.sh steer "[ap:‹an old allocator page›]"`
-  reaches the allocator's holder now, with one line saying so; `oc.sh steer --manager allocator` reaches it too. A
-  retired holder's verbs print `You are retired: Inbox-040 holds the inbox; end your turn.` and change nothing.
-- `oc.sh inbox_agent start|stop|beat` and `oc.sh allocator_agent start|stop|beat` are one release's shims onto these.
+- **Kept `oc.sh standing` verbs (6):**
+  - `oc.sh standing holder [ROLE] [--json]`: shows current holder(s) for `primary`, `inbox`, `desk`, `allocator` with seat number, session, deadline, and stand-down facts.
+  - `oc.sh standing hand-over ROLE [--to SESSION] [--number N] [--carry FILE|-] [--agent AGENT] [--dry-run] [--json]`: seats an existing (`--to`) or freshly started session into `ROLE` (using Unit 6's `choose_seat` and `config/standing_roles.toml`, refusing Neon for background/standing roles).
+  - `oc.sh standing recover [--role ROLE] [--dry-run] [--json]`: evaluates and recovers eligible dead/unseated recoverable roles (`inbox`, `desk`, `allocator`); sole scheduled owner is `job:oc-standing-recover` (`oc-standing-recover.{service,timer}`). Stopped roles carrying a matching seat-number stand-down are left alone.
+  - `oc.sh standing stop ROLE [--json]`: closes the current holder of a recoverable role (`inbox`, `desk`, `allocator`) and records a seat-number-scoped stand-down (`N-1`).
+  - `oc.sh standing wait-on ["[ap:PROG]" [--clear]] [--json]`: sets, clears (`--clear`), or lists Dan-waits-on marks (`N-2`, `operations.program_waits`, `role:primary` writes; displayed on `oc.sh managers`'s `Dan waits on:` line and cleared by seal/lead done-stop hooks).
+  - `oc.sh standing check-in [--json]`: sends one scheduled check-in notice to `role:inbox` (sole owner: `job:oc-check-in`, `oc-check-in.{service,timer}`).
+- `oc.sh seat cancel ses_… --note TEXT`: OpenCode's own abort of the session's turn (the owner card's OpenCode terminal act); it never closes or deletes the session.
 
-**The engine's keeper** (`oc.sh engine`, `scripts/engine/keeper.py`, the system unit `oc-engine.service`) runs one
-pass every five seconds: it settles a send whose outcome a crash left unknown, looks at every watched program (the
-Switchboard's step, *The inbox agent*, Watches), wakes each due duty on the role's holder now, sends and collects the
-inbox's batch (retrying busy standing-role relays and busy inbox arrivals every 30 s rather than failing or dropping
-them; busy is the Door receipt's typed `send_busy` code, never its words), re-nudges an item left undisposed, tells the primary when the watch's
-coverage changes, and **recovers** a standing seat proved dead: a holder its backend calls gone (OpenCode 404, the host's
-gone or archived with nothing to resume; Antigravity standing holders follow Claude's same-execution resume rule when
-proved gone on an active tenure, stay owned across warm restarts, and hand over cleanly after explicit `stop` + bounded
-`close` + `hand-over`) or whose family is at its wall is handed over (ending `recovered`), at most
-once per role per 30 minutes, and the primary hears of it in the next batch; a second failure inside the 30 minutes, or
-a successor's start that fails, goes to the primary at once. Quietness is never proof, and an unreadable backend
-decides nothing. The look runs outside the pass ([ap:RKOXZ0]): one detached `oc.sh standing ensure` child on the
-keeper's store (the same records, compare-and-swap and window, under the keeper's own deadline, so a recovery that
-cannot reach Workflowy before writing still waits), never a second while it lives (its witness, `recovery-look.json`
-beside the store, outlives a keeper restart); the pass names its pid, then its exit and lines (`recovery` step). While
-it runs, every duty resolves the old holder until the child's commit, as on the passes before the look. Each call a
-pass makes into the Workflowy daemon gets at most 25 s (`WORKFLOWY_DEADLINE`, its retries
-included), and the pass gets 60 s of total Workflowy waiting (`WORKFLOWY_TOTAL`), inside the same `PassDeadline`
-([ap:XIMNDR]). The first call with no answer, or the spent total, makes the rest of that pass go on without Workflowy
-and names the cause on the same `workflowy` line. The duties that need no Workflowy answer still run in it (a wake,
-a nudge, the batch to the last adopted primary, the coverage notice); what needs one waits for the next pass, never
-decided from the missing answer, and the pass's errors say `workflowy: unreachable`, on its end beat and on the first
-beat of every pass after it until one ends without a miss (so the heartbeat says it all through an outage, though each
-such pass begins as soon as the last ends). Every Claude host call a pass makes (the Door's sends and receipts, the
-inbox batch's relay and reply read, Meta's Catalog, a check, a ring) gets 10 s (`CLAUDE_HOST_CALL`: the host is
-local, so no answer by then is a stalled host) and the same 60 s total on that `PassDeadline`'s own Claude host leg
-(Desk-316): a host call with no answer, or the spent total, refuses the rest of that pass's host calls (never its
-Workflowy calls), and the errors say `claude host: unreachable` the same way. A send that must first resume an ended
-Claude session watches its readiness for the Door's 5 s at most (never more than the leg has left), not an hour;
-still not ready, nothing is sent (the Door refuses it; a relay says NOT SENT), and the pass says so as a `claude host`
-step, not an error. A relay whose target is still starting on a later pass is held as a busy holder's is, tried again
-after 30 s; a held line never holds back the inbox's other batches (urgent ones go at once), and past its delivery
-window (15 min from the reply it relays) it fails and its item rides the next batch. A relay not sent then (a steer or Send the host never got
-included) waits whole for the next pass, one handed over keeps its receipt id, and nothing is resent; the batch's relay watches a Claude target's delivery 5 s (the Door's), not `oc.sh steer`'s 120. A stood-down
-role is left alone. `oc.sh engine status` shows its last pass, steps and errors,
-the engine check's last look, alarm and recovery, and the daily pass's newest run; `oc.sh engine pass` runs one pass by
-hand; `oc.sh engine install` writes the system units (sudo -n: the keeper's, the engine check's service and timer,
-the daily pass's and the Desk sweep's), reloads systemd, enables the keeper at boot without starting it and starts the
-three timers (`--print`
-shows the units and the commands); `sudo systemctl start oc-engine` starts the keeper. At boot its first recovery waits until OpenCode, the Claude host and a Workflowy tab
-answer. The sentinel tripwire's halt freezes it. `oc.sh standing ensure [--dry-run]` is one recovery pass, the keeper's own look and by hand;
-`scripts/start_after_reboot.sh` still runs it after waiting briefly for those three, harmlessly beside the keeper.
+**The engine loop and infrastructure jobs (`scripts/oc_engine.py`, Unit 4):**
 
-**The engine check** (`oc.sh engine check`, `scripts/oc_engine.py`; the system timer `oc-engine-check.timer`, every
-minute) watches the keeper from outside it. When the keeper has not been seen passing for five minutes (the heartbeat's
-own rule), counted from its newest pass or a deliberate start of its unit, the check tells the primary Manager at once,
-once per outage: what is wrong and since when (hung, stopped, restarting over and over, frozen with no tripwire halt
-standing, or its store unopenable within 5 s), what that means, and the commands to look and to restart (a hung keeper
-or a held store: `oc.sh engine restart`, which captures it first, below). It tells once more when passes resume. A keeper that passes but whose heartbeat says it cannot read its delivery table is an outage
-of its own (`table`), told once, and once more when a restart reads a table again. So is a keeper whose heartbeat has
-said at every look for fifteen minutes that its passes cannot reach Workflowy (`workflowy`, counted from the first look
-that saw it; a shorter gap is quiet, and a silent keeper is still told at five minutes), told once, and once more when a
-pass reaches Workflowy again. So is a step of its passes that raised at one look and still raises at the next (`step`:
-a keeper step that raises is not a passing heartbeat; its other steps still run), told once with the step's error, and
-once more when that step passes again. It commits a keyed system notice directly through `Mail.send` to
-`role:primary`, never the covering inbox, and immediately kicks that holder's system `oc-mail-<runtime>.service`
-through `Mail.launch_worker`, even with the keeper stopped. Read-only receipt polling lasts at most ten seconds;
-pending is not delivery. Both alarm and recovery attempts are reconciled before either judge, with sixty-second
-re-kicks of the same row and fresh sequence keys for escalations or returned retries. Each job sends independently.
-An unreadable store or non-live Mail authority refuses the send without a native fallback; the incident stays owed.
-It stays quiet while the tripwire's halt holds the keeper frozen. Its memory is `engine-check.json` beside the store,
-never in it. It never restarts, stops or thaws the keeper; its only store mutation is Mail admission.
-`--dry-run` looks and prints what it would send, changing nothing; `--drill hung|stopped|restarting|frozen|unreadable|
-table|workflowy|step|recovered` composes that message as of now and routes it the same way as a dry run. The same look
-then watches the background jobs (`JOBS` in `scripts/oc_engine.py`: the systemd rows of ✅ A HEALTHY SYSTEM [ap:813C0E],
-`wsl-backup-library.service` included: its own `wsl-backup-library.timer` at 05:35 is its switch, never the daily backup
-unit's success) from systemd's own record, and tells the primary once when a job's runs keep failing, a run hangs, none has ended well
-for its period and an hour more, a systemd unit in `JOBS` is not installed (`LoadState=not-found`, lasting five minutes),
-a service stays down, or the exporter's bookmark stands still while the journal grows,
-and once more when it runs well again; an installed unit switched off in place is quiet (deleting a listed unit file via
-`--uninstall` raises `UNINSTALLED` until reinstalled or removed from `JOBS`). `JOBS` also holds the seven parts with no
-systemd unit described here, the four Tailscale rows (below), `native-surface` (`docs/native-surface.md`) and, since the
-Desk cutover of 2026-12-10 (`47d6b4e0`), the Desk's two rows: `oc-desk-sweep` (a system timer running `oc.sh desk sweep`
-every minute) and `desk-health` (`desk_health_reading`, a read-only look at the Desk's tables in `engine.sqlite3`;
-`docs/architecture/opc-engine-check.md` §3), plus `mail-health`: 43 rows in all. `mail-health` reads
-`Room.mail_health()` and the three mail units' failed states: overdue pending messages with a live holder, stuck
-sending attempts and overdue scheduled uncertainty probes are faults; parked uncertainty (`next_look_at IS NULL`)
-and future probes are informational only. An unreadable Room is `unknown`, never green.
-`desk-health` is quiet (`off`) until the Desk's protocol
-reads live; after that it reports a problem when the sweep has stamped no heartbeat (or its heartbeat is five minutes
-old while Desk messages are active), when a non-legacy Desk ruling or notice has been pending or delivering in Mail
-(`msg_messages`, which owns every Desk delivery since W2-C) for ten minutes, when one is uncertain or returned (before
-the mailbox table exists it reads `desk_rulings.delivery_state` instead), when any run is `abandoned` (runs carry no
-legacy filter), or when `memory/rulings` or `memory/desk-modes.yaml` is still in nexus-data's `HEAD`. A problem lasting five minutes
-(`STALE_AFTER`) makes the row down. Four must give a real answer, its whole body read within 5 s (`REAL_ANSWER_WAIT`; `WATCHDOG_ANSWERS`):
-OpenCode's `/api/info` with its PID (its CPU between two looks, read from `/proc`, is shown and never alarms); the NEXUS
-daemon's read-only control snapshot (a GET of `/_nexus/drain` with the existing bearer, never a drain); the Claude
-host's health with its session counts, set against the native `claude` processes counted in `/proc` and judged as two
-rows (`claude-host-health`: answered in time; `claude-host`: 20 or more processes above the host's busy/active sessions,
-`CLAUDE_PROCESS_EXCESS`, is trouble, a count rising across three consecutive looks above that line is named, and while
-its alarm stands it tells again each time the count reaches 20 above the count it last told); the host-live count and
-both gaps are shown beside it ([ap:O1GL9M]); and Dan's Workflowy workspace tab (`workflowy-tab`, [ap:CJAZVV]): the
-NEXUS broker's registered pages (`system.broker.status`, read through `scripts/oc_workflowy_tab.py`), of which only
-`oc_workflowy_tab.workspace_endpoints` says which is the workspace tab. Every registered page counts for now, so a
-stray Workflowy page hides a missing workspace tab (Dan's accepted limitation, [ap:BQXKNA]). With none registered, the
-check opens one replacement tab (`replace_workspace_tab`: read the broker again so a returning tab wins, resolve the
-one enabled personal NEXUS Chrome profile, then one `open_tab`), once per episode until the row is ok again; a failure
-before the launch is said and tried at the next look, a failed launch is said and never repeated, and a dry run or a
-tripwire halt opens nothing. It never closes or changes a tab. One of these four that stays bad for fifteen minutes
-(`FAILING_AFTER`) is down, told once; once good again it reads `watching` until fifteen quiet minutes have passed
-(`CALM_AFTER`). The other three are watched only by whether each answers, within
-3 s: the payload proxy (4097) and the Manager App (9911) take a connection, and the two Windows tasks' files are fresh
-(`oc-tripwire-e`'s `C:\ProgramData\oc-tripwire\state.json`, its heartbeat every 5 minutes; `wsl-backup-watchdog`'s
-`E:\WSL-Backup\receipts\watchdog-last.json`, hourly: each within two of its periods and a minute); one that has not
-answered for five minutes is down, told once. Answering is not health: their own status commands are the daily pass's to
-read. `oc.sh engine status` lists every job not ok.
+- **`oc.sh engine run [--passes N]` (`oc-engine.service`):** single-job Mail delivery loop (`Mail.step`), spawning one per-claim pass process (`oc.sh engine pass-one M-‹n› [--halt-incident ID]`, `settle-one M-‹n›`, `stop-pass M-‹n›`, `stopped` for `ExecStopPost=`). `oc.sh engine pass` runs one `Mail.step` pass by hand without `sd_notify`.
+- **`oc.sh engine alert` (`OnFailure=oc-engine-alert.service`, `job:oc-engine-alert`):** reads `MONITOR_*` environment variables only (zero `systemctl show`), sends one keyed Mail notice to `role:primary`, and launches that notice's pass unit explicitly.
+- **Declared infrastructure timers (verified against `config/field_ownership.toml` `[[units]]`):**
+  - `oc.sh engine infra-watch [--json]` (`oc-infra-watch.{service,timer}`, `halt_class = "run"`): declared-unit watch over owner managers.
+  - `oc.sh engine seat-cutoff [--json]` (`oc-seat-cutoff.{service,timer}`, `halt_class = "pause"`): candidate-only SW-1 one-hour seat cutoff client for bounded standing/worker seats.
+  - `oc.sh engine access-heal [--json]` (`oc-access-heal.{service,timer}`, `halt_class = "run"`): D4-9 Windows Tailscale service and Serve self-heal; alarms go locally to `role:primary` (readable over the Cloudflare backup door `https://mgr.example-app.test/m` when Tailscale is down).
+  - `oc.sh engine workflowy-tab [--json]` (`oc-workflowy-tab.{service,timer}`, `halt_class = "run"`): D4-9 NEXUS Workflowy tab watch and single-attempt replacement in the unique personal NEXUS Chrome profile (never during a tripwire halt).
+  - `oc.sh engine windows-watch [--json]` (`oc-windows-watch.{service,timer}`, `halt_class = "run"`): D4-9 Windows-side native infrastructure watch (`oc-tripwire-e` and `wsl-backup-watchdog` task health).
+  - *(Unit 4 Chain 1 remains active on `oc_engine.py` and `windows_duties.py`; recheck any changed edge in the final changed-dependency check.)*
+- **`oc.sh engine status [--json]`:** display-only live systemd status and loopback probes.
+- **Capture before a restart (`oc.sh engine capture [--json]`, `oc.sh engine restart [--json]`, `scripts/engine/capture.py`):** signals an armed keeper via verified kernel `pidfd` `SIGUSR2` to capture `faulthandler` and Python/asyncio stacks under `captures/‹UTC stamp›-pid‹pid›/`; `engine restart` captures first, then runs `systemctl restart --no-block oc-engine` (a failed capture is reported and does not block restart).
+- **The daily pass (`oc.sh engine daily [--dry-run] [--direct] [--json]`, `oc-engine-daily.{service,timer}`):** act-5 daily inspection seat (`agents/memory/engine-daily.md`) checking system health, documentation drift, landed-vs-live activation drift, Git, archives and sizes; starts nothing while a previous pass runs or a tripwire halt stands.
+- **Unit installation (`oc.sh engine install [--print]`):** installs all 14 declared Unit 4 system units (`oc-engine.service`, `oc-engine-alert.service`, and the 6 timer pairs `oc-infra-watch`, `oc-engine-daily`, `oc-seat-cutoff`, `oc-access-heal`, `oc-workflowy-tab`, `oc-windows-watch`), verifying every timer against `config/field_ownership.toml` `[[units]]` (system manager) with zero sudoers preflight.
 
-The same minute check reads **Windows Tailscale and the actual Serve pages**: the Windows service, `BackendState`,
-health warnings, desktop online state, the three expected Serve mappings, and complete HTTPS GETs of the Manager
-App's `/m` and ports 8501 and 8505. Windows curl verifies TLS and finishes each body within five seconds.
-One shared parallel reading supplies four independent rows (`tailscale`, `tailscale-443`, `tailscale-8501`,
-`tailscale-8505`), so a broken dashboard never hides a later App outage. The 443 row also reports
-a Windows loopback `/m` GET, to distinguish an App failure from the Serve path. These rows reuse the existing
-five-minute sustained-outage rule and one recovery, not the other real-answer watchdogs' fifteen-minute window.
-A failure is retried after three seconds; a still-non-running Windows service gets `Restart-Service Tailscale`, and a
-missing Serve entry gets `tailscale serve --bg --yes --https=PORT http://127.0.0.1:TARGET`. Every attempt and outcome
-is logged to `journalctl -u oc-engine-check`; after repairs it pauses three seconds and verifies again. A health
-warning, non-Running backend state or failing App/A100 backend is reported, not treated as permission to restart
-that app or a running Windows Tailscale service. An existing different Serve target is reported, not overwritten. A failed Windows permission
-check remains unhealthy; service-control rights must be supplied on Windows if needed. Dry runs and tripwire halts
-perform no repairs.
-
-Tailscale alarms use the existing at-once primary-Manager notice, whose local delivery does not use the tailnet.
-Dan can read it at **https://mgr.example-app.test/m**, the existing Cloudflare backup door, without Tailscale.
-This is not an iPhone push notification, and if the App itself is down the backup door cannot show its conversation
-either. No email or phone-push transport is configured here. The check is a fresh process each minute from published
-`origin/main`: pushing the change activates it on the next timer look; no keeper or App restart is required.
-
-**Capture before a restart** (`oc.sh engine capture`, `oc.sh engine restart`, `scripts/engine/capture.py`; Dan's
-authorization [ap:16HJLP], after a restart lost what a hung keeper was stuck on, [ap:NQ8WW9]). `oc.sh engine run` arms
-the keeper before its first pass (its first journal line says so, or why not): on SIGUSR2, `faulthandler` writes every
-thread's stack from C into its spool, `captures/keeper-‹pid›.spool` beside the store, then a Python handler appends, once
-the main thread runs Python, every thread by name, every loop's pending asyncio tasks with their await chains, and the
-keeper's pass, step and that pass's Workflowy deadline. `oc.sh engine capture` takes one: the heartbeat's pid and
-systemd's MainPID, each verified from `/proc` (alive, running `oc_engine.py run`), signalled through a pidfd and only
-when armed (a keeper started before the capture landed is never signalled: SIGUSR2 would end it). What the signal added
-within 10 s goes to `captures/‹UTC stamp›-pid‹pid›/` (`faulthandler.txt`, `python.txt` and `capture.json`, the record);
-the command prints that folder or precisely why it failed, never a stack (exit 0 captured or partial, 1 failed).
-`oc.sh engine restart` is the remedy the `hung` and `unreadable` alarms name: the capture first, then `sudo -n systemctl
-restart oc-engine`, its outcome added to the capture's record. A failed capture is said first and never holds the
-restart (exit 0 captured and restarted, 3 restarted with the capture failed, 2 not restarted). Nothing prunes the
-captures but the empty spools of keepers gone.
-
-**The daily pass** (`oc.sh engine daily`; the system timer `oc-engine-daily.timer`, once a day at 11:30 UTC, not
-persistent) is the model's look on top of the minute check, for what a script gets wrong (Dan, [ap:ZHTJD0]). It starts
-one fresh Claude seat (Opus 5.5 xhigh) through the Desk's launcher, `memory.seats.start_seat`, with the doctrine
-`agents/memory/engine-daily.md` as its system prompt, and a first message saying where to look and what to check: the
-system up and documented, the documentation against the scripts, the scripts against their files on disk, the files
-against the databases, every listed sentinel present, the health of the six with no systemd unit through their own status
-commands, landed-vs-live activation drift (installed unit templates, root-installed pinned copies `oc-tripwire` and
-`oc-memory-cap`, resident daemon commit lag verified by component path diff against `origin/main`, and expired dated
-policy exceptions), the runs, Git, the archives and the sizes, with the minute
-check's word at its last look (never told again). The seat may fix documentation (Workflowy pages in place, `docs/*.md`
-committed and pushed), never a script, a unit, a config file or a database; when something is really wrong it tells
-the inbox once (`oc.sh steer --manager --asks --file ‹file›`, refused over 1,500 characters, so the evidence stays in
-its report), else nobody; it writes `report.md` in its run folder,
-`engine/daily/DP-‹UTC stamp›/` beside the store (with `run.json` and `brief.md`, what it was told). It starts nothing
-while the previous pass's seat still works or the tripwire's halt stands; a seat that cannot start fails the unit (exit
-3), and the minute check, which watches `oc-engine-daily` among its jobs, tells the primary. `--dry-run` prints what it
-would look at, starting and writing nothing.
-
-**The journal** (`engine_events` in the engine's store, spec §21) is the engine's one record of what it saw and did: a
-closed list of kinds (`store.EVENT_KINDS`, unit 2's spec [ap:VXED27] §7), each with one writer and one meaning.
-Program Core's observations: `seat.started`, `seat.ended` (phase done · attention · failed · waiting · gone, told
-from the session's `card/1`), `steer.arrived`
-(with its cause), `leg.changed` (a landed leg's with the `episode` its landing is attributed to), `conductor.seated`,
-`conductor.gone`, and the coarse lifecycle facts the state machine reads, never rung and never in the inbox's log
-(`oc_inbox_agent.RECORD_ONLY`, beside `pause.changed`): `session.closed` (its `proof` and typed `decider`),
-`session.captured`, `session.forgotten` (its `decider`), and the hold step's `hold.admitted`, `hold.released`,
-`hold.refused`, `hold.orphaned`. The Switchboard's verdicts and decisions:
-`socket.landed`, `seat.halted`, `seat.gone`, `seat.failed`, `seat.rested`, `seat.stalled`, `seat.waiting` (the
-watches' turn-end verdicts, classed by the delivery table), `timer.fired`, `commitment.changed`, `action.done`. Each row
-is written by the store for the module that records it, inside that module's own transaction; an unknown kind, or a
-kind recorded by a module that is not its writer, is refused. Stepped retention (P3 E3.2) prunes rows older than 30 days
-in bounded 500-of-2,000 indexed `(age, rowid)` steps (at most one step or hourly piece per keeper pass), and
-`Switchboard.housekeeping` closes watches quiet for 7 days in a pass of its own. `oc.sh inbox_agent log` reads it beside `log.jsonl`; `oc.sh meta changes` and
-`oc.sh switchboard status` read it too.
+The legacy delivery-table file, Switchboard watches/housekeeping, per-runtime mail worker services, and minute keeper-check / desk-sweep timers are removed under Destination 2; `oc.sh room` reads all managed engine state directly from `engine.sqlite3` (below).
 
 ## The one engine store and Room: `oc.sh room`
 
@@ -2110,12 +1698,13 @@ fork exclusion, unknown account provenance and the limits of quota fitting.
 
 ## Telemetry: context and wall clock per phase
 
-> Deferred to `10d`: `O12` / `H4` telemetry operational details reconcile after final `d2/part2` merge.
+> Reconciled against joined `oc_telemetry.py` (`Room` + `claude_records` + `agy_records` + `opencode_records`), `allocator_telemetry.py` (A2), `oc_usage_db.py` (O4 N-5 `meter_builds`), and `oc_optimizer.py` (Unit 9) at `d2/part2 @ c0d11e6e1`.
 
 `oc.sh telemetry "[ap:PROG]"` prints one line per implementer job segment; `--sid SID` does one session
-(`ses_…` prefix, or `cc-` or `agy-` + ≥8 hex). All three backends (OpenCode, Claude, and Neon on Antigravity in the
-same host); read-only (OpenCode's database and the host's database with `mode=ro`, native Claude transcripts);
-**no Workflowy calls**.
+(`ses_…` prefix, or `cc-` or `agy-` + ≥8 hex, or unique Room prefix). All three backends (OpenCode, Claude, and Neon on
+Antigravity) are read live strictly through `Room` and the three engine decoders (`claude_records`, `agy_records`,
+`opencode_records`) with zero local caches, zero legacy DBs, zero folder scans, and **no Workflowy calls**; missing
+facts read honestly as `not recorded` / `copy unavailable` or fail loudly by name.
 
     N07 · ses_eac38000a · Sol Fast · Leg 6 · start-up 50.3 KT · edit@57.2 KT · report@427 KT · end 481 KT · 0/0/96/14 min · ⚑2
 
@@ -2137,14 +1726,10 @@ segment's first and last response and its wall clock (transcription-pane README,
 the socket's title or its `session_role:` line. A quick worker's role is the role word there; one with no role word
 stays unclassified, and the pane shows its context and wall clock only, not an implementer phase split. Each flat RESULT leg is a job socket; leg/unit labels come from its
 title, and same-session follow-ups remain separate jobs.
-Parsed sessions are cached in `~/.local/state/opencode-companion/telemetry/` (`OC_TELEMETRY_DIR`), so a repeat
-reads only new messages: a whole program takes ~1 s uncached, around 0.5 s cached. CLI startup and the pane's
-idle telemetry worker silently collect old extractor versions, archived/removed sources and parses unused
-for seven days, on one shared six-hour throttle; recent and in-flight entries stay. Cache misses recompute
-from authoritative records. `oc.sh telemetry --sweep-cache` runs that collection alone, silently;
-`--no-cache` still leaves the cache untouched. Rules and evidence: the
-feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests: `python3 -m pytest scripts/test_oc_telemetry.py -q`
-(frozen golden sessions under `scripts/fixtures/telemetry/`; refreeze with `--freeze [SID ...]`, see the test's docstring).
+`oc.sh telemetry` is always live and uncached (no local cache directory and no sweep verb; `--no-cache` is accepted as a
+compatibility no-op). `--pane-batch` serves the Manager App's batch child (JSON requests on stdin, JSON lines on
+stdout). Rules and evidence: the feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests:
+`bash scripts/run_tests.sh scripts/test_oc_telemetry.py` (frozen golden sessions under `scripts/fixtures/telemetry/`).
 
 **Stream/tool timing, for any role on supported backends:** `oc.sh telemetry --sid SID --phases` reports wall-clock minutes and
 shares for **wait for first output / thinking / writing tool calls / own tool execution / helper waits / idle gaps / other**. A program handle
@@ -2195,24 +1780,23 @@ does not itself background a process. A helper's suite counts in the helper's ow
 program phase reports include helpers through recorded parent links on either backend. Daemon refreshes use
 `created_at`→terminal `updated_at` (UTC), not the later poll's arrival. A refresh wrapper's task output can supply
 the exact daemon job identity; its own timeout does not finish the refresh. Missing terminal evidence stays flagged.
-**Helper waits** separate pure
-`oc_seat.sh wait`, `oc.sh seat wait`, `oc_seat wait` and Python/Claude-seat equivalents (including simple shell
-wrappers and tail/tee pipelines). Foreground waits move out of tools; overlapping own work takes priority, so
-parallel waits do not multiply time or erase real work. A shell mixing waits with tests/other work cannot be split
-from one clock: it stays in tools with `mixed_helper_wait`, not a guessed allocation. Launch/setup remains tools.
-For background waits, a successful synthetic shell completion (`shellID`, exit 0) must match a pure wait launch
-in the selected window; only no-step gaps from registration to that notification become helpers. No matching
-receipt, a timeout or an unrelated background test leaves gaps **idle**. A matched notification can extend the
-observed wall beyond the last completed step; unfinished waits are never extrapolated. Windows/forks never pull
-in a launch from before their boundary. The clocks measure observed waiting through notification, not exact helper
-CPU time. **Other** is remaining inside-step text, tails and unknown spans. **Active** = wall minus helper waits
-and idle gaps (including inside-step other); CLI shows both wall and active shares, pane rows label wall shares
-and hover/tap adds active shares and the blocking/background split. A text item often has no start clock: **streamed is not its first
-byte**, so that wait stays unknown. Missing clocks and incomplete steps are counted, never extrapolated.
-Multiple calls with no reasoning are counted as **unseparable**: their observed wait can hide server-buffered
-writing, and writing is unknown, not guessed. Tools can run while later calls stream: overlap is disclosed and
-shares are non-exclusive. Program/role totals are **summed session time**, with elapsed duration shown separately;
-parallel sessions are not mistaken for serial elapsed time.
+**Helper waits (historical transcript spans):** when analyzing older pre-cutover transcripts, pure legacy wait-shell
+invocations move out of tools into `helpers` (Destination 2 sessions use `oc.sh ring` instead of wait shells);
+overlapping own work takes priority, so parallel spans do not multiply time or erase real work. A shell mixing wait
+plumbing with tests or other work cannot be split from one clock: it stays in tools with `mixed_helper_wait`, not a
+guessed allocation. Launch/setup remains tools. For async shell completions in older transcripts, a successful synthetic
+completion (`shellID`, exit 0) must match a pure wait launch in the selected window; only no-step gaps from registration
+to that notification become helpers. No matching receipt, a timeout or an unrelated background test leaves gaps **idle**.
+A matched notification can extend the observed wall beyond the last completed step; unfinished spans are never
+extrapolated. Windows/forks never pull in a launch from before their boundary. The clocks measure observed elapsed
+waiting through notification, not exact helper CPU time. **Other** is remaining inside-step text, tails and unknown
+spans. **Active** = wall minus helper waits and idle gaps (including inside-step other); CLI shows both wall and active
+shares, pane rows label wall shares and hover/tap adds active shares and the blocking/background split. A text item
+often has no start clock: **streamed is not its first byte**, so that wait stays unknown. Missing clocks and incomplete
+steps are counted, never extrapolated. Multiple calls with no reasoning are counted as **unseparable**: their observed
+wait can hide server-buffered writing, and writing is unknown, not guessed. Tools can run while later calls stream:
+overlap is disclosed and shares are non-exclusive. Program/role totals are **summed session time**, with elapsed
+duration shown separately; parallel sessions are not mistaken for serial elapsed time.
 
 **Claude** reports exactly `phases unavailable` for phase telemetry, pane run segments
 and optimizer digests. Its former host-event and raw-stdout phase decoder is removed;
@@ -2220,16 +1804,23 @@ no native starts or zero-duration measurements are invented. Claude JSONL usage 
 remain available through the independent `usage_db_phases` reader.
 Method for OpenCode timing: [ap:H8JUSO] §2.
 
-**Neon (Antigravity)** sessions are listed by Program Core like the other two backends (`oc_meta.members`,
-`on_sockets`), and each one's launch facts (program, socket, parent, launch labels with title and stamp row) are its
-stored card through Program Core's own Antigravity reader (`Inventory._agy_card`); a card that cannot be read leaves
-the session out and marks its program or socket unread. Only the step timeline comes from the host database, read-only
-(`oc_telemetry.agy_steps`): every native hook, timed by its `native hook` event. One PreInvocation→PostInvocation model
-invocation is one step; tools run PreToolUse→PostToolUse with their paths, commands and Workflowy handles; the model's
-own time inside an invocation (wait, thinking, writing) has no separate clock and stays **other** (`agy_model_unsplit`).
-A Neon session with no hook records reports unavailable; a tool call whose PostToolUse never came stays
+**Neon (Antigravity)** sessions come from `Room` like the other two backends (`Room.open_sessions`, `Room.session`),
+with their transcripts decoded read-only through `agy_records` at the recorded transcript path. Antigravity transcript
+rows carry creation timestamps without split wait/thinking/writing clocks, so model time stays in **other**
+(`agy_model_unsplit`); a session with no hook/transcript records reports unavailable, and an unfinished tool call stays
 `missing_tool_time`.
-Tests: `python3 -m pytest scripts/test_oc_telemetry_phases.py scripts/test_oc_telemetry_claude_phases.py scripts/test_oc_telemetry_agy.py scripts/test_oc_telemetry.py scripts/test_oc_cli.py -q`.
+
+**Allocator telemetry, usage ledger, and wall-clock optimizer (joined `A2` / `O4` / Unit 9):**
+- `scripts/allocator_telemetry.py` reads declared v7 `usage.sqlite` facts read-only over an explicit UTC window (zero
+  migrations, private tables, ambient caches, or guessed rates; absent fields report `not recorded` / `not known`).
+- `scripts/oc_usage_db.py` (`build`, `report`, `speed`, `rates`, `sample`, `query`, `timers`, `backup`) writes the N-5
+  `meter_builds` row atomically on each v7 build commit (retention configured by `config/usage.json`
+  `meter_build_retention_days: 30`; see [usage-db.md](usage-db.md)).
+- `scripts/oc_optimizer.py` (`start`, `resume`, `done`, `skip`, `release`, `status`, `once-over`, `digest`, `install`)
+  reads solely through `Room` and records pass declarations through `engine.optimizer.store.record_pass_event`
+  (`sessions.row == "ANALYST.wallclock"` for clock passes; declarations are display-only and arm no doorbell).
+
+Tests: `bash scripts/run_tests.sh scripts/test_oc_telemetry_phases.py scripts/test_oc_telemetry_claude_phases.py scripts/test_oc_telemetry_agy.py scripts/test_oc_telemetry.py scripts/test_oc_cli.py`.
 
 ## Stall telemetry
 

@@ -1,6 +1,6 @@
 # The WSL backup
 
-> Destination 2 draft reconciled against locked Unit 8, F5/F8 and `[ap:95BZJ7]` contracts at `d2/part2 @ 271adb461`, including Dan's scope and simplicity rulings. Pending 10d source-edge reconciliation and C7 activation.
+> Destination 2 guide reconciled against joined `O7`/`O8` (`scripts/backup/*`, `scripts/oc_backup.py`), `J2` (`f01791884`), F5/F8 and `[ap:95BZJ7]` at `d2/part2 @ c0d11e6e1`.
 
 `oc.sh backup` versions the declared WSL home data, selected Windows files and local Git work in `E:\WSL-Backup\`, outside the home. A separate daily set goes to the Manager Library. Off-machine copying is the user's own system. Code lives in `scripts/backup/{catalog,decisions,vault,health,engine}.py`, behind `scripts/oc_backup.py`; `config/backup.json` is the Asset Catalog.
 
@@ -106,4 +106,4 @@ The Library nexus-data capsule is verified against its receipt and reconstructed
 
 ## Installation
 
-The Manager's explicit setup is `oc.sh backup init`, `oc.sh backup units --install`, and the Windows watchdog's `-Install` registration. The installer no longer installs History units as a side effect; History's installer owns those. `backup units` without the install flag is read-only. Root-only catalog reads use the narrow backup sudo rule.
+The Manager's explicit setup is `oc.sh backup init`, `oc.sh backup units --install` (which validates all six backup timers against `config/field_ownership.toml` via `oc_tripwire.check_timer_registry_for_enable`), and the Windows watchdog's `-Install` registration. The installer no longer installs History units as a side effect; History's installer owns those. `backup units` without the install flag is read-only. Root-only catalog reads use the narrow backup sudo rule.
