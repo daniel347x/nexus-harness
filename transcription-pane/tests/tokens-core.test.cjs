@@ -63,7 +63,8 @@ test('series stack in order, with and without cache reads, and the buckets add u
   assert.equal(all.max,Math.max(...all.totals));
   const row=A.all.rows[0];
   assert.equal(C.rowValue(row,'tokens',true),row.tokensNoCache);assert.equal(C.rowValue(row,'trips'),row.trips);
-  assert.equal(C.rowValue(row,'points',false,'claude'),row.cost.families.claude.points);
+  assert.equal(row.cost.families.claude.points,null,'v7 reports recorded value, not inferred subscription points');
+  assert.equal(C.rowValue(row,'points',false,'claude'),0,'unknown points contribute nothing to the chart stack');
 });
 
 test('the colour of a stacked bar under a height: its layer, or none above the stack, off the chart or on a sliver',()=>{
@@ -204,7 +205,8 @@ test('the caption and About say the window, mode, bucket, as-of and what the led
   const caption=C.caption(A.all,{programs:'all',filters:{}});
   assert.equal(caption.length,3);assert.match(caption[0],/^Tokens · all programs$/);
   assert.match(caption[1],/\(01-15 08:00Z → 01-15 11:00Z, 3\.0 h\) · in the window · 30 s buckets$/);
-  assert.match(caption[2],/^Ledger through 01-15 11:00Z \(build\) · line rules l1$/);
+  assert.equal(A.all.rules,'l2','the golden answer uses the v7 line rules');
+  assert.equal(caption[2],'Ledger through 01-15 11:00Z (build) · line rules '+A.all.rules);
   assert.match(C.caption(A.pieces,{programs:'all'})[1],/whole pieces/);
   assert.equal(C.selectionText(A.full,{programs:[{key:'[ap:FULLAA]',label:'The full fixture'}],filters:{kind:[{key:'audit',label:'audit'}]}}),'The full fixture · kind: audit');
   const said=C.honesty(A.all).join('\n');
@@ -223,7 +225,7 @@ test('the snapshot files: bucket by series, every row with the total, and a name
   const total=lines.slice(5).reduce((sum,line)=>sum+line.split(',').slice(-A.all.series.length).reduce((a,b)=>a+Number(b),0),0);
   assert.equal(total,A.all.totals.tokens);
   const table=C.csvBreakdown(A.full,{programs:[{key:'[ap:FULLAA]',label:'The full fixture'}]}).trim().split('\n');
-  assert.equal(table.length,3+1+A.full.rows.length+1);assert.ok(table.some(l=>/^unplaced,no line stamped,missing,/.test(l)));assert.ok(table.some(l=>/^program-wide,/.test(l)));
+  assert.equal(table.length,3+1+A.full.rows.length+1);assert.ok(table.some(l=>/^unplaced,not recorded,missing,/.test(l)));assert.ok(table.some(l=>/^program-wide,/.test(l)));
   assert.equal(C.fileStem(A.all,state),'tokens_20270115T0800Z_20270115T1100Z_all-programs');
   assert.equal(C.fileStem(A.pieces,{programs:[{key:'[ap:FULLAA]',label:'The full fixture'}]}),'tokens_20270115T1000Z_20270115T1100Z_pieces_The-full-fixture');
 });

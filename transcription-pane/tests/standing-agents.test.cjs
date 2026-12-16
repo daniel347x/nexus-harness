@@ -1,5 +1,5 @@
 // 🎛️ 📥 Standing agents (static/standing-agents.js): its pure helpers in a bare VM (no document, so nothing mounts), and the
-// two Programs pages' hooks (the section in the scroller, its stylesheet, its script before handle-links.js).
+// Programs page hooks (the section in the scroller, its stylesheet, its script before handle-links.js).
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -20,7 +20,8 @@ const plain = v => JSON.parse(JSON.stringify(v));  // the VM's arrays and object
 test('nothing mounts without a document, and the API is frozen', () => {
   assert.equal(SA.instance, null);
   assert.ok(Object.isFrozen(SA) && Object.isFrozen(SA.pure));
-  assert.deepEqual(plain(SA.AGENTS.map(a => [a.id, a.dock])), [['allocator', '[ap:5HJ140]'], ['inbox', '5d596123']]);
+  assert.deepEqual(plain(SA.AGENTS.map(a => [a.id, a.dock])),
+    getMetadata().standing_agents.map(a => [a.id, a.dock]), 'all declared standing roles, including Desk, reach the browser');
   assert.deepEqual(plain(SA.agents()), plain(SA.AGENTS), 'agents() is the same live list the AGENTS getter reads');
 });
 

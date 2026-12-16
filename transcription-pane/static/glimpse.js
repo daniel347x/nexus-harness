@@ -233,7 +233,7 @@ const glimpseView = (() => {
     return {read: () => kind.lookup().then(answer), write: (body, options) => kind.send(body, options).then(answer),
       describe: keys => kind.send({schemaVersion: 1, op: 'describe', keys}).then(answer), get: key => kind.lookup({key}).then(answer),
       subscribe: fn => kind.subscribe(() => {
-        const readError = kind.status?.() === 'error' || kind.status?.() === 'unavailable';
+        const readError = kind.status?.() === 'error';
         return fn(kind.gone() ? {ok: false, status: 404, data: null, error: ''}
           : kind.available ? {ok: true, status: 200, data: current(), error: readError ? 'unavailable' : ''}
           : {ok: false, status: 0, data: null, error: readError ? 'unavailable' : ''});

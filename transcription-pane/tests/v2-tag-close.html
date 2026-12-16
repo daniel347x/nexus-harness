@@ -7,7 +7,7 @@
 // Only startup, local storage and transport are fixture-owned. Every request and tag assignment is inert.
 // The App's trusted-input driver supplies real mouse presses and Escape; no production page or store is used.
 (async () => {
-  const checks = [], errors = [], observations = [], knownLegacyErrors = [];
+  const checks = [], errors = [], observations = [];
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const until = async (fn, name) => {
     for (let n = 0; n < 800; n++) { if (fn()) return; await sleep(5); }
@@ -190,20 +190,11 @@
       for (const width of [375, 390]) await scenario('Phone ' + width, () => currentHost(true, 'conversation', width));
     }
     for (const phone of [false, true]) await scenario('Legacy Saved ' + (phone ? 'phone' : 'desktop'), () => savedView(phone, metadata));
-    // The unchanged legacy editor passes pointerenter's event as cancelHover's optional owner.
-    // Retain that pre-existing exception explicitly; only that exact old handler is excluded here.
-    const unexpected = errors.filter(error => {
-      if (error.includes("Cannot read properties of undefined (reading 'ownerDocument')") &&
-          /HTMLDivElement\.cancelHover .*\/transcription-pane\/static\/item-tags\.js:418:30/.test(error)) {
-        knownLegacyErrors.push(error); return false;
-      }
-      return true;
-    });
-    check('No unexpected page errors or live requests occurred', unexpected.length === 0, unexpected);
+    check('No page errors or live requests occurred', errors.length === 0, errors);
   } catch (error) { checks.push({name: 'Fixture completion', passed: false, detail: String(error.stack || error)}); }
   const result = {passed: checks.filter(row => row.passed).length, failed: checks.filter(row => !row.passed).length,
-    checks, observations, knownLegacyErrors,
-    limitations: 'Isolated headless Chrome with actual desktop and phone markup, real shared modules and inert transport. Trusted mouse and Escape input. The unchanged legacy cancelHover pointerenter exception is retained separately. Phone-width Chrome is not physical iPhone or WebKit acceptance.'};
+    checks, observations,
+    limitations: 'Isolated headless Chrome with actual desktop and phone markup, real shared modules and inert transport. Trusted mouse and Escape input. Phone-width Chrome is not physical iPhone or WebKit acceptance.'};
   document.getElementById('results').textContent = JSON.stringify(result, null, 2);
   document.body.dataset.testPassed = String(result.failed === 0);
 })();

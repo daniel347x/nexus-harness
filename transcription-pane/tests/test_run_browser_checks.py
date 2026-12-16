@@ -1,7 +1,8 @@
 """Runner selection and completion reporting, without launching a browser or server."""
 import json
+import io
 import subprocess
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -41,6 +42,7 @@ def run_fixture(tmp_path, suite, *, real_time_markdown=False, marker='true', fai
             patch.object(entry_point, 'sweep_profiles'), patch.object(entry_point, 'check_nexus_md'), \
             patch.object(entry_point.http.server, 'ThreadingHTTPServer') as server, \
             patch.object(entry_point.threading, 'Thread'), patch.object(entry_point.time, 'sleep'), \
+            patch.object(entry_point.subprocess, 'check_output', side_effect=AssertionError('runner startup must stay offline')), \
             patch.object(entry_point.subprocess, 'run', side_effect=observe) as process:
         server.return_value.server_port = 12345
         chrome_profile.return_value.__enter__.return_value = profile
@@ -189,3 +191,24 @@ def test_browser_pair_refuses_windows_exe_binaries():
         args = parser.parse_args(bad)
         with pytest.raises(SystemExit):
             runner.browser_pair(parser, args)
+
+
+@pytest.mark.parametrize('endpoint', ['/api/app/metadata', '/transcription-pane/tests/v2-tag-close-metadata.json'])
+def test_fixture_handler_serves_the_real_builder_without_starting_the_app(endpoint):
+    handler = runner.FixtureFiles.__new__(runner.FixtureFiles)
+    handler.path = endpoint
+    handler.wfile = io.BytesIO()
+    handler.send_response = Mock()
+    handler.send_header = Mock()
+    handler.end_headers = Mock()
+    payload = b'{"commit":"fixture builder output"}\n'
+    with patch.object(runner.subprocess, 'check_output', return_value=payload) as build:
+        handler.do_GET()
+    command = build.call_args.args[0]
+    assert command == [runner.sys.executable, '-c',
+                       'import json, app_metadata; print(json.dumps(app_metadata.build_metadata()))']
+    assert build.call_args.kwargs['cwd'] == runner.REPO_ROOT
+    assert build.call_args.kwargs['timeout'] == 60
+    handler.send_response.assert_called_once_with(200)
+    handler.send_header.assert_called_once_with('Content-Type', 'application/json')
+    assert handler.wfile.getvalue() == payload
