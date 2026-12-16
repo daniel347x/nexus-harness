@@ -293,19 +293,20 @@ def test_caller_seat_hold_and_identity_refusals(tmp_path, monkeypatch, capsys):
         assert err_multi["code"] == "several_identities"
         assert calls == []
 
-        # 4. Mid-batch seat loss stops remaining jobs immediately.
+        # 4a. Revoking holds_seat during oc_create_session refuses job 0 atomically in Tx 1 (require_seat)
+        # with zero session row and zero M1 row written, and refuses job 1 with zero second create call.
         two_jobs = _write_jobs(tmp_path, [
             {"key": "m1", "agent": "sol61", "model": "openai/gpt-6-sol", "socket": "[ap:SCK4A]"},
             {"key": "m2", "agent": "sol61", "model": "openai/gpt-6-sol", "socket": "[ap:SCK4B]"},
         ], name="two_jobs.json")
 
-        def revoke_after_first(**kwargs):
+        def revoke_during_first_create(**kwargs):
             calls.append(dict(kwargs))
             with store.write("state") as tx:
                 tx.execute("UPDATE sessions SET holds_seat = 0 WHERE id = 'ses_cond_1'")
             return {"id": f"ses_worker_{len(calls)}"}
 
-        monkeypatch.setattr(oc_client, "oc_create_session", revoke_after_first)
+        monkeypatch.setattr(oc_client, "oc_create_session", revoke_during_first_create)
         rc = oc_step.main(
             ["[ap:PRG1]", "--return", "[ap:RET4]", "--jobs-file", str(two_jobs), "--json"],
             store=store, room=room, catalog=_CATALOG,
@@ -313,10 +314,41 @@ def test_caller_seat_hold_and_identity_refusals(tmp_path, monkeypatch, capsys):
         )
         assert rc == 1
         out = json.loads(capsys.readouterr().out)
-        assert out["jobs"][0]["status"] == "started"
+        assert out["jobs"][0]["status"] == "refused"
+        assert out["jobs"][0]["code"] == "not_holder"
         assert out["jobs"][1]["status"] == "refused"
         assert out["jobs"][1]["code"] == "not_holder"
         assert len(calls) == 1
+        assert store.read("SELECT id FROM sessions WHERE id = 'ses_worker_1'") == []
+        assert store.read("SELECT id FROM messages WHERE key = 'step:[ap:RET4]:m1'") == []
+
+        # 4b. Revoking holds_seat AFTER job 0 commits leaves job 0 started and stops job 1 immediately.
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET holds_seat = 1 WHERE id = 'ses_cond_1'")
+        calls_b = _stub_opencode_create(monkeypatch)
+        orig_dispatch = oc_step.oc_seat.dispatch_two_tx
+        dispatched = []
+
+        def dispatch_then_revoke(**kwargs):
+            res = orig_dispatch(**kwargs)
+            dispatched.append(res)
+            with store.write("state") as tx:
+                tx.execute("UPDATE sessions SET holds_seat = 0 WHERE id = 'ses_cond_1'")
+            return res
+
+        monkeypatch.setattr(oc_step.oc_seat, "dispatch_two_tx", dispatch_then_revoke)
+        rc_b = oc_step.main(
+            ["[ap:PRG1]", "--return", "[ap:RET4]", "--jobs-file", str(two_jobs), "--json"],
+            store=store, room=room, catalog=_CATALOG,
+            env={"OPENCODE_SESSION_ID": "ses_cond_1"}, now=200.0,
+        )
+        assert rc_b == 1
+        out_b = json.loads(capsys.readouterr().out)
+        assert out_b["jobs"][0]["status"] == "started"
+        assert out_b["jobs"][1]["status"] == "refused"
+        assert out_b["jobs"][1]["code"] == "not_holder"
+        assert len(calls_b) == 1
+        assert len(dispatched) == 1
     finally:
         store.close()
 
