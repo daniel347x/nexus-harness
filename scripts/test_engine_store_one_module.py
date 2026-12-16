@@ -75,10 +75,13 @@ def test_write_takes_one_module():
         ("purge", "state"),
         ("state", "supervision"),
     })
-    assert len(ALLOWED_MODULE_COMPOSITIONS) == 16
+    assert len(ALLOWED_MODULE_COMPOSITIONS) == 17
     assert ALLOWED_MODULE_PAIRS == frozenset(c for c in ALLOWED_MODULE_COMPOSITIONS if len(c) == 2)
     assert all("warm" not in c for c in ALLOWED_MODULE_COMPOSITIONS)
-    assert {c for c in ALLOWED_MODULE_COMPOSITIONS if "desk" in c} == {("desk", "state")}
+    assert {c for c in ALLOWED_MODULE_COMPOSITIONS if "desk" in c} == {
+        ("desk", "state"),
+        ("desk", "purge", "state", "supervision"),
+    }
 
     store = Store.memory()
     try:
@@ -481,7 +484,7 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
         }
         assert set(rows) == set(expected_kept)
         assert rows["engine"] == (11, 11, 10)
-        assert rows["state"] == (7, 7, 7)
+        assert rows["state"] == (8, 8, 8)
         assert rows["desk"] == (4, 4, 4)
         assert rows["prog.boom"] == (3, 3, 3)
         assert rows["relay"] == (2, 2, 2)
@@ -621,7 +624,7 @@ def test_open_refuses_mnt_path():
 def test_two_static_pairs_admitted_any_other_set_refused():
     store = Store.memory()
     try:
-        assert ensure_state(store) == 7
+        assert ensure_state(store) == 8
         assert store.schema("desk", DESK_SCHEMA) == 4
         assert store.schema("alloc", ALLOC_SCHEMA) == 4
         assert store.schema("mark", MARK_SCHEMA) == 2

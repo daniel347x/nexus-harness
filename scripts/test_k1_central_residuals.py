@@ -272,7 +272,7 @@ def test_x12_unit_registry_and_watched_units_c1_rows_and_halt_classes() -> None:
 
 def test_all_write_module_selectors_canonical_against_production_toml() -> None:
     """Every *_write_modules() selector resolves to one of the 16 locked ALLOWED_MODULE_COMPOSITIONS."""
-    assert len(engine_store.ALLOWED_MODULE_COMPOSITIONS) == 16
+    assert len(engine_store.ALLOWED_MODULE_COMPOSITIONS) == 17
     assert "pre_effect_write_modules" in STATE_ALL
     assert "claim_write_modules" in STATE_ALL
 

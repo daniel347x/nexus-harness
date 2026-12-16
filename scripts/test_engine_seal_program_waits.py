@@ -103,7 +103,7 @@ def test_generalized_write_modules_helpers_and_16_tuple_compositions(
 
     # Verify all 16 static compositions open cleanly, while warm/desk-3-tuple/unsorted refuse loudly,
     # and backup_watch_health is NOT in operations's exact table set.
-    assert len(ALLOWED_MODULE_COMPOSITIONS) == 16
+    assert len(ALLOWED_MODULE_COMPOSITIONS) == 17
     store = Store.memory()
     state_schema.ensure(store)
     try:
