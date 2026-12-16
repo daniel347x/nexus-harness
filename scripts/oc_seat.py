@@ -1414,8 +1414,63 @@ def _start_engine_session(
     room: Room | None = None,
     record_refusal: bool = True,
     reply_out: dict[str, Any] | None = None,
-) -> str:
-    """Execute Tx 1 session birth on the resolved engine and return the new session id."""
+    sealed_writer: bool = False,
+    output_tokens: int | None = None,
+    one_shot_user: str | None = None,
+    start_key: str | None = None,
+) -> str | dict[str, Any]:
+    """Execute Tx 1 session birth on the resolved engine and return the session id (or host reply dict for sealed_writer)."""
+    if type(sealed_writer) is not bool:
+        raise oc_backend.SeatError(
+            "❌ invalid_argument: sealed_writer must be bool",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if output_tokens is not None and (type(output_tokens) is not int or not (0 < output_tokens < 2**63)):
+        raise oc_backend.SeatError(
+            "❌ invalid_argument: output_tokens must be a positive 64-bit integer",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if start_key is not None and (not isinstance(start_key, str) or not start_key.strip()):
+        raise oc_backend.SeatError(
+            "❌ invalid_argument: start_key must be a non-empty string",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if sealed_writer:
+        if engine != "claude" or fork_base is not None:
+            raise oc_backend.SeatError(
+                "❌ invalid_argument: sealed_writer requires Claude non-fork launch",
+                oc_backend.EXIT_ERROR,
+                code="invalid_argument",
+            )
+        if not (isinstance(one_shot_user, str) and one_shot_user.strip()):
+            raise oc_backend.SeatError(
+                "❌ invalid_argument: sealed_writer requires a non-empty one_shot_user string",
+                oc_backend.EXIT_ERROR,
+                code="invalid_argument",
+            )
+    else:
+        if one_shot_user is not None:
+            raise oc_backend.SeatError(
+                "❌ invalid_argument: one_shot_user requires sealed_writer=True",
+                oc_backend.EXIT_ERROR,
+                code="invalid_argument",
+            )
+        if output_tokens is not None and (engine != "claude" or fork_base is not None):
+            raise oc_backend.SeatError(
+                "❌ invalid_argument: output_tokens requires Claude non-fork launch",
+                oc_backend.EXIT_ERROR,
+                code="invalid_argument",
+            )
+        if start_key is not None and engine == "claude" and fork_base is not None:
+            raise oc_backend.SeatError(
+                "❌ invalid_argument: start_key cannot be combined with Claude fork",
+                oc_backend.EXIT_ERROR,
+                code="invalid_argument",
+            )
+
     start_args: dict[str, Any] = {
         "role": role,
         "row": row,
@@ -1481,13 +1536,13 @@ def _start_engine_session(
             reader = f3_fillers.read_openrouter_preflight if openrouter_preflight_reader is None else openrouter_preflight_reader
             eff_preflight["openrouter"] = reader()
 
-        start_key = f"start:{uuid.uuid4().hex}"
+        eff_start_key = start_key.strip() if start_key is not None else f"start:{uuid.uuid4().hex}"
         if fork_base is not None:
             try:
                 with store.write(state_pkg.start_write_modules()) as tx:
                     state_sessions.pre_effect_start(
                         tx,
-                        start_key=start_key,
+                        start_key=eff_start_key,
                         engine="opencode",
                         native_source=fork_base,
                         start_args=start_args,
@@ -1521,7 +1576,7 @@ def _start_engine_session(
                             session=None,
                             program=program,
                             source=fork_base,
-                            start_key=start_key,
+                            start_key=eff_start_key,
                             engine="opencode",
                             outcome="error",
                             now=time.time(),
@@ -1605,7 +1660,7 @@ def _start_engine_session(
                     preflight=eff_preflight or None,
                     start_args=start_args,
                     native_source=fork_base,
-                    start_key=start_key,
+                    start_key=eff_start_key,
                     post_create_refusal_mode=True,
                     catalog=catalog,
                     env=env,
@@ -1712,6 +1767,14 @@ def _start_engine_session(
             rpc_params["prompt_source"] = eff_ps
     elif fork_base is not None and prompt_source is not None:
         rpc_params["prompt_source"] = prompt_source
+    if engine == "claude" and fork_base is None:
+        if sealed_writer:
+            rpc_params["sealed_writer"] = True
+            rpc_params["one_shot_user"] = one_shot_user
+        if output_tokens is not None:
+            rpc_params["output_tokens"] = output_tokens
+        if start_key is not None:
+            rpc_params["start_key"] = start_key.strip()
 
     conn = host if host is not None else oc_backend.connect(require_seats=(engine == "claude"), wait=True)
     if engine == "claude":
@@ -1735,6 +1798,10 @@ def _start_engine_session(
             oc_backend.EXIT_ERROR,
             code="host_missing_id",
         )
+    if reply_out is not None and isinstance(reply, Mapping):
+        reply_out["host_reply"] = dict(reply)
+    if sealed_writer:
+        return dict(reply)
     return new_id
 
 
@@ -1798,6 +1865,12 @@ def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host:
     raise RuntimeError(f"cannot stop session {sid}: unsupported engine {engine!r}")
 
 
+# @beacon[
+#   id=oc-seat@dispatch_two_tx,
+#   slice_labels=opc-seat-lifecycle,opc-pane,
+#   kind=ast,
+#   comment=ONE admitted two-transaction start client across Claude, OpenCode, and Antigravity (I-3 session, listed job, or Dan-door App attestation + X11 admission + Tx 1 birth + Tx 2 M1/ring/X8 + optional delivery watch), plus the K2e sealed_writer=True one-shot Claude passthrough into extended Host.launch (forwarding sealed_writer, output_tokens, one_shot_user, start_key; skipping Tx 2 async M1; closing the row via attested sessions.request_close in finally).,
+# ]
 def dispatch_two_tx(
     *,
     store: Store,
@@ -1849,13 +1922,27 @@ def dispatch_two_tx(
     provider_data_path: Path | str | None = None,
     openrouter_preflight_reader: Callable[..., dict[str, Any]] | None = None,
     record_refusal: bool = True,
+    sealed_writer: bool = False,
+    output_tokens: int | None = None,
 ) -> dict[str, Any]:
-    """Two-transaction dispatch: check M1 key → Tx 1 session row → Tx 2 M1 + ring + X8 fillers → optional watch."""
+    """Two-transaction dispatch (or sealed one-shot Claude writer passthrough when sealed_writer=True)."""
     from engine.state import _write_modules_for, close_write_modules, seat_write_modules
 
     if delivery not in ("steer", "queue"):
         raise oc_backend.SeatError(
             f"❌ invalid_argument: delivery must be 'steer' or 'queue', got {delivery!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if type(sealed_writer) is not bool:
+        raise oc_backend.SeatError(
+            "❌ invalid_argument: sealed_writer must be bool",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if output_tokens is not None and (type(output_tokens) is not int or not (0 < output_tokens < 2**63)):
+        raise oc_backend.SeatError(
+            "❌ invalid_argument: output_tokens must be a positive 64-bit integer",
             oc_backend.EXIT_ERROR,
             code="invalid_argument",
         )
@@ -1871,18 +1958,44 @@ def dispatch_two_tx(
             oc_backend.EXIT_ERROR,
             code="invalid_argument",
         )
+    if sealed_writer:
+        if engine != "claude":
+            raise oc_backend.SeatError(
+                f"❌ invalid_argument: sealed_writer requires engine='claude', got {engine!r}",
+                oc_backend.EXIT_ERROR,
+                code="invalid_argument",
+            )
+        if fork_base is not None or standing_role is not None or parent is not None or program is not None:
+            raise oc_backend.SeatError(
+                "❌ invalid_argument: sealed_writer requires freestanding non-fork worker (program=None, parent=None, standing_role=None, fork_base=None)",
+                oc_backend.EXIT_ERROR,
+                code="invalid_argument",
+            )
+        if not (isinstance(body, str) and body.strip()):
+            raise oc_backend.SeatError(
+                "❌ invalid_argument: sealed_writer requires a non-empty user body string",
+                oc_backend.EXIT_ERROR,
+                code="invalid_argument",
+            )
+        if not (isinstance(m1_key, str) and m1_key.strip()):
+            raise oc_backend.SeatError(
+                "❌ invalid_argument: sealed_writer requires a non-empty m1_key (operationId start_key)",
+                oc_backend.EXIT_ERROR,
+                code="invalid_argument",
+            )
 
-    # Pre-Tx-1 key deduplication: an existing M1 key starts nothing and returns that M1.
-    existing = room.message_by_key(m1_key)
-    if isinstance(existing, dict) and existing.get("ok") is True and isinstance(existing.get("data"), dict):
-        row_data = existing["data"]
-        return {
-            "session": row_data["to"],
-            "message_id": row_data["id"],
-            "key": m1_key,
-            "ring_id": None,
-            "deduped": True,
-        }
+    # Pre-Tx-1 key deduplication: an existing M1 key starts nothing and returns that M1 (skipped for sealed_writer: zero messages side channel).
+    if not sealed_writer:
+        existing = room.message_by_key(m1_key)
+        if isinstance(existing, dict) and existing.get("ok") is True and isinstance(existing.get("data"), dict):
+            row_data = existing["data"]
+            return {
+                "session": row_data["to"],
+                "message_id": row_data["id"],
+                "key": m1_key,
+                "ring_id": None,
+                "deduped": True,
+            }
 
     # Resolve caller identity (I-3 session caller, listed-job act-5 start, or Dan-door App start).
     caller_id: str | None = None
@@ -1933,7 +2046,8 @@ def dispatch_two_tx(
         job_sender = f"job:{bare_unit}"
     elif attested_app_start:
         try:
-            app_sender = _attest_app_dan_door(env, required_act=app_act or "mail", door=door)
+            eff_app_act = app_act or ("note_writer" if sealed_writer else "mail")
+            app_sender = _attest_app_dan_door(env, required_act=eff_app_act, door=door)
         except oc_backend.SeatError as err:
             _record_seat_refusal(
                 store,
@@ -1962,7 +2076,11 @@ def dispatch_two_tx(
             )
             raise oc_backend.SeatError(f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code) from None
 
-    eff_parent = None if (attested_job_start or attested_app_start) else (parent if parent is not None else caller_id)
+    eff_parent = (
+        None
+        if (attested_job_start or attested_app_start or sealed_writer)
+        else (parent if parent is not None else caller_id)
+    )
     dispatch_caller = job_sender if attested_job_start else (app_sender if attested_app_start else caller_id)
     if (
         not attested_job_start
@@ -2080,6 +2198,137 @@ def dispatch_two_tx(
 
     seat_addr = f"role:{standing_role}" if standing_role else None
     loaded_exts = None
+    host_reply_meta: dict[str, Any] = {}
+    if sealed_writer:
+        sealed_sid: str | None = None
+        sealed_reply: dict[str, Any] | None = None
+        sealed_writer_result: dict[str, Any] | None = None
+        succeeded = False
+        try:
+            started = _start_engine_session(
+                store=store,
+                engine=engine,
+                role=role,
+                program=program,
+                socket=socket,
+                parent=eff_parent,
+                model=model,
+                requested_model=requested_model,
+                requested_ladder=requested_ladder,
+                requested_rung=requested_rung,
+                variant=variant,
+                title=title,
+                agent=agent,
+                row=row,
+                target=target,
+                seat=None,
+                excluded_families=excluded_families,
+                auto_resume_on_mail=0,
+                close_on_done=close_on_done,
+                caller_id=caller_id,
+                env=env,
+                attested_job_start=attested_job_start,
+                catalog=catalog,
+                host=host,
+                fork_base=None,
+                before=None,
+                override_context=override_context,
+                cwd=cwd,
+                system_prompt=system_prompt,
+                require_seat=require_seat,
+                prompt_source=prompt_source,
+                pool=pool,
+                pool_read=pool_read,
+                preflight=preflight,
+                config_path=config_path,
+                provider_data_path=provider_data_path,
+                openrouter_preflight_reader=openrouter_preflight_reader,
+                room=room,
+                record_refusal=record_refusal,
+                reply_out=host_reply_meta,
+                sealed_writer=True,
+                output_tokens=output_tokens,
+                one_shot_user=body,
+                start_key=m1_key.strip(),
+            )
+            if not isinstance(started, Mapping):
+                raise oc_backend.SeatError(
+                    "❌ host_invalid_reply: sealed_writer launch returned a non-mapping reply",
+                    oc_backend.EXIT_ERROR,
+                    code="host_invalid_reply",
+                )
+            sealed_reply = dict(started)
+            sealed_sid = str(
+                sealed_reply.get("session")
+                or sealed_reply.get("execution_id")
+                or sealed_reply.get("id")
+                or ""
+            )
+            raw_writer_result = sealed_reply.get("writer_result")
+            if not isinstance(raw_writer_result, Mapping):
+                raise oc_backend.SeatError(
+                    "❌ host_missing_writer_result: host launch returned no writer_result",
+                    oc_backend.EXIT_ERROR,
+                    code="host_missing_writer_result",
+                )
+            sealed_writer_result = dict(raw_writer_result)
+            succeeded = True
+        except Exception as exc:
+            if not sealed_sid:
+                from claude_headless.errors import error_extra
+
+                extra = error_extra(exc)
+                raw_sid = extra.get("execution_id") or extra.get("session")
+                if isinstance(raw_sid, str) and raw_sid.strip():
+                    sealed_sid = raw_sid.strip()
+            raise
+        finally:
+            if sealed_sid:
+                try:
+                    with store.write(close_write_modules()) as close_tx:
+                        if attested_app_start:
+                            state_sessions.request_close(
+                                close_tx,
+                                session=sealed_sid,
+                                env=env,
+                                attested_actor=True,
+                                door=door,
+                                now=now,
+                            )
+                        elif attested_job_start:
+                            state_sessions.request_close(
+                                close_tx,
+                                session=sealed_sid,
+                                env=env,
+                                attested_actor=True,
+                                now=now,
+                            )
+                        else:
+                            state_sessions.request_close(
+                                close_tx,
+                                session=sealed_sid,
+                                by=caller_id,
+                                env=env,
+                                now=now,
+                            )
+                except StateRefused as close_exc:
+                    if close_exc.code != "already_closed" and succeeded:
+                        raise oc_backend.SeatError(
+                            f"❌ {close_exc.code}: {close_exc.message}",
+                            oc_backend.EXIT_ERROR,
+                            code=close_exc.code,
+                        ) from None
+        return {
+            "session": sealed_sid,
+            "generation": sealed_reply.get("generation"),
+            "key": m1_key,
+            "engine": engine,
+            "deduped": False,
+            "message_id": None,
+            "ring_id": None,
+            "writer_result": sealed_writer_result,
+        }
+
     try:
         if seat_addr is not None:
             tx2_modules = seat_write_modules()
@@ -2098,7 +2347,6 @@ def dispatch_two_tx(
     )
 
     # Tx 1: create session row.
-    host_reply_meta: dict[str, Any] = {}
     sid = _start_engine_session(
         store=store,
         engine=engine,
@@ -2140,7 +2388,9 @@ def dispatch_two_tx(
         room=room,
         record_refusal=record_refusal,
         reply_out=host_reply_meta,
+        output_tokens=output_tokens,
     )
+    assert isinstance(sid, str)
 
     # Tx 2: insert M1 (or seat case 2 with M1 for standing_role) + dispatcher I-10 ring + registered X8 hooks.
     ring_id: int | None = None

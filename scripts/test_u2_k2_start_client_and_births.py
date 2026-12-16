@@ -1168,3 +1168,668 @@ def test_real_private_store_births_all_three_engines_protections_and_cq1_seam(tm
         assert "oc_stamp" not in sys.modules
     finally:
         store.close()
+
+
+# ------------------------------------------------------------------ 7. K2e sealed one-shot writer passthrough
+
+
+def _write_ownership_with_note_writer(tmp_path: Path) -> Path:
+    """Create a private tmp_path copy of config/field_ownership.toml adding 'note_writer' to app:oc-manager-app."""
+    src = identity.DEFAULT_OWNERSHIP_CONFIG.read_text(encoding="utf-8")
+    needle = '"mail", "close"'
+    assert needle in src
+    dst = tmp_path / "field_ownership.toml"
+    dst.write_text(src.replace(needle, '"mail", "note_writer", "close"', 1), encoding="utf-8")
+    return dst
+
+
+class _SealedWriterHost:
+    """Private-store fake Claude HostConnection modeling H6's extended Host.launch (@eff14bc64)."""
+
+    def __init__(
+        self,
+        store: Store,
+        *,
+        config_path: Path,
+        run_dir: Path,
+        cwd: Path,
+        mode: str = "ok",
+    ):
+        self.store = store
+        self.config_path = config_path
+        self.run_dir = run_dir
+        self.cwd = cwd
+        self.mode = mode
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self._seq = 0
+
+    def call(self, method: str, **params: Any) -> dict[str, Any]:
+        self._seq += 1
+        self.calls.append((method, dict(params)))
+        if method != "launch":
+            raise AssertionError(f"unexpected host IPC verb {method!r}; K2e uses existing 'launch' only")
+        if self.mode == "pre_row_refuse":
+            raise oc_backend.SeatError(
+                "❌ invalid_argument: legacy host lacks sealed_writer",
+                oc_backend.EXIT_ERROR,
+                error={"code": "invalid_argument", "message": "legacy host lacks sealed_writer", "extra": {}},
+            )
+
+        sid = f"cc-k2e-{self._seq:04d}"
+        core_row: dict[str, Any] = {
+            "id": sid,
+            "engine": "claude",
+            "program": params.get("program"),
+            "program_kind": params.get("program_kind") or "freestanding",
+            "socket": params.get("socket_handle"),
+            "parent": params.get("parent"),
+            "role": params.get("role") or "worker",
+            "requested_model": params.get("model"),
+            "requested_ladder": params.get("requested_ladder"),
+            "requested_rung": params.get("requested_rung"),
+            "seat": params.get("seat"),
+            "generation": 1,
+            "boot_id": "boot-k2e",
+            "binding_sha256": hashlib.sha256(sid.encode()).hexdigest(),
+            "run_dir": str(self.run_dir),
+            "cwd": str(params.get("cwd") or self.cwd),
+            "effort": params.get("effort") or "high",
+            "close_on_done": params.get("close_on_done", 1),
+            "prompt_source": params.get("prompt_source"),
+        }
+        pre = _healthy_claude_preflight(self.config_path)
+        try:
+            with self.store.write(state_pkg.start_write_modules()) as tx:
+                state_sessions.start(
+                    tx,
+                    core_row=core_row,
+                    preflight=pre,
+                    start_args=params.get("start_args"),
+                    start_key=params.get("start_key"),
+                    catalog=oc_seat.load_provider_catalog(),
+                    now=300.0 + self._seq,
+                )
+        except StateRefused as exc:
+            raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
+
+        if self.mode == "post_init_error":
+            raise oc_backend.SeatError(
+                "❌ claude_writer_error: synthetic provider failure",
+                oc_backend.EXIT_ERROR,
+                error={
+                    "code": "claude_writer_error",
+                    "message": "synthetic provider failure",
+                    "extra": {"execution_id": sid, "generation": 1, "subtype": "error_during_execution"},
+                },
+            )
+        if self.mode == "pre_init_already_closed":
+            with self.store.write(state_pkg.close_write_modules()) as close_tx:
+                state_sessions.request_close(
+                    close_tx,
+                    session=sid,
+                    failed_start_by_host=True,
+                    now=301.0 + self._seq,
+                )
+            raise oc_backend.SeatError(
+                "❌ initialize_failed: init handshake failed",
+                oc_backend.EXIT_ERROR,
+                error={
+                    "code": "initialize_failed",
+                    "message": "init handshake failed",
+                    "extra": {"execution_id": sid, "generation": 1},
+                },
+            )
+        if self.mode == "missing_writer_result":
+            return {"execution_id": sid, "generation": 1, "model": params.get("model"), "route_supported": True}
+
+        reply: dict[str, Any] = {
+            "execution_id": sid,
+            "generation": 1,
+            "model": params.get("model"),
+            "route_supported": True,
+        }
+        if params.get("sealed_writer"):
+            reply["writer_result"] = {
+                "text": f"Refined: {params['one_shot_user']}",
+                "model": params.get("model"),
+                "account": "max1",
+                "duration_ms": 420,
+                "usage": {"input_tokens": 120, "output_tokens": 45},
+                "is_error": False,
+                "subtype": "success",
+            }
+        return reply
+
+
+def test_k2e_sealed_writer_forwards_launch_args_skips_m1_and_closes_app_attested(tmp_path: Path, monkeypatch):
+    store, room = _make_full_store(tmp_path / "k2e_happy.sqlite3")
+    try:
+        _seed_primary_and_programs(store)
+        cfg = tmp_path / ".oc_config.json"
+        cfg.write_text(
+            json.dumps({"claude_max_seats": 1, "claude_quota_seven_day": 0.97, "max_live_manager_forks": 12}),
+            encoding="utf-8",
+        )
+        run_dir = tmp_path / "run"
+        cwd = tmp_path / "cwd"
+        run_dir.mkdir()
+        cwd.mkdir()
+
+        ownership = _write_ownership_with_note_writer(tmp_path)
+        monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", ownership)
+        monkeypatch.setattr(identity, "attested_unit", lambda environ=None: ("app", "oc-manager-app"))
+
+        host = _SealedWriterHost(store, config_path=cfg, run_dir=run_dir, cwd=cwd, mode="ok")
+
+        res = oc_seat.dispatch_two_tx(
+            store=store,
+            room=room,
+            engine="claude",
+            role="worker",
+            program=None,
+            socket=None,
+            body="Rewrite this note cleanly.",
+            system_prompt="You are Dan's Refine writer.",
+            model="anthropic/claude-opus-5-5",
+            requested_model="anthropic/claude-opus-5-5",
+            variant="high",
+            close_on_done=1,
+            no_auto_resume=True,
+            m1_key="app:note-writer:op-123",
+            attested_app_start=True,
+            app_act="note_writer",
+            door="paired:dan-iphone",
+            sealed_writer=True,
+            output_tokens=4096,
+            cwd=str(cwd),
+            env={},
+            catalog=oc_seat.load_provider_catalog(),
+            host=host,
+            now=400.0,
+        )
+
+        # Single existing 'launch' verb only (zero new IPC verb, zero redundant close_session call).
+        assert len(host.calls) == 1
+        verb, rpc = host.calls[0]
+        assert verb == "launch"
+        assert rpc["sealed_writer"] is True
+        assert rpc["output_tokens"] == 4096
+        assert rpc["one_shot_user"] == "Rewrite this note cleanly."
+        assert rpc["start_key"] == "app:note-writer:op-123"
+        assert rpc["system_prompt"] == "You are Dan's Refine writer."
+        assert rpc["role"] == "worker"
+        assert rpc["close_on_done"] == 1
+        assert rpc["parent"] is None
+        assert rpc["program"] is None
+        assert rpc["start_args"]["auto_resume_on_mail"] == 0
+
+        # Return shape carries writer_result and zero M1/ring ids.
+        sid = res["session"]
+        assert sid == "cc-k2e-0001"
+        assert res["generation"] == 1
+        assert res["key"] == "app:note-writer:op-123"
+        assert res["engine"] == "claude"
+        assert res["deduped"] is False
+        assert res["message_id"] is None
+        assert res["ring_id"] is None
+        assert res["writer_result"]["text"] == "Refined: Rewrite this note cleanly."
+        assert res["writer_result"]["account"] == "max1"
+        assert res["writer_result"]["is_error"] is False
+
+        # Zero M1/dispatcher-ring rows inserted into messages (only F5 deadline:* from sessions.start, returned by request_close).
+        non_deadline = store.read("SELECT id, kind, key FROM messages WHERE key NOT LIKE 'deadline:%'")
+        assert non_deadline == []
+        assert store.read("SELECT id FROM messages WHERE state = 'waiting'") == []
+
+        # Row closed cleanly in finally via App-attested request_close.
+        row = room.session(sid, live=False)["data"]
+        assert row["close_requested_at"] is not None
+        assert row["close_requested_by"] == "app:oc-manager-app"
+
+        # Seat cap (1) is immediately freed so a second sealed call (defaulting app_act -> 'note_writer') succeeds.
+        res2 = oc_seat.dispatch_two_tx(
+            store=store,
+            room=room,
+            engine="claude",
+            role="worker",
+            program=None,
+            socket=None,
+            body="Second note.",
+            system_prompt="You are Reply.",
+            model="anthropic/claude-opus-5-5",
+            requested_model="anthropic/claude-opus-5-5",
+            variant="high",
+            close_on_done=1,
+            m1_key="app:note-writer:op-124",
+            attested_app_start=True,
+            app_act=None,
+            door="cloudflare_access:dan@example.com",
+            sealed_writer=True,
+            cwd=str(cwd),
+            env={},
+            catalog=oc_seat.load_provider_catalog(),
+            host=host,
+            now=405.0,
+        )
+        assert res2["session"] == "cc-k2e-0002"
+        assert "output_tokens" not in host.calls[-1][1]
+        assert room.session("cc-k2e-0002", live=False)["data"]["close_requested_by"] == "app:oc-manager-app"
+        assert store.read("SELECT id, kind, key FROM messages WHERE key NOT LIKE 'deadline:%'") == []
+        assert store.read("SELECT id FROM messages WHERE state = 'waiting'") == []
+    finally:
+        store.close()
+
+
+def test_k2e_sealed_writer_closes_row_on_host_error_and_enforces_attestation_and_x11(tmp_path: Path, monkeypatch):
+    store, room = _make_full_store(tmp_path / "k2e_errors.sqlite3")
+    try:
+        _seed_primary_and_programs(store)
+        cfg = tmp_path / ".oc_config.json"
+        cfg.write_text(
+            json.dumps({"claude_max_seats": 50, "claude_quota_seven_day": 0.97, "max_live_manager_forks": 12}),
+            encoding="utf-8",
+        )
+        run_dir = tmp_path / "run"
+        cwd = tmp_path / "cwd"
+        run_dir.mkdir()
+        cwd.mkdir()
+
+        monkeypatch.setattr(identity, "attested_unit", lambda environ=None: ("app", "oc-manager-app"))
+
+        # (a) Production field_ownership.toml lacks 'note_writer' until K1 adds it -> refuses act_not_listed with 0 host calls.
+        host_ok = _SealedWriterHost(store, config_path=cfg, run_dir=run_dir, cwd=cwd, mode="ok")
+        with pytest.raises(oc_backend.SeatError) as exc_act:
+            oc_seat.dispatch_two_tx(
+                store=store,
+                room=room,
+                engine="claude",
+                role="worker",
+                program=None,
+                socket=None,
+                body="note",
+                system_prompt="sys",
+                model="anthropic/claude-opus-5-5",
+                requested_model="anthropic/claude-opus-5-5",
+                variant="high",
+                close_on_done=1,
+                m1_key="app:note-writer:no-act",
+                attested_app_start=True,
+                app_act="note_writer",
+                door="paired:dan-iphone",
+                sealed_writer=True,
+                env={},
+                catalog=oc_seat.load_provider_catalog(),
+                host=host_ok,
+            )
+        assert exc_act.value.code == "act_not_listed"
+        assert host_ok.calls == []
+
+        # Enable 'note_writer' in private tmp_path ownership copy for remaining cases.
+        ownership = _write_ownership_with_note_writer(tmp_path)
+        monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", ownership)
+
+        # (b) Dan door required (loopback / None refused with 0 host calls).
+        for bad_door in ("loopback", None):
+            with pytest.raises(oc_backend.SeatError) as exc_door:
+                oc_seat.dispatch_two_tx(
+                    store=store,
+                    room=room,
+                    engine="claude",
+                    role="worker",
+                    program=None,
+                    socket=None,
+                    body="note",
+                    system_prompt="sys",
+                    model="anthropic/claude-opus-5-5",
+                    requested_model="anthropic/claude-opus-5-5",
+                    variant="high",
+                    close_on_done=1,
+                    m1_key="app:note-writer:bad-door",
+                    attested_app_start=True,
+                    door=bad_door,
+                    sealed_writer=True,
+                    env={},
+                    catalog=oc_seat.load_provider_catalog(),
+                    host=host_ok,
+                )
+            assert exc_door.value.code == "dan_door_required"
+        assert host_ok.calls == []
+
+        # (c) Core X11 admission still gates sealed_writer before hitting host.
+        with pytest.raises(oc_backend.SeatError) as exc_x11:
+            oc_seat.dispatch_two_tx(
+                store=store,
+                room=room,
+                engine="claude",
+                role="worker",
+                program=None,
+                socket=None,
+                body="note",
+                system_prompt="sys",
+                model="anthropic/claude-opus-5-5",
+                requested_model="anthropic/claude-opus-5-5",
+                variant="high",
+                excluded_families=["claude"],
+                close_on_done=1,
+                m1_key="app:note-writer:x11-block",
+                attested_app_start=True,
+                door="paired:dan-iphone",
+                sealed_writer=True,
+                env={},
+                catalog=oc_seat.load_provider_catalog(),
+                host=host_ok,
+            )
+        assert exc_x11.value.code == "not_proved"
+        assert host_ok.calls == []
+
+        # (d) Post-init host failure: propagates claude_writer_error AND closes row via App-attested request_close in finally.
+        host_err = _SealedWriterHost(store, config_path=cfg, run_dir=run_dir, cwd=cwd, mode="post_init_error")
+        with pytest.raises(oc_backend.SeatError) as exc_werr:
+            oc_seat.dispatch_two_tx(
+                store=store,
+                room=room,
+                engine="claude",
+                role="worker",
+                program=None,
+                socket=None,
+                body="note",
+                system_prompt="sys",
+                model="anthropic/claude-opus-5-5",
+                requested_model="anthropic/claude-opus-5-5",
+                variant="high",
+                close_on_done=1,
+                m1_key="app:note-writer:err-1",
+                attested_app_start=True,
+                door="paired:dan-iphone",
+                sealed_writer=True,
+                output_tokens=1024,
+                env={},
+                catalog=oc_seat.load_provider_catalog(),
+                host=host_err,
+                now=410.0,
+            )
+        assert exc_werr.value.code == "claude_writer_error"
+        err_row = room.session("cc-k2e-0001", live=False)["data"]
+        assert err_row["close_requested_at"] is not None
+        assert err_row["close_requested_by"] == "app:oc-manager-app"
+        assert store.read("SELECT id, kind, key FROM messages WHERE key NOT LIKE 'deadline:%'") == []
+        assert store.read("SELECT id FROM messages WHERE state = 'waiting'") == []
+
+        # (e) Pre-init failure already closed by claude-host: finally ignores already_closed and propagates initialize_failed.
+        host_pre = _SealedWriterHost(store, config_path=cfg, run_dir=run_dir, cwd=cwd, mode="pre_init_already_closed")
+        host_pre._seq = 5
+        with pytest.raises(oc_backend.SeatError) as exc_init:
+            oc_seat.dispatch_two_tx(
+                store=store,
+                room=room,
+                engine="claude",
+                role="worker",
+                program=None,
+                socket=None,
+                body="note",
+                system_prompt="sys",
+                model="anthropic/claude-opus-5-5",
+                requested_model="anthropic/claude-opus-5-5",
+                variant="high",
+                close_on_done=1,
+                m1_key="app:note-writer:err-2",
+                attested_app_start=True,
+                door="paired:dan-iphone",
+                sealed_writer=True,
+                env={},
+                catalog=oc_seat.load_provider_catalog(),
+                host=host_pre,
+                now=415.0,
+            )
+        assert exc_init.value.code == "initialize_failed"
+        assert room.session("cc-k2e-0006", live=False)["data"]["close_requested_by"] == "claude-host"
+
+        # (f) Legacy/broken host returning reply without writer_result: refuses loudly AND still closes row in finally.
+        host_missing = _SealedWriterHost(store, config_path=cfg, run_dir=run_dir, cwd=cwd, mode="missing_writer_result")
+        host_missing._seq = 10
+        with pytest.raises(oc_backend.SeatError) as exc_missing:
+            oc_seat.dispatch_two_tx(
+                store=store,
+                room=room,
+                engine="claude",
+                role="worker",
+                program=None,
+                socket=None,
+                body="note",
+                system_prompt="sys",
+                model="anthropic/claude-opus-5-5",
+                requested_model="anthropic/claude-opus-5-5",
+                variant="high",
+                close_on_done=1,
+                m1_key="app:note-writer:err-3",
+                attested_app_start=True,
+                door="paired:dan-iphone",
+                sealed_writer=True,
+                env={},
+                catalog=oc_seat.load_provider_catalog(),
+                host=host_missing,
+                now=420.0,
+            )
+        assert exc_missing.value.code == "host_missing_writer_result"
+        assert room.session("cc-k2e-0011", live=False)["data"]["close_requested_by"] == "app:oc-manager-app"
+
+        # (g) Pre-row-insert refusal (legacy host refusing sealed_writer kwarg): loud error, zero fallback, no close attempt.
+        host_refuse = _SealedWriterHost(store, config_path=cfg, run_dir=run_dir, cwd=cwd, mode="pre_row_refuse")
+        with pytest.raises(oc_backend.SeatError) as exc_refuse:
+            oc_seat.dispatch_two_tx(
+                store=store,
+                room=room,
+                engine="claude",
+                role="worker",
+                program=None,
+                socket=None,
+                body="note",
+                system_prompt="sys",
+                model="anthropic/claude-opus-5-5",
+                requested_model="anthropic/claude-opus-5-5",
+                variant="high",
+                close_on_done=1,
+                m1_key="app:note-writer:err-4",
+                attested_app_start=True,
+                door="paired:dan-iphone",
+                sealed_writer=True,
+                env={},
+                catalog=oc_seat.load_provider_catalog(),
+                host=host_refuse,
+            )
+        assert exc_refuse.value.code == "invalid_argument"
+
+        # (h) Strict parameter validation (bad output_tokens, non-Claude engine, blank body/key).
+        for bad_tokens in (0, -5, True, 2**63):
+            with pytest.raises(oc_backend.SeatError) as exc_tok:
+                oc_seat.dispatch_two_tx(
+                    store=store,
+                    room=room,
+                    engine="claude",
+                    role="worker",
+                    program=None,
+                    socket=None,
+                    body="note",
+                    m1_key="app:note-writer:bad-tok",
+                    attested_app_start=True,
+                    door="paired:dan-iphone",
+                    sealed_writer=True,
+                    output_tokens=bad_tokens,  # type: ignore[arg-type]
+                    env={},
+                    host=host_ok,
+                )
+            assert exc_tok.value.code == "invalid_argument"
+        with pytest.raises(oc_backend.SeatError) as exc_eng:
+            oc_seat.dispatch_two_tx(
+                store=store,
+                room=room,
+                engine="opencode",
+                role="worker",
+                program=None,
+                socket=None,
+                body="note",
+                m1_key="app:note-writer:bad-eng",
+                attested_app_start=True,
+                door="paired:dan-iphone",
+                sealed_writer=True,
+                env={},
+                host=host_ok,
+            )
+        assert exc_eng.value.code == "invalid_argument"
+    finally:
+        store.close()
+
+
+def test_k2e_start_engine_session_direct_session_caller_and_non_sealed_unchanged(tmp_path: Path):
+    store, room = _make_full_store(tmp_path / "k2e_direct.sqlite3")
+    try:
+        env = _seed_primary_and_programs(store)
+        cfg = tmp_path / ".oc_config.json"
+        cfg.write_text(
+            json.dumps({"claude_max_seats": 50, "claude_quota_seven_day": 0.97, "max_live_manager_forks": 12}),
+            encoding="utf-8",
+        )
+        run_dir = tmp_path / "run"
+        cwd = tmp_path / "cwd"
+        run_dir.mkdir()
+        cwd.mkdir()
+
+        host = _SealedWriterHost(store, config_path=cfg, run_dir=run_dir, cwd=cwd, mode="ok")
+
+        # (a) Direct _start_engine_session(..., sealed_writer=True) forwards all 4 args and returns the host reply dict.
+        direct_reply = oc_seat._start_engine_session(
+            store=store,
+            engine="claude",
+            role="worker",
+            program=None,
+            socket=None,
+            parent=None,
+            model="anthropic/claude-opus-5-5",
+            requested_model="anthropic/claude-opus-5-5",
+            requested_ladder=None,
+            requested_rung=None,
+            variant="high",
+            title=None,
+            agent=None,
+            row=None,
+            target=None,
+            seat=None,
+            excluded_families=None,
+            auto_resume_on_mail=0,
+            close_on_done=1,
+            caller_id=None,
+            env={},
+            attested_job_start=False,
+            catalog=oc_seat.load_provider_catalog(),
+            host=host,
+            cwd=str(cwd),
+            system_prompt="Direct sys",
+            sealed_writer=True,
+            output_tokens=2048,
+            one_shot_user="Direct user prompt",
+            start_key="op-direct-1",
+        )
+        assert isinstance(direct_reply, dict)
+        assert direct_reply["execution_id"] == "cc-k2e-0001"
+        assert direct_reply["writer_result"]["text"] == "Refined: Direct user prompt"
+        assert host.calls[-1][1]["sealed_writer"] is True
+        assert host.calls[-1][1]["output_tokens"] == 2048
+        assert host.calls[-1][1]["one_shot_user"] == "Direct user prompt"
+        assert host.calls[-1][1]["start_key"] == "op-direct-1"
+
+        # (b) one_shot_user without sealed_writer=True refuses invalid_argument.
+        with pytest.raises(oc_backend.SeatError) as exc_osu:
+            oc_seat._start_engine_session(
+                store=store,
+                engine="claude",
+                role="worker",
+                program=None,
+                socket=None,
+                parent=None,
+                model="anthropic/claude-opus-5-5",
+                requested_model="anthropic/claude-opus-5-5",
+                requested_ladder=None,
+                requested_rung=None,
+                variant="high",
+                title=None,
+                agent=None,
+                row=None,
+                target=None,
+                seat=None,
+                excluded_families=None,
+                auto_resume_on_mail=0,
+                close_on_done=1,
+                caller_id=None,
+                env={},
+                attested_job_start=False,
+                catalog=oc_seat.load_provider_catalog(),
+                host=host,
+                sealed_writer=False,
+                one_shot_user="should fail",
+            )
+        assert exc_osu.value.code == "invalid_argument"
+
+        # (c) Session-attested caller (attested_app_start=False) on sealed_writer=True keeps parent=None and closes by caller_id.
+        sess_res = oc_seat.dispatch_two_tx(
+            store=store,
+            room=room,
+            engine="claude",
+            role="worker",
+            program=None,
+            socket=None,
+            body="Session caller sealed note",
+            system_prompt="Sys",
+            model="anthropic/claude-opus-5-5",
+            requested_model="anthropic/claude-opus-5-5",
+            variant="high",
+            close_on_done=1,
+            m1_key="app:note-writer:sess-1",
+            attested_app_start=False,
+            sealed_writer=True,
+            cwd=str(cwd),
+            env=env,
+            catalog=oc_seat.load_provider_catalog(),
+            host=host,
+            now=430.0,
+        )
+        assert host.calls[-1][1]["parent"] is None
+        assert room.session(sess_res["session"], live=False)["data"]["close_requested_by"] == "ses_primary"
+        assert store.read("SELECT id, kind, key FROM messages WHERE key NOT LIKE 'deadline:%'") == []
+        assert (
+            store.read(
+                "SELECT id FROM messages WHERE key LIKE ? AND state = 'waiting'",
+                (f"deadline:{sess_res['session']}:%",),
+            )
+            == []
+        )
+
+        # (d) Ordinary non-sealed dispatch_two_tx is byte-for-byte unchanged: no sealed keys, creates M1 + ring, stays open.
+        ord_res = oc_seat.dispatch_two_tx(
+            store=store,
+            room=room,
+            engine="claude",
+            role="worker",
+            program="[ap:K2OPEN]",
+            socket="[ap:SCKORD1]",
+            body="Ordinary async work",
+            m1_key="dispatch:ordinary:1",
+            model="anthropic/claude-opus-5-5",
+            requested_model="anthropic/claude-opus-5-5",
+            variant="high",
+            close_on_done=1,
+            no_wait=True,
+            cwd=str(cwd),
+            env=env,
+            catalog=oc_seat.load_provider_catalog(),
+            host=host,
+            now=440.0,
+        )
+        ord_rpc = host.calls[-1][1]
+        for k in ("sealed_writer", "output_tokens", "one_shot_user", "start_key"):
+            assert k not in ord_rpc
+        assert ord_res["message_id"] is not None
+        assert ord_res["ring_id"] is not None
+        assert "writer_result" not in ord_res
+        assert room.session(ord_res["session"], live=False)["data"]["close_requested_at"] is None
+    finally:
+        store.close()
