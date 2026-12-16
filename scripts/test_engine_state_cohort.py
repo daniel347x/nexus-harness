@@ -1196,22 +1196,13 @@ def test_drop_order_children_first(tmp_path: Path) -> None:
         conn.close()
     _insert_attempt(db_path, 1)
 
-    # Run 7a so kept desk tables (including desk_proxy_rounds + desk_proxy_answers) exist, then populate them
+    # Run 7a so kept desk tables (desk_schema v4) exist, then seed a kept desk_runs row.
     cutover.apply_7a(db_path)
     with Store.open(db_path) as store:
         with store.write("desk") as tx:
             tx.execute(
-                "INSERT INTO desk_runs(run_id, state, started_at_ms) VALUES ('run-1', 'running', 1700000000000)"
-            )
-            tx.execute(
-                "INSERT INTO desk_proxy_rounds("
-                "round_id, run_id, round_num, question_num, question_text, state, "
-                "proxy_session, round_input_uuid, asked_at_ms"
-                ") VALUES ('rnd-1', 'run-1', 1, 1, 'q?', 'answered', 'cc-p', 'in-1', 1700000001000)"
-            )
-            tx.execute(
-                "INSERT INTO desk_proxy_answers(round_id, status, answered_at_ms) "
-                "VALUES ('rnd-1', 'answered', 1700000002000)"
+                "INSERT INTO desk_runs(run_id, state, started_at, legacy_imported) "
+                "VALUES ('run-1', 'open', 1700000000.0, 1)"
             )
 
     res = cutover.apply_7c(db_path=db_path, host_db_path=host_db, boot_id_path=boot_file)
@@ -1227,7 +1218,7 @@ def test_drop_order_children_first(tmp_path: Path) -> None:
     ):
         assert dropped.index(child) < dropped.index("msg_messages")
     assert dropped.index("prog_conductor_items") < dropped.index("prog_conductor_state")
-    assert dropped.index("desk_proxy_answers") < dropped.index("desk_proxy_rounds")
+    assert cutover.RETIRED_DROP_ORDER.index("desk_proxy_answers") < cutover.RETIRED_DROP_ORDER.index("desk_proxy_rounds")
 
     fk_conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     try:

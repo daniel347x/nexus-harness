@@ -1,10 +1,9 @@
 """Targeted tests for Unit 4 checkpoint 4d: rebuilt `scripts/oc_inbox_agent.py` (U4-P8, U4-P17).
 
-Covers all locked contract test IDs (`11-s11-BVE3OL.md:178`) plus `test_log_window_refuses_pending_d4_12`
-and AST/module proof of zero module-level live filesystem paths and zero `engine.seats` imports.
-`test_log_window_reads_one_window` is kept faithfully against the D4-12 contract and stays honestly
-red on `pending_d4_12` as the ONE C0 named expected-red until C0 adds indexed
-`Room.messages(to=..., wake=...)` per Conductor -049 ruling `[ap:L2POPW]`.
+Covers all locked contract test IDs (`11-s11-BVE3OL.md:178`), indexed `log --window T`
+over `Room.messages(to=..., wake=...)` (`idx_messages_to_wake_id`), malformed-window
+refusals, and AST/module proof of zero module-level live filesystem paths and zero
+`engine.seats` imports.
 """
 from __future__ import annotations
 
@@ -33,7 +32,7 @@ def _env_oc(sid: str) -> dict[str, str]:
 
 
 def _open_store(tmp_path: Path) -> Store:
-    store = Store.open(tmp_path / "inbox.sqlite3")
+    store = Store.open(tmp_path / "inbox.sqlite3", create=True)
     state_schema.ensure(store)
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
@@ -484,15 +483,18 @@ def test_relay_retry_with_key_returns_existing(
         store.close()
 
 
-def test_log_window_refuses_pending_d4_12(
+def test_log_window_rejects_malformed_window(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    src = Path(oc_inbox_agent.__file__).read_text(encoding="utf-8")
+    assert "pending_d4_12" not in src
     store = _open_store(tmp_path)
     try:
-        rc = oc_inbox_agent.main(["log", "--window", "1797370200"], store=store)
-        assert rc == 4
-        assert "REFUSED: pending_d4_12:" in capsys.readouterr().err
+        for bad in ("", "   ", "not-a-timestamp", "at:", "at:not-a-timestamp"):
+            rc = oc_inbox_agent.main(["log", "--window", bad], store=store)
+            assert rc == 2
+            assert "ERROR:" in capsys.readouterr().err
     finally:
         store.close()
 
@@ -501,7 +503,7 @@ def test_log_window_reads_one_window(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Faithful D4-12 contract test — NAMED EXPECTED-RED owned by C0 until Room.messages(to=..., wake=...) lands."""
+    """Faithful D4-12 contract test over indexed Room.messages(to=..., wake=...)."""
     store = _open_store(tmp_path)
     try:
         _seed_session(store, "ses_sender", role="worker")
