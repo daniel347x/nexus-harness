@@ -1973,6 +1973,9 @@ class Native:
         context_window: int | None = None
         context_at: float | None = None
         neon_replies: list[tuple[str, float | None, str | None]] = []
+        control_rpc_reply: tuple[str, bool, Any] | None = None
+        cleared_prompt_rpc: str | None = None
+        permission_write: bytes | None = None
 
         identity = frame.get("id")
         is_response = isinstance(identity, (str, int)) and not isinstance(identity, bool) and (
@@ -1981,13 +1984,10 @@ class Native:
         if is_response:
             id_str = str(identity)
             if id_str in self.control_rpcs:
-                self.control_rpcs.discard(id_str)
-                fut = self.pending.pop(id_str, None)
-                if fut is not None and not fut.done():
-                    if "error" in frame:
-                        fut.set_exception(RuntimeError(_canonical(frame["error"])))
-                    else:
-                        fut.set_result(frame.get("result"))
+                if "error" in frame:
+                    control_rpc_reply = (id_str, True, RuntimeError(_canonical(frame["error"])))
+                else:
+                    control_rpc_reply = (id_str, False, frame.get("result"))
             else:
                 # Correlated ACP session/prompt reply (works live and after warm adoption without shadow tables).
                 result_obj = frame.get("result")
@@ -2003,7 +2003,7 @@ class Native:
                         reply_error = err_val if isinstance(err_val, str) else _canonical(err_val)
                     neon_replies.append((id_str, time.time(), reply_error))
                     if self.active_prompt_rpc == id_str:
-                        self.active_prompt_rpc = None
+                        cleared_prompt_rpc = id_str
         elif frame.get("method") == "session/request_permission":
             params = frame.get("params") if isinstance(frame.get("params"), Mapping) else {}
             options = params.get("options") if isinstance(params.get("options"), list) else []
@@ -2014,7 +2014,7 @@ class Native:
                     "id": identity,
                     "result": {"outcome": {"outcome": "selected", "optionId": allow["optionId"]}},
                 }
-                self.writes.put_nowait({"kind": "permission", "data": (_canonical(response) + "\n").encode("utf-8")})
+                permission_write = (_canonical(response) + "\n").encode("utf-8")
         elif frame.get("method") == "session/update" and not self._replaying_load:
             params = frame.get("params") if isinstance(frame.get("params"), Mapping) else {}
             update = params.get("update") if isinstance(params.get("update"), Mapping) else {}
@@ -2042,49 +2042,74 @@ class Native:
             context_at=context_at,
             neon_replies=neon_replies,
         )
+        if control_rpc_reply is not None:
+            id_str, is_err, payload = control_rpc_reply
+            self.control_rpcs.discard(id_str)
+            fut = self.pending.pop(id_str, None)
+            if fut is not None and not fut.done():
+                if is_err:
+                    fut.set_exception(payload)
+                else:
+                    fut.set_result(payload)
+        if cleared_prompt_rpc is not None and self.active_prompt_rpc == cleared_prompt_rpc:
+            self.active_prompt_rpc = None
+        if permission_write is not None:
+            self.writes.put_nowait({"kind": "permission", "data": permission_write})
 
     # @beacon[
     #   id=opc-neon-host@Native.stdout,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Tail Neon stdout.bin from committed read_offset and commit read_offset, context metrics, and coupled session/prompt replies atomically via sessions.record_output under R32-1's two-case generation fence.,
+    #   comment=Tail Neon stdout.bin from committed read_offset and commit read_offset, context metrics, and coupled session/prompt replies atomically via sessions.record_output under R32-1's two-case generation fence; log and propagate any commit or reader failure without advancing offset or checkpoint so Native.exited withholds record_drained.,
     # ]
     async def stdout(self) -> None:
-        """Continuously tail stdout.bin and commit each JSON line via sessions.record_output."""
+        """Continuously tail stdout.bin and commit each JSON line via sessions.record_output; fail closed on commit errors."""
         buffer = bytearray()
         offset = self.process.stdout.offset
-        while True:
-            raw = await self.process.stdout.read(65536)
-            if not raw:
-                break
-            self.process.stdout.retained()
-            buffer.extend(raw)
-            while b"\n" in buffer:
-                line, _, remainder = buffer.partition(b"\n")
-                buffer[:] = remainder
-                length = len(line) + 1
-                end_offset = offset + length
-                try:
-                    frame = json.loads(line.decode("utf-8"))
+        try:
+            while True:
+                raw = await self.process.stdout.read(65536)
+                if not raw:
+                    break
+                self.process.stdout.retained()
+                buffer.extend(raw)
+                while b"\n" in buffer:
+                    line, _, remainder = buffer.partition(b"\n")
+                    buffer[:] = remainder
+                    length = len(line) + 1
+                    end_offset = offset + length
+                    try:
+                        frame = json.loads(line.decode("utf-8"))
+                    except (UnicodeError, ValueError):
+                        frame = None
                     if isinstance(frame, dict):
                         self._project_frame(frame, end_offset)
                     else:
                         self._record_output_commit(end_offset)
+                    offset = end_offset
+                    self.process.stdout.checkpoint = offset
+            if buffer:
+                end_offset = offset + len(buffer)
+                try:
+                    frame = json.loads(bytes(buffer).decode("utf-8"))
                 except (UnicodeError, ValueError):
-                    self._record_output_commit(end_offset)
-                offset = end_offset
-                self.process.stdout.checkpoint = offset
-        if buffer:
-            end_offset = offset + len(buffer)
-            try:
-                frame = json.loads(bytes(buffer).decode("utf-8"))
+                    frame = None
                 if isinstance(frame, dict):
                     self._project_frame(frame, end_offset)
                 else:
                     self._record_output_commit(end_offset)
-            except (UnicodeError, ValueError):
-                self._record_output_commit(end_offset)
-            self.process.stdout.checkpoint = end_offset
+                offset = end_offset
+                self.process.stdout.checkpoint = offset
+        except Exception as exc:
+            logger.error(
+                "Neon stdout reader failed for %s generation %s at offset %s: %s: %s",
+                self.execution_id,
+                self.generation,
+                offset,
+                type(exc).__name__,
+                exc,
+            )
+            raise
 
     async def stderr(self) -> None:
         """Drain stderr.bin to EOF without blocking stdout or exit."""
@@ -2095,10 +2120,10 @@ class Native:
     #   id=opc-neon-host@Native.exited,
     #   slice_labels=opc-neon-host,opc-seat-lifecycle,
     #   kind=ast,
-    #   comment=Await verified pidfd exit, close stdin, await stdout/stderr EOF for final record_output under R32-1, verify pgrp ESRCH and census.scope_emptied (never cgroup.procs), then commit sessions.record_drained monotonically under drain_write_modules() (releasing bound X12 purge_uses).,
+    #   comment=Await verified pidfd exit, close stdin, inspect stdout/stderr readers and report any failure without advancing drained_generation or releasing X12 holds, fail pending RPCs, verify pgrp ESRCH and census.scope_emptied (never cgroup.procs), and commit sessions.record_drained monotonically under drain_write_modules() only when readers succeeded; always release writer, completion event, and resident entry without clobbering a replacement generation.,
     # ]
     async def exited(self) -> None:
-        """Finish end-of-process drain and commit drained_generation once reaped, EOF, pgrp ESRCH, and scope emptied."""
+        """Record proved drain only after both readers succeed, pgrp ESRCH, and scope emptied; finish cleanup even on reader failure."""
         from engine import state as engine_state
 
         await self.process.wait()
@@ -2107,8 +2132,26 @@ class Native:
             await self.process.stdin.wait_closed()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
-        if len(self.tasks) >= 3:
-            await asyncio.gather(self.tasks[1], self.tasks[2], return_exceptions=True)
+        readers_ok = len(self.tasks) >= 3
+        if readers_ok:
+            reader_results = await asyncio.gather(self.tasks[1], self.tasks[2], return_exceptions=True)
+            for name, result in zip(("stdout", "stderr"), reader_results):
+                if isinstance(result, BaseException):
+                    readers_ok = False
+                    logger.error(
+                        "Neon %s reader failed for %s generation %s; drain not recorded: %s: %s",
+                        name,
+                        self.execution_id,
+                        self.generation,
+                        type(result).__name__,
+                        result,
+                    )
+        else:
+            logger.error(
+                "Neon output readers missing for %s generation %s; drain not recorded",
+                self.execution_id,
+                self.generation,
+            )
 
         for fut in list(self.pending.values()):
             if not fut.done():
@@ -2116,24 +2159,25 @@ class Native:
         self.pending.clear()
         self.control_rpcs.clear()
 
-        can_mark_drained = _pgrp_empty(self.process.pid)
-        if can_mark_drained and self.run_scope is not None:
-            scope_state = census.scope_emptied(
-                self.run_scope,
-                recorded_boot_id=self.boot_id,
-                boot_id_path=self.boot_id_path,
-                cgroup_root=self.cgroup_root,
-            )
-            can_mark_drained = scope_state == "emptied"
+        try:
+            can_mark_drained = readers_ok and _pgrp_empty(self.process.pid)
+            if can_mark_drained and self.run_scope is not None:
+                scope_state = census.scope_emptied(
+                    self.run_scope,
+                    recorded_boot_id=self.boot_id,
+                    boot_id_path=self.boot_id_path,
+                    cgroup_root=self.cgroup_root,
+                )
+                can_mark_drained = scope_state == "emptied"
 
-        if can_mark_drained and self.host.engine_store is not None:
-            with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
-                session_writers.record_drained(tx, session=self.execution_id, generation=self.generation)
-
-        self.writes.put_nowait(None)
-        self.drained_event.set()
-        if self.runtime.sessions.get(self.sid) is self:
-            self.runtime.sessions.pop(self.sid, None)
+            if can_mark_drained and self.host.engine_store is not None:
+                with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
+                    session_writers.record_drained(tx, session=self.execution_id, generation=self.generation)
+        finally:
+            self.writes.put_nowait(None)
+            self.drained_event.set()
+            if self.runtime.sessions.get(self.sid) is self:
+                self.runtime.sessions.pop(self.sid, None)
 
 
 class Runtime:
