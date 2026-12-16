@@ -608,15 +608,38 @@ def test_no_restart_control_flock_probe_or_sqlite_master() -> None:
         assert match is None, f"forbidden token {match.group(0)!r} found in {path.name}"
 
 
+def _stop_generation_reply(
+    *,
+    status: str = "already_absent",
+    code: str | None = None,
+    pids: list[int] | None = None,
+    detail: str | None = None,
+    scope: str = "identity_carrying_only",
+) -> dict[str, Any]:
+    """Build a real 7-key `close_task.stop_generation` reply dict for private-store tests."""
+    return {
+        "status": status,
+        "code": code,
+        "reason": "close",
+        "pids": list(pids or []),
+        "scope": scope,
+        "detail": detail if detail is not None else f"{status} (test fixture)",
+        "unknown_proc_entries": [],
+    }
+
+
 class _RecordingCloseHost:
     """In-memory host RPC transport double for tmp_path tests against real oc_seat.cmd_close."""
 
-    def __init__(self) -> None:
+    def __init__(self, reply_fn: Any = None) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self._reply_fn = reply_fn
 
     def call(self, method: str, **params: Any) -> dict[str, Any]:
         self.calls.append((method, params))
-        return {"ok": True}
+        if self._reply_fn is not None:
+            return self._reply_fn(method, params)
+        return _stop_generation_reply(status="already_absent")
 
 
 def _seed_c4_session(
@@ -912,5 +935,93 @@ def test_oc_claude_restart_close_covered_standalone_flags_and_missing_identity_r
         assert "no_identity" in capsys.readouterr().err
         assert host.calls == []
         assert room.session("cc-covered-only", live=False)["data"]["close_requested_at"] is None
+    finally:
+        eng.close()
+
+
+@pytest.mark.parametrize(
+    "status,code,pids,detail,expect_closed",
+    [
+        ("already_absent", None, [], "already_absent (scope emptied)", True),
+        ("orphans_ended", None, [77], "orphans_ended (scope emptied)", True),
+        ("not_known", "process_not_known", [], "not known (frontend witness invalid)", False),
+        ("close_stuck", "close_stuck", [42], "close_stuck (1 pid(s) remaining)", False),
+    ],
+)
+def test_close_covered_propagates_real_native_stop_generation_outcomes(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    status: str,
+    code: str | None,
+    pids: list[int],
+    detail: str,
+    expect_closed: bool,
+) -> None:
+    """WO-1 forcing proof: real oc_seat.cmd_close -> _stop_session_engine records failed native stops under failed and exits non-zero."""
+    eng = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    room = Room.over(eng)
+    binding_secret = "c4-wo1-secret"
+    binding_sha = hashlib.sha256(binding_secret.encode("utf-8")).hexdigest()
+    try:
+        _seed_c4_session(
+            eng,
+            sid="cc-caller",
+            engine="claude",
+            role="manager",
+            seat="role:primary",
+            holds_seat=1,
+            covered_seq=0,
+            binding_sha=binding_sha,
+        )
+        _seed_c4_message(
+            eng,
+            key="msg:caller-active",
+            sender="human",
+            to="cc-caller",
+            state="passed",
+            passed_to="cc-caller",
+            passed_seq=1,
+        )
+        _seed_c4_session(eng, sid="cc-target", engine="claude", covered_seq=0, binding_sha=binding_sha)
+        _seed_c4_session(eng, sid="agy-target", engine="antigravity", covered_seq=0, binding_sha=binding_sha)
+
+        host = _RecordingCloseHost(
+            reply_fn=lambda _m, _p: _stop_generation_reply(
+                status=status, code=code, pids=pids, detail=detail
+            )
+        )
+        caller_env = {
+            "CC_CONTEXT_EXECUTION_ID": "cc-caller",
+            "CC_CONTEXT_GENERATION": "1",
+            "CC_CONTEXT_BINDING": binding_secret,
+        }
+        rc = oc_claude_restart.main(
+            ["--close-covered", "--json"],
+            store=eng,
+            room=room,
+            host=host,
+            env=caller_env,
+        )
+        captured = capsys.readouterr()
+        payload = json.loads(captured.out)
+        if expect_closed:
+            assert rc == 0
+            assert payload == {
+                "closed": ["agy-target", "cc-target"],
+                "kept": ["cc-caller"],
+                "failed": [],
+            }
+        else:
+            assert rc != 0
+            assert payload == {
+                "closed": [],
+                "kept": ["cc-caller"],
+                "failed": ["agy-target", "cc-target"],
+            }
+            assert status in captured.err
+            assert str(code) in captured.err
+            assert detail in captured.err
+            for p in pids:
+                assert str(p) in captured.err
     finally:
         eng.close()
