@@ -1273,28 +1273,115 @@ def test_finish_refuses_a_run_that_is_not_running(env, capsys):
     capsys.readouterr()
 
 
-def test_ingest_tolerates_only_an_unbuilt_a2(env, monkeypatch, capsys):
+@pytest.mark.parametrize("returncode", [
+    pytest.param("INGEST_SUCCESS", id="success"),
+    pytest.param("INGEST_UNBUILT_ONLY", id="unbuilt-only"),
+    pytest.param("INGEST_LOCK_HELD", id="lock-held"),
+    pytest.param("INGEST_FAILED", id="failed"),
+    pytest.param(7, id="unknown-nonzero"),
+    pytest.param(-15, id="signal"),
+])
+def test_ingest_uses_only_the_declared_exit_codes(env, monkeypatch, capsys, returncode):
+    import oc_mem
+
+    code = getattr(oc_mem, returncode) if isinstance(returncode, str) else returncode
     monkeypatch.setattr(claims, "_ingest", REAL_INGEST)
     calls = []
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
-        return Namespace(returncode=1, stdout='ingest L1: {"documents": 10}\n'
-                         'ingest L2: not built yet (piece A2)\ningest finished in 1 s\n', stderr="")
+        return Namespace(returncode=code, stdout="", stderr="")
 
     monkeypatch.setattr(claims.subprocess, "run", run)
-    claims._ingest("1,2")
+    if code in (oc_mem.INGEST_SUCCESS, oc_mem.INGEST_UNBUILT_ONLY):
+        claims._ingest("1,2")
+    else:
+        with pytest.raises(RuntimeError) as caught:
+            claims._ingest("1,2")
+        assert str(caught.value) == f"Memory ingest exited {code}: "
     assert calls[0][0] == ["bash", str(claims.REPO / "scripts/oc.sh"), "mem", "ingest",
                            "--levels", "1,2", "--no-embed"]
     assert calls[0][1] == {"capture_output": True, "text": True}
-    assert "ingest L1" in capsys.readouterr().err
-    for stdout in ("ingest L2: not built yet (piece A2)\ningest failed: broken reader",
-                   'ingest L2: {"exit_code": 1}\ningest L2: not built yet (piece A2)'):
-        monkeypatch.setattr(claims.subprocess, "run", lambda *a, _out=stdout, **kw: Namespace(
-            returncode=1, stdout=_out, stderr=""))
-        with pytest.raises(RuntimeError, match="Memory ingest exited 1"):
+    assert capsys.readouterr().err == ""
+
+
+def test_held_ingest_lock_refuses_loudly_and_preserves_anchor(env, monkeypatch, capsys):
+    """WO-14: held ingest.lock returns INGEST_LOCK_HELD, making claims._ingest raise RuntimeError,
+    and _start_run stop before building digests, writing mem_claim_run_days, or moving newest_finished().
+    """
+    import contextlib
+    import fcntl
+    import io
+    import subprocess
+
+    import oc_mem
+
+    monkeypatch.setattr(claims, "_ingest", REAL_INGEST)
+    state_dir = Path(env.cfg["state_dir"])
+
+    # Seed a prior finished run anchoring Condition 3a's since window.
+    anchor_until = int((NOW - timedelta(days=2)).timestamp() * 1000)
+    anchor_started = anchor_until - 600_000
+    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
+        claims_store.create_run(
+            "CW-20261130-120000",
+            state="running",
+            started_at_ms=anchor_started,
+            session_id="ses_prev_finished",
+            summary={"since": anchor_until - 86_400_000, "until": anchor_until, "digests": []},
+        )
+        claims_store.finish_run("CW-20261130-120000", anchor_until)
+        anchor_before = claims_store.newest_finished()
+    assert anchor_before["run"] == "CW-20261130-120000"
+
+    # Bridge claims._ingest's subprocess.run strictly to real oc_mem.cmd_ingest on tmp_path env.cfg.
+    def run_local_ingest(command, **kwargs):
+        assert command[:4] == ["bash", str(claims.REPO / "scripts/oc.sh"), "mem", "ingest"]
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        ingest_args = Namespace(store=env.db, levels=[1, 2], l6_dock=[], no_embed=True)
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = oc_mem.cmd_ingest(ingest_args, env.cfg)
+        return subprocess.CompletedProcess(command, rc, out_buf.getvalue(), err_buf.getvalue())
+
+    monkeypatch.setattr(claims.subprocess, "run", run_local_ingest)
+    seat_calls = fake_seat(monkeypatch)
+
+    with (state_dir / "ingest.lock").open("a") as held_lock:
+        fcntl.flock(held_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        # (a) Direct claims._ingest("1,2") raises RuntimeError loudly on held ingest.lock.
+        with pytest.raises(RuntimeError, match=rf"Memory ingest exited {oc_mem.INGEST_LOCK_HELD}:"):
             claims._ingest("1,2")
+        log_rows = [json.loads(line) for line in (state_dir / "ingest.log").read_text(encoding="utf-8").splitlines()]
+        assert log_rows[-1]["skipped"] is True
+        assert log_rows[-1]["exit_code"] == oc_mem.INGEST_LOCK_HELD
+
+        # (b) _start_run stops with non-zero return, builds zero digests, records zero run days,
+        #     launches zero seats, and leaves claims.newest_finished() unchanged.
+        rc = claims.cmd_claims_run(run_args(env, since=None), env.cfg)
+        assert rc == 1
+        assert seat_calls == []
         capsys.readouterr()
+
+    # Verify post-failure state in claims.sqlite3 and run folder.
+    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
+        anchor_after = claims_store.newest_finished()
+        assert anchor_after == anchor_before
+        all_runs = claims_store.list_runs()
+        failed_runs = [row for row in all_runs if row["run"] != "CW-20261130-120000"]
+        assert len(failed_runs) == 1
+        failed = failed_runs[0]
+        assert failed["state"] == "failed" and failed["session"] is None
+        assert (failed["error"] or "").startswith(f"Memory ingest exited {oc_mem.INGEST_LOCK_HELD}:")
+        assert claims_store.get_run(failed["run"])["days"] == []
+        day_count = claims_store.db.execute(
+            "SELECT count(*) FROM mem_claim_run_days WHERE run_id=?",
+            (failed["run"],),
+        ).fetchone()[0]
+        assert day_count == 0
+    failed_folder = state_dir / "claims/runs" / failed["run"]
+    assert list(failed_folder.glob("digest-*.md")) == []
+    assert not (failed_folder / "inventory.md").exists()
 
 
 def test_close_and_notice_hooks_receive_the_documented_arguments():

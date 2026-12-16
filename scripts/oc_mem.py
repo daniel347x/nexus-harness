@@ -195,14 +195,21 @@ def dispatch(module, name, args, cfg):
     return result or 0
 
 
+# Ingest outcome contract: callers use these codes, never the diagnostic output.
+INGEST_SUCCESS = 0
+INGEST_LOCK_HELD = 1
+INGEST_FAILED = 2
+INGEST_UNBUILT_ONLY = 3
+
+
 # @beacon[
 #   id=opc-memory@cmd_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Updates sources under the non-blocking ingest lock with each level (1..6), app_notes, embed, observe_documents, and retention.prune isolated in its own try block so one failure is reported by name and never skips another level's ingest or prune; runs PRAGMA incremental_vacuum after a non-empty prune and logs every attempt.,
+#   comment=Owns the INGEST_SUCCESS / INGEST_LOCK_HELD / INGEST_FAILED / INGEST_UNBUILT_ONLY exit contract and logs the same code; a held ingest.lock refuses without waiting and failures take precedence over explicitly requested unbuilt levels. Isolates levels 1..6 plus app_notes / embed / observe_documents / retention.prune so one failure never skips another level; retains heap trim and incremental_vacuum after a non-empty prune.,
 # ]
 def cmd_ingest(args, cfg):
-    """Index sources with per-level try isolation, heap trim, retention prune, and incremental_vacuum."""
+    """Index isolated sources and declare the outcome by code, not diagnostic wording."""
     from memory import l1_history
     state = Path(cfg["state_dir"])
     state.mkdir(parents=True, exist_ok=True)
@@ -213,9 +220,10 @@ def cmd_ingest(args, cfg):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             print("ingest: another run is already going; skipped")
-            record.update(skipped=True, seconds=round(time.monotonic() - started, 3))
+            record.update(skipped=True, exit_code=INGEST_LOCK_HELD,
+                          seconds=round(time.monotonic() - started, 3))
             append_log(state, record)
-            return 0
+            return INGEST_LOCK_HELD
         try:
             explicit = args.levels is not None
             levels = args.levels or list(range(1, 7))
@@ -321,7 +329,11 @@ def cmd_ingest(args, cfg):
                     failed = True
                     print("prune failed: " + err_text, file=sys.stderr, flush=True)
             record["missing_levels"] = missing
-            record["exit_code"] = int(failed or (explicit and bool(missing)))
+            record["exit_code"] = (
+                INGEST_FAILED if failed else
+                INGEST_UNBUILT_ONLY if explicit and missing else
+                INGEST_SUCCESS
+            )
         finally:
             record["seconds"] = round(time.monotonic() - started, 3)
             store.update_manifest(args.store, last_ingest_json=json.dumps(record))

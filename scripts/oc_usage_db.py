@@ -359,11 +359,11 @@ def _unit_dir_for_manager(manager: str, *, unit_dir=None) -> Path:
     raise ValueError(f"unsupported systemd manager {manager!r}")
 
 
-def _scope_flags_for_manager(manager: str) -> tuple[str, ...]:
+def _systemctl_cmd_for_manager(manager: str, *args: str) -> list[str]:
     if manager == "system":
-        return ()
+        return ["sudo", "-n", "systemctl", *args]
     if manager == "user":
-        return ("--user",)
+        return ["systemctl", "--user", *args]
     raise ValueError(f"unsupported systemd manager {manager!r}")
 
 
@@ -393,53 +393,78 @@ def render_timer_units(unit, launcher, *, user=SYSTEM_USER, home=SYSTEM_HOME) ->
 #   id=usage-db@timers,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,
 #   kind=ast,
-#   comment=X-12 installer for usage-db-{sample,build,backup}: validates all three timers against the ONE unit registry (oc_tripwire.check_timer_registry_for_enable), derives system/user manager and default unit dir solely from each registry row, renders from static scripts/systemd/usage-db-*.{service,timer} templates with measured TimeoutStartSec==TimeoutStopSec=3600 s and ExecStopPost=, and installs, removes, or lists them.,
+#   comment=X-12 installer for usage-db-{sample,build,backup}: validates all three timers against the ONE unit registry (oc_tripwire.check_timer_registry_for_enable), derives system/user manager and default unit dir solely from each registry row, refuses root (os.geteuid() == 0) on system install/uninstall, writes/removes system units via sudo -n tee/chmod 0644/rm -f and invokes sudo -n systemctl (user manager uses user unit dir and systemctl --user without sudo -n), renders from static scripts/systemd/usage-db-*.{service,timer} templates with measured TimeoutStartSec==TimeoutStopSec=3600 s and ExecStopPost=, and checks command return codes.,
 # ]
 def timers(action, *, unit_dir=None, runner=None, registry_path=None):
     import subprocess
     managers = _resolve_usage_timer_managers(registry_path=registry_path)
+    managers_in_order = list(dict.fromkeys(managers[unit] for unit in USAGE_DB_UNITS))
+    if action in ("install", "uninstall") and "system" in managers_in_order and os.geteuid() == 0:
+        raise RuntimeError(f"run --{action} as the user usage_db runs as (it uses sudo -n itself), not as root")
     launcher = stable_entry("scripts/oc.sh", origin=__file__)
     unit_dirs = {unit: _unit_dir_for_manager(managers[unit], unit_dir=unit_dir) for unit in USAGE_DB_UNITS}
-    run = runner or (lambda *cmd: subprocess.run(["systemctl", *cmd], capture_output=True, text=True))
-    managers_in_order = list(dict.fromkeys(managers[unit] for unit in USAGE_DB_UNITS))
+    run = runner or subprocess.run
+
+    def _exec(cmd: list[str], *, input_text: str | None = None):
+        done = run(cmd, input=input_text, capture_output=True, text=True)
+        if done.returncode != 0:
+            detail = (done.stderr or done.stdout or "").strip() or f"exit {done.returncode}"
+            print(f"{' '.join(cmd)}: {detail}", file=sys.stderr)
+            return None
+        return done
+
     if action == "install":
         for unit in USAGE_DB_UNITS:
+            manager = managers[unit]
             target_dir = unit_dirs[unit]
-            target_dir.mkdir(parents=True, exist_ok=True)
             service_text, timer_text = render_timer_units(unit, launcher)
-            (target_dir / f"{unit}.service").write_text(service_text, encoding="utf-8")
+            service_file = target_dir / f"{unit}.service"
             timer_file = target_dir / f"{unit}.timer"
-            timer_file.write_text(timer_text, encoding="utf-8")
-            oc_tripwire.check_timer_registry_for_enable(
-                f"{unit}.timer",
-                manager=managers[unit],
-                timer_path=timer_file,
-                registry_path=registry_path,
-            )
+            if manager == "system":
+                for target, content in ((service_file, service_text), (timer_file, timer_text)):
+                    if _exec(["sudo", "-n", "tee", str(target)], input_text=content) is None:
+                        return 1
+                    if _exec(["sudo", "-n", "chmod", "0644", str(target)]) is None:
+                        return 1
+            else:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                service_file.write_text(service_text, encoding="utf-8")
+                timer_file.write_text(timer_text, encoding="utf-8")
+            if timer_file.exists():
+                oc_tripwire.check_timer_registry_for_enable(
+                    f"{unit}.timer",
+                    manager=manager,
+                    timer_path=timer_file,
+                    registry_path=registry_path,
+                )
         for manager in managers_in_order:
-            scope_flags = _scope_flags_for_manager(manager)
             mgr_names = [f"{unit}.timer" for unit in USAGE_DB_UNITS if managers[unit] == manager]
-            for cmd in ((*scope_flags, "daemon-reload"), (*scope_flags, "enable", "--now", *mgr_names)):
-                done = run(*cmd)
-                if done.returncode != 0:
-                    print((done.stdout + done.stderr).strip(), file=sys.stderr)
+            for args in (("daemon-reload",), ("enable", "--now", *mgr_names)):
+                if _exec(_systemctl_cmd_for_manager(manager, *args)) is None:
                     return 1
     elif action == "uninstall":
         for manager in managers_in_order:
-            scope_flags = _scope_flags_for_manager(manager)
             mgr_units = [unit for unit in USAGE_DB_UNITS if managers[unit] == manager]
             mgr_names = [f"{unit}.timer" for unit in mgr_units]
-            run(*scope_flags, "disable", "--now", *mgr_names)
+            if _exec(_systemctl_cmd_for_manager(manager, "disable", "--now", *mgr_names)) is None:
+                return 1
             for unit in mgr_units:
                 for suffix in ("service", "timer"):
-                    (unit_dirs[unit] / f"{unit}.{suffix}").unlink(missing_ok=True)
-            run(*scope_flags, "daemon-reload")
+                    target = unit_dirs[unit] / f"{unit}.{suffix}"
+                    if manager == "system":
+                        if _exec(["sudo", "-n", "rm", "-f", str(target)]) is None:
+                            return 1
+                    else:
+                        target.unlink(missing_ok=True)
+            if _exec(_systemctl_cmd_for_manager(manager, "daemon-reload")) is None:
+                return 1
         print("removed the usage database timers; the database and its backups stay")
         return 0
     for manager in managers_in_order:
-        scope_flags = _scope_flags_for_manager(manager)
         mgr_names = [f"{unit}.timer" for unit in USAGE_DB_UNITS if managers[unit] == manager]
-        done = run(*scope_flags, "list-timers", "--all", *mgr_names)
+        done = _exec(_systemctl_cmd_for_manager(manager, "list-timers", "--all", *mgr_names))
+        if done is None:
+            return 1
         print((done.stdout or done.stderr).strip())
     return 0
 
