@@ -119,7 +119,7 @@ def parse_grok(body: Any) -> dict:
 
 def _credential_data(route: str, get: Callable[..., Any] | None) -> Any:
     try:
-        return api._call_credential_get(get, route)
+        return (get or api._credential_get)(route)
     except Exception as error:
         kind = "integration" if route == "/api/integration" else "credential"
         raise api.ProviderError(f"OpenCode {kind} read failed ({api._error_name(error)})") from None

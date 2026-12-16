@@ -24,8 +24,8 @@ GROK_BODY = {
 
 
 def _cred_get(expires_ms=int((NOW + 3600) * 1000), active_oauth=True):
-    def get(route, timeout):
-        assert timeout is None
+    def get(route):
+        assert route in {"/api/integration", "/api/credential"}
         if route == "/api/integration":
             conns = [{"id": "cred_xai_oauth", "type": "credential", "label": "Grok Sub", "method": "oauth"}]
             if not active_oauth:
@@ -140,7 +140,7 @@ def test_grok_usage_uses_no_hardcoded_local_http_timeout(monkeypatch):
     def fake_oc_get(path, *args, **kwargs):
         oc_calls.append(((path, *args), dict(kwargs)))
         assert "timeout" not in kwargs and args == ()
-        return cred_rows(path, None)
+        return cred_rows(path)
 
     seen_timeouts: list[object] = []
 

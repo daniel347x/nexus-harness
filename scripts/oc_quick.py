@@ -796,7 +796,7 @@ def _run_quick(
                         agent=choice.agent,
                         model=choice.model,
                         variant=choice.variant,
-                        allow_gpt62=bool(getattr(a, "allow_gpt62", False)),
+                        allow_gpt62=a.allow_gpt62,
                     )
                     eff_model = validated["canonical_model"] if chosen_engine in ("claude", "antigravity") else choice.model
                     eff_req_model = validated["canonical_model"]

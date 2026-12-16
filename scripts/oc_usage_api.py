@@ -14,7 +14,6 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-import inspect
 import json
 import math
 import re
@@ -158,34 +157,9 @@ def _catalog_defaults(name: str, spec: dict[str, Any]) -> dict[str, Any]:
     return filled
 
 
-def _credential_get(route: str, timeout: float | None = None) -> Any:
+def _credential_get(route: str) -> Any:
     import oc_client
-    if timeout is None:
-        return oc_client.oc_get(route)
-    return oc_client.oc_get(route, timeout=timeout)
-
-
-def _call_credential_get(get: Callable[..., Any] | None, route: str) -> Any:
-    if get is None:
-        return _credential_get(route)
-    try:
-        sig = inspect.signature(get)
-        params = list(sig.parameters.values())
-        timeout_param = sig.parameters.get("timeout")
-        if timeout_param is not None:
-            if timeout_param.kind == inspect.Parameter.POSITIONAL_ONLY:
-                return get(route, None)
-            return get(route, timeout=None)
-        required_pos = [
-            p for p in params
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-            and p.default is inspect.Parameter.empty
-        ]
-        if len(required_pos) >= 2:
-            return get(route, None)
-    except (TypeError, ValueError):
-        pass
-    return get(route)
+    return oc_client.oc_get(route)
 
 
 def _error_name(error: BaseException) -> str:
@@ -220,10 +194,10 @@ def _reading_id(spec: dict[str, Any], account: dict) -> str:
 #   comment=Read OpenCode's credential list into memory without a hardcoded local read deadline and return only the active or explicitly named integration key plus unlabelled contract account metadata (credential id as identity, never 'main'); missing, ambiguous or unreadable credentials raise secret-free AuthNeededError or ProviderError.,
 # ]
 def active_api_key(integration_id: str, credential_id: str | None = None,
-                   get: Callable[..., Any] | None = None) -> tuple[str, dict]:
+                   get: Callable[[str], Any] | None = None) -> tuple[str, dict]:
     """Resolve public active/id metadata, then read only that saved key in memory."""
     try:
-        integrations = _call_credential_get(get, "/api/integration")
+        integrations = (get or _credential_get)("/api/integration")
     except Exception as error:  # noqa: BLE001 - server messages can contain sensitive material
         raise ProviderError(f"OpenCode integration read failed ({_error_name(error)})") from None
     integration = next((item for item in integrations if isinstance(item, dict) and item.get("id") == integration_id), None) \
@@ -239,7 +213,7 @@ def active_api_key(integration_id: str, credential_id: str | None = None,
     if selected is None:
         raise AuthNeededError(f"saved OpenCode credential is missing for {integration_id}: {selected_id or 'active'}")
     try:
-        credentials = _call_credential_get(get, "/api/credential")
+        credentials = (get or _credential_get)("/api/credential")
     except Exception as error:  # noqa: BLE001 - server messages can contain sensitive material
         raise ProviderError(f"OpenCode credential read failed ({_error_name(error)})") from None
     matches = [item for item in credentials if isinstance(item, dict)
@@ -347,7 +321,7 @@ def _safe_error(error: BaseException) -> str:
 def read_provider(name: str, *, credential_id: str | None = None,
                   fetch: Callable[[str, dict], Any] | None = None,
                   now: float | None = None,
-                  credential_get: Callable[..., Any] | None = None,
+                  credential_get: Callable[[str], Any] | None = None,
                   account: str | None = None, **provider_kwargs: Any) -> dict:
     """Perform one direct uncached provider read at the act; failures return explicit not_known/auth_needed."""
     retired = sorted(_RETIRED_READ_KWARGS.intersection(provider_kwargs))

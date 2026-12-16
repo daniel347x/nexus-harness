@@ -80,8 +80,8 @@ def route_data(rows, route):
     return integrations
 
 
-def credential_get(route, timeout):
-    assert route in {"/api/integration", "/api/credential"} and timeout is None
+def credential_get(route):
+    assert route in {"/api/integration", "/api/credential"}
     return route_data(credentials(), route)
 
 
@@ -166,7 +166,7 @@ def test_credential_id_reads_named_saved_key_and_marks_it_inactive():
         return KIMI_BODY
 
     reading = kimi.kimi_usage(credential_id="cred_named", fetch=fetch,
-                              credential_get=lambda route, timeout: route_data(rows, route), now=NOW)
+                              credential_get=lambda route: route_data(rows, route), now=NOW)
     assert reading["ok"] and reading["account"]["identity"] == "cred_named"
     assert reading["account"]["active"] is False and seen == ["Bearer named-secret"]
 
@@ -178,7 +178,7 @@ def test_zai_raw_key_no_bearer_and_english_locale():
         seen.append((url, headers))
         return ZAI_BODY
 
-    def get(route, timeout):
+    def get(route):
         return route_data(credentials("zai-coding-plan", "cred_zai", ZAI_KEY), route)
 
     reading = zai.zai_usage(fetch=fetch, credential_get=get, now=NOW)
@@ -221,7 +221,7 @@ def test_read_provider_refuses_retired_cache_and_wake_kwargs(retired_kw):
 
 def test_missing_credential_rejected_key_and_server_failure_are_explicit_and_secret_free():
     missing = kimi.kimi_usage(fetch=lambda *a: pytest.fail("no key, no GET"),
-                              credential_get=lambda route, timeout: [], now=NOW)
+                              credential_get=lambda route: [], now=NOW)
     assert not missing["ok"] and not missing["stale"] and missing["status"] == "auth_needed"
     assert "OpenCode lists no saved credentials" in missing["error"]
 
@@ -230,7 +230,7 @@ def test_missing_credential_rejected_key_and_server_failure_are_explicit_and_sec
     assert not rejected["ok"] and not rejected["stale"] and rejected["status"] == "auth_needed"
     assert rejected["provider_data"]["error_status"] == 401
 
-    def down(route, timeout):
+    def down(route):
         raise RuntimeError("do not publish sk-server-secret")
 
     failed = kimi.kimi_usage(fetch=lambda *a: pytest.fail("server down, no GET"),
@@ -295,7 +295,8 @@ def test_no_hardcoded_local_http_deadlines_across_usage_api_and_oc_usage(monkeyp
     assert key == KIMI_KEY and acct["identity"] == "cred_fixture"
     assert [c[0] for c in oc_calls] == [("/api/integration",), ("/api/credential",)]
 
-    # active_api_key also supports a 1-arg get(route) callback cleanly.
+    # active_api_key has one declared 1-arg get(route) interface and zero _call_credential_get probing.
+    assert not hasattr(api, "_call_credential_get")
     seen_one_arg: list[str] = []
     key2, _ = api.active_api_key(
         "kimi-code-plan-global",

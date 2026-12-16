@@ -20,8 +20,8 @@ GO_BODY = {
 }
 
 
-def _cred_get(route, timeout):
-    assert route in {"/api/integration", "/api/credential"} and timeout is None
+def _cred_get(route):
+    assert route in {"/api/integration", "/api/credential"}
     if route == "/api/integration":
         return [{"id": "opencode-go", "connections": [
             {"id": "cred_go_1", "type": "credential", "label": "Go Sub", "method": "key"},
