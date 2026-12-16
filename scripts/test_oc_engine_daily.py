@@ -88,6 +88,109 @@ def test_daily_starts_through_start_act_as_job(tmp_path: Path) -> None:
         store.close()
 
 
+def test_default_start_daily_seat_calls_posture_chooser_and_unpacks_seat_choice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO 7 (F6): _default_start_daily_seat calls oc_seat_posture.choose_seat(neon_allowed=False) and unpacks SeatChoice."""
+    import oc_backend
+    import oc_seat
+    import oc_seat_posture
+    from engine.desk import schema as desk_schema
+    from engine.operations import schema as ops_schema
+
+    store = _open_store(tmp_path)
+    desk_schema.ensure(store)
+    ops_schema.ensure(store)
+    try:
+        monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-engine-daily"))
+
+        choose_calls: list[dict[str, Any]] = []
+        orig_choose = oc_seat_posture.choose_seat
+
+        def _spy_choose(*args: Any, **kwargs: Any) -> oc_seat_posture.SeatChoice:
+            choose_calls.append({"args": args, "kwargs": dict(kwargs)})
+            res = orig_choose(*args, **kwargs)
+            assert isinstance(res, oc_seat_posture.SeatChoice)
+            return res
+
+        monkeypatch.setattr(oc_seat_posture, "choose_seat", _spy_choose)
+
+        dispatch_calls: list[dict[str, Any]] = []
+        orig_dispatch = oc_seat.dispatch_two_tx
+
+        def _spy_dispatch(**kwargs: Any) -> dict[str, Any]:
+            dispatch_calls.append(dict(kwargs))
+            return orig_dispatch(**kwargs)
+
+        monkeypatch.setattr(oc_seat, "dispatch_two_tx", _spy_dispatch)
+
+        host_calls: list[tuple[str, dict[str, Any]]] = []
+
+        class _FakeHost:
+            def call(self, verb: str, **params: Any) -> dict[str, Any]:
+                host_calls.append((verb, dict(params)))
+                sid = f"cc-daily-real-{len(host_calls)}"
+                with store.write("state") as tx:
+                    _seed_daily_session(tx, sid, engine="claude", started_at=2000.0, close_requested_at=None)
+                return {"session": sid}
+
+        monkeypatch.setattr(oc_backend, "connect", lambda **_kw: _FakeHost())
+
+        # 1. Direct call to _default_start_daily_seat (not bypassed via start_seat).
+        folder = tmp_path / "daily" / "DP-direct"
+        folder.mkdir(parents=True)
+        direct_res = oc_engine._default_start_daily_seat(
+            store=store,
+            run_id="DP-direct",
+            folder=folder,
+            brief_text="direct daily brief",
+            env={},
+            catalog=None,
+        )
+        assert direct_res["session"] == "cc-daily-real-1"
+        assert isinstance(direct_res["message_id"], int)
+        assert len(choose_calls) == 1
+        assert choose_calls[0]["kwargs"]["neon_allowed"] is False
+        assert choose_calls[0]["kwargs"]["model"] == oc_engine.DAILY_SEAT["model"]
+        assert choose_calls[0]["kwargs"]["variant"] == oc_engine.DAILY_SEAT["effort"]
+        assert choose_calls[0]["kwargs"]["catalog"] is not None
+        assert len(dispatch_calls) == 1
+        assert dispatch_calls[0]["engine"] == "claude"
+        assert dispatch_calls[0]["model"] == oc_engine.DAILY_SEAT["model"]
+        assert dispatch_calls[0]["requested_model"] == oc_engine.DAILY_SEAT["model"]
+        assert dispatch_calls[0]["requested_ladder"] is None
+        assert dispatch_calls[0]["requested_rung"] is None
+        assert dispatch_calls[0]["variant"] == oc_engine.DAILY_SEAT["effort"]
+        assert dispatch_calls[0]["attested_job_start"] is True
+        assert dispatch_calls[0]["cwd"] == str(folder)
+        assert isinstance(dispatch_calls[0]["system_prompt"], str) and dispatch_calls[0]["system_prompt"]
+        assert host_calls[0][0] == "launch"
+        assert host_calls[0][1]["attested_job_start"] is True
+
+        # 2. Production daily(direct=True) with default start_seat=None runs _default_start_daily_seat end-to-end.
+        res = oc_engine.daily(
+            now=2000.0,
+            direct=True,
+            store=store,
+            run_root=tmp_path / "daily",
+            env={},
+        )
+        assert res["state"] == "started"
+        assert res["code"] == 0
+        assert res["session"] == "cc-daily-real-2"
+        assert len(choose_calls) == 2
+        assert len(host_calls) == 2
+
+        # M1 message committed as job:oc-engine-daily.
+        msgs = store.read("SELECT sender, \"to\", kind, key FROM messages WHERE \"to\" = 'cc-daily-real-2'")
+        assert len(msgs) == 1
+        assert msgs[0]["sender"] == "job:oc-engine-daily"
+        assert msgs[0]["key"] == f"engine-daily:{res['run']}"
+    finally:
+        store.close()
+
+
 def test_brief_ends_with_stop_close(tmp_path: Path) -> None:
     res = oc_engine.daily(now=2000.0, dry_run=True, run_root=tmp_path / "daily")
     assert res["state"] == "dry run"

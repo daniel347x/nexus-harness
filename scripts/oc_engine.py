@@ -1310,21 +1310,35 @@ def _default_start_daily_seat(
 ) -> dict[str, Any]:
     """Start one daily session through Unit 2's act-5 `oc_seat.dispatch_two_tx` (`started_by_job='job:oc-engine-daily'`)."""
     import oc_seat
+    import oc_seat_posture
     from engine.room import Room
 
     room = Room.over(store)
-    eff_catalog = oc_seat.load_provider_catalog() if catalog is None else catalog
-    choice = oc_seat.choose_seat(
+    eff_catalog = _load_provider_catalog() if catalog is None else catalog
+    choice = oc_seat_posture.choose_seat(
         role="worker",
         program=None,
         agent=None,
         model=DAILY_SEAT["model"],
         variant=DAILY_SEAT["effort"],
+        neon_allowed=False,
         ladder=None,
         room=room,
         catalog=eff_catalog,
     )
-    engine = oc_seat._route_once(choice["agent"], choice["model"])
+    engine = oc_seat._route_once(choice.agent, choice.model)
+    validated = oc_seat._validate_engine_launch_choice(
+        engine,
+        agent=choice.agent,
+        model=choice.model,
+        variant=choice.variant,
+    )
+    eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
+    eff_req_model = validated["canonical_model"]
+    eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
+    eff_agent = validated.get("agent") or choice.agent
+    eff_cwd = str(folder) if engine in ("claude", "antigravity") else None
+    eff_prompt = oc_seat._compose_system_prompt(engine, mode="quick", agent=eff_agent)
     return oc_seat.dispatch_two_tx(
         store=store,
         room=room,
@@ -1336,13 +1350,13 @@ def _default_start_daily_seat(
         m1_key=f"engine-daily:{run_id}",
         delivery="steer",
         parent=None,
-        model=choice["model"],
-        requested_model=choice["requested_model"],
-        requested_ladder=choice["requested_ladder"],
-        requested_rung=choice["requested_rung"],
-        variant=choice["variant"],
+        model=eff_model,
+        requested_model=eff_req_model,
+        requested_ladder=choice.ladder,
+        requested_rung=choice.rung,
+        variant=eff_effort,
         title=f"Daily pass {run_id}",
-        agent=choice["agent"],
+        agent=eff_agent,
         target=DAILY_SEAT["context_target"],
         no_auto_resume=True,
         close_on_done=1,
@@ -1350,6 +1364,8 @@ def _default_start_daily_seat(
         env=env,
         attested_job_start=True,
         catalog=eff_catalog,
+        cwd=eff_cwd,
+        system_prompt=eff_prompt,
     )
 
 
