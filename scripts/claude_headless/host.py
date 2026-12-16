@@ -269,7 +269,7 @@ class NativeSession:
         sid: str,
         execution_id: str,
         generation: int,
-        process: channels.Process,
+        process: channels.Process | None,
         spool_path: str,
         run_dir: str,
         binding: str | None = None,
@@ -291,7 +291,8 @@ class NativeSession:
         self.binding = binding
         self.input_stream_known = bool(input_stream_known)
         self.adopted = bool(adopted)
-        self.applied_model: str | None = applied_model
+        self.applied_model = applied_model.removeprefix("anthropic/") if isinstance(applied_model, str) else None
+        self.confirmed_canonical_model: str | None = None
         self.boot_id = boot_id
         self.glob_honours_gitignore = bool(glob_honours_gitignore)
         self.proc = Path(proc)
@@ -1091,7 +1092,8 @@ class NativeSession:
         one_shot_result: dict[str, Any] | None = None
 
         if typ == "control_request":
-            self._handle_control_request(event, text)
+            if self.process is not None:
+                self._handle_control_request(event, text)
         elif typ == "control_response":
             resp = event.get("response") if isinstance(event.get("response"), Mapping) else {}
             rid = resp.get("request_id")
@@ -1179,7 +1181,7 @@ class NativeSession:
             elif typ == "rate_limit_event":
                 info = event.get("rate_limit_info") if isinstance(event.get("rate_limit_info"), Mapping) else {}
                 if info.get("status") == "rejected":
-                    wire_refusal = {"kind": "rate_limit_rejected", "rate_limit_info": dict(info)}
+                    wire_refusal = {"kind": "rate_limit_rejected", "offset": end_offset, "rate_limit_info": dict(info)}
 
         self._record_output_commit(
             end_offset,
@@ -1192,14 +1194,22 @@ class NativeSession:
         if one_shot_result is not None and self.one_shot_future is not None and not self.one_shot_future.done():
             self.one_shot_future.set_result(one_shot_result)
 
+    def _project_output_frame(self, raw: bytes, end_offset: int) -> None:
+        """Parse one complete native JSON frame before committing its exact byte end and effects."""
+        text = raw.decode("utf-8")
+        event = json.loads(text)
+        if not isinstance(event, dict):
+            raise ValueError("native stdout frame is not a JSON object")
+        self._project_frame(event, text, end_offset)
+
     # @beacon[
     #   id=opc@NativeSession.stdout,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Read generation stdout.bin from committed read_offset, parse complete JSON frames, forward Bash delete-guard denials with tool_use_id and I-3 attestation to oc_delete_guard.send_denial_notice, commit read_offset/context/model/wire_refusal atomically under R32-1, and resolve one_shot_future on native result frames.,
+    #   comment=Read generation stdout.bin from committed read_offset through the shared complete-frame parser, forward Bash delete-guard denials with tool_use_id and I-3 attestation, commit exact byte offsets/context/model/wire_refusal atomically under R32-1, and resolve one_shot_future on result frames; unreadable, malformed or incomplete output fails the reader without proving drain.,
     # ]
     async def stdout(self) -> None:
-        """Continuously tail stdout.bin and commit each frame's read_offset/effects via sessions.record_output."""
+        """Tail complete stdout frames through the shared parser; a failed parse never proves drain."""
         frame_start = self.process.stdout.offset
         tail = bytearray()
         frame_size = 0
@@ -1221,18 +1231,9 @@ class NativeSession:
                     tail.clear()
                 if complete:
                     end_offset = frame_start + frame_size
-                    if not oversize:
-                        try:
-                            text = bytes(tail).decode("utf-8")
-                            event = json.loads(text)
-                            if isinstance(event, dict):
-                                self._project_frame(event, text, end_offset)
-                            else:
-                                self._record_output_commit(end_offset)
-                        except (UnicodeError, ValueError, RecursionError):
-                            self._record_output_commit(end_offset)
-                    else:
-                        self._record_output_commit(end_offset)
+                    if oversize:
+                        raise ValueError("native stdout frame exceeds the parser bound")
+                    self._project_output_frame(bytes(tail), end_offset)
                     frame_start = end_offset
                     self.process.stdout.checkpoint = frame_start
                     tail.clear()
@@ -1240,20 +1241,7 @@ class NativeSession:
                     oversize = False
 
         if frame_size:
-            end_offset = frame_start + frame_size
-            if not oversize:
-                try:
-                    text = bytes(tail).decode("utf-8")
-                    event = json.loads(text)
-                    if isinstance(event, dict):
-                        self._project_frame(event, text, end_offset)
-                    else:
-                        self._record_output_commit(end_offset)
-                except (UnicodeError, ValueError, RecursionError):
-                    self._record_output_commit(end_offset)
-            else:
-                self._record_output_commit(end_offset)
-            self.process.stdout.checkpoint = end_offset
+            raise ValueError("native stdout ended with an incomplete frame")
 
     async def stderr(self) -> None:
         """Drain stderr.bin to EOF without blocking stdout or exit."""
@@ -1264,10 +1252,10 @@ class NativeSession:
     #   id=opc@NativeSession.exited,
     #   slice_labels=opc-claude-host-sessions,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Await verified pidfd process exit, close stdin, await stdout and stderr EOF so final record_output commits under R32-1, fail any pending control or one_shot_future (writer_exited_before_result), then commit sessions.record_drained monotonically under drain_write_modules() (releasing bound X12 purge_uses) and release writer and resident map entries without clobbering replacement generations.,
+    #   comment=Await verified pidfd exit and both output readers, report reader failures without advancing drained_generation or releasing X12 holds, fail pending controls and one_shot_future, and commit record_drained only after successful EOF; always release the writer, completion event and resident entry without clobbering a replacement generation.,
     # ]
     async def exited(self) -> None:
-        """Finish end-of-process drain and commit drained_generation once reaped and readers hit EOF."""
+        """Record proved drain only after both readers succeed; finish cleanup even on reader failure."""
         from engine import state as engine_state
 
         await self.process.wait()
@@ -1276,8 +1264,18 @@ class NativeSession:
             await self.process.stdin.wait_closed()
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
-        if len(self.tasks) >= 3:
-            await asyncio.gather(self.tasks[1], self.tasks[2], return_exceptions=True)
+        readers_ok = len(self.tasks) >= 3
+        if readers_ok:
+            reader_results = await asyncio.gather(self.tasks[1], self.tasks[2], return_exceptions=True)
+            for name, result in zip(("stdout", "stderr"), reader_results):
+                if isinstance(result, BaseException):
+                    readers_ok = False
+                    logger.error(
+                        "Claude %s reader failed for %s generation %s; drain not recorded: %s: %s",
+                        name, self.execution_id, self.generation, type(result).__name__, result,
+                    )
+        else:
+            logger.error("Claude output readers missing for %s; drain not recorded", self.execution_id)
         for fut in list(self.controls_pending.values()):
             if not fut.done():
                 fut.set_exception(RuntimeError("native process exited before control response"))
@@ -1290,37 +1288,59 @@ class NativeSession:
                     extra={"execution_id": self.execution_id, "generation": self.generation},
                 )
             )
-        if self.host.engine_store is not None:
-            with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
-                session_writers.record_drained(tx, session=self.execution_id, generation=self.generation)
-        self.writes.put_nowait(None)
-        self.drained_event.set()
-        if self.host.sessions.get(self.sid) is self:
-            self.host.sessions.pop(self.sid, None)
+        try:
+            if readers_ok and self.host.engine_store is not None:
+                with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
+                    session_writers.record_drained(tx, session=self.execution_id, generation=self.generation)
+        finally:
+            self.drain_queued_as_not_written()
+            self.writes.put_nowait(None)
+            self.drained_event.set()
+            if self.host.sessions.get(self.sid) is self:
+                self.host.sessions.pop(self.sid, None)
 
 
+# @beacon[
+#   id=claude-headless@_drain_spool_file_to_eof,
+#   slice_labels=opc-claude-host-sessions,
+#   kind=ast,
+#   comment=Replay an ended nonresident Claude spool through NativeSession's shared JSON parser and frame projector, committing each parsed byte end and its R32-1 effects; missing, unreadable, short or incomplete spools raise before record_drained can release X12 holds.,
+# ]
 def _drain_spool_file_to_eof(
-    engine_store: EngineStore,
+    host: "Host",
     execution_id: str,
     generation: int,
     spool_path: str,
     start_offset: int,
+    *,
+    applied_model: str | None = None,
 ) -> int:
-    """Synchronously read any remaining bytes of an ended generation's spool and commit under R32-1."""
-    path = Path(spool_path)
-    if not path.is_file():
-        return start_offset
-    size = path.stat().st_size
-    if size > start_offset:
-        with engine_store.write("state") as tx:
-            session_writers.record_output(
-                tx,
-                session=execution_id,
-                spool_generation=generation,
-                spool_path=spool_path,
-                read_offset=size,
-            )
-    return max(size, start_offset)
+    """Project every unread complete frame of a proved-ended generation; no size-only cursor jump."""
+    session = NativeSession(
+        host,
+        sid=_session_key(execution_id),
+        execution_id=execution_id,
+        generation=generation,
+        process=None,
+        spool_path=spool_path,
+        run_dir=str(Path(spool_path).parent),
+        input_stream_known=False,
+        applied_model=applied_model,
+    )
+    offset = start_offset
+    with Path(spool_path).open("rb") as source:
+        if source.seek(0, os.SEEK_END) < start_offset:
+            raise channels.ShortFile("native spool is shorter than its committed read_offset")
+        source.seek(start_offset)
+        while raw := source.readline(PARSE_LIMIT + 1):
+            if len(raw) > PARSE_LIMIT:
+                raise ValueError("native stdout frame exceeds the parser bound")
+            if not raw.endswith(b"\n"):
+                raise ValueError("native stdout ended with an incomplete frame")
+            end_offset = offset + len(raw)
+            session._project_output_frame(raw, end_offset)
+            offset = end_offset
+    return offset
 
 
 class Host:
@@ -1538,6 +1558,7 @@ class Host:
         prompt_source: str | None = None,
         workflowy_url: str | None = None,
         caller_check: Mapping[str, Any] | None = None,
+        require_seat: str | None = None,
         start_args: Mapping[str, Any] | None = None,
         catalog: Mapping[str, Any] | None = None,
         auto_initialize: bool = True,
@@ -1548,7 +1569,7 @@ class Host:
         one_shot_user: str | None = None,
         start_key: str | None = None,
     ) -> dict[str, Any]:
-        """Start Claude generation 1 strictly on engine.sqlite3 with root birth snapshot and B2/D-3/U1/O1/H6 rules."""
+        """Start Claude generation 1 with atomic caller/required-seat checks and B2/D-3/U1/O1/H6 rules."""
         import model_catalog
         import oc_backend
         from engine import state as engine_state
@@ -1669,6 +1690,7 @@ class Host:
                     tx,
                     core_row=core_row,
                     caller_check=caller_check,
+                    require_seat=require_seat,
                     preflight=eff_preflight,
                     start_args=start_args,
                     start_key=start_key,
@@ -2002,11 +2024,12 @@ class Host:
         prompt_source: str | None = None,
         workflowy_url: str | None = None,
         caller_check: Mapping[str, Any] | None = None,
+        require_seat: str | None = None,
         start_args: Mapping[str, Any] | None = None,
         catalog: Mapping[str, Any] | None = None,
         auto_initialize: bool = True,
     ) -> dict[str, Any]:
-        """Fork an existing Claude session into a new child execution row on engine.sqlite3."""
+        """Fork a Claude session with caller and required-seat authority checked in the start transaction."""
         import model_catalog
         import oc_backend
         from engine import state as engine_state
@@ -2128,6 +2151,7 @@ class Host:
                     tx,
                     core_row=core_row,
                     caller_check=caller_check,
+                    require_seat=require_seat,
                     preflight=eff_preflight,
                     start_args=start_args,
                     native_source=native_source,
@@ -2660,9 +2684,12 @@ class Host:
                     )
                 if old_session is not None:
                     await old_session.drained_event.wait()
+                    drained = Room(self.engine_store).session(exec_id, live=False)
+                    if not drained["ok"] or drained["data"]["drained_generation"] != g:
+                        raise SendBusy("generation_end_not_known", f"generation {g} output drain was not proved")
                 else:
                     if isinstance(g_spool, str) and g_spool:
-                        _drain_spool_file_to_eof(self.engine_store, exec_id, g, g_spool, g_offset)
+                        _drain_spool_file_to_eof(self, exec_id, g, g_spool, g_offset, applied_model=row["model"])
                     with self.engine_store.write(engine_state.drain_write_modules()) as tx:
                         session_writers.record_drained(tx, session=exec_id, generation=g)
 

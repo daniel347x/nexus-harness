@@ -137,7 +137,7 @@ def takeover(
 #   id=opc@build,
 #   slice_labels=opc-claude-host-sessions,opc-claude-restart,
 #   kind=ast,
-#   comment=Attach channels at engine.sqlite3 read_offset and build a resident Claude NativeSession or Neon Native with exact input_stream_known from restart_drained_streams, zero host.sqlite3 session copies, and no sleep/backoff loops.,
+#   comment=Attach channels at engine.sqlite3 read_offset and build a resident Claude NativeSession with a bare native applied-model witness or Neon Native with exact input_stream_known from restart_drained_streams, zero host.sqlite3 session copies, and no sleep/backoff loops.,
 # ]
 def build(
     host: Any,
@@ -148,7 +148,7 @@ def build(
     proc: Path = PROC,
     boot_id_path: Path = BOOT_ID_PATH,
 ) -> Any:
-    """Build one adopted Claude NativeSession or Neon Native on channels.attach from engine.sqlite3."""
+    """Build one adopted owner from engine.sqlite3, normalizing Claude's confirmed model for native comparison."""
     session_id = str(row["id"])
     engine = str(row["engine"])
     generation = int(row["generation"])
@@ -182,6 +182,7 @@ def build(
     stream_known = bool(is_alive and input_stream_known)
 
     if engine == "claude":
+        import oc_backend
         from .host import NativeSession
 
         sid = session_id[3:] if session_id.startswith("cc-") else session_id
@@ -195,7 +196,7 @@ def build(
             run_dir=str(gen_dir),
             input_stream_known=stream_known,
             adopted=True,
-            applied_model=row.get("model"),
+            applied_model=oc_backend.native_model_arg("claude", row["model"]) if row.get("model") is not None else None,
             boot_id=str(row["boot_id"]),
             proc=proc,
             boot_id_path=boot_id_path,

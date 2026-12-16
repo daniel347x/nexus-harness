@@ -1888,6 +1888,7 @@ class Runtime:
         requested_rung: str | None = None,
         prompt_source: str | None = None,
         caller_check: Mapping[str, Any] | None = None,
+        require_seat: str | None = None,
         preflight: Mapping[str, Any] | None = None,
         start_args: Mapping[str, Any] | None = None,
         catalog: Mapping[str, Any] | None = None,
@@ -1898,7 +1899,7 @@ class Runtime:
         _source_engine_session_id: str | None = None,
         _native_source: str | None = None,
     ) -> dict[str, Any]:
-        """Start Neon generation 1 strictly on engine.sqlite3 and transient scope under engine-room.slice."""
+        """Start Neon generation 1 with atomic caller/required-seat checks and a transient engine-room.slice scope."""
         import model_catalog
         import oc_backend
         from engine import state as engine_state
@@ -1988,6 +1989,7 @@ class Runtime:
                     tx,
                     core_row=core_row,
                     caller_check=caller_check,
+                    require_seat=require_seat,
                     preflight=preflight,
                     start_args=start_args,
                     native_source=_native_source,
