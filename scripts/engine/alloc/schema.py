@@ -361,7 +361,7 @@ STEP_4_BREAKING = (
         updated_at REAL NOT NULL,
         version INTEGER NOT NULL CHECK(version >= 1)
     )""",
-    # 2 · alloc_queue (zero dead look cols, zero source, zero defaults; adds lines_fixed bool, demand_lines, share)
+    # 2 · alloc_queue (zero dead look cols, zero source, zero defaults; nullable unlined & audit_final; R15 lines_fixed, demand_lines, share)
     """CREATE TABLE alloc_queue (
         queue_key TEXT PRIMARY KEY,
         program TEXT UNIQUE CHECK(program IS NULL OR (length(program)=11 AND substr(program,1,4)='[ap:' AND substr(program,11,1)=']')),
@@ -370,14 +370,14 @@ STEP_4_BREAKING = (
         class TEXT NOT NULL CHECK(class IN ('critical','important','background')),
         care TEXT NOT NULL CHECK(care = lower(trim(care)) AND length(care) > 0),
         state TEXT NOT NULL CHECK(state IN ('active','queued','paused','halted','removed')),
-        unlined INTEGER NOT NULL CHECK(unlined IN (0, 1)),
+        unlined INTEGER CHECK(unlined IS NULL OR unlined IN (0, 1)),
         lines_min INTEGER CHECK(lines_min IS NULL OR lines_min >= 0),
         lines_max INTEGER CHECK(lines_max IS NULL OR lines_max >= 0),
         lines_fixed INTEGER CHECK(lines_fixed IS NULL OR lines_fixed >= 0),
         demand_lines INTEGER CHECK(demand_lines IS NULL OR demand_lines >= 0),
         share REAL CHECK(share IS NULL OR (share > 0.0 AND share <= 1.0)),
         audit_level TEXT CHECK(audit_level IS NULL OR audit_level IN ('thorough','standard','light')),
-        audit_final INTEGER NOT NULL CHECK(audit_final IN (0, 1)),
+        audit_final INTEGER CHECK(audit_final IS NULL OR audit_final IN (0, 1)),
         cap_pool TEXT,
         cap_kind TEXT CHECK(cap_kind IS NULL OR cap_kind IN ('fraction_of_limit','absolute')),
         cap_value REAL CHECK(cap_value IS NULL OR cap_value >= 0.0),

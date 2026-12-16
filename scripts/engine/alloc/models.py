@@ -176,14 +176,14 @@ class QueueEntry(_Record):
     program: str | None = None
     words: str = ""
     note: str = ""
-    unlined: int = 0
+    unlined: int | None = None
     lines_min: int | None = None
     lines_max: int | None = None
     lines_fixed: int | None = None
     demand_lines: int | None = None
     share: float | None = None
     audit_level: str | None = None
-    audit_final: int = 0
+    audit_final: int | None = None
     cap_pool: str | None = None
     cap_kind: str | None = None
     cap_value: float | None = None

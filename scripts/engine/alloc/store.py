@@ -303,6 +303,27 @@ def _validate_queue_fields(data: dict, *, require_declared: bool) -> None:
             raise ValueError("alloc_queue.care: use strict, careful, flexible, or open")
         data["care"] = care
 
+    for flag_col in ("unlined", "audit_final"):
+        if flag_col in data and data[flag_col] is not None:
+            raw_flag = data[flag_col]
+            if isinstance(raw_flag, bool) or not isinstance(raw_flag, int) or raw_flag not in (0, 1):
+                raise ValueError(f"alloc_queue.{flag_col} must be None, 0, or 1, got {raw_flag!r}")
+
+    for int_col in ("lines_min", "lines_max", "lines_fixed", "demand_lines"):
+        if int_col in data and data[int_col] is not None:
+            raw_int = data[int_col]
+            if isinstance(raw_int, bool) or not isinstance(raw_int, int) or raw_int < 0:
+                raise ValueError(f"alloc_queue.{int_col} must be None or a non-negative integer, got {raw_int!r}")
+
+    if "share" in data and data["share"] is not None:
+        raw_share = data["share"]
+        if isinstance(raw_share, bool) or not isinstance(raw_share, (int, float)):
+            raise ValueError(f"alloc_queue.share must be None or a finite number in (0, 1], got {raw_share!r}")
+        share_val = float(raw_share)
+        if not (math.isfinite(share_val) and 0.0 < share_val <= 1.0):
+            raise ValueError(f"alloc_queue.share must be None or a finite number in (0, 1], got {raw_share!r}")
+        data["share"] = share_val
+
 
 def _encode_row(table, data):
     json_columns = JSON_COLUMNS.get(table, ())
@@ -979,8 +1000,6 @@ class Allocator:
         data.setdefault("words", "")
         data.setdefault("note", "")
         data.setdefault("state", "active")
-        data.setdefault("unlined", 0)
-        data.setdefault("audit_final", 0)
         data.setdefault("start_cmd_json", [])
         data.setdefault("sort_order", 0)
         data.setdefault("version", 1)

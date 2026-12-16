@@ -1302,6 +1302,7 @@ def _ladder_rungs(ladder_id: str, args: dict) -> list[dict]:
 def _export_mirrors(room: Room, args: dict, *, wf_factory=None) -> dict:
     """Thin display verb over engine.alloc.render for queue [ap:153CP4] and ladders [ap:UM3CSW] (CQ-2b)."""
     from engine.alloc import render as alloc_render
+    from engine.store import StoreError
 
     room.store.check_reader_floors()
     pages = args.get("page") or "both"
@@ -1309,13 +1310,12 @@ def _export_mirrors(room: Room, args: dict, *, wf_factory=None) -> dict:
     if args.get("dry_run"):
         texts = {}
         try:
-            with room.store.read_snapshot():
-                if "queue" in wanted:
-                    texts["queue"] = alloc_render.render_queue_mirror(alloc_render._queue_snapshot(room.store))
-                if "ladders" in wanted:
-                    texts["ladders"] = alloc_render.render_ladders_mirror(alloc_render._ladders_snapshot(room.store))
-        except sqlite3.OperationalError as error:
-            return _failure("unknown_coverage", str(error))
+            if "queue" in wanted:
+                texts["queue"] = alloc_render.render_queue_mirror(alloc_render.queue_snapshot(room))
+            if "ladders" in wanted:
+                texts["ladders"] = alloc_render.render_ladders_mirror(alloc_render.ladders_snapshot(room))
+        except (StoreError, ValueError) as error:
+            return _failure(getattr(error, "code", None) or "unknown_coverage", str(error))
         return room._answer(data={"dry_run": True, "pages": wanted, "texts": texts})
 
     if wf_factory is None:
@@ -1323,15 +1323,14 @@ def _export_mirrors(room: Room, args: dict, *, wf_factory=None) -> dict:
 
         wf_factory = WorkflowyHTTP
 
-    # Pre-verify snapshot readability cleanly before opening Workflowy client.
+    # Pre-verify Room snapshot readability and mirror rendering before opening Workflowy client.
     try:
-        with room.store.read_snapshot():
-            if "queue" in wanted:
-                alloc_render._queue_snapshot(room.store)
-            if "ladders" in wanted:
-                alloc_render._ladders_snapshot(room.store)
-    except sqlite3.OperationalError as error:
-        return _failure("unknown_coverage", str(error))
+        if "queue" in wanted:
+            alloc_render.render_queue_mirror(alloc_render.queue_snapshot(room))
+        if "ladders" in wanted:
+            alloc_render.render_ladders_mirror(alloc_render.ladders_snapshot(room))
+    except (StoreError, ValueError) as error:
+        return _failure(getattr(error, "code", None) or "unknown_coverage", str(error))
 
     async def _run_sync():
         pushed = {}
@@ -1344,7 +1343,7 @@ def _export_mirrors(room: Room, args: dict, *, wf_factory=None) -> dict:
                         else alloc_render.sync_ladders_mirror
                     )
                     try:
-                        pushed[kind] = await sync(room.store, wf)
+                        pushed[kind] = await sync(room, wf)
                     except Exception as error:  # noqa: BLE001 — report every page failure explicitly
                         pushed[kind] = {
                             "mirror_synced": False,
