@@ -202,10 +202,10 @@ def test_oc_mem_cmd_prune_cli(tmp_path: Path, capsys):
 
 
 def test_no_default_retention_key_drops_nothing(tmp_path: Path):
-    """config/memory.json sets both retention keys to null; null or absent keys drop zero claim runs and note records."""
+    """config/memory.json configures both retention keys at 180 days; null or absent keys drop zero claim runs and note records."""
     committed = json.loads((REPO_ROOT / "config/memory.json").read_text(encoding="utf-8"))
-    assert "claims_run_retention_days" in committed and committed["claims_run_retention_days"] is None
-    assert "note_record_retention_days" in committed and committed["note_record_retention_days"] is None
+    assert "claims_run_retention_days" in committed and committed["claims_run_retention_days"] == 180
+    assert "note_record_retention_days" in committed and committed["note_record_retention_days"] == 180
 
     now_ms = 1_797_360_000_000
     ancient_ms = now_ms - 500 * DAY_MS

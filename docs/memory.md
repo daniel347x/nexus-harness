@@ -84,7 +84,7 @@ Every handled input ends with `oc.sh card --‹kind› --covers M-‹n›`. Clai
 
 The search index is `~/.cache/opencode-companion/memory/index.sqlite3`, with sibling derived `vectors/`; its declared schema is checked at open. Group M backs up the index, including paid embeddings. Claims live in `claims.sqlite3`; run folders and writer requests live under the configured memory state directory. `config/memory.json` and its explicit user overlay provide settings.
 
-Ingest/prune retain L1, L4 and L6 indefinitely, L2 and L5 for 730 days, L3 for 180 days. Aged document text, edges and vectors leave together, selected by source-recorded dates, never file mtime. Claims-run and note-record retention use their declared settings; missing dates are kept and reported. Source evidence remains in its owning History/Workflowy/Git store.
+Ingest/prune retain L1, L4 and L6 indefinitely, L2 and L5 for 730 days, L3 for 180 days. Aged document text, edges and vectors leave together, selected by source-recorded dates, never file mtime. Claims-run and note-record retention use their declared settings in `config/memory.json` (`claims_run_retention_days: 180`, `note_record_retention_days: 180`); missing dates are kept and reported. Source evidence remains in its owning History/Workflowy/Git store.
 
 `mem compact` is the explicit index-conversion door, not an ingest-time migration. It preserves a checked copy and reports the result; embedding-space retirement and derived-matrix rebuilding remain explicit operations.
 
