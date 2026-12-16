@@ -1,7 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {page} = require('./dictation-scopes-fixture.cjs');
-const {streamResponse, messageEvents} = require('./pane-fixture.cjs');
 const source = require('./fixtures/reply-brain-dump.cjs');
 const {settle} = require('./dictation-scopes-fixture.cjs');
 
@@ -63,23 +62,21 @@ test('Reply keeps the existing pre-click thinking disclosures on Refine writers 
   assert.equal(f.q('.opc-note-save').dataset.refineWarning, undefined);
 });
 
-test('Reply completion still discloses the billed cost and cache counts and accounts for the actual provider call once', async () => {
+test('Reply completion still discloses the measured cache counts and accounts for the actual provider call once', async () => {
   const f = open(), paid = [], originalFetch = f.ctx.fetch;
   f.ctx.opcRefineTotal = {add: cost => paid.push(cost)};
-  f.ctx.fetch = (url, init) => /anthropic\.com/.test(String(url))
-    ? Promise.resolve(streamResponse(messageEvents({
-      stop_reason: 'end_turn', content: [{type: 'text', text: 'Clean billed words.'}],
-      usage: {input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 900, cache_creation_input_tokens: 0},
-    })))
+  f.ctx.fetch = (url, init) => String(url) === '/api/note-writer' && /"outputTokens"/.test(String(init?.body || ''))
+    ? Promise.resolve({ok: true, status: 200, json: async () => ({schemaVersion: 1, text: 'Clean billed words.',
+      usage: {input_tokens: 100, output_tokens: 20, cache_read_input_tokens: 900, cache_creation_input_tokens: 0}})})
     : originalFetch(url, init);
   input(f, 'raw billed words');
   f.q('.opc-note-refine').click();
   await f.core.settled();
-  assert.equal(paid.length, 1);
-  assert.ok(paid[0] > 0);
+  assert.equal(paid.length, 0, 'a Max subscription call invents no API charge');
   assert.equal(f.q('textarea').value, 'Clean billed words.');
   assert.match(f.q('.opc-note-status').textContent, /Refined the whole/);
-  assert.match(f.q('.opc-note-status').textContent, /~\$\d+\.\d+ · cache: read 900 · wrote 0\./);
+  assert.match(f.q('.opc-note-status').textContent, /· cache: read 900 · wrote 0\./);
+  assert.doesNotMatch(f.q('.opc-note-status').textContent, /~\$|last: \$/);
   assert.equal(f.state.sends.length, 0);
 });
 

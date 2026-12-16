@@ -31,6 +31,7 @@ function opencodeHistory(f, specs, plainReply = null) {
       historyBoundaries:boundariesFor(expected.blocks,specs.map(m=>m.id)),
       users:specs.filter(m=>m.type === 'user').length};
     const data = {schemaVersion:1,backend:'opencode',sessionId:q.get('id'),
+      target:{backend:'opencode',sessionId:q.get('id'),witness:q.get('witness')},
       historyMode:q.get('historyMode'),...result,bytes:Buffer.byteLength(result.text)};
     return {ok:true,status:200,json:async()=>data,text:async()=>JSON.stringify(data)};
   };
@@ -58,19 +59,25 @@ function alternating(count, textFor) {
     : { id:'msg-u' + i, type:'user', text:textFor(i) });
 }
 
+function opencodeFrozen(f, sid, witness = 'w-offline') {
+  const target = {backend:'opencode', sessionId:sid, witness};
+  f.api.state.backend = 'claude'; f.api.state.ocManagerTarget = target;
+  return f.api.freezeRefineTarget();
+}
+
 test('U31-P8 legacy session route replaces the ten-page client walk', async () => {
   const specs = alternating(10, i => 'MESSAGE_' + i + '_' + 'x'.repeat(6000) + '_END_' + i); // beyond eight pages AND 50 KiB
   specs[3].content.push({ type:'tool', input:'EXCLUDED_TOOL_INPUT' });
   const f = pane();
   const paths = opencodeHistory(f, specs);
-  const ctx = await f.api.buildContext('ses_whole');
+  const ctx = await f.api.buildContext(opencodeFrozen(f, 'ses_whole'));
   const expected = expectedHistory(specs);
   assert.equal(f.storage.get('refine_history_mode'), undefined, 'whole is the default and is not written');
   assert.equal(paths.length, 1, 'one server context read replaces the client page walk');
   const request = new URL(paths[0], 'http://fixture');
   assert.equal(request.pathname,'/api/opencode/context');
   assert.equal(request.searchParams.get('id'),'ses_whole');
-  assert.equal(request.searchParams.has('witness'),false);
+  assert.equal(request.searchParams.get('witness'),'w-offline');
   assert.equal(request.searchParams.has('budgetBytes'),false);
   assert.equal(ctx.historyMode, 'whole');
   assert.equal(ctx.text, expected.text);
@@ -85,18 +92,18 @@ test('U31-P8 legacy session route replaces the ten-page client walk', async () =
 test('U31-P8 budgeted session route replaces the eight-page client cap', async () => {
   const specs = alternating(10, i => 'SHORT_' + i);
   const whole = pane(); opencodeHistory(whole, specs);
-  const wholeCtx = await whole.api.buildContext('ses_whole');
+  const wholeCtx = await whole.api.buildContext(opencodeFrozen(whole, 'ses_whole'));
   assert.equal(wholeCtx.historyBoundaries.at(-1).end, wholeCtx.text.length);
 
   const f = pane(); f.storage.set('refine_history_mode', 'budgeted'); f.storage.set('pane_context_kb', '400');
   const paths = opencodeHistory(f, specs);
-  const ctx = await f.api.buildContext('ses_budgeted');
+  const ctx = await f.api.buildContext(opencodeFrozen(f, 'ses_budgeted'));
   assert.equal(ctx.historyMode, 'budgeted');
   assert.equal(paths.length, 1, 'one server read, not eight client pages');
   const q = new URL(paths[0], 'http://fixture').searchParams;
   assert.equal(q.get('historyMode'),'budgeted');
   assert.equal(q.get('budgetBytes'),String(400 * 1024));
-  assert.equal(q.has('witness'),false);
+  assert.equal(q.get('witness'),'w-offline');
   assert.equal(ctx.turns, 10, 'all ten eligible messages fit the selected server budget');
   assert.equal(ctx.historyBoundaries.at(-1).end, ctx.text.length);
 
@@ -104,7 +111,7 @@ test('U31-P8 budgeted session route replaces the eight-page client cap', async (
   const newest='[ASSISTANT]\nLONG_9_'+'y'.repeat(4000);
   opencodeHistory(cropped, alternating(10, i => 'LONG_' + i + '_' + 'y'.repeat(4000)),
     {text:newest,historyBoundaries:[{id:'msg-a9',end:newest.length}],users:0});
-  const small = await cropped.api.buildContext('ses_small');
+  const small = await cropped.api.buildContext(opencodeFrozen(cropped, 'ses_small'));
   assert.ok(small.bytes <= 5 * 1024 + 7, 'the explicit budget is enforced (' + small.bytes + ')');
   assert.ok(small.text.includes('LONG_9_'), 'the newest block survives');
   assert.equal(small.historyBoundaries.at(-1).end, small.text.length);
@@ -214,46 +221,51 @@ function contractCore() {
   } };
 }
 
-test('desktop Refine hands the core the same Anthropic text blocks, the request boundaries and a per-target cache key', async () => {
+test('desktop Refine hands the core the exact user text and request boundaries; the subscription route owns native caching', async () => {
   const probe = contractCore(), f = pane({coreHook:probe.coreHook});
   const specs = alternating(2, i => 'prose ' + i);
   opencodeHistory(f, specs);
-  f.api.state.target = {id:'ses_cache'};
+  f.plainContext('ses_cache', '');
+  f.api.state.backend = 'claude';
+  f.api.state.ocManagerTarget = {backend:'opencode', sessionId:'ses_cache', witness:'w-offline', title:'Offline Manager', agent:'manager'};
   f.box.value = 'raw words';
   await f.api.refine();
   assert.equal(f.box.value, 'cleaned');
   const built = probe.seen.build.at(-1), call = probe.seen.call.at(-1);
   const expected = expectedHistory(specs);
   assert.equal(json(built.historyBoundaries), json(boundariesFor(expected.blocks, specs.map(m => m.id))));
-  assert.equal(contentText(call.anthropicUser), call.user, 'the wire blocks carry the exact same user text');
+  assert.equal(contentText(call.anthropicUser), call.user, 'the shared blocks carry the exact same user text');
   assert.equal(call.anthropicUser.at(-1).type, 'text');
-  assert.equal(call.cacheKey, 'opencode:ses_cache');
+  assert.equal(Object.hasOwn(call, 'cacheKey'), false, 'the browser no longer places a cache key');
   assert.equal(probe.seen.call.length, 1);
 });
 
-test('the cache key is stable across a host generation resume and distinct for deliberate no-context', async () => {
+test('no browser cache key is handed across a host generation resume or for deliberate no-context', async () => {
   const keys = [];
   for (const generation of [1, 7]) {
     const t = hostTarget({generation}), text = '[USER]\nfirst prose';
     const context = {...t, status:'stored', targetRevision:0, contextIdentity:ref('C'), text, bytes:Buffer.byteLength(text),
       turns:1, users:1, readAt:10, historyMode:'whole', historyBoundaries:[{id:'m1', end:text.length}]};
     const probe = contractCore(), f = pane({coreHook:probe.coreHook});
-    f.ctx.fetch = async url => String(url).startsWith('/api/claude/context?')
-      ? {ok:true, text:async()=>JSON.stringify(context)}
-      : {ok:true, text:async()=>JSON.stringify({...t, contextIdentity:ref('C'), status:'complete', targetInfo:{...t, contextIdentity:ref('C')}})};
+    f.ctx.fetch = async (url, options) => String(url).startsWith('/api/claude/context?')
+      ? {ok:true, status:200, text:async()=>JSON.stringify(context)}
+      : String(url).startsWith('/api/claude/events?')
+        ? {ok:true, status:200, text:async()=>JSON.stringify({...t, contextIdentity:ref('C'), status:'complete', targetInfo:{...t, contextIdentity:ref('C')}})}
+        : {ok:true, status:200, json:async()=>({schemaVersion:1, text:'cleaned'})};
     f.api.state.backend = 'claude'; f.api.state.claudeTarget = t;
     f.box.value = 'raw words';
     await f.api.refine();
     assert.equal(f.box.value, 'cleaned', 'generation ' + generation);
-    keys.push(probe.seen.call.at(-1).cacheKey);
+    assert.equal(Object.hasOwn(probe.seen.call.at(-1), 'cacheKey'), false);
+    keys.push(probe.seen.call.at(-1).user);
   }
-  assert.equal(json(keys), json(['claude:cc-' + uuid, 'claude:cc-' + uuid]));
+  assert.equal(json(keys), json([keys[0], keys[0]]), 'the same conversation gives the same subscription prompt');
 
   const probe = contractCore(), g = pane({coreHook:probe.coreHook});
   g.api.state.backend = 'claude'; g.storage.set('pane_claude_no_context_v1', 'true');
   g.box.value = 'raw words';
   await g.api.refine();
-  assert.equal(probe.seen.call.at(-1).cacheKey, 'no-context');
+  assert.equal(Object.hasOwn(probe.seen.call.at(-1), 'cacheKey'), false);
   assert.equal(probe.seen.call.at(-1).anthropicUser.length, 1, 'no conversation prose is present');
 });
 
@@ -261,13 +273,16 @@ test('the real provider-reported cache counts appear beside the desktop cost lin
   const probe = contractCore(); probe.seen.cache = {read:31744, write:1434};
   const f = pane({coreHook:probe.coreHook});
   opencodeHistory(f, [{id:'msg-u1', type:'user', text:'prose'}]);
-  f.api.state.target = {id:'ses_whole'};
+  f.plainContext('ses_whole', '');
+  f.api.state.backend = 'claude';
+  f.api.state.ocManagerTarget = {backend:'opencode', sessionId:'ses_whole', witness:'w-offline', title:'Offline Manager', agent:'manager'};
   f.box.value = 'raw words';
   await f.api.refine();
   assert.match(f.el('cost-info').textContent, /cache: read 31\.7K · wrote 1\.4K/);
   assert.match(f.el('cost-info').textContent, /total: \$0\.00/, 'no cost was invented from cache counts');
 
   const router = pane({provider:'openrouter', coreHook:contractCore().coreHook});
+  router.storage.set('pane_claude_no_context_v1', 'true');
   router.box.value = 'raw words';
   await router.api.refine();
   assert.doesNotMatch(router.el('cost-info').textContent, /cache:/);
@@ -355,18 +370,19 @@ for (const mode of ['append','rewrite','generation']) test(`U31-P8 host append r
     } else assert.match(f.el('status').textContent,/frozen context changed|source\/path\/epoch changed/);
   }
 });
-test('U31-P8 journal context delegates through its own transport',async()=>{
+test('U31-P8 OpenCode context delegates through the shared context service',async()=>{
   const f=pane(),target={backend:'opencode',sessionId:'ses_u31manager01',witness:'a'.repeat(64)},calls=[];
-  const journal=f.ctx.opcOpenCodeManager.create({prefix:'u31',storage:f.ctx.localStorage,fetch:async(url,options)=>{
+  f.ctx.fetch=async(url,options)=>{
     calls.push({url,options});const q=new URL(String(url),'http://fixture').searchParams,text='[USER]\nOwned history 😀';
     return u31Response({schemaVersion:1,backend:'opencode',target,historyMode:q.get('historyMode'),text,
       bytes:Buffer.byteLength(text),users:1,historyBoundaries:[{id:'u1',end:text.length}],contextHash:'not a pin'});
-  }});
+  };
   const signal=new AbortController().signal;
-  const s=await journal.context(target,'budgeted',81920,signal);
+  const s=await f.ctx.opcOpenCodeManager.context(target,'budgeted',81920,signal);
   assert.equal(calls.length,1);assert.equal(calls[0].options.signal,signal);
   assert.equal(new URL(calls[0].url,'http://fixture').searchParams.get('budgetBytes'),'81920');
-  assert.equal(s.contextSlice,1,'The journal returns the real service slice');
+  assert.equal(new URL(calls[0].url,'http://fixture').searchParams.get('witness'),target.witness);
+  assert.equal(s.contextSlice,1,'the shared service returns the verified slice');
   assert.equal(s.sourceWitness.kind,'opencode-manager');
   assert.equal(JSON.stringify(s.sourceWitness).includes('contextHash'),false);
 });
@@ -386,13 +402,10 @@ for (const chain of [false,true]) test(`U31-P8 background job keeps Manager A du
     if (u.pathname === '/api/claude/target') return u31Response(authority(u.searchParams.get('targetRef') === B.targetRef?B:A));
     if (u.pathname === '/api/claude/state') return u31Response({...A,schemaVersion:1,backend:'claude',
       liveState:{state:'ready',owner:'live',pending_message_uuids:[]}});
-    if (u.pathname === '/api/claude/send') {
+    if (u.pathname === '/api/send') {
       const body=JSON.parse(options.body);posts.push(body);
-      const receipt={execution_id:A.executionId,generation:A.generation,message_uuid:body.messageUuid,
-        original:body.original,submitted:body.submitted,durable:true,acknowledged:true,started:true,
-        completed:false,status:'acknowledged'};
-      receipts.set(body.messageUuid,receipt);
-      return u31Response({...A,schemaVersion:1,backend:'claude',receipt});
+      return u31Response({schemaVersion:1,message:{id:'msg_offline',key:body.messageUuid,target:body.target,
+        original:body.original,submitted:body.submitted}});
     }
     if (u.pathname === '/api/claude/receipt') return u31Response({...A,schemaVersion:1,backend:'claude',
       receipt:receipts.get(u.searchParams.get('messageUuid')) || null});
@@ -414,7 +427,7 @@ for (const chain of [false,true]) test(`U31-P8 background job keeps Manager A du
   assert.match(f.seen.calls[0].user,/Conversation turn 1/);
   if (chain) {
     assert.equal(posts.length,1);
-    assert.equal(posts[0].targetRef,A.targetRef);
+    assert.equal(posts[0].target,'session:'+A.targetRef);
     assert.equal(posts[0].submitted,'cleaned');
   } else assert.equal(f.run(`drafts.get('${first}').text`),'cleaned');
 });
@@ -428,31 +441,21 @@ test('U31-P8 required context failure and explicit none stay distinct',async()=>
   assert.equal(n.seen.contexts.length,0);assert.equal(n.seen.pins.length,0);
   assert.equal(n.seen.calls.length,1);assert.equal(n.box.value,'cleaned');
 });
-test('U31-P8 dead handle starts existing recovery',async()=>{
-  const f=pane(),old=hostTarget(),fresh={...old,targetRef:ref('N'),sessionRef:ref('K'),scopeRef:ref('P')};
+test('U31-P8 dead handle names the lost target, keeps the words and never retries itself',async()=>{
+  const f=pane(),old=hostTarget();
   f.api.state.backend='claude';f.api.state.claudeTarget=old;f.api.state.claudeTargetHint=old;
   f.box.value='words after a pane restart';
-  let release;const gate=new Promise(resolve=>{release=resolve;});
   const calls=[];
   f.ctx.fetch=async url=>{
     calls.push(String(url));
     if (String(url).includes('targetRef='+old.targetRef)) return u31Response(
       {schemaVersion:1,backend:'claude',status:'stale',error:'host handle expired; reselect'},409);
-    if (url === '/api/claude/sessions?details=0&native=0&executionId='+encodeURIComponent(old.executionId)) {
-      await gate;return u31Response({schemaVersion:1,backend:'claude',status:'complete',hasMore:false,
-        sessions:[{...fresh,state:'ready',scopes:[{label:'main',scopeRef:fresh.scopeRef}]}]});
-    }
-    const info={...fresh,leafRef:null,fileEpoch:null,leafUuid:null,contextIdentity:null,status:'authority'};
-    return u31Response({schemaVersion:1,backend:'claude',status:'authority',source:'host',role:fresh.role,
-      targetRef:fresh.targetRef,sessionRef:fresh.sessionRef,scopeRef:fresh.scopeRef,
-      executionId:fresh.executionId,generation:fresh.generation,targetInfo:info});
+    throw new Error('unexpected request '+url);
   };
   await f.api.refine();
   assert.equal(f.box.value,'words after a pane restart');
   assert.match(f.el('status').textContent,/handle expired after a server restart/);
-  release();
-  for(let i=0;i<200&&f.api.state.claudeTarget?.targetRef!==fresh.targetRef;i++)await new Promise(r=>setImmediate(r));
-  assert.equal(f.api.state.claudeTarget.targetRef,fresh.targetRef);
+  assert.equal(f.api.state.claudeTarget.targetRef,old.targetRef,'no automatic reselect: Dan reconnects or selects explicitly');
   assert.equal(calls.filter(u=>u.startsWith('/api/claude/context?')).length,1,'Refine never retries itself');
 });
 test('U31-P8 OpenCode target witness remains independent of text hash',async()=>{
@@ -462,14 +465,14 @@ test('U31-P8 OpenCode target witness remains independent of text hash',async()=>
   f.ctx.fetch=async(url)=>{
     calls.push(String(url));const text='[USER]\nHistory '+(++n);
     const actual={...target,...(changed?{witness:'b'.repeat(64)}:{})};
-    if (String(url).startsWith('/api/opencode/manager?')) return u31Response(
-      {schemaVersion:1,backend:'opencode',target:actual,capabilities:{send:true}});
+    if (String(url).startsWith('/api/v2/sessions/')) return u31Response(
+      {schemaVersion:1,session:{id:target.sessionId,engine:'opencode'},target:actual});
     return u31Response({schemaVersion:1,backend:'opencode',target,historyMode:'whole',text,
       bytes:Buffer.byteLength(text),users:1,historyBoundaries:[{id:'u',end:text.length}],contextHash:'hash '+n});
   };
   const frozen=f.api.freezeRefineTarget(),ctx=await f.api.buildContext(frozen);
   await f.api.revalidateRefineTarget(frozen,undefined,ctx);
-  assert.ok(calls.some(u=>u.startsWith('/api/opencode/manager?')));
+  assert.ok(calls.some(u=>u.startsWith('/api/v2/sessions/')));
   changed=true;
   await assert.rejects(f.api.revalidateRefineTarget(frozen,undefined,ctx),/OpenCode Manager witness changed/);
 });

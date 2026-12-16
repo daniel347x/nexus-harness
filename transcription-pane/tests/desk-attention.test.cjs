@@ -49,7 +49,7 @@ for (const [entryAttention, recordAttention, expected] of [[3, 2, undefined], [2
     api.render(node, text, true, {desk: true});
     const mark = node.children[1].children[0];
     assert.equal(mark.dataset.attention, entryAttention === 3 ? 'high' : undefined);
-    answer({ok: true, json: async () => ({ok: true, rulings: [{id: RID, title: 'Current title', outcome: 'to-manager',
+    answer({ok: true, text: async () => JSON.stringify({ok: true, rulings: [{id: RID, title: 'Current title', outcome: 'to-manager',
       state: 'answered', attention: recordAttention}]})});
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(mark.dataset.attention, expected);

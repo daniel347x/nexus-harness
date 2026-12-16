@@ -9,6 +9,7 @@ const vm = require('node:vm');
 const flush = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
 const moduleDir = process.env.NOTE_CLIENT_MODULE_DIR || path.join(__dirname, '../static');
 const read = name => fs.readFileSync(path.join(moduleDir, name), 'utf8');
+const {metadataApi} = require('./_app_metadata_fixture.cjs');
 
 function node(tag) {
   const n = {
@@ -54,6 +55,7 @@ function collect(n, sel, out) {
 
 function viewHistory() {
   const elements = new Map(), calls = [], notes = [];
+  const VID = 'vw_0123456789abcdef';
   const doc = {
     getElementById(id) { if (!elements.has(id)) elements.set(id, node('div')); return elements.get(id); },
     createElement: tag => node(tag), addEventListener() {},
@@ -80,7 +82,7 @@ function viewHistory() {
   const roots = {write: body => { notes.push(JSON.parse(JSON.stringify(body))); return Promise.resolve({ok: true, status: 200, data: {schemaVersion: 1, roots: [], outcome: 'keptBoth', current: body.text, keptVersionId: 'kept', snapshotRevision: 'rev-1'}}); },
     read: async () => ({ok: true, status: 200, data: {schemaVersion: 1, roots: []}})};
   const versions = {fail: false, body: {schemaVersion: 1, versions: [{id: 'v', text: 'kept V'}, {id: 'c', text: 'current C'}], current: 'current C', versionCount: 2, snapshotRevision: 'rev-1'}};
-  const ctx = {console, TextEncoder, URL, URLSearchParams, crypto, setTimeout: fn => { fn?.(); return 1; }, clearTimeout() {},
+  const ctx = {console, TextEncoder, URL, URLSearchParams, crypto, opcAppMetadata: metadataApi(), setTimeout: fn => { fn?.(); return 1; }, clearTimeout() {},
     fetch: async url => {
       const u = new URL(String(url), 'http://fixture.test');
       if (u.searchParams.get('versions') !== '1') throw new Error('unexpected ' + url);
@@ -91,13 +93,14 @@ function viewHistory() {
   const key = 'node:ap:NOTEX1';
   const hist = ctx.opcViewHistory.create({doc, storageKey: 'life', render: async () => {}, saved, roots, device: 'desktop', editor: null});
   hist.state.entries = [{id: 1, root: true, kind: 'node', handle: '[ap:NOTEX1]', how: 'node', from: 'outside'}];
+  hist.state.viewId = VID;
   hist.outer.list = [{key, note: 'current C', device: 'desktop'}];
   const panel = doc.getElementById('g-roots-panel'); panel.hidden = true;
-  const vkey = 'view:' + key;
+  const vkey = 'view:' + VID;
   values.set(vkey, {entries: hist.state.entries, cursor: 0, note: 'saved S', device: 'desktop', saved: 10, noted: 11});
   const list = () => doc.getElementById('g-roots-list');
   const area = () => list().querySelector('textarea');
-  return {hist, key, vkey, calls, notes, values, list, area, versions,
+  return {hist, key, vid: VID, vkey, calls, notes, values, list, area, versions,
     release() { waiting.shift()?.(setResult); },
     fail(nextReceived = true) { setResult = false; received = nextReceived; },
     succeed() { setResult = true; received = true; }};
@@ -105,6 +108,7 @@ function viewHistory() {
 
 test('W2 saved inline: acknowledging S leaves typed N in the same editor', async () => {
   const f = viewHistory();
+  f.hist.saved.show('saved');
   f.hist.saved.note(f.key);
   const box = f.area(), editing = f.hist.outer.editing;
   box.value = 'submitted S'; box.fire('input');
@@ -123,6 +127,7 @@ test('W2 saved inline: acknowledging S leaves typed N in the same editor', async
 
 test('W2 saved inline: an older queued acknowledgement cannot close a newer submission', async () => {
   const f = viewHistory();
+  f.hist.saved.show('saved');
   f.hist.saved.note(f.key);
   const box = f.area(), editing = f.hist.outer.editing;
   box.value = 'first S'; box.fire('input');
@@ -144,6 +149,7 @@ test('W2 saved inline: an older queued acknowledgement cannot close a newer subm
 test('W2 saved inline: a decided failure does not settle, and the trail fields stay off the note', async () => {
   const f = viewHistory();
   f.values.set(f.vkey, {...f.values.get(f.vkey), entries: [{handle: '[ap:TRAIL1]'}], saved: 40});
+  f.hist.saved.show('saved');
   f.hist.saved.note(f.key);
   const editing = f.hist.outer.editing;
   f.area().value = 'failed S'; f.area().fire('input');
@@ -159,6 +165,7 @@ test('W2 saved inline: a decided failure does not settle, and the trail fields s
 
 test('W3 saved inline: a lost reply keeps the operation id, base and retry', async () => {
   const f = viewHistory();
+  f.hist.saved.show('saved');
   f.hist.saved.note(f.key);
   f.area().value = 'phone words'; f.area().fire('input');
   f.fail(false);
@@ -193,17 +200,18 @@ test('W3 saved-view editor adapter: lost reply is not a decided false, and succe
     has: key => values.has(key), entries: () => ({}), subscribe() {},
     set: async (key, value) => { calls.push(JSON.parse(JSON.stringify({key, value}))); return setResult; },
     received: () => received, error: () => 'lost', noteResult: () => noteResult};
-  const ctx = {console, TextEncoder, URL, URLSearchParams, crypto, setTimeout: () => 1, clearTimeout() {}};
+  const ctx = {console, TextEncoder, URL, URLSearchParams, crypto, opcAppMetadata: metadataApi(), setTimeout: () => 1, clearTimeout() {}};
   vm.createContext(ctx); vm.runInContext(source, ctx);
   const key = ctx.opcViewHistory.rootKey({handle: '[ap:NOTEX1]', how: 'node'});
   const openedHist = ctx.opcViewHistory.create({doc, storageKey: 'ed', render: async () => {}, saved, device: 'phone',
     editor: () => ({open(options) { opened = options; return true; }})});
   openedHist.state.entries = [{id: 1, root: true, handle: '[ap:NOTEX1]', how: 'node'}];
+  openedHist.state.viewId = f.vid;
   openedHist.saved.note(key);
   setResult = false; received = false;
   await assert.rejects(() => opened.save('line A', {text: 'line A', base: 'opened B', operationId: 'op-1', retry: false}), error => error.received === false);
   setResult = true; received = true;
-  noteResult = {[ 'view:' + key ]: {outcome: 'keptBoth', current: 'line C', keptVersionId: 'id-c', snapshotRevision: 'rev-9'}};
+  noteResult = {[f.vkey]: {outcome: 'keptBoth', current: 'line C', keptVersionId: 'id-c', snapshotRevision: 'rev-9'}};
   const result = await opened.save('line A', {text: 'line A', base: 'opened B', operationId: 'op-1', retry: true});
   assert.equal(result.outcome, 'keptBoth');
   assert.equal(result.current, 'line C');
@@ -255,6 +263,7 @@ test('W4 desktop inline versions door: Use and an in-limit join omit base and ke
 test('W4 standalone saved-note fallback: the versions door lists exact words and Use/join go through the saved setter', async () => {
   const f = viewHistory();
   f.versions.body = {schemaVersion: 1, versions: [{id: 'a', text: 'saved A'}, {id: 'b', text: 'saved B'}], current: 'saved B', versionCount: 2};
+  f.hist.saved.show('saved');
   f.hist.saved.note(f.key);
   const box = f.area();
   box.value = 'buffer U'; box.fire('input');

@@ -11,18 +11,18 @@ const { pane } = require('./pane-fixture.cjs');
 const read = file => fs.readFileSync(path.join(__dirname, '../static', file), 'utf8');
 
 test('opcRefineTotal.add puts a window\'s cost on the total and repaints the line, keeping the main box\'s last call', async () => {
-  const f = pane({ response: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned.' }] } });
+  const f = pane({ response: { schemaVersion: 1, text: 'Cleaned.' } });
   f.storage.set('refine_total_cost', '1.5');
   vm.runInContext('opcRefineTotal.add(0.25)', f.ctx);
   assert.equal(f.storage.get('refine_total_cost'), '1.75');
   assert.equal(f.el('cost-info').textContent, 'total: $1.75', 'no main-box call yet: the total alone');
-  f.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
-  vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', f.ctx);
+  f.api.state.ocManagerTarget = { backend: 'opencode', sessionId: 'ses_offline', witness: 'w-offline', title: 'Offline Manager', agent: 'manager' };
+  f.plainContext('ses_offline', '[USER]\nEarlier.');
   f.box.value = 'raw words';
   await f.api.refine();
   const line = f.el('cost-info').textContent, total = parseFloat(f.storage.get('refine_total_cost'));
-  assert.match(line, /^last: ~\$\d\.\d{4,5} · \d+\.\ds · cache: read — · wrote —   total: \$\d+\.\d\d$/, 'the main box\'s own line, as before');
-  assert.ok(total > 1.75, 'the main box still counts its own call');
+  assert.match(line, /^last: — · \d+\.\ds · cache: read — · wrote —   total: \$1\.75$/, 'a subscription Refine has no API charge to add');
+  assert.equal(total, 1.75, 'the Max subscription call leaves the dollar total alone');
   vm.runInContext('opcRefineTotal.add(0.5)', f.ctx);
   assert.equal(parseFloat(f.storage.get('refine_total_cost')), total + 0.5);
   assert.equal(f.el('cost-info').textContent, line.replace(/total: \$[\d.]+$/, 'total: $' + (total + 0.5).toFixed(2)));

@@ -34,7 +34,10 @@ function rig() {
       nodes.push(this); this.messages = []; this.holdFlush = false;
       this.port = { postMessage: message => {
         this.messages.push(message);
-        if (message === 'flush' && !this.holdFlush) queueMicrotask(() => this.say('done'));
+        if (message && typeof message === 'object' && message.type === 'flush' && !this.holdFlush) {
+          const id = message.id;
+          queueMicrotask(() => this.say({ type: 'done', id }));
+        }
       } };
     }
     connect() {} disconnect() {}
@@ -44,7 +47,7 @@ function rig() {
     addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
     removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
   };
-  const ctx = vm.createContext({ document: doc, Uint8Array, Int16Array, ArrayBuffer, DataView, queueMicrotask, console });
+  const ctx = vm.createContext({ document: doc, Uint8Array, Int16Array, ArrayBuffer, DataView, queueMicrotask, console, AbortController });
   for (const file of ['refine-core.js', 'structure-pass.js', 'composer-core.js', 'dictation.js', 'composer.js']) {
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../static', file), 'utf8'), ctx);
   }
@@ -92,7 +95,9 @@ test('releasing after Stop waits for its already-stamped flush, rather than losi
   const r = rig(); await r.engine.start(); r.nodes[0].holdFlush = true;
   r.talk(); const cutting = r.engine.cut(); r.engine.stop(); const releasing = r.engine.release();
   assert.equal(r.tracks[0].readyState, 'live');
-  r.nodes[0].say('done'); const packet = await cutting; await releasing;
+  const flush = r.nodes[0].messages.find(m => m && m.type === 'flush');
+  assert.ok(flush && Number.isInteger(flush.id), 'the cut sent a keyed flush');
+  r.nodes[0].say({ type: 'done', id: flush.id }); const packet = await cutting; await releasing;
   assert.equal(packet.seconds, 1); assert.equal(r.tracks[0].readyState, 'ended');
   await r.engine.destroy();
 });
@@ -106,15 +111,15 @@ test('a late permission response after Stop does not leave a microphone alive', 
   await r.engine.destroy();
 });
 
-test('the engine makes three attempts for a transient failure, then leaves Retry to the core', async () => {
+test('the engine makes one attempt per chunk for a transient failure, then leaves Retry to the core', async () => {
   const r = rig();
   r.answer(async () => ({ ok: false, status: 503, json: async () => ({ error: 'offline fixture' }) }));
-  const result = r.engine.transcribe({ body: new Uint8Array(44) }, { trace: 'trace-token' }).catch(e => e);
-  await settle(); assert.equal(r.requests.length, 1);
-  await r.advance(2000); assert.equal(r.requests.length, 2);
-  await r.advance(5000); const error = await result; assert.equal(r.requests.length, 3);
+  const error = await r.engine.transcribe({ body: new Uint8Array(44) }, { trace: 'trace-token' }).catch(e => e);
+  assert.equal(r.requests.length, 1, 'no automatic retry inside the engine');
   assert.match(error.message, /offline fixture/);
   assert.ok(r.requests.every(x => x.init.headers['X-Dictation-Trace'] === 'trace-token'));
+  await r.advance(20000);
+  assert.equal(r.requests.length, 1, 'no timer sends the chunk again');
   await r.engine.destroy();
 });
 

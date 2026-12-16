@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../static/view-history.js'), 'utf8');
+const {metadataApi} = require('./_app_metadata_fixture.cjs');
 const copy = value => JSON.parse(JSON.stringify(value));
 const VID = 'vw_0123456789abcdef', VKEY = 'view:' + VID;
 
@@ -24,7 +25,7 @@ function fixture(withEditor = true) {
     has: key => values.has(key), entries: () => Object.fromEntries(values), subscribe() {},
     set: async (key, value) => { calls.push({key, value: copy(value)}); return true; },
     remove: async key => { calls.push({key, value: null}); return true; }};
-  const ctx = {console, TextEncoder, setTimeout: () => 1, clearTimeout() {}};
+  const ctx = {console, TextEncoder, opcAppMetadata: metadataApi(), setTimeout: () => 1, clearTimeout() {}};
   vm.createContext(ctx); vm.runInContext(source, ctx);
   const hist = ctx.opcViewHistory.create({doc, storageKey: 'test-history', render: async () => {}, saved,
     device: 'phone', editor: withEditor ? () => ({open(options) { opened = options; }}) : null});

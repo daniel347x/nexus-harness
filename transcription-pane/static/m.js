@@ -1998,7 +1998,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     notice((name || 'New Manager')+' is selected'+(opening ? ' · its first message was sent.' : '.'),false,'status');
     return {acknowledged:true, sid};
   }
-  async function firstOpening(text, added, sub=false) {
+  function firstOpening(text, added, sub=false) {
     const order=globalThis.opcManagerOrder;
     if (order?.firstMessage) return order.firstMessage(text,added,sub);
     return added.trim() ? (text.trim() ? text.replace(/\s+$/,'')+'\n\n' : '')+added.trim() : text;

@@ -821,22 +821,28 @@ test('U17 a held GET cannot freeze a later refresh or recoverRead',async()=>{
 
 test('U17 an unavailable first read and a warm read keep last-good, distinct from a confirmed empty, and writes still post',async()=>{
   const fake=orderedServer('stars'),{marks,ctx}=load(fake);
-  const notes=[];ctx.opcMarksNote=(text,error)=>{notes.push({textContent:text,error});};ctx.opcMarksNote=(text,error)=>{notes.push({textContent:text,error});};ctx.document.body.append=node=>{notes.push(node);};
+  const notes=[];ctx.opcMarksNote=(text,error)=>{notes.push({textContent:text,error});};ctx.document.body.append=node=>{notes.push(node);};
   fake.failGets=1;fake.hold=false;
   const stars=marks.kind('stars');await settle();
-  assert.equal(stars.status(),'unavailable');assert.equal(stars.available,false);
-  assert.equal(stars.gone(),false);assert.equal(notes.filter(node=>node.dataset?.error).length,0,'a failed read is not a toast');
+  assert.equal(stars.status(),'error');assert.equal(stars.available,false);
+  assert.equal(stars.gone(),false);assert.equal(notes.filter(node=>node.dataset?.error).length,0,'a failed read is not a floating toast');
+  assert.equal(notes.filter(node=>node.error).length,1,'a failed read reaches the host status line');
+  assert.match(notes.find(node=>node.error).textContent,/could not be read.*last list is shown and is not current/);
   assert.equal(await stars.set(PROGRAM,{}),true,'a failed first read does not refuse the press');
   assert.equal(stars.has(PROGRAM),true);assert.equal(stars.status(),'ok');
   fake.failGets=1;
   await stars.refresh();
-  assert.equal(stars.status(),'unavailable');assert.equal(stars.available,true);
+  assert.equal(stars.status(),'error');assert.equal(stars.available,true);
   assert.equal(stars.has(PROGRAM),true,'last-good stays painted');
-  assert.equal(notes.filter(node=>node.dataset?.error).length,0,'a failed poll is quiet');
+  assert.equal(notes.filter(node=>node.dataset?.error).length,0,'a failed poll is not a floating toast');
+  assert.equal(notes.filter(node=>node.error).length,2,'a fresh failure after a successful read is said again');
+  fake.failGets=1;
+  await stars.refresh();
+  assert.equal(stars.status(),'error');assert.equal(notes.filter(node=>node.error).length,2,'a repeated failure is said once');
   const empty=orderedServer('bookmarks');empty.hold=false;empty.failGets=0;
   const blank=load(empty).marks.kind('bookmarks');await settle();
   assert.equal(blank.status(),'ok');assert.equal(blank.available,true);assert.deepEqual(blank.entries(),{});
-  assert.notEqual(stars.status(),blank.status(),'unavailable is not a server-confirmed empty');
+  assert.notEqual(stars.status(),blank.status(),'an error is not a server-confirmed empty');
 });
 
 test('U17 recoverRead sees a same-stamp restore and a 400 from an old server does not make the kind gone',async()=>{
@@ -857,7 +863,7 @@ test('U17 recoverRead sees a same-stamp restore and a 400 from an old server doe
   old.rejectUncached=true;
   await stars.recoverRead();
   assert.equal(stars.gone(),false);assert.equal(stars.has(PROGRAM),true,'a 400 leaves last-good');
-  assert.equal(stars.status(),'unavailable');
+  assert.equal(stars.status(),'error');
 });
 
 test('U17 a pending overlay survives watch A to B and still completes on its captured session',async()=>{
@@ -1049,7 +1055,8 @@ test('U17 a keyed versions 404 does not make the kind gone and a list lookup is 
 });
 
 test('P4.29 unavailable marks keep last good values and read controls', async()=>{
-  const fake=server({since:100}),{marks}=load(fake),reads=marks.kind('round-reads');
+  const fake=server({since:100}),{marks,ctx}=load(fake),reads=marks.kind('round-reads');
+  const notes=[];ctx.opcMarksNote=(text,error)=>{notes.push({textContent:text,error});};
   const selected=key('fixture-first'), neighbour=key('fixture-next');
   fake.shards.set(SESSION,{[selected]:{read:true,at:1},[neighbour]:{read:false,at:2}});
   reads.watch(selected);await settle();
@@ -1057,9 +1064,11 @@ test('P4.29 unavailable marks keep last good values and read controls', async()=
   const before=[selected,neighbour].map(item=>plain(reads.explicit(item)));
   fake.fail=503;
   await reads.refresh();await settle();
-  assert.equal(reads.status(),'unavailable');
+  assert.equal(reads.status(),'error');
   assert.equal(reads.available,true);
   assert.equal(reads.gone(),false);
+  assert.equal(notes.filter(node=>node.error).length,1);
+  assert.match(notes[0].textContent,/could not be read.*store write failed/);
   assert.deepEqual([selected,neighbour].map(item=>plain(reads.explicit(item))),before);
   assert.deepEqual([reads.isRead(selected,150),reads.isRead(neighbour,50)],[true,false]);
   fake.fail=null;fake.bump();
