@@ -66,6 +66,17 @@ CLI = "/home/daniel347x/.local/bin/agy"
 SCRIPTS = Path(__file__).resolve().parents[1]
 NEON_PARENT_SLICE = "engine-room.slice"
 QUOTA_READ_TIMEOUT_S = 30.0
+ANTIGRAVITY_OPERATIONS: tuple[str, ...] = (
+    "launch",
+    "fork",
+    "resume",
+    "load",
+    "send",
+    "close",
+    "drain",
+    "quota_read",
+    "neon_gate",
+)
 HOOK_EVENTS = tuple(sorted(native_surface.names("antigravity", "hook_event")))
 KNOWN_ACP_METHODS = native_surface.names("antigravity", "acp_method")
 
@@ -1715,6 +1726,21 @@ class Runtime:
             max_workers=4,
             thread_name_prefix="neon-hook",
         )
+        if hasattr(host, "health_parts"):
+            host.health_parts.append(self.health)
+
+    # @beacon[
+    #   id=opc-neon-host@Runtime.health,
+    #   slice_labels=opc-neon-host,opc-host-core,
+    #   kind=ast,
+    #   comment=Advertise Antigravity runtime interface version and supported operations (including neon_gate) into Host.health() via host.health_parts and metrics.py.,
+    # ]
+    def health(self) -> dict[str, Any]:
+        """Return Antigravity runtime capabilities for `Host.health()` and `metrics.py`."""
+        return {
+            "antigravity_interface": 1,
+            "antigravity_operations": list(ANTIGRAVITY_OPERATIONS),
+        }
 
     def _hook_lock_for(self, sid: str) -> threading.Lock:
         lock = self._hook_locks.get(sid)
@@ -1777,7 +1803,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.launch,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=D-3/B2/U1 Neon generation-1 launch: requires canonical antigravity/<native> model (translated once via oc_backend.native_model_arg) and canonical effort (zero xhigh default), creates session_dir/workspace when cwd omitted, writes immutable system-prompt.txt directly under session_dir (sessions.run_dir), commits sessions.start under start_write_modules(), spawns in transient scope with pre-exec vs post-spawn close_failed_start distinction, and runs synchronous setup_acp by default (auto_setup=True; setup failure stops child and closes failed start with before_process_ran=False under close_write_modules()).,
+    #   comment=D-3/B2/U1/F3 Neon generation-1 launch: requires canonical antigravity/<native> model (translated once via oc_backend.native_model_arg) and canonical effort (zero xhigh default), creates session_dir/workspace when cwd omitted, writes immutable system-prompt.txt directly under session_dir (sessions.run_dir), enforces fail-closed neon_gate.require_open inside BEGIN IMMEDIATE before sessions.start under start_write_modules(), spawns in transient scope with pre-exec vs post-spawn close_failed_start distinction, and runs synchronous setup_acp by default (auto_setup=True; setup failure stops child and closes failed start with before_process_ran=False under close_write_modules()).,
     # ]
     async def launch(
         self,
@@ -1813,6 +1839,7 @@ class Runtime:
         import model_catalog
         import oc_backend
         from engine import state as engine_state
+        from engine.neon_gate import store as neon_gate_store
         from .host import SendBusy
 
         if self.host.stopping:
@@ -1881,6 +1908,7 @@ class Runtime:
                 core_row["label"] = label
             eff_catalog = catalog if catalog is not None else self.host.model_catalog
             with self.host.engine_store.write(engine_state.start_write_modules()) as tx:
+                neon_gate_store.require_open(self.host.engine_store, tx=tx)
                 session_writers.start(
                     tx,
                     core_row=core_row,
@@ -2124,7 +2152,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime._attach,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Narrow D-3/B2/CH-R expected-generation Neon resume/load on I-9 agy_attach_blockers and R32-1: verifies root system-prompt.txt before advancing generation, enforces CH-R attested_peer on recovery=True (forbidding model/effort overrides and forcing live_replacement=False), commits next_generation under resume_write_modules(), drains prior generation under drain_write_modules(), clears run_scope via clear_run_scope_after_drain (AND close_requested_at IS NULL), reads {requested_model, cwd, effort, run_dir} from next_res, spawns g+1 in engine-room.slice, and runs synchronous setup_acp by default.,
+    #   comment=Narrow D-3/B2/CH-R/F3 expected-generation Neon resume/load on I-9 agy_attach_blockers and R32-1: verifies root system-prompt.txt before advancing generation, enforces CH-R attested_peer on recovery=True (forbidding model/effort overrides and forcing live_replacement=False), enforces fail-closed neon_gate.require_open inside BEGIN IMMEDIATE before next_generation under resume_write_modules(), drains prior generation under drain_write_modules(), clears run_scope via clear_run_scope_after_drain (AND close_requested_at IS NULL), reads {requested_model, cwd, effort, run_dir} from next_res, spawns g+1 in engine-room.slice, and runs synchronous setup_acp by default.,
     # ]
     async def _attach(
         self,
@@ -2145,6 +2173,7 @@ class Runtime:
         import model_catalog
         import oc_backend
         from engine import state as engine_state
+        from engine.neon_gate import store as neon_gate_store
         from .host import SendBusy
 
         if mode not in ("resume", "load"):
@@ -2242,8 +2271,9 @@ class Runtime:
             binding = secrets.token_urlsafe(32)
             binding_sha256 = _sha(binding.encode("utf-8"))
 
-            # Step 3 (U3-P11 / R32-1 / D-3 / CH-R): commit g+1 with pid=NULL leaving g's spool, read_offset, and live run_scope intact.
+            # Step 3 (U3-P11 / R32-1 / D-3 / CH-R / F3): require open neon_gate atomically, then commit g+1 with pid=NULL leaving g's spool, read_offset, and live run_scope intact.
             with self.host.engine_store.write(engine_state.resume_write_modules()) as tx:
+                neon_gate_store.require_open(self.host.engine_store, tx=tx)
                 next_res = session_writers.next_generation(
                     tx,
                     session=exec_id,
@@ -2615,10 +2645,82 @@ class Runtime:
         return projected
 
     # @beacon[
+    #   id=opc-neon-host@Runtime.neon_gate,
+    #   slice_labels=opc-neon-host,opc-host-core,
+    #   kind=ast,
+    #   comment=F3 §3.11 Neon start gate handler: read-only status strictly via Room.neon_gate (never auto-creating a row), and open/close via engine.neon_gate.store.set_gate with strict CAS expected_version and in-tx §3.1 role:primary|role:allocator attestation; rejects cut legacy account/reason/decider parameters.,
+    # ]
+    def neon_gate(
+        self,
+        *,
+        action: str,
+        expected_version: int | None = None,
+        caller: str | None = None,
+        env: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Inspect or update the singleton `neon_gate` row in `engine.sqlite3` (§3.11)."""
+        from engine.neon_gate import schema as neon_gate_schema, store as neon_gate_store
+        from engine.room import Room
+        from .host import SendBusy
+
+        if action not in ("status", "open", "close"):
+            raise SendBusy("invalid_argument", f"unsupported neon_gate action: {action!r}")
+
+        if action == "status":
+            ans = Room(self.host.engine_store).neon_gate()
+            if not ans.get("ok"):
+                raise SendBusy(
+                    str(ans.get("code") or "unknown_coverage"),
+                    str(ans.get("message") or "Room.neon_gate failed"),
+                )
+            gate = ans.get("data")
+            return {
+                "ok": True,
+                "action": "status",
+                "recorded": gate is not None,
+                "gate": gate,
+            }
+
+        if expected_version is not None:
+            if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 0:
+                raise SendBusy(
+                    "invalid_argument",
+                    f"expected_version must be a non-negative integer, got {expected_version!r}",
+                )
+
+        neon_gate_schema.ensure(self.host.engine_store)
+        if expected_version is None:
+            cur_ans = Room(self.host.engine_store).neon_gate()
+            if not cur_ans.get("ok"):
+                raise SendBusy(
+                    str(cur_ans.get("code") or "unknown_coverage"),
+                    str(cur_ans.get("message") or "Room.neon_gate failed"),
+                )
+            cur = cur_ans.get("data")
+            eff_expected = 0 if cur is None else int(cur["version"])
+        else:
+            eff_expected = expected_version
+
+        target_state = "open" if action == "open" else "closed"
+        saved = neon_gate_store.set_gate(
+            self.host.engine_store,
+            state=target_state,
+            expected_version=eff_expected,
+            caller=caller,
+            env=env,
+        )
+        return {
+            "ok": True,
+            "action": action,
+            "recorded": True,
+            "gate": saved,
+        }
+
+    # @beacon[
     #   id=opc-neon-host@Runtime.dispatch,
     #   slice_labels=opc-neon-host,opc-host-core,
     #   kind=ast,
-    #   comment=Dispatch strictly surviving Neon operations (launch, fork, resume, load, send, close, drain, quota_read): forbids IPC auto_setup/attested_peer/private keys and resume/load caller cwd/system_prompt, forwards CH-R attested_peer strictly on operation='resume', and answers every cut operation unknown_method.,
+    #   comment=Dispatch strictly surviving Neon operations (launch, fork, resume, load, send, close, drain, quota_read, neon_gate): forbids IPC auto_setup/attested_peer/private keys and resume/load caller cwd/system_prompt, forwards CH-R attested_peer strictly on operation='resume', and answers every cut operation unknown_method.,
     # ]
     async def dispatch(self, *, operation: str, attested_peer: str | None = None, **params: Any) -> Any:
         """Route Neon IPC operations strictly to surviving handlers; cut operations answer unknown_method."""
@@ -2660,4 +2762,6 @@ class Runtime:
             return await self.drain(**params)
         if operation == "quota_read":
             return await self.quota_read()
+        if operation == "neon_gate":
+            return self.neon_gate(**params)
         raise coded(ValueError(f"unknown antigravity operation: {operation}"), UNKNOWN_METHOD)
