@@ -1802,7 +1802,7 @@ def request_close(
         ts = time.time() if now is None else float(now)
         if target["holds_seat"] == 1 and target["seat"] in _RECOVERABLE_STANDING_SEATS:
             exts = _load_extensions_requiring("F5", "X19")
-            check_tx_modules(tx, exts, ("X6",))
+            check_tx_modules(tx, exts, ("X6", "X19"))
             oldest = tx.execute(
                 """SELECT id, passed_at FROM messages
                    WHERE passed_to = ? AND state = 'passed'
