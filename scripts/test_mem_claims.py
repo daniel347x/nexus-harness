@@ -1297,6 +1297,97 @@ def test_ingest_tolerates_only_an_unbuilt_a2(env, monkeypatch, capsys):
         capsys.readouterr()
 
 
+def test_held_ingest_lock_refuses_loudly_and_preserves_anchor(env, monkeypatch, capsys):
+    """WO-14: held ingest.lock makes oc_mem.cmd_ingest return 1, claims._ingest raise RuntimeError,
+    and _start_run stop before building digests, writing mem_claim_run_days, or moving newest_finished().
+    """
+    import contextlib
+    import fcntl
+    import io
+    import subprocess
+
+    import oc_mem
+
+    monkeypatch.setattr(claims, "_ingest", REAL_INGEST)
+    state_dir = Path(env.cfg["state_dir"])
+
+    # Seed a prior finished run anchoring Condition 3a's since window.
+    anchor_until = int((NOW - timedelta(days=2)).timestamp() * 1000)
+    anchor_started = anchor_until - 600_000
+    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
+        claims_store.create_run(
+            "CW-20261130-120000",
+            state="running",
+            started_at_ms=anchor_started,
+            session_id="ses_prev_finished",
+            summary={"since": anchor_until - 86_400_000, "until": anchor_until, "digests": []},
+        )
+        claims_store.finish_run("CW-20261130-120000", anchor_until)
+        anchor_before = claims_store.newest_finished()
+    assert anchor_before["run"] == "CW-20261130-120000"
+
+    # Bridge claims._ingest's subprocess.run strictly to real oc_mem.cmd_ingest on tmp_path env.cfg.
+    def run_local_ingest(command, **kwargs):
+        assert command[:4] == ["bash", str(claims.REPO / "scripts/oc.sh"), "mem", "ingest"]
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        ingest_args = Namespace(store=env.db, levels=[1, 2], l6_dock=[], no_embed=True)
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = oc_mem.cmd_ingest(ingest_args, env.cfg)
+        return subprocess.CompletedProcess(command, rc, out_buf.getvalue(), err_buf.getvalue())
+
+    monkeypatch.setattr(claims.subprocess, "run", run_local_ingest)
+    seat_calls = fake_seat(monkeypatch)
+
+    with (state_dir / "ingest.lock").open("a") as held_lock:
+        fcntl.flock(held_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        # (a) Direct claims._ingest("1,2") raises RuntimeError loudly on held ingest.lock.
+        with pytest.raises(RuntimeError, match=r"Memory ingest exited 1:.*another run is already going; skipped"):
+            claims._ingest("1,2")
+        log_rows = [json.loads(line) for line in (state_dir / "ingest.log").read_text(encoding="utf-8").splitlines()]
+        assert log_rows[-1]["skipped"] is True and log_rows[-1]["exit_code"] == 1
+
+        # (b) _start_run stops with non-zero return, builds zero digests, records zero run days,
+        #     launches zero seats, and leaves claims.newest_finished() unchanged.
+        rc = claims.cmd_claims_run(run_args(env, since=None), env.cfg)
+        assert rc == 1
+        assert seat_calls == []
+        capsys.readouterr()
+
+    # Verify post-failure state in claims.sqlite3 and run folder.
+    with ClaimsStore(env.cfg["claims_db_path"]) as claims_store:
+        anchor_after = claims_store.newest_finished()
+        assert anchor_after == anchor_before
+        all_runs = claims_store.list_runs()
+        failed_runs = [row for row in all_runs if row["run"] != "CW-20261130-120000"]
+        assert len(failed_runs) == 1
+        failed = failed_runs[0]
+        assert failed["state"] == "failed" and failed["session"] is None
+        assert "another run is already going; skipped" in (failed["error"] or "")
+        assert claims_store.get_run(failed["run"])["days"] == []
+        day_count = claims_store.db.execute(
+            "SELECT count(*) FROM mem_claim_run_days WHERE run_id=?",
+            (failed["run"],),
+        ).fetchone()[0]
+        assert day_count == 0
+    failed_folder = state_dir / "claims/runs" / failed["run"]
+    assert list(failed_folder.glob("digest-*.md")) == []
+    assert not (failed_folder / "inventory.md").exists()
+
+    # Even if stdout also contains A2 missing text, a lock skip never sets missing_only=True.
+    monkeypatch.setattr(
+        claims.subprocess,
+        "run",
+        lambda *a, **kw: Namespace(
+            returncode=1,
+            stdout="ingest L2: not built yet (piece A2)\ningest: another run is already going; skipped\n",
+            stderr="",
+        ),
+    )
+    with pytest.raises(RuntimeError, match="another run is already going; skipped"):
+        claims._ingest("1,2")
+
+
 def test_close_and_notice_hooks_receive_the_documented_arguments():
     assert claims._close_claims_session(
         "ses_1", close_session=lambda sid: {"ok": True, "session": sid}) == {

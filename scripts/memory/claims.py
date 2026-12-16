@@ -157,20 +157,26 @@ def _record_run(cfg, run, *, written=(), refused=(), superseded=(), commit=None,
 
 
 def _ingest(levels: str) -> None:
-    """Refresh through the checkout's launcher; an unbuilt A2 is not a failure."""
+    """Refresh through the checkout's launcher; an unbuilt A2 is not a failure, a lock skip always is."""
     command = ["bash", str(REPO / "scripts/oc.sh"), "mem", "ingest",
                "--levels", levels, "--no-embed"]
     done = subprocess.run(command, capture_output=True, text=True)
     text = (done.stdout or "") + (done.stderr or "")
     # A1 returns 1 for an explicitly requested, not-yet-built level. Do not
-    # disguise an actual reader failure merely because A2 is also absent.
-    missing_only = done.returncode == 1 and "not built yet (piece A2)" in text
+    # disguise an actual reader failure or a held ingest.lock skip merely
+    # because A2 is also absent.
+    skipped_on_lock = "another run is already going; skipped" in text
+    missing_only = (
+        done.returncode == 1
+        and "not built yet (piece A2)" in text
+        and not skipped_on_lock
+    )
     for line in text.splitlines():
         if line.startswith("ingest L") and ": {" in line:
             result = json.loads(line.split(": ", 1)[1])
             if isinstance(result, dict) and (result.get("exit_code", 0) or result.get("error")):
                 missing_only = False
-    if done.returncode and (not missing_only or "ingest failed:" in text):
+    if skipped_on_lock or (done.returncode and (not missing_only or "ingest failed:" in text)):
         raise RuntimeError(f"Memory ingest exited {done.returncode}: {text.strip()}")
     if text.strip():
         print(text.rstrip(), file=sys.stderr)

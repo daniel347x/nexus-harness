@@ -199,7 +199,7 @@ def dispatch(module, name, args, cfg):
 #   id=opc-memory@cmd_ingest,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Updates sources under the non-blocking ingest lock with each level (1..6), app_notes, embed, observe_documents, and retention.prune isolated in its own try block so one failure is reported by name and never skips another level's ingest or prune; runs PRAGMA incremental_vacuum after a non-empty prune and logs every attempt.,
+#   comment=Updates sources under the non-blocking ingest lock (refusing loudly with exit 1 and logging skipped=True when ingest.lock is held, with zero wait/poll/timeout) with each level (1..6), app_notes, embed, observe_documents, and retention.prune isolated in its own try block so one failure is reported by name and never skips another level's ingest or prune; runs PRAGMA incremental_vacuum after a non-empty prune and logs every attempt.,
 # ]
 def cmd_ingest(args, cfg):
     """Index sources with per-level try isolation, heap trim, retention prune, and incremental_vacuum."""
@@ -213,9 +213,9 @@ def cmd_ingest(args, cfg):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             print("ingest: another run is already going; skipped")
-            record.update(skipped=True, seconds=round(time.monotonic() - started, 3))
+            record.update(skipped=True, exit_code=1, seconds=round(time.monotonic() - started, 3))
             append_log(state, record)
-            return 0
+            return 1
         try:
             explicit = args.levels is not None
             levels = args.levels or list(range(1, 7))

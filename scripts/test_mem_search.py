@@ -179,8 +179,10 @@ def test_ingest_partial_build_and_busy_lock(db, tmp_path, monkeypatch, capsys):
     assert record["levels"]["1"]["kept"] == 1 and record["missing_levels"] == [2, 3, 4, 5]
     with (state / "ingest.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        assert oc_mem.cmd_ingest(args, cfg) == 0
+        assert oc_mem.cmd_ingest(args, cfg) == 1
     assert "another run is already going" in capsys.readouterr().out
+    skipped_record = json.loads((state / "ingest.log").read_text().splitlines()[-1])
+    assert skipped_record["skipped"] is True and skipped_record["exit_code"] == 1
 
 
 def test_vectors_fail_open_without_provider_details(db, monkeypatch):
