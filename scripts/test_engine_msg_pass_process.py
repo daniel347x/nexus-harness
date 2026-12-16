@@ -1220,3 +1220,42 @@ def test_deadline_claim_composes_claim_time_uncovered_inputs_via_owes_work_index
             assert banned not in text2.lower()
     finally:
         store.close()
+
+
+def test_parse_wake_admits_gone_session_and_retired_shims_removed(tmp_path: Path) -> None:
+    """WO 5 (F21): parse_wake accepts gone:<session>; MailNotLive and CutoverBlocked are removed."""
+    import engine.msg as engine_msg
+    import engine.msg.vocab as engine_vocab
+    from engine.msg import InvalidEnvelope, Mail
+    from engine.purge import schema as purge_schema
+
+    assert not hasattr(engine_msg, "MailNotLive")
+    assert not hasattr(engine_msg, "CutoverBlocked")
+    assert not hasattr(engine_vocab, "MailNotLive")
+    assert not hasattr(engine_vocab, "CutoverBlocked")
+
+    assert engine_vocab.parse_wake("gone:cc-123") == "gone:cc-123"
+    assert engine_vocab.parse_wake("gone:ses_abc") == "gone:ses_abc"
+    assert engine_vocab.parse_wake("gone:agy-456") == "gone:agy-456"
+    for bad in ("gone:", "gone:   ", "gone:cc 1", "gone:role:inbox"):
+        with pytest.raises(InvalidEnvelope):
+            engine_vocab.parse_wake(bad)
+
+    store = _open_store(tmp_path)
+    purge_schema.ensure(store)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "ses_sender", engine="opencode", role="conductor")
+            _seed_session(tx, "cc-watched", engine="claude", role="worker")
+        row, created = Mail(store).send(
+            kind="ring",
+            body="watch base loss",
+            key="wo5-gone-ring-1",
+            to="role:inbox",
+            wake="gone:cc-watched",
+            env={"OPENCODE_SESSION_ID": "ses_sender"},
+        )
+        assert created is True
+        assert row["wake"] == "gone:cc-watched"
+    finally:
+        store.close()
