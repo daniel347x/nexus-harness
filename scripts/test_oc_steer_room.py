@@ -358,12 +358,26 @@ def test_mail_send_closed_kinds_wakes_and_delivery_defaults(
             with pytest.raises(InvalidRecipient):
                 parse_recipient(bad_to)
 
-        # Locked §5.5 wakes only (now / at:T / covered:<pos-int>); gone: and polling wakes refused
+        # Locked §5.5 wakes only (now / at:T / covered:<pos-int> / gone:<session>); malformed gone: and polling wakes refused
         assert parse_wake(None) is None
         assert parse_wake("now") == "now"
         assert parse_wake("at:2026-12-15T05:00:00Z") == "at:2026-12-15T05:00:00Z"
         assert parse_wake("covered:7") == "covered:7"
-        for bad_wake in ("idle", "when_idle", "after_turn_of", "with_next", "gone:ses_vocab_1", "at:", "at:  ", "covered:0", "covered:M-1"):
+        assert parse_wake("gone:ses_vocab_1") == "gone:ses_vocab_1"
+        for bad_wake in (
+            "idle",
+            "when_idle",
+            "after_turn_of",
+            "with_next",
+            "gone:",
+            "gone:   ",
+            "gone:a b",
+            "gone:role:inbox",
+            "at:",
+            "at:  ",
+            "covered:0",
+            "covered:M-1",
+        ):
             with pytest.raises(InvalidEnvelope):
                 parse_wake(bad_wake)
             with pytest.raises(InvalidEnvelope):
