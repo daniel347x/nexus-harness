@@ -1,0 +1,22 @@
+# Static declaration of Windows-side watched targets for D4-9 (Design §5.1 act 11, 11-s11:21,72).
+# Pure configuration only — zero live state, zero timeouts, zero file-age thresholds.
+schema_version = 1
+
+[tailscale]
+service = "Tailscale"
+host = "workstation1.tailnet42a.ts.net"
+
+[tailscale.serve]
+"443" = "http://127.0.0.1:9911"
+"8501" = "http://127.0.0.1:8501"
+"8505" = "http://127.0.0.1:8505"
+
+[nexus]
+check_ping = true
+check_broker = true
+
+[[scheduled_tasks]]
+name = "oc-tripwire-e"
+
+[[scheduled_tasks]]
+name = "wsl-backup-watchdog"

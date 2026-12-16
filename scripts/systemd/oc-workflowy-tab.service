@@ -1,0 +1,25 @@
+[Unit]
+Description=D4-9 NEXUS Workflowy tab watch and single-attempt recovery (opencode-companion oc.sh engine workflowy-tab)
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target network-online.target
+Wants=network-online.target
+
+[Service]
+# Destination 2 D4-9 Duty 2 (Design §5.1 act 11, 11-s11:21,72):
+# - run halt_class: keeps running during a tripwire halt so Dan retains Workflowy access.
+# - Per-run deadline basis: new at C7, zero prior healthy systemd runs; 3600 s rule floor under
+#   [ap:ERSQ0A] on Desk D-504's reading (q1, q2) as Manager, not Dan's words; TimeoutStopSec=3600 bounds
+#   ExecStopPost= (Desk D-481).
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" engine workflowy-tab
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+TimeoutStartSec=3600
+TimeoutStopSec=3600
+KillMode=control-group
+Nice=5
+ProtectSystem=full

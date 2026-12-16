@@ -193,6 +193,24 @@ kind = "job"
 unit = "oc-seat-cutoff.service"
 acts = ["own_failure", "notice", "seat_cutoff_close"]
 
+[[non_session_actors]]
+id = "job:oc-access-heal"
+kind = "job"
+unit = "oc-access-heal.service"
+acts = ["own_failure", "notice", "access_heal"]
+
+[[non_session_actors]]
+id = "job:oc-workflowy-tab"
+kind = "job"
+unit = "oc-workflowy-tab.service"
+acts = ["own_failure", "notice", "workflowy_tab"]
+
+[[non_session_actors]]
+id = "job:oc-windows-watch"
+kind = "job"
+unit = "oc-windows-watch.service"
+acts = ["own_failure", "notice"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
@@ -268,6 +286,52 @@ manager = "system"
 class = "timer_job"
 timer = "oc-seat-cutoff.timer"
 halt_class = "pause"
+
+[[units]]
+unit = "oc-engine.service"
+owner_unit = "unit4"
+manager = "system"
+class = "watchdog_daemon"
+
+[[units]]
+unit = "oc-infra-watch.service"
+owner_unit = "unit4"
+manager = "system"
+class = "timer_job"
+timer = "oc-infra-watch.timer"
+halt_class = "run"
+
+[[units]]
+unit = "oc-engine-daily.service"
+owner_unit = "unit4"
+manager = "system"
+class = "timer_job"
+timer = "oc-engine-daily.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-access-heal.service"
+owner_unit = "unit4"
+manager = "system"
+class = "timer_job"
+timer = "oc-access-heal.timer"
+halt_class = "run"
+
+[[units]]
+unit = "oc-workflowy-tab.service"
+owner_unit = "unit4"
+manager = "system"
+class = "timer_job"
+timer = "oc-workflowy-tab.timer"
+halt_class = "run"
+
+[[units]]
+unit = "oc-windows-watch.service"
+owner_unit = "unit4"
+manager = "system"
+class = "timer_job"
+timer = "oc-windows-watch.timer"
+halt_class = "run"
 
 [[fields]]
 block = "engine.optimizer.optimizer_passes"

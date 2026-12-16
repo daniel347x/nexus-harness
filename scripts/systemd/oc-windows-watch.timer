@@ -1,0 +1,12 @@
+[Unit]
+Description=D4-9 Windows-side native infrastructure watch every 5 minutes (opencode-companion oc.sh engine windows-watch)
+
+[Timer]
+# Installed and started by `oc.sh engine install`. halt_class = "run" in config/field_ownership.toml [[units]].
+OnCalendar=*:0/5
+Persistent=false
+AccuracySec=10s
+Unit=oc-windows-watch.service
+
+[Install]
+WantedBy=timers.target
