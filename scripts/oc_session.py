@@ -459,9 +459,15 @@ async def watch_tenure(action: str, sid: str, page: str, *, room: Any = None, en
 #   id=oc-session@cmd_sub,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create the sub-Dock and tagged Residue/Board page with SUB_KINDS flags (--watch). Checks current watch holder via Room.seat('role:watch') and caller identity via I-3 session_identity.,
+#   comment=Create the sub-Dock and tagged Residue/Board page with SUB_KINDS flags (--watch). When not --dry-run, reads own attested session via I-3 session_identity and Room.session; for role='manager_sub', records label (NNN-x) and socket (page AP-ID) in one Store.write('state') via sessions.declare_label + sessions.declare_socket (exiting non-zero on refusal with pages left intact, or printing not recorded and exiting 0 when unattested or non-manager_sub).,
 # ]
-async def cmd_sub(ctx: Ctx, a: argparse.Namespace) -> int:
+async def cmd_sub(
+    ctx: Ctx,
+    a: argparse.Namespace,
+    *,
+    store: Any = None,
+    environ: dict[str, str] | None = None,
+) -> int:
     kind = SUB_KINDS.get(getattr(a, "kind", None) or "")
     async with _open_wf() as wf:
         container = await ctx.find_container(wf)
@@ -569,6 +575,44 @@ async def cmd_sub(ctx: Ctx, a: argparse.Namespace) -> int:
         print(f"   sub-Dock : {sub_dock}  (Manager-Session-{sid}, inside Manager-Session-{nnn})")
         print(f"   page     : {page_ap}  {page_uuid}  ({CONTAINER_MARK})")
         print(f"   stamp    : --session {sid}")
+    from engine.identity import IdentityRefused, session_identity
+    from engine.room import Room
+    from engine.state import StateRefused, sessions as state_sessions
+    from engine.store import Store
+
+    env = os.environ if environ is None else environ
+    self_sid: str | None = None
+    try:
+        self_sid = session_identity(env)
+    except IdentityRefused as err:
+        print(f"   not recorded: no attested session identity ({err.code})")
+
+    if self_sid is not None:
+        owned = store is None
+        active_store = Store.open() if owned else store
+        try:
+            active_room = Room.over(active_store)
+            row_ans = active_room.session(self_sid, live=False)
+            if not isinstance(row_ans, dict) or row_ans.get("ok") is not True:
+                err = (row_ans or {}).get("error") if isinstance(row_ans, dict) else {}
+                code = (err or {}).get("code") or "not_found"
+                print(f"   not recorded: session {self_sid} row unavailable ({code})")
+            else:
+                role = (row_ans.get("data") or {}).get("role")
+                if role != "manager_sub":
+                    print(f"   not recorded: this conversation's row is role {role!r}")
+                else:
+                    try:
+                        with active_store.write("state") as tx:
+                            state_sessions.declare_label(tx, session=self_sid, label=sid, env=env)
+                            state_sessions.declare_socket(tx, session=self_sid, socket=page_ap, env=env)
+                    except StateRefused as err:
+                        print(f"❌ {err.code}: {err.message}")
+                        return 1
+                    print(f"   recorded : label {sid} · socket {page_ap} on {self_sid}")
+        finally:
+            if owned:
+                active_store.close()
     if WATCH_TAG in tags:
         print(f"   Watch    : {await watch_tenure('open', sid, page_uuid)}")
     for t in tags:

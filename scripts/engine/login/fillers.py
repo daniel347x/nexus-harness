@@ -172,11 +172,12 @@ def _check_fork_gate(
         raise StateRefused("caller_not_found", f"fork parent session {parent!r} does not exist")
     if prow["close_requested_at"] is not None:
         raise StateRefused("caller_closed", f"fork parent session {parent!r} has close requested")
-    expected_parent_role = "manager" if role == "manager_fork" else "conductor"
-    if prow["role"] != expected_parent_role:
+    expected_parent_roles = ("manager", "manager_sub") if role == "manager_fork" else ("conductor",)
+    if prow["role"] not in expected_parent_roles:
+        want_txt = " or ".join(repr(r) for r in expected_parent_roles)
         raise StateRefused(
             "caller_role_invalid",
-            f"{role} requires parent role {expected_parent_role!r}, got {prow['role']!r}",
+            f"{role} requires parent role {want_txt}, got {prow['role']!r}",
         )
     if "caller_generation" in args and args["caller_generation"] is not None:
         if prow["generation"] != args["caller_generation"]:
@@ -271,8 +272,8 @@ def _check_claude_gate(
     if pre.get("annual") is True or args.get("annual") is True:
         raise StateRefused("annual_login_refused", "an annual credential admits no Claude start")
 
-    # Dan's own Manager launch is outside the seat cap and D5 quota refusal (§3.7).
-    if role in ("manager", "Manager"):
+    # Dan's own Manager and sub-session launches are outside the seat cap and D5 quota refusal (§3.7).
+    if role in ("manager", "Manager", "manager_sub"):
         if pre.get("account_mismatch"):
             raise StateRefused("account_mismatch", str(pre.get("account_mismatch")))
         if pre.get("scope_mismatch"):

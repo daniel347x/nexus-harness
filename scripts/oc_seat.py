@@ -1652,7 +1652,7 @@ def _start_engine_session(
                     title=title or socket or role,
                     agent=agent,
                     model=model_dict,
-                    parent=parent,
+                    parent=None if role == "manager_sub" else parent,
                 )
             except Exception as exc:  # noqa: BLE001
                 raise oc_backend.SeatError(
@@ -2014,9 +2014,9 @@ def dispatch_two_tx(
             oc_backend.EXIT_ERROR,
             code="invalid_argument",
         )
-    if attested_app_start and (parent is not None or standing_role is not None):
+    if attested_app_start and (standing_role is not None or (parent is not None and role != "manager_sub")):
         raise oc_backend.SeatError(
-            "❌ invalid_argument: attested_app_start requires parent=None and standing_role=None",
+            "❌ invalid_argument: attested_app_start requires standing_role=None and parent=None (except role='manager_sub')",
             oc_backend.EXIT_ERROR,
             code="invalid_argument",
         )
@@ -2063,6 +2063,7 @@ def dispatch_two_tx(
     caller_id: str | None = None
     job_sender: str | None = None
     app_sender: str | None = None
+    eff_app_act = "mail"
     eff_req_model = requested_model if requested_model is not None else model
     if attested_job_start:
         if parent is not None:
@@ -2139,9 +2140,13 @@ def dispatch_two_tx(
             raise oc_backend.SeatError(f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code) from None
 
     eff_parent = (
-        None
-        if (attested_job_start or attested_app_start or sealed_writer)
-        else (parent if parent is not None else caller_id)
+        parent
+        if (attested_app_start and role == "manager_sub")
+        else (
+            None
+            if (attested_job_start or attested_app_start or sealed_writer)
+            else (parent if parent is not None else caller_id)
+        )
     )
     dispatch_caller = job_sender if attested_job_start else (app_sender if attested_app_start else caller_id)
     if (
@@ -2502,7 +2507,7 @@ def dispatch_two_tx(
                         record=socket,
                         door=door,
                         author_kind="app_notice",
-                        act="mail",
+                        act=eff_app_act,
                         env=env,
                         attested_actor=True,
                         now=now,
@@ -2914,6 +2919,182 @@ def launch_manager_session(
     return result
 
 
+# @beacon[
+#   id=oc-seat@launch_manager_sub_session,
+#   slice_labels=opc-seat-lifecycle,opc-pane,
+#   kind=ast,
+#   comment=ONE admitted Manager sub-session birth act across claude, opencode, and antigravity (A1 / U2-P5): dedupes M1 by key, attests app:oc-manager-app act 'new_manager' under Dan door 1/2, resolves parent P via Room.seat_by_number('role:primary', parent_number) (refusing not_found only; closed primary allowed; no role:primary check or seating), validates model/effort, and births role='manager_sub' with parent=P, title, M1 body, no program/socket/seat/label, and auto_resume_on_mail=0 through dispatch_two_tx.,
+# ]
+def launch_manager_sub_session(
+    *,
+    store: Store,
+    room: Room,
+    engine: str,
+    parent_number: int,
+    body: str | Callable[[str], str],
+    m1_key: str,
+    model: str | None = None,
+    requested_model: str | None = None,
+    variant: str | None = None,
+    cwd: str | None = None,
+    system_prompt: str | None = None,
+    prompt_source: str | None = None,
+    title: str | None = None,
+    agent: str | None = None,
+    delivery: str = "steer",
+    no_wait: bool = False,
+    door: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    catalog: Mapping[str, Any] | None = None,
+    host: Any = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Start a `role='manager_sub'` session under primary `parent_number` via U2-P5 `dispatch_two_tx`."""
+    if delivery not in ("steer", "queue"):
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: delivery must be 'steer' or 'queue', got {delivery!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if engine not in ("claude", "opencode", "antigravity"):
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: engine must be 'claude', 'opencode', or 'antigravity', got {engine!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if type(parent_number) is not int or parent_number < 1:
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: parent_number must be a positive integer, got {parent_number!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+    if variant is not None and (not isinstance(variant, str) or variant not in VARIANTS):
+        raise oc_backend.SeatError(
+            f"❌ invalid_argument: variant must be one of {VARIANTS}, got {variant!r}",
+            oc_backend.EXIT_ERROR,
+            code="invalid_argument",
+        )
+
+    # Pre-Tx-1 M1 key deduplication.
+    existing = room.message_by_key(m1_key)
+    if isinstance(existing, dict) and existing.get("ok") is True and isinstance(existing.get("data"), dict):
+        row_data = existing["data"]
+        sid = row_data["to"]
+        sess_ans = room.session(sid, live=False)
+        sess_data = sess_ans.get("data") if isinstance(sess_ans, dict) and sess_ans.get("ok") is True else {}
+        return {
+            "session": sid,
+            "parent": (sess_data or {}).get("parent"),
+            "role": (sess_data or {}).get("role") or "manager_sub",
+            "message_id": row_data["id"],
+            "key": m1_key,
+            "engine": (sess_data or {}).get("engine") or engine,
+            "deduped": True,
+        }
+
+    # Attest App Dan-door act 'new_manager' before any Room read or engine launch.
+    req_model_for_refusal = requested_model if requested_model is not None else model
+    try:
+        sender_actor = _attest_app_dan_door(env, required_act="new_manager", door=door)
+    except oc_backend.SeatError as err:
+        _record_seat_refusal(
+            store,
+            act="launch_manager_sub",
+            code=err.code,
+            engine=engine,
+            model=req_model_for_refusal,
+            detail=str(err),
+            at=now,
+        )
+        raise
+
+    # Resolve primary N's session id P (a closed primary is still a valid parent; only unknown N refuses not_found).
+    parent_ans = room.seat_by_number("role:primary", parent_number)
+    if not isinstance(parent_ans, dict) or parent_ans.get("ok") is not True:
+        err_obj = (parent_ans or {}).get("error") if isinstance(parent_ans, dict) else {}
+        code = (err_obj or {}).get("code") or "not_found"
+        msg = (err_obj or {}).get("message") or f"no session found for seat 'role:primary' number {parent_number}"
+        _record_seat_refusal(
+            store,
+            act="launch_manager_sub",
+            code=code,
+            engine=engine,
+            model=req_model_for_refusal,
+            caller=sender_actor,
+            detail=msg,
+            at=now,
+        )
+        raise oc_backend.SeatError(f"❌ {code}: {msg}", oc_backend.EXIT_ERROR, code=code)
+    parent_id = (parent_ans.get("data") or {}).get("id")
+    if not isinstance(parent_id, str) or not parent_id:
+        msg = f"no session found for seat 'role:primary' number {parent_number}"
+        _record_seat_refusal(
+            store,
+            act="launch_manager_sub",
+            code="not_found",
+            engine=engine,
+            model=req_model_for_refusal,
+            caller=sender_actor,
+            detail=msg,
+            at=now,
+        )
+        raise oc_backend.SeatError(f"❌ not_found: {msg}", oc_backend.EXIT_ERROR, code="not_found")
+
+    if engine in ("claude", "antigravity"):
+        raw_model = model if model is not None else requested_model
+        eff_model = oc_backend.canonical_model_id(engine, raw_model) if raw_model is not None else None
+        eff_requested_model = eff_model
+        eff_cwd = cwd
+        eff_system_prompt = system_prompt
+    else:
+        eff_model = None
+        eff_requested_model = requested_model if requested_model is not None else model
+        eff_cwd = None
+        eff_system_prompt = None
+
+    res = dispatch_two_tx(
+        store=store,
+        room=room,
+        engine=engine,
+        role="manager_sub",
+        program=None,
+        socket=None,
+        body=body,
+        m1_key=m1_key,
+        delivery=delivery,
+        parent=parent_id,
+        model=eff_model,
+        requested_model=eff_requested_model,
+        variant=variant,
+        title=title,
+        agent=agent,
+        close_on_done=0,
+        no_wait=no_wait,
+        attested_app_start=True,
+        app_act="new_manager",
+        door=door,
+        env=env,
+        catalog=catalog,
+        host=host,
+        cwd=eff_cwd,
+        system_prompt=eff_system_prompt,
+        prompt_source=prompt_source,
+        now=now,
+    )
+    out: dict[str, Any] = {
+        "session": res["session"],
+        "parent": parent_id,
+        "role": "manager_sub",
+        "message_id": res["message_id"],
+        "key": m1_key,
+        "engine": engine,
+        "deduped": bool(res.get("deduped", False)),
+    }
+    if "delivery" in res:
+        out["delivery"] = res["delivery"]
+    return out
+
+
 # ------------------------------------------------------------------------------------ LOCKED R22 self-forks
 
 def _run_opencode_self_fork(
@@ -3019,11 +3200,12 @@ def _run_opencode_self_fork(
     try:
         with store.write(state_pkg.start_write_modules()) as tx:
             live_caller = state_sessions.check_caller(tx, caller_id, env)
-            expected_parent_role = "manager" if fork_role == "manager_fork" else "conductor"
-            if live_caller["role"] != expected_parent_role:
+            expected_parent_roles = ("manager", "manager_sub") if fork_role == "manager_fork" else ("conductor",)
+            if live_caller["role"] not in expected_parent_roles:
+                want_txt = " or ".join(repr(r) for r in expected_parent_roles)
                 raise StateRefused(
                     "not_a_forking_role",
-                    f"{fork_role} requires caller role {expected_parent_role!r}, got {live_caller['role']!r}",
+                    f"{fork_role} requires caller role {want_txt}, got {live_caller['role']!r}",
                 )
             if program is not None:
                 prog_row = tx.execute(
@@ -3268,9 +3450,10 @@ def _start_self_fork(
         except IdentityRefused as err:
             raise oc_backend.SeatError(f"❌ {err.code}: {err.message}", oc_backend.EXIT_ERROR, code=err.code) from None
         caller_row = _require_room_session(target_room, caller_id, live=False)
-        expected_role = "manager" if fork_role == "manager_fork" else "conductor"
-        if caller_row.get("role") != expected_role:
-            detail = f"{fork_role} requires caller role {expected_role!r}, got {caller_row.get('role')!r}"
+        expected_roles = ("manager", "manager_sub") if fork_role == "manager_fork" else ("conductor",)
+        if caller_row.get("role") not in expected_roles:
+            want_txt = " or ".join(repr(r) for r in expected_roles)
+            detail = f"{fork_role} requires caller role {want_txt}, got {caller_row.get('role')!r}"
             _record_seat_refusal(
                 target_store,
                 act="self_fork",
