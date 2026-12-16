@@ -59,21 +59,29 @@ def _login_account() -> dict:
     from claude_headless import antigravity
     reader = getattr(antigravity, "login_account", None)
     if not callable(reader):
-        return {"identity": None, "label": "neon:unknown"}
+        return {"identity": None, "status": "not known", "reason": "login_account_unavailable"}
     info = reader()
-    return info if isinstance(info, dict) else {"identity": None, "label": "neon:unknown"}
+    return info if isinstance(info, dict) else {"identity": None, "status": "not known", "reason": "invalid_login_account_payload"}
 
 
 def _login_account_parts(info: dict | None) -> tuple[str | None, str | None, str]:
-    """Normalize a login_account() dict into (16-hex identity, bare label, 'neon:<label>' or 'neon:unknown')."""
+    """Normalize an antigravity.login_account() dict into (16-hex identity, optional bare label, display id).
+
+    Accepts real antigravity.login_account() payloads ``{"identity": "<16hex>", "status": "known", "reason": None}``
+    where ``"label"`` is absent, as well as optional labelled dicts with a non-reserved ``"label"``.
+    """
     if not isinstance(info, dict):
+        return None, None, "neon:unknown"
+    if "status" in info and info.get("status") != "known":
         return None, None, "neon:unknown"
     raw_id = info.get("identity")
     ident = identity_hash(raw_id) if isinstance(raw_id, str) else None
+    if not ident:
+        return None, None, "neon:unknown"
     raw_label = info.get("label")
     bare = raw_label.strip().removeprefix("neon:") if isinstance(raw_label, str) else ""
-    if not ident or not bare or bare in ("unknown", "host", "unattributed"):
-        return None, None, "neon:unknown"
+    if not bare or bare in ("unknown", "host", "unattributed"):
+        return ident, None, f"neon:{ident}"
     return ident, bare, f"neon:{bare}"
 
 
@@ -281,7 +289,7 @@ def parse_native_quota(payload: Any, observed_at: float, *, require_reset_time: 
 #   id=oc-usage-neon@read_neon,
 #   slice_labels=opc-neon-usage,opc-session-lifecycle,
 #   kind=ast,
-#   comment=Direct stateless Neon quota read via Unit 3 host quota_read (_native_command -> parse_native_quota): returns live 5h/weekly windows, typed validation_required, or explicit not_known naming the failure; zero state files, projections, manual calibration, or pooled host history.,
+#   comment=Direct stateless Neon quota read via Unit 3 host quota_read (_native_command -> parse_native_quota): binds identity strictly against real antigravity.login_account() (refusing unknown or mismatched login when a specific identity is requested and discarding any mid-read login change), returning live 5h/weekly windows, typed validation_required, or explicit not_known naming the failure; zero state files, projections, manual calibration, or pooled host history.,
 # ]
 def _read_neon(*, credential_id: str | None = None, fetch: Any = None, now: float | None = None,
                credential_get: Any = None, account: str | None = None,
@@ -292,6 +300,7 @@ def _read_neon(*, credential_id: str | None = None, fetch: Any = None, now: floa
     spec = api.PROVIDERS["neon"]
     fixed_now = now is not None
     current = time.time() if now is None else now
+    has_requested = isinstance(credential_id, str) and bool(credential_id.strip())
     requested_id = identity_hash(credential_id)
 
     if account == "host":
@@ -305,10 +314,35 @@ def _read_neon(*, credential_id: str | None = None, fetch: Any = None, now: floa
         reading["provider_data"].update(measurement="unknown", signed_in=None, validation_required=False)
         return reading
 
-    read_login = login_account or _login_account
-    before_id, before_label, _ = _login_account_parts(read_login())
+    if has_requested and requested_id is None:
+        stamp = api._account(label=account, identity=None, active=None,
+                             binding="Invalid requested Neon account identity; no live host reading")
+        reading = api._base_reading(
+            spec, stamp,
+            "requested Neon account identity is invalid; refusing to attribute live quota",
+            status="not_known", observed_at=current,
+        )
+        reading["provider_data"].update(measurement="unknown", signed_in=None, validation_required=False)
+        return reading
 
-    if requested_id is not None and before_id is not None and requested_id != before_id:
+    read_login = login_account or _login_account
+    before_info = read_login()
+    before_id, before_label, _ = _login_account_parts(before_info)
+
+    if requested_id is not None and before_id is None:
+        reason = (before_info.get("reason") if isinstance(before_info, dict) and before_info.get("reason")
+                  else "active Neon login unknown")
+        stamp = api._account(label=account, identity=requested_id, active=None,
+                             binding="Active Neon login identity is not known; cannot attribute live host quota_read")
+        reading = api._base_reading(
+            spec, stamp,
+            f"active Neon login is not known ({reason}); refusing to attribute live quota",
+            status="not_known", observed_at=current,
+        )
+        reading["provider_data"].update(measurement="unknown", signed_in=None, validation_required=False)
+        return reading
+
+    if requested_id is not None and requested_id != before_id:
         stamp = api._account(label=account, identity=requested_id, active=False,
                              binding="Signed-out Neon account; no live host reading")
         reading = api._base_reading(
@@ -338,7 +372,9 @@ def _read_neon(*, credential_id: str | None = None, fetch: Any = None, now: floa
         projected = _quota_projection(raw_payload)
         parsed = parse_native_quota(projected, observed_at)
         after_id, after_label, _ = _login_account_parts(read_login())
-        if before_id is not None and after_id is not None and before_id != after_id:
+        if before_id != after_id:
+            signed_in = None
+            stamp["active"] = None
             raise api.ProviderError("active Neon login changed during quota_read; reading discarded")
         resolved_id = after_id or before_id or requested_id
         resolved_label = account or after_label or before_label
@@ -464,11 +500,6 @@ api.register_provider({
     "read": _read_neon,
     "render": render_neon,
     "source": SOURCE,
-    "capabilities": {
-        "quota_kind": "windows", "read_usage": True, "renew": "none", "switch_modes": [],
-        "running_account_semantics": "unknown", "switch_spends_quota": None, "at_limit": "unknown",
-        "concurrency_limit": None, "model_families": ["antigravity/"],
-    },
 })
 
 

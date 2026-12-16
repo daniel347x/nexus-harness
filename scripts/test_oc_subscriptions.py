@@ -250,3 +250,66 @@ def test_enroll_creates_updates_refuses_registry_changed_and_serializes_concurre
     assert errors == []
     ids = {a.id for a in subs.accounts(path=reg_path)}
     assert {"neon:home", "claude:hand", "neon:acct-0", "neon:acct-1", "neon:acct-2", "neon:acct-3"} <= ids
+
+
+def test_capabilities_single_truth_across_usage_api_and_subscriptions(tmp_path, monkeypatch):
+    """WO-2: oc_usage_api.read_provider and oc_subscriptions emit identical capabilities straight from allocator-providers.json."""
+    import allocator_providers as ap
+    import oc_usage_api as usage_api
+    from claude_headless import census
+
+    monkeypatch.setattr(census, "NEON_LOGIN_PATH", tmp_path / "neon-oauth-token.json")
+    for mod in (
+        "oc_usage_kimi", "oc_usage_zai", "oc_usage_go", "oc_usage_grok",
+        "oc_usage_openrouter", "oc_usage_ollama", "oc_usage_opendesign",
+        "oc_usage_cmdcode", "oc_usage_neon", "oc_usage_ledger",
+    ):
+        __import__(mod)
+
+    data = ap.load_provider_data()
+    assert subs.SWITCH_MODES["neon"] == ("manual",)
+    assert subs.SWITCH_MODES["neon"] == tuple(data["providers"]["neon"]["capabilities"]["switch_modes"])
+
+    for provider_id, spec in data["providers"].items():
+        sub_caps = subs._static_capabilities(provider_id, None)
+        assert sub_caps["renew"] == spec["capabilities"]["renew"], provider_id
+        assert sub_caps["switch_modes"] == spec["capabilities"]["switch_modes"], provider_id
+        if provider_id in usage_api.PROVIDERS:
+            api_caps = usage_api.PROVIDERS[provider_id]["capabilities"]
+            assert api_caps["renew"] == sub_caps["renew"] == spec["capabilities"]["renew"], provider_id
+            assert api_caps["switch_modes"] == sub_caps["switch_modes"] == spec["capabilities"]["switch_modes"], provider_id
+
+    # End-to-end read_provider emission check for neon and grok matches oc_subscriptions identically.
+    neon_reading = usage_api.read_provider(
+        "neon",
+        account="alice",
+        now=1_796_250_000.0,
+        run=lambda: {
+            "command": {
+                "data": {
+                    "plan_tier": "Ultra",
+                    "groups": [{
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {"window": "5h", "remaining_fraction": 0.8, "reset_time": "2026-12-16T05:00:00Z"},
+                            {"window": "weekly", "remaining_fraction": 0.6, "reset_time": "2026-12-22T00:00:00Z"},
+                        ],
+                    }],
+                }
+            }
+        },
+        login_account=lambda: {"identity": "0123456789abcdef", "status": "known", "reason": None},
+    )
+    assert neon_reading["ok"] is True
+    neon_sub_caps = subs._static_capabilities("neon", None)
+    assert neon_reading["capabilities"]["renew"] == neon_sub_caps["renew"] == "none"
+    assert neon_reading["capabilities"]["switch_modes"] == neon_sub_caps["switch_modes"] == ["manual"]
+
+    grok_reading = usage_api.read_provider(
+        "grok",
+        now=1_796_250_000.0,
+        credential_get=lambda *a, **k: [],
+    )
+    grok_sub_caps = subs._static_capabilities("grok", None)
+    assert grok_reading["capabilities"]["renew"] == grok_sub_caps["renew"] == "explicit"
+    assert grok_reading["capabilities"]["switch_modes"] == grok_sub_caps["switch_modes"] == []
