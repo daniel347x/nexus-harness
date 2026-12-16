@@ -2084,7 +2084,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.fork,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=D-3/B2/U1 Neon fork: reads base via Room.session(live=False), verifies root system-prompt.txt (snapshot_missing), inherits canonical model/effort/cwd/system-prompt when omitted (zero xhigh default), passes native_source=base['engine_session_id'] to sessions.start under start_write_modules(), copies system-prompt.txt under child session_dir, and runs synchronous setup_acp(origin_op='fork') requiring a distinct child sessionId.,
+    #   comment=D-3/B2/U1 Neon fork: reads base via Room.session(live=False), verifies root system-prompt.txt (snapshot_missing), inherits canonical model/effort/cwd/system-prompt (and base prompt_source only when keeping base prompt bytes; zero xhigh default), passes native_source=base['engine_session_id'] to sessions.start under start_write_modules(), copies system-prompt.txt under child session_dir, and runs synchronous setup_acp(origin_op='fork') requiring a distinct child sessionId.,
     # ]
     async def fork(
         self,
@@ -2094,6 +2094,7 @@ class Runtime:
         effort: str | None = None,
         cwd: str | None = None,
         system_prompt: str | None = None,
+        prompt_source: str | None = None,
         execution_id: str | None = None,
         native_uuid: str | None = None,
         auto_setup: bool = True,
@@ -2131,6 +2132,9 @@ class Runtime:
         if not isinstance(eff_cwd, str) or not eff_cwd.strip():
             raise SendBusy("cwd_not_recorded", f"fork base {source_execution_id!r} has null cwd")
         eff_prompt = prompt_file.read_text(encoding="utf-8") if system_prompt is None else system_prompt
+        eff_prompt_source = (
+            base.get("prompt_source") if (system_prompt is None and prompt_source is None) else prompt_source
+        )
         source_native_sid = base.get("engine_session_id")
 
         return await self.launch(
@@ -2140,6 +2144,7 @@ class Runtime:
             model=eff_model,
             effort=eff_effort,
             system_prompt=eff_prompt,
+            prompt_source=eff_prompt_source,
             parent=launch_kwargs.pop("parent", source_execution_id),
             auto_setup=auto_setup,
             _origin_op="fork",

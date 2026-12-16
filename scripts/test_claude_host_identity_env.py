@@ -19,8 +19,33 @@ if str(SCRIPTS) not in sys.path:
 
 import native_surface
 import service_env
+import workflowy_endpoint
 from claude_headless import antigravity, host as host_mod, launch
 from engine.identity import IdentityRefused, session_identity
+
+
+@pytest.fixture(autouse=True)
+def _stage_workflowy_endpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stage a private opencode.json + token file for workflowy_endpoint in tmp_path."""
+    tok = tmp_path / "wf-broker-token"
+    tok.write_text("test-bearer-token\n", encoding="utf-8")
+    cfg = tmp_path / "wf-opencode.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "mcp": {
+                    "servers": {
+                        "workflowy": {
+                            "url": "http://127.0.0.1:8766/mcp",
+                            "headers": {"Authorization": f"Bearer {{file:{tok}}}"},
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg)
 
 
 def _fake_account(tmp_path: Path) -> dict:
@@ -123,13 +148,23 @@ def test_generation_value_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
             "profile": {"env": {}},
         }
 
+    from engine.alloc import schema as alloc_schema
+    from engine.login import schema as login_schema
+    from engine.operations import schema as ops_schema
+    from engine.purge import schema as purge_schema
     from engine.state import schema as state_schema
+    from engine.supervision import schema as supervision_schema
     from engine.store import Store
 
     host_root = tmp_path / "host-root"
     sock = tmp_path / "host.sock"
     eng_store = Store.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(eng_store)
+    purge_schema.ensure(eng_store)
+    supervision_schema.ensure(eng_store)
+    ops_schema.ensure(eng_store)
+    login_schema.ensure(eng_store)
+    alloc_schema.ensure(eng_store)
     monkeypatch.setattr("claude_headless.channels.spawn", _fake_spawn)
     monkeypatch.setattr("claude_headless.accounts.account_environment", lambda env, acct: dict(env))
 
@@ -146,7 +181,7 @@ def test_generation_value_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
                 h.launch(
                     native_uuid=spawn_sid,
                     cwd=str(cwd_dir),
-                    model=_valid_model(),
+                    model="anthropic/claude-haiku-5-5",
                     effort=_valid_effort(),
                     role="manager",
                     system_prompt="host launch test",

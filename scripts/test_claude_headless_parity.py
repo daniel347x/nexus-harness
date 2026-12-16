@@ -4,7 +4,14 @@ import json
 import pytest
 
 from claude_headless import launch, manager
-from test_claude_headless_launch import build, pair
+import workflowy_endpoint
+from test_claude_headless_launch import build, pair, stage_workflowy_config
+
+
+@pytest.fixture(autouse=True)
+def _stage_workflowy_config(tmp_path, monkeypatch):
+    cfg_path, _ = stage_workflowy_config(tmp_path)
+    monkeypatch.setattr(workflowy_endpoint, 'DEFAULT_OPENCODE_CONFIG', cfg_path)
 
 
 def test_manager_persona_tools_and_settings(tmp_path):

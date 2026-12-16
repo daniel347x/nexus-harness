@@ -25,10 +25,10 @@ Max subscription with no terminal, no hidden prompt and no API fallback:
   setting sources, no auxiliary-inference request and compaction/memory/fast-mode off — and is
   recorded in ``safe``. Anything unrecognized renders the launch ineligible (fail-closed), never
   silently collectible;
-- a resume or fork re-resolves the Workflowy endpoint (explicit override, then ``WORKFLOWY_MCP_URL``,
-  then the dynamic gateway; an endpoint an operator chose explicitly is preserved) and migrates the
-  stored ``mcp.json`` by replacing only the Workflowy URL and context-tool script path lexical spans—
-  every other byte stays exact.
+- a resume or fork re-resolves the Workflowy endpoint (explicit override, else the single declared
+  OpenCode config entry via :mod:`workflowy_endpoint`; an endpoint an operator chose explicitly is
+  preserved) and migrates the stored ``mcp.json`` by replacing only the Workflowy URL and context-tool
+  script path lexical spans—every other byte stays exact.
 
 This module sets no timeouts of its own (the CLI's deadlines come from the maintained profile) and
 it never logs: the bearer token is never an argv, file or launch-record value.
@@ -57,13 +57,11 @@ import model_catalog
 from memory_cap_exec import CLAUDE_ID, CLAUDE_PREVIOUS, CLAUDE_SHELL, INSTALL_DIR, REAL_SHELL
 import native_surface
 import service_env
+import workflowy_endpoint
 
 
 CLI = "/home/daniel347x/.local/bin/claude"
 """The Linux install that holds Dan's Max login; never a Windows shim on PATH."""
-
-BROKER_TOKEN_PATH = Path("/mnt/c/Users/userx/AppData/Local/workflowy-mcp/broker_token")
-"""The Workflowy daemon's broker token file, as used by the interim Claude Manager script."""
 
 PROFILE_PATH = Path(__file__).resolve().parents[2] / "config" / "claude-headless-settings.json"
 """The maintained launch profile: the one-hour deadline profile materialized from the limits run."""
@@ -99,15 +97,8 @@ def role_policy(role: str, source: Path | None = None) -> dict:
         raise ValueError('invalid native role persona/tools policy')
     return policy
 
-WORKFLOWY_URL_ENV = "WORKFLOWY_MCP_URL"
-"""Environment variable that overrides the derived Workflowy MCP endpoint."""
-
 BEARER_ENV = "WORKFLOWY_MCP_BEARER"
 """Environment variable the MCP config names and the host fills; the token never appears elsewhere."""
-
-WORKFLOWY_PORT = 8766
-WORKFLOWY_PATH = "/mcp"
-"""The Workflowy MCP HTTP daemon on the Windows host (as seen from WSL through the gateway)."""
 
 MCP_SERVER_TIMEOUT_MS = 3600000
 """One-hour per-server MCP timeout, for the ``timeout`` key of the per-run MCP config."""
@@ -570,35 +561,6 @@ def collector_envelope(profile: dict, policy: dict, argv: list, env: dict) -> di
 # Endpoint, token and input validation
 # ---------------------------------------------------------------------------------------------
 
-def default_gateway_ip() -> str:
-    """The WSL default-route gateway: the Windows host that serves the Workflowy MCP daemon.
-
-    Read from ``/proc/net/route`` — the same default route the interim Claude Manager script takes
-    from ``ip route`` — with no subprocess and no timeout. Fails loudly when there is no default
-    route, so the caller can pass an explicit ``workflowy_url`` or ``WORKFLOWY_MCP_URL`` instead.
-    """
-    if os.name != "posix":
-        raise RuntimeError(
-            "cannot derive the Workflowy endpoint: default-gateway discovery needs /proc/net/route; "
-            f"pass workflowy_url or set {WORKFLOWY_URL_ENV}")
-    try:
-        lines = Path("/proc/net/route").read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
-        raise RuntimeError(
-            "cannot derive the Workflowy endpoint: /proc/net/route is unreadable; "
-            f"pass workflowy_url or set {WORKFLOWY_URL_ENV}") from exc
-    for line in lines[1:]:
-        fields = line.split()
-        if len(fields) >= 3 and fields[1] == "00000000":
-            try:
-                return socket.inet_ntoa(struct.pack("<L", int(fields[2], 16)))
-            except (ValueError, OSError, struct.error) as exc:
-                raise RuntimeError(
-                    "cannot derive the Workflowy endpoint: bad default route in /proc/net/route") from exc
-    raise RuntimeError(
-        "cannot derive the Workflowy endpoint: no default route; "
-        f"pass workflowy_url or set {WORKFLOWY_URL_ENV}")
-
 
 def _validate_endpoint(url: str) -> str:
     """Refuse anything but a plain http(s) endpoint without userinfo."""
@@ -622,23 +584,23 @@ def _validate_endpoint(url: str) -> str:
     return url
 
 
-def resolve_workflowy_endpoint(workflowy_url: str | None = None,
-                               environ: dict | None = None) -> dict:
+def resolve_workflowy_endpoint(
+    workflowy_url: str | None = None,
+    environ: dict | None = None,
+    *,
+    config_path: str | Path | None = None,
+) -> dict:
     """Resolve the current Workflowy MCP endpoint and where it came from.
 
-    Order: an explicit startup override, then ``WORKFLOWY_MCP_URL``, then the dynamic WSL default
-    gateway. Returns ``{"url": ..., "source": "explicit" | "environment" | "gateway"}``; the source
-    is what lets a resume tell a deliberate operator endpoint from a gateway address that may have
-    changed after a reboot.
+    Order: an explicit startup override, else the single declared OpenCode config entry via
+    :func:`workflowy_endpoint.mcp_url`. Returns ``{"url": ..., "source": "explicit" | "config"}``.
+    Fails closed with :class:`workflowy_endpoint.WorkflowyEndpointError` when undeclared; never
+    reads ``WORKFLOWY_MCP_URL`` or ``/proc/net/route``.
     """
-    env = os.environ if environ is None else environ
+    _ = environ
     if workflowy_url is not None:
         return {"url": _validate_endpoint(workflowy_url), "source": "explicit"}
-    inherited = env.get(WORKFLOWY_URL_ENV)
-    if inherited:
-        return {"url": _validate_endpoint(inherited), "source": "environment"}
-    return {"url": _validate_endpoint(
-        f"http://{default_gateway_ip()}:{WORKFLOWY_PORT}{WORKFLOWY_PATH}"), "source": "gateway"}
+    return {"url": _validate_endpoint(workflowy_endpoint.mcp_url(config_path)), "source": "config"}
 
 
 def context_mcp_script() -> str:
@@ -908,40 +870,41 @@ def mcp_url_only_change(prior: bytes, current: bytes) -> dict:
     return result
 
 
-def _resume_endpoint(saved_launch: dict, previous_url: str, workflowy_url: str | None,
-                     environ: dict) -> dict:
+def _resume_endpoint(
+    saved_launch: dict,
+    previous_url: str,
+    workflowy_url: str | None,
+    environ: dict | None = None,
+    *,
+    config_path: str | Path | None = None,
+) -> dict:
     """Where a resumed generation's Workflowy endpoint comes from.
 
     An explicit startup override wins. Otherwise an endpoint the operator chose explicitly at the
-    original launch is preserved as standing intent; every other source (inherited
-    ``WORKFLOWY_MCP_URL``, the dynamic gateway, or a record from before the source field existed)
-    is re-resolved now, because a gateway address baked into an old snapshot can be stale after a
-    reboot.
+    original launch is preserved as standing intent; every other source (declared ``config`` or
+    legacy ``gateway`` / ``environment`` / absent source) is re-resolved through
+    :mod:`workflowy_endpoint`.
     """
     if workflowy_url is not None:
         return {"url": _validate_endpoint(workflowy_url), "source": "explicit"}
     if saved_launch.get("workflowy_url_source") == "explicit":
         return {"url": _validate_endpoint(previous_url), "source": "explicit"}
-    return resolve_workflowy_endpoint(None, environ)
+    return resolve_workflowy_endpoint(None, environ, config_path=config_path)
 
 
-def _resolve_bearer(environ: dict) -> str:
-    """The Workflowy bearer: an inherited ``WORKFLOWY_MCP_BEARER``, else the broker token file.
+def _resolve_bearer(
+    environ: dict | None = None,
+    *,
+    config_path: str | Path | None = None,
+) -> str:
+    """Read the Workflowy bearer exclusively through :func:`workflowy_endpoint.token`.
 
-    Raises when neither source yields a token. The value is never logged, recorded or written.
+    Fails closed with :class:`workflowy_endpoint.WorkflowyEndpointError` when undeclared or
+    unreadable; never reads ``WORKFLOWY_MCP_BEARER`` from ``environ`` or any hardcoded token path.
+    The value is never logged, recorded or written.
     """
-    token = environ.get(BEARER_ENV, "").strip()
-    if token:
-        return token
-    try:
-        token = BROKER_TOKEN_PATH.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError) as exc:
-        raise RuntimeError(
-            f"no Workflowy MCP bearer: set {BEARER_ENV} or provide {BROKER_TOKEN_PATH}") from exc
-    if not token:
-        raise RuntimeError(
-            f"no Workflowy MCP bearer: {BROKER_TOKEN_PATH} is empty")
-    return token
+    _ = environ
+    return workflowy_endpoint.token(config_path)
 
 
 def _validated_session_id(native_uuid: str) -> str:
@@ -1118,11 +1081,12 @@ def build_launch(
     resolved now and the running host's own ``claude_context_mcp.py`` path
     (:func:`migrate_mcp_endpoint`): an explicit resume-time ``workflowy_url`` wins; otherwise an
     endpoint the original record marked ``explicit`` is preserved as operator intent, and every
-    other source is re-resolved (``WORKFLOWY_MCP_URL``, then the dynamic gateway).
+    other source is re-resolved through :mod:`workflowy_endpoint`.
 
     Raises ``ValueError`` for a policy or input violation (bad UUID, missing directory, refused
-    endpoint, unknown effort) and ``RuntimeError`` when the profile, the bearer token or the
-    gateway cannot be resolved.
+    endpoint, unknown effort), :class:`workflowy_endpoint.WorkflowyEndpointError` when the declared
+    Workflowy endpoint or bearer token is missing/unreadable, and ``RuntimeError`` when the profile
+    cannot be resolved.
     """
     if annual_credential is not None:
         raise ValueError("annual_login_refused: annual OAuth credentials are not admitted (annual token reads not known)")

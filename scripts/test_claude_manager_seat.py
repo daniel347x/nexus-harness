@@ -15,7 +15,9 @@ import pytest
 import claude_manager_headless as cmh
 from claude_headless import manager as manager_mod
 from engine.room import Room
+from engine.purge import schema as purge_schema
 from engine.state import StateRefused, schema as state_schema
+from engine.supervision import schema as supervision_schema
 from engine.store import Store as EngineStore
 
 
@@ -28,6 +30,8 @@ def _isolate_manager_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
 def _open_state_store(tmp_path: Path, name: str = "engine.sqlite3") -> EngineStore:
     store = EngineStore.open(tmp_path / name)
     state_schema.ensure(store)
+    purge_schema.ensure(store)
+    supervision_schema.ensure(store)
     return store
 
 
@@ -87,6 +91,7 @@ class FakeHostClient:
         assert "labels" not in params
         assert params["resume"] is False
         assert params["role"] == "Manager"
+        assert "prompt_source" in params
         sid = "cc-" + params["native_uuid"]
         with self.store.write("state") as tx:
             _seed_session(tx, sid, role="manager", engine="claude")
