@@ -16,6 +16,7 @@ from . import (
     FillerLoadError,
     StateRefused,
     check_tx_modules,
+    process,
     require_executable_filler,
     stop_write_modules,
 )
@@ -563,7 +564,7 @@ def pre_effect_start(
 #   id=engine.state.sessions@start,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Core sessions.start writer (43 core cols incl. D-3 cwd/effort; rejects 7 F1/F3 piece cols in core_row): validates Claude/Neon absolute cwd + canonical effort (both null on OpenCode), attests caller_check (with optional atomic require_seat hold) or started_by_job via attested_job_start / attested_peer, checks X1/X12/X6 tx.modules, requires F1 X1 on Claude/manager_fork, runs D-2 X11 plus bound X12(generation)/X1(start_key) gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12(start_key).,
+#   comment=Core sessions.start writer (43 core cols incl. D-3 cwd/effort; rejects 7 F1/F3 piece cols in core_row): validates Claude/Neon absolute cwd + canonical effort (both null on OpenCode), attests caller_check (with optional atomic require_seat hold) or started_by_job via attested_job_start / attested_peer, checks X1/X12/X6 tx.modules, requires F1 X1 on Claude/manager_fork, runs D-2 X11, I-16 daily_session_counted concurrency admission for job:oc-engine-daily (open rows on any engine or close-requested Claude/Neon rows with I-9 process.read_process != gone), and bound X12(generation)/X1(start_key) gates, and handles OpenCode post_create_refusal_mode closed row + X6 + X12(start_key).,
 # ]
 def start(
     tx: Any,
@@ -844,6 +845,30 @@ def start(
             )
             if not admit["proved"]:
                 raise StateRefused(admit["code"], admit["reason"])
+
+        if started_by_job == "job:oc-engine-daily":
+            daily_rows = tx.execute(
+                """SELECT id, engine, pid, pid_start, boot_id, close_requested_at
+                   FROM sessions
+                   WHERE started_by_job = 'job:oc-engine-daily'"""
+            ).fetchall()
+            for drow in daily_rows:
+                if drow["id"] == sid:
+                    continue
+                if drow["close_requested_at"] is None:
+                    raise StateRefused(
+                        "daily_session_counted",
+                        f"daily session {drow['id']} is open",
+                    )
+                if drow["engine"] in ("claude", "antigravity"):
+                    proc_state = process.read_process(
+                        drow["pid"], drow["pid_start"], drow["boot_id"]
+                    )
+                    if proc_state != "gone":
+                        raise StateRefused(
+                            "daily_session_counted",
+                            f"daily session {drow['id']} is close-requested but {proc_state}",
+                        )
 
         if native_source is not None and engine in ("claude", "antigravity"):
             for _piece, hook in exts.hooks_for("X12"):
