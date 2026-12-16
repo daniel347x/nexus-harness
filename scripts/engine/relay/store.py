@@ -4,7 +4,7 @@ What a caller learns:
 
 - ``RelayStore(store, *, clock=time.time)``: sole CAS writer of the sixteen ``relay_*`` tables. Every mutation runs
   inside ONE ``store.write("relay")`` transaction using ``tx.execute(...)`` exclusively (zero ``self.store.read()``
-  inside a write transaction, zero ``tx.event()``, zero ``relay_meta`` cutover gate, zero legacy ``owner_*`` fields).
+  inside a write transaction, zero event emissions, zero ``relay_meta`` cutover gate, zero legacy ``owner_*`` fields).
 - ``create_series`` writes ``record_format = 3`` only (refusing formats 1/2 with ``RelayLegacyFormat``).
   ``resume_series`` and ``apply_resume`` refuse format-1/2 series with ``RelayLegacyFormat`` while terminal format-1/2
   rows remain readable in ``get_series`` / ``list_series`` / ``load_series_snapshot``.
