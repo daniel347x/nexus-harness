@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -793,6 +794,84 @@ def test_render_units_names_the_canonical_stable_entry_and_never_the_snapshot(tm
         assert str(snap) not in text and "/var/lib/opencode-companion/runtime" not in text
         if name.endswith(".service"):
             assert f'ExecStart=/bin/bash "{checkout}/scripts/oc.sh"' in text
+
+
+def test_timer_x12_registry_derives_manager_preserves_off_by_default_and_refuses_bad_registry(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(E.Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(E.os, "geteuid", lambda: 1001)
+
+    calls: list[tuple[str, ...]] = []
+    sys_dir = tmp_path / "sys-units"
+    sys_dir.mkdir()
+
+    def fake_run(argv, *, input=None, capture_output=False, text=False, **kwargs):
+        assert "timeout" not in kwargs
+        calls.append(tuple(argv))
+        if argv[:3] == ["sudo", "-n", "tee"]:
+            Path(argv[3]).write_text(input or "", encoding="utf-8")
+        elif argv[:2] == ["systemctl", "is-enabled"] or argv[:3] == ["systemctl", "--user", "is-enabled"]:
+            return subprocess.CompletedProcess(argv, 0, "disabled\n", "")
+        elif argv[:2] == ["systemctl", "is-active"] or argv[:3] == ["systemctl", "--user", "is-active"]:
+            return subprocess.CompletedProcess(argv, 0, "inactive\n", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(E.subprocess, "run", fake_run)
+
+    # Real registry (manager=system): --install writes units, reloads, and leaves timer OFF (no enable).
+    assert E.timer("install", unit_dir=sys_dir) == 0
+    assert (sys_dir / "oc-export.service").is_file() and (sys_dir / "oc-export.timer").is_file()
+    assert ("sudo", "-n", "systemctl", "daemon-reload") in calls
+    assert not any("enable" in c for c in calls)
+    assert all("--user" not in c for c in calls)
+
+    calls.clear()
+    assert E.timer("on", unit_dir=sys_dir) == 0
+    assert E.timer("off", unit_dir=sys_dir) == 0
+    assert ("sudo", "-n", "systemctl", "enable", "--now", "oc-export.timer") in calls
+    assert ("sudo", "-n", "systemctl", "disable", "--now", "oc-export.timer") in calls
+
+    # Synthetic manager=user registry: installs to ~/.config/systemd/user with zero sudo and uses systemctl --user.
+    user_reg = tmp_path / "export-user.toml"
+    user_reg.write_text(
+        '[[units]]\nunit = "oc-export.service"\nowner_unit = "unit9"\n'
+        'manager = "user"\nclass = "timer_job"\ntimer = "oc-export.timer"\nhalt_class = "pause"\n',
+        encoding="utf-8",
+    )
+    calls.clear()
+    assert E.timer("install", registry_path=user_reg) == 0
+    user_dir = fake_home / ".config" / "systemd" / "user"
+    assert (user_dir / "oc-export.service").is_file() and (user_dir / "oc-export.timer").is_file()
+    assert all(c[0] != "sudo" for c in calls)
+    assert ("systemctl", "--user", "daemon-reload") in calls
+    assert not any("enable" in c for c in calls)
+
+    calls.clear()
+    assert E.timer("on", registry_path=user_reg) == 0
+    assert ("systemctl", "--user", "enable", "--now", "oc-export.timer") in calls
+
+    # Missing timer row, unreadable registry, and target-dir mismatch refuse before any reload/enable.
+    calls.clear()
+    missing_reg = tmp_path / "export-missing.toml"
+    missing_reg.write_text(
+        '[[units]]\nunit = "oc-other.service"\nowner_unit = "unit9"\n'
+        'manager = "system"\nclass = "timer_job"\ntimer = "oc-other.timer"\nhalt_class = "pause"\n',
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "never-written"
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        E.timer("install", unit_dir=out_dir, registry_path=missing_reg)
+    with pytest.raises(OSError):
+        E.timer("on", unit_dir=out_dir, registry_path=tmp_path / "absent.toml")
+    assert not out_dir.exists() and calls == []
+
+    bad_dir = tmp_path / "systemd" / "user"
+    bad_dir.mkdir(parents=True)
+    (bad_dir / "oc-export.timer").write_text("[Timer]\nOnCalendar=daily\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        E.timer("on", unit_dir=bad_dir)
+    assert calls == []
 
 
 def test_render_scratch_dir_selects_windows_visible_path_on_wsl(tmp_path, monkeypatch):
