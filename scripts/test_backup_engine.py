@@ -1486,7 +1486,7 @@ def test_walk_tree_and_git_overlay_never_fabricate_empty_symlink_on_readlink_err
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo), check=True)
     os.symlink("git-target", repo / "bad-link")
 
-    cat, *_ = _make_engine_fixture(tmp_path)
+    cat, *_ = _make_engine_fixture(tmp_path / "git-fixture")
     ws = tmp_path / "ws"
     (ws / "git").mkdir(parents=True)
     shutil.copy2(repo / ".git" / "index", ws / "git" / "index")
@@ -1509,6 +1509,7 @@ def test_inspect_dir_hints_discloses_unreadable_subdirs_and_witness_errors(tmp_p
 
     real_scandir = os.scandir
     real_capture_witness = engine.capture_witness
+    mystery_witness = real_capture_witness(str(mystery))
 
     def fake_scandir(path):
         if Path(path) == bad_sub:
@@ -1516,6 +1517,8 @@ def test_inspect_dir_hints_discloses_unreadable_subdirs_and_witness_errors(tmp_p
         return real_scandir(path)
 
     def fake_capture_witness(path):
+        if Path(path) == mystery:
+            return mystery_witness
         if Path(path) == witness_bad:
             raise decisions.GuardError("witness unreadable for test")
         return real_capture_witness(path)

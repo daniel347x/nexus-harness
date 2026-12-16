@@ -727,9 +727,10 @@ def test_run_lock_uses_exact_kernel_flock_with_zero_sleep_and_port_open_has_no_t
     """WO-4: run_lock uses non-blocking or blocking kernel flock with zero time.sleep; _port_open passes no timeout=."""
     import socket
     import threading
-    from backup import vault
+    from backup import catalog, vault
 
-    cat, _home, _dec = _make_env(tmp_path)
+    cfg_path, _home, _local, _state, dec_dir = _make_config(tmp_path)
+    cat = catalog.load_catalog(cfg_path, decisions_dir=dec_dir)
     monkeypatch.setattr(vault.time, "sleep", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("sleep forbidden")))
 
     # Non-waiting caller immediately receives busy=True with holder metadata.

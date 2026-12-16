@@ -248,8 +248,8 @@ def test_no_limit_outside_listed_units():
                     and node.func.value.id == "sqlite3"
                 ):
                     continue
-                # Permitted: excluded J2 seam engine.py::_sudo_run / install_or_show_units
-                if rel == "scripts/backup/engine.py" and fn_name in ("_sudo_run", "install_or_show_units"):
+                # Permitted: excluded J2 seam engine.py::_sudo_cmd / _sudo_run / install_or_show_units
+                if rel == "scripts/backup/engine.py" and fn_name in ("_sudo_cmd", "_sudo_run", "install_or_show_units"):
                     continue
                 violations.append(f"{rel}:{node.lineno} ({fn_name}): unapproved timeout= on {ast.unparse(node.func)}")
     assert violations == [], violations

@@ -1441,7 +1441,7 @@ def test_due_rings_emit_iso_renewed_at_and_due_at_and_readable_render_text(tmp_p
     from engine.store import Store
     from engine.supervision import schema as supervision_schema
 
-    cfg_path, _home, local_root, _lib_root, dec_dir = _make_group_c_config(tmp_path, with_library=False)
+    _home, local_root, _lib_root, dec_dir, cfg_path = _make_group_c_config(tmp_path, with_library=False)
     cat = load_catalog(cfg_path, decisions_dir=dec_dir)
     init_vaults(cat)
 

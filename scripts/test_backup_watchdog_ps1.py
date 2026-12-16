@@ -215,4 +215,5 @@ def test_watchdog_due_toast_consumes_health_iso_renewed_at_and_due_at():
         "it fell due at 2026-12-15T10:45:00Z (last_good_at: 2026-12-15T10:00:00Z)"
     )
     assert "since not recorded" not in toast
-    assert "at:" not in toast
+    assert f"at:{due_epoch}" not in toast
+    assert "fell due at at:" not in toast
