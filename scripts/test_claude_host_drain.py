@@ -11,7 +11,6 @@ import subprocess
 import sys
 import threading
 import time
-import types
 import uuid
 
 import pytest
@@ -20,23 +19,14 @@ _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
+import _test_u3_host_fixture
 from claude_headless import adoption, channels, host as host_mod, restart_record
-from engine import identity
 from engine.state import messages, process as proc_mod, schema as state_schema, sessions as session_writers
 from engine.store import Store as EngineStore
 
 
 def _bind_f1_x1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "_test_u3_drain_f1") -> None:
-    mod = types.ModuleType(name)
-    mod.make_f1 = lambda ctx: {"X1": lambda tx, **kw: None}
-    monkeypatch.setitem(sys.modules, name, mod)
-    cfg = tmp_path / f"{name}.toml"
-    cfg.write_text(
-        'message_key_families = []\n\n'
-        f'[[extension_fillers]]\npiece = "F1"\nfactory = "{name}:make_f1"\ninterfaces = ["X1"]\n',
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+    _test_u3_host_fixture.bind_f1_and_f4_ownership(tmp_path, monkeypatch, name=name)
 
 
 def _open_engine(tmp_path: Path) -> EngineStore:

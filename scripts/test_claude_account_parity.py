@@ -6,9 +6,10 @@ conversation history? This module proves it does not, in two layers:
 
 - **launch parity** — for each of Dan's three working folders (the home folder, the quick-session
   folder, the Manager-sessions folder) the fixed headless launch built under the default login and
-  under a second selected login folder has the same ``cwd``, the same prompt/settings/MCP/agents
-  bytes (SHA-256) and the same argv; only ``CLAUDE_CONFIG_DIR`` differs, and an inherited value is
-  replaced by the deliberate selection, never passed through.
+  under a second selected login folder has the same ``cwd``, the same prompt/settings/MCP bytes
+  (SHA-256) and the same argv; only ``CLAUDE_CONFIG_DIR`` differs, and an inherited value is
+  replaced by the deliberate selection, never passed through. The Manager ``agents.json`` was
+  retired at C7, so no fresh launch writes one.
 - **native history parity** — a real native ``claude`` subprocess resumes a seeded conversation
   through the second folder's ``projects`` link and appends the new prompt and answer to the SAME
   physical transcript under ``~/.claude/projects/‹encoded cwd›/``. A nonexistent session ID is the
@@ -41,10 +42,17 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from claude_headless import accounts, launch  # noqa: E402  (path set above)
+import _test_u3_host_fixture  # noqa: E402  (path set above)
 
 
 pytestmark = pytest.mark.skipif(
     os.name != "posix", reason="native login folders and shared-store links: WSL/Linux only")
+
+
+@pytest.fixture(autouse=True)
+def declared_workflowy_endpoint(tmp_path, monkeypatch):
+    """A launch reads its bearer from the one declared OpenCode config: stage a private copy."""
+    return _test_u3_host_fixture.stage_workflowy_config(tmp_path, monkeypatch)
 
 
 WORKING_FOLDERS = (
@@ -119,18 +127,14 @@ def test_second_login_folder_builds_the_identical_launch(tmp_path, cwd, role):
     assert default["safe"]["cwd"] == second["safe"]["cwd"] == str(Path(cwd))
     for key in ("prompt_sha256", "settings_sha256", "mcp_sha256", "profile_sha256"):
         assert default["safe"][key] == second["safe"][key], key
-    assert default["safe"].get("agents_sha256") == second["safe"].get("agents_sha256")
-    if role == "Manager":
-        assert default["safe"]["agents_sha256"]
-    else:
-        assert "agents_sha256" not in default["safe"]
+    # The Manager agents file was retired at C7: no fresh launch writes one, for either login or role.
+    assert default["safe"].get("agents_sha256") is None and second["safe"].get("agents_sha256") is None
 
     # Every byte the child reads is the same file content, not merely the same digest.
     for name in ("prompt.md", "settings.json", "mcp.json"):
         assert (tmp_path / "default" / name).read_bytes() == (tmp_path / "second" / name).read_bytes(), name
-    if role == "Manager":
-        assert (tmp_path / "default" / "agents.json").read_bytes() == (
-            tmp_path / "second" / "agents.json").read_bytes()
+    assert not (tmp_path / "default" / "agents.json").exists()
+    assert not (tmp_path / "second" / "agents.json").exists()
     assert default["profile"] == second["profile"]
 
     # The same fixed argv, except this launch's own private run-dir paths.
@@ -168,8 +172,11 @@ def test_resume_under_the_second_login_reuses_the_default_snapshot(tmp_path, cwd
         system_prompt=PROMPT, resume=True, snapshot_source=str(original_dir),
         environ=dict(INHERITED_ENVIRON), workflowy_url=ENDPOINT, role="Manager",
         account=_second_account(second_dir))
-    for key in ("prompt_sha256", "settings_sha256", "mcp_sha256", "agents_sha256"):
+    for key in ("prompt_sha256", "settings_sha256", "mcp_sha256"):
         assert resumed["safe"][key] == first["safe"][key], key
+    # A fresh Manager snapshot never carried an agents file, so a resume carries none either.
+    assert first["safe"].get("agents_sha256") is None and resumed["safe"].get("agents_sha256") is None
+    assert not (resumed_dir / "agents.json").exists()
     # A fresh launch digests the maintained profile; a resume digests its stored settings bytes.
     assert resumed["profile"] == first["profile"]
     assert resumed["safe"]["profile_sha256"] == hashlib.sha256(

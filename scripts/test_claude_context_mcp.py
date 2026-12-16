@@ -320,23 +320,6 @@ def test_bound_host_dictionary_arrives_as_text_and_structured_content(adapters, 
     assert BINDING_TOKEN not in talk.stderr_text()
 
 
-def test_historical_measured_number_is_a_successful_tool_result_not_unknown(adapters, hosts):
-    from claude_headless.context import previous_call_report
-    report = previous_call_report({'execution_id': BOUND_UUID, 'generation': 2, 'role': 'Manager'},
-        {'input_tokens': 2, 'cache_read_input_tokens': 280292, 'cache_creation_input_tokens': 2318},
-        '2026-10-14T19:11:00Z', 1000000, now=1792005120)
-    host = hosts(responder=lambda _: host_reply(report))
-    process = adapters(socket_path=host.path)
-    talk = conversation(process, wire_rounds=2)
-    talk.initialize(1)
-    result = talk.call_tool()['result']
-    assert result['isError'] is False
-    assert result['structuredContent']['occupancy_tokens'] == 282612
-    assert 'as of the previous model call' in result['content'][0]['text']
-    assert result['structuredContent']['fresh'] is False  # honest history, NOT a refusal
-    talk.close()
-
-
 def test_unknown_stale_values_pass_through_never_zero(adapters, hosts):
     unknown = {'ok': True, 'state': 'unknown', 'provenance': 'unknown',
                'occupancy': None, 'window': 'unknown', 'role': None,

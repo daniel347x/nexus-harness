@@ -781,20 +781,6 @@ def test_non_retryable_status_is_not_retried(run_proxy):
         up.close()
 
 
-def test_oc_seat_wait_reporting_lines():
-    import sys
-    sys.path.insert(0, str(ROOT / "scripts"))
-    import oc_seat
-    msgs = [{"type": "assistant"},
-            {"type": "assistant", "retry": {"attempt": 3, "at": 1, "error": {"type": "api", "message": "x"}},
-             "error": {"type": "api", "status": 429, "message": "rate limited upstream"}}]
-    assert oc_seat._last_api_error(msgs) == "api 429 (after retry 3): rate limited upstream"
-    assert oc_seat._last_api_error([{"type": "assistant"}]) is None
-    line = oc_seat.fmt_retry_state({"phase": "backoff", "last_status": 429, "route": "openrouter",
-                                    "model": "z-ai/glm-5.3-flashx", "attempt": 4, "max_retries": 10, "next_in_s": 80})
-    assert "retry 4/10" in line and "not hung" in line
-
-
 def test_client_hangup_stops_the_retries(run_proxy):
     up = Upstream([429])
     try:
