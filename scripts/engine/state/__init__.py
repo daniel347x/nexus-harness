@@ -272,7 +272,7 @@ def check_tx_modules(
 #   id=engine.state@seal_write_modules,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Single-registry multi-module selector for Store.write(...) across bound X6/X7 fillers (CH-W): returns 'state' or canonical sorted tuple in ALLOWED_MODULE_COMPOSITIONS; paired with stop/start/seat/close/resume/reopen/drain/failed_start_write_modules and check_tx_modules.,
+#   comment=Single-registry multi-module selector for Store.write(...) across bound X6/X7 fillers (CH-W): returns 'state' or canonical sorted tuple in ALLOWED_MODULE_COMPOSITIONS; paired with stop/start/seat/close(X6,X19)/resume/reopen/drain/failed_start/pre_effect(X1,X12)/claim(X3)_write_modules and check_tx_modules.,
 # ]
 def seal_write_modules() -> str | tuple[str, ...]:
     """Return 'state' or the canonical sorted Store.write tuple needed by bound X6/X7 fillers."""
@@ -299,8 +299,8 @@ def seat_write_modules() -> str | tuple[str, ...]:
 
 
 def close_write_modules() -> str | tuple[str, ...]:
-    """Return 'state' or the canonical sorted Store.write tuple needed by bound X6 fillers."""
-    return _write_modules_for(("X6",))
+    """Return 'state' or the canonical sorted Store.write tuple needed by bound X6/X19 fillers."""
+    return _write_modules_for(("X6", "X19"))
 
 
 def resume_write_modules() -> str | tuple[str, ...]:
@@ -323,6 +323,16 @@ def failed_start_write_modules() -> str | tuple[str, ...]:
     return _write_modules_for(("X6", "X12"))
 
 
+def pre_effect_write_modules() -> str | tuple[str, ...]:
+    """Return 'state' or the canonical sorted Store.write tuple needed by bound X1/X12 fillers."""
+    return _write_modules_for(("X1", "X12"))
+
+
+def claim_write_modules() -> str | tuple[str, ...]:
+    """Return 'state' or the canonical sorted Store.write tuple needed by bound X3 fillers."""
+    return _write_modules_for(("X3",))
+
+
 __all__ = [
     "BoundFillerContext",
     "CoreExtensions",
@@ -331,9 +341,11 @@ __all__ = [
     "VALID_EXTENSION_INTERFACES",
     "VALID_FILLER_STORE_MODULES",
     "check_tx_modules",
+    "claim_write_modules",
     "close_write_modules",
     "drain_write_modules",
     "failed_start_write_modules",
+    "pre_effect_write_modules",
     "reopen_write_modules",
     "require_executable_filler",
     "resume_write_modules",

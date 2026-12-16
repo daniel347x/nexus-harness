@@ -283,6 +283,31 @@ kind = "job"
 unit = "wsl-backup-weekly.service"
 acts = ["own_failure", "notice", "backup_deadline"]
 
+# Unit 9 system job actors (16-s16-X4XSGN.md:301-311; K1 central residual)
+[[non_session_actors]]
+id = "job:oc-census"
+kind = "job"
+unit = "oc-census.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-export"
+kind = "job"
+unit = "oc-export.service"
+acts = ["own_failure", "notice"]
+
+[[non_session_actors]]
+id = "job:oc-vitals"
+kind = "job"
+unit = "oc-vitals.service"
+acts = ["own_failure"]
+
+[[non_session_actors]]
+id = "job:oc-wfsize"
+kind = "job"
+unit = "oc-wfsize.service"
+acts = ["own_failure", "notice"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
@@ -341,7 +366,8 @@ owner_unit = "unit9"
 manager = "system"
 class = "timer_job"
 timer = "usage-db-sample.timer"
-halt_class = "pause"
+# U6-P15 satisfied: Unit 6 A3 (51ce10863) deleted oc_usage_wake.py, codex_login, and read-time renewals (15-s15:161).
+halt_class = "run"
 
 [[units]]
 unit = "usage-db-backup.service"
@@ -509,6 +535,95 @@ owner_unit = "unit8"
 manager = "system"
 class = "timer_job"
 timer = "wsl-backup-weekly.timer"
+halt_class = "pause"
+
+# Final X-12 C7 timer_job units (15-s15-FFE6L8.md:160, 16-s16-X4XSGN.md:301-311; K1 central residual)
+[[units]]
+unit = "usage-db-build.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "usage-db-build.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-allocator-loop.service"
+owner_unit = "unit6"
+manager = "system"
+class = "timer_job"
+timer = "oc-allocator-loop.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-archive-daily.service"
+owner_unit = "unit7"
+manager = "system"
+class = "timer_job"
+timer = "oc-archive-daily.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-census.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-census.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-export.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-export.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-history-capture.service"
+owner_unit = "unit7"
+manager = "system"
+class = "timer_job"
+timer = "oc-history-capture.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-history-sweep.service"
+owner_unit = "unit7"
+manager = "system"
+class = "timer_job"
+timer = "oc-history-sweep.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-mem-claims.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-mem-claims.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-mem-ingest.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-mem-ingest.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-vitals.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-vitals.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-wfsize.service"
+owner_unit = "unit9"
+manager = "system"
+class = "timer_job"
+timer = "oc-wfsize.timer"
 halt_class = "pause"
 
 [[fields]]
@@ -3972,3 +4087,1058 @@ table = "proxy_exchanges"
 column = "ended_at"
 owner_script = "engine.proxy.store.ProxyStore"
 moment = "fixed-width UTC ISO-8601 timestamp recorded on 'completed' or 'failed' CAS, NULL while 'forwarded'"
+
+# --- Unit 6 engine.alloc.* (11 kept step-4 tables, 117 cols; A5/C0 hand-off) ---
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "program"
+plane = "managed"
+table = "alloc_program_policy"
+column = "program"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "canonical [ap:XXXXXX] program handle written at directive commit inside Store.write(('alloc', 'state'))"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "state"
+plane = "managed"
+table = "alloc_program_policy"
+column = "state"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "effective policy state ('active', 'paused', 'stopped', or 'halted') mapped from the committed directive verb"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "closed_families"
+plane = "managed"
+table = "alloc_program_policy"
+column = "closed_families"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "JSON array of closed model families written when the directive sets has_closed_families, else carried forward (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "role_seats"
+plane = "managed"
+table = "alloc_program_policy"
+column = "role_seats"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "JSON object mapping normalized role keys to rank-0 agents when the directive sets has_seats, else carried forward (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "line_summary"
+plane = "managed"
+table = "alloc_program_policy"
+column = "line_summary"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "line summary text written when the directive sets has_line_summary, else carried forward (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "lines_cap"
+plane = "managed"
+table = "alloc_program_policy"
+column = "lines_cap"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "non-negative integer lines cap written when the directive sets has_lines, else carried forward (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "updated_by"
+plane = "managed"
+table = "alloc_program_policy"
+column = "updated_by"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "I-3 attested role:allocator or role:primary session id recorded at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "updated_at"
+plane = "managed"
+table = "alloc_program_policy"
+column = "updated_at"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "Unix epoch seconds timestamp recorded at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_program_policy"
+field = "version"
+plane = "managed"
+table = "alloc_program_policy"
+column = "version"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "monotonic integer revision (>= 1) matching the committed directive_version"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "queue_key"
+plane = "managed"
+table = "alloc_queue"
+column = "queue_key"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry"
+moment = "primary queue key (canonical [ap:XXXXXX] handle or pre-birth key) set on queue row creation inside Store.write('alloc')"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "program"
+plane = "managed"
+table = "alloc_queue"
+column = "program"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "unique canonical [ap:XXXXXX] program handle recorded on queue create or CAS update (nullable before birth)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "words"
+plane = "managed"
+table = "alloc_queue"
+column = "words"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "short description of the queued program or work recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "note"
+plane = "managed"
+table = "alloc_queue"
+column = "note"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "allocator/operator note text recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "class"
+plane = "managed"
+table = "alloc_queue"
+column = "class"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "queue priority class ('critical', 'important', or 'background') recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "care"
+plane = "managed"
+table = "alloc_queue"
+column = "care"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "normalized non-empty lowercase care-tier label recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "state"
+plane = "managed"
+table = "alloc_queue"
+column = "state"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "queue lifecycle state ('active', 'queued', 'paused', 'halted', or 'removed') recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "unlined"
+plane = "managed"
+table = "alloc_queue"
+column = "unlined"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "binary flag (0 or 1) marking whether the entry runs outside line-cap budgeting, recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "lines_min"
+plane = "managed"
+table = "alloc_queue"
+column = "lines_min"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional non-negative minimum line floor recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "lines_max"
+plane = "managed"
+table = "alloc_queue"
+column = "lines_max"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional non-negative maximum line ceiling recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "lines_fixed"
+plane = "managed"
+table = "alloc_queue"
+column = "lines_fixed"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional non-negative fixed line count gating non-primary directive line changes under R15(c), recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "demand_lines"
+plane = "managed"
+table = "alloc_queue"
+column = "demand_lines"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional non-negative requested line demand recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "share"
+plane = "managed"
+table = "alloc_queue"
+column = "share"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional relative capacity share in (0.0, 1.0] recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "audit_level"
+plane = "managed"
+table = "alloc_queue"
+column = "audit_level"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional audit thoroughness ('thorough', 'standard', or 'light') recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "audit_final"
+plane = "managed"
+table = "alloc_queue"
+column = "audit_final"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "binary flag (0 or 1) marking whether final audit is required, recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "cap_pool"
+plane = "managed"
+table = "alloc_queue"
+column = "cap_pool"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional provider pool identifier paired with cap_kind and cap_value, recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "cap_kind"
+plane = "managed"
+table = "alloc_queue"
+column = "cap_kind"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional cap mode ('fraction_of_limit' or 'absolute') paired with cap_value and cap_pool, recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "cap_value"
+plane = "managed"
+table = "alloc_queue"
+column = "cap_value"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional non-negative numeric cap magnitude paired with cap_kind and cap_pool, recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "cap_unit"
+plane = "managed"
+table = "alloc_queue"
+column = "cap_unit"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "optional cap unit ('fraction', 'percent', 'usd', 'tokens', 'hours', or 'points') recorded on queue create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "start_cmd_json"
+plane = "managed"
+table = "alloc_queue"
+column = "start_cmd_json"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "JSON array of start command tokens recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "sort_order"
+plane = "managed"
+table = "alloc_queue"
+column = "sort_order"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "integer ordering rank recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "version"
+plane = "managed"
+table = "alloc_queue"
+column = "version"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "monotonic integer CAS version (>= 1) initialized at 1 on create and incremented on each update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "updated_at"
+plane = "managed"
+table = "alloc_queue"
+column = "updated_at"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "Unix epoch seconds timestamp stamped on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_queue"
+field = "updated_by"
+plane = "managed"
+table = "alloc_queue"
+column = "updated_by"
+owner_script = "engine.alloc.store.Allocator.create_queue_entry; engine.alloc.store.Allocator.set_queue_entry"
+moment = "I-3 attested session id recorded on queue create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "hold_id"
+plane = "managed"
+table = "alloc_holds"
+column = "hold_id"
+owner_script = "engine.alloc.store.Allocator.create_hold"
+moment = "primary hold identifier set on hold creation inside Store.write('alloc')"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "queue_key"
+plane = "managed"
+table = "alloc_holds"
+column = "queue_key"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold"
+moment = "referenced alloc_queue.queue_key set on hold creation or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "program"
+plane = "managed"
+table = "alloc_holds"
+column = "program"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold"
+moment = "optional canonical [ap:XXXXXX] program handle stamped from explicit input or linked queue row on create or CAS update (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "state"
+plane = "managed"
+table = "alloc_holds"
+column = "state"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold; engine.alloc.store.Allocator.lift_hold; engine.alloc.store.Allocator.reconcile_step; engine.alloc.store.Allocator.on_program_sealed; engine.alloc.store.Allocator.release_on_resume"
+moment = "hold lifecycle state ('active', 'released', or 'lifted') updated at create, edit, manual lift, time reconcile, seal release, or resume release"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "owner_seat"
+plane = "managed"
+table = "alloc_holds"
+column = "owner_seat"
+owner_script = "engine.alloc.store.Allocator.create_hold"
+moment = "immutable I-3 attested holding seat ('role:primary', 'role:allocator', or 'program:[ap:XXXXXX]') stamped once at hold creation"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "created_by"
+plane = "managed"
+table = "alloc_holds"
+column = "created_by"
+owner_script = "engine.alloc.store.Allocator.create_hold"
+moment = "immutable I-3 attested creator session id stamped once at hold creation"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "held_at"
+plane = "managed"
+table = "alloc_holds"
+column = "held_at"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold"
+moment = "Unix epoch seconds timestamp when the hold began, recorded on hold create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "release_kind"
+plane = "managed"
+table = "alloc_holds"
+column = "release_kind"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold"
+moment = "hold release trigger ('resume', 'manual', 'sealed', or 'at') recorded on hold create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "release_at"
+plane = "managed"
+table = "alloc_holds"
+column = "release_at"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold"
+moment = "Unix epoch seconds release time required when release_kind='at' and NULL otherwise, recorded on hold create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "reason_text"
+plane = "managed"
+table = "alloc_holds"
+column = "reason_text"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold; engine.alloc.store.Allocator.lift_hold"
+moment = "human reason text recorded on hold create, CAS update, or manual lift"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "released_at"
+plane = "managed"
+table = "alloc_holds"
+column = "released_at"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold; engine.alloc.store.Allocator.lift_hold; engine.alloc.store.Allocator.reconcile_step; engine.alloc.store.Allocator.on_program_sealed; engine.alloc.store.Allocator.release_on_resume"
+moment = "Unix epoch seconds timestamp recorded when the hold transitions to 'released' or 'lifted' (nullable while active)"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "released_by"
+plane = "managed"
+table = "alloc_holds"
+column = "released_by"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold; engine.alloc.store.Allocator.lift_hold; engine.alloc.store.Allocator.reconcile_step; engine.alloc.store.Allocator.on_program_sealed; engine.alloc.store.Allocator.release_on_resume"
+moment = "attested actor id (session id or job:oc-allocator-loop) recorded when the hold is released or lifted (nullable while active)"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "version"
+plane = "managed"
+table = "alloc_holds"
+column = "version"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold; engine.alloc.store.Allocator.lift_hold; engine.alloc.store.Allocator.reconcile_step; engine.alloc.store.Allocator.on_program_sealed; engine.alloc.store.Allocator.release_on_resume"
+moment = "monotonic integer CAS version (>= 1) initialized at 1 on create and incremented on every hold transition"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "updated_at"
+plane = "managed"
+table = "alloc_holds"
+column = "updated_at"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold; engine.alloc.store.Allocator.lift_hold; engine.alloc.store.Allocator.reconcile_step; engine.alloc.store.Allocator.on_program_sealed; engine.alloc.store.Allocator.release_on_resume"
+moment = "Unix epoch seconds timestamp stamped on every hold create, edit, lift, or release"
+
+[[fields]]
+block = "engine.alloc.alloc_holds"
+field = "updated_by"
+plane = "managed"
+table = "alloc_holds"
+column = "updated_by"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold; engine.alloc.store.Allocator.lift_hold; engine.alloc.store.Allocator.reconcile_step; engine.alloc.store.Allocator.on_program_sealed; engine.alloc.store.Allocator.release_on_resume"
+moment = "attested actor id (session id or job:oc-allocator-loop) stamped on every hold create, edit, lift, or release"
+
+[[fields]]
+block = "engine.alloc.alloc_hold_blockers"
+field = "hold_id"
+plane = "managed"
+table = "alloc_hold_blockers"
+column = "hold_id"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold"
+moment = "parent alloc_holds.hold_id written when a release_kind='sealed' hold creates or replaces its blocker set"
+
+[[fields]]
+block = "engine.alloc.alloc_hold_blockers"
+field = "blocker_program"
+plane = "managed"
+table = "alloc_hold_blockers"
+column = "blocker_program"
+owner_script = "engine.alloc.store.Allocator.create_hold; engine.alloc.store.Allocator.set_hold"
+moment = "canonical [ap:XXXXXX] blocking program handle written when a release_kind='sealed' hold creates or replaces its blocker set"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "spike_id"
+plane = "managed"
+table = "alloc_spikes"
+column = "spike_id"
+owner_script = "engine.alloc.store.Allocator.create_spike"
+moment = "primary spike identifier set on spike creation inside Store.write('alloc')"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "label"
+plane = "managed"
+table = "alloc_spikes"
+column = "label"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike"
+moment = "human spike label recorded on spike create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "starts_at"
+plane = "managed"
+table = "alloc_spikes"
+column = "starts_at"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike"
+moment = "Unix epoch seconds window start time recorded on spike create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "release_by"
+plane = "managed"
+table = "alloc_spikes"
+column = "release_by"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike"
+moment = "Unix epoch seconds expiry boundary (> starts_at) recorded on spike create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "pace"
+plane = "managed"
+table = "alloc_spikes"
+column = "pace"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike"
+moment = "capacity pace fraction in (0.0, 1.0] recorded on spike create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "state"
+plane = "managed"
+table = "alloc_spikes"
+column = "state"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike; engine.alloc.store.Allocator.reconcile_step"
+moment = "spike lifecycle state ('pending', 'late', or 'expired') written at create, CAS update, or reconcile_step clock transition"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "cancelled_at"
+plane = "managed"
+table = "alloc_spikes"
+column = "cancelled_at"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike"
+moment = "optional Unix epoch seconds timestamp recorded when a spike is cancelled (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "cancelled_by"
+plane = "managed"
+table = "alloc_spikes"
+column = "cancelled_by"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike"
+moment = "optional I-3 attested session id stamped when cancelled_at is set on a spike (nullable)"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "note"
+plane = "managed"
+table = "alloc_spikes"
+column = "note"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike"
+moment = "operator/allocator note text recorded on spike create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "version"
+plane = "managed"
+table = "alloc_spikes"
+column = "version"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike; engine.alloc.store.Allocator.reconcile_step"
+moment = "monotonic integer CAS version (>= 1) initialized at 1 on create and incremented on edit or reconcile_step"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "updated_at"
+plane = "managed"
+table = "alloc_spikes"
+column = "updated_at"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike; engine.alloc.store.Allocator.reconcile_step"
+moment = "Unix epoch seconds timestamp stamped on spike create, CAS update, or reconcile_step"
+
+[[fields]]
+block = "engine.alloc.alloc_spikes"
+field = "updated_by"
+plane = "managed"
+table = "alloc_spikes"
+column = "updated_by"
+owner_script = "engine.alloc.store.Allocator.create_spike; engine.alloc.store.Allocator.set_spike; engine.alloc.store.Allocator.reconcile_step"
+moment = "attested actor id (session id or job:oc-allocator-loop) stamped on spike create, CAS update, or reconcile_step"
+
+[[fields]]
+block = "engine.alloc.alloc_spike_programs"
+field = "spike_id"
+plane = "managed"
+table = "alloc_spike_programs"
+column = "spike_id"
+owner_script = "engine.alloc.store.Allocator.create_spike"
+moment = "parent alloc_spikes.spike_id written with its program membership rows on spike creation"
+
+[[fields]]
+block = "engine.alloc.alloc_spike_programs"
+field = "program"
+plane = "managed"
+table = "alloc_spike_programs"
+column = "program"
+owner_script = "engine.alloc.store.Allocator.create_spike"
+moment = "canonical [ap:XXXXXX] program handle covered by the spike, written on spike creation"
+
+[[fields]]
+block = "engine.alloc.alloc_spike_families"
+field = "spike_id"
+plane = "managed"
+table = "alloc_spike_families"
+column = "spike_id"
+owner_script = "engine.alloc.store.Allocator.create_spike"
+moment = "parent alloc_spikes.spike_id written with its model-family membership rows on spike creation"
+
+[[fields]]
+block = "engine.alloc.alloc_spike_families"
+field = "family"
+plane = "managed"
+table = "alloc_spike_families"
+column = "family"
+owner_script = "engine.alloc.store.Allocator.create_spike"
+moment = "non-empty model family name covered by the spike, written on spike creation"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "ladder_id"
+plane = "managed"
+table = "alloc_ladders"
+column = "ladder_id"
+owner_script = "engine.alloc.store.Allocator.create_ladder"
+moment = "primary ladder identifier set on ladder creation inside Store.write('alloc')"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "scope_kind"
+plane = "managed"
+table = "alloc_ladders"
+column = "scope_kind"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder"
+moment = "ladder scope kind ('global', 'crunch_overlay', or 'program') recorded on ladder create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "scope_key"
+plane = "managed"
+table = "alloc_ladders"
+column = "scope_key"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder"
+moment = "scope identifier (canonical [ap:XXXXXX] handle for scope_kind='program' or global/overlay key) recorded on ladder create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "ladder_name"
+plane = "managed"
+table = "alloc_ladders"
+column = "ladder_name"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder"
+moment = "non-empty ladder name unique within (scope_kind, scope_key), recorded on ladder create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "roles_json"
+plane = "managed"
+table = "alloc_ladders"
+column = "roles_json"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder"
+moment = "JSON array of role names covered by the ladder (enforcing R14 program-role uniqueness), recorded on ladder create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "enabled"
+plane = "managed"
+table = "alloc_ladders"
+column = "enabled"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder"
+moment = "binary flag (0 or 1) marking whether the ladder is active for seat selection, recorded on ladder create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "pinned"
+plane = "managed"
+table = "alloc_ladders"
+column = "pinned"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder"
+moment = "binary flag (0 or 1) marking whether the ladder is pinned, recorded on ladder create or CAS update"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "version"
+plane = "managed"
+table = "alloc_ladders"
+column = "version"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "monotonic integer CAS version (>= 1) initialized at 1 on create and incremented on ladder header or rung replacement"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "updated_at"
+plane = "managed"
+table = "alloc_ladders"
+column = "updated_at"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "Unix epoch seconds timestamp stamped on ladder create, header update, or rung replacement"
+
+[[fields]]
+block = "engine.alloc.alloc_ladders"
+field = "updated_by"
+plane = "managed"
+table = "alloc_ladders"
+column = "updated_by"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "I-3 attested session id stamped on ladder create, header update, or rung replacement"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "ladder_id"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "ladder_id"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "parent alloc_ladders.ladder_id written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "tier"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "tier"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "rung preference tier ('preferred', 'acceptable', or 'last_resort') written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "ordinal"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "ordinal"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "non-negative zero-based rung order within (ladder_id, tier), written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "agent"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "agent"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "non-empty agent name for the rung, written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "model"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "model"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "explicit catalog model identifier for the rung (empty string if unset), written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "effort"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "effort"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "reasoning effort level for the rung (empty string if unset), written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "account"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "account"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "optional account binding for the rung (empty string if unset), written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "route_pool"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "route_pool"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "provider route pool key for the rung (empty string if unset), written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_ladder_rungs"
+field = "banned"
+plane = "managed"
+table = "alloc_ladder_rungs"
+column = "banned"
+owner_script = "engine.alloc.store.Allocator.create_ladder; engine.alloc.store.Allocator.set_ladder_rungs"
+moment = "binary flag (0 or 1) marking whether the rung is banned from selection, written when ladder rungs are created or replaced"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "directive_id"
+plane = "managed"
+table = "alloc_directives"
+column = "directive_id"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "primary directive key ('directive:<program>:<version>') assigned at directive commit inside Store.write(('alloc', 'state'))"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "directive_version"
+plane = "managed"
+table = "alloc_directives"
+column = "directive_version"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "strict CAS monotonic per-program directive revision (>= 1) assigned at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "program"
+plane = "managed"
+table = "alloc_directives"
+column = "program"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "canonical [ap:XXXXXX] target program handle recorded at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "verb"
+plane = "managed"
+table = "alloc_directives"
+column = "verb"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "directive action verb ('run', 'pause', 'halt', or 'stop') recorded at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "disposition"
+plane = "managed"
+table = "alloc_directives"
+column = "disposition"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "'effective' on insert, updated to 'superseded' in the same transaction when a newer directive revision commits"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "supersedes_directive_id"
+plane = "managed"
+table = "alloc_directives"
+column = "supersedes_directive_id"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "prior effective directive_id replaced by this revision at commit, NULL for revision 1"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "message_id"
+plane = "managed"
+table = "alloc_directives"
+column = "message_id"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "stringified core messages.id of the steer inserted in the same ('alloc', 'state') transaction"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "has_lines"
+plane = "managed"
+table = "alloc_directives"
+column = "has_lines"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) indicating whether this directive explicitly sets lines, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "lines"
+plane = "managed"
+table = "alloc_directives"
+column = "lines"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "non-negative integer line cap when has_lines=1 and NULL when has_lines=0, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "lines_held_by_dan"
+plane = "managed"
+table = "alloc_directives"
+column = "lines_held_by_dan"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) recording whether Dan holds line-count authority on this directive, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "has_audit_level"
+plane = "managed"
+table = "alloc_directives"
+column = "has_audit_level"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) indicating whether this directive explicitly sets audit_level, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "audit_level"
+plane = "managed"
+table = "alloc_directives"
+column = "audit_level"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "audit thoroughness ('thorough', 'standard', or 'light') when has_audit_level=1 and NULL when has_audit_level=0, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "has_seats"
+plane = "managed"
+table = "alloc_directives"
+column = "has_seats"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) indicating whether this directive specifies role seat assignments, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "has_closed_families"
+plane = "managed"
+table = "alloc_directives"
+column = "has_closed_families"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) indicating whether this directive explicitly sets closed_families_json, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "closed_families_json"
+plane = "managed"
+table = "alloc_directives"
+column = "closed_families_json"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "JSON array of closed model families when has_closed_families=1 and NULL when has_closed_families=0, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "has_wait"
+plane = "managed"
+table = "alloc_directives"
+column = "has_wait"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) indicating whether this directive declares a wait window, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "wait_until"
+plane = "managed"
+table = "alloc_directives"
+column = "wait_until"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "optional Unix epoch seconds wait deadline allowed when has_wait=1 and NULL when has_wait=0, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "wait_reason"
+plane = "managed"
+table = "alloc_directives"
+column = "wait_reason"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "wait reason string (empty string when unset) recorded at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "wait_account"
+plane = "managed"
+table = "alloc_directives"
+column = "wait_account"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "account label associated with a wait (empty string when unset) recorded at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "why"
+plane = "managed"
+table = "alloc_directives"
+column = "why"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "human rationale text (empty string when unset) recorded at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "has_line_summary"
+plane = "managed"
+table = "alloc_directives"
+column = "has_line_summary"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) indicating whether this directive explicitly sets line_summary, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "line_summary"
+plane = "managed"
+table = "alloc_directives"
+column = "line_summary"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "line summary string when has_line_summary=1 and NULL when has_line_summary=0, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "has_message_body"
+plane = "managed"
+table = "alloc_directives"
+column = "has_message_body"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "binary flag (0 or 1) indicating whether an explicit custom steer body was supplied, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "message_body"
+plane = "managed"
+table = "alloc_directives"
+column = "message_body"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "explicit non-empty steer body text when has_message_body=1 and NULL when has_message_body=0, recorded at commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "created_at"
+plane = "managed"
+table = "alloc_directives"
+column = "created_at"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "Unix epoch seconds timestamp stamped when the directive row is inserted"
+
+[[fields]]
+block = "engine.alloc.alloc_directives"
+field = "created_by"
+plane = "managed"
+table = "alloc_directives"
+column = "created_by"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "I-3 attested role:allocator or role:primary session id stamped when the directive row is inserted"
+
+[[fields]]
+block = "engine.alloc.alloc_directive_seats"
+field = "directive_id"
+plane = "managed"
+table = "alloc_directive_seats"
+column = "directive_id"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "parent alloc_directives.directive_id written with each seat assignment row at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directive_seats"
+field = "role_or_ladder"
+plane = "managed"
+table = "alloc_directive_seats"
+column = "role_or_ladder"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "non-empty role or ladder key for the seat assignment row, written at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directive_seats"
+field = "rank_order"
+plane = "managed"
+table = "alloc_directive_seats"
+column = "rank_order"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "non-negative preference rank order within (directive_id, role_or_ladder), written at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directive_seats"
+field = "agent"
+plane = "managed"
+table = "alloc_directive_seats"
+column = "agent"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "non-empty assigned agent name written at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directive_seats"
+field = "account"
+plane = "managed"
+table = "alloc_directive_seats"
+column = "account"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "optional assigned account label (empty string when unset) written at directive commit"
+
+[[fields]]
+block = "engine.alloc.alloc_directive_seats"
+field = "slot_count"
+plane = "managed"
+table = "alloc_directive_seats"
+column = "slot_count"
+owner_script = "engine.alloc.store.Allocator.commit_directive_and_notify"
+moment = "positive integer seat slot count (>= 1) written at directive commit"
