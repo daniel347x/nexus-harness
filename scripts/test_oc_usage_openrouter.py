@@ -27,7 +27,7 @@ KEY_BODY = {
 CREDITS_BODY = {"data": {"total_credits": 200.0, "total_usage": 160.0}}
 
 
-def _cred_get(route, timeout):
+def _cred_get(route):
     if route == "/api/integration":
         return [{"id": "openrouter", "connections": [
             {"id": "cred_or_1", "type": "credential", "label": "OpenRouter", "method": "key"},

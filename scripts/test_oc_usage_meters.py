@@ -68,7 +68,7 @@ L157_FORBIDDEN_RE = re.compile(
 
 
 def _cred_get_for(integration_id: str, cred_id: str, key: str = "secret-key"):
-    def get(route, timeout):
+    def get(route):
         if route == "/api/integration":
             return [{"id": integration_id, "connections": [
                 {"id": cred_id, "type": "credential", "label": "Primary", "method": "api"},
@@ -355,7 +355,7 @@ def test_one_turn_birth_has_no_close_on_done(tmp_path):
         dispatched.append(kwargs)
         return {"session": "ses_r19_1", "message_id": 99, "key": kwargs["m1_key"], "deduped": False}
 
-    def cred_get(route, timeout):
+    def cred_get(route):
         if route == "/api/integration":
             return [{"id": "xai", "connections": [{"id": "cred_xai_1", "type": "credential", "label": "Sub", "method": "oauth"}]}]
         return [{"id": "cred_xai_1", "integrationID": "xai", "value": {"type": "oauth", "access": "tok-xai", "expires": int((NOW + 3600) * 1000)}}]

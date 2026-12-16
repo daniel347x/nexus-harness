@@ -28,7 +28,7 @@ LEGACY_BODY = {
 }
 
 
-def _cred_get(route, timeout):
+def _cred_get(route):
     if route == "/api/integration":
         return [{"id": "ollama-cloud", "connections": [
             {"id": "cred_ol_1", "type": "credential", "label": "Ollama Max", "method": "key"},

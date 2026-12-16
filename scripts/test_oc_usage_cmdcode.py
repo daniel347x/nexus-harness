@@ -22,7 +22,7 @@ SUMMARY_BODY = {"totalMonthlyCredits": 250, "periodStart": "2026-12-01T00:00:00Z
 SUBSCRIPTION_BODY = {"data": {"currentPeriodEnd": "2027-01-01T00:00:00Z"}}
 
 
-def _cred_get(route, timeout):
+def _cred_get(route):
     if route == "/api/integration":
         return [{"id": "commandcode", "connections": [
             {"id": "cred_cc_1", "type": "credential", "label": "Command Code", "method": "key"},
