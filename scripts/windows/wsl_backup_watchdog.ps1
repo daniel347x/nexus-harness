@@ -93,6 +93,14 @@ function Get-LastGoodDisplay($statusDoc, [string]$key, $ring) {
         }
     }
     if ($key -eq 'verify' -and $null -ne $statusDoc.PSObject.Properties['verify'] -and $null -ne $statusDoc.verify) {
+        if ($null -ne $statusDoc.verify.PSObject.Properties['last_ok'] -and $null -ne $statusDoc.verify.last_ok) {
+            foreach ($cand in @('last_good_at', 'finished_at')) {
+                $p = $statusDoc.verify.last_ok.PSObject.Properties[$cand]
+                if ($null -ne $p -and $null -ne $p.Value -and "$($p.Value)".Trim() -ne '') {
+                    return [string]$p.Value
+                }
+            }
+        }
         foreach ($cand in @('last_good_at', 'finished_at')) {
             $p = $statusDoc.verify.PSObject.Properties[$cand]
             if ($null -ne $p -and $null -ne $p.Value -and "$($p.Value)".Trim() -ne '') {
@@ -109,6 +117,18 @@ function Get-LastGoodDisplay($statusDoc, [string]$key, $ring) {
         }
     }
     if ($key.StartsWith('library-') -and $null -ne $statusDoc.PSObject.Properties['library'] -and $null -ne $statusDoc.library) {
+        if ($key.StartsWith('library-weekly-') -and $null -ne $statusDoc.library.PSObject.Properties['weekly'] -and $null -ne $statusDoc.library.weekly) {
+            $wLabel = $key.Substring('library-weekly-'.Length)
+            $wProp = $statusDoc.library.weekly.PSObject.Properties[$wLabel]
+            if ($null -ne $wProp -and $null -ne $wProp.Value) {
+                foreach ($cand in @('last_good_at', 'finished_at')) {
+                    $p = $wProp.Value.PSObject.Properties[$cand]
+                    if ($null -ne $p -and $null -ne $p.Value -and "$($p.Value)".Trim() -ne '') {
+                        return [string]$p.Value
+                    }
+                }
+            }
+        }
         $subKey = $key.Substring('library-'.Length)
         $subProp = $statusDoc.library.PSObject.Properties[$subKey]
         if ($null -ne $subProp -and $null -ne $subProp.Value) {

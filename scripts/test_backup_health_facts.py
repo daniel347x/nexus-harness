@@ -1427,3 +1427,113 @@ def test_no_suppress_of_oserror_guarderror_exception_in_backup():
                         f"{path.name}:{node.lineno}: suppress(FileNotFoundError) outside unlink/delete ({sorted(call_names)})"
                     )
     assert violations == [], violations
+
+
+def test_due_rings_emit_iso_renewed_at_and_due_at_and_readable_render_text(tmp_path):
+    """WO-18 (15-s15:125-126): _read_due_rings emits ISO renewed_at/due_at on every due entry; render_text and problems never emit 'since not recorded' or raw 'at:<epoch>' when timestamps exist."""
+    from backup import health
+    from engine.alloc import schema as alloc_schema
+    from engine.app import schema as app_schema
+    from engine.desk import schema as desk_schema
+    from engine.login import schema as login_schema
+    from engine.mark import schema as mark_schema
+    from engine.operations import ensure as operations_ensure
+    from engine.operations.store import issue_first_backup_deadline
+    from engine.purge import schema as purge_schema
+    from engine.room import Room
+    from engine.state import schema as state_schema
+    from engine.store import Store
+    from engine.supervision import schema as supervision_schema
+
+    cfg_path, _home, local_root, _lib_root, dec_dir = _make_group_c_config(tmp_path, with_library=False)
+    cat = load_catalog(cfg_path, decisions_dir=dec_dir)
+    init_vaults(cat)
+
+    t0 = datetime(2026, 12, 15, 10, 0, 0, tzinfo=timezone.utc)
+    t_passed = datetime(2026, 12, 15, 10, 46, 0, tzinfo=timezone.utc)
+    assert run_tier(cat, "15m", _ports(t0))[0] == 0
+
+    store = Store.memory()
+    try:
+        state_schema.ensure(store)
+        alloc_schema.ensure(store)
+        supervision_schema.ensure(store)
+        purge_schema.ensure(store)
+        mark_schema.ensure(store)
+        desk_schema.ensure(store)
+        login_schema.ensure(store)
+        app_schema.ensure(store)
+        operations_ensure(store)
+        with store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO sessions (
+                    id, engine, program, socket, parent, role,
+                    model, requested_model, requested_ladder, requested_rung,
+                    generation, pid, pid_start, boot_id, binding_sha256,
+                    spool, read_offset, seat, seat_number, holds_seat, seat_input,
+                    covered_seq, stop_kind, stopped_at,
+                    context_tokens, context_window, context_at,
+                    started_at, started_by_job, close_requested_at, close_requested_by,
+                    engine_session_id, program_kind, transcript_path, run_dir, cwd, effort, run_scope,
+                    drained_generation, close_on_done, label, excluded_families, prompt_source
+                ) VALUES (
+                    'mgr-primary-wo18', 'opencode', NULL, NULL, NULL, 'manager',
+                    'openai/gpt-6-sol', 'openai/gpt-6-sol', NULL, NULL,
+                    NULL, NULL, NULL, NULL, NULL,
+                    NULL, NULL, 'role:primary', 1, 1, NULL,
+                    0, NULL, NULL,
+                    1000, 200000, 100.0,
+                    100.0, NULL, NULL, NULL,
+                    NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+                    NULL, 0, NULL, NULL, NULL
+                )"""
+            )
+        issued_15m = issue_first_backup_deadline(
+            store, key="15m", due_s=2700, caller="mgr-primary-wo18", env={}, now=t0.timestamp()
+        )
+        issue_first_backup_deadline(
+            store, key="daily", due_s=93600, caller="mgr-primary-wo18", env={}, now=t0.timestamp()
+        )
+        # Mark 15m ring passed while daily stays waiting.
+        with store.write("state") as tx:
+            tx.execute(
+                "UPDATE messages SET state = 'passed', passed_at = ?, passed_to = 'mgr-primary-wo18', passed_seq = 1 WHERE id = ?",
+                (t_passed.timestamp(), issued_15m["message_id"]),
+            )
+        room = Room(store)
+        verdict = health.evaluate_health(
+            cat, local_root, _FakeSystemd(), t_passed, decisions_dir=dec_dir, room=room
+        )
+    finally:
+        store.close()
+
+    assert verdict.state == "red"
+    due_15m = verdict.due["15m"]
+    assert due_15m["state"] == "passed"
+    assert due_15m["renewed_at"] == "2026-12-15T10:00:00Z"
+    assert due_15m["due_at"] == "2026-12-15T10:45:00Z"
+    assert due_15m["passed_at"] == "2026-12-15T10:46:00Z"
+
+    due_daily = verdict.due["daily"]
+    assert due_daily["state"] == "waiting"
+    assert due_daily["renewed_at"] == "2026-12-15T10:00:00Z"
+    assert due_daily["due_at"] == "2026-12-16T12:00:00Z"
+    assert due_daily["passed_at"] is None
+
+    # Problems and render_text use readable ISO dates — never "since not recorded" or raw "at:<epoch>".
+    assert any(
+        "no renewal of the 15m backup deadline recorded since 2026-12-15T10:00:00Z; it fell due at 2026-12-15T10:45:00Z"
+        in p
+        for p in verdict.problems
+    )
+    rendered = health.render_text(verdict)
+    assert "since not recorded" not in rendered
+    assert "at:1" not in rendered
+    assert "15m=passed (renewed=2026-12-15T10:00:00Z, due=2026-12-15T10:45:00Z, passed=2026-12-15T10:46:00Z, last_good=2026-12-15T10:00:00Z)" in rendered
+    assert "daily=waiting (renewed=2026-12-15T10:00:00Z, due=2026-12-16T12:00:00Z)" in rendered
+
+    # Unparseable/absent wake or created_at gracefully yield None rather than throwing or fabricating timestamps.
+    assert health._wake_due_to_iso(None) is None
+    assert health._wake_due_to_iso("now") is None
+    assert health._wake_due_to_iso("at:not-a-number") is None
+    assert health._epoch_to_iso(None) is None

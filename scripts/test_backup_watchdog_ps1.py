@@ -154,3 +154,65 @@ def test_six_backup_units_carry_u8_p14_literals_basis_and_stop_hook():
         assert urow["class"] == "timer_job"
         assert urow["timer"] == tmr_name
         assert urow["halt_class"] == "pause"
+
+
+def test_watchdog_due_toast_consumes_health_iso_renewed_at_and_due_at():
+    """WO-18: health._read_due_rings emits renewed_at/due_at matching wsl_backup_watchdog.ps1's field priority so overdue toasts never emit 'since not recorded' or raw 'at:<epoch>'."""
+    import sys
+    from datetime import datetime, timezone
+
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from backup import health
+
+    text = _watchdog_text()
+    # Verify watchdog checks renewed_at first for $t0 and due_at first for $dueAt, and handles library-weekly-* / verify.last_ok.
+    assert "@('renewed_at', 'since', 'sent_at')" in text
+    assert "@('due_at', 'wake')" in text
+    assert "library-weekly-" in text
+    assert "last_ok" in text
+
+    t0 = datetime(2026, 12, 15, 10, 0, 0, tzinfo=timezone.utc).timestamp()
+    due_epoch = t0 + 2700
+    passed_epoch = t0 + 2760
+
+    class _FakeRoom:
+        def backup_deadline(self, key: str) -> dict:
+            return {
+                "ok": True,
+                "data": {
+                    "key": key,
+                    "n": 3,
+                    "message_id": 77,
+                    "message": {
+                        "state": "passed",
+                        "created_at": t0,
+                        "wake": f"at:{due_epoch}",
+                        "passed_at": passed_epoch,
+                        "sender": "job:wsl-backup-15m",
+                        "body": "no renewal of the 15m backup deadline recorded since 2026-12-15T10:00:00Z",
+                    },
+                },
+            }
+
+    class _MinCat:
+        backup_due_s = {"15m": 2700}
+
+    problems: list[str] = []
+    due_out = health._read_due_rings(_MinCat(), problems, room=_FakeRoom())  # type: ignore[arg-type]
+    ring = due_out["15m"]
+    assert ring["renewed_at"] == "2026-12-15T10:00:00Z"
+    assert ring["due_at"] == "2026-12-15T10:45:00Z"
+    assert ring["passed_at"] == "2026-12-15T10:46:00Z"
+
+    # Simulate wsl_backup_watchdog.ps1's exact candidate resolution over the emitted JSON ring.
+    t0_val = next((str(ring[c]) for c in ("renewed_at", "since", "sent_at") if ring.get(c)), "not recorded")
+    due_val = next((str(ring[c]) for c in ("due_at", "wake") if ring.get(c)), "not recorded")
+    toast = f"no renewal of the 15m backup deadline recorded since {t0_val}; it fell due at {due_val} (last_good_at: 2026-12-15T10:00:00Z)"
+    assert toast == (
+        "no renewal of the 15m backup deadline recorded since 2026-12-15T10:00:00Z; "
+        "it fell due at 2026-12-15T10:45:00Z (last_good_at: 2026-12-15T10:00:00Z)"
+    )
+    assert "since not recorded" not in toast
+    assert "at:" not in toast
