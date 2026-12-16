@@ -1,4 +1,4 @@
-"""OpenRouter lifetime prepaid credit and per-key usage for ``oc.sh usage`` (contract [ap:LCTHYT] §3)."""
+"""OpenRouter lifetime prepaid credit and per-key usage, read directly at the act."""
 from __future__ import annotations
 
 import math
@@ -34,7 +34,7 @@ def _error_detail(error: BaseException) -> tuple[int | None, str]:
 
 
 def _read_endpoints(fetch: Callable[[str, dict], Any], headers: dict) -> dict:
-    """Read /key first; a /credits failure never hides its independent per-key facts."""
+    """Read /key (failing visibly) then /credits (recording explicit HTTP status or error type)."""
     key_body = fetch(KEY_URL, headers)
     try:
         credits_body = fetch(CREDITS_URL, headers)
@@ -45,7 +45,7 @@ def _read_endpoints(fetch: Callable[[str, dict], Any], headers: dict) -> dict:
 
 
 def _fetch_openrouter(fetch: Callable[[str, dict], Any], _url: str, headers: dict, _context: dict) -> dict:
-    """The registry's composite-fetch entry: /key first through the seam's own GET (injected or default)."""
+    """The registry's composite-fetch entry: /key and /credits directly at the act."""
     return _read_endpoints(fetch, headers)
 
 
@@ -60,7 +60,6 @@ def _key_name(data: dict) -> str:
     if isinstance(name, str) and name.strip():
         return name.strip()
     label = data.get("label")
-    # Current docs sometimes return a masked sk- label; never reproduce any part of a key.
     if isinstance(label, str) and label.strip() and not label.strip().startswith("sk-"):
         return label.strip()
     return "current"
@@ -111,18 +110,19 @@ def _warn_threshold(value: Any) -> float:
 
 
 def _apply_warning(reading: dict, warn_below_usd: Any) -> None:
-    """Apply the current setting even when the numeric balance came from a fresh cache."""
+    """Apply the low-balance display warning threshold to the live reading."""
     threshold = _warn_threshold(warn_below_usd)
     for balance in reading.get("balances") or []:
         if balance.get("kind") != "prepaid" or balance.get("scope") != "account":
             continue
         remaining = balance.get("remaining")
         balance["warn_below"] = threshold
-        balance["low"] = remaining < threshold if isinstance(remaining, (int, float)) and not isinstance(remaining, bool) else None
+        balance["low"] = (remaining < threshold
+                          if isinstance(remaining, (int, float)) and not isinstance(remaining, bool) else None)
 
 
 def parse_openrouter(body: Any) -> dict:
-    """Normalize lifetime credit arithmetic and the allowlisted current-key usage, never raw provider detail."""
+    """Normalize lifetime credit arithmetic and allowlisted current-key usage."""
     if not isinstance(body, dict) or "key" not in body:
         raise api.ProviderError("OpenRouter adapter returned no endpoint bundle")
     key = _key_row(_data(body.get("key"), "key"))
@@ -130,18 +130,24 @@ def parse_openrouter(body: Any) -> dict:
     credits_error = body.get("credits_error")
     notes = []
     if credits_error:
-        endpoint = "forbidden" if credits_error.get("status") == 403 else "failed"
-        if endpoint == "forbidden":
-            notes.append("lifetime balance is not readable with this key: /credits returned HTTP 403; per-key usage remains available")
+        if isinstance(credits_error, dict):
+            err_status = credits_error.get("status")
+            err_detail = credits_error.get("detail") or "read failed"
         else:
-            notes.append(f"lifetime balance is unavailable ({credits_error.get('detail') or 'read failed'}); per-key usage remains available")
+            err_status = None
+            err_detail = str(credits_error)
+        endpoint = "forbidden" if err_status == 403 else "failed"
+        if endpoint == "forbidden":
+            notes.append("lifetime balance is not known with this key: /credits returned HTTP 403; per-key usage remains available")
+        else:
+            notes.append(f"lifetime balance is not known ({err_detail}); per-key usage remains available")
     else:
         credits = _data(body.get("credits"), "credits")
         total = _number(credits.get("total_credits"))
         used = _number(credits.get("total_usage"))
         if total is None or used is None:
             raise api.ProviderError("OpenRouter credits endpoint returned no valid lifetime totals")
-        remaining = total - used  # settlement may legitimately make this negative
+        remaining = total - used
         balances.append({
             "id": "credits",
             "label": "prepaid credit",
@@ -180,19 +186,13 @@ def _money_threshold(value: float) -> str:
 
 
 def render_openrouter(reading: dict) -> list[str]:
-    """Render the lifetime allotment and independent key usage; never squeeze the balance into a window."""
-    from oc_usage import when
+    """Render live OpenRouter prepaid balance and per-key usage."""
     title = "🔋 OpenRouter prepaid credit" + api.account_suffix(reading)
-    if not reading.get("ok") and not reading.get("stale"):
-        lines = [f"{title}: unavailable: {reading.get('error')}"]
-        if reading.get("retry_at"):
-            lines.append(f"   provider retry after {when(reading['retry_at'])}")
-        return lines
-    if reading.get("stale"):
-        title += "  ⚠️ STALE — historical reading, NOT current quota"
+    if not reading.get("ok"):
+        return [f"{title}: {reading.get('status') or 'not_known'}: {reading.get('error')}"]
     lines = [title, *api.source_lines(reading)]
     account = reading.get("account") or {}
-    lines.append(f"   account: {account.get('label') or 'main'} — {account.get('binding') or 'binding unknown'}")
+    lines.append(f"   account: {api.account_label(account)} — {account.get('binding') or 'binding unknown'}")
     for balance in reading.get("balances") or []:
         currency = balance.get("currency") or "USD"
         if balance.get("kind") == "prepaid":
@@ -202,9 +202,6 @@ def render_openrouter(reading: dict) -> list[str]:
                 threshold = balance.get("warn_below")
                 line += f" · ⚠️ below {_money_threshold(DEFAULT_WARN_BELOW_USD if threshold is None else threshold)}"
             lines.append(line)
-            pace = api.balance_pace_line(balance)
-            if pace:
-                lines.append(f"      {pace}")
         elif balance.get("kind") == "key_limit":
             period = balance.get("period") or "lifetime"
             reset = "no reset" if period == "lifetime" else f"resets {period}"
@@ -224,10 +221,10 @@ def render_openrouter(reading: dict) -> list[str]:
 #   id=oc-usage-openrouter@openrouter_usage,
 #   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Read OpenRouter /key and /credits with an active or credential_id-selected OpenCode Bearer key; emit lifetime prepaid arithmetic, allowlisted per-key usage and optional key-limit balances, preserve key facts on credits 403/failure, and apply warn_below_usd (default 50) without exposing secrets.,
+#   comment=Direct stateless read of OpenRouter /key and /credits with an active or credential_id-selected OpenCode Bearer key; preserves _headers and _read_endpoints for start-act preflight, reports explicit credits errors beside per-key facts, and applies warn_below_usd with zero cache or backoff.,
 # ]
 def openrouter_usage(**kwargs: Any) -> dict:
-    """Read OpenRouter through the shared cache/backoff seam, with a configurable low-balance warning."""
+    """Read OpenRouter directly at the act, with a configurable low-balance display warning."""
     warn_below = kwargs.pop("warn_below_usd", DEFAULT_WARN_BELOW_USD)
     reading = api.read_provider("openrouter", **kwargs)
     _apply_warning(reading, warn_below)
@@ -242,6 +239,5 @@ api.register_provider({
     "parse": parse_openrouter,
     "render": render_openrouter,
     "source": "api/v1/key + api/v1/credits · OpenCode saved credential",
-    "cache": "openrouter-usage",
     "allow_empty": True,
 })

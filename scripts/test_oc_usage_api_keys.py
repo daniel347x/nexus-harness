@@ -127,7 +127,7 @@ def test_zai_first_use_reset_absence_is_unknown_not_zero_or_an_error():
     assert row["resets_at"] is None
     parsed = zai.parse_zai(body)
     assert parsed["provider_data"]["limit_rows"][0]["window_id"] == "5h"
-    assert parsed["notes"] == ["five-hour nextResetTime is absent before first use"]
+    assert parsed["notes"] == ["five-hour nextResetTime is absent before first consumption"]
 
 
 def test_kimi_direct_read_uses_credential_id_never_main_and_redacts_secrets(capsys):

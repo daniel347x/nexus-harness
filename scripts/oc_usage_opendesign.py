@@ -1,15 +1,12 @@
-"""Open Design's real Coding Plan windows and separate account wallet for ``oc.sh usage``.
+"""Open Design's Coding Plan windows and separate account wallet, read directly at the act.
 
-Read the saved Vela prod control login in memory, discover the current workspace,
-and use the app's Bearer-authenticated funding-check for DeepSeek V4.1 Flash.
-The Cloud API key does not authenticate billing. Only returned windows become
-meters; the monthly $600 estimate stays on the ledger when no monthly window is
-reported. Billing summary splits the separate subscription and recharge wallet.
-No login, credential renewal, model call or provider mutation happens here.
+Reads the saved Vela prod control login in memory, discovers the current workspace,
+and queries the funding-check for DeepSeek V4.1 Flash plus the account wallet summary.
+Control-key readings explicitly carry ``bound_to_opencode_key=False`` because OpenCode
+infers with its own saved Cloud API key, not the Vela control login.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import re
@@ -63,10 +60,12 @@ def _control_key(path: Path | None = None) -> str:
         key = profile.get("controlKey")
     except FileNotFoundError:
         raise api.AuthNeededError(f"Open Design control login file is missing; {SIGN_IN}") from None
-    except Exception:
-        raise api.AuthNeededError(f"Open Design control login file is unreadable; {SIGN_IN}") from None
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise api.AuthNeededError(
+            f"Open Design control login file is unreadable ({type(error).__name__}); {SIGN_IN}"
+        ) from None
     if not isinstance(key, str) or not key.strip():
-        state = "pending" if profile.get("pendingLogin") else "missing"
+        state = "pending" if isinstance(profile, dict) and profile.get("pendingLogin") else "missing"
         raise api.AuthNeededError(f"Open Design control login is {state}; {SIGN_IN}")
     return key
 
@@ -83,20 +82,24 @@ def _date(value: Any) -> float | None:
 
 
 def _credits(value: Any) -> int:
-    if not isinstance(value, str) or re.fullmatch(r"[0-9]+", value) is None:
-        raise api.ProviderError("Open Design returned invalid Coding Plan credits")
-    return int(value)
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]+", value) is not None:
+        return int(value)
+    raise api.ProviderError("Open Design returned invalid Coding Plan credits")
 
 
 def _money(value: Any) -> float | None:
-    if not isinstance(value, str) or re.fullmatch(r"-?\d+(?:\.\d+)?", value) is None:
-        return None
-    number = float(value)
-    return number if math.isfinite(number) else None
+    if type(value) in (int, float) and math.isfinite(value):
+        return float(value)
+    if isinstance(value, str) and re.fullmatch(r"-?\d+(?:\.\d+)?", value) is not None:
+        number = float(value)
+        return number if math.isfinite(number) else None
+    return None
 
 
 def _fetch_billing(fetch: Callable, headers: dict) -> dict:
-    """Discover a workspace, read its model-specific windows, then optionally split the account wallet."""
+    """Discover the current workspace, read model-specific windows, and fetch wallet summary."""
     from oc_usage import UsageHTTPError
     try:
         current = fetch(CURRENT_URL, headers)
@@ -117,12 +120,11 @@ def _fetch_billing(fetch: Callable, headers: dict) -> dict:
             raise api.AuthNeededError(
                 f"Open Design control login rejected (HTTP {error.status}); {SIGN_IN}") from None
         raise
-    result = {"funding": funding}
+    result: dict[str, Any] = {"funding": funding}
     try:
         result["summary"] = fetch(SUMMARY_URL, headers)
-    except Exception as error:
-        # A failed account-wallet detail read must not discard valid Coding Plan windows.
-        result["summary_error"] = api._safe_error(error)
+    except Exception as error:  # noqa: BLE001 - report explicit wallet failure alongside windows
+        result["summary_error"] = f"wallet: not known ({api._safe_error(error)})"
     return result
 
 
@@ -130,10 +132,10 @@ def _fetch_billing(fetch: Callable, headers: dict) -> dict:
 #   id=oc-usage-opendesign@parse_opendesign,
 #   slice_labels=opc-pool-choice,opc-provider-billing,
 #   kind=ast,
-#   comment=Normalize Open Design's Coding Plan windows for deepseek-v4.1-flash in credits after a strict shape check, with the separate subscription and recharge wallets in USD; never guessed dollars or a synthetic month.,
+#   comment=Fail-closed parser for Open Design funding-check and billing summary: requires schemaVersion == 1, fundingCheck in ('available', 'insufficient'), bool modelCovered, bool codingPlan.eligible, funding in ('coding_plan', 'wallet', 'gateway'), and >= 1 valid window with limitCredits > 0 and 0 <= remainingCredits <= limitCredits; records bound_to_opencode_key explicitly (False for control-key reads).,
 # ]
-def parse_opendesign(body: Any) -> dict:
-    """Normalize actual app-shaped windows in credits, never guessed dollars or a synthetic month."""
+def parse_opendesign(body: Any, *, bound_to_opencode_key: bool = False) -> dict:
+    """Normalize Coding Plan windows fail-closed; never guess dollars or a synthetic month."""
     funding = body.get("funding") if isinstance(body, dict) else None
     plan = funding.get("codingPlan") if isinstance(funding, dict) else None
     if (not isinstance(plan, dict) or type(funding.get("schemaVersion")) is not int
@@ -142,10 +144,11 @@ def parse_opendesign(body: Any) -> dict:
             or type(plan.get("eligible")) is not bool
             or plan.get("tier") not in (None, "go", "plus", "pro", "max")
             or funding.get("funding") not in ("coding_plan", "wallet", "gateway")
-            or funding.get("fundingCheck") not in ("available", "insufficient", "unknown")
-            or (funding.get("modelCovered") is not None and type(funding["modelCovered"]) is not bool)
+            or funding.get("fundingCheck") not in ("available", "insufficient")
+            or type(funding.get("modelCovered")) is not bool
             or not isinstance(plan.get("windows"), list)):
         raise api.ProviderError("Open Design returned an invalid Coding Plan response")
+
     windows, resets, seen = [], [], set()
     for row in plan["windows"]:
         if not isinstance(row, dict):
@@ -181,9 +184,10 @@ def parse_opendesign(body: Any) -> dict:
         resets.append({"window": identifier, "mode": mode, "window_start": _date(row.get("windowStart"))})
     if not windows:
         raise api.ProviderError("Open Design returned no Coding Plan windows")
-    notes = []
+
+    notes: list[str] = []
     if not any(window["seconds"] >= 28 * 86400 for window in windows):
-        notes.append("no monthly Coding Plan window returned; the monthly $600 ledger reading remains an estimate")
+        notes.append("no monthly Coding Plan window returned by provider")
     summary = body.get("summary") if isinstance(body.get("summary"), dict) else {}
     subscription = _money(summary.get("subscriptionCreditsUsd"))
     recharge = _money(summary.get("rechargeCreditsUsd"))
@@ -202,83 +206,72 @@ def parse_opendesign(body: Any) -> dict:
                          "reset_semantics": "unknown", "enabled": wallet > 0})
         notes.append("account wallet breakdown unavailable; not added to the Coding Plan allowance")
     if body.get("summary_error"):
-        notes.append("wallet detail unavailable: " + body["summary_error"])
+        notes.append(str(body["summary_error"]))
+
+    provider_data: dict[str, Any] = {
+        "funding": funding["funding"],
+        "funding_check": funding["fundingCheck"],
+        "model_covered": funding["modelCovered"],
+        "eligible": plan["eligible"],
+        "bound_to_opencode_key": bool(bound_to_opencode_key),
+        "reset_modes": resets,
+        "wallet_total_usd": wallet,
+        "wallet_period_start": _date(summary.get("subscriptionCurrentPeriodStart")),
+        "wallet_period_end": _date(summary.get("subscriptionCurrentPeriodEnd")),
+    }
+    if body.get("summary_error"):
+        provider_data["wallet_error"] = str(body["summary_error"])
     return {
-        "windows": windows, "balances": balances, "plan": plan["tier"], "wallet_enabled": bool(wallet and wallet > 0),
-        "provider_data": {
-            "funding": funding["funding"], "funding_check": funding["fundingCheck"],
-            "model_covered": funding.get("modelCovered"), "eligible": plan["eligible"],
-            "reset_modes": resets, "wallet_total_usd": wallet,
-            "wallet_period_start": _date(summary.get("subscriptionCurrentPeriodStart")),
-            "wallet_period_end": _date(summary.get("subscriptionCurrentPeriodEnd")),
-        },
+        "windows": windows,
+        "balances": balances,
+        "plan": plan["tier"],
+        "wallet_enabled": bool(wallet and wallet > 0),
+        "provider_data": provider_data,
         "notes": notes,
     }
 
 
-def _read_control(*, credential_id=None, fetch=None, now=None, cache_dir=api._CACHE_DEFAULT,
-                  credential_get=None, account=None, force=False) -> dict:
-    """Reuse the shared last-good cache and backoff, isolated by the saved control credential."""
+def _read_control(*, credential_id=None, fetch=None, now=None, credential_get=None,
+                  account=None, config_path: Path | None = None) -> dict:
+    """Perform one direct uncached read with the saved Vela prod control login."""
+    del credential_id, credential_get
     spec = api.PROVIDERS["opendesign"]
-    public = api._account(identity="local Vela prod profile", binding="saved Vela prod control login")
-    if account not in (None, "main"):
-        return api._base_reading(spec, api._account(label=account),
-                                 "that Open Design account is not configured; the saved control profile is prod")
+    public = api._account(label=account, identity="local Vela prod profile",
+                          binding="saved Vela prod control login")
+    fixed_now = now is not None
     current = time.time() if now is None else now
-    path = identity = None
     try:
-        key = _control_key()
-        identity = api._identity(spec, public)
-        directory = api.STATE_DIR if cache_dir is api._CACHE_DEFAULT else Path(cache_dir)
-        # Key rotation must never reuse another credential's quota. Only a one-way digest names the cache.
-        credential_cache = {**spec, "cache": "opendesign-usage-" + hashlib.sha256(key.encode()).hexdigest()[:16]}
-        path = api._cache_file(directory, credential_cache, identity)
-        with api._locked(path):
-            return api._read_locked(spec, public, key, identity, path,
-                                    lambda url, headers: _fetch_billing(fetch or _get_json, headers),
-                                    current, now is not None, force)
-    except Exception as error:
-        good = api._read_state(path, identity).get("last_good") if path is not None else None
-        status = "auth_needed" if isinstance(error, api.AuthNeededError) else "stale" if good else "unavailable"
-        return api._cached(good, spec, public, current, api._safe_error(error), status=status)
-
-
-def wake_due(reading: dict, now: float) -> str | None:
-    """Retry transient stale reads; a revoked key needs Dan's sign-in, not an unattended login."""
-    if reading.get("status") in ("stale", "unavailable") and reading.get("error"):
-        return "retry Open Design billing with the saved control login"
-    return None
-
-
-def wake_run(target: dict) -> dict:
-    """Refresh this registry-only meter through its ordinary forced GETs, without renewing the credential."""
-    reading = _read_control(force=True)
-    return {"ok": bool(reading.get("ok")),
-            "detail": ("Open Design billing meter refreshed from the saved control login"
-                       if reading.get("ok") else reading.get("error") or "Open Design billing meter remains unavailable")}
+        key = _control_key(config_path)
+        headers = spec["headers"](key)
+        body = _fetch_billing(fetch or _get_json, headers)
+        parsed = parse_opendesign(body, bound_to_opencode_key=False)
+        observed_at = current if fixed_now else time.time()
+        return api._success(spec, public, parsed, observed_at)
+    except Exception as error:  # noqa: BLE001 - secret-free failure reading
+        from oc_usage import UsageHTTPError
+        observed_at = current if fixed_now else time.time()
+        error_status = (error.status if isinstance(error, UsageHTTPError)
+                        and isinstance(error.status, int) and not isinstance(error.status, bool) else None)
+        status = "auth_needed" if isinstance(error, api.AuthNeededError) or error_status in (401, 403) else "not_known"
+        return api._base_reading(spec, public, api._safe_error(error),
+                                 status=status, error_status=error_status, observed_at=observed_at)
 
 
 def render_opendesign(reading: dict) -> list[str]:
-    """Real credits and reset, separate wallet balances, and explicit stale or sign-in reasons."""
+    """Render live credits, resets, separate wallet balances, and explicit failure reasons."""
     from oc_usage import when
     title = "🎨 Open Design" + api.account_suffix(reading)
-    if reading.get("stale"):
-        title += "  ⚠️ STALE — historical reading, NOT current quota"
-    if not reading.get("ok") and not reading.get("stale"):
-        return [f"{title}: {reading.get('status') or 'unavailable'}: {reading.get('error')}",
+    if not reading.get("ok"):
+        return [f"{title}: {reading.get('status') or 'not_known'}: {reading.get('error')}",
                 *(f"   note: {note}" for note in reading.get("notes") or [])]
     lines = [title, *api.source_lines(reading)]
     for window in reading.get("windows") or []:
         reset = window.get("resets_at")
-        reset_text = ("recorded reset " if reading.get("stale") else "resets ") + when(reset) \
-            if reset is not None else "reset not reported"
+        reset_text = ("resets " + when(reset)) if reset is not None else "reset not reported"
         lines.append(f"   {window.get('label')}: {api.fmt_count(window.get('used'))} / "
                      f"{api.fmt_count(window.get('limit'))} credits used "
                      f"({api.fmt_percent(window.get('percent_used'))}) · "
                      f"{api.fmt_count(window.get('remaining'))} credits left · {reset_text}")
-        pace = api.pace_line(window)
-        if pace:
-            lines.append(f"      {pace}")
     for balance in reading.get("balances") or []:
         lines.append(f"   {balance.get('label')}: {api.fmt_money(balance.get('remaining'))} left")
     return lines
@@ -288,20 +281,20 @@ def render_opendesign(reading: dict) -> list[str]:
 #   id=oc-usage-opendesign@opendesign_usage,
 #   slice_labels=opc-basic,opc-provider-billing,opc-pool-choice,
 #   kind=ast,
-#   comment=Read the saved Vela prod control login in memory; discover the current workspace and fetch DeepSeek Flash funding windows plus separate subscription and recharge wallet balances. Reuse the shared last-good cache and backoff; returned windows alone are meters and rejected logins name the full Vela sign-in command. Never writes credentials or calls a model.,
+#   comment=Direct stateless read of Open Design Coding Plan windows and separate wallet using the saved Vela prod control login in memory (marked bound_to_opencode_key=False); zero cache, flock, last_good fallback, or wake.,
 # ]
 def opendesign_usage(**kwargs: Any) -> dict:
-    """Read actual Coding Plan windows through the shared provider and meter-wake seam."""
+    """Read actual Coding Plan windows directly at the act."""
     return api.read_provider("opendesign", **kwargs)
 
 
 api.register_provider({
-    "id": "opendesign", "url": CURRENT_URL, "read": _read_control,
-    "registry_only": True,  # This local login has no implicit OpenCode active-credential reading.
+    "id": "opendesign",
+    "url": CURRENT_URL,
+    "read": _read_control,
+    "registry_only": True,
     "headers": lambda key: {"Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": USER_AGENT},
-    "parse": parse_opendesign, "render": render_opendesign,
+    "parse": parse_opendesign,
+    "render": render_opendesign,
     "source": "Open Design funding-check + billing summary · saved Vela control login",
-    "cache": "opendesign-usage",
-    "wake": {"what": "reread the saved Vela control login and retry read-only billing",
-             "due": wake_due, "run": wake_run, "ttl": 60, "cooldown": 300},
 })

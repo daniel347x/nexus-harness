@@ -1,4 +1,4 @@
-"""Kimi Code subscription quota adapter for ``oc.sh usage`` (contract [ap:LCTHYT] §3)."""
+"""Kimi Code subscription quota adapter for ``oc.sh usage``, read directly at the act."""
 from __future__ import annotations
 
 import math
@@ -11,6 +11,8 @@ USER_AGENT = "NEXUS-Harness-Usage/1.0 (opencode-companion; read-only quota)"
 
 
 def _number(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
         return number if math.isfinite(number) else None
@@ -59,21 +61,23 @@ def _ratio_window(identifier: str, raw: Any) -> dict:
     return _percent_window(identifier, ratio * 100, _epoch(raw.get("reset_time") or raw.get("resetAt")))
 
 
-def _legacy_window(raw: Any, fallback_five_hour: bool = False) -> tuple[dict, dict] | None:
+def _legacy_window(raw: Any) -> tuple[dict, dict] | None:
+    """Parse a legacy percentage row ONLY when the provider declares its exact window duration."""
     if not isinstance(raw, dict):
         return None
     window = raw.get("window") if isinstance(raw.get("window"), dict) else {}
     detail = raw.get("detail") if isinstance(raw.get("detail"), dict) else raw
     duration = _number(window.get("duration"))
     unit = window.get("timeUnit")
-    minutes = duration if unit == "TIME_UNIT_MINUTE" else (duration or 0) * 60 if unit == "TIME_UNIT_HOUR" else None
-    if minutes is None and fallback_five_hour:
-        minutes = 300
-    identifier = "5h" if minutes == 300 else "weekly" if minutes == 10080 else "monthly" if minutes in (43200, 44640) else None
+    if duration is None or duration <= 0:
+        return None
+    minutes = duration if unit == "TIME_UNIT_MINUTE" else duration * 60 if unit == "TIME_UNIT_HOUR" else None
+    identifier = ("5h" if minutes == 300 else "weekly" if minutes == 10080
+                  else "monthly" if minutes in (43200, 44640) else None)
     if identifier is None:
         return None
     percent = _number(detail.get("used"))
-    if percent is None:
+    if percent is None or percent < 0 or percent > 100:
         return None
     row = _percent_window(identifier, percent, _epoch(detail.get("resetTime") or detail.get("reset_time")), legacy=True)
     return row, {key: detail.get(key) for key in ("limit", "used", "remaining")}
@@ -113,7 +117,7 @@ def _wallet(raw: Any) -> dict | None:
 
 
 def parse_kimi(body: Any) -> dict:
-    """Normalize ratio windows, legacy percentage rows and the separate Extra Usage wallet."""
+    """Normalize ratio windows, declared-duration legacy rows, and the separate Extra Usage wallet."""
     if not isinstance(body, dict):
         raise api.ProviderError("Kimi usage endpoint returned no object")
     usages = body.get("usages")
@@ -132,9 +136,12 @@ def parse_kimi(body: Any) -> dict:
     if body.get("usage") is not None:
         candidates.append(body.get("usage"))
     legacy = None
+    notes: list[str] = []
     for raw in candidates:
-        parsed = _legacy_window(raw, fallback_five_hour=raw is body.get("usage"))
+        parsed = _legacy_window(raw)
         if parsed is None:
+            if isinstance(raw, dict):
+                notes.append("legacy window duration not declared by provider; skipped")
             continue
         row, legacy = parsed
         if row["id"] not in present:
@@ -160,34 +167,27 @@ def parse_kimi(body: Any) -> dict:
             "user_level_name": level,
             "windows_ratio": ratios,
             "legacy_window": legacy,
-            "parallel_limit": parallel.get("limit") if isinstance(parallel.get("limit"), int) else None,
+            "parallel_limit": parallel.get("limit") if type(parallel.get("limit")) is int else None,
         },
+        "notes": notes,
     }
 
 
 def render_kimi(reading: dict) -> list[str]:
-    """Kimi's human block; ratio-only counts stay honest, the wallet stays separate, and windows carry pace."""
+    """Kimi's live block; ratio-only counts stay honest and the wallet stays separate."""
     from oc_usage import when
     title = "🌙 Kimi Code subscription" + api.account_suffix(reading)
-    if not reading.get("ok") and not reading.get("stale"):
-        lines = [f"{title}: unavailable: {reading.get('error')}"]
-        if reading.get("retry_at"):
-            lines.append(f"   provider retry after {when(reading['retry_at'])}")
-        return lines
-    if reading.get("stale"):
-        title += "  ⚠️ STALE — historical reading, NOT current quota"
+    if not reading.get("ok"):
+        return [f"{title}: {reading.get('status') or 'not_known'}: {reading.get('error')}"]
     lines = [title, *api.source_lines(reading)]
     account = reading.get("account") or {}
-    lines.append(f"   account: {account.get('label') or 'main'} — {account.get('binding') or 'binding unknown'}")
+    lines.append(f"   account: {api.account_label(account)} — {account.get('binding') or 'binding unknown'}")
     for window in reading.get("windows") or []:
         percent, left = window.get("percent_used"), window.get("remaining")
         reset = window.get("resets_at")
-        reset_text = (("recorded reset " if reading.get("stale") else "resets ") + when(reset)) if reset else "reset not reported"
+        reset_text = ("resets " + when(reset)) if reset else "reset not reported"
         lines.append(f"   {window.get('label') or 'window':<16}{api.fmt_percent(percent):>8} used · "
                      f"{api.fmt_percent(left)} left · {reset_text}")
-        pace = api.pace_line(window)
-        if pace:
-            lines.append(f"      {pace}")
     for balance in reading.get("balances") or []:
         currency = balance.get("currency") or "USD"
         lines.append("   Extra Usage wallet (separate from subscription windows): "
@@ -201,7 +201,7 @@ def render_kimi(reading: dict) -> list[str]:
 #   id=oc-usage-kimi@kimi_usage,
 #   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Read Kimi Code /coding/v1/usages through an active or credential_id-selected OpenCode key with an honest harness User-Agent; emit locked ratio windows and the separate Extra Usage wallet, retaining identity-matched stale/rate-limited state without exposing keys.,
+#   comment=Direct stateless read of Kimi Code /coding/v1/usages with an active or credential_id-selected OpenCode key; parses only provider-declared windows (never guessing undeclared durations as 5h) and the separate Extra Usage wallet with zero cache or backoff.,
 # ]
 def kimi_usage(**kwargs: Any) -> dict:
     return api.read_provider("kimi", **kwargs)
@@ -214,5 +214,4 @@ api.register_provider({
     "parse": parse_kimi,
     "render": render_kimi,
     "source": "coding/v1/usages · OpenCode saved credential",
-    "cache": "kimi-usage",
 })
