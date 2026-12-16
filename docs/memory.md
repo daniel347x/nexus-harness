@@ -92,4 +92,4 @@ Ingest/prune retain L1, L4 and L6 indefinitely, L2 and L5 for 730 days, L3 for 1
 
 For the veto, Tower, refusal and remediation doctrine, read its live owners: [ap:QBVKQP], [ap:3OYGGK], [ap:6EKDRI] §4.0 and [ap:3XGMY1] §6.
 
-- **Pre-C7 retention keys (`config/memory.json`, `§16:207–208, :220`):** `retention_days` (`L2=730`, `L3=180`, `L5=730`; `L1/L4/L6=null`) is configured; `claims_run_retention_days` and `note_record_retention_days` stay explicitly `null` (zero code default; `oc.sh mem prune` drops nothing from `mem_claim_runs` or note classification records) until Dan or the Manager sets chosen integer days before C7.
+- **Pre-C7 retention keys (`config/memory.json`, `§16:207–208, :220`, Manager `DR-20261216-143`):** `retention_days` (`L2=730`, `L3=180`, `L5=730`; `L1/L4/L6=null`) and explicit integer horizons `claims_run_retention_days = 180` and `note_record_retention_days = 180` are configured (zero code default; when null, `oc.sh mem prune` drops nothing from `mem_claim_runs` or note classification records).

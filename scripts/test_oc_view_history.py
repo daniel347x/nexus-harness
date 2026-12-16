@@ -1,24 +1,42 @@
-"""The Boom's permanent history: SQLite-indexed answer reads, immutable per-run records, Boom-owned reclamation,
-who asked, answer nodes, --asked and --answer, --keep-under, the packet's exclusion and older-question lines.
-Offline: owned temporary roots and fake Workflowy clients only."""
+"""The Boom's permanent history: SQLite-indexed answer reads, immutable per-run records,
+who asked (Room.session I-3), answer nodes, --asked and --answer, --keep-under, the packet's
+exclusion and older-question lines. Offline: owned temporary roots and fake Workflowy clients only.
+
+Pre-D2 oc_view_run.owner / ToolBuild / tool_observe / oc_managers.caller_identity tests are retired;
+live SQLite Boom execution and reclamation coverage lives in test_boom_execution.py,
+test_engine_boom.py, and test_w4c_boom_cli_lifecycle.py.
+"""
+from __future__ import annotations
+
 import asyncio
 import copy
 import json
-import os
 from pathlib import Path
 
 import pytest
 
+from engine.prog.boom import Boom
+from engine.state import schema as state_schema
+from engine.store import Store
 import oc_view as V
 import oc_view_cache as C
 import oc_view_run as R
 import oc_view_story as T
 import oc_view_summary as S
-from test_oc_view_run import (ANSWERER, HANDLE, PROGRAM, QUESTION, TOOL_CONFIG, ToolBuild, cache, handoff_render, row,  # noqa: F401
-                              seed, tool_observe, tool_packet, tools_env, window)
 from test_oc_view_story import MetadataWF, node, program as story_program, uid
 
+PROGRAM = "12345678-1234-1234-1234-123456789abc"
+HANDLE = "[ap:PROGRM]"
+QUESTION = "Why did unit 3 change its approach?"
 ANSWER = "THE ANSWER: unit 3 changed approach because of X.\n\nThe code does Y now."
+
+
+@pytest.fixture
+def cache(tmp_path):
+    with Store.open(create=True) as store:
+        state_schema.ensure(store)
+        Boom.ensure(store)
+    return C.Cache(PROGRAM, tmp_path / "cache", tmp_path / "scratch")
 
 
 class NodeWF:
@@ -49,8 +67,13 @@ class NodeWF:
 
 
 def keeper_for(wf):
-    """observe's and --answer's keeper on a fake client: keep_answer itself, synchronously."""
-    return lambda cache, record, parents: asyncio.run(R.keep_answer(cache, record, parents, wf=wf))
+    """--answer's keeper on a fake client: keep_answer itself, synchronously."""
+    return lambda cache, record, parents, room=None: asyncio.run(R.keep_answer(cache, record, parents, wf=wf, room=room))
+
+
+def register_program(handle=HANDLE, program_uuid=PROGRAM, *, aliases=None):
+    with Store.open() as store:
+        Boom(store).register_program(program_uuid, handle, aliases=aliases or [handle])
 
 
 def slim(cache, run_id, question, answer=ANSWER, *, at=9000, key=None, kind="manager", **extra):
@@ -58,114 +81,57 @@ def slim(cache, run_id, question, answer=ANSWER, *, at=9000, key=None, kind="man
                                question=question, answer=answer, asked_at=at - 600, answered_at=at,
                                asker={"kind": kind, "session": "cc-ffcb1f15-c03c-4377", "runtime": "claude"})
     cache.save_question({**record, **extra})
-    # Answer opens now resolve SQLite metadata rather than scanning permanent history files.
-    from engine.prog.boom import Boom
-    from engine.store import Store
+    witness = R.owner_witness()
     with Store.open() as store:
+        boom = Boom(store)
+        boom.register_program(PROGRAM, HANDLE, aliases=[HANDLE])
         if Boom.read_run(store, run_id) is None:
-            boom = Boom(store)
-            boom.claim_run(program_uuid=PROGRAM, program=HANDLE, account_key="history-" + run_id,
-                           is_standing=False, run_id=run_id, record_id=run_id, mode="tools", kind="full",
-                           hint=question, config_model="tools", config_effort="tools", config_policy=C.POLICY,
-                           now=at - 1)
-            boom.finish_no_generation(run_id, now=at)
+            boom.enqueue_run(program_uuid=PROGRAM, program=HANDLE, account_key="history-" + run_id,
+                             is_standing=False, run_id=run_id, record_id=run_id, mode="tools", kind="full",
+                             hint=question, config_model="tools", config_effort="tools", config_policy=C.POLICY,
+                             now=at - 1)
+            boom.claim_run(run_id, witness, now=at - 1)
+            boom.finish_no_generation(run_id, owner_witness=witness, now=at)
     return cache.load_question(run_id)
 
 
-def stored_question(cache, question, *, at, run_id, **extra):
-    """A stored question entry as an earlier boom left it (no slim record)."""
-    key = C.account_key(PROGRAM, question, tools=True)
-    cache.save_entry(key, {"program": PROGRAM, "mode": "tools", "hint": question, "configuration": TOOL_CONFIG,
-                           "account": {"status": "ready", "text": f"ANSWER TO {question}", "at": at, "runId": run_id},
-                           "lastUseAt": at, **extra})
-    return key
-
-
-def run_owner(cache, run, build, wf):
-    return asyncio.run(R.owner(cache, run["runId"], wf=wf, gather=build.gather, researcher=build.research,
-                               answerer=build.answer, sources=build.sources, writer=build.writer,
-                               quota=lambda: (None, "Fixture quota"), clock=lambda: 11000))
-
-
-# ----------------------------------------------------------------------------- 1.4 · the permanent slim record
-
-def test_every_answer_gets_its_own_slim_record_and_a_refresh_never_loses_the_earlier_one(tools_env, monkeypatch):
-    """An answer, once given, is never lost (E2 saw --refresh replace the base entry and lose the old answer): each
-    run's record is its own file, and the seven-day sweep takes the heavy entry, never the records."""
-    import oc_managers
-    cache = tools_env.cache
-    seed(cache)  # the standing account
-    monkeypatch.setattr(oc_managers, "caller_identity",
-                        lambda env, runtime=None: {"kind": "session", "fork": True, "program": None})
-    # Caller identity is a typed claim column, not a mutable JSON receipt detail.
-    monkeypatch.setattr(R, "_caller_now", lambda: ("claude", "cc-fork-0001"))
-    run = tool_observe(cache)["update"]
-    wf = NodeWF()
-    first = run_owner(cache, run, ToolBuild(tool_packet(), handoff_render(), answer_text=ANSWER), wf)
-    assert first["state"] == "ready", first.get("error")
-    record = cache.load_question(run["runId"])
-    assert record == {"v": 1, "runId": run["runId"], "program": PROGRAM, "key": run["key"], "question": QUESTION,
-                      "answer": ANSWER, "askedAt": 10000, "answeredAt": 11000,
-                      "asker": {"kind": "fork", "session": "cc-fork-0001", "runtime": "claude", "program": None,
-                                "own": False},
-                      "nodes": [{"parent": "[ap:ANSWR1]", "ap": "[ap:ANS001]"}], "size": len(ANSWER), "partial": False}
-    entry = cache.load_entry(run["key"])
-    assert entry["record"] == run["runId"] and entry["asker"] == record["asker"]
-    # --refresh replaces the heavy entry under the same key; the earlier answer keeps its own record.
-    second = tool_observe(cache, refresh=True, now=12000)["update"]
-    assert second["runId"] != run["runId"] and second["key"] == run["key"]
-    build = ToolBuild(tool_packet(), handoff_render(), answer_text="THE NEWER ANSWER.")
-    original = build.answer
-
-    async def later(*args, **kwargs):
-        return {**await original(*args, **kwargs), "at": 12500}
-    build.answer = later
-    assert run_owner(cache, second, build, wf)["state"] == "ready"
-    assert cache.load_entry(run["key"])["account"]["text"] == "THE NEWER ANSWER."
-    assert [row["answer"] for row in cache.questions()] == ["THE NEWER ANSWER.", ANSWER]
-    assert [row["runId"] for row in cache.questions(limit=1)] == [second["runId"]]
-    assert [row["runId"] for row in cache.questions(since=12000)] == [second["runId"]]
-    # Reclamation belongs to Boom, not the retired Cache.cache_sweep reader.
-    from engine.prog.boom import Boom
-    from engine.store import Store
-    idle = 12500 + C.IDLE_SECONDS + 1
-    with Store.open() as store:
-        boom = Boom(store, root=cache.root, scratch=cache.scratch, spawner=lambda *a, **k: None)
-        boom.sweep_idle_blobs(now=idle)
-        reclaimed = boom.reclaim_step(now=idle)
-        assert reclaimed["reclaimed"] >= 1 and not reclaimed["errors"]
-    assert cache.load_entry(run["key"]) is None
-    assert [row["runId"] for row in cache.questions()] == [second["runId"], run["runId"]]
-
-
-# ----------------------------------------------------------------------------- 1.5 · the asker
+# ----------------------------------------------------------------------------- 1.5 · the asker (Room.session I-3)
 
 @pytest.mark.parametrize("who, run, expected", [
-    (None, {}, ("unknown", False)),
-    ({"kind": "manager"}, {"callerSession": "cc-m"}, ("manager", False)),
-    ({"kind": "session", "fork": True}, {"callerSession": "cc-f"}, ("fork", False)),
-    ({"kind": "lead seat", "program": "[ap:PROGRM]"}, {"callerSession": "cc-l"}, ("lead_seat", True)),
-    ({"kind": "worker", "program": "[ap:OTHER1]"}, {"callerSession": "ses_w"}, ("worker", False)),
-    ({"kind": "worker", "program": "[ap:PROGRM]"}, {"callerSession": "cc-a", "promptAuthor": True}, ("prompt_author", True)),
-    ({"kind": "conductor", "program": "[ap:PROGRM]"}, {"callerSession": "cc-c"}, ("conductor", True)),
-    ({"kind": "inbox"}, {"callerSession": "cc-i"}, ("inbox", False)),
-    (RuntimeError("unreadable"), {"callerSession": "cc-x"}, ("session", False)),
+    (None, {}, ("not_recorded", False)),
+    ({"role": "manager"}, {"callerSession": "cc-m"}, ("manager", False)),
+    ({"role": "manager_fork"}, {"callerSession": "cc-f"}, ("fork", False)),
+    ({"kind": "session", "fork": True}, {"callerSession": "cc-f2"}, ("fork", False)),
+    ({"role": "lead_seat", "program": "[ap:PROGRM]"}, {"callerSession": "cc-l"}, ("lead_seat", True)),
+    ({"role": "worker", "program": "[ap:OTHER1]"}, {"callerSession": "ses_w"}, ("worker", False)),
+    ({"role": "worker", "program": "[ap:PROGRM]"}, {"callerSession": "cc-a", "promptAuthor": True}, ("prompt_author", True)),
+    ({"role": "conductor", "program": "[ap:PROGRM]"}, {"callerSession": "cc-c"}, ("lead_seat", True)),
+    ({"role": "inbox"}, {"callerSession": "cc-i"}, ("inbox", False)),
+    ({}, {"callerSession": "cc-x"}, ("session", False)),
 ])
-def test_who_asked_comes_from_caller_identity_on_the_receipt(cache, who, run, expected):
+def test_who_asked_comes_from_room_session_on_the_receipt(cache, who, run, expected):
     seen = []
 
-    def identify(env, runtime=None):
-        seen.append((env, runtime))
-        if isinstance(who, Exception):
-            raise who
+    def identify(session, runtime=None):
+        seen.append((session, runtime))
         return who
+
     asker = R.asker_of(cache, {"target": HANDLE, "program": PROGRAM, "callerRuntime": "claude", **run},
                        identify=identify)
     assert (asker["kind"], asker["own"]) == expected and asker["session"] == run.get("callerSession")
     if run.get("callerSession"):
-        assert seen == [({"CC_CONTEXT_EXECUTION_ID": run["callerSession"]}, "claude")]
+        assert seen == [(run["callerSession"], "claude")]
     else:
         assert seen == []
+
+
+def test_who_asked_fails_visibly_when_identity_reader_raises(cache):
+    def broken(session, runtime=None):
+        raise RuntimeError("Room unreadable")
+
+    with pytest.raises(RuntimeError, match="Room unreadable"):
+        R.asker_of(cache, {"target": HANDLE, "program": PROGRAM, "callerRuntime": "claude",
+                           "callerSession": "cc-x"}, identify=broken)
 
 
 # ----------------------------------------------------------------------------- 1.2 · the row; 1.3 · the node's form
@@ -220,67 +186,10 @@ def test_the_answer_node_is_written_once_per_parent_verified_and_recorded(cache,
     assert cache.load_question("run00001")["answer"] == ANSWER
 
 
-def test_owner_keeps_joined_targets_and_later_opens_preserve_terminal_run(tools_env):
-    cache = tools_env.cache
-    run = tool_observe(cache, keep_under=["[ap:AUTHR1]"])["update"]
-    assert run["keepUnder"] == ["[ap:AUTHR1]"]
-    joined = tool_observe(cache, keep_under=["[ap:FORK01]", "[ap:AUTHR1]"],
-                          start=lambda *a: pytest.fail("a joiner starts nothing"))
-    assert joined["update"]["runId"] == run["runId"]
-    assert cache.load_run(run["runId"])["keepUnder"] == ["[ap:AUTHR1]", "[ap:FORK01]"]
-    assert [row["line"] for row in joined["kept"]] == [
-        f"🧾 Answer under {parent}: written when run {run['runId']} publishes it." for parent in ("[ap:FORK01]", "[ap:AUTHR1]")]
-    wf = NodeWF()
-    assert run_owner(cache, cache.load_run(run["runId"]), ToolBuild(tool_packet(), answer_text=ANSWER), wf)["state"] == "ready"
-    assert sorted(wf.parents.values()) == ["[ap:AUTHR1]", "[ap:FORK01]"]  # never the 🧰 Boom answer socket then
-    receipt = cache.load_run(run["runId"])
-    record = cache.load_question(run["runId"])
-    assert sorted(item["parent"] for item in record["nodes"]) == ["[ap:AUTHR1]", "[ap:FORK01]"]
-    # An open after publication keeps the permanent answer; terminal run columns are no longer mutable receipts.
-    rows = asyncio.run(R.keep_answer(cache, run["runId"], ["[ap:LATE01]"], wf=wf))
-    assert [row["parent"] for row in rows] == ["[ap:LATE01]"] and len(wf.notes) == 3
-    assert rows[0]["ok"] and cache.load_run(run["runId"]) == receipt
-
-
-def test_a_failed_node_write_warns_and_never_fails_the_answer(tools_env):
-    cache = tools_env.cache
-    run = tool_observe(cache)["update"]
-    result = run_owner(cache, run, ToolBuild(tool_packet(), answer_text=ANSWER), NodeWF(fail_capture=True))
-    assert result["state"] == "ready" and cache.load_entry(run["key"])["account"]["text"] == ANSWER
-    assert "was not written (Fixture capture refused)" in result["warning"]
-    assert cache.load_question(run["runId"])["nodes"] == []
-
-
-def test_keep_under_on_a_stored_answer_writes_its_node_at_once_and_prints_the_line(tools_env, tmp_path):
-    cache = tools_env.cache
-    key, _ = seed_tool_answer(cache)
-    wf = NodeWF()
-    shown = tool_observe(cache, now=11001, keep_under=["[ap:SOCKT1]"], keeper=keeper_for(wf),
-                         start=lambda *a: pytest.fail("a stored answer starts no build"))
-    assert [row["line"] for row in shown["kept"]] == ["🧾 Answer [ap:ANS001] under [ap:SOCKT1]"]
-    record = cache.load_question("storedrun1")  # written from the entry first (it predates the history)
-    assert record["nodes"] == [{"parent": "[ap:SOCKT1]", "ap": "[ap:ANS001]"}]
-    assert "   🧾 Answer [ap:ANS001] under [ap:SOCKT1]" in S.summary_lines(shown)
-    assert S.summary_wire(shown)["kept"][0]["ap"] == "[ap:ANS001]"
-    # The same again: verified, not duplicated.
-    tool_observe(cache, now=11002, keep_under=["[ap:SOCKT1]"], keeper=keeper_for(wf))
-    assert len(wf.notes) == 1
-
-
-def seed_tool_answer(cache, text="THE STORED TOOL ANSWER."):
-    key = C.account_key(PROGRAM, QUESTION, tools=True)
-    entry = {"program": PROGRAM, "mode": "tools", "hint": QUESTION, "configuration": TOOL_CONFIG,
-             "account": {"status": "ready", "text": text, "at": 9000, "runId": "storedrun1", "answerer": ANSWERER},
-             "cut": {"nodes": {}}, "deltaCount": 0, "lastFullAt": 9000, "cardPurpose": R._purpose(row().card)}
-    cache.save_entry(key, entry)
-    slim(cache, "storedrun1", QUESTION, answer=text, at=9000, key=key)
-    return key, entry
-
-
 # ----------------------------------------------------------------------------- 1.1 · --asked and --answer
 
 def test_asked_lists_the_records_newest_first_and_json_leaves_the_answers_out(cache, capsys):
-    cache.save_program({"handle": HANDLE, "aliases": [HANDLE]})
+    register_program()
     for n in range(3):
         slim(cache, f"run0000{n}", f"Question {n}?", at=9000 + n)
     assert R.show_asked(HANDLE, root=cache.directory.parent) == 0
@@ -296,7 +205,7 @@ def test_asked_lists_the_records_newest_first_and_json_leaves_the_answers_out(ca
 
 
 def test_answer_prints_the_stored_answer_word_for_word_and_an_unknown_run_is_one_line(cache, capsys):
-    cache.save_program({"handle": HANDLE, "aliases": [HANDLE]})
+    register_program()
     slim(cache, "run00001", "What binds?", answer="Line one.\nLine two.")
     root = cache.directory.parent
     assert R.show_answer("run00001", root=root) == 0
@@ -318,7 +227,7 @@ def test_answer_prints_the_stored_answer_word_for_word_and_an_unknown_run_is_one
 
 
 def test_answer_with_keep_under_writes_the_node_at_once(cache, capsys):
-    cache.save_program({"handle": HANDLE, "aliases": [HANDLE]})
+    register_program()
     slim(cache, "run00001", "What binds?")
     wf = NodeWF()
     assert R.show_answer("run00001", root=cache.directory.parent, keep_under=["[ap:SOCKT1]"], keeper=keeper_for(wf)) == 0
@@ -369,27 +278,61 @@ def test_the_packet_and_the_metadata_probe_leave_answer_nodes_out():
 
 # ----------------------------------------------------------------------------- 1.6 · the older questions
 
+def _claim_active_run(run_id: str, question: str, *, at: float = 10_000.0):
+    witness = R.owner_witness()
+    with Store.open() as store:
+        boom = Boom(store)
+        boom.register_program(PROGRAM, HANDLE, aliases=[HANDLE])
+        boom.enqueue_run(program_uuid=PROGRAM, program=HANDLE, account_key=C.account_key(PROGRAM, question, tools=True),
+                         is_standing=False, run_id=run_id, record_id=run_id, mode="tools", kind="full",
+                         hint=question, config_model="tools", config_effort="tools", config_policy=C.POLICY,
+                         now=at)
+        boom.claim_run(run_id, witness, now=at)
+    return witness
+
+
+def _publish_recent(cache, run_id: str, question: str, *, at: float = 9500.0) -> str:
+    key = C.account_key(PROGRAM, question, tools=True)
+    record = C.question_record(record=run_id, program=PROGRAM, key=key, question=question,
+                               answer=f"ANSWER TO {question}", asked_at=at - 600, answered_at=at,
+                               asker={"kind": "manager", "session": "cc-ffcb1f15-c03c-4377", "runtime": "claude"})
+    cache.save_question(record)
+    body_path, body_sha = cache.write_body_blob(run_id, f"ANSWER TO {question}")
+    witness = R.owner_witness()
+    with Store.open() as store:
+        boom = Boom(store)
+        boom.register_program(PROGRAM, HANDLE, aliases=[HANDLE])
+        boom.enqueue_run(program_uuid=PROGRAM, program=HANDLE, account_key=key, is_standing=False,
+                         run_id=run_id, record_id=run_id, mode="tools", kind="full", hint=question,
+                         config_model="tools", config_effort="tools", config_policy=C.POLICY, now=at - 1)
+        boom.claim_run(run_id, witness, now=at - 1)
+        boom.publish_account(run_id, owner_witness=witness, body_path=str(body_path), body_sha256=body_sha,
+                             published_model="tools", published_effort="tools", published_policy=C.POLICY,
+                             record_id=run_id, now=at)
+    return key
+
+
 def test_older_questions_are_offered_one_line_each_and_one_attached_reaches_the_answering_agent(cache, tmp_path):
-    candidate = stored_question(cache, "A recent question", at=9500, run_id="recent01")
-    slim(cache, "recent01", "A recent question", at=9500, key=candidate)
+    candidate = _publish_recent(cache, "recent01", "A recent question", at=9500)
     for n in range(45):  # beyond the cap; their cache entries are long gone
         slim(cache, f"old{n:05d}", f"Old question {n}?", answer=f"OLD ANSWER {n}", at=1000 + n)
     slim(cache, "oldagain", "Old question 44?", answer="AN OLDER COPY", at=900)  # one per distinct words
     slim(cache, "mywords1", QUESTION, at=950)  # never this question's own words
-    run = {"runId": "r" * 32, "hint": QUESTION, "scratch": str(tmp_path / "scratch"),
+    run_id = "r" * 32
+    witness = _claim_active_run(run_id, QUESTION)
+    run = {"runId": run_id, "hint": QUESTION, "scratch": str(tmp_path / "scratch"),
            "thread": {"candidates": [candidate], "related": [], "questions": [], "tools": True, "selected": [],
                       "selectedBy": "combiner", "bypass": False, "block": None,
                       "offered": [{"n": 1, "key": candidate, "question": "A recent question", "at": 9500,
                                    "characters": 10, "path": None}]}}
-    cache.save_run(run["runId"], run)
-    thread = R.offer_thread(cache, run)
+    thread = R.offer_thread(cache, run, witness=witness)
     older = [row for row in thread["offered"] if row.get("older")]
     assert len(older) == C.OLDER_QUESTIONS == 40
     assert [row["question"] for row in older] == [f"Old question {n}?" for n in range(5, 45)]  # newest 40, oldest first
     assert [row["n"] for row in older] == list(range(2, 42)) and older[-1]["recordId"] == "old00044"
     block = thread["block"]
     assert block.startswith(S.SAFETY_NET_HEAD) and S.OLDER_HEAD in block and block.count(S.COMBINER_BAR) == 1
-    assert f"- `earlier 41` · answered " in block
+    assert "- `earlier 41` · answered " in block
     assert f" · record {cache.question_path('old00044')}" in block and "AN OLDER COPY" not in block
     assert Path(older[-1]["path"]).read_text(encoding="utf-8").rstrip().endswith("OLD ANSWER 44")
     material = R.tool_material(cache, run | {"thread": thread}, {"orientation": "", "text": ""}, {"earlier": [41]})
@@ -399,9 +342,11 @@ def test_older_questions_are_offered_one_line_each_and_one_attached_reaches_the_
 
 def test_older_questions_reach_the_gatherer_even_when_nothing_newer_is_stored(cache, tmp_path):
     slim(cache, "old00001", "An old question?", answer="OLD ANSWER", at=1000, kind="prompt_author")
+    w1 = _claim_active_run("s" * 32, "A new question?")
     run = {"runId": "s" * 32, "hint": "A new question?", "scratch": str(tmp_path / "scratch")}
-    cache.save_run(run["runId"], run)
-    thread = R.offer_thread(cache, run)
+    thread = R.offer_thread(cache, run, witness=w1)
     assert [row["n"] for row in thread["offered"]] == [1] and thread["offered"][0]["promptAuthor"] is True
     assert thread["block"].startswith(S.OLDER_HEAD + "\n\n" + S.COMBINER_BAR)
-    assert R.offer_thread(cache, {"runId": "t" * 32, "hint": "An old question?", "scratch": str(tmp_path / "s2")}) is None
+    w2 = _claim_active_run("t" * 32, "An old question?")
+    assert R.offer_thread(cache, {"runId": "t" * 32, "hint": "An old question?", "scratch": str(tmp_path / "s2")},
+                          witness=w2) is None

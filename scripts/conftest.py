@@ -72,15 +72,12 @@ def _no_live_neon_login(tmp_path, monkeypatch):
 # throughout. A serial run (no --parallel) ignores the marker; @pytest.mark.exclusive on a test does the same as an
 # entry. test_run_tests.py checks that every entry still names a file and a test that exist.
 EXCLUSIVE = {
-    "test_engine_deadline.py": "deadline windows (2-8 s) against a real daemon stand-in",
     "test_memory_cap_native.py": "real runtimes in a disposable systemd namespace",
-    "test_observer_budget_real.py": "real-process proofs; a 0.3-2.5 s cleanup window",
     "test_oc_cached_reads.py::test_a_bounded_run_returns_raises_or_times_out_without_waiting_for_the_work":
         "returns within 1 s",
     "test_oc_payload_proxy.py::test_go_refusal_stops_at_the_time_budget_then_passes_with_should_retry_false":
         "a relayed refusal within 2 s",
     "test_oc_quick_reconnect_real.py": "real-process proof (a throwaway OpenCode server)",
-    "test_oc_view_run.py::test_detachment_real_pipe_draining_parent_does_not_wait_for_child": "returns within 1 s",
     "test_root_search_guard.py::test_a_long_argument_is_judged_in_linear_time": "performance budget: 0.5 s",
 }
 
