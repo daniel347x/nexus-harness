@@ -19,6 +19,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 import fcntl
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -53,6 +54,7 @@ from .errors import (
     SEND_BUSY,
     UNKNOWN_METHOD,
     coded,
+    error_extra,
     failure_envelope,
 )
 from .root_search import judge as judge_root_search
@@ -178,6 +180,26 @@ def _extract_claude_usage(usage: Mapping[str, Any] | None) -> int | None:
     if not any(type(v) is int for v in parts):
         return None
     return sum(v for v in parts if type(v) is int and v >= 0)
+
+
+def _extract_initialize_account_email(reply: Mapping[str, Any] | None) -> str | None:
+    """Return account.email from a native initialize control response, or None if absent."""
+    if not isinstance(reply, Mapping):
+        return None
+    candidates: list[Mapping[str, Any]] = [reply]
+    outer = reply.get("response")
+    if isinstance(outer, Mapping):
+        candidates.append(outer)
+        inner = outer.get("response")
+        if isinstance(inner, Mapping):
+            candidates.append(inner)
+    for container in candidates:
+        acct = container.get("account")
+        if isinstance(acct, Mapping):
+            email = acct.get("email")
+            if isinstance(email, str) and email.strip():
+                return email.strip()
+    return None
 
 
 def validate_protected_readback(
@@ -314,6 +336,8 @@ class NativeSession:
         self._bash_in_flight: set[str] = set()
         self._readback_override: Callable[[], Any] | None = None
         self._before_protected_write_hook: Callable[[], Any] | None = None
+        self.one_shot_future: asyncio.Future[dict[str, Any]] | None = None
+        self._one_shot_assistant_text: list[str] = []
 
     def start(self) -> None:
         """Activate pidfd observation and launch writer, stdout, stderr and exit tasks."""
@@ -858,6 +882,97 @@ class NativeSession:
                 wire_refusal=wire_refusal,
             )
 
+    def _send_delete_denial_notice(
+        self,
+        *,
+        session: Any,
+        call_id: Any,
+        command: Any,
+        cwd: Any,
+        decision: Any,
+    ) -> dict[str, Any]:
+        """Send one I-3 attested delete-guard denial notice to role:desk; never overturns the denial."""
+        del session
+        if not isinstance(call_id, str) or not call_id.strip():
+            logger.warning(
+                "delete_guard denial notice skipped for %s: native tool_use_id missing",
+                self.execution_id,
+            )
+            return {
+                "sent": False,
+                "code": "missing_call_id",
+                "message": "native tool_use_id not supplied; denial notice not sent",
+            }
+        if self.host.engine_store is None:
+            logger.error(
+                "delete_guard denial notice skipped for %s (%s): host engine_store unavailable",
+                self.execution_id,
+                call_id,
+            )
+            return {
+                "sent": False,
+                "code": "store_unavailable",
+                "message": "host engine_store is unavailable; denial notice not sent",
+            }
+
+        import oc_delete_guard
+        from engine.identity import IdentityRefused
+        from engine.store import StoreError
+
+        rec = getattr(decision, "record", None)
+        refusal = (
+            rec.get("refusal")
+            if isinstance(rec, Mapping) and rec.get("refusal")
+            else {
+                "outcome": rec.get("outcome") if isinstance(rec, Mapping) else None,
+                "message": getattr(decision, "message", ""),
+            }
+        )
+        # Full Claude I-3 session attestation checked by engine.state.sessions.check_caller:
+        # CC_CONTEXT_EXECUTION_ID + CC_CONTEXT_GENERATION + CC_CONTEXT_BINDING (when held).
+        caller_env: dict[str, str] = {
+            "CC_CONTEXT_EXECUTION_ID": self.execution_id,
+            "CC_CONTEXT_GENERATION": str(self.generation),
+        }
+        if isinstance(self.binding, str) and self.binding:
+            caller_env["CC_CONTEXT_BINDING"] = self.binding
+        try:
+            return oc_delete_guard.send_denial_notice(
+                self.host.engine_store,
+                session=self.execution_id,
+                call_id=call_id,
+                command_summary=str(command or ""),
+                refusal=refusal,
+                cwd=cwd if isinstance(cwd, str) else None,
+                env=caller_env,
+            )
+        except (StateRefused, IdentityRefused) as err:
+            logger.warning(
+                "delete_guard denial notice refused for %s (%s): %s: %s",
+                self.execution_id,
+                call_id,
+                err.code,
+                err.message,
+            )
+            return {
+                "sent": False,
+                "code": err.code,
+                "message": err.message,
+            }
+        except (StoreError, OSError, sqlite3.Error) as err:
+            logger.error(
+                "delete_guard denial notice failed for %s (%s): %s: %s",
+                self.execution_id,
+                call_id,
+                type(err).__name__,
+                err,
+            )
+            return {
+                "sent": False,
+                "code": type(err).__name__,
+                "message": str(err),
+            }
+
     def _handle_hook_callback(self, event: Mapping[str, Any]) -> None:
         request = event.get("request") if isinstance(event.get("request"), Mapping) else {}
         rid = event.get("request_id")
@@ -914,6 +1029,10 @@ class NativeSession:
                     hook_input.get("tool_input"),
                     cwd,
                     session_id=self.execution_id,
+                    backend="claude",
+                    store=self.host.engine_store,
+                    call_id=tool_use_id,
+                    notice_sender=self._send_delete_denial_notice,
                 )
                 if deleting and getattr(deleting, "deny", False):
                     denial = deleting.message
@@ -944,7 +1063,15 @@ class NativeSession:
             if refusal:
                 denial = refusal.message
             elif request.get("tool_name") == "Bash":
-                deleting = check_delete(request.get("input"), None, session_id=self.execution_id)
+                deleting = check_delete(
+                    request.get("input"),
+                    None,
+                    session_id=self.execution_id,
+                    backend="claude",
+                    store=self.host.engine_store,
+                    call_id=tool_use_id,
+                    notice_sender=self._send_delete_denial_notice,
+                )
                 if deleting and getattr(deleting, "deny", False):
                     denial = deleting.message
         if denial:
@@ -981,6 +1108,7 @@ class NativeSession:
         context_at: float | None = None
         clear_model = False
         wire_refusal: dict[str, Any] | None = None
+        one_shot_result: dict[str, Any] | None = None
 
         if typ == "control_request":
             self._handle_control_request(event, text)
@@ -1036,6 +1164,14 @@ class NativeSession:
                 if toks is not None:
                     context_tokens = toks
                     context_at = time.time()
+                if self.one_shot_future is not None and not api_err:
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        for block in content:
+                            if isinstance(block, Mapping) and block.get("type") == "text":
+                                btext = block.get("text")
+                                if isinstance(btext, str):
+                                    self._one_shot_assistant_text.append(btext)
             elif typ == "result":
                 self._bash_in_flight.clear()
                 model_usage = event.get("modelUsage")
@@ -1046,6 +1182,17 @@ class NativeSession:
                         self.applied_model = None
                     if isinstance(m_info, Mapping) and type(m_info.get("contextWindow")) is int:
                         context_window = m_info["contextWindow"]
+                if self.one_shot_future is not None and not self.one_shot_future.done():
+                    raw_result = event.get("result")
+                    res_text = raw_result if isinstance(raw_result, str) else "".join(self._one_shot_assistant_text)
+                    one_shot_result = {
+                        "text": res_text,
+                        "is_error": bool(event.get("is_error")),
+                        "subtype": event.get("subtype") if isinstance(event.get("subtype"), str) else None,
+                        "duration_ms": event.get("duration_ms") if type(event.get("duration_ms")) is int else None,
+                        "usage": dict(event["usage"]) if isinstance(event.get("usage"), Mapping) else None,
+                        "model_usage": dict(model_usage) if isinstance(model_usage, Mapping) else None,
+                    }
             elif typ == "rate_limit_event":
                 info = event.get("rate_limit_info") if isinstance(event.get("rate_limit_info"), Mapping) else {}
                 if info.get("status") == "rejected":
@@ -1059,12 +1206,14 @@ class NativeSession:
             clear_claude_model=clear_model,
             wire_refusal=wire_refusal,
         )
+        if one_shot_result is not None and self.one_shot_future is not None and not self.one_shot_future.done():
+            self.one_shot_future.set_result(one_shot_result)
 
     # @beacon[
     #   id=opc@NativeSession.stdout,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Read generation stdout.bin from committed read_offset, parse complete JSON frames, and commit read_offset, context metrics, model witness mismatches, and wire refusals atomically through sessions.record_output under R32-1's two-case generation fence.,
+    #   comment=Read generation stdout.bin from committed read_offset, parse complete JSON frames, forward Bash delete-guard denials with tool_use_id and I-3 attestation to oc_delete_guard.send_denial_notice, commit read_offset/context/model/wire_refusal atomically under R32-1, and resolve one_shot_future on native result frames.,
     # ]
     async def stdout(self) -> None:
         """Continuously tail stdout.bin and commit each frame's read_offset/effects via sessions.record_output."""
@@ -1132,7 +1281,7 @@ class NativeSession:
     #   id=opc@NativeSession.exited,
     #   slice_labels=opc-claude-host-sessions,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=Await verified pidfd process exit, close stdin, await stdout and stderr EOF so final record_output commits under R32-1, then commit sessions.record_drained monotonically under drain_write_modules() (releasing bound X12 purge_uses) and release writer and resident map entries without clobbering replacement generations.,
+    #   comment=Await verified pidfd process exit, close stdin, await stdout and stderr EOF so final record_output commits under R32-1, fail any pending control or one_shot_future (writer_exited_before_result), then commit sessions.record_drained monotonically under drain_write_modules() (releasing bound X12 purge_uses) and release writer and resident map entries without clobbering replacement generations.,
     # ]
     async def exited(self) -> None:
         """Finish end-of-process drain and commit drained_generation once reaped and readers hit EOF."""
@@ -1150,6 +1299,14 @@ class NativeSession:
             if not fut.done():
                 fut.set_exception(RuntimeError("native process exited before control response"))
         self.controls_pending.clear()
+        if self.one_shot_future is not None and not self.one_shot_future.done():
+            self.one_shot_future.set_exception(
+                SendBusy(
+                    "writer_exited_before_result",
+                    "native Claude process exited before emitting a result frame",
+                    extra={"execution_id": self.execution_id, "generation": self.generation},
+                )
+            )
         if self.host.engine_store is not None:
             with self.host.engine_store.write(engine_state.drain_write_modules()) as tx:
                 session_writers.record_drained(tx, session=self.execution_id, generation=self.generation)
@@ -1340,7 +1497,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=D-3/B2/U1/O1 Claude generation-1 launch: mints or validates native_uuid, requires canonical anthropic/<native> model (translated once via oc_backend.native_model_arg for launch.build_launch), required canonical effort and absolute cwd, enforces kernel-attested job peer when attested_job_start=True (forwarding attested_peer into sessions.start instead of attested_job_start), writes immutable birth snapshot directly under session_dir (sessions.run_dir), commits sessions.start under start_write_modules(), spawns g000001 FIFO with pre-exec vs post-spawn close_failed_start distinction, and runs host-owned _initialize_session (awaited when await_confirmation=True).,
+    #   comment=D-3/B2/U1/O1/H6 Claude generation-1 launch: mints or validates native_uuid, requires canonical anthropic/<native> model (translated once via oc_backend.native_model_arg for launch.build_launch), required canonical effort and absolute cwd, enforces kernel-attested job peer when attested_job_start=True, supports sealed_writer=True (rowed one-shot writer with output_tokens, one_shot_user, start_key, event-driven result-frame return outside launch_lock and clean stop/drain without forging close_requested_by), writes birth snapshot directly under session_dir, commits sessions.start under start_write_modules(), spawns g000001 FIFO with pre-exec vs post-spawn close_failed_start distinction, and runs host-owned _initialize_session.,
     # ]
     async def launch(
         self,
@@ -1374,16 +1531,52 @@ class Host:
         auto_initialize: bool = True,
         attested_job_start: bool = False,
         attested_peer: str | None = None,
+        sealed_writer: bool = False,
+        output_tokens: int | None = None,
+        one_shot_user: str | None = None,
+        start_key: str | None = None,
     ) -> dict[str, Any]:
-        """Start Claude generation 1 strictly on engine.sqlite3 with root birth snapshot and B2/D-3/U1/O1 rules."""
+        """Start Claude generation 1 strictly on engine.sqlite3 with root birth snapshot and B2/D-3/U1/O1/H6 rules."""
         import model_catalog
         import oc_backend
         from engine import state as engine_state
 
         if self.stopping:
             raise SendBusy("host_exiting", "host is exiting; launch refused")
+        if type(resume) is not bool:
+            raise SendBusy("invalid_argument", "resume must be a boolean")
         if resume:
             raise SendBusy("invalid_argument", "use method 'resume' instead of launch(resume=True)")
+        if type(sealed_writer) is not bool:
+            raise SendBusy("invalid_argument", "sealed_writer must be a boolean")
+        if output_tokens is not None and (type(output_tokens) is not int or output_tokens <= 0 or output_tokens >= 2**63):
+            raise SendBusy("invalid_argument", "output_tokens must be a positive signed 64-bit integer")
+        if start_key is not None and (
+            not isinstance(start_key, str) or not start_key.strip() or start_key != start_key.strip()
+        ):
+            raise SendBusy("invalid_argument", "start_key must be a non-empty stripped string")
+        if sealed_writer:
+            if not isinstance(one_shot_user, str) or not one_shot_user.strip():
+                raise SendBusy("invalid_argument", "sealed_writer=True requires a non-empty one_shot_user")
+            if role != "worker":
+                raise SendBusy("invalid_argument", f"sealed_writer=True requires role='worker', got {role!r}")
+            if type(close_on_done) is not int or close_on_done != 1:
+                raise SendBusy("invalid_argument", f"sealed_writer=True requires close_on_done=1, got {close_on_done!r}")
+            if program is not None:
+                raise SendBusy("invalid_argument", "sealed_writer=True requires program=None")
+            if program_kind not in (None, "freestanding"):
+                raise SendBusy(
+                    "invalid_argument",
+                    f"sealed_writer=True requires program_kind='freestanding' or None, got {program_kind!r}",
+                )
+            if seat is not None:
+                raise SendBusy("invalid_argument", "sealed_writer=True requires seat=None")
+            if parent is not None:
+                raise SendBusy("invalid_argument", "sealed_writer=True requires parent=None")
+            if auto_initialize is not True:
+                raise SendBusy("invalid_argument", "sealed_writer=True requires auto_initialize=True")
+        elif one_shot_user is not None:
+            raise SendBusy("invalid_argument", "one_shot_user is forbidden when sealed_writer=False")
         if attested_job_start:
             if (
                 not isinstance(attested_peer, str)
@@ -1460,6 +1653,7 @@ class Host:
                     caller_check=caller_check,
                     preflight=preflight,
                     start_args=start_args,
+                    start_key=start_key,
                     catalog=eff_catalog,
                     attested_peer=attested_peer if attested_job_start else None,
                 )
@@ -1468,16 +1662,27 @@ class Host:
             process: channels.Process | None = None
             try:
                 if self.launch_builder is not None:
-                    spec = self.launch_builder(
-                        session_dir,
-                        native_uuid=sid,
-                        cwd=cwd,
-                        model=bare_model,
-                        effort=effort,
-                        system_prompt=system_prompt,
-                        resume=False,
-                        generation=1,
-                    )
+                    builder_kwargs: dict[str, Any] = {
+                        "native_uuid": sid,
+                        "cwd": cwd,
+                        "model": bare_model,
+                        "effort": effort,
+                        "system_prompt": system_prompt,
+                        "resume": False,
+                        "generation": 1,
+                    }
+                    try:
+                        sig = inspect.signature(self.launch_builder)
+                        has_var_kw = any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        )
+                        if has_var_kw or "sealed_writer" in sig.parameters:
+                            builder_kwargs["sealed_writer"] = sealed_writer
+                        if has_var_kw or "output_tokens" in sig.parameters:
+                            builder_kwargs["output_tokens"] = output_tokens
+                    except (TypeError, ValueError):
+                        pass
+                    spec = self.launch_builder(session_dir, **builder_kwargs)
                     if not (session_dir / "prompt.md").is_file():
                         launch_mod._write_private(session_dir / "prompt.md", system_prompt.encode("utf-8"))
                     if not (session_dir / "settings.json").is_file():
@@ -1509,6 +1714,8 @@ class Host:
                         role=role,
                         account=account,
                         generation=1,
+                        sealed_writer=sealed_writer,
+                        output_tokens=output_tokens,
                     )
                     launch_mod._write_private(
                         session_dir / "launch.json",
@@ -1567,6 +1774,12 @@ class Host:
                         boot_id_path=self.boot_id_path,
                     )
                     process.close_readers()
+                    if sealed_writer:
+                        raise SendBusy(
+                            "close_requested",
+                            "session close was requested before one-shot writer initialized",
+                            extra={"execution_id": execution_id, "generation": 1},
+                        )
                     return {
                         "execution_id": execution_id,
                         "native_uuid": sid,
@@ -1597,6 +1810,8 @@ class Host:
                 session.initialize_reply = None
                 self.sessions[sid] = session
                 session.start()
+            except SendBusy:
+                raise
             except BaseException:
                 if witness_dict is not None:
                     await close_task.stop_generation(
@@ -1614,14 +1829,7 @@ class Host:
                     session_writers.close_failed_start(tx, session=execution_id, before_process_ran=False)
                 raise
 
-            if auto_initialize and witness_dict is not None:
-                if await_confirmation:
-                    await self._initialize_session(session, is_new_start=True, raise_on_error=True)
-                else:
-                    task = asyncio.create_task(self._initialize_session(session, is_new_start=True, raise_on_error=False))
-                    session.control_tasks.add(task)
-                    task.add_done_callback(session.control_tasks.discard)
-            return {
+            launch_reply: dict[str, Any] = {
                 "execution_id": execution_id,
                 "native_uuid": sid,
                 "generation": 1,
@@ -1632,6 +1840,149 @@ class Host:
                 "spool": spool_path if witness_dict else None,
                 "run_dir": str(session_dir),
             }
+            if not sealed_writer:
+                if auto_initialize and witness_dict is not None:
+                    if await_confirmation:
+                        await self._initialize_session(session, is_new_start=True, raise_on_error=True)
+                    else:
+                        task = asyncio.create_task(
+                            self._initialize_session(session, is_new_start=True, raise_on_error=False)
+                        )
+                        session.control_tasks.add(task)
+                        task.add_done_callback(session.control_tasks.discard)
+                launch_reply["model"] = getattr(session, "confirmed_canonical_model", None)
+                launch_reply["route_supported"] = bool(getattr(session, "route_supported", False))
+                return launch_reply
+
+        # OUTSIDE self.launch_lock (sealed_writer=True): never hold launch_lock across the model turn.
+        if witness_dict is None:
+            session.process.terminate()
+            await session.drained_event.wait()
+            raise SendBusy(
+                "process_witness_unavailable",
+                "child process witness unavailable for one-shot writer",
+                extra={"execution_id": execution_id, "generation": 1},
+            )
+        assert one_shot_user is not None
+        return await self._await_one_shot_writer(
+            session,
+            execution_id=execution_id,
+            witness_dict=witness_dict,
+            one_shot_user=one_shot_user,
+            account=account,
+            launch_reply=launch_reply,
+        )
+
+    async def _await_one_shot_writer(
+        self,
+        session: NativeSession,
+        *,
+        execution_id: str,
+        witness_dict: dict[str, Any],
+        one_shot_user: str,
+        account: Mapping[str, Any] | None,
+        launch_reply: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Await one sealed one-shot Claude writer turn outside launch_lock; stop generation cleanly in finally."""
+        import oc_backend
+
+        try:
+            try:
+                await self._initialize_session(session, is_new_start=True, raise_on_error=True)
+            except SendBusy as err:
+                extra = dict(error_extra(err))
+                extra.setdefault("execution_id", execution_id)
+                extra.setdefault("generation", 1)
+                raise SendBusy(err.code, err.detail, extra=extra) from None
+            except StateRefused as err:
+                extra = dict(err.details) if isinstance(err.details, Mapping) else {}
+                extra.setdefault("execution_id", execution_id)
+                extra.setdefault("generation", 1)
+                raise SendBusy(err.code, err.message, extra=extra) from None
+            except Exception as err:
+                raise SendBusy(
+                    "initialize_failed",
+                    f"one-shot writer initialization failed: {type(err).__name__}: {err}",
+                    extra={"execution_id": execution_id, "generation": 1},
+                ) from None
+
+            if self.stopping:
+                raise SendBusy(
+                    "host_exiting",
+                    "host is exiting; one-shot writer aborted",
+                    extra={"execution_id": execution_id, "generation": 1},
+                )
+
+            session.one_shot_future = asyncio.get_running_loop().create_future()
+            if session.drained_event.is_set() or session.process.returncode is not None:
+                raise SendBusy(
+                    "writer_exited_before_result",
+                    "native Claude process exited before emitting a result frame",
+                    extra={"execution_id": execution_id, "generation": 1},
+                )
+            payload = {
+                "type": "user",
+                "message": {"role": "user", "content": one_shot_user},
+            }
+            session._enqueue_raw(
+                (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"),
+                "one_shot_user",
+                {"execution_id": execution_id},
+            )
+            frame_res = await session.one_shot_future
+        finally:
+            stop_res = await self.stop_session(execution_id, 1, witness=witness_dict, reason="close")
+            if stop_res.get("status") in ("orphans_ended", "already_absent"):
+                await session.drained_event.wait()
+
+        is_error = bool(frame_res.get("is_error"))
+        text = frame_res.get("text") if isinstance(frame_res.get("text"), str) else ""
+        subtype = frame_res.get("subtype")
+        if is_error:
+            raise SendBusy(
+                "claude_writer_error",
+                text.strip() or f"Claude one-shot writer returned is_error=True (subtype={subtype!r})",
+                extra={"execution_id": execution_id, "generation": 1, "subtype": subtype},
+            )
+        if not text.strip():
+            raise SendBusy(
+                "claude_empty_text",
+                f"Claude one-shot writer returned empty text (subtype={subtype!r})",
+                extra={"execution_id": execution_id, "generation": 1, "subtype": subtype},
+            )
+
+        confirmed_model: str | None = getattr(session, "confirmed_canonical_model", None)
+        if confirmed_model is None:
+            mu = frame_res.get("model_usage")
+            if isinstance(mu, Mapping) and len(mu) == 1:
+                raw_m = next(iter(mu.keys()))
+                if isinstance(raw_m, str) and raw_m.strip():
+                    try:
+                        confirmed_model = oc_backend.canonical_model_id("claude", raw_m.strip())
+                    except oc_backend.SeatError:
+                        confirmed_model = None
+
+        account_label: str | None = None
+        if isinstance(account, Mapping):
+            raw_acct = account.get("label") or account.get("identity")
+            if isinstance(raw_acct, str) and raw_acct.strip():
+                account_label = raw_acct.strip()
+        if account_label is None:
+            account_label = _extract_initialize_account_email(getattr(session, "initialize_reply", None))
+
+        reply = dict(launch_reply)
+        reply["model"] = getattr(session, "confirmed_canonical_model", None)
+        reply["route_supported"] = bool(getattr(session, "route_supported", False))
+        reply["writer_result"] = {
+            "text": text,
+            "model": confirmed_model,
+            "account": account_label,
+            "duration_ms": frame_res.get("duration_ms"),
+            "usage": frame_res.get("usage"),
+            "is_error": False,
+            "subtype": subtype,
+        }
+        return reply
 
     # @beacon[
     #   id=claude-headless@Host.fork,
@@ -1981,14 +2332,37 @@ class Host:
                 try:
                     with self.engine_store.read_snapshot() as snap:
                         ro_tx = _SnapshotTx(snap)
+                        sess_rows = snap.read(
+                            "SELECT login, login_scope FROM sessions WHERE id = ?",
+                            (session.execution_id,),
+                        )
+                        expected_identity = sess_rows[0]["login"] if sess_rows else None
+                        expected_scope = sess_rows[0]["login_scope"] if sess_rows else None
+                        outer = reply.get("response") if isinstance(reply, Mapping) else None
+                        init_body = (
+                            outer.get("response")
+                            if isinstance(outer, Mapping) and isinstance(outer.get("response"), Mapping)
+                            else (outer if isinstance(outer, Mapping) else reply)
+                        )
                         for _piece, hook in x4_hooks:
-                            hook(
-                                ro_tx,
-                                phase="initialize",
-                                session=session.execution_id,
-                                generation=session.generation,
-                                reply=reply,
-                            )
+                            x4_kwargs: dict[str, Any] = {
+                                "phase": "initialize",
+                                "session": session.execution_id,
+                                "generation": session.generation,
+                                "reply": init_body,
+                            }
+                            try:
+                                hsig = inspect.signature(hook)
+                                h_var_kw = any(
+                                    p.kind == inspect.Parameter.VAR_KEYWORD for p in hsig.parameters.values()
+                                )
+                                if h_var_kw or "expected_identity" in hsig.parameters:
+                                    x4_kwargs["expected_identity"] = expected_identity
+                                if h_var_kw or "expected_scope" in hsig.parameters:
+                                    x4_kwargs["expected_scope"] = expected_scope
+                            except (TypeError, ValueError):
+                                pass
+                            hook(ro_tx, **x4_kwargs)
                 except Exception:
                     session.ready = False
                     session.closing = True
