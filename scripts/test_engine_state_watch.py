@@ -187,7 +187,8 @@ def test_store_dir_delete_or_move_closes_fd_and_raises_room_watch_error(tmp_path
 def _seed_passing(store: Store) -> None:
     with store.write("state") as tx:
         tx.execute(
-            "INSERT INTO sessions(id, engine, role, started_at) VALUES ('ses_waiter', 'opencode', 'worker', 1)"
+            "INSERT INTO sessions(id, engine, role, holds_seat, covered_seq, close_on_done, started_at) "
+            "VALUES ('ses_waiter', 'opencode', 'worker', 0, 0, 0, 1)"
         )
         message, _ = messages.insert_message(
             tx, key="wait-test", kind="steer", sender=None, to="ses_waiter", body="Work", delivery="steer",

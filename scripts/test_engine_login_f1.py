@@ -143,6 +143,8 @@ def _base_core_row(sid: str, *, engine: str = "claude", role: str = "worker", pa
         "covered_seq": 0,
         "program_kind": "freestanding",
         "run_dir": f"/tmp/run/{sid}" if engine != "opencode" else None,
+        "cwd": f"/tmp/run/{sid}" if engine != "opencode" else None,
+        "effort": "high" if engine != "opencode" else None,
         "close_on_done": 0,
         "excluded_families": None,
         "prompt_source": None,
