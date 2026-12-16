@@ -44,38 +44,37 @@ class _StubWorkflowy:
         return {"success": True}
 
 
-class _RecordingRoom:
-    """Room proxy that records which Room.allocator_* methods were invoked (proving zero direct SQL)."""
+class _RecordingRoom(Room):
+    """Real Room subclass that records which Room.allocator_* methods were invoked (proving zero direct SQL)."""
 
-    def __init__(self, inner: Room, *, overrides: dict | None = None):
-        self._inner = inner
+    def __init__(self, store: Store, *, overrides: dict | None = None):
+        super().__init__(store)
         self._overrides = dict(overrides or {})
-        self.store = inner.store
         self.calls: list[tuple[str, dict]] = []
 
     def allocator_queue(self, **kwargs):
         self.calls.append(("allocator_queue", kwargs))
         if "allocator_queue" in self._overrides:
             return self._overrides["allocator_queue"]
-        return self._inner.allocator_queue(**kwargs)
+        return super().allocator_queue(**kwargs)
 
     def allocator_holds(self, **kwargs):
         self.calls.append(("allocator_holds", kwargs))
         if "allocator_holds" in self._overrides:
             return self._overrides["allocator_holds"]
-        return self._inner.allocator_holds(**kwargs)
+        return super().allocator_holds(**kwargs)
 
     def allocator_spikes(self, **kwargs):
         self.calls.append(("allocator_spikes", kwargs))
         if "allocator_spikes" in self._overrides:
             return self._overrides["allocator_spikes"]
-        return self._inner.allocator_spikes(**kwargs)
+        return super().allocator_spikes(**kwargs)
 
     def allocator_ladders(self, **kwargs):
         self.calls.append(("allocator_ladders", kwargs))
         if "allocator_ladders" in self._overrides:
             return self._overrides["allocator_ladders"]
-        return self._inner.allocator_ladders(**kwargs)
+        return super().allocator_ladders(**kwargs)
 
 
 def _seed_store(store: Store) -> Allocator:
@@ -177,18 +176,19 @@ def _seed_store(store: Store) -> Allocator:
     return alloc
 
 
-def test_mirrors_read_strictly_through_room_and_wrap_store():
-    """queue_snapshot, ladders_snapshot, and sync_*_mirror use Room only and never query SQLite directly."""
+def test_mirrors_read_strictly_through_room():
+    """queue_snapshot, ladders_snapshot, and sync_*_mirror take a Room directly and never query SQLite directly."""
     render_src = (HERE / "engine" / "alloc" / "render.py").read_text(encoding="utf-8")
     assert "store.read(" not in render_src
     assert "SELECT " not in render_src
     assert "_queue_snapshot" not in render_src
     assert "_ladders_snapshot" not in render_src
+    assert "_as_room" not in render_src
 
     store = Store.memory()
     try:
         _seed_store(store)
-        rec = _RecordingRoom(Room.over(store))
+        rec = _RecordingRoom(store)
 
         q_snap = alloc_render.queue_snapshot(rec)
         assert [name for name, _ in rec.calls] == ["allocator_queue", "allocator_holds", "allocator_spikes"]
@@ -224,12 +224,23 @@ def test_mirrors_read_strictly_through_room_and_wrap_store():
         assert "quick-banned" not in l_yaml
         assert 'acceptable: ["quick-sol61-high"]' in l_yaml
 
-        # sync_queue_mirror & sync_ladders_mirror accept both Room and Store (wrapping via Room.over).
+        # sync_queue_mirror & sync_ladders_mirror take a Room directly (callers holding a Store call Room.over).
         wf = _StubWorkflowy()
         res_q = asyncio.run(alloc_render.sync_queue_mirror(rec, wf))
-        res_l = asyncio.run(alloc_render.sync_ladders_mirror(store, wf))
+        res_l = asyncio.run(alloc_render.sync_ladders_mirror(Room.over(store), wf))
         assert res_q["mirror_synced"] is True and res_q["handle"] == alloc_render.MIRROR_HANDLES["queue"]
         assert res_l["mirror_synced"] is True and res_l["handle"] == alloc_render.MIRROR_HANDLES["ladders"]
+        assert len(wf.edits) == 2
+
+        # A raw Store is never silently duck-typed or wrapped into a Room.
+        with pytest.raises(AttributeError):
+            alloc_render.queue_snapshot(store)
+        with pytest.raises(AttributeError):
+            alloc_render.ladders_snapshot(store)
+        with pytest.raises(AttributeError):
+            asyncio.run(alloc_render.sync_queue_mirror(store, wf))
+        with pytest.raises(AttributeError):
+            asyncio.run(alloc_render.sync_ladders_mirror(store, wf))
         assert len(wf.edits) == 2
     finally:
         store.close()
@@ -247,13 +258,13 @@ def test_room_error_envelopes_fail_loudly_without_pushing():
             "error": {"code": "unknown_coverage", "message": "alloc tables unreadable"},
         }
         for failing_method in ("allocator_queue", "allocator_holds", "allocator_spikes"):
-            rec = _RecordingRoom(Room.over(store), overrides={failing_method: err_env})
+            rec = _RecordingRoom(store, overrides={failing_method: err_env})
             wf = _StubWorkflowy()
             with pytest.raises(CoverageError, match="unknown_coverage"):
                 asyncio.run(alloc_render.sync_queue_mirror(rec, wf))
             assert wf.edits == []
 
-        rec_l = _RecordingRoom(Room.over(store), overrides={"allocator_ladders": err_env})
+        rec_l = _RecordingRoom(store, overrides={"allocator_ladders": err_env})
         wf_l = _StubWorkflowy()
         with pytest.raises(CoverageError, match="unknown_coverage"):
             asyncio.run(alloc_render.sync_ladders_mirror(rec_l, wf_l))

@@ -6,11 +6,11 @@ transaction: a mirror failure never rolls back a commit and nothing reads a mirr
 """
 from __future__ import annotations
 
-from contextlib import nullcontext
 from datetime import datetime, timezone
 import inspect
 import json
 
+from ..room import Room
 from .store import CoverageError
 
 MIRROR_HANDLES = {"queue": "[ap:153CP4]", "ladders": "[ap:UM3CSW]"}
@@ -44,20 +44,9 @@ def _bool_or_unrecorded(value) -> str:
     return "true" if value else "false"
 
 
-def _as_room(room_or_store):
-    """Accept a Room directly or wrap a Store via Room.over(store)."""
-    if hasattr(room_or_store, "allocator_queue") or hasattr(room_or_store, "allocator_ladders"):
-        return room_or_store
-    from ..room import Room
-
-    return Room.over(room_or_store)
-
-
-def _snapshot_scope(room):
-    """Share one read-only snapshot across multi-call Room reads when a real Store is attached."""
-    backing = getattr(room, "store", None)
-    opener = getattr(backing, "read_snapshot", None)
-    return opener() if callable(opener) else nullcontext()
+def _snapshot_scope(room: Room):
+    """Share one read-only snapshot across multi-call Room reads."""
+    return room.store.read_snapshot()
 
 
 def _room_items(answer, *, query: str) -> list[dict]:
@@ -82,9 +71,8 @@ def _room_items(answer, *, query: str) -> list[dict]:
     return [dict(row) for row in items if isinstance(row, dict)]
 
 
-def queue_snapshot(room_or_store) -> dict:
-    """The committed queue generation a mirror renders, read strictly through Room."""
-    room = _as_room(room_or_store)
+def queue_snapshot(room: Room) -> dict:
+    """The committed queue generation a mirror renders, read strictly through a Room."""
     with _snapshot_scope(room):
         queue = _room_items(room.allocator_queue(include_removed=False), query="Room.allocator_queue")
         holds = _room_items(room.allocator_holds(active_only=True), query="Room.allocator_holds")
@@ -114,9 +102,8 @@ def queue_snapshot(room_or_store) -> dict:
     }
 
 
-def ladders_snapshot(room_or_store) -> dict:
-    """The committed global ladder generation a mirror renders, read strictly through Room."""
-    room = _as_room(room_or_store)
+def ladders_snapshot(room: Room) -> dict:
+    """The committed global ladder generation a mirror renders, read strictly through a Room."""
     with _snapshot_scope(room):
         raw = _room_items(room.allocator_ladders(resolved=False), query="Room.allocator_ladders")
     ladders = sorted(
@@ -274,11 +261,9 @@ async def _push_note(wf, handle: str, text: str):
     return await pushed if inspect.isawaitable(pushed) else pushed
 
 
-async def _sync(room_or_store, wf, *, kind: str, handle: str) -> dict:
-    """Read the latest committed WAL generation through Room outside any write transaction, then push the mirror."""
-    room = _as_room(room_or_store)
-    store = getattr(room, "store", None)
-    if store is not None and getattr(getattr(store, "db", None), "in_transaction", False):
+async def _sync(room: Room, wf, *, kind: str, handle: str) -> dict:
+    """Read the latest committed WAL generation through a Room outside any write transaction, then push the mirror."""
+    if room.store.db.in_transaction:
         raise RuntimeError("the mirror HTTP push never runs inside a SQLite transaction")
     if kind == "queue":
         snapshot = queue_snapshot(room)
@@ -301,22 +286,22 @@ async def _sync(room_or_store, wf, *, kind: str, handle: str) -> dict:
 #   id=engine-alloc@sync_queue_mirror,
 #   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=Publish the one-way queue mirror strictly after commit outside every SQLite transaction: reads queue, holds and spikes strictly through Room (queue_snapshot, failing loudly on any non-ok Room envelope, zero direct SQL), renders nullable unlined/audit_final/R15 fields as not recorded when NULL, pushes to Workflowy, and reports push failure without rolling SQLite back.,
+#   comment=Publish the one-way queue mirror strictly after commit outside every SQLite transaction: takes a Room, checks room.store.db.in_transaction directly, reads queue, holds and spikes strictly through Room (queue_snapshot under room.store.read_snapshot, failing loudly on any non-ok Room envelope, zero direct SQL), renders nullable unlined/audit_final/R15 fields as not recorded when NULL, pushes to Workflowy, and reports push failure without rolling SQLite back.,
 # ]
-async def sync_queue_mirror(room_or_store, wf, *, handle: str = MIRROR_HANDLES["queue"]) -> dict:
-    """One-way queue mirror: Room snapshot, HTTP push outside SQLite."""
-    return await _sync(room_or_store, wf, kind="queue", handle=handle)
+async def sync_queue_mirror(room: Room, wf, *, handle: str = MIRROR_HANDLES["queue"]) -> dict:
+    """One-way queue mirror: takes a Room, renders committed snapshot, pushes outside SQLite."""
+    return await _sync(room, wf, kind="queue", handle=handle)
 
 
 # @beacon[
 #   id=engine-alloc@sync_ladders_mirror,
 #   slice_labels=opc-allocator,opc-engine,
 #   kind=ast,
-#   comment=Publish the one-way seat-ladders mirror strictly after commit outside every SQLite transaction: reads global ladders and three-tier rungs strictly through Room (ladders_snapshot, failing loudly on non-ok Room envelopes or invalid roles_json, zero direct SQL), omits banned rungs, pushes to Workflowy, and reports push failure without rolling SQLite back.,
+#   comment=Publish the one-way seat-ladders mirror strictly after commit outside every SQLite transaction: takes a Room, checks room.store.db.in_transaction directly, reads global ladders and three-tier rungs strictly through Room (ladders_snapshot under room.store.read_snapshot, failing loudly on non-ok Room envelopes or invalid roles_json, zero direct SQL), omits banned rungs, pushes to Workflowy, and reports push failure without rolling SQLite back.,
 # ]
-async def sync_ladders_mirror(room_or_store, wf, *, handle: str = MIRROR_HANDLES["ladders"]) -> dict:
-    """One-way ladders mirror: Room snapshot, HTTP push outside SQLite."""
-    return await _sync(room_or_store, wf, kind="ladders", handle=handle)
+async def sync_ladders_mirror(room: Room, wf, *, handle: str = MIRROR_HANDLES["ladders"]) -> dict:
+    """One-way ladders mirror: takes a Room, renders committed snapshot, pushes outside SQLite."""
+    return await _sync(room, wf, kind="ladders", handle=handle)
 
 
 # @beacon[
