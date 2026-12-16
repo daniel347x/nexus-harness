@@ -1,25 +1,26 @@
 #!/usr/bin/env bash
-# oc_map_refresh.sh — refresh the map from its successful mark to main (P4 [ap:4DPUFC] rev 2.8, C11).
+# oc_map_refresh.sh — refresh a Cartographer map from its successful mark to main (Unit 4 4g, U4-P15/U4-P17).
 #
 #   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc_map_refresh.sh "<REPO_FOLDER_UUID>" \
-#        --mode folder [--no-probe] [--expect-symbol NAME] [--timeout 600] [--poll 15] [--dry-run]
+#        --mode folder [--no-probe] [--expect-symbol NAME] [--timeout 600] [--poll 15] [--dry-run] [--no-notify]
 #
 # Runs from WSL (where the conductor lives). Same plumbing as oc_seat.sh / oc_self_resume.sh:
 #   • selects Python via _oc_wsl_env.sh ($OC_PY, else the companion ext4 venv, else python3)
-#   • Python resolves the Workflowy dial host and broker_token lazily in oc_view._dial_host() / _token()
-# then hands everything to oc_map_refresh.py. A repository-root --mode folder call plans from its successful
-# refreshed_through mark to main at launch. Every mapped change uses one folder job; the live C11.2 daemon
-# skips unchanged files. A .nexusignore-excluded range advances the mark with no daemon call.
-# A cooldown refusal waits retry_after and re-reads the mark; another call's coverage exits 0.
-# No timer, daemon or pending record is added.
-# Actual folder jobs keep their persistent git-excluded probe and sentinel check. Every job keeps its keyed
-# launch and summary-only status polling. Explicit subfolder calls do not advance the root mark.
-# One final summary line includes mode, folder_refreshes and refreshed_through for the Conductor's record.
-# Exit 0 = the slice and the resolver are current (read the line; a WARNING line is acceptable and is recorded).
-# Non-zero = read the message: 2 usage · 3 refused (overlap / barrier, a cooldown without retry_after, or an explicit
-# targeted call's cooldown) · 4 failed ·
-# 5 timeout (the job is still running detached — poll system.job.status; do NOT launch again).
-# Give the bash tool ~12 minutes so the script's own 10-minute cap fires first.
+#   • Python resolves the Workflowy MCP endpoint strictly via workflowy_endpoint.endpoint() in oc_common.WorkflowyHTTP
+# then hands everything to oc_map_refresh.py. A repository-root --mode folder call resolves the node via the daemon,
+# plans from its fixed mark file (~/.local/state/opencode-companion/map-refresh/<root>.json) to main at launch, and
+# uses one folder job (or advances the mark without a job for a .nexusignore-excluded range).
+# Every refusal (including cooldown_active) exits immediately without sleeping or re-reading.
+# Actual folder jobs keep their persistent git-excluded probe and sentinel check (--no-probe requires --expect-symbol).
+# The mark advances ONLY when the job reports status == "completed" and the sentinel resolves (match_count >= 1).
+# Exit codes:
+#   0 = completed and sentinel resolved (keyed Mail.send notice sent to I-3 calling session when present)
+#   2 = usage / invalid arguments (including --no-probe without --expect-symbol)
+#   3 = refused (cooldown_active, overlap_conflict, coherence_barrier_active, target resolution refusal)
+#   4 = failed / cancelled / corrupt mark / malformed reply
+#   5 = timeout (observation budget expired; mark unchanged — poll system.job.status, do not re-fire)
+#   6 = unknown launch outcome (a refresh job may be running; check system.job.status; do not re-fire)
+#   7 = completed_with_warnings (warnings printed; mark unchanged)
 set -euo pipefail
 _BOUND_SCRIPTS="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 OPC_PRELUDE_SCRIPT=scripts/oc_map_refresh.sh
