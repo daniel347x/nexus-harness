@@ -5579,7 +5579,7 @@ def _verify_timers_in_unit_registry(
 #   id=backup@install_or_show_units,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=CLI entry behind oc.sh backup units [--install]: dynamically discovers all wsl-backup-* unit templates (zero History capture coupling), enforces the X-12 config/field_ownership.toml [[units]] enable-time registry gate before installing or enabling any timer, renders templates with canonical stable_entry paths, installs via sudo -n with daemon-reload and enable --now, and prints timer and service status.,
+#   comment=CLI entry behind oc.sh backup units [--install]: dynamically discovers all wsl-backup-* unit templates (zero History capture coupling), validates every timer against the ONE unit registry via _verify_timers_in_unit_registry (oc_tripwire.check_timer_registry_for_enable), derives manager ('system'|'user'), default unit dir, sudo vs direct writes, and systemctl vs systemctl --user solely from each returned registry row, and prints timer and service status.,
 # ]
 def install_or_show_units(
     cat_or_cfg: Catalog | dict[str, Any],
@@ -5591,34 +5591,109 @@ def install_or_show_units(
     ownership_config: Path | None = None,
 ) -> int:
     """Show or install all dynamically discovered wsl-backup-* units under the X-12 [[units]] registry gate."""
+    import oc_tripwire
+    import tempfile
+
     src = Path(unit_source_dir) if unit_source_dir is not None else UNIT_SOURCE_DIR
-    target_dir = Path(unit_dir) if unit_dir is not None else UNIT_DIR
+    reg_path = Path(ownership_config) if ownership_config is not None else DEFAULT_OWNERSHIP_CONFIG
     all_units, timers = discover_units(src)
-    if install:
-        _verify_timers_in_unit_registry(timers, expected_manager="system", ownership_config=ownership_config)
-        for name, text in render_units(cat_or_cfg, unit_source_dir=src, origin=origin).items():
-            target = target_dir / name
-            current = target.read_text(encoding="utf-8") if target.exists() else None
-            if current != text:
-                _sudo_cmd("tee", str(target), input_text=text)
-                _sudo_cmd("chmod", "0644", str(target))
-                print(f"installed {target}")
-        _sudo_cmd("systemctl", "daemon-reload")
-        if timers:
-            _sudo_cmd("systemctl", "enable", "--now", *timers)
-    done = subprocess.run(
-        ["systemctl", "list-timers", "--all", *timers],
-        capture_output=True,
-        text=True,
-        timeout=60,
+    matched = _verify_timers_in_unit_registry(
+        timers,
+        ownership_config=reg_path,
+        unit_source_dir=src,
     )
-    print((done.stdout or done.stderr).strip())
-    for service in (u for u in all_units if u.endswith(".service")):
-        shown = subprocess.run(
-            ["systemctl", "show", service, "-p", "Result", "-p", "ExecMainStatus", "-p", "ExecMainExitTimestamp"],
+
+    def _manager_for(unit_name: str) -> str:
+        timer_name = unit_name if unit_name.endswith(".timer") else unit_name.removesuffix(".service") + ".timer"
+        row = matched.get(timer_name)
+        if row is None:
+            raise GuardError(f"X-12 unit registry refusal: unit {unit_name!r} has no registry row for {timer_name!r}")
+        mgr = row["manager"]
+        if mgr not in ("system", "user"):
+            raise GuardError(f"X-12 unit registry refusal: invalid manager {mgr!r} for {timer_name!r}")
+        return mgr
+
+    def _dir_for(manager: str) -> Path:
+        if unit_dir is not None:
+            return Path(unit_dir)
+        if manager == "system":
+            return Path("/etc/systemd/system")
+        return Path.home() / ".config" / "systemd" / "user"
+
+    def _write_user_unit(target: Path, content: str) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(content.encode("utf-8"))
+            os.chmod(tmp_name, 0o644)
+            os.replace(tmp_name, target)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def _run_user_systemctl(*args: str) -> str:
+        res = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"systemctl --user {' '.join(args)}: {(res.stderr or res.stdout).strip()}")
+        return res.stdout
+
+    managers_in_order = list(dict.fromkeys(_manager_for(timer) for timer in timers))
+    if install:
+        rendered = render_units(cat_or_cfg, unit_source_dir=src, origin=origin)
+        for name, text in rendered.items():
+            mgr = _manager_for(name)
+            target = _dir_for(mgr) / name
+            current = target.read_text(encoding="utf-8") if target.exists() and not target.is_symlink() else None
+            if current != text:
+                if mgr == "system":
+                    _sudo_cmd("tee", str(target), input_text=text)
+                    _sudo_cmd("chmod", "0644", str(target))
+                else:
+                    _write_user_unit(target, text)
+                print(f"installed {target}")
+        for timer in timers:
+            mgr = _manager_for(timer)
+            timer_target = _dir_for(mgr) / timer
+            if timer_target.exists():
+                try:
+                    oc_tripwire.check_timer_registry_for_enable(
+                        timer,
+                        manager=mgr,
+                        timer_path=timer_target,
+                        registry_path=reg_path,
+                    )
+                except (OSError, ValueError) as error:
+                    raise GuardError(f"X-12 unit registry refusal ({reg_path}): {error}") from error
+        for mgr in managers_in_order:
+            mgr_timers = tuple(t for t in timers if _manager_for(t) == mgr)
+            if mgr == "system":
+                _sudo_cmd("systemctl", "daemon-reload")
+                if mgr_timers:
+                    _sudo_cmd("systemctl", "enable", "--now", *mgr_timers)
+            else:
+                _run_user_systemctl("daemon-reload")
+                if mgr_timers:
+                    _run_user_systemctl("enable", "--now", *mgr_timers)
+    for mgr in managers_in_order:
+        mgr_timers = tuple(t for t in timers if _manager_for(t) == mgr)
+        prefix = ["systemctl"] if mgr == "system" else ["systemctl", "--user"]
+        done = subprocess.run(
+            [*prefix, "list-timers", "--all", *mgr_timers],
             capture_output=True,
             text=True,
-            timeout=60,
+        )
+        print((done.stdout or done.stderr).strip())
+    for service in (u for u in all_units if u.endswith(".service")):
+        mgr = _manager_for(service)
+        prefix = ["systemctl"] if mgr == "system" else ["systemctl", "--user"]
+        shown = subprocess.run(
+            [*prefix, "show", service, "-p", "Result", "-p", "ExecMainStatus", "-p", "ExecMainExitTimestamp"],
+            capture_output=True,
+            text=True,
         )
         print(f"{service}: " + " ".join(shown.stdout.split()))
     return 0

@@ -858,32 +858,89 @@ def test_no_suppress_and_no_sqlite_master_in_catalog_and_engine(tmp_path):
 
 
 def test_install_or_show_units_enforces_x12_registry_gate_and_no_history_coupling(tmp_path, monkeypatch):
-    """X-12 + U8-P9: install_or_show_units verifies every discovered timer against [[units]] and has zero history_capture_units coupling."""
+    """X-12 + U8-P9: install_or_show_units derives manager, unit_dir, sudo, and systemctl flags solely from [[units]]."""
     src_text = (SCRIPTS_DIR / "backup" / "engine.py").read_text(encoding="utf-8")
     assert "history_capture_units" not in src_text
 
     # Real config/field_ownership.toml admits all 6 discovered wsl-backup-*.timer units.
-    _all_units, timers = engine.discover_units()
+    all_units, timers = engine.discover_units()
     assert len(timers) == 6
     matched = engine._verify_timers_in_unit_registry(timers)
     assert set(matched) == set(timers)
     assert all(row["manager"] == "system" and row["halt_class"] == "pause" for row in matched.values())
 
-    # Missing timer row refuses loudly before any sudo/install write!
+    sudo_calls: list[tuple[str, ...]] = []
+    sub_calls: list[tuple[str, ...]] = []
+
+    def fake_sudo(*cmd, input_text=None):
+        sudo_calls.append(cmd)
+        if cmd[0] == "tee":
+            Path(cmd[1]).write_text(input_text or "", encoding="utf-8")
+        return ""
+
+    def fake_run(argv, **kwargs):
+        assert "timeout" not in kwargs
+        sub_calls.append(tuple(argv))
+        return engine.subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+    monkeypatch.setattr(engine, "_sudo_cmd", fake_sudo)
+    monkeypatch.setattr(engine.subprocess, "run", fake_run)
+
+    # Missing timer row refuses loudly before any sudo/install write or systemctl call.
     bad_reg = tmp_path / "missing-unit.toml"
     bad_reg.write_text(
         '[[units]]\nunit = "wsl-backup-15m.service"\nowner_unit = "unit8"\nmanager = "system"\nclass = "timer_job"\ntimer = "wsl-backup-15m.timer"\nhalt_class = "pause"\n',
         encoding="utf-8",
     )
-    sudo_calls: list[tuple[str, ...]] = []
-    monkeypatch.setattr(engine, "_sudo_cmd", lambda *cmd, **kw: (sudo_calls.append(cmd), "")[1])
     with pytest.raises(engine.GuardError, match="absent"):
         engine.install_or_show_units({"user": "tester", "home": str(tmp_path)}, install=True, ownership_config=bad_reg)
-    assert sudo_calls == []
+    assert sudo_calls == [] and sub_calls == []
 
-    # Wrong manager refuses loudly before any sudo/install write!
-    wrong_mgr = tmp_path / "wrong-mgr.toml"
-    wrong_mgr.write_text(
+    # Real manager="system" registry uses sudo -n + system systemctl (zero --user).
+    sys_dir = tmp_path / "sys-units"
+    sys_dir.mkdir()
+    assert engine.install_or_show_units(
+        {"user": "tester", "home": str(tmp_path)},
+        install=True,
+        unit_dir=sys_dir,
+    ) == 0
+    assert all((sys_dir / u).is_file() for u in all_units)
+    assert ("systemctl", "daemon-reload") in sudo_calls
+    assert ("systemctl", "enable", "--now", *timers) in sudo_calls
+    assert ("systemctl", "list-timers", "--all", *timers) in sub_calls
+    assert all("--user" not in cmd for cmd in sudo_calls + sub_calls)
+
+    # Synthetic manager="user" registry installs to ~/.config/systemd/user with zero sudo and uses systemctl --user.
+    fake_home = tmp_path / "fake-home"
+    fake_home.mkdir()
+    monkeypatch.setattr(engine.Path, "home", classmethod(lambda cls: fake_home))
+    user_reg = tmp_path / "user-mgr.toml"
+    user_reg.write_text(
+        "\n".join(
+            f'[[units]]\nunit = "{t.removesuffix(".timer")}.service"\nowner_unit = "unit8"\n'
+            f'manager = "user"\nclass = "timer_job"\ntimer = "{t}"\nhalt_class = "pause"\n'
+            for t in timers
+        ),
+        encoding="utf-8",
+    )
+    sudo_calls.clear()
+    sub_calls.clear()
+    assert engine.install_or_show_units(
+        {"user": "tester", "home": str(fake_home)},
+        install=True,
+        ownership_config=user_reg,
+    ) == 0
+    user_dir = fake_home / ".config" / "systemd" / "user"
+    assert all((user_dir / u).is_file() for u in all_units)
+    assert sudo_calls == []
+    assert ("systemctl", "--user", "daemon-reload") in sub_calls
+    assert ("systemctl", "--user", "enable", "--now", *timers) in sub_calls
+    assert ("systemctl", "--user", "list-timers", "--all", *timers) in sub_calls
+    assert ("systemctl", "--user", "show", "wsl-backup-15m.service", "-p", "Result", "-p", "ExecMainStatus", "-p", "ExecMainExitTimestamp") in sub_calls
+
+    # Mixed registry (wsl-backup-15m.timer user, others system) follows each timer's declared manager.
+    mixed_reg = tmp_path / "mixed-mgr.toml"
+    mixed_reg.write_text(
         "\n".join(
             f'[[units]]\nunit = "{t.removesuffix(".timer")}.service"\nowner_unit = "unit8"\n'
             f'manager = "{"user" if t == "wsl-backup-15m.timer" else "system"}"\n'
@@ -892,9 +949,35 @@ def test_install_or_show_units_enforces_x12_registry_gate_and_no_history_couplin
         ),
         encoding="utf-8",
     )
-    with pytest.raises(engine.GuardError, match="manager='user'"):
-        engine.install_or_show_units({"user": "tester", "home": str(tmp_path)}, install=True, ownership_config=wrong_mgr)
-    assert sudo_calls == []
+    mixed_dir = tmp_path / "mixed-units"
+    mixed_dir.mkdir()
+    sudo_calls.clear()
+    sub_calls.clear()
+    assert engine.install_or_show_units(
+        {"user": "tester", "home": str(fake_home)},
+        install=True,
+        unit_dir=mixed_dir,
+        ownership_config=mixed_reg,
+    ) == 0
+    other_timers = tuple(t for t in timers if t != "wsl-backup-15m.timer")
+    assert all("wsl-backup-15m" not in " ".join(c) for c in sudo_calls)
+    assert ("systemctl", "enable", "--now", *other_timers) in sudo_calls
+    assert ("systemctl", "--user", "enable", "--now", "wsl-backup-15m.timer") in sub_calls
+    assert (mixed_dir / "wsl-backup-15m.timer").is_file()
+
+    # Target timer_path under systemd/user/ disagrees with manager="system" and refuses before reload/enable.
+    bad_dir = tmp_path / "systemd" / "user"
+    bad_dir.mkdir(parents=True)
+    sudo_calls.clear()
+    sub_calls.clear()
+    with pytest.raises(engine.GuardError, match="timer_path_manager_mismatch"):
+        engine.install_or_show_units(
+            {"user": "tester", "home": str(fake_home)},
+            install=True,
+            unit_dir=bad_dir,
+        )
+    assert not any(cmd[0] == "systemctl" for cmd in sudo_calls)
+    assert sub_calls == []
 
 
 # ---------------------------------------------------------------- WO1: missing_required is never a good copy ([ap:T5RPDX])
