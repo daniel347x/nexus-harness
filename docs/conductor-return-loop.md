@@ -2,7 +2,7 @@
 
 > Destination 2 guide reconciled against joined `oc.sh ring` (`e55334dcf`), `oc.sh step` (`727400dbd`), Desk `8a`, and Dan's `[ap:U2PV19]` cut at `d2/part2 @ 271adb461`; `M2`/`M3`, `O1` and `O5` client edges remain pending 10d source-edge reconciliation and C7 activation.
 
-Under Destination 2, one engine store (`engine.sqlite3`), one read path (`Room` / `oc.sh room`), one Mail queue and one engine loop carry every job dispatch, completion ring and Conductor wake. There is no Switchboard (`engine/switchboard/**` deleted), no `sb_commitments` table, no `oc_step` baton journal, and no caller-owned waiting shell.
+Under Destination 2, one engine store (`engine.sqlite3`), one read path (`Room` / `oc.sh room`), one Mail queue and one engine loop carry every job dispatch, completion ring and Conductor wake. There is no Switchboard, no automatic commitment table, no `oc_step` baton journal, and no caller-owned waiting shell.
 
 The Toolkit owns judgment and routing: When a worker returns [ap:IFLO88], Starting workers [ap:X87LXF], the side channel [ap:RIXJ62] and, for relay series, RELAY SERIES [ap:24ZVP5]. This page is the operator form for how dispatches, rings, stops, `fork_return` and the five-minute Desk flow connect.
 
