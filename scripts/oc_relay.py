@@ -1380,10 +1380,10 @@ def utc_now() -> str:
 
 
 def series_core(handle: str) -> str:
-    import oc_stamp
-    value = oc_stamp.ap_handle(handle)
-    if not value:
-        raise FormError("The series must be an Anchor Point handle")
+    try:
+        value = canon_ap(handle)
+    except (TypeError, ValueError):
+        raise FormError("The series must be an Anchor Point handle") from None
     return value[4:-1]
 
 

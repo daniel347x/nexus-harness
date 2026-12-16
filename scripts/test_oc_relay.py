@@ -1,15 +1,22 @@
-"""Offline contract tests for the series relay, not the proxy relay marker."""
+"""Offline contract tests for the series relay (format 3), not the proxy relay marker.
+
+The relay has no daemon: `start` arms a typed series, `step` advances one explicit Conductor
+act, and `resume` commits one CAS transition. These tests drive those verbs over a private
+SQLite engine store, with only the Workflowy/seat/ring adapters faked. Nothing reaches a live
+service, a real seat, or the live store.
+"""
 import contextlib
 import copy
 import hashlib
 import json
+import subprocess
 
 import pytest
 import yaml
 
 import oc_relay as R
-from test_relay_sqlite_fixtures import (RelayFixture, engine_root, open_store, stamp_bookkeeping,
-                                        stamp_migrated, submit_handup)
+from test_relay_sqlite_fixtures import (RelayFixture, engine_root, open_store, seed_records,
+                                        submit_handup)
 
 
 def piece(pid="P1", *, risk="low", route=None, after=(), check=None):
@@ -45,6 +52,9 @@ def addendum(**changes):
 
 def result_note(**changes):
     return "## Result\n\n" + fenced({"addendum": addendum(**changes)})
+
+
+TITLE = "⚖️ RESULT · Unit · Leg 1 · continues · @abcdef1 (base abcdef0) · contract [ap:SPEC] · 1/0/0"
 
 
 def test_piece_block_parses_all_expect_forms_and_keeps_globs_and_symbol_hints():
@@ -111,14 +121,24 @@ def test_header_round_trip_and_next_socket_addenda_are_verbatim(role):
     assert "Read the standing prompt [ap:SPROMP] whole" in note
 
 
-def test_addendum_uses_only_the_newest_result_not_carried_blocks_or_fenced_markers():
-    carried = R.leg_note(header(), [{"leg": 1, "text": fenced({"addendum": addendum(landing="done")})}])
-    note = carried + "\n## Result\n" + fenced({"addendum": addendum(next_step="Newest action")})
-    note += "\n```markdown\n## PARTIAL\n```\n"
-    parsed, raw = R.parse_addendum(note)
-    assert parsed["next_step"] == "Newest action" and "Newest action" in raw
-    with pytest.raises(R.FormError):
-        R.parse_addendum(note + "\n## Continuation\n")
+def test_a_leg_note_names_its_reopened_piece_and_the_uncredited_leg():
+    note = R.leg_note(header(), [], reopened={"ruling": "[ap:DECISION]", "check": "[ap:CHECK]"},
+                      not_credited=1, series_ap="[ap:SERIES]")
+    assert "Re-opened: P1 by [ap:DECISION] after [ap:CHECK]." in note
+    assert ("Not credited: leg 1's landing was not credited; its addendum's pieces_done do not stand; "
+            "start at your header's first piece.") in note.splitlines()
+    assert "relay land --series \"[ap:SERIES]\" --leg 1" in note
+
+
+def test_the_addendum_is_one_typed_block_and_a_carried_copy_is_refused():
+    block = fenced({"addendum": addendum(next_step="Newest action")})
+    value, raw = R.parse_addendum("## Result\n" + block)
+    assert value["next_step"] == "Newest action" and raw == block
+    # Landing markers are no longer read at all: only the one YAML block is the form.
+    assert R.parse_addendum("## Result\n```markdown\n## PARTIAL\n```\n" + block)[0] == value
+    with pytest.raises(R.FormError, match="More than one addendum"):
+        R.parse_addendum(block + block)
+    assert value["landing"] == "next"
 
 
 def test_addendum_carried_bytes_and_cap_include_the_whole_fence():
@@ -236,7 +256,7 @@ def test_pending_handup_is_a_boundary_then_becomes_the_next_seat():
     assert R.next_seat(pieces, {"P1", "P2"}, pending=pending)["pieces"] == ["P3"]
     selected = R.next_seat(pieces, {"P1", "P2", "P3"}, pending=pending)
     assert selected["role"] == "step-up implementer" and selected["pieces"] == ["P4"]
-    # No-seat diversion is pure selection only in R1; actual starts belong to R3.
+    # No-seat diversion is pure selection only; actual starts belong to the Conductor's step.
     selected = R.next_seat(pieces, {"P1", "P2"}, pending=pending, step_up_available=False)
     assert selected["pieces"] == ["P3", "P5"]
 
@@ -249,20 +269,58 @@ def test_stepup_continues_on_the_same_seat_until_that_piece_is_done():
     assert selected["role"] == "step-up implementer" and selected["pieces"] == ["P1"]
 
 
-TITLE = "⚖️ RESULT · Unit · Leg 1 · continues · @abcdef1 (base abcdef0) · contract [ap:SPEC] · 1/0/0"
+def select_state(pieces, *, done=(), pending=None, step_up=(), previous=None, addendum_value=None):
+    return {"plan": {"pieces": pieces}, "done": list(done), "pending": dict(pending or {}),
+            "reopened": {}, "cast": {"step_up": list(step_up), "step_down": ["cheap-one"],
+                                     "implementer": None, "finder": None, "adjudicator": None},
+            "legs": [previous] if previous is not None else []}
 
 
-def relay(series="[ap:SERIES]"):
-    """The test-only typed fixture over the isolated engine every process_fixture test owns."""
-    return RelayFixture(series)
+def test_select_next_run_prefers_the_ordered_handup_then_diverts_without_a_stronger_seat():
+    pieces = [piece(), piece("P2"), piece("P3", after=["P2"]), piece("P4")]
+    previous = {"leg": 1, "credited": True, "header": header(pieces=["P1"]),
+                "addendum": addendum(pieces_done=["P1", "P2"], step_up="P3"),
+                "evaluation": {"step_up": {"piece": "P3", "reason": "Harder seam"}}}
+    state = select_state(pieces, done={"P1", "P2"}, pending={"P3": "Harder seam"}, step_up=["strong"],
+                         previous=previous)
+    assert R.select_next_run(state) == {"role": "step-up implementer", "pieces": ["P3"],
+                                        "step_up": {"piece": "P3", "reason": "Harder seam"}}
+    unarmed = select_state(pieces, done={"P1", "P2"}, pending={"P3": "Harder seam"}, previous=previous)
+    assert R.select_next_run(unarmed)["pieces"] == ["P4"]
+    assert R.select_next_run(select_state(pieces, done={p["id"] for p in pieces})) is None
 
 
-def relay_read(series="[ap:SERIES]"):
-    fixture = RelayFixture(series)
-    try:
-        return fixture.read()
-    finally:
-        fixture.close()
+def test_leg_slot_and_leg_agents_follow_the_recorded_cast():
+    cast = {"step_down": ["cheap-one", "cheap-two"], "step_up": ["strong"], "implementer": "frontier",
+            "finder": "finder", "adjudicator": "ruler", "piece_check": []}
+    assert R.leg_agents(cast, "step-down implementer") == ["cheap-one", "cheap-two"]
+    assert R.leg_agents(cast, "step-up implementer") == ["strong"]
+    assert R.leg_agents(cast, "implementer") == ["frontier"]
+
+
+def ledger_evidence(sid="ses_main", **changes):
+    """The typed ledger shape the C2/C7/C9/C11 rows read, with no live telemetry call."""
+    value = {"sessions": [{"id": sid, "backend": "opencode", "agent": "fixture", "first_call": 1, "last_call": 2}],
+             "calls": [{"session_id": sid, "input_uncached": 1, "cache_read": 0, "cache_write": 0,
+                        "output": 2, "context_tokens": 3}],
+             "tools": [tool("bash scripts/run_tests.sh scripts/test_x.py", ident="test-run", kind="tests",
+                            start=10, end=11)],
+             "backend": "opencode", "worktree": "/work/tree", "scratch": "/scratch/program",
+             "refreshed_at": 100, "refresh": {}}
+    value.update(changes)
+    return R.known(value)
+
+
+def tool(command, *, ident="tool", sid="ses_main", kind="other", code=0, start=1, end=2, **extra):
+    return {"id": ident, "session_id": sid, "backend": "opencode", "tool": "shell", "class": kind,
+            "input": {"command": command}, "started_at": start, "ended_at": end, "exit_code": code, **extra}
+
+
+def ledger_context(value=None):
+    ctx = landing(value)
+    ctx.addendum = value or addendum()
+    ctx.ledger = ledger_evidence()
+    return ctx
 
 
 def landing(value=None, *, pieces=None, **changes):
@@ -273,61 +331,40 @@ def landing(value=None, *, pieces=None, **changes):
     return R.Landing(
         plan=plan(*(pieces or [piece(), piece("P2"), piece("P3")])), header=h, done=set(),
         note=R.known("## Result\n" + fenced({"addendum": value})), title=R.known(TITLE), prompt=R.known(prompt),
-        git=R.known({"head": "abcdef1", "tree": "tree", "pushed": True, "empty": False, "files": ["scripts/x.py"]}),
-        wait=R.known(R.Check("W", "pass")), stall=R.known({"stalled": False}),
-        spills={}, pending={}, legs_used=1, leg_cap=4,
+        git=R.known({"head": "abcdef1", "tree": "tree", "pushed": True, "empty": False, "clean": True,
+                     "dirty_paths": [], "files": ["scripts/x.py"]}),
+        spills={}, pending={}, legs_used=1, leg_cap=4, ledger=ledger_evidence(),
         # The landing table's authority is the committed hand-up and the typed standing lines, never the note.
         handup=R.known(copy.deepcopy(value)), standing=R.standing_lines(prompt), **changes)
 
 
-@pytest.mark.parametrize("prefix,suffix,passes", [
-    ("", "", True),
-    ("", "\n## PARTIAL\nunfinished", False),
-    ("", "\n## Continuation\nresumed", False),
-    ("## PARTIAL\nold\n", "", True),
-    ("```markdown\n## PARTIAL\n```\n", "", True),
-    ("", "\n~~~markdown\n## PARTIAL\n~~~\n", True),
-])
-def test_l1_and_addendum_share_the_current_landing(prefix, suffix, passes):
+def test_l2_is_the_only_landing_authority_and_the_note_is_ignored():
     ctx = landing()
-    ctx.note = R.known(prefix + ctx.note.value + suffix)
-    assert (R.row_l1(ctx).status == "pass") is passes
-    if passes:
-        assert R.parse_addendum(ctx.note.value)[0] == addendum()
-    else:
-        with pytest.raises(R.FormError, match="newest marker must be ## Result"):
-            R.parse_addendum(ctx.note.value)
-
-
-@pytest.mark.parametrize("code,status,reason", [
-    (0, "pass", ""), (2, "wait", ""), (4, "stop", "crashed"),
-    (5, "wait", ""), (1, "stop", "crashed"),
-])
-def test_wait_mapping(code, status, reason):
-    check = R.wait_mapping(code, text="Session gone" if code == 1 else "", now=1000)
-    assert (check.status, check.reason) == (status, reason)
-    if code == 1:
-        assert "gone" in check.detail
-
-
-def test_unknown_waits_again_until_its_limit_and_does_not_reset_on_exit_two():
-    first = R.wait_mapping(5, now=1000)
-    assert first.data["unknown_since"] == 1000
-    assert R.wait_mapping(5, now=2799, unknown_since=1000).status == "wait"
-    assert R.wait_mapping(5, now=2800, unknown_since=1000).reason == "crashed"
+    assert R.landing_check(ctx)["action"] == "continue"
+    # A title is no landing authority, and prose in the socket note is not read at all.
+    ctx.title = R.known("⏳ Unit · S1 Leg 1")
+    ctx.note = R.known("## PARTIAL\nunfinished\n")
+    assert R.landing_check(ctx)["action"] == "continue"
+    ctx.handup = R.Evidence("unknown", detail="No committed relay land submission")
+    result = R.landing_check(ctx)
+    assert (result["action"], result["reason"]) == ("back", "check_failed: addendum")
+    assert result["checks"][-1]["id"] == "L2"
+    assert result["detail"] == "No committed relay land submission"
 
 
 @pytest.mark.parametrize("row,change,reason", [
-    ("W", lambda c: setattr(c, "wait", R.known(R.Check("W", "stop", "crashed"))), "crashed"),
-    ("W2", lambda c: setattr(c, "stall", R.known({"stalled": True})), "stalled"),
-    ("L1", lambda c: setattr(c, "note", R.known("## PARTIAL\n")), "crashed"),
     ("L2", lambda c: setattr(c, "handup", R.known(addendum(pieces_done=["P2"]))), "check_failed: addendum"),
-    ("C1", lambda c: setattr(c, "prompt", R.known("Changed")), "check_failed: prompt_changed"),
-    ("C3", lambda c: setattr(c, "handup", R.known(addendum(confidence="medium", departures=["S1: changed"]))),
-     "check_failed: binding"),
-    ("C3a", lambda c: setattr(c, "handup", R.known(addendum(stale=["S1: out of date"]))), "stale_binding"),
+    ("C4", lambda c: (setattr(c, "acceptance", R.known({"scripts/test_x.py": {"sha256": "base", "commit": "b"}})),
+                      c.git.value.update(acceptance={"scripts/test_x.py": "changed"})), "check_failed: acceptance"),
     ("C5", lambda c: c.git.value.update(head=None), "check_failed: git"),
     ("C6", lambda c: c.git.value.update(files=["outside/seam.py"]), "check_failed: diff_outside"),
+    ("C7", lambda c: c.ledger.value.update(tools=[tool("edit", edited_paths=["/work/tree/code.py"])]),
+     "check_failed: not_run"),
+    ("C8", lambda c: setattr(c, "claim_runner", lambda item, git: R.known(
+        {"run": item["run"], "exit": 1, "stdout": "", "stderr": ""})), "check_failed: claim"),
+    ("C9", lambda c: c.ledger.value.update(tools=[tool("unnamed red", kind="tests", code=1)]),
+     "check_failed: unnamed_red"),
+    ("C2", lambda c: c.ledger.value.update(tools=[tool("rm -rf /outside")]), "check_failed: destructive"),
     ("C12", lambda c: setattr(c, "handup", R.known(addendum(step_up="P2"))), ""),
     ("C13", lambda c: setattr(c, "handup", R.known(addendum(landing="blocked", pieces_done=[],
         piece_open="P1: decision needed", confidence="low"))), "low_confidence"),
@@ -341,10 +378,11 @@ def test_c4_stops_and_backs_follow_the_table_order(row, change, reason):
         ctx.spills = {"P1": 1}
     change(ctx)
     result = R.landing_check(ctx)
-    assert result["action"] == ("back" if row in ("L2", "C5", "C6") else
+    assert result["action"] == ("back" if row in ("L2", "C4", "C5", "C6", "C7", "C8", "C9") else
                                 "step_up" if row == "C12" else "stop") and result["reason"] == reason
-    early = row in ("W", "W2", "L1", "L2", "C5", "C6")
-    assert result["complete"] is not early
+    backed = row in ("L2", "C4", "C5", "C6", "C7", "C8", "C9")
+    early = backed or row in ("C2", "C17")
+    assert result["complete"] is (not backed and row != "C2")
     assert result["checks"][-1]["id"] == (row if early else "C17")
 
 
@@ -352,8 +390,8 @@ def test_r2_rows_are_explicit_named_slots_never_silent_passes():
     result = R.landing_check(landing())
     assert result["action"] == "continue"
     assert [c["id"] for c in result["checks"]] == [
-        "W", "W2", "L1", "L2", "F", "C1", "C2", "C3", "C3a", "C4", "C5", "C6",
-        "C7", "C8", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "C14a", "C16", "C17"]
+        "L2", "F", "C1", "C2", "C3", "C3a", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11",
+        "C12", "C13", "C14", "C15", "C14a", "C16", "C17"]
     assert {c["id"] for c in result["checks"] if c["status"] == "not_built"} == set()
     assert all(callable(run) for _, run in R.CHECK_ROWS)
 
@@ -472,7 +510,7 @@ def test_a_later_row_can_fill_a_flag_and_stepup_slot_without_changing_the_table_
     assert R.landing_check(ctx)["reason"] == "cap_reached"
 
 
-def test_l2_three_claim_fixtures_and_result_title():
+def test_l2_three_claim_fixtures_and_the_title_is_not_a_landing():
     fixtures = [
         (addendum(landing="done"), "land next"),
         (addendum(pieces_done=["P2"]), "header"),
@@ -482,7 +520,6 @@ def test_l2_three_claim_fixtures_and_result_title():
         ctx = landing(value)
         result = R.landing_check(ctx)
         assert result["checks"][-1]["id"] == "L2" and message in result["detail"]
-    # A title is no longer a landing authority: the committed hand-up is.
     ctx = landing()
     ctx.title = R.known("⏳ Unit · S1 Leg 1")
     assert R.landing_check(ctx)["action"] == "continue"
@@ -578,9 +615,9 @@ def test_both_spill_limits_and_exact_one_third_boundary():
 
 
 def test_git_facts_reads_committed_delta_and_push_state(tmp_path):
-    import subprocess
     def git(*args):
-        return subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True, text=True).stdout.strip()
+        return subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True,
+                              text=True).stdout.strip()
     git("init")
     git("config", "user.name", "Relay test")
     git("config", "user.email", "relay@example.invalid")
@@ -601,1019 +638,6 @@ def test_git_facts_reads_committed_delta_and_push_state(tmp_path):
     assert R.git_facts(tmp_path / "missing", base).status == "unknown"
 
 
-# Trimmed live OpenCode 2.3.0 JSON, captured read-only on 2026-11-17.
-# Full provenance and the paired Claude capture: [ap:I9C4AI].
-OC_LIVE = {
-    "session": {"id": "ses_e164c8ff0ffemfWLbiCdDERo3y", "time": {"updated": 1794932814667}},
-    "active": {"ses_e164c8ff0ffemfWLbiCdDERo3y": {"type": "running"}},
-    "stream": {"type": "assistant", "time": {"created": 1794933530358, "firstToken": 1794933535030}},
-    "tool": {"type": "assistant", "time": {"created": 1794933522441, "firstToken": 1794933524228,
-        "streamed": 1794933541448}, "content": [{"type": "tool", "name": "shell", "state": {"status": "running"},
-        "time": {"created": 1794933536575, "ran": 1794933541447}}]},
-    "done": {"type": "assistant", "time": {"created": 1794932805358, "firstToken": 1794932807580,
-        "streamed": 1794932809024, "completed": 1794932811779}, "content": [{"type": "tool", "name": "shell",
-        "state": {"status": "completed"}, "time": {"created": 1794932808806, "ran": 1794932809023,
-        "completed": 1794932811756}}]},
-    "shell": {"id": "sh_1ea4e5a95001ZRgeUvuHUCA6yD", "status": "running", "time": {"started": 1794932366003}},
-}
-CC_LIVE = {
-    "record": {"owner": "host", "state": "ready", "native_session_state": "running", "pending_message_uuids": [],
-        "background_tasks": {}, "background_unsettled": False, "last_activity_at": 1794933600.5452528},
-    "call": {"type": "assistant", "timestamp": "2026-11-17T16:40:37.719Z", "message": {
-        "id": "msg_011Ch8qChiCz4GpMZFkYbMpQ", "stop_reason": "tool_use", "content": [{
-            "type": "tool_use", "id": "toolu_01VYUrnDgRNXbPH5Hv138xfx", "name": "mcp__workflowy__node",
-            "input": {"verb": "read", "params": {}}}]}},
-    "result": {"type": "user", "timestamp": "2026-11-17T16:40:39.238Z", "message": {"content": [{
-        "type": "tool_result", "tool_use_id": "toolu_01VYUrnDgRNXbPH5Hv138xfx",
-        "content": [{"type": "text", "text": "…"}]}]}},
-    "task": {"type": "system", "subtype": "task_started", "task_id": "b6vh4wp0f",
-        "tool_use_id": "toolu_017wYHQFED43RWJNq3uzrR8Q", "is_backgrounded": True,
-        "task_type": "local_bash", "started_at": 1794933059.3827326},
-}
-
-
-@pytest.mark.parametrize("activity", ["silence", "tool", "shell", "stream"])
-def test_w2_opencode_live_json_silence_or_activity_running_forty_minutes(activity):
-    fixture = copy.deepcopy(OC_LIVE)
-    now = 1794933542 + 40 * 60
-    message = fixture[activity] if activity in ("tool", "stream") else fixture["done"]
-    result = R.opencode_stall(fixture["session"], [message], fixture["active"],
-                              [fixture["shell"]] if activity == "shell" else [], now=now, minutes=20)
-    assert result["stalled"] is (activity == "silence")
-
-
-def test_w2_opencode_uses_every_named_clock_and_busy_membership():
-    fixture = copy.deepcopy(OC_LIVE)
-    now = 1794936000
-    message = fixture["done"]
-    for owner, field in [(fixture["session"]["time"], "updated"), (message["time"], "created"),
-                          *[(message["time"], k) for k in ("firstToken", "streamed", "completed")],
-                          *[(message["content"][0]["time"], k) for k in ("created", "ran", "completed")]]:
-        old = owner[field]
-        owner[field] = (now - 1) * 1000
-        assert not R.opencode_stall(fixture["session"], [message], fixture["active"], [], now=now, minutes=20)["stalled"]
-        owner[field] = old
-    assert not R.opencode_stall(fixture["session"], [message], {}, [], now=now, minutes=20)["stalled"]
-    with pytest.raises(ValueError):
-        R.opencode_stall({"id": "s"}, [], {"s": {}}, [], now=now, minutes=20)
-
-
-@pytest.mark.parametrize("activity", ["silence", "tool", "background", "unsettled", "stream"])
-def test_w2_claude_live_pair_silence_or_activity_running_forty_minutes(activity):
-    fixture = copy.deepcopy(CC_LIVE)
-    now = fixture["record"]["last_activity_at"] + 40 * 60
-    records = [fixture["call"]] if activity == "tool" else [fixture["call"], fixture["result"]]
-    if activity == "background":
-        fixture["record"]["background_tasks"] = {"b6vh4wp0f": fixture["task"]}
-    if activity == "unsettled":
-        fixture["record"]["background_unsettled"] = True
-    if activity == "stream":
-        # The native host updates last_activity_at on each streaming stdout chunk.
-        fixture["record"]["last_activity_at"] = now - 1
-    result = R.claude_stall(fixture["record"], records, now=now, minutes=20)
-    assert result["stalled"] is (activity == "silence")
-    assert result["open_tools"] == (1 if activity == "tool" else 0)
-
-
-def test_w2_claude_steer_does_not_hide_an_open_foreground_tool_and_old_turn_is_not_current():
-    fixture = copy.deepcopy(CC_LIVE)
-    records = [fixture["call"], {"type": "user", "message": {"content": "A mid-turn steer"}}]
-    assert not R.claude_stall(fixture["record"], records, now=1794940000, minutes=20)["stalled"]
-    records += [{"type": "assistant", "message": {"id": "closed", "stop_reason": "end_turn", "content": []}},
-                {"type": "user", "message": {"content": "New turn"}}]
-    assert R.claude_stall(fixture["record"], records, now=1794940000, minutes=20)["stalled"]
-    fixture["record"]["native_session_state"] = "idle"
-    assert not R.claude_stall(fixture["record"], [], now=1794940000, minutes=20)["stalled"]
-    fixture["record"]["pending_message_uuids"] = ["input"]
-    assert R.claude_stall(fixture["record"], [], now=1794940000, minutes=20)["stalled"]
-
-
-class FakeRuntime:
-    """No live API, ledger, process launch or git write."""
-    def __init__(self, pieces=None, landings=None):
-        self.plan = plan(*(pieces or [piece(), piece("P2"), piece("P3")]))
-        self.prompt = "S1: [binding] Keep the API\n" + fenced(self.plan)
-        first = header(**R.next_seat(self.plan["pieces"], set()))
-        first["standing_prompt"]["sha256"] = R.prompt_sha256(self.prompt)
-        self.notes = {"[ap:SERIES]": "Series dock", "[ap:SPROMP]": self.prompt, "[ap:FIRSTL]": R.leg_note(first, [])}
-        self.names = {"[ap:FIRSTL]": "⏳ Unit · S1 Leg 1"}
-        self.child_rows = {"[ap:SERIES]": [{"uuid": "[ap:FIRSTL]", "name": self.names["[ap:FIRSTL]"]}]}
-        self.notes["[ap:DEVLIST]"] = (
-            "/tmp/opencode/PROG/relay/SERIES · Existing fixture registration · at the program's seal\n")
-        self.names["[ap:DEVLIST]"] = "🧹 Development artifacts"
-        self.child_rows["[ap:PROG]"] = [{"uuid": "[ap:DEVLIST]", "name": self.names["[ap:DEVLIST]"]}]
-        self.landings = landings or [addendum(pieces_done=["P1"]), addendum(landing="done", pieces_done=["P2", "P3"])]
-        self.started, self.running, self.waited, self.captures = [], set(), [], []
-        self.on_wait = None
-        self.wait_codes = []
-        self.refusal = None
-        self.appends = []
-        self.series = "[ap:SERIES]"
-
-    def refresh_prompt(self, *, arming=False):
-        self.prompt = "S1: [binding] Keep the API\n" + fenced(self.plan)
-        self.notes["[ap:SPROMP]"] = self.prompt
-        if arming:
-            first = header(**R.next_seat(self.plan["pieces"], set()))
-            first["standing_prompt"]["sha256"] = R.prompt_sha256(self.prompt)
-            self.notes["[ap:FIRSTL]"] = R.leg_note(first, [])
-
-    def read(self, handle):
-        return self.names.get(handle, "Fixture node"), self.notes[handle]
-
-    def children(self, handle):
-        return copy.deepcopy(self.child_rows.get(handle, []))
-
-    def capture(self, parent, name, note):
-        assert parent == self.series
-        handle = f"[ap:CAP{len(self.captures):04d}]"
-        self.captures.append((parent, name, note))
-        self.names[handle], self.notes[handle] = name, note
-        self.child_rows[parent].append({"uuid": handle, "name": name})
-        return handle
-
-    def append(self, handle, text, separator="\n\n"):
-        self.appends.append((handle, text))
-        self.notes[handle] += separator + text
-
-    def replace_slots(self, handle, replacements):
-        for token, value in replacements.items():
-            self.notes[handle] = self.notes[handle].replace(token, value)
-
-    def ledger(self, sid, started, worktree, scratch, **kw):
-        return R.known({"sessions": [{"id": sid, "backend": "opencode", "agent": "fixture",
-                                     "first_call": 1, "last_call": 2}],
-            "calls": [{"session_id": sid, "input_uncached": 1, "cache_read": 0, "cache_write": 0, "output": 2,
-                       "context_tokens": 3}], "tools": [{"id": "test-run", "session_id": sid, "backend": "opencode",
-                "tool": "shell", "class": "tests", "input": {"command": "bash scripts/run_tests.sh scripts/test_x.py"},
-                "started_at": 10, "ended_at": 11, "exit_code": 0}],
-            "backend": "opencode", "worktree": worktree, "scratch": scratch, "refreshed_at": 100, "refresh": {}})
-
-    def run_claim(self, item, git, worktree):
-        return R.known({"run": item["run"], "exit": 0, "stdout": "", "stderr": ""})
-
-    def claim_batch(self, git, worktree):
-        return contextlib.nullcontext(lambda item, evidence: self.run_claim(item, evidence, worktree))
-
-    def first_turn_error(self, sid):
-        return R.known(False)
-
-    def validate_agent(self, agent):
-        if agent == "unknown-agent":
-            raise R.FormError("Unknown agent")
-
-    def find_session(self, socket):
-        return R.known(next((s["session"] for s in self.started if s["socket"] == socket), None))
-
-    def finish_first_input(self, sid):
-        # Every fixture session answers as already received: their starts are create-and-send by construction.
-        return {"session": sid, "backend": "opencode", "message_id": f"msg_{sid}",
-                "state": "delivered", "sent": False}
-
-    def first_input_witness(self, sid):
-        return {"present": True, "id": f"msg_{sid}", "read": "fixture"}
-
-    def start_leg(self, agent, socket, program, role):
-        assert not self.running, "Two legs were running at once"
-        if self.refusal:
-            raise self.refusal
-        sid = f"ses_leg{len(self.started) + 1}"
-        self.started.append({"session": sid, "agent": agent, "socket": socket, "program": program, "role": role})
-        self.running.add(sid)
-        return sid
-
-    def claimed_head(self):
-        """The head this worker would cite: the git boundary the test already controls."""
-        try:
-            facts = R.git_facts(None, None)
-        except (OSError, TypeError, ValueError):
-            return None
-        return (facts.value or {}).get("head") if facts.status == "available" else None
-
-    def submit(self, sid, value, *, attempt=None):
-        """Commit the worker's landing as one structured hand-up, never a parsed note."""
-        run = R.RelayRun(self.series)
-        try:
-            view = run.read()
-            leg = next((row for row in view["legs"] if row.get("session") == sid), None)
-            assert leg is not None, f"No typed relay leg owns session {sid}"
-            submit_handup(run, leg["leg"], value, self.claimed_head(), attempt=attempt)
-        finally:
-            run.close()
-
-    def wait_leg(self, sid):
-        assert sid in self.running
-        self.waited.append(sid)
-        if self.on_wait:
-            self.on_wait()
-        if self.wait_codes:
-            code = self.wait_codes.pop(0)
-            if code != 0:
-                return code, "Fixture wait observation"
-        self.running.remove(sid)
-        row = next(s for s in self.started if s["session"] == sid)
-        value = self.landings[len(self.started) - 1]
-        self.submit(row["session"], value)
-        self.notes[row["socket"]] += "\n## Result\n" + fenced({"addendum": value})
-        self.names[row["socket"]] = TITLE
-        return 0, "Done"
-
-    def stall(self, sid, minutes):
-        return R.known({"stalled": False})
-
-
-@pytest.fixture
-def process_fixture(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path))
-    engine = engine_root(tmp_path, monkeypatch)
-    handle = open_store(engine)
-    stamp_migrated(handle)
-    handle.close()
-    monkeypatch.setattr(R, "git_facts", lambda worktree, previous, **kw: R.known({
-        "base": previous, "head": "abcdef1", "tree": "tree", "pushed": True, "files": ["scripts/x.py"],
-        "empty": False, "diff_stat": " scripts/x.py | 1 +"}))
-    monkeypatch.setattr(R, "build_prescreen", fake_prescreen)
-    return tmp_path
-
-
-def fake_prescreen(state, runtime, **kw):
-    sections = {"done_when_trace": {"status": "available", "items": [
-        {**item, "status": "available", "result": "green" if item["kind"] != "review" else "review"}
-        for record in kw.get("records", [state]) for p in record["plan"]["pieces"] for item in p["done_when"]]}}
-    handle = runtime.capture(state["series"], "🔬 Pre-screen", fenced({"paths": {}}))
-    return {"handle": handle, "paths": {}, "base": kw.get("base") or state["base"], "head": state["head"],
-            "sections": sections, "worktrees": {"status": "available"}}
-
-
-def start_args(*flags):
-    return R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
-                                 "--agent", "cheap-one,cheap-two", "--round", "--foreground",
-                                 "--records", "legacy", *flags])
-
-
-def resume_args(*flags):
-    return R.parser().parse_args(["resume", "--series", "[ap:SERIES]", *flags])
-
-
-@pytest.fixture
-def resume_store(process_fixture, monkeypatch):
-    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None, None))
-    return relay()
-
-
-def test_commit_resume_is_complete_when_the_caller_dies_after_the_single_cas(resume_store, monkeypatch):
-    runtime = FakeRuntime(pieces=[piece(check="after"), piece("P2", after=["P1"])],
-                          landings=[addendum()])
-    assert R.start(start_args(), runtime=runtime) == 3
-    writer = resume_store.writer
-    held = resume_store.read()
-    writer.credit_landing(
-        "[ap:SERIES]", 1, 1, leg_status=held["legs"][0]["phase"],
-        piece_updates=[{"piece_id": "P1", "reopened_ruling_ap": "[ap:OLDRUL]", "reopened_check_ap": "[ap:OLDCHK]"}],
-        leg_flags=[flag for flag in held["flags"] if flag.get("leg") == 1])
-    writer.upsert_evaluation("[ap:SERIES]", 1, 2, status="pending")
-    state = resume_store.read()
-    assert state["outcome"]["landing_stop"] == "held" and "P1" in state["reopened"]
-    args = resume_args("--ruling", "[ap:DECISION]")
-    admitted = R.prepare_resume_inputs(state, args, runtime)
-    native = writer.apply_resume
-    calls = []
-
-    def die_after_commit(*values, **fields):
-        calls.append(fields)
-        native(*values, **fields)
-        raise OwnerDied("The caller died after the atomic resume")
-
-    monkeypatch.setattr(writer, "apply_resume", die_after_commit)
-    with pytest.raises(OwnerDied):
-        R.commit_resume(resume_store, args, admitted, expected_version=state["revision"])
-    after = resume_store.read()
-    assert len(calls) == 1 and calls[0]["cleared_reopens"] == ["P1"]
-    assert calls[0]["leg_reentries"] == [{
-        "leg_num": 1, "status": "processed", "resumed_after": "check_due", "abandoned_evaluation_num": 2}]
-    assert after["outcome"] is None and after["reopened"] == {}
-    assert after["legs"][0]["phase"] == "processed"
-    assert after["legs"][0]["resumed_after"] == "check_due"
-    assert not after["legs"][0].get("evaluation_pending")
-    assert after["legs"][0]["evaluations"][-1]["abandoned"]
-    assert after["head"] == state["head"] and after["credited_head"] == state["credited_head"]
-    assert after["flags"] == state["flags"]
-
-
-def without_test_runs(snapshot):
-    """The typed graph without the append-only test-run journal an admission probe legitimately records."""
-    return {key: value for key, value in snapshot.items() if key != "test_runs"}
-
-
-def assert_resume_refused(store, runtime, match, *flags):
-    before = without_test_runs(store.snapshot())
-    with pytest.raises((R.FormError, R.RelayError), match=match):
-        R.resume(resume_args(*flags), runtime=runtime)
-    assert without_test_runs(store.snapshot()) == before
-
-
-def test_c4_start_refuses_a_first_header_that_runs_past_a_planned_check(process_fixture):
-    runtime = FakeRuntime([piece(check="after"), piece("P2", after=["P1"])])
-    state = R.validate_start(start_args(), runtime)
-    assert state["legs"][0]["header"]["pieces"] == ["P1"]
-    h = {**state["legs"][0]["header"], "pieces": ["P1", "P2"]}
-    runtime.notes["[ap:FIRSTL]"] = R.leg_note(h, [])
-    with pytest.raises(R.FormError, match="first header's pieces and role"):
-        R.validate_start(start_args(), runtime)
-
-
-def test_c4_start_refuses_a_check_without_a_dependant(process_fixture):
-    runtime = FakeRuntime([piece(check="after"), piece("P2")])
-    with pytest.raises(R.FormError, match="P1: check: after needs a dependant"):
-        R.validate_start(start_args(), runtime)
-
-
-@pytest.mark.parametrize("legs,ok", [(0, False), (1, True), (8, True), (16, True), (17, False)])
-def test_c4_start_takes_one_to_sixteen_legs_and_defaults_to_sixteen(process_fixture, legs, ok):
-    assert start_args().legs == 16
-    runtime = FakeRuntime([piece(check="after"), piece("P2", after=["P1"])])
-    if ok:
-        assert R.validate_start(start_args("--legs", str(legs)), runtime)["legs"][0]["leg"] == 1
-    else:
-        with pytest.raises(R.FormError, match="--legs is between 1 and 16"):
-            R.validate_start(start_args("--legs", str(legs)), runtime)
-
-
-def test_rtm_prose_changes_nothing_parsed(process_fixture):
-    """Dan's rows ([ap:R5P3MF] section 9, lane C) are prose outside the piece block: the same pieces, the same
-    standing lines and the same arming, each prompt on its own exact digest. Rows are D<n>, because S<n> is the
-    relay's own standing-line id, which standing_lines reads at arming, at resume and in C3 ([ap:M0GRGI])."""
-    block = fenced(FakeRuntime().plan)
-    standing = "S1: [binding] Keep the API\nS2: Ordinary guidance for every leg\n"
-    paragraphs = {"P1": ("Add the helper in scripts/x.py", "Why: D1, D2 · enables D3", " (per D1)"),
-                  "P2": ("Call it from the command", "Why: D3 · guards D4", " (per D1×D3 · by: series author)"),
-                  "P3": ("Keep the fixture runnable", "Why: engineering · keeps the test fixture runnable", "")}
-    rows = ("## Dan's rows these pieces serve\n\n"
-            'D1 · goal · quoted · "It should feel good to use, not `chaotic`." · [ap:SOURCE] l.44 (2026-11-21)\n'
-            'D2 · bar · summarized · "a few hours, and done very solidly"\n'
-            'D3 · condition · filled · series author · "Only once the series is armed."\n'
-            'D4 · never · filled · Manager · "Never halt a leg for nothing."\n\n'
-            "Each piece's `Why:` line names the rows it serves. They explain the piece and never override its "
-            "paragraph. If a paragraph cannot satisfy a row it cites, do not choose between them: land `blocked` "
-            "with `flag: contract`, naming both.\n\n")
-    legacy = standing + "".join(f"\n### {pid}\n\n{text}.\n" for pid, (text, _, _) in paragraphs.items()) + "\n" + block
-    rtm = standing + "".join(f"\n### {pid}\n\n{why}\n{text}{per}.\n" for pid, (text, why, per) in paragraphs.items())
-    rtm += "\n" + rows + block
-    assert R.parse_piece_block(rtm) == R.parse_piece_block(legacy) == FakeRuntime().plan
-    assert R.standing_lines(rtm) == R.standing_lines(legacy)
-    assert {sid: line["binding"] for sid, line in R.standing_lines(rtm).items()} == {"S1": True, "S2": False}
-    digests = {"legacy": R.prompt_sha256(legacy), "rtm": R.prompt_sha256(rtm)}
-    assert digests["legacy"] != digests["rtm"]
-
-    def arm(prompt, digest):
-        runtime = FakeRuntime()
-        runtime.prompt = runtime.notes["[ap:SPROMP]"] = prompt
-        first = header(**R.next_seat(runtime.plan["pieces"], set()))
-        first["standing_prompt"]["sha256"] = digest
-        runtime.notes["[ap:FIRSTL]"] = R.leg_note(first, [])
-        return R.validate_start(start_args(), runtime)
-
-    states = {}
-    for name, prompt in (("legacy", legacy), ("rtm", rtm)):
-        state = arm(prompt, digests[name])
-        assert state["standing_prompt"]["sha256"] == digests[name]
-        state.pop("created")
-        states[name] = json.loads(json.dumps(state).replace(digests[name], "<its own digest>"))
-    assert states["rtm"] == states["legacy"]
-    for prompt, other in ((rtm, digests["legacy"]), (legacy, digests["rtm"])):
-        with pytest.raises(R.FormError, match="standing prompt sha256 differs"):
-            arm(prompt, other)
-
-
-def test_owner_two_legs_one_at_a_time_and_report_has_no_invented_measurements(process_fixture):
-    runtime = FakeRuntime()
-    assert R.start(start_args("--then", "Run the series audit"), runtime=runtime) == 0
-    state = relay_read()
-    assert state["outcome"]["reason"] == "series_done"
-    assert len(runtime.started) == 2 and not runtime.running
-    second = R.parse_leg_header(runtime.notes[runtime.started[1]["socket"]])["series_leg"]
-    assert second["pieces"] == ["P2", "P3"] and second["leg"] == 2
-    assert state["addenda"][0]["text"] in runtime.notes[runtime.started[1]["socket"]]
-    report = yaml.safe_load(runtime.captures[-1][2].split("```yaml\n", 1)[1].rsplit("```", 1)[0])["series_report"]
-    assert report["legs"][0]["calls"] == 1 and report["legs"][0]["tokens"] == 3
-    assert report["audit"]["work_order_items"] in (None, 0) and report["prescreen"] is not None
-    assert report["then"] == "Run the series audit"
-    assert not R.owner_alive(state)
-
-
-def test_next_with_nothing_left_converts_to_done_without_another_start(process_fixture):
-    runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
-    assert R.start(start_args(), runtime=runtime) == 0
-    state = relay_read()
-    assert len(runtime.started) == 1 and state["legs"][-1]["landing"] == "next → done"
-    assert state["series_result"] == "missing"
-
-
-def test_owner_survives_start_refusals_without_bypassing_the_start_owner(process_fixture):
-    import oc_backend
-    for refusal in (SystemExit(6), SystemExit(7), SystemExit("Socket guard refused"),
-                    oc_backend.SeatError("Quota guard refused", exit_code=6)):
-        runtime = FakeRuntime()
-        runtime.refusal = refusal
-        # A different series per case in the same isolated engine, without touching any live state.
-        store = relay()
-        store.reset()
-        assert R.start(start_args(), runtime=runtime) == 3
-        assert store.read()["outcome"]["reason"] == "start_refused"
-        assert runtime.captures[-1][1].endswith("start_refused")
-
-
-def test_cancel_during_a_leg_processes_its_landing_and_starts_nothing_else(process_fixture):
-    runtime = FakeRuntime()
-    runtime.on_wait = lambda: R.cancel(R.parser().parse_args(["cancel", "--series", "[ap:SERIES]"]))
-    assert R.start(start_args(), runtime=runtime) == 3
-    state = relay_read()
-    assert state["outcome"]["reason"] == "cancelled" and state["done"] == ["P1"]
-    assert len(runtime.started) == 1 and state["legs"][0]["phase"] == "processed"
-
-
-def test_seats_change_next_start_and_ruling_is_only_in_the_next_header(process_fixture):
-    runtime = FakeRuntime()
-    def switch():
-        runtime.on_wait = None
-        R.seats(R.parser().parse_args(["seats", "--series", "[ap:SERIES]", "--agent", "new-cheap",
-                                      "--finder-agent", "new-finder", "--adjudicator-agent", "new-ruler"]),
-                runtime=runtime)
-        relay().set_ruling("[ap:RULING]")
-    runtime.on_wait = switch
-    assert R.start(start_args(), runtime=runtime) == 0
-    assert [s["agent"] for s in runtime.started] == ["cheap-one", "new-cheap"]
-    state = relay_read()
-    assert state["cast"]["finder"] == "new-finder" and state["cast"]["adjudicator"] == "new-ruler"
-    assert state["legs"][1]["header"]["ruling"] == "[ap:RULING]"
-    assert state["legs"][0]["header"]["ruling"] is None
-
-
-def test_frontier_boundary_starts_the_implementer_seat_not_a_cheap_leg(process_fixture):
-    pieces = [piece(), piece("P2", risk="high", route="frontier"), piece("P3")]
-    runtime = FakeRuntime(pieces=pieces, landings=[addendum(pieces_done=["P1"]),
-        addendum(pieces_done=["P2"]), addendum(landing="done", pieces_done=["P3"])])
-    assert R.start(start_args("--implementer-agent", "frontier"), runtime=runtime) == 0
-    assert [s["agent"] for s in runtime.started] == ["cheap-one", "frontier", "cheap-one"]
-    assert [s["role"] for s in runtime.started] == ["step-down implementer", "implementer", "step-down implementer"]
-
-
-def test_start_refuses_a_second_arm_on_the_typed_series(process_fixture):
-    """The armed series is refused once; SQLite's one transaction replaces the deleted JSON journal recovery."""
-    runtime = FakeRuntime()
-    state = R.validate_start(start_args(), runtime)
-    store = relay()
-    store.seed(state)
-    with pytest.raises(R.RelayConflict, match="already exists"):
-        R.start(start_args(), runtime=runtime)
-    assert store.read()["series"] == "[ap:SERIES]"
-    assert store.snapshot()["series_rows"][0]["series_ap"] == "[ap:SERIES]"
-
-
-def test_resume_refuses_a_finished_close_and_finds_an_unpublished_session(process_fixture, monkeypatch):
-    runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
-    R.start(start_args(), runtime=runtime)
-    store = relay()
-    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None, None))
-    args = R.parser().parse_args(["resume", "--series", "[ap:SERIES]", "--ruling", "[ap:RULING]",
-                                 "--finder-agent", "finder", "--adjudicator-agent", "ruler"])
-    with pytest.raises(R.FormError, match="The series close is finished"):
-        R.resume(args, runtime=runtime)
-    assert len(runtime.started) == 1
-    # Crash window after session creation but before its id was committed.
-    store.reset()
-    runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
-    state = R.validate_start(start_args(), runtime)
-    state["legs"][0].update(phase="starting", agent="cheap-one")
-    sid = runtime.start_leg("cheap-one", "[ap:FIRSTL]", "[ap:PROG]", "step-down implementer")
-    store.seed(state)
-    assert R.owner(store, runtime=runtime) == 0
-    assert runtime.waited == [sid] and len(runtime.started) == 1
-
-
-@pytest.mark.parametrize("code", [0, 1, 3])
-def test_wait_reattaches_and_returns_the_stored_exit(process_fixture, code, capsys):
-    runtime = FakeRuntime()
-    state = R.validate_start(start_args(), runtime)
-    state.update(outcome={"code": code, "reason": "series_done" if code == 0 else "crashed", "detail": "Fixture outcome"},
-                 report="[ap:REPORT]")
-    store = relay()
-    store.seed(state)
-    assert R.wait(R.parser().parse_args(["wait", "--series", "[ap:SERIES]", "--max", "0"])) == code
-    assert capsys.readouterr().out.startswith(state["outcome"]["reason"])
-
-
-def test_wait_running_at_max_and_status_json(process_fixture, capsys):
-    runtime = FakeRuntime()
-    state = R.validate_start(start_args(), runtime)
-    store = relay()
-    store.seed(state)
-    assert R.wait(R.parser().parse_args(["wait", "--series", "[ap:SERIES]", "--max", "0"])) == 2
-    assert "relay wait" in capsys.readouterr().out
-    assert R.status(R.parser().parse_args(["status", "--series", "[ap:SERIES]", "--json"])) == 0
-    assert json.loads(capsys.readouterr().out)["current_leg"] == 1
-
-
-def test_start_parses_and_keeps_every_flag_and_checks_tokens_before_launch(process_fixture):
-    runtime = FakeRuntime()
-    runtime.notes["[ap:AUDIT]"] = "Audit dock"
-    runtime.child_rows["[ap:AUDIT]"] = [{"uuid": "[ap:FINDER]", "name": "Finder"},
-                                      {"uuid": "[ap:RULER]", "name": "Adjudicator"}]
-    for handle, role in (("[ap:FINDER]", "FINDINGS_AUDITOR"), ("[ap:RULER]", "ADJUDICATOR")):
-        runtime.notes[handle] = f"session_role: {role}\n‹relay:base› ‹relay:head› ‹relay:prescreen›"
-    args = R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]", "--agent", "cheap",
-        "--audit", "[ap:AUDIT]", "--finder-agent", "finder", "--adjudicator-agent", "ruler",
-        "--step-up-agent", "stepper", "--implementer-agent", "frontier", "--legs", "3", "--lump", "first",
-        "--overlap", "--worktree", str(process_fixture), "--scratch", str(process_fixture / "scratch"),
-        "--then", "Run the next series", "--stall-minutes", "22", "--unknown-minutes", "32"])
-    state = R.validate_start(args, runtime)
-    assert state["options"] == vars(args)
-    assert state["audit_sockets"] == {"finder": "[ap:FINDER]", "adjudicator": "[ap:RULER]"}
-    assert R.validate_start(start_args(), FakeRuntime())["options"]["scratch"] == "/tmp/opencode/PROG"
-    runtime.notes["[ap:FINDER]"] = runtime.notes["[ap:FINDER]"].replace("‹relay:head›", "")
-    with pytest.raises(R.FormError, match="slot token"):
-        R.validate_start(args, runtime)
-    assert not runtime.started and not runtime.captures
-
-
-def test_start_validates_hash_piece_run_frontier_agent_and_known_agents(process_fixture, capsys):
-    runtime = FakeRuntime()
-    runtime.notes["[ap:SPROMP]"] += "\nChanged"
-    with pytest.raises(R.FormError, match="sha256"):
-        R.validate_start(start_args(), runtime)
-    assert "Standing prompt sha256:" in capsys.readouterr().out
-    runtime = FakeRuntime()
-    runtime.notes["[ap:FIRSTL]"] = runtime.notes["[ap:FIRSTL]"].replace("- P2\n", "")
-    with pytest.raises(R.FormError, match="next-seat"):
-        R.validate_start(start_args(), runtime)
-    with pytest.raises(R.FormError, match="implementer-agent"):
-        R.validate_start(start_args(), FakeRuntime(pieces=[piece("P0")]))
-    with pytest.raises(R.FormError, match="Unknown agent"):
-        R.validate_start(start_args("--agent", "unknown-agent"), FakeRuntime())
-
-
-def test_rsm01_start_c1_and_resume_hash_the_exact_export_bytes(process_fixture, monkeypatch, capsys):
-    import oc_common
-
-    runtime = FakeRuntime()
-    handle = "[ap:SPROMP]"
-    note = ("\n\n" + runtime.prompt.replace("the API", "the café API") + "\n \t").replace("\n", "\r\n")
-    digest = hashlib.sha256(note.encode("utf-8")).hexdigest()
-    runtime.notes[handle] = note
-    first = R.parse_leg_header(runtime.notes["[ap:FIRSTL]"])["series_leg"]
-    first["standing_prompt"]["sha256"] = digest
-    runtime.notes["[ap:FIRSTL]"] = R.leg_note(first, [])
-    advisory = ""
-
-    class FormattedRead(oc_common.WorkflowyHTTP):
-        def __init__(self):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *exc):
-            pass
-
-        async def call(self, family, verb, params):
-            assert (family, verb, params["max_lines"]) == ("node", "read", 0)
-            key = params["node_handle"]
-            name = runtime.names.get(key, "Fixture node")
-            return f"{advisory}[name: not editable] {name}\n\n{runtime.notes[key]}"
-
-    monkeypatch.setattr(oc_common, "WorkflowyHTTP", FormattedRead)
-    runtime.read = R.Runtime().read
-    state = R.validate_start(start_args(), runtime)
-    assert state["standing_prompt"]["sha256"] == digest
-    advisory = "⚠️ Workflowy advisory\n"
-    ctx = landing(prompt_digest=digest)
-    ctx.prompt = R.known(runtime.read(handle)[1])
-    assert R.row_c1(ctx).status == "pass"
-    runtime.notes[handle] += " "
-    ctx.prompt = R.known(runtime.read(handle)[1])
-    assert R.row_c1(ctx).reason == "check_failed: prompt_changed"
-    changed = hashlib.sha256((note + " ").encode("utf-8")).hexdigest()
-    assert R.resume_admission(state, resume_args(), runtime)["digest"] == changed
-    with pytest.raises(R.FormError, match="sha256 differs"):
-        R.validate_start(start_args(), runtime)
-    captured = capsys.readouterr()
-    assert f"Standing prompt sha256: {changed}" in captured.out
-    assert f"First header sha256: {digest}" in captured.out
-    assert advisory in captured.err
-
-
-def test_runtime_delegates_start_and_wait_in_process_and_preserves_the_launch_stamp(monkeypatch):
-    import oc_seat
-    seen = []
-    monkeypatch.setattr(oc_seat, "start_quick", lambda **kw: seen.append(kw) or "ses_test")
-    monkeypatch.setattr(oc_seat, "wait_any", lambda sid, **kw: seen.append((sid, kw)) or 5)
-    runtime = R.Runtime()
-    assert runtime.start_leg("cheap", "[ap:SOCKET]", "[ap:PROG]", "step-down implementer") == "ses_test"
-    assert seen[0] == {"agent": "cheap", "socket": "[ap:SOCKET]", "program": "[ap:PROG]",
-                       "launcher": "oc_relay", "row": "IMPL.primary"}
-    assert runtime.wait_leg("ses_test")[0] == 5 and seen[1][0] == "ses_test"
-    # The relay does not assign a sender; the existing seat owner reads its caller.
-    source = R.Path(R.__file__).read_text()
-    assert "oc_steer" not in source and "_SENDER" not in source
-    assert "cmd_cancel" not in source and "signal." not in source
-
-
-def test_spawn_owner_detaches_closes_pipes_and_keeps_the_callers_environment(process_fixture, monkeypatch):
-    seen = {}
-    def popen(command, **kw):
-        seen.update(command=command, **kw)
-        return type("Process", (), {"pid": 12345})()
-    monkeypatch.setattr(R.subprocess, "Popen", popen)
-    R.spawn_owner(relay())
-    assert seen["command"][-3:] == ["relay", "--owner", "[ap:SERIES]"]
-    assert seen["start_new_session"] is True and seen["close_fds"] is True
-    assert seen["stdin"] == seen["stdout"] == seen["stderr"] == R.subprocess.DEVNULL
-    assert "env" not in seen
-
-
-def test_owner_survives_its_starter_and_wait_reattaches_from_a_second_process(tmp_path, monkeypatch):
-    """Actual detached processes, with an offline launcher and runtime fixture."""
-    import os
-    import subprocess
-    import sys
-    from pathlib import Path
-    engine = engine_root(tmp_path, monkeypatch)
-    handle = open_store(engine)
-    stamp_migrated(handle)
-    handle.close()
-    root = tmp_path / "scripts"
-    root.mkdir()
-    source_dir = str(Path(R.__file__).parent)
-    fixture_code = f'''
-import sys, os, time
-from pathlib import Path
-sys.path[:0] = {sys.path!r}
-sys.path.insert(0, {source_dir!r})
-import oc_relay as R
-from test_oc_relay import FakeRuntime, addendum, fake_prescreen
-class DetachedRuntime(FakeRuntime):
-    def __init__(self):
-        super().__init__(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
-    def wait_leg(self, sid):
-        time.sleep(1)
-        return super().wait_leg(sid)
-R.Runtime = DetachedRuntime
-R.build_prescreen = fake_prescreen
-R.__file__ = {str(root / "oc_relay.py")!r}
-R.git_facts = lambda *a, **kw: R.known({{"base": "abcdef0", "head": "abcdef1", "tree": "tree",
-    "pushed": True, "files": ["scripts/x.py"], "empty": False, "diff_stat": "one file"}})
-raise SystemExit(R.main(sys.argv[1:]))
-'''
-    runner = root / "fixture.py"
-    runner.write_text(fixture_code)
-    launcher = root / "oc.sh"
-    launcher.write_text(f'#!/bin/bash\nshift\nexec "{sys.executable}" "{runner}" "$@"\n')
-    env = {**os.environ, "HOME": str(tmp_path / "home")}
-    started = subprocess.run(["bash", str(launcher), "relay", "start", "--series", "[ap:SERIES]",
-        "--program", "[ap:PROG]", "--agent", "cheap", "--round", "--records", "legacy"],
-        env=env, capture_output=True, text=True, timeout=15)
-    assert started.returncode == 0, started.stderr
-    assert "relay wait" in started.stdout
-    from engine.relay.store import RelayStore
-    from engine.store import Store
-    with Store.reader(Path(engine) / "engine.sqlite3") as reader:
-        row = RelayStore.get_series(reader, "[ap:SERIES]")
-        assert row["owner_pid"] != os.getpid() and RelayStore.owner_is_alive(row)
-    waited = subprocess.run(["bash", str(launcher), "relay", "wait", "--series", "[ap:SERIES]", "--max", "20"],
-                            env=env, capture_output=True, text=True, timeout=25)
-    assert waited.returncode == 0, waited.stdout + waited.stderr
-    assert waited.stdout.startswith("series_done")
-    with Store.reader(Path(engine) / "engine.sqlite3") as reader:
-        row = RelayStore.get_series(reader, "[ap:SERIES]")
-        assert row["report_ap"] and len(RelayStore.list_legs(reader, "[ap:SERIES]")) == 1
-
-
-def test_cli_usage_exit_and_seven_commands(capsys):
-    help_text = R.parser().format_help()
-    for command in ("start", "wait", "status", "resume", "cancel", "seats", "prescreen"):
-        assert command in help_text
-    assert R.main(["start"]) == 1
-    capsys.readouterr()
-
-
-def test_departure_ids_are_first_tokens_and_unknown_ids_are_still_flagged():
-    value = addendum(confidence="medium", departures=["UNKNOWN: cites S1 as background, not its own id"])
-    result = R.landing_check(landing(value))
-    assert result["action"] == "continue" and [f["id"] for f in result["flags"]] == ["C15"]
-    value["departures"] = ["S1: changed the binding instruction"]
-    assert R.landing_check(landing(value))["reason"] == "check_failed: binding"
-    assert R.open_piece("P3: stopped after the edit", [piece("P3")]) == "P3"
-    assert R.open_piece("P3-other: not P3", [piece("P3")]) == "P3-other"
-
-
-def test_resume_amended_prompt_updates_only_the_next_header_and_keeps_the_old_check(process_fixture, monkeypatch):
-    runtime = FakeRuntime(landings=[addendum(stale=["S1: author needs to amend this"]),
-                                    addendum(landing="done", pieces_done=["P2", "P3"])])
-    assert R.start(start_args(), runtime=runtime) == 3
-    store = relay()
-    before = store.read()
-    old_hash = before["legs"][0]["header"]["standing_prompt"]["sha256"]
-    assert before["outcome"]["reason"] == "stale_binding"
-    runtime.notes["[ap:SPROMP]"] = runtime.prompt.replace("Keep the API", "Keep the revised API")
-    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None, None))
-    args = R.parser().parse_args(["resume", "--series", "[ap:SERIES]", "--ruling", "[ap:RULING]"])
-    assert R.resume(args, runtime=runtime) == 0
-    assert R.owner(store, runtime=runtime) == 0
-    after = store.read()
-    assert after["legs"][0]["header"]["standing_prompt"]["sha256"] == old_hash
-    assert after["legs"][0]["checks"] == before["legs"][0]["checks"]
-    assert after["legs"][1]["header"]["standing_prompt"]["sha256"] == R.prompt_sha256(runtime.notes["[ap:SPROMP]"])
-    assert after["legs"][1]["header"]["ruling"] == "[ap:RULING]"
-    assert len(runtime.started) == 2
-
-
-def test_resume_processes_a_leg_that_landed_after_a_crashed_stop(process_fixture, monkeypatch):
-    runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
-    runtime.wait_codes = [4]
-    assert R.start(start_args(), runtime=runtime) == 3
-    store = relay()
-    assert store.read()["outcome"]["reason"] == "crashed"
-    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None, None))
-    assert R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime) == 0
-    assert R.owner(store, runtime=runtime) == 0
-    assert len(runtime.started) == 1
-    assert store.read()["legs"][0]["landing"] == "next → done"
-
-
-def test_wait_exit_two_and_unknown_rearm_and_unknown_expiry(process_fixture, monkeypatch):
-    runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
-    runtime.wait_codes = [2, 5, 0]
-    assert R.start(start_args(), runtime=runtime) == 0
-    assert len(runtime.waited) == 3 and len(runtime.started) == 1
-    store = relay()
-    store.reset()
-    runtime = FakeRuntime()
-    runtime.wait_codes = [5, 5]
-    args = start_args("--unknown-minutes", "1")
-    args.foreground = False
-    monkeypatch.setattr(R, "spawn_owner", lambda run: (None, None, None))
-    assert R.start(args, runtime=runtime) == 0
-    # Keep the one-observation expiry assertion with a valid positive runtime
-    # budget and a previously recorded observation clock already past it.
-    store.writer.update_leg(store.series, 1, unknown_since=R.time.time() - 120)
-    assert R.owner(store, runtime=runtime) == 3
-    assert store.read()["outcome"]["reason"] == "crashed" and len(runtime.waited) == 1
-
-
-def test_owner_cap_still_precedes_a_ready_stepup(process_fixture):
-    runtime = FakeRuntime(landings=[addendum(step_up="P2")])
-    assert R.start(start_args("--legs", "1", "--step-up-agent", "strong"), runtime=runtime) == 3
-    state = relay_read()
-    assert state["outcome"]["reason"] == "cap_reached"
-    assert state["pending"] == {"P2": "The leg requested a hand-up"}
-    assert len(runtime.started) == 1
-
-
-# Reuse the existing offline real-start fixture without changing its test file.
-from test_oc_seat_titles import runtime as title_runtime
-
-
-def test_real_relay_start_keeps_its_inherited_caller_identity(title_runtime, monkeypatch):
-    import oc_seat
-    inherited = oc_seat.stamp_sender()
-    sent = []
-    monkeypatch.setattr(oc_seat, "seat_backend", lambda *a: "opencode")
-    monkeypatch.setattr(oc_seat, "send", lambda sid, text, **kw: sent.append(kw["stamp"]))
-    title_runtime["name"] = "⏳ Unit · S1 Leg 1"
-    title_runtime["note"] = "```yaml\nsession_role: STEP_DOWN_IMPLEMENTER\nseries_leg: {pieces: [P1]}\n```"
-    assert R.Runtime().start_leg("quick-ds41-flash", "[ap:SOCKET]", "[ap:PROG]", "step-down implementer") == "ses_test"
-    assert sent[0]["sender"] == inherited[0] and sent[0]["sender_kind"] == inherited[1]
-    assert sent[0]["kind"] == "launch" and sent[0]["socket"] == "[ap:SOCKET]"
-    print("Inherited test launch sender: " + json.dumps({"sender": inherited[0], "sender_kind": inherited[1]}))
-
-
-# R2: extend the existing runner and table, never a parallel owner.
-@pytest.fixture
-def relay_git(tmp_path, monkeypatch):
-    import subprocess
-    engine = engine_root(tmp_path.parent / f"{tmp_path.name}-engine", monkeypatch)
-    handle = open_store(engine)
-    stamp_migrated(handle)
-    handle.close()
-    def git(*args):
-        return subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True, text=True).stdout.strip()
-    git("init")
-    git("config", "user.name", "Relay test")
-    git("config", "user.email", "relay@example.invalid")
-    def commit(path, text):
-        target = tmp_path / path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text)
-        git("add", ".")
-        git("commit", "-m", "Fixture checkpoint")
-        return git("rev-parse", "HEAD")
-    return tmp_path, git, commit
-
-
-def guarded_worktree(relay_git, monkeypatch, runtime):
-    root, git, commit = relay_git
-    paths = ["tests/a.txt", "tests/b.txt"]
-    for path in paths:
-        commit(path, "green\n")
-    engine = engine_root(root.parent / f"{root.name}-engine", monkeypatch)
-    handle = open_store(engine)
-    stamp_migrated(handle)
-    handle.close()
-    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None, None))
-    monkeypatch.setattr(R, "build_prescreen", fake_prescreen)
-    runtime.plan["series"].update(acceptance_files=paths, allowed_paths=["tests/*.txt"], push="none")
-    for p, path in zip(runtime.plan["pieces"], paths):
-        p["done_when"][0]["run"] = f"grep -qx green {path}"
-    runtime.refresh_prompt(arming=True)
-    native = R.Runtime()
-    runtime.run_claim = native.run_claim
-    # Keep the same real command boundary when checking this test against the pin.
-    if hasattr(native, "claim_batch"):
-        runtime.claim_batch = native.claim_batch
-    store = relay()
-    return root, git, commit, store
-
-
-def stop_guarded_series(relay_git, monkeypatch, *, planned):
-    value = addendum() if planned else addendum(flag="question", flag_detail="Needs a ruling")
-    runtime = FakeRuntime([piece(check="after" if planned else None), piece("P2", after=["P1"])],
-                          [value, addendum(pieces_done=["P2"])])
-    root, git, commit, store = guarded_worktree(relay_git, monkeypatch, runtime)
-    runtime.on_wait = lambda: commit("scripts/x.py", "value = 1\n")
-    assert R.start(start_args("--worktree", str(root)), runtime=runtime) == 3
-    assert store.read()["outcome"]["reason"] == ("check_due" if planned else "blocked")
-    return root, git, commit, store, runtime
-
-
-@pytest.fixture
-def guarded_hold(relay_git, monkeypatch):
-    return stop_guarded_series(relay_git, monkeypatch, planned=True)
-
-
-@pytest.fixture
-def guarded_blocked(relay_git, monkeypatch):
-    return stop_guarded_series(relay_git, monkeypatch, planned=False)
-
-
-def test_c4_resume_refuses_forgotten_acceptance_flag_after_a_landing(guarded_blocked):
-    _, _, commit, store, runtime = guarded_blocked
-    commit("tests/a.txt", "green\ncorrected\n")
-    assert_resume_refused(store, runtime, r"Acceptance bytes changed.*tests/a\.txt", "--ruling", "[ap:DECISION]")
-
-
-def test_c4_resume_adopts_only_named_baselines_and_guards_added_paths(guarded_hold):
-    root, git, commit, store, runtime = guarded_hold
-    ruled = ("--ruling", "[ap:DECISION]")
-    before = store.read()
-    old_digest = before["acceptance_baselines"]["value"]["tests/a.txt"]["sha256"]
-    commit("tests/a.txt", "green\ncorrected\n")
-    head = commit("tests/c.txt", "new acceptance\n")
-    assert_resume_refused(store, runtime, r"Acceptance bytes changed.*tests/a\.txt", *ruled)
-    assert_resume_refused(store, runtime, r"--ruling.*check_due", "--acceptance-changed", "tests/a.txt")
-    runtime.plan["series"]["acceptance_files"] = ["tests/a.txt", "tests/c.txt"]
-    runtime.refresh_prompt()
-    assert_resume_refused(store, runtime, r"Acceptance list changed.*tests/b\.txt.*tests/c\.txt", *ruled)
-    named = ("--acceptance-changed", "tests/a.txt", "--acceptance-changed", "tests/c.txt")
-    assert_resume_refused(store, runtime, r"Acceptance list changed.*tests/b\.txt", *ruled, *named)
-    assert R.resume(resume_args(*ruled, *named, "--acceptance-changed", "tests/b.txt"), runtime=runtime) == 0
-    state = store.read()
-    assert state["legs"][0]["phase"] == "processed" and state["legs"][0]["resumed_after"] == "check_due"
-    assert state["legs"][0]["evaluations"] == before["legs"][0]["evaluations"]
-    baseline = state["acceptance_baselines"]
-    assert {p: value["commit"] for p, value in baseline["value"].items()} == {"tests/a.txt": head, "tests/c.txt": head}
-    record = state["acceptance_recordings"][-1]
-    assert record["ruling"] == "[ap:DECISION]"
-    changes = {row["path"]: (row["old_sha256"], row["new_sha256"]) for row in record["paths"]}
-    assert changes["tests/a.txt"] == (old_digest, baseline["value"]["tests/a.txt"]["sha256"])
-    assert changes["tests/b.txt"][1] is None and changes["tests/c.txt"][0] is None
-    ctx = landing()
-    ctx.acceptance = R.Evidence(**baseline)
-    ctx.git = R.git_facts(root, head, acceptance_files=list(baseline["value"]))
-    assert R.row_c4(ctx).status == "pass"
-    commit("tests/c.txt", "the leg changed it\n")
-    ctx.git = R.git_facts(root, head, acceptance_files=list(baseline["value"]))
-    assert R.row_c4(ctx).detail == "Acceptance bytes changed: tests/c.txt"
-    assert R.row_c4(ctx).status == "back"
-
-
-def test_c4_resume_flag_does_not_adopt_a_different_unnamed_change(guarded_hold):
-    _, _, commit, store, runtime = guarded_hold
-    commit("tests/a.txt", "green\napproved\n")
-    commit("tests/b.txt", "unnamed change\n")
-    assert_resume_refused(store, runtime, r"Acceptance bytes changed.*tests/b\.txt",
-                          "--ruling", "[ap:DECISION]", "--acceptance-changed", "tests/a.txt")
-
-
-@pytest.mark.parametrize("case,expected", [
-    ("missing", r"Acceptance file not committed at the head: tests/c\.txt"),
-    ("untracked", r"Acceptance file has uncommitted changes: tests/c\.txt"),
-    ("modified", r"Acceptance file has uncommitted changes: tests/a\.txt"),
-    ("unreadable", "Acceptance files need a readable git worktree at the head"),
-])
-def test_c4_resume_reuses_c1_refusals_at_the_current_head(guarded_hold, case, expected):
-    root, git, commit, store, runtime = guarded_hold
-    path = "tests/c.txt" if case in ("missing", "untracked") else "tests/a.txt"
-    if path == "tests/c.txt":
-        runtime.plan["series"]["acceptance_files"].append(path)
-        runtime.refresh_prompt()
-    if case in ("untracked", "modified"):
-        (root / path).write_text("not committed\n")
-    if case == "unreadable":
-        store.set_worktree(root / "no-worktree")
-    assert_resume_refused(store, runtime, expected, "--ruling", "[ap:DECISION]", "--acceptance-changed", path)
-
-
-def test_c4_resume_kind_two_compares_with_baseline_not_the_rejected_landing_head(relay_git, monkeypatch):
-    runtime = BackRuntime(corrected=False)
-    runtime.landings = [addendum()]
-    root, _, commit, store = guarded_worktree(relay_git, monkeypatch, runtime)
-    runtime.on_wait = lambda: commit("tests/a.txt", "corrupted by the leg\n")
-    assert R.start(start_args("--worktree", str(root)), runtime=runtime) == 3
-    assert store.read()["outcome"]["reason"] == "check_failed: acceptance"
-    assert store.read()["legs"][0]["git"]["head"] == R.git_facts(root, None).value["head"]
-    assert_resume_refused(store, runtime, r"Acceptance bytes changed.*tests/a\.txt", "--ruling", "[ap:DECISION]")
-
-
-@pytest.mark.parametrize("field,use_flag", [("run", False), ("expect", False), ("run", True), ("id", False)])
-def test_c4_admission_five_triggers_only_for_changed_run_expect_or_acceptance_flag(
-        guarded_blocked, monkeypatch, field, use_flag):
-    _, _, _, store, runtime = guarded_blocked
-    item = runtime.plan["pieces"][0]["done_when"][0]
-    item[field] = {"run": "false", "expect": {"exit": 7}, "id": "P1.renamed"}[field]
-    runtime.refresh_prompt()
-    calls, native = [], R.run_command
-
-    def run(command, worktree):
-        calls.append(command)
-        return native(command, worktree)
-
-    monkeypatch.setattr(R, "run_command", run)
-    flags = ("--ruling", "[ap:DECISION]") + (("--acceptance-changed", "tests/a.txt") if use_flag else ())
-    if field == "id":
-        assert R.resume(resume_args(*flags), runtime=runtime) == 0
-        assert not calls
-    else:
-        assert_resume_refused(store, runtime, r"P1 · P1\.1 · red", *flags)
-        assert calls == [item["run"]]
-
-
-@pytest.mark.parametrize("failure", ["red", "cannot run"])
-def test_c4_corrected_acceptance_must_pass_for_each_done_piece_unless_it_is_reopened(guarded_hold, failure):
-    root, git, commit, store, runtime = guarded_hold
-    if failure == "red":
-        commit("tests/a.txt", "red\n")
-    else:
-        (root / "unrelated-output").write_text("The worktree is not clean\n")
-    flags = ("--ruling", "[ap:DECISION]", "--acceptance-changed", "tests/a.txt")
-    explanation = r".*unrelated-output" if failure == "cannot run" else ""
-    assert_resume_refused(store, runtime, rf"P1 · P1\.1 · {failure}{explanation}", *flags)
-    assert R.resume(resume_args(*flags, "--reopen", "P1", "--check", "[ap:DECISION]"), runtime=runtime) == 0
-    assert store.read()["done"] == [] and list(store.read()["reopened"]) == ["P1"]
-
-
-def test_c4_retry_after_an_adopted_correction_and_refused_start_does_not_need_readoption(guarded_hold):
-    _, _, commit, store, runtime = guarded_hold
-    commit("tests/a.txt", "green\ncorrected\n")
-    assert R.resume(resume_args("--ruling", "[ap:DECISION]", "--acceptance-changed", "tests/a.txt"), runtime=runtime) == 0
-    runtime.refusal = SystemExit(6)
-    assert R.owner(store, runtime=runtime) == 3
-    assert store.read()["outcome"]["reason"] == "start_refused"
-    assert R.resume(resume_args(), runtime=runtime) == 0
-    assert len(store.read()["acceptance_recordings"]) == 2
-
-
-def test_c4_smoke_sequence_checks_repairs_even_empty_and_finishes_at_the_cap(guarded_hold):
-    _, _, commit, store, runtime = guarded_hold
-    runtime.landings = [addendum(), addendum(), addendum(new_facts=["No defect reproduced."]),
-                        addendum(pieces_done=["P2"])]
-
-    def finish_work():
-        if len(runtime.started) in (2, 4):
-            commit("scripts/x.py", f"value = {len(runtime.started)}\n")
-
-    runtime.on_wait = finish_work
-    for decision, check in (("[ap:REPAIR]", "[ap:CHECK1]"), ("[ap:OVERRULE]", "[ap:CHECK2]")):
-        assert R.resume(resume_args("--ruling", decision, "--reopen", "P1", "--check", check), runtime=runtime) == 0
-        assert R.owner(store, runtime=runtime) == 3
-        state = store.read()
-        assert state["outcome"]["detail"] == "C14a · check_due · P1 · planned"
-        assert state["done"] == ["P1"] and "P1" in state["reopened"]
-    assert store.read()["legs"][2]["git"]["empty"] is True
-    head = commit("tests/b.txt", "green\nnow with a corrected test\n")
-    assert R.resume(resume_args("--ruling", "[ap:FINAL]", "--acceptance-changed", "tests/b.txt"), runtime=runtime) == 0
-    assert R.owner(store, runtime=runtime) == 0
-    final = store.read()
-    assert [leg["header"]["pieces"] for leg in final["legs"]] == [["P1"], ["P1"], ["P1"], ["P2"]]
-    assert final["reopened"] == {} and final["done"] == ["P1", "P2"]
-    assert final["acceptance_baselines"]["value"]["tests/b.txt"]["commit"] == head
-    assert final["outcome"]["reason"] == "series_done" and len(runtime.started) == 4
-    report = R.yaml_form(runtime.notes[final["report"]], "series_report")[0]["series_report"]
-    assert [stop["leg"] for stop in report["check_due"]] == [1, 2, 3]
-    assert [order["check"] for order in report["reopen_orders"]] == ["[ap:CHECK1]", "[ap:CHECK2]"]
-    assert [p["id"] for p in report["pieces"] if p["done"]] == ["P1", "P2"]
-    assert report["acceptance_recordings"][-1] == {"series": final["series"], **final["acceptance_recordings"][-1]}
-
-
 def test_r2_acceptance_compares_a_recorded_baseline_not_the_current_heads_own_commit(relay_git):
     root, git, commit = relay_git
     base = commit("scripts/test_acceptance.py", "def test_a():\n    assert work() == 1\n")
@@ -1622,13 +646,14 @@ def test_r2_acceptance_compares_a_recorded_baseline_not_the_current_heads_own_co
     assert baseline["value"]["scripts/test_acceptance.py"]["commit"] == base
     assert "missing.py" not in baseline["value"]
     head = commit("scripts/test_acceptance.py", "def test_a():\n    assert work() == 2\n")
-    current = R.git_facts(root, base, acceptance_files=["scripts/test_acceptance.py"], test_paths=["scripts/test_*.py"])
+    current = R.git_facts(root, base, acceptance_files=["scripts/test_acceptance.py"],
+                          test_paths=["scripts/test_*.py"])
     ctx = landing()
     ctx.acceptance, ctx.git = R.Evidence(**baseline), current
     assert current.value["head"] == head and current.value["integrity"][0]["findings"] == []
     check = R.row_c4(ctx)
     assert check.id == "C4" and "Acceptance bytes changed" in check.detail
-    assert check.status in ("back", "stop")  # BACK becomes live at checkpoint C.
+    assert check.status in ("back", "stop")
     assert baseline["value"]["scripts/test_acceptance.py"]["commit"] != current.value["head"]
 
 
@@ -1698,557 +723,13 @@ def test_c1_no_p0_acceptance_baseline_is_the_committed_blob_and_c4_guards_it(rel
     assert name in check.detail
 
 
-def test_r2_p0_acceptance_baseline_is_recorded_on_its_landing(process_fixture, monkeypatch):
-    runtime = FakeRuntime(pieces=[piece("P0")], landings=[addendum(landing="done", pieces_done=["P0"])])
-    monkeypatch.setattr(R, "git_facts", lambda *a, **kw: R.known({
-        "base": "base", "head": "frontier", "tree": "tree", "pushed": True, "files": ["scripts/x.py"],
-        "empty": False, "diff_stat": "one file", "acceptance": {"test_acceptance.py": "digest"}}))
-    assert R.start(start_args("--implementer-agent", "frontier"), runtime=runtime) == 0
-    baseline = relay_read()["acceptance_baselines"]
-    assert baseline["value"]["test_acceptance.py"] == {"sha256": "digest", "commit": "frontier"}
-
-
-class BackRuntime(FakeRuntime):
-    def __init__(self, *, corrected=True, guard=False):
-        super().__init__(landings=[addendum(landing="done", pieces_done=["P1"])])
-        self.corrected, self.guard = corrected, guard
-        self.back_sends, self.back_waits, self.appends = [], [], []
-        self.crash_after_scope = False
-
-    def append(self, handle, text):
-        self.appends.append((handle, text))
-        self.notes[handle] += "\n\n" + text
-
-    def resume_leg(self, leg, message, on_scope, on_observation, stall_minutes):
-        self.back_sends.append(message)
-        if self.guard:
-            return {"code": 3, "text": "At the context target", "guard_refused": True}
-        on_scope({"backend": "opencode", "after": 7})
-        if self.crash_after_scope:
-            raise OwnerDied()
-        return {"code": 2, "text": "Still running in the BACK scope", "guard_refused": False}
-
-    def wait_back(self, sid, scope):
-        self.back_waits.append((sid, scope))
-        socket = self.started[0]["socket"]
-        old = R.parse_addendum(self.notes[socket])[1]
-        value = (addendum(landing="done", pieces_done=["P1", "P2", "P3"]) if self.corrected
-                 else self.landings[0])
-        self.submit(sid, value)
-        self.notes[socket] = self.notes[socket].replace(old, fenced({"addendum": value}), 1)
-        return 0, "The BACK's turn landed"
-
-
-class OwnerDied(BaseException):
-    pass
-
-
-def test_r2_back_once_uses_scoped_wait_and_rewrites_the_same_result(process_fixture):
-    runtime = BackRuntime()
-    assert R.start(start_args(), runtime=runtime) == 0
-    state = relay_read()
-    assert len(runtime.started) == len(runtime.back_sends) == len(runtime.back_waits) == 1
-    assert runtime.back_waits[0][1] == {"backend": "opencode", "after": 7}
-    assert runtime.back_sends[0].startswith("BACK from the relay\nL2:")
-    assert runtime.back_sends[0].endswith("fix this, rewrite your addendum in place, land again")
-    assert "## Relay · BACK L2" in runtime.notes["[ap:FIRSTL]"]
-    assert state["legs"][0]["back_counts"] == {"L2": 1}
-    assert state["legs"][0]["leg"] == 1 and state["done"] == ["P1", "P2", "P3"]
-
-
-def test_rsm03_back_ignores_facts_telemetry_but_keeps_worker_receipts(process_fixture):
-    runtime = BackRuntime()
-    runtime.landings = [addendum(landing="done", pieces_done=["P1", "P2", "P3"])]
-    native_ledger = runtime.ledger
-
-    def ledger(*args, **kwargs):
-        evidence = native_ledger(*args, **kwargs)
-        evidence.value["refresh"] = {"unchanged_sources": {"receipt:chatgpt-personal-2.json": 1}}
-        if not runtime.back_waits:
-            evidence.value["tools"] = []
-        return evidence
-
-    runtime.ledger = ledger
-    assert R.start(start_args(), runtime=runtime) == 0
-    first, second = relay_read()["legs"][0]["evaluations"]
-    assert next(row for row in first["checks"] if row["id"] == "C7")["status"] == "back"
-    assert next(row for row in second["checks"] if row["id"] == "C7")["status"] == "pass"
-    assert second["facts"]["receipts"]["status"] == "n/a"
-    note = runtime.notes["[ap:FIRSTL]"]
-    assert note.count("receipt:chatgpt-personal-2.json") == 2
-    receipt = process_fixture / "worker-receipt.json"
-    receipt.write_text(json.dumps({"tree_hash": "tree"}), encoding="utf-8")
-    evidence = R.receipt_evidence(R.known(note + f"\nReceipt file → `{receipt}`\n"), "bash scripts/run_tests.sh")
-    assert (evidence.status, evidence.value) == ("available", ["tree"])
-
-
-@pytest.mark.parametrize("guard", [False, True])
-def test_r2_back_second_failure_or_resume_guard_stops_with_the_check_reason(process_fixture, guard):
-    runtime = BackRuntime(corrected=False, guard=guard)
-    assert R.start(start_args(), runtime=runtime) == 3
-    state = relay_read()
-    assert state["outcome"]["reason"] == "check_failed: addendum" and len(runtime.back_sends) == 1
-    assert ("context target" if guard else "failed again") in state["outcome"]["detail"]
-
-
-@pytest.mark.parametrize("guard", [False, True])
-def test_c4_credit_skips_a_back_and_a_kind_two_stop_but_keeps_cause_lines(process_fixture, monkeypatch, guard):
-    runtime = BackRuntime(corrected=False, guard=guard)
-    runtime.landings = [addendum(landing="continues", piece_open="P2: halfway", step_up="P3")]
-    runtime.notes["[ap:SPROMP]"] += "\nAn unruled prompt change"
-    # Arming must see the locked copy; the change happens while the leg runs.
-    changed = runtime.notes["[ap:SPROMP]"]
-    runtime.notes["[ap:SPROMP]"] = runtime.prompt
-    head = "base"
-
-    def landed():
-        nonlocal head
-        head = "uncredited"
-        runtime.notes["[ap:SPROMP]"] = changed
-
-    runtime.on_wait = landed
-    monkeypatch.setattr(R, "git_facts", lambda worktree, previous, **kw: R.known({
-        "base": previous, "head": head, "tree": head, "pushed": True, "files": ["scripts/x.py"], "empty": False}))
-    runtime.run_claim = lambda item, *_: R.known({"run": item["run"], "exit": 1, "stdout": "", "stderr": ""})
-    store = relay()
-    resume_leg = runtime.resume_leg
-
-    def before_back(*args):
-        state = store.read()
-        assert state["done"] == [] and state["credited_head"] == "base"
-        assert state["spills"] == state["pending"] == {}
-        return resume_leg(*args)
-
-    runtime.resume_leg = before_back
-    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 3
-    state = store.read()
-    assert state["done"] == [] and state["head"] == "uncredited" and state["credited_head"] == "base"
-    assert state["pending"] == state["spills"] == {} and state["addenda"][0]["leg"] == 1
-    assert not state["legs"][0]["credited"]
-    assert state["outcome"]["landing_stop"] == "back" and state["outcome"]["reason"] == "check_failed: claim"
-    details = state["outcome"]["detail"].splitlines()
-    assert details[0] == "C1 · check_failed: prompt_changed · The standing prompt's UTF-8 sha256 changed"
-    assert details[1].startswith("C8 · check_failed: claim · ")
-    assert ("context target" if guard else "failed again") in details[1]
-
-
-def test_c4_credit_skips_destructive_and_names_the_earlier_held_cause(process_fixture):
-    runtime = FakeRuntime(landings=[addendum()])
-    native_ledger = runtime.ledger
-    runtime.on_wait = lambda: runtime.notes.update({"[ap:SPROMP]": runtime.prompt + "\nUnruled change"})
-
-    def ledger(*args, **kwargs):
-        facts = native_ledger(*args, **kwargs)
-        facts.value["tools"].append(tool("edit", ident="outside-edit", edited_paths=["/outside/example.py"]))
-        return facts
-
-    runtime.ledger = ledger
-    assert R.start(start_args(), runtime=runtime) == 3
-    state = relay_read()
-    assert state["done"] == [] and state["pending"] == state["spills"] == {}
-    assert state["legs"][0]["checks"][-1]["id"] == "C2" and not state["legs"][0]["credited"]
-    assert state["outcome"]["reason"] == "check_failed: destructive"
-    assert state["outcome"]["detail"].splitlines()[0].startswith("C1 · check_failed: prompt_changed · ")
-    assert state["outcome"]["detail"].splitlines()[1].startswith("C2 · check_failed: destructive · ")
-
-
-def test_c4_credit_keeps_a_piece_and_its_spill_at_a_held_stop(process_fixture):
-    pieces = [piece(risk="high", route="decide"), piece("P2", after=["P1"]), piece("P3")]
-    value = addendum(landing="continues", piece_open="P2: halfway", confidence="low")
-    runtime = FakeRuntime(pieces=pieces, landings=[value])
-    assert R.start(start_args(), runtime=runtime) == 3
-    state = relay_read()
-    assert state["outcome"]["reason"] == "check_due"
-    assert state["done"] == ["P1"] and state["spills"] == {"P2": 1}
-    assert state["legs"][0]["credited"] and state["legs"][0]["checks"][-1]["id"] == "C17"
-
-
-def test_c4_complete_done_set_is_done_at_the_cap_even_with_landing_next(process_fixture):
-    runtime = FakeRuntime(pieces=[piece()], landings=[addendum(landing="next")])
-    assert R.start(start_args("--legs", "1"), runtime=runtime) == 0
-    state = relay_read()
-    assert state["done"] == ["P1"] and state["outcome"]["reason"] == "series_done"
-    assert len(state["legs"]) == len(runtime.started) == 1
-
-
-@pytest.mark.parametrize("cancel", [False, True])
-def test_c4_unreadable_landing_retries_without_a_cached_result_and_honours_cancel(process_fixture, monkeypatch, cancel):
-    runtime = FakeRuntime(pieces=[piece()], landings=[addendum()])
-    store = relay()
-    native_read = runtime.read
-    reads = 0
-
-    def read(handle):
-        nonlocal reads
-        if handle == "[ap:FIRSTL]" and runtime.names[handle] == TITLE:
-            reads += 1
-            if reads == 1:
-                if cancel:
-                    store.set_cancel(True)
-                raise OSError("Fixture socket read failed")
-            if reads == 2:
-                assert not store.read()["legs"][0].get("evaluation_pending")
-        return native_read(handle)
-
-    runtime.read = read
-    monkeypatch.setattr(R.time, "sleep", lambda _: None)
-    assert R.start(start_args(), runtime=runtime) == (3 if cancel else 0)
-    state = store.read()
-    if cancel:
-        assert state["outcome"]["reason"] == "cancelled" and state["done"] == []
-        assert not state["legs"][0].get("evaluation_pending") and reads == 1
-    else:
-        assert len(state["legs"][0]["evaluations"]) == 1 and state["done"] == ["P1"]
-        assert reads >= 2
-
-
-def test_c4_status_reports_the_active_command_and_last_reached_row(process_fixture):
-    runtime = FakeRuntime(pieces=[piece()], landings=[addendum()])
-    observed = []
-    native_claim = runtime.run_claim
-
-    def read_while_running(item, git, worktree):
-        output = R.io.StringIO()
-        with contextlib.redirect_stdout(output):
-            assert R.status(R.parser().parse_args(["status", "--series", "[ap:SERIES]", "--json"])) == 0
-        observed.append(json.loads(output.getvalue()))
-        return native_claim(item, git, worktree)
-
-    runtime.run_claim = read_while_running
-    assert R.start(start_args(), runtime=runtime) == 0
-    assert len(observed) == 1 and observed[0]["last_check"]["id"] == "C7"
-    assert observed[0]["running_command"] == runtime.plan["pieces"][0]["done_when"][0]["run"]
-    assert not relay_read()["legs"][0].get("evaluation_pending")
-
-
-def test_c4_resume_owner_guard_precedes_every_prompt_and_cast_read(resume_store):
-    runtime = FakeRuntime()
-    state = R.validate_start(start_args(), runtime)
-    resume_store.seed(state)
-    pid, start, boot = R.RelayStore.current_owner_witness()
-    resume_store.writer.claim_owner(resume_store.series, owner_pid=pid, owner_start=start, owner_boot_id=boot)
-    runtime.read = lambda *_: pytest.fail("The running-owner refusal must precede the prompt read")
-    runtime.validate_agent = lambda *_: pytest.fail("The running-owner refusal must precede the cast read")
-    assert_resume_refused(resume_store, runtime, "The series owner is already running",
-                          "--audit-deferred", "--agent", "unknown-agent")
-
-
-def test_c4_resume_admission_order_and_unchanged_refused_state(resume_store):
-    runtime = FakeRuntime([piece(), piece("P2", after=["P1"])],
-                          [addendum(flag="question", flag_detail="Needs a ruling")])
-    assert R.start(start_args(), runtime=runtime) == 3
-    ruled = ("--ruling", "[ap:DECISION]")
-    original = copy.deepcopy(runtime.plan)
-    runtime.plan = plan(piece("P2"))
-    runtime.plan["series"]["acceptance_files"] = ["extra.txt"]
-    runtime.refresh_prompt()
-    assert_resume_refused(resume_store, runtime, r"--ruling.*blocked")
-    assert_resume_refused(resume_store, runtime, "dropped done or re-opened pieces: P1", *ruled)
-
-    runtime.plan = copy.deepcopy(original)
-    runtime.plan["series"]["acceptance_files"] = ["extra.txt"]
-    runtime.plan["pieces"][0]["done_when"][0]["run"] = "revised run"
-    runtime.refresh_prompt()
-    seen = []
-    runtime.run_claim = lambda item, *_: seen.append(item["id"]) or R.known(
-        {"run": item["run"], "exit": 1, "stdout": "", "stderr": ""})
-    assert_resume_refused(resume_store, runtime, r"Acceptance list changed.*extra\.txt",
-                          *ruled, "--reopen", "P2")
-    assert not seen
-    runtime.plan["series"]["acceptance_files"].clear()
-    runtime.refresh_prompt()
-    assert_resume_refused(resume_store, runtime, r"P1 · P1\.1 · red", *ruled, "--reopen", "P2")
-    assert seen == ["P1.1"]
-    runtime.plan = original
-    runtime.refresh_prompt()
-    assert_resume_refused(resume_store, runtime, r"--reopen P1 needs --check", *ruled, "--reopen", "P1")
-    assert_resume_refused(resume_store, runtime, r"--reopen P2.*not in the done set",
-                          *ruled, "--reopen", "P2", "--check", "[ap:CHECK]")
-    assert_resume_refused(resume_store, runtime, r"--step-up P1 needs an undone piece",
-                          *ruled, "--step-up", "P1", "--step-up-reason", "Repair")
-    assert_resume_refused(resume_store, runtime, r"--step-up P2 needs --step-up-reason",
-                          *ruled, "--step-up", "P2")
-    assert_resume_refused(resume_store, runtime, r"--step-up-reason must follow",
-                          *ruled, "--step-up-reason", "No order")
-    assert_resume_refused(resume_store, runtime, r"--check must follow", *ruled, "--check", "[ap:CHECK]")
-
-
-@pytest.mark.parametrize("order", ["reopen", "step-up"])
-def test_c4_orders_after_a_no_landing_stop_keep_their_authority(resume_store, order):
-    runtime = FakeRuntime([piece(), piece("P2", after=["P1"])], [addendum(), addendum(pieces_done=["P2"])])
-    runtime.on_wait = lambda: R.cancel(R.parser().parse_args(["cancel", "--series", "[ap:SERIES]"]))
-    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 3
-    assert resume_store.read()["outcome"]["reason"] == "cancelled"
-    runtime.on_wait = None
-    if order == "reopen":
-        assert_resume_refused(resume_store, runtime, r"--acceptance-changed needs --ruling: tests/a\.txt",
-                              "--acceptance-changed", "tests/a.txt")
-        flags = ("--reopen", "P1", "--check", "[ap:CHECK]")
-        assert_resume_refused(resume_store, runtime, r"--reopen needs --ruling", *flags)
-        assert R.resume(resume_args(*flags, "--ruling", "[ap:DECISION]"), runtime=runtime) == 0
-        assert resume_store.read()["reopened"]["P1"]["ruling"] == "[ap:DECISION]"
-        assert resume_store.read()["done"] == []
-    else:
-        assert R.resume(resume_args("--step-up", "P2", "--step-up-reason", "Use the stronger seat"), runtime=runtime) == 0
-        assert R.owner(resume_store, runtime=runtime) == 0
-        next_leg = resume_store.read()["legs"][1]
-        assert next_leg["header"]["pieces"] == ["P2"] and next_leg["agent"] == "strong"
-        assert next_leg["header"]["step_up"]["reason"] == "Use the stronger seat"
-
-
-def test_c4_two_reopen_orders_keep_distinct_checks_and_seats(resume_store):
-    pieces = [piece(), piece("P2"), piece("P3", after=["P1", "P2"])]
-    runtime = FakeRuntime(pieces, [addendum(pieces_done=["P1", "P2"], flag="question", flag_detail="Check both"),
-                                   addendum(pieces_done=["P2"]), addendum()])
-    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 3
-    assert R.resume(resume_args("--ruling", "[ap:DECISION]", "--reopen", "P1", "--check", "[ap:CHECKA]",
-        "--reopen", "P2", "--check", "[ap:CHECKB]", "--step-up-reason", "Harder seam"), runtime=runtime) == 0
-    state = resume_store.read()
-    assert state["done"] == [] and {pid: row["check"] for pid, row in state["reopened"].items()} == {
-        "P1": "[ap:CHECKA]", "P2": "[ap:CHECKB]"}
-    assert R.owner(resume_store, runtime=runtime) == 3
-    state = resume_store.read()
-    assert state["outcome"]["detail"] == "C14a · check_due · P2 · planned"
-    assert state["legs"][1]["header"]["step_up"] == {"piece": "P2", "reason": "Harder seam"}
-    assert "Re-opened: P2 by [ap:DECISION] after [ap:CHECKB]." in runtime.notes[state["legs"][1]["socket"]]
-    assert R.resume(resume_args("--ruling", "[ap:ACCEPT]"), runtime=runtime) == 0
-    assert R.owner(resume_store, runtime=runtime) == 3
-    state = resume_store.read()
-    assert "P2" not in state["reopened"] and state["outcome"]["detail"] == "C14a · check_due · P1 · planned"
-    assert state["legs"][2]["header"]["pieces"] == ["P1"] and state["legs"][2]["agent"] == "cheap-one"
-    report = R.yaml_form(runtime.notes[state["report"]], "series_report")[0]["series_report"]
-    assert report["ordered_hand_ups"] == [
-        {"series": "[ap:SERIES]", "piece": "P2", "reason": "Harder seam", "ruling": "[ap:DECISION]"}]
-
-
-def test_c4_reopening_a_frontier_piece_after_done_does_not_close_on_the_old_word(resume_store):
-    runtime = FakeRuntime([piece(risk="high", route="frontier")],
-                          [addendum(landing="done", flag="question", flag_detail="Check the seam"), addendum()])
-    assert R.start(start_args("--implementer-agent", "frontier"), runtime=runtime) == 3
-    assert R.resume(resume_args("--ruling", "[ap:DECISION]", "--reopen", "P1", "--check", "[ap:CHECK]"),
-                    runtime=runtime) == 0
-    assert R.owner(resume_store, runtime=runtime) == 0
-    state = resume_store.read()
-    assert [s["agent"] for s in runtime.started] == ["frontier", "frontier"]
-    assert state["done"] == ["P1"] and state["reopened"] == {}
-
-
-def test_c4_recut_runs_an_independent_piece_before_a_separate_repair_with_its_note(resume_store):
-    pieces = [piece(), piece("P2"), piece("P3", after=["P1"])]
-    runtime = FakeRuntime(pieces, [addendum(flag="question", flag_detail="Review P1"),
-                                   addendum(pieces_done=["P2"]), addendum()])
-    assert R.start(start_args(), runtime=runtime) == 3
-    runtime.plan["pieces"][:2] = [pieces[1], pieces[0]]
-    runtime.refresh_prompt()
-    assert R.resume(resume_args("--ruling", "[ap:DECISION]", "--reopen", "P1", "--check", "[ap:CHECK]"),
-                    runtime=runtime) == 0
-    assert R.owner(resume_store, runtime=runtime) == 3
-    state = resume_store.read()
-    assert [leg["header"]["pieces"] for leg in state["legs"][1:]] == [["P2"], ["P1"]]
-    note = runtime.notes[state["legs"][2]["socket"]]
-    assert R.parse_leg_header(note)["series_leg"] == state["legs"][2]["header"]
-    assert "series_leg:" in R.yaml_fences(note)[0].body
-    assert note.index("worker clause LEG IN A SERIES") < note.index("Re-opened:") < note.index("### Leg 1 addendum")
-    expected = ("Re-opened: P1 by [ap:DECISION] after [ap:CHECK]. The addenda below record it as done; it is not. "
-                "Read that record's ## Check (or ruling) first; repair what it found, nothing else, then land next, "
-                "with no change if you find nothing to repair, saying why in new_facts; the relay holds the series "
-                "for a second check.")
-    assert expected in note.splitlines() and state["addenda"][0]["text"] in note
-
-
-def test_c4_recut_preserves_reopened_ids_and_reprepares_an_unstarted_run(resume_store):
-    runtime = FakeRuntime([piece(), piece("P2", after=["P1"])], [addendum()])
-    native = runtime.start_leg
-
-    def refuse_second(agent, socket, program, role):
-        if runtime.started:
-            raise SystemExit("The next seat refused")
-        return native(agent, socket, program, role)
-
-    runtime.start_leg = refuse_second
-    assert R.start(start_args(), runtime=runtime) == 3
-    assert resume_store.read()["outcome"]["reason"] == "start_refused"
-    assert R.resume(resume_args("--ruling", "[ap:DECISION]", "--reopen", "P1", "--check", "[ap:CHECK]"),
-                    runtime=runtime) == 0
-    state = resume_store.read()
-    assert len(state["legs"]) == 1 and state["unstarted_legs"][0]["header"]["pieces"] == ["P2"]
-    runtime.plan = plan(piece("P2"))
-    runtime.refresh_prompt()
-    assert_resume_refused(resume_store, runtime, "dropped done or re-opened pieces: P1")
-
-
-@pytest.mark.parametrize("flag,value", [
-    ("--reopen", "P1"), ("--step-up", "P2"), ("--acceptance-changed", "tests/a.txt"),
-])
-def test_c4_close_refuses_orders_before_reading_anything(resume_store, flag, value):
-    runtime = FakeRuntime([piece()], [addendum()])
-    assert R.start(start_args(), runtime=runtime) == 0
-    runtime.read = lambda *_: pytest.fail("The close refusal must precede the prompt read")
-    assert_resume_refused(resume_store, runtime, f"The legs are over.*{flag}", flag, value)
-
-
-@pytest.mark.parametrize("cap,guard", [(1, False), (2, True)])
-def test_c4_kind_two_advances_uncredited_at_the_credited_head_or_closes_at_the_cap(resume_store, monkeypatch, cap, guard):
-    runtime = BackRuntime(corrected=False, guard=guard)
-    runtime.landings = [addendum(step_up="P2"), addendum(pieces_done=["P1", "P2", "P3"])]
-    current, evaluations = "base", []
-    native = runtime.run_claim
-
-    def mark_landing():
-        nonlocal current
-        current = "bad-head" if len(runtime.started) == 1 else "good-head"
-
-    def git_facts(worktree, previous, **kw):
-        if "test_paths" in kw:
-            evaluations.append((previous, current))
-        return R.known({"base": previous, "head": current, "tree": current, "pushed": True,
-                        "empty": False, "files": ["scripts/x.py"]})
-
-    runtime.on_wait = mark_landing
-    runtime.run_claim = lambda item, *args: (R.known({"run": item["run"], "exit": 1, "stdout": "", "stderr": ""})
-                                            if len(runtime.started) == 1 else native(item, *args))
-    monkeypatch.setattr(R, "git_facts", git_facts)
-    assert R.start(start_args("--step-up-agent", "strong", "--legs", str(cap)), runtime=runtime) == 3
-    assert R.resume(resume_args("--ruling", "[ap:DECISION]"), runtime=runtime) == 0
-    assert R.owner(resume_store, runtime=runtime) == (3 if cap == 1 else 0)
-    state = resume_store.read()
-    assert state["legs"][0]["resumed_after"] == "check_failed: claim"
-    assert len(state["legs"]) == cap
-    if cap == 1:
-        assert state["done"] == [] and state["outcome"]["reason"] == "cap_reached"
-        assert "leg 1's landing was not credited" in state["outcome"]["detail"]
-    else:
-        leg = state["legs"][1]
-        assert leg["header"]["pieces"] == ["P1", "P2", "P3"] and leg["agent"] == "cheap-one"
-        assert evaluations[-1] == ("base", "good-head")
-        note = runtime.notes[leg["socket"]]
-        assert "series_leg:" in R.yaml_fences(note)[0].body
-        line = ("Not credited: leg 1's landing was not credited; its addendum's pieces_done do not stand; "
-                "start at your header's first piece.")
-        assert line in note.splitlines()
-        assert note.index("worker clause LEG IN A SERIES") < note.index(line) < note.index("### Leg 1 addendum")
-        assert state["legs"][0]["raw_addendum"] in note
-
-
-def test_c4_ruled_destructive_reenters_the_table_with_new_prompt_and_keeps_its_ruling_through_back(resume_store):
-    runtime = BackRuntime(corrected=False)
-    runtime.landings = [addendum(pieces_done=["P1", "P2", "P3"])]
-    native_ledger = runtime.ledger
-    runtime.on_wait = lambda: runtime.notes.update({"[ap:SPROMP]": runtime.prompt + "\nA revised prompt"})
-
-    def ledger(*args, **kwargs):
-        facts = native_ledger(*args, **kwargs)
-        facts.value["tools"].append(tool("edit", ident="outside-edit", edited_paths=["/outside/example.py"]))
-        return facts
-
-    calls = []
-
-    def claim(item, *_):
-        calls.append(item["id"])
-        return R.known({"run": item["run"], "exit": int(len(calls) == 1), "stdout": "", "stderr": ""})
-
-    runtime.ledger, runtime.run_claim = ledger, claim
-    assert R.start(start_args(), runtime=runtime) == 3
-    assert_resume_refused(resume_store, runtime, r"--ruling.*check_failed: destructive")
-    assert not calls
-    assert R.resume(resume_args("--ruling", "[ap:DECISION]"), runtime=runtime) == 0
-    assert R.owner(resume_store, runtime=runtime) == 0
-    state = resume_store.read()
-    assert len(runtime.started) == len(runtime.back_sends) == 1
-    assert len(state["legs"][0]["evaluations"]) == 3
-    for item in state["legs"][0]["evaluations"][1:]:
-        checks = {check["id"]: check for check in item["result"]["checks"]}
-        assert checks["C1"]["status"] == checks["C2"]["status"] == "pass"
-        assert "[ap:DECISION]" in checks["C2"]["detail"]
-    assert state["done"] == ["P1", "P2", "P3"]
-
-
-def test_r2_back_owner_death_recovers_the_exported_scope_without_sending_again(process_fixture, monkeypatch):
-    runtime = BackRuntime()
-    runtime.crash_after_scope = True
-    with pytest.raises(OwnerDied):
-        R.start(start_args(), runtime=runtime)
-    store = relay()
-    state = store.read()
-    assert state["legs"][0]["phase"] == "back" and state["legs"][0]["back"]["scope"]["after"] == 7
-    store.release_owner()
-    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None, None))
-    assert R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime) == 0
-    assert R.owner(store, runtime=runtime) == 0
-    assert len(runtime.back_sends) == len(runtime.back_waits) == 1
-    assert sum(text.startswith("## Relay · BACK") for _, text in runtime.appends) == 1
-
-
-@pytest.mark.parametrize("role,row", [("step-down implementer", "IMPL.primary"), ("step-up implementer", "IMPL.step_up")])
-def test_r2_runtime_back_uses_exact_resume_defaults_and_script_identity(monkeypatch, role, row):
-    import oc_seat
-    seen = {}
-    def native(args):
-        seen.update(vars(args))
-        args.resume_scope = {"backend": "opencode", "after": 4}
-        return 2
-    monkeypatch.setattr(oc_seat, "cmd_resume", native)
-    scopes = []
-    leg = {"session": "ses_leg", "socket": "[ap:SOCKET]", "header": header(role=role)}
-    result = R.Runtime().resume_leg(leg, R.back_message("C7", "No test after edit"), scopes.append, lambda *a: None, 20)
-    assert result["code"] == 2 and scopes == [{"backend": "opencode", "after": 4}]
-    assert {key: seen[key] for key in ("sid", "socket", "row", "timeout", "force", "check_only", "extend", "no_wait",
-                                      "window", "land_by", "model", "variant", "sender")} == {
-        "sid": "ses_leg", "socket": "[ap:SOCKET]", "row": row, "timeout": 540, "force": False, "check_only": False,
-        "extend": False, "no_wait": False, "window": None, "land_by": None, "model": None, "variant": None,
-        "sender": ("oc_relay", "script")}
-    import oc_telemetry
-    assert not oc_telemetry.FOLLOWUP_RX.search(seen["message"])
-
-
-def test_r2_wait_back_keeps_the_scope_and_never_accepts_the_old_turn(monkeypatch):
-    import oc_seat
-    seen = []
-    monkeypatch.setattr(oc_seat, "do_wait", lambda sid, maximum, **kw: seen.append(kw) or 0)
-    monkeypatch.setattr(oc_seat, "oc_get", lambda *a, **kw: {})
-    monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [])
-    monkeypatch.setattr(oc_seat, "split_session_turns", lambda *a: ([{}, {}], []))
-    assert R.Runtime().wait_back("ses_leg", {"backend": "opencode", "after": 2})[0] == 5
-    assert seen == [{"after": 2, "tail": 0}]
-    monkeypatch.setattr(oc_seat, "split_session_turns", lambda *a: ([{}, {}, {}], []))
-    assert R.Runtime().wait_back("ses_leg", {"backend": "opencode", "after": 2})[0] == 0
-
-
-def test_r2_wait_codes_are_plain_ints_the_state_can_deep_copy(monkeypatch):
-    # A still-running seat wait returns oc_doorbell.Outcome (an int with a headline); the relay keeps the code in its
-    # state, which is deep-copied: an Outcome there crashed Series 3 of U26 with "missing ... 'headline'".
-    import copy
-    import oc_doorbell
-    import oc_seat
-    running = oc_doorbell.Outcome(2, "⏳ still running")
-    monkeypatch.setattr(oc_seat, "do_wait", lambda sid, maximum, **kw: running)
-    monkeypatch.setattr(oc_seat, "wait_any", lambda sid, **kw: running)
-    for code, _ in (R.Runtime().wait_back("ses_leg", {"backend": "opencode", "after": 2}),
-                    R.Runtime().wait_leg("ses_leg")):
-        assert code == 2 and type(code) is int
-        assert copy.deepcopy({"last_wait": {"code": code}}) == {"last_wait": {"code": 2}}
-
-
-def test_r2_back_stall_is_w2_not_a_context_guard_refusal(process_fixture):
-    runtime = BackRuntime()
-    runtime.resume_leg = lambda *a: {"code": 3, "text": "Native scoped wait is open",
-                                    "guard_refused": False, "stalled": {"stalled": True, "busy": True}}
-    assert R.start(start_args(), runtime=runtime) == 3
-    state = relay_read()
-    assert state["outcome"]["reason"] == "stalled"
-
-
-def ledger_context(value=None):
-    ctx = landing(value)
-    ctx.addendum = value or addendum()
-    ctx.ledger = FakeRuntime().ledger("ses_main", "start", "/work/tree", "/scratch/program")
-    ctx.ledger.value["sessions"][0]["id"] = "ses_main"
-    return ctx
-
-
-def tool(command, *, ident="tool", sid="ses_main", kind="other", code=0, start=1, end=2, **extra):
-    return {"id": ident, "session_id": sid, "backend": "opencode", "tool": "shell", "class": kind,
-            "input": {"command": command}, "started_at": start, "ended_at": end, "exit_code": code, **extra}
+def test_r3_base_test_node_ids_must_exist_at_the_base_not_just_the_file(relay_git):
+    root, git, commit = relay_git
+    base = commit("scripts/test_one.py", "def test_old():\n    assert 1\n")
+    head = commit("scripts/test_one.py", "def test_old():\n    assert 1\ndef test_new():\n    assert 2\n")
+    facts = R.git_facts(root, base, head=head, prescreen=True, test_paths=["scripts/test_*.py"],
+                        base_tests=["scripts/test_one.py::test_old", "scripts/test_one.py::test_new"])
+    assert facts.value["base_tests"] == ["scripts/test_one.py::test_old"]
 
 
 @pytest.mark.parametrize("command,positive", [
@@ -2310,12 +791,13 @@ def test_r2_handup_with_in_piece_edits_and_no_test_gets_flags_then_stepup_not_ba
 def test_r2_claude_exit_codes_and_missing_runner_receipts_are_na_not_unknown():
     ctx = ledger_context()
     ctx.ledger.value["backend"] = "claude"
-    ctx.ledger.value["tools"][0].update(backend="claude", exit_code=None)
+    ctx.ledger.value["tools"] = [tool("bash scripts/run_tests.sh scripts/test_x.py", kind="tests", code=None)]
+    ctx.ledger.value["tools"][0].update(backend="claude")
     assert R.row_c9(ctx).status == "n/a"
     assert R.row_c7(ctx).status == "pass"
     assert R.row_c7(ctx).data["exit_codes"] == "n/a"
     assert R.row_c7(ctx).data["receipts"]["status"] == "n/a"
-    ctx.ledger = R.Evidence("unknown", detail="The refresh failed")
+    ctx.ledger = R.Evidence("unknown", detail="The ledger could not be read")
     assert all(row(ctx).status == "unknown" for row in (R.row_c2, R.row_c7, R.row_c9, R.row_c11))
 
 
@@ -2396,11 +878,13 @@ def test_c4_c9_a_red_command_is_cleared_only_by_a_later_green_of_that_command():
 
 def test_r2_c9_only_an_explicit_name_acknowledges_a_red_and_handup_flags_it():
     ctx = ledger_context()
-    ctx.ledger.value["tools"] = [tool("bash scripts/run_tests.sh scripts/test_x.py", ident="red-test", kind="tests", code=1)]
+    ctx.ledger.value["tools"] = [tool("bash scripts/run_tests.sh scripts/test_x.py", ident="red-test",
+                                      kind="tests", code=1)]
     assert R.row_c9(ctx).reason == "check_failed: unnamed_red"
     ctx.addendum["done_when_unsure"] = ["P1.1"]
     assert R.row_c9(ctx).status == "pass"
-    ctx.addendum.update(done_when_unsure=[], landing="blocked", pieces_done=[], piece_open="P1: stopped", step_up="P1")
+    ctx.addendum.update(done_when_unsure=[], landing="blocked", pieces_done=[], piece_open="P1: stopped",
+                        step_up="P1")
     assert R.row_c9(ctx).status == "flag"
 
 
@@ -2421,1291 +905,11 @@ def test_r2_c11_uses_calls_not_tokens_and_repeated_identical_failing_inputs():
     assert R.row_c11(ctx).status == "pass"
 
 
-@pytest.fixture
-def ledger_db(tmp_path, monkeypatch):
-    import sqlite3
-    from usage_db_store import connect
-    path = tmp_path / "ledger.sqlite"
-    db = connect(path)
-    for sid, parent in (("ses_main", None), ("ses_helper", "ses_main"), ("ses_grandchild", "ses_helper"),
-                        ("ses_unrelated", None)):
-        db.execute("INSERT INTO sessions(id,backend,parent_session,agent) VALUES (?,?,?,?)",
-                   (sid, "opencode", parent, "fixture"))
-    db.commit()
-    db.close()
-    monkeypatch.setenv("OC_USAGE_DB", str(path))
-    return path
-
-
-@pytest.mark.parametrize("failure", ["none", "collision", "twice", "receipt", "receipt_collision", "unreadable"])
-def test_r2_shared_refresh_is_fresh_read_only_and_has_only_one_collision_retry(ledger_db, monkeypatch, failure):
-    import sqlite3
-    import subprocess
-    import time
-    from oc_usage_db import EXIT_LOCKED
-    commands = []
-    def build(command, **kw):
-        commands.append(command)
-        assert "timeout" not in kw
-        if failure == "twice" or failure == "collision" and len(commands) == 1:
-            return subprocess.CompletedProcess(command, EXIT_LOCKED, "", "database is locked")
-        bad = failure == "receipt" or failure == "receipt_collision" and len(commands) == 1
-        turns_err = ({"failure": "database is locked", "failure_code": "sqlite_locked"}
-                     if failure == "receipt_collision" else {"failure": "Unreadable transcript"})
-        receipt = {"since": 0, "until": time.time(), "turns": turns_err if bad else {}}
-        if failure == "unreadable":
-            receipt["turns"] = {"warnings": {"unreadable_sources": 1}}
-        with sqlite3.connect(ledger_db) as db:
-            db.execute("INSERT INTO builds(started_at,completed_at,since,until,receipt) VALUES (?,?,?,?,?)",
-                       (time.time(), time.time(), 0, time.time(), json.dumps(receipt)))
-        return subprocess.CompletedProcess(command, 0, "", "")
-    monkeypatch.setattr(R.subprocess, "run", build)
-    result = R.Runtime().ledger("ses_main", "1970-01-01T00:00:00+00:00", "/work/tree", "/scratch/program")
-    assert result.status == ("unknown" if failure in ("twice", "receipt", "unreadable") else "available")
-    assert len(commands) == (2 if failure in ("collision", "twice", "receipt_collision") else 1)
-    if result.status == "available":
-        assert {s["id"] for s in result.value["sessions"]} == {"ses_main", "ses_helper", "ses_grandchild"}
-        assert result.value["refreshed_at"] > 0
-
-
-def test_ledger_keeps_destructive_command_after_unbalanced_quote(ledger_db, monkeypatch):
-    import sqlite3
-    import subprocess
-    import time
-
-    # Recorded in U23 Series 1 leg 5; the shell heredoc contains an apostrophe.
-    malformed = """bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh ask "[ap:6MU3WV]" --max 540 --when-idle 300 <<'EOF'
-U23 S1 Leg 5 has not edited code yet. My mandatory map discovery read the Engine Room and Manager App maps, whose standing rule says every edit is committed and pushed, even against a prompt. S5 and WORKING IN A GIT WORKTREE explicitly forbid pushing. I will keep this series branch local, as S5 intends, unless you rule otherwise; please confirm the map's push rule is integration-owned for this program so I can proceed with P9 and P4 without a departure.
-EOF"""
-    with sqlite3.connect(ledger_db) as db:
-        for started, (ident, command) in enumerate(
-                (("malformed", malformed), ("destructive", "rm -rf /outside")), 1):
-            db.execute("INSERT INTO tool_calls(id,session_id,call_id,tool,input,started_at) VALUES (?,?,?,?,?,?)",
-                       (ident, "ses_main", ident, "shell", json.dumps({"command": command}), started))
-
-    def build(command, **kw):
-        with sqlite3.connect(ledger_db) as db:
-            db.execute("INSERT INTO builds(started_at,completed_at,since,until,receipt) VALUES (?,?,?,?,?)",
-                       (time.time(), time.time(), 0, time.time(), json.dumps({"since": 0, "turns": {}})))
-        return subprocess.CompletedProcess(command, 0, "", "")
-
-    monkeypatch.setattr(R.subprocess, "run", build)
-    ctx = ledger_context()
-    ctx.ledger = R.Runtime().ledger("ses_main", "1970-01-01T00:00:00+00:00", "/work/tree", "/scratch/program")
-    assert ctx.ledger.status == "available", ctx.ledger.detail
-    assert {call["id"] for call in ctx.ledger.value["tools"]} == {"malformed", "destructive"}
-    result = R.row_c2(ctx)
-    assert result.status == "stop" and result.reason == "check_failed: destructive"
-    assert result.data["findings"] == ["destructive: rm -rf /outside"]
-
-
 def test_shell_commands_malformed_quote_keeps_later_lines_separate():
     # A stray apostrophe on one line must not merge the next line's command into it.
     segments = list(R.shell_commands("echo it's done\nrm -rf /outside && git status", "/work"))
     assert (["rm", "-rf", "/outside"], "/work") in segments
     assert (["git", "status"], "/work") in segments
-
-
-def fact_blocks(note):
-    return [value["facts"] for fence in R.yaml_fences(note)
-            for value in [yaml.safe_load(fence.body)] if isinstance(value, dict) and "facts" in value]
-
-
-def test_r2_facts_are_gathered_after_landing_and_written_once_even_on_a_later_stop(process_fixture):
-    runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
-    original = runtime.ledger
-    clock = {"landed": 10, "refresh": 0}
-    def refresh(*args, **kw):
-        state = relay_read()
-        assert state["legs"][0]["phase"] == "landed"
-        clock["refresh"] = clock["landed"] + 1
-        value = original(*args, **kw)
-        value.value["refreshed_at"] = clock["refresh"]
-        return value
-    runtime.ledger = refresh
-    runtime.on_wait = lambda: runtime.notes.update({"[ap:SPROMP]": runtime.prompt + "\nChanged"})
-    assert R.start(start_args(), runtime=runtime) == 3
-    state = relay_read()
-    assert state["outcome"]["reason"] == "check_failed: prompt_changed"
-    blocks = fact_blocks(runtime.notes["[ap:FIRSTL]"])
-    assert len(blocks) == 1 and blocks[0]["refreshed_at"] > clock["landed"]
-    assert blocks[0]["checks"][-1]["id"] == "C17"
-    assert next(c for c in blocks[0]["checks"] if c["id"] == "C1")["status"] == "stop"
-
-
-def test_c4_resume_abandons_an_unwritten_evaluation_and_records_a_fresh_one(process_fixture, monkeypatch):
-    runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
-    append = runtime.append
-    def crash_after_append(handle, text):
-        append(handle, text)
-        raise OwnerDied()
-    runtime.append = crash_after_append
-    with pytest.raises(OwnerDied):
-        R.start(start_args(), runtime=runtime)
-    store = relay()
-    assert len(fact_blocks(runtime.notes["[ap:FIRSTL]"])) == 1
-    runtime.append = append
-    store.release_owner()
-    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None, None))
-    R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime)
-    pending = store.read()["legs"][0]
-    assert not pending.get("evaluation_pending")
-    assert pending["evaluations"][0]["abandoned"] and not pending["evaluations"][0].get("written")
-    assert R.owner(store, runtime=runtime) == 0
-    assert [f["evaluation"] for f in fact_blocks(runtime.notes["[ap:FIRSTL]"])] == [1, 2]
-    assert len(runtime.started) == 1
-
-
-def test_r2_unknown_ledger_flags_and_internal_error_still_leave_a_fact_block(process_fixture, monkeypatch):
-    runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"])])
-    runtime.ledger = lambda *a, **kw: R.Evidence("unknown", detail="A recorded refresh failure")
-    assert R.start(start_args(), runtime=runtime) == 0
-    blocks = fact_blocks(runtime.notes["[ap:FIRSTL]"])
-    assert blocks[0]["ledger"]["status"] == "unknown"
-    assert any(c["status"] == "unknown" for c in blocks[0]["checks"])
-    store = relay()
-    store.reset()
-    runtime = FakeRuntime()
-    def broken(ctx):
-        raise RuntimeError("A recorded row failure")
-    monkeypatch.setattr(R, "CHECK_ROWS", tuple((row, broken if row == "C3" else run) for row, run in R.CHECK_ROWS))
-    assert R.start(start_args(), runtime=runtime) == 1
-    assert len(fact_blocks(runtime.notes["[ap:FIRSTL]"])) == 1
-
-
-# Trimmed real OpenCode first-turn refusal from [ap:MLBPAR]'s Result.
-OC_FIRST_ERROR = [
-    {"type": "user", "id": "msg_1e8699277001c3jXQoPzRmo1IE", "time": {"created": 1794900595335}},
-    {"type": "assistant", "id": "msg_1e869928c001QAwnzaFB0uNcrg", "content": [], "finish": "error",
-     "error": {"type": "provider.quota", "status": 429, "message": "Usage limit reached for 5 hour"}},
-    {"type": "idle", "id": "msg_1e8699701001nt7tuBic79XazV", "outcome": "failed",
-     "error": {"type": "provider.quota", "status": 429, "message": "Usage limit reached for 5 hour"}},
-]
-
-
-def test_r2_opencode_fallback_requires_a_first_terminal_provider_error_and_no_tool_call():
-    assert R.opencode_first_error(OC_FIRST_ERROR).value is True
-    tool_error = copy.deepcopy(OC_FIRST_ERROR)
-    tool_error[1]["content"] = [{"type": "tool", "name": "shell", "state": {"status": "error", "error": "Tool failed"}}]
-    assert R.opencode_first_error(tool_error).value is False
-    later = [{"type": "idle", "outcome": "succeeded"}, *OC_FIRST_ERROR]
-    assert R.opencode_first_error(later).value is False
-    interrupted = copy.deepcopy(OC_FIRST_ERROR)
-    interrupted[1]["error"]["type"] = interrupted[2]["error"]["type"] = "aborted"
-    assert R.opencode_first_error(interrupted).value is False
-
-
-def test_r2_claude_fallback_uses_native_categories_and_the_first_input_receipt():
-    # No live Claude provider-error specimen existed; these fields use the host's classify_result schema.
-    result = {"is_error": True, "terminal_error": True, "category": "native_api",
-              "user_message_uuid": "first-input", "terminal_reason": "provider_error"}
-    messages = [{"id": "first-input", "type": "user"}]
-    assert R.claude_first_error(result, messages).value is True
-    for category in ("interrupted", "context", "turn_limit", "budget", "invalid_config", "unknown"):
-        assert R.claude_first_error({**result, "category": category}, messages).value is False
-    assert R.claude_first_error({**result, "user_message_uuid": "later-input"}, messages).value is False
-    with_tool = messages + [{"type": "assistant", "content": [{"type": "tool", "name": "Read",
-                            "state": {"status": "completed"}}]}]
-    assert R.claude_first_error(result, with_tool).value is False
-
-
-class FallbackRuntime(FakeRuntime):
-    def __init__(self, mode):
-        super().__init__(landings=[addendum(pieces_done=["P1", "P2", "P3"])] * 3)
-        self.mode, self.starts_seen, self.refresh_roots = mode, [], []
-
-    def start_leg(self, agent, socket, program, role):
-        self.starts_seen.append((agent, socket, role))
-        if self.mode == "refused" and agent == "cheap-one":
-            raise SystemExit(6)
-        return super().start_leg(agent, socket, program, role)
-
-    def first_turn_error(self, sid):
-        if self.mode == "provider" and sid == self.started[0]["session"] or self.mode == "exhausted":
-            return R.Evidence("available", True, "provider.quota: A recorded window refusal")
-        if self.mode == "unknown":
-            return R.Evidence("unknown", detail="First-turn evidence read failed")
-        return R.known(False)
-
-    def ledger(self, sid, started, worktree, scratch, **kw):
-        self.refresh_roots.append(kw.get("roots"))
-        value = super().ledger(sid, started, worktree, scratch, **kw)
-        for root in kw.get("roots") or []:
-            if root != sid:
-                value.value["sessions"].append({"id": root, "backend": "opencode", "agent": "failed fixture"})
-        return value
-
-
-@pytest.mark.parametrize("mode", ["refused", "provider"])
-def test_r2_fallback_uses_the_same_socket_and_leg_and_records_the_switch(process_fixture, mode):
-    runtime = FallbackRuntime(mode)
-    assert R.start(start_args(), runtime=runtime) == 0
-    state = relay_read()
-    assert [row[0] for row in runtime.starts_seen] == ["cheap-one", "cheap-two"]
-    assert len({row[1] for row in runtime.starts_seen}) == 1 and len(state["legs"]) == 1
-    assert state["legs"][0]["switches"][0]["to"] == "cheap-two"
-    assert state["legs"][0]["attempts"][0]["status"] == ("start_refused" if mode == "refused" else "provider_error")
-    if mode == "provider":
-        assert len(runtime.refresh_roots[0]) == 2
-        report = yaml.safe_load(R.yaml_fences(runtime.captures[-1][2])[0].body)["series_report"]
-        assert report["legs"][0]["helpers"] == [] and len(report["legs"][0]["attempts"]) == 2
-
-
-def test_r2_fallback_exhaustion_and_unknown_evidence_do_not_create_extra_retries(process_fixture):
-    runtime = FallbackRuntime("exhausted")
-    assert R.start(start_args(), runtime=runtime) == 3
-    store = relay()
-    assert store.read()["outcome"]["reason"] == "start_refused" and len(runtime.started) == 2
-    store.reset()
-    runtime = FallbackRuntime("unknown")
-    assert R.start(start_args(), runtime=runtime) == 0
-    assert len(runtime.started) == 1
-    assert any(flag["id"] == "start" and flag["status"] == "unknown" for flag in store.read()["flags"])
-
-
-def test_r2_frontier_refusal_never_falls_back_to_the_stepdown_list(process_fixture):
-    runtime = FakeRuntime(pieces=[piece("P0")])
-    runtime.refusal = SystemExit(6)
-    assert R.start(start_args("--implementer-agent", "frontier"), runtime=runtime) == 3
-    state = relay_read()
-    assert [attempt["agent"] for attempt in state["legs"][0]["attempts"]] == ["frontier"]
-    assert state["outcome"]["reason"] == "start_refused"
-
-
-def test_r2_missing_failing_command_input_is_unknown_not_an_unnamed_red_or_effort_pass():
-    ctx = ledger_context()
-    ctx.ledger.value["tools"] = [tool("", kind="tests", code=1)]
-    assert R.row_c9(ctx).status == "unknown"
-    assert R.row_c11(ctx).status == "unknown"
-
-
-@pytest.mark.parametrize("backend", ["opencode", "claude"])
-def test_r2_real_runtime_stall_adapter_remains_reachable_on_both_backends(tmp_path, monkeypatch, backend):
-    import oc_seat
-    import oc_claude_view
-    monkeypatch.setattr(R.time, "time", lambda: 1794940000)
-    if backend == "opencode":
-        sid = OC_LIVE["session"]["id"]
-        monkeypatch.setattr(oc_seat, "oc_get", lambda path, **kw: OC_LIVE["active"] if path.endswith("/active") else OC_LIVE["session"])
-        monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [OC_LIVE["done"]])
-        monkeypatch.setattr(oc_seat, "own_shells", lambda *a: [])
-        monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: {})
-    else:
-        sid = "cc-fixture"
-        transcript = tmp_path / "fixture.jsonl"
-        transcript.write_text("\n".join(json.dumps(row) for row in (CC_LIVE["call"], CC_LIVE["result"])))
-        monkeypatch.setattr(oc_seat.oc_claude, "status", lambda sid: {
-            "record": CC_LIVE["record"], "phase": "running", "reasons": ["Native turn running"]})
-        monkeypatch.setattr(oc_claude_view, "transcript_path", lambda *a: transcript)
-    result = R.Runtime().stall(sid, 20)
-    assert result.status == "available" and result.value["stalled"] is True
-
-
-@pytest.mark.parametrize("case,expected", [
-    ("missing", "Acceptance file not committed at the base: test_acceptance.py"),
-    ("modified", "Acceptance file has uncommitted changes: test_acceptance.py"),
-    ("untracked", "Acceptance file has uncommitted changes: test_acceptance.py"),
-    ("unreadable", "Acceptance files need a readable git worktree at the base"),
-])
-def test_c1_arming_refuses_uncommitted_or_unreadable_acceptance(relay_git, case, expected):
-    root, git, commit = relay_git
-    name = "test_acceptance.py"
-    commit("source.py", "value = 1\n")
-    if case == "modified":
-        commit(name, "def test_a():\n    assert True\n")
-    if case in ("modified", "untracked"):
-        (root / name).write_text("def test_a():\n    assert False\n")
-    runtime = FakeRuntime()
-    runtime.plan["series"]["acceptance_files"] = [name]
-    runtime.refresh_prompt(arming=True)
-    worktree = root / "no-worktree" if case == "unreadable" else root
-    with pytest.raises(R.FormError) as exc:
-        R.validate_start(start_args("--worktree", str(worktree)), runtime)
-    assert str(exc.value) == expected
-
-
-def test_r3_stepup_header_native_row_and_return_to_the_next_seat(process_fixture, monkeypatch):
-    import oc_seat
-    seen = []
-    monkeypatch.setattr(oc_seat, "start_quick", lambda **kw: seen.append(kw) or "ses_step")
-    assert R.Runtime().start_leg("strong", "[ap:STEP]", "[ap:PROG]", "step-up implementer") == "ses_step"
-    assert seen == [{"agent": "strong", "socket": "[ap:STEP]", "program": "[ap:PROG]",
-                     "launcher": "oc_relay", "row": "IMPL.step_up"}]
-    runtime = FakeRuntime(landings=[addendum(step_up="P2"), addendum(pieces_done=["P2"]),
-                                    addendum(landing="done", pieces_done=["P3"])])
-    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 0
-    assert [s["agent"] for s in runtime.started] == ["cheap-one", "strong", "cheap-one"]
-    h = R.parse_leg_header(runtime.notes[runtime.started[1]["socket"]])["series_leg"]
-    assert h["pieces"] == ["P2"] and h["role"] == "step-up implementer"
-    assert h["step_up"] == {"piece": "P2", "reason": "The leg requested a hand-up"}
-    assert not relay_read()["pending"]
-
-
-def test_r3_stepup_continues_on_stronger_seat_and_counts_toward_the_cap(process_fixture):
-    pieces = [piece(f"P{i}") for i in range(1, 5)]
-    runtime = FakeRuntime(pieces=pieces, landings=[addendum(step_up="P2"),
-        addendum(landing="continues", pieces_done=[], piece_open="P2: halfway"),
-        addendum(pieces_done=["P2"])])
-    assert R.start(start_args("--step-up-agent", "strong", "--legs", "3"), runtime=runtime) == 3
-    state = relay_read()
-    assert [s["agent"] for s in runtime.started] == ["cheap-one", "strong", "strong"]
-    assert all(leg["header"]["pieces"] == ["P2"] for leg in state["legs"][1:])
-    assert state["outcome"]["reason"] == "cap_reached"
-
-
-def test_r3_pending_future_handup_runs_prerequisite_then_stronger_piece_without_a_wake(process_fixture):
-    pieces = [piece(), piece("P2"), piece("P3"), piece("P4", after=["P3"])]
-    runtime = FakeRuntime(pieces=pieces, landings=[addendum(pieces_done=["P1", "P2"], step_up="P4"),
-        addendum(pieces_done=["P3"]), addendum(landing="done", pieces_done=["P4"])])
-    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 0
-    state = relay_read()
-    assert [leg["header"]["pieces"] for leg in state["legs"][1:]] == [["P3"], ["P4"]]
-    assert [s["agent"] for s in runtime.started] == ["cheap-one", "cheap-one", "strong"]
-    assert len([c for c in runtime.captures if c[1].startswith("📊")]) == 1
-
-
-def test_c5_stepup_tries_the_second_agent_on_the_same_socket(process_fixture):
-    runtime = FakeRuntime(landings=[addendum(step_up="P2"), addendum(pieces_done=["P2"]),
-                                     addendum(pieces_done=["P3"])])
-    native, starts = runtime.start_leg, []
-
-    def start_leg(agent, socket, program, role):
-        starts.append((agent, socket, role))
-        if agent == "strong-first":
-            raise SystemExit(6)
-        return native(agent, socket, program, role)
-
-    runtime.start_leg = start_leg
-    assert R.start(start_args("--step-up-agent", "strong-first, strong-second"), runtime=runtime) == 0
-    state = relay_read()
-    assert [agent for agent, _, _ in starts] == ["cheap-one", "strong-first", "strong-second", "cheap-one"]
-    assert starts[1][1:] == starts[2][1:] == (state["legs"][1]["socket"], "step-up implementer")
-    assert [attempt["agent"] for attempt in state["legs"][1]["attempts"]] == ["strong-first", "strong-second"]
-    assert not state.get("unstarted_step_ups")
-
-
-@pytest.mark.parametrize("step_up_agent,expected", [
-    (None, []), ("none", []), ("strong-first,strong-second", ["strong-first", "strong-second"]),
-])
-def test_r3_no_stronger_seat_runs_only_transitively_independent_pieces_then_waits(
-        process_fixture, step_up_agent, expected):
-    pieces = [piece(), piece("P2"), piece("P3", after=["P2"]), piece("P4", after=["P3"]),
-              piece("P5"), piece("P6")]
-    runtime = FakeRuntime(pieces=pieces, landings=[addendum(step_up="P2"),
-                                                  addendum(pieces_done=["P5", "P6"])])
-    native, attempts = runtime.start_leg, []
-    def start(agent, socket, program, role):
-        attempts.append((agent, role))
-        if role == "step-up implementer":
-            raise SystemExit(6)
-        return native(agent, socket, program, role)
-    runtime.start_leg = start
-    flags = ["--step-up-agent", step_up_agent] if step_up_agent else []
-    assert R.start(start_args(*flags), runtime=runtime) == 3
-    state = relay_read()
-    assert state["outcome"]["reason"] == "step_up_wait"
-    assert [leg["header"]["pieces"] for leg in state["legs"][1:]] == [["P5", "P6"]]
-    assert len(state["legs"]) == 2
-    assert attempts == [("cheap-one", "step-down implementer"),
-                        *((agent, "step-up implementer") for agent in expected),
-                        ("cheap-one", "step-down implementer")]
-    if expected:
-        assert len(state["unstarted_step_ups"]) == 1
-        assert [(attempt["agent"], attempt["status"]) for attempt in state["unstarted_step_ups"][0]["attempts"]] == [
-            (agent, "start_refused") for agent in expected]
-
-
-def test_r3_waiting_handup_seats_and_resume_starts_it_and_reuses_a_matching_refused_socket(process_fixture, monkeypatch):
-    runtime = FakeRuntime(landings=[addendum(step_up="P2"),
-        addendum(pieces_done=["P2"]), addendum(landing="done", pieces_done=["P3"])])
-    native = runtime.start_leg
-    runtime.start_leg = lambda agent, socket, program, role: (
-        (_ for _ in ()).throw(SystemExit(6)) if role == "step-up implementer"
-        else native(agent, socket, program, role))
-    # P3 depends on P2, so there is no independent leg and the refused header
-    # still has the same number when the Conductor supplies a working seat.
-    runtime.plan["pieces"][2]["after"] = ["P2"]
-    runtime.prompt = "S1: [binding] Keep the API\n" + fenced(runtime.plan)
-    runtime.notes["[ap:SPROMP]"] = runtime.prompt
-    first = header(**R.next_seat(runtime.plan["pieces"], set()))
-    first["standing_prompt"]["sha256"] = R.prompt_sha256(runtime.prompt)
-    runtime.notes["[ap:FIRSTL]"] = R.leg_note(first, [])
-    assert R.start(start_args("--step-up-agent", "unavailable"), runtime=runtime) == 3
-    store = relay()
-    waiting = store.read()
-    assert waiting["outcome"]["reason"] == "step_up_wait"
-    socket = waiting["unstarted_step_ups"][0]["socket"]
-    runtime.start_leg = native
-    R.seats(R.parser().parse_args(["seats", "--series", "[ap:SERIES]", "--step-up-agent", "strong,alt"]), runtime=runtime)
-    assert store.read()["cast"]["step_up"] == ["strong", "alt"]
-    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None, None))
-    R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]", "--step-up-agent", "alt,strong"]), runtime=runtime)
-    assert R.owner(store, runtime=runtime) == 0
-    assert runtime.started[1]["socket"] == socket and runtime.started[1]["agent"] == "alt"
-    assert [leg["leg"] for leg in store.read()["legs"]] == [1, 2, 3]
-
-
-def test_c5_validates_each_stepup_agent_before_arming(process_fixture):
-    with pytest.raises(R.FormError, match="Unknown agent"):
-        R.validate_start(start_args("--step-up-agent", "strong,unknown-agent"), FakeRuntime())
-
-
-def test_r3_finished_handup_never_starts_a_stronger_redo(process_fixture):
-    runtime = FakeRuntime(landings=[addendum(pieces_done=["P1", "P2", "P3"], step_up="P1")])
-    assert R.start(start_args("--step-up-agent", "strong"), runtime=runtime) == 0
-    state = relay_read()
-    assert len(runtime.started) == 1 and not state["pending"]
-    assert any(flag["id"] == "C14" for flag in state["flags"])
-
-
-class ScreenRuntime(FakeRuntime, R.Runtime):
-    """Real scratch git and command boundaries; only Workflowy and seats are fake."""
-
-
-def screen_state(root, base, head, value=None):
-    state = {"series": "[ap:SERIES]", "program": "[ap:PROG]", "n": 1, "base": base, "head": head,
-             "options": {"worktree": str(root), "scratch": str(root / "evidence")}, "plan": value or plan(),
-             "legs": [], "acceptance_baselines": {"status": "available", "value": {}, "detail": ""},
-             "standing_prompt": {"ap": "[ap:SPROMP]", "sha256": "a" * 64}, "first_header": header(),
-             "cast": {"step_down": ["cheap-one"], "step_up": [], "piece_check": [], "implementer": None,
-                      "finder": None, "adjudicator": None}}
-    # A pre-screen records structured test runs against the series: it must exist in the typed store first.
-    store = relay()
-    store.seed(state)
-    store.close()
-    return state
-
-
-def test_r3_prescreen_real_blind_bytes_added_deleted_and_renamed_tests_source_diff_and_paths(relay_git):
-    root, git, commit = relay_git
-    base = commit("scripts/test_old.py", "def test_old():\n    assert True\n")
-    commit("scripts/test_deleted.py", "def test_deleted():\n    assert True\n")
-    commit("scripts/test_renamed.py", "def test_renamed():\n    assert True\n")
-    base = commit("source.txt", "base\n")
-    (root / "scripts/test_deleted.py").unlink()
-    (root / "scripts/test_renamed.py").rename(root / "renamed_source.py")
-    commit("scripts/test_old.py", "def test_old():\n    assert False\n")
-    commit("scripts/test_new.py", "def test_new():\n    assert True\n")
-    head = commit("source.txt", "head\n")
-    value = plan()
-    value["pieces"][0]["done_when"] = [{"id": "P1.1", "kind": "check", "run": "cat source.txt",
-                                       "expect": {"stdout_equals": "head\n"}}]
-    value["pieces"][0]["tests"] = []
-    runtime = ScreenRuntime()
-    result = R.build_prescreen(screen_state(root, base, head, value), runtime)
-    paths = {key: R.Path(path) for key, path in result["paths"].items()}
-    assert all(path.exists() and path.is_absolute() for path in paths.values())
-    assert (paths["open_worktree"] / "scripts/test_new.py").exists()
-    assert (paths["blind_worktree"] / "scripts/test_old.py").read_bytes() == git(
-        "show", f"{base}:scripts/test_old.py").encode() + b"\n"
-    assert (paths["blind_worktree"] / "scripts/test_deleted.py").exists()
-    assert (paths["blind_worktree"] / "scripts/test_renamed.py").exists()
-    assert not (paths["blind_worktree"] / "scripts/test_new.py").exists()
-    assert (paths["blind_worktree"] / "source.txt").read_text() == "head\n"
-    diff = paths["source_diff"].read_text()
-    assert "source.txt" in diff and "scripts/test_" not in diff
-    note = runtime.notes[result["handle"]]
-    assert yaml.safe_load(R.yaml_fences(note)[0].body) == {"paths": result["paths"]}
-    assert note.startswith("```yaml\npaths:\n")
-    status = R.subprocess.run(["git", "-C", str(paths["blind_worktree"]), "status", "--porcelain"],
-                              capture_output=True, text=True, check=True)
-    assert status.stdout == ""
-    # A stable detached commit is ready for the finder's own Phase 1 branch.
-    branch = R.subprocess.run(["git", "-C", str(paths["blind_worktree"]), "symbolic-ref", "-q", "HEAD"],
-                              capture_output=True, text=True)
-    assert branch.returncode == 1
-
-
-def test_r3_prescreen_trace_base_tests_integrity_acceptance_and_per_run_evidence(relay_git):
-    root, git, commit = relay_git
-    base = commit("scripts/test_old.py", "def test_old():\n    assert True\n")
-    commit("runner.sh", 'printf "%s" "$1"; test "$1" != "scripts/test_old.py::test_old"\n')
-    base = commit("source.txt", "base\n")
-    baseline = R.acceptance_baselines(plan(), R.git_facts(root, base, acceptance_files=["scripts/test_old.py"]))
-    commit("scripts/test_old.py", "def test_old():\n    return\n    assert False\n")
-    head = commit("source.txt", "head\n")
-    value = plan()
-    value["series"]["tests"]["run"] = "bash runner.sh"
-    value["series"]["acceptance_files"] = ["scripts/test_old.py"]
-    value["pieces"][0]["tests"] = ["scripts/test_old.py::test_old", "scripts/test_absent.py"]
-    value["pieces"][0]["done_when"] = [
-        {"id": "P1.1", "kind": "test", "run": "cat source.txt", "expect": {"exit": 0, "stdout_equals": "head\n"}},
-        {"id": "P1.2", "kind": "check", "run": "printf exact", "expect": {"stdout_contains": "act", "stdout_equals": "exact"}},
-        {"id": "P1.3", "kind": "review", "text": "Review the source seam"}]
-    state = screen_state(root, base, head, value)
-    state["acceptance_baselines"] = baseline
-    path = "scripts/test_old.py"
-    old = baseline["value"][path]["sha256"]
-    new = R.git_facts(root, base, acceptance_files=[path]).value["acceptance"][path]
-    adoption = {"kind": "rerecorded", "head": head, "ruling": "[ap:DECISION]", "after_landing": [1, 1],
-                "paths": [{"path": path, "old_sha256": old, "new_sha256": new}]}
-    state["acceptance_recordings"] = [adoption]
-    causes = "C14a · check_due · P1 · planned\nC17 · cap_reached · Pieces remain at the leg cap"
-    state["closing"] = {"reason": "cap_reached", "detail": causes, "code": 3}
-    runtime = ScreenRuntime()
-    result = R.build_prescreen(state, runtime)
-    sections = result["sections"]
-    assert [item.get("result") for item in sections["done_when_trace"]["items"]] == ["green", "green", "review"]
-    assert sections["base_tests"]["items"][0]["value"]["exit"] == 1
-    assert sections["base_tests"]["items"][0]["value"]["stdout"] == "scripts/test_old.py::test_old"
-    assert sections["base_tests"]["items"][1]["status"] == "n/a"
-    integrity = sections["test_integrity"]
-    assert "Early return added" in integrity["changes"][0]["findings"]
-    assert integrity["acceptance"][0]["equal"] is False
-    assert integrity["acceptance_recordings"] == [{"series": state["series"], **adoption}]
-    note = runtime.notes[result["handle"]]
-    assert causes in note and "Treat every piece held by C14a here as high risk" in note
-    second = R.build_prescreen(state, runtime)
-    assert result["paths"] != second["paths"]
-    assert all(R.Path(path).exists() for path in result["paths"].values())
-
-
-def test_r3_prescreen_projects_all_session_tests_departures_and_process_from_retained_r2_facts(relay_git):
-    root, git, commit = relay_git
-    base = commit("source.py", "value = 1\n")
-    head = commit("source.py", "value = 2\n")
-    runtime = ScreenRuntime()
-    state = screen_state(root, base, head)
-    state["plan"]["pieces"][0].update(tests=[], done_when=[
-        {"id": "P1.1", "kind": "review", "text": "Review the seam"}])
-    ctx = ledger_context(addendum(confidence="medium", departures=["S2: used the alternative"],
-                                  done_when_unsure=["P1.1"]))
-    ctx.ledger.value["tools"] = [
-        tool("edit", end=3, edited_paths=[str(root / "source.py")]),
-        tool("before edit", ident="before", kind="tests", start=1, end=2),
-        tool("after edit", ident="after", sid="ses_helper", kind="tests", start=4, end=5, code=1),
-        tool("rm -rf /outside", ident="remove", sid="ses_helper", start=6, end=7)]
-    ctx.ledger.value["sessions"].append({"id": "ses_helper", "backend": "opencode"})
-    ctx.ledger.value["worktree"] = str(root)
-    ctx.git = R.git_facts(root, base)
-    leg = {"leg": 1, "socket": "[ap:FIRSTL]", "session": "ses_main", "header": header(), "addendum": ctx.addendum}
-    facts = R.build_facts(ctx, leg)
-    leg["facts"] = facts
-    leg["evaluations"] = [{"number": 1, "ledger": R.evidence_record(ctx.ledger), "facts": facts,
-                           "addendum": ctx.addendum, "git": R.evidence_record(ctx.git),
-                           "result": {"checks": [{"id": "C11", "status": "flag", "detail": "Effort over size"}]}}]
-    state["legs"] = [leg]
-    runtime.notes["[ap:FIRSTL]"] += "\n## Departures\nS2 · old rule · alternative · the reason\n"
-    result = R.build_prescreen(state, runtime)
-    sections = result["sections"]
-    ran = sections["what_ran"]["items"][0]
-    assert [t["id"] for t in ran["tests"]] == ["after"] and ran["tests"][0]["exit_code"] == 1
-    assert ran["tests"][0]["receipt_tree_hashes"]["status"] == "n/a"
-    assert len(ran["sessions"]) == 2
-    # The committed addendum's departure is the authority; the note's separate prose line is never extracted.
-    assert sections["departures"]["items"][0]["lines"]["text"] == "S2: used the alternative"
-    assert sections["departures"]["items"][0]["addenda"][0]["done_when_unsure"] == ["P1.1"]
-    process = sections["process"]["items"][0]
-    assert process["destructive"]["findings"] and process["effort"][0]["id"] == "C11"
-
-
-def test_r3_prescreen_failed_reads_are_unknown_and_absent_inputs_na(relay_git):
-    root, git, commit = relay_git
-    base = commit("source.py", "value = 1\n")
-    runtime = ScreenRuntime()
-    state = screen_state(root, base, base)
-    good = R.build_prescreen(state, runtime)
-    assert all(good["sections"][key]["status"] == "n/a" for key in ("what_ran", "departures", "process"))
-    bad = R.build_prescreen(state, runtime, head="does-not-exist")
-    assert bad["worktrees"]["status"] == "unknown"
-    assert bad["sections"]["done_when_trace"]["status"] == "unknown"
-    assert bad["sections"]["base_tests"]["status"] == "unknown"
-    assert bad["sections"]["test_integrity"]["status"] == "unknown"
-    assert bad["sections"]["done_when_trace"]["items"][0]["status"] == "unknown"
-
-
-def test_note_parts_rejoin_exactly_within_the_limit_cutting_at_sections_then_lines():
-    sections = ["```yaml\npaths:\n  a: /x\n```\n"] + [f"\n## {name}\n\n```yaml\n{name.lower()}: {'v' * 120}\n```\n"
-                                                    for name in ("One", "Two", "Three")]
-    note = "".join(sections)
-    assert R.note_parts(note, 10_000) == [note]
-    assert R.note_parts(note, 200) == [sections[0] + sections[1], sections[2], sections[3]]   # cut at section starts
-    big = "```yaml\nrows:\n" + "".join(f"  - row {i}: ✔ ok\n" for i in range(40)) + "long: " + "z" * 700 + "\n```\n"
-    parts = R.note_parts(big, 200)
-    assert "".join(parts) == big and len(parts) > 3
-    assert all(len(json.dumps(part)) - 2 <= 200 for part in parts)
-    assert all(part.endswith("\n") for part in parts if "z" not in part)   # line ends, except inside the long line
-    assert sum(part.startswith("z") for part in parts) >= 2                # the over-long line is cut inside itself
-    assert R.note_parts("", 200) == [""]
-
-
-def test_format_1_prescreen_larger_than_one_write_is_captured_in_parts_that_rejoin_byte_for_byte(relay_git, monkeypatch):
-    root, git, commit = relay_git
-    base = commit("source.py", "value = 1\n")
-    head = commit("source.py", "value = 2\n")
-    state = screen_state(root, base, head)
-    whole = ScreenRuntime()
-    R.build_prescreen(state, whole)
-    (_, title, single), = whole.captures
-    assert len(single.encode("utf-8")) > 300
-    monkeypatch.setattr(R, "NOTE_PART_BYTES", 300)
-    native_capture = R.capture_in_parts
-    complete_bodies = []
-    def capture(runtime, parent, title, note, **kwargs):
-        complete_bodies.append(note)
-        return native_capture(runtime, parent, title, note, **kwargs)
-    monkeypatch.setattr(R, "capture_in_parts", capture)
-    runtime = ScreenRuntime()
-    result = R.build_prescreen(state, runtime)
-    (_, parted_title, first), = runtime.captures
-    assert parted_title == title and len(runtime.appends) > 2
-    assert all(handle == result["handle"] for handle, _ in runtime.appends)
-    note = runtime.notes[result["handle"]]
-    assert note == first + "".join(text for _, text in runtime.appends)   # nothing between the parts
-    assert all(len(json.dumps(part)) - 2 <= 300 for part in [first] + [text for _, text in runtime.appends])
-    # Compare the exact complete body of this invocation. Its immutable test
-    # measurement ids legitimately differ from the first invocation's ids.
-    assert complete_bodies == [note]
-
-
-def test_r3_standalone_prescreen_on_a_stopped_or_live_series_never_changes_state_or_starts_a_seat(relay_git, monkeypatch, capsys):
-    root, git, commit = relay_git
-    base = commit("source.py", "value = 1\n")
-    monkeypatch.setenv("HOME", str(root / "home"))
-    state = screen_state(root, base, base)
-    state.update(outcome={"code": 3, "reason": "blocked", "detail": "Close short"}, ownerPid=123, ownerStart="fixture")
-    engine = engine_root(root.parent / f"{root.name}-engine", monkeypatch)
-    handle = open_store(engine)
-    stamp_migrated(handle)
-    handle.close()
-    store = relay()
-    store.seed(state)
-    before = {key: value for key, value in store.snapshot().items() if key != "test_runs"}
-    runtime = ScreenRuntime()
-    assert R.prescreen(R.parser().parse_args(["prescreen", "--series", "[ap:SERIES]", "--base", base, "--head", base]),
-                       runtime=runtime) == 0
-    after = {key: value for key, value in store.snapshot().items() if key != "test_runs"}
-    assert after == before and not runtime.started
-    assert "Pre-screen: [ap:" in capsys.readouterr().out
-
-
-class AuditRuntime(FakeRuntime):
-    def __init__(self, *, finder_note="## Findings\nNone\n## Coverage\nAll pieces\n", verdict="GO", **kw):
-        super().__init__(landings=[addendum(landing="done", pieces_done=["P1", "P2", "P3"])], **kw)
-        self.finder_note, self.verdict = finder_note, verdict
-        self.audit_started, self.audit_waited, self.slot_edits = [], [], []
-        self.audit_codes = {}
-        self.on_audit_wait = None
-        self.notes["[ap:AUDIT]"] = "Audit dock"
-        self.child_rows["[ap:AUDIT]"] = [{"uuid": "[ap:FINDER]", "name": "Finder"},
-                                          {"uuid": "[ap:RULER]", "name": "Adjudicator"}]
-        for handle, role in (("[ap:FINDER]", "FINDINGS_AUDITOR"), ("[ap:RULER]", "ADJUDICATOR")):
-            self.notes[handle] = f"session_role: {role}\nKeep this text.\n‹relay:base› ‹relay:head› ‹relay:prescreen›\n‹relay:base› ‹relay:other›\n"
-
-    def replace_slots(self, handle, replacements):
-        self.slot_edits.append((handle, replacements))
-        super().replace_slots(handle, replacements)
-
-    def start_leg(self, agent, socket, program, role):
-        if role not in ("finder", "adjudicator"):
-            return super().start_leg(agent, socket, program, role)
-        assert not self.running, "An auditor started while another seat was running"
-        sid = "audit_" + role
-        self.audit_started.append({"session": sid, "agent": agent, "socket": socket, "role": role})
-        self.running.add(sid)
-        return sid
-
-    def find_session(self, socket):
-        return R.known(next((s["session"] for s in self.audit_started if s["socket"] == socket), None)) if socket in (
-            "[ap:FINDER]", "[ap:RULER]") else super().find_session(socket)
-
-    def finder_ready(self):
-        """This fixture finder's own completion condition (the production note scraper is retired)."""
-        return ("## Findings" in self.finder_note and "## Coverage" in self.finder_note
-                and "## PARTIAL" not in self.finder_note)
-
-    def commit_audit(self, role):
-        """The auditor's committed return: finder-complete or the typed verdict plus Work Order rows."""
-        run = R.RelayRun(self.series)
-        try:
-            view = run.read()
-            audit_id = (view["audit_progress"].get(role) or {}).get("id") or role
-            if role == "finder":
-                try:
-                    self.read("[ap:FINDER]")
-                except Exception:
-                    return
-                if self.finder_ready():
-                    run.writer.complete_finder(run.series, audit_id)
-            elif self.verdict in ("GO", "AMEND", "NO-GO"):
-                items = ([{"item_id": "WO-1", "severity": "high", "summary": "First concrete repair"},
-                          {"item_id": "WO-2", "severity": "medium", "summary": "Second concrete repair"}]
-                         if self.verdict == "AMEND" else [])
-                run.writer.record_audit_verdict(run.series, audit_id, verdict=self.verdict,
-                                                confidence="medium", work_order_items=items,
-                                                verdict_ap=getattr(self, "verdict_ap", "[ap:VERDICT]"))
-        finally:
-            run.close()
-
-    def wait_leg(self, sid):
-        if not sid.startswith("audit_"):
-            return super().wait_leg(sid)
-        role = sid.removeprefix("audit_")
-        self.audit_waited.append(role)
-        if self.on_audit_wait:
-            self.on_audit_wait(role)
-        codes = self.audit_codes.get(role, [])
-        if codes:
-            code = codes.pop(0)
-            if code:
-                return code, "Audit observation"
-        self.running.discard(sid)
-        if role == "finder":
-            self.notes["[ap:FINDER]"] += "\n" + self.finder_note
-        else:
-            name = f"⚖️ {self.verdict} · Unit @head · model · phase · ↑2 ↓0 · conf: med · halt: —"
-            self.child_rows["[ap:AUDIT]"] = [r for r in self.child_rows["[ap:AUDIT]"] if r["uuid"] != "[ap:VERDICT]"]
-            self.child_rows["[ap:AUDIT]"].append({"uuid": "[ap:VERDICT]", "name": name})
-            self.child_rows["[ap:VERDICT]"] = [{"uuid": "[ap:ORDER]", "name": "WorkOrder"}] if self.verdict == "AMEND" else []
-            self.notes["[ap:ORDER]"] = "1. First concrete repair\n2. Second concrete repair\n"
-        self.commit_audit(role)
-        return 0, "Audit done"
-
-
-def audit_args(*flags):
-    return R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
-        "--agent", "cheap-one,cheap-two", "--audit", "[ap:AUDIT]", "--finder-agent", "finder",
-        "--adjudicator-agent", "ruler", "--foreground", "--records", "legacy", *flags])
-
-
-def test_rsm02_cli_accepts_exact_quick_twin_and_reports_cast_refusal(resume_store, process_fixture, monkeypatch, capsys):
-    from dataclasses import replace
-    import agent_catalog
-    import oc_backend
-    import oc_seat
-
-    base = agent_catalog.require_agent("opus55-max")
-    agents = {
-        name: replace(base, name=name, effort=level, model_ref=f"{base.model}#{level}")
-        for name, level in (("opus55-max", "max"), ("quick-opus55-max", "max"),
-                            ("opus55-other", "max"), ("quick-opus55-other", "xhigh"))
-    }
-    monkeypatch.setattr(agent_catalog, "get_agent", lambda name: agents.get(name))
-    monkeypatch.setattr(oc_seat, "REPO", process_fixture)
-    monkeypatch.setenv("OC_CLAUDE_BACKEND", "claude")
-    monkeypatch.setattr(oc_seat, "compose_quick_prompt", lambda agent: None)
-    monkeypatch.setattr(oc_seat.oc_claude, "connect", lambda: None)
-    monkeypatch.setattr(oc_backend, "quota_guard", lambda *args, **kwargs: None)
-    runtime = AuditRuntime()
-    validate = R.Runtime().validate_agent
-    runtime.validate_agent = lambda agent: validate(agent) if agent not in {"cheap", "finder"} else None
-    monkeypatch.setattr(R, "Runtime", lambda: runtime)
-    options = ["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]", "--agent", "cheap",
-               "--audit", "[ap:AUDIT]", "--finder-agent", "finder", "--adjudicator-agent"]
-    assert R.main([*options, "opus55-other"]) == 1
-    assert not resume_store.exists()
-    error = capsys.readouterr().err
-    assert "opus55-other" in error and "require a quick-* agent" in error
-    assert R.main([*options, "opus55-max"]) == 0
-    assert resume_store.read()["cast"]["adjudicator"] == "quick-opus55-max"
-    for command in ("seats", "resume"):
-        assert R.main([command, "--series", "[ap:SERIES]", "--adjudicator-agent", "opus55-max"]) == 0
-        assert resume_store.read()["cast"]["adjudicator"] == "quick-opus55-max"
-
-
-def test_r3_audit_replaces_only_all_three_tokens_then_finder_and_adjudicator_without_socket_landed(process_fixture, monkeypatch):
-    import oc_socket_wait
-    runtime = AuditRuntime(verdict="AMEND")
-    originals = {handle: runtime.notes[handle] for handle in ("[ap:FINDER]", "[ap:RULER]")}
-    def audit_only(role):
-        monkeypatch.setattr(oc_socket_wait, "landed", lambda *a: pytest.fail("An audit used the leg marker reader"))
-    runtime.on_audit_wait = audit_only
-    assert R.start(audit_args(), runtime=runtime) == 0
-    state = relay_read()
-    assert [s["role"] for s in runtime.audit_started] == ["finder", "adjudicator"]
-    assert len(runtime.slot_edits) == 2
-    for handle, original in originals.items():
-        expected = original
-        for token, value in zip(R.AUDIT_TOKENS, (state["base"], state["head"], state["prescreen"])):
-            expected = expected.replace(token, value)
-        assert runtime.notes[handle].startswith(expected)
-        assert "‹relay:other›" in runtime.notes[handle] and not any(token in runtime.notes[handle] for token in R.AUDIT_TOKENS)
-    assert state["audit"] == {"verdict": "AMEND", "confidence": "medium", "work_order_items": 2, "socket": "[ap:VERDICT]"}
-    report = yaml.safe_load(R.yaml_fences(runtime.captures[-1][2])[0].body)["series_report"]
-    assert report["audit"] == state["audit"] and report["cast"]["finder"] == "finder"
-    assert report["prescreen"] == state["prescreen"] and report["clean"] is True
-    assert state["outcome"]["reason"] == "series_done"
-
-
-@pytest.mark.parametrize("missing_role", ["finder", "adjudicator"])
-def test_r3_missing_slot_at_series_end_starts_no_auditor(process_fixture, missing_role):
-    runtime = AuditRuntime()
-    handle = "[ap:FINDER]" if missing_role == "finder" else "[ap:RULER]"
-    runtime.on_wait = lambda: runtime.notes.update({handle: runtime.notes[handle].replace("‹relay:head›", "")})
-    assert R.start(audit_args(), runtime=runtime) == 3
-    assert not runtime.audit_started and not runtime.slot_edits
-    assert relay_read()["outcome"]["reason"] == "check_failed: audit_slots"
-
-
-@pytest.mark.parametrize("note", ["## Findings\nOnly findings\n", "## Coverage\nOnly coverage\n",
-                                   "## Findings\nList\n## Coverage\nScope\n## PARTIAL\n",
-                                   "## Findings\nList\n## PARTIAL\n## Coverage\nScope\n"])
-def test_r3_incomplete_findings_never_start_adjudicator(process_fixture, note):
-    runtime = AuditRuntime(finder_note=note)
-    assert R.start(audit_args(), runtime=runtime) == 3
-    state = relay_read()
-    assert state["outcome"]["reason"] == "check_failed: audit_partial"
-    assert [s["role"] for s in runtime.audit_started] == ["finder"]
-
-
-@pytest.mark.parametrize("partial_role", ["finder", "adjudicator"])
-def test_r3_resume_continues_partial_audit_without_restarting_a_completed_finder(process_fixture, monkeypatch, partial_role):
-    runtime = AuditRuntime(finder_note="## Findings\n## Coverage\n## PARTIAL\n" if partial_role == "finder" else
-                            "## Findings\n## Coverage\n", verdict="PARTIAL" if partial_role == "adjudicator" else "GO")
-    assert R.start(audit_args(), runtime=runtime) == 3
-    store = relay()
-    assert store.read()["outcome"]["reason"] == "check_failed: audit_partial"
-    # The Conductor resumes the same seat in place; no new relay start.
-    runtime.notes["[ap:FINDER]"] = runtime.notes["[ap:FINDER]"].replace("## PARTIAL\n", "")
-    runtime.finder_note, runtime.verdict = "## Findings\n## Coverage\n", "GO"
-    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None, None))
-    assert R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime) == 0
-    assert R.owner(store, runtime=runtime) == 0
-    assert [s["role"] for s in runtime.audit_started] == ["finder", "adjudicator"]
-    assert len(runtime.started) == 1 and len(runtime.slot_edits) == 2
-    assert runtime.audit_waited.count("finder") == (2 if partial_role == "finder" else 1)
-    assert store.read()["audit"]["verdict"] == "GO"
-
-
-def test_r3_audit_native_rows_and_current_seats_at_each_start(process_fixture, monkeypatch):
-    import oc_seat
-    rows = []
-    monkeypatch.setattr(oc_seat, "start_quick", lambda **kw: rows.append(kw) or "fixture")
-    for role in ("finder", "adjudicator"):
-        R.Runtime().start_leg("agent", "[ap:AUDIT]", "[ap:PROG]", role)
-    assert [r["row"] for r in rows] == ["AUDIT_IMPL.findings", "AUDIT_IMPL.adjudicator"]
-    assert all(r["launcher"] == "oc_relay" for r in rows)
-    runtime = AuditRuntime()
-    def change(role):
-        if role == "finder":
-            R.seats(R.parser().parse_args(["seats", "--series", "[ap:SERIES]", "--adjudicator-agent", "new-ruler"]),
-                    runtime=runtime)
-    runtime.on_audit_wait = change
-    assert R.start(audit_args(), runtime=runtime) == 0
-    assert [s["agent"] for s in runtime.audit_started] == ["finder", "new-ruler"]
-
-
-@pytest.mark.parametrize("code", [4, 5])
-def test_r3_audit_wait_uses_row_w_and_never_a_stall_deadline(process_fixture, monkeypatch, code):
-    runtime = AuditRuntime()
-    runtime.audit_codes["finder"] = [code]
-    original = runtime.stall
-    runtime.stall = lambda sid, minutes: pytest.fail("An auditor used W2") if sid.startswith("audit_") else original(sid, minutes)
-    args = audit_args("--unknown-minutes", "1")
-    args.foreground = False
-    monkeypatch.setattr(R, "spawn_owner", lambda run: (None, None, None))
-    assert R.start(args, runtime=runtime) == 0
-    with R.RelayRun("[ap:SERIES]") as run:
-        run.writer.open_audit(run.series, audit_id="finder", role="finder", socket_ap="[ap:FINDER]")
-        run.writer.update_audit_slot(run.series, "finder", unknown_since=R.time.time() - 120)
-        assert R.owner(run, runtime=runtime) == 3
-    assert relay_read()["outcome"]["reason"] == "crashed"
-    assert [s["role"] for s in runtime.audit_started] == ["finder"]
-
-
-def test_r3_audit_unknown_and_still_running_wait_again_and_refusal_has_no_fallback(process_fixture):
-    runtime = AuditRuntime()
-    runtime.audit_codes["finder"] = [5, 2, 0]
-    assert R.start(audit_args(), runtime=runtime) == 0
-    assert runtime.audit_waited.count("finder") == 3
-    store = relay()
-    store.reset()
-    runtime = AuditRuntime()
-    native, starts = runtime.start_leg, []
-    def start(agent, socket, program, role):
-        if role == "finder":
-            starts.append(agent)
-            raise SystemExit(6)
-        return native(agent, socket, program, role)
-    runtime.start_leg = start
-    assert R.start(audit_args(), runtime=runtime) == 3
-    assert store.read()["outcome"]["reason"] == "start_refused" and starts == ["finder"]
-
-
-def test_r3_verdict_can_reference_adjudicator_socket_without_reading_its_title(process_fixture):
-    runtime = AuditRuntime(verdict="AMEND")
-    runtime.verdict_ap = "[ap:RULER]"
-    native = runtime.wait_leg
-    def wait(sid):
-        result = native(sid)
-        if sid == "audit_adjudicator":
-            runtime.child_rows["[ap:AUDIT]"] = [
-                {"uuid": row["uuid"], "name": "⚖️ GO · own socket · conf: high"} if row["uuid"] == "[ap:RULER]" else row
-                for row in runtime.child_rows["[ap:AUDIT]"] if row["uuid"] != "[ap:VERDICT]"]
-        return result
-    runtime.wait_leg = wait
-    assert R.start(audit_args(), runtime=runtime) == 0
-    assert relay_read()["audit"]["socket"] == "[ap:RULER]"
-    assert relay_read()["audit"]["verdict"] == "AMEND"
-
-
-def test_r3_cap_runs_prescreen_and_pair_after_counting_stepup_legs(process_fixture):
-    runtime = AuditRuntime()
-    runtime.landings = [addendum(step_up="P2"), addendum(pieces_done=["P2"])]
-    assert R.start(audit_args("--legs", "2", "--step-up-agent", "strong"), runtime=runtime) == 3
-    state = relay_read()
-    assert state["outcome"]["reason"] == "cap_reached" and state["clean"] is False
-    assert len(state["legs"]) == 2 and state["legs"][1]["header"]["role"] == "step-up implementer"
-    assert [s["role"] for s in runtime.audit_started] == ["finder", "adjudicator"]
-    assert runtime.captures[-2][1].startswith("🔬") and runtime.captures[-1][1].endswith("cap_reached")
-
-
-@pytest.mark.parametrize("unclean", [False, True])
-def test_r3_lump_first_defers_only_a_clean_series(process_fixture, unclean):
-    runtime = AuditRuntime()
-    if unclean:
-        runtime.landings[0]["confidence"] = "low"
-    assert R.start(audit_args("--lump", "first"), runtime=runtime) == 0
-    state = relay_read()
-    assert state["clean"] is not unclean
-    assert state["audit"]["verdict"] == ("GO" if unclean else "deferred")
-    assert len(runtime.audit_started) == (2 if unclean else 0)
-    assert state["prescreen"] and state["outcome"]["reason"] == "series_done"
-
-
-def test_r3_clean_has_no_silent_unknown_or_red_and_na_is_not_a_flag(process_fixture):
-    runtime = AuditRuntime()
-    state = R.validate_start(audit_args(), runtime)
-    screen = fake_prescreen(state, runtime)
-    assert R.series_clean(state, screen) is True
-    screen["sections"]["optional"] = {"status": "n/a", "detail": "No receipt is written"}
-    assert R.series_clean(state, screen) is True
-    screen["sections"]["optional"] = {"status": "unknown", "detail": "A read failed"}
-    assert R.series_clean(state, screen) is False
-    screen["sections"].pop("optional")
-    screen["sections"]["done_when_trace"]["items"][0]["result"] = "red"
-    assert R.series_clean(state, screen) is False
-    screen["sections"]["done_when_trace"]["items"][0]["result"] = "green"
-    for field, value in (("flags", [{"id": "C10", "status": "flag"}]), ("stops", [{"reason": "blocked"}])):
-        changed = {**state, field: value}
-        assert R.series_clean(changed, screen) is False
-    state["legs"][0]["addendum"] = addendum(confidence="low")
-    assert R.series_clean(state, screen) is False
-
-
-def test_r3_interim_wait_returns_audit_running_once_while_owner_continues_then_final(process_fixture, capsys):
-    runtime = AuditRuntime()
-    returns = []
-    args = R.parser().parse_args(["wait", "--series", "[ap:SERIES]", "--max", "0"])
-    def wait(role):
-        if role == "finder":
-            returns.append(R.wait(args))
-            assert capsys.readouterr().out.startswith("audit_running:")
-            returns.append(R.wait(args))
-            still_out = capsys.readouterr().out
-            assert "Still running:" in still_out and "🛎️ Re-arm that wait in bg (" in still_out
-    runtime.on_audit_wait = wait
-    assert R.start(audit_args("--overlap"), runtime=runtime) == 0
-    capsys.readouterr()
-    assert returns == [0, 2]
-    assert R.wait(args) == 0 and capsys.readouterr().out.startswith("series_done:")
-    state = relay_read()
-    assert state["interim_return"]["consumed"] is True
-    reports = [yaml.safe_load(R.yaml_fences(note)[0].body)["series_report"]
-               for _, name, note in runtime.captures if name.startswith("📊")]
-    assert [r["audit"]["verdict"] for r in reports] == ["running", "GO"]
-    assert reports[0]["clean"] is True
-
-
-def test_r3_an_uncollected_interim_return_is_consumed_once_even_after_final_publication(process_fixture, capsys):
-    runtime = AuditRuntime()
-    assert R.start(audit_args("--overlap"), runtime=runtime) == 0
-    capsys.readouterr()
-    args = R.parser().parse_args(["wait", "--series", "[ap:SERIES]", "--max", "0"])
-    assert R.wait(args) == 0 and capsys.readouterr().out.startswith("audit_running:")
-    assert R.wait(args) == 0 and capsys.readouterr().out.startswith("series_done:")
-
-
-@pytest.mark.parametrize("cause", ["low", "unknown", "red"])
-def test_r3_unclean_overlap_has_no_interim_report_or_return(process_fixture, monkeypatch, cause):
-    runtime = AuditRuntime()
-    if cause == "low":
-        runtime.landings[0]["confidence"] = "low"
-    else:
-        def screen(state, runtime, **kw):
-            result = fake_prescreen(state, runtime, **kw)
-            if cause == "red":
-                result["sections"]["done_when_trace"]["items"][0]["result"] = "red"
-            else:
-                result["sections"]["process"] = {"status": "unknown", "detail": "A read failed"}
-            return result
-        monkeypatch.setattr(R, "build_prescreen", screen)
-    assert R.start(audit_args("--overlap"), runtime=runtime) == 0
-    state = relay_read()
-    assert state["clean"] is False and "interim_return" not in state
-    assert len([name for _, name, _ in runtime.captures if name.startswith("📊")]) == 1
-
-
-def test_r3_deferred_audit_resume_runs_its_pair_and_appends_one_exact_supersession_line(process_fixture, monkeypatch):
-    runtime = AuditRuntime()
-    assert R.start(audit_args("--lump", "first"), runtime=runtime) == 0
-    store = relay()
-    first = store.read()
-    earlier, original = first["report"], runtime.notes[first["report"]]
-    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None, None))
-    args = R.parser().parse_args(["resume", "--series", "[ap:SERIES]", "--audit-deferred",
-                                  "--finder-agent", "new-finder", "--adjudicator-agent", "new-ruler"])
-    native_read = runtime.read
-
-    def read(handle):
-        assert handle != "[ap:SPROMP]", "A deferred pair does not refresh or validate the working plan"
-        return native_read(handle)
-
-    runtime.read = read
-    assert R.resume(args, runtime=runtime) == 0
-    assert R.owner(store, runtime=runtime) == 0
-    final = store.read()
-    assert final["audit"]["verdict"] == "GO" and final["report"] != earlier
-    assert [s["agent"] for s in runtime.audit_started] == ["new-finder", "new-ruler"]
-    line = f"Superseded by {final['report']}"
-    assert runtime.notes[earlier] == original + "\n\n" + line
-    assert len(runtime.started) == 1
-    # Recovery of the publication is idempotent even after the append succeeded.
-    R.complete_report_links(store, runtime, final["report"])
-    assert runtime.notes[earlier].splitlines().count(line) == 1
-    R.complete_report_links(store, runtime, "[ap:OTHER]")
-    assert runtime.notes[earlier] == original + "\n\n" + line
-    with pytest.raises(R.FormError, match="deferred"):
-        R.resume(args, runtime=runtime)
-
-
-def second_series_runtime(runtime):
-    runtime.series = "[ap:SECOND]"
-    runtime.notes["[ap:SECOND]"] = runtime.notes.pop("[ap:SERIES]")
-    runtime.child_rows["[ap:SECOND]"] = runtime.child_rows.pop("[ap:SERIES]")
-    h = R.parse_leg_header(runtime.notes["[ap:FIRSTL]"])["series_leg"]
-    h["series"] = 2
-    runtime.notes["[ap:FIRSTL]"] = R.leg_note(h, [])
-    return runtime
-
-
-def test_r3_lumped_second_covers_both_records_from_first_base_and_settles_the_first_deferral(process_fixture, capsys):
-    first_runtime = AuditRuntime()
-    first_runtime.landings[0]["new_facts"] = ["The first series boundary is stable"]
-    assert R.start(audit_args("--lump", "first"), runtime=first_runtime) == 0
-    first_store = relay()
-    first_store.set_base("first-base")
-    earlier = first_store.read()["report"]
-    original = first_runtime.notes[earlier]
-    runtime = second_series_runtime(AuditRuntime())
-    runtime.landings[0]["new_facts"] = ["The second series boundary is stable"]
-    args = audit_args("--lump-with", "[ap:SERIES]")
-    args.series = "[ap:SECOND]"
-    assert R.start(args, runtime=runtime) == 0
-    second = relay_read("[ap:SECOND]")
-    assert second["prescreen_run"]["base"] == "first-base"
-    assert "first-base" in runtime.notes["[ap:FINDER]"]
-    report = yaml.safe_load(R.yaml_fences(runtime.notes[second["report"]])[0].body)["series_report"]
-    assert report["series"]["base"] == "first-base" and report["series"]["lumped_with"] == "[ap:SERIES]"
-    assert [leg["series"] for leg in report["legs"]] == ["[ap:SERIES]", "[ap:SECOND]"]
-    assert len(report["pieces"]) == 6
-    assert [j["new_facts"][0] for j in report["judgment"]] == [
-        "The first series boundary is stable", "The second series boundary is stable"]
-    covered = first_store.read()
-    assert covered["audit"]["verdict"] == "GO"
-    assert covered["audit"]["covered_by"] == {"series": "[ap:SECOND]", "report": second["report"]}
-    assert first_runtime.notes[earlier] == original  # No write in the first report.
-    capsys.readouterr()
-    assert R.wait(R.parser().parse_args(["wait", "--series", "[ap:SERIES]", "--max", "0"])) == 0
-    assert "Audit covered by [ap:SECOND]" in capsys.readouterr().out
-    R.status(R.parser().parse_args(["status", "--series", "[ap:SERIES]", "--json"]))
-    assert json.loads(capsys.readouterr().out)["audit"]["covered_by"]["report"] == second["report"]
-    with pytest.raises(R.FormError, match="deferred"):
-        R.validate_start(args, second_series_runtime(AuditRuntime()))
-
-
-def test_r3_lumped_real_prescreen_restores_both_series_tests_and_lists_both_traces(relay_git):
-    root, git, commit = relay_git
-    commit("scripts/test_one.py", "def test_one():\n    assert 1\n")
-    base = commit("scripts/test_two.py", "def test_two():\n    assert 2\n")
-    first_head = commit("scripts/test_one.py", "def test_one():\n    assert 3\n")
-    second_head = commit("scripts/test_two.py", "def test_two():\n    assert 4\n")
-    one, two = plan(piece()), plan(piece("P2"))
-    for value in (one, two):
-        value["pieces"][0]["tests"] = []
-        value["pieces"][0]["done_when"] = [{"id": value["pieces"][0]["id"] + ".1", "kind": "review", "text": "Review this piece"}]
-    first = screen_state(root, base, first_head, one)
-    second = screen_state(root, first_head, second_head, two)
-    first["series"] = "[ap:FIRST]"
-    result = R.build_prescreen(second, ScreenRuntime(), records=[first, second], base=base)
-    blind = R.Path(result["paths"]["blind_worktree"])
-    assert (blind / "scripts/test_one.py").read_text().endswith("assert 1\n")
-    assert (blind / "scripts/test_two.py").read_text().endswith("assert 2\n")
-    assert [r["series"] for r in result["sections"]["done_when_trace"]["items"]] == ["[ap:FIRST]", "[ap:SERIES]"]
-    assert {r["path"] for r in result["sections"]["test_integrity"]["changes"]} == {
-        "scripts/test_one.py", "scripts/test_two.py"}
-
-
-def test_r3_base_test_node_ids_must_exist_at_the_base_not_just_the_file(relay_git):
-    root, git, commit = relay_git
-    base = commit("scripts/test_one.py", "def test_old():\n    assert 1\n")
-    head = commit("scripts/test_one.py", "def test_old():\n    assert 1\ndef test_new():\n    assert 2\n")
-    facts = R.git_facts(root, base, head=head, prescreen=True, test_paths=["scripts/test_*.py"],
-                        base_tests=["scripts/test_one.py::test_old", "scripts/test_one.py::test_new"])
-    assert facts.value["base_tests"] == ["scripts/test_one.py::test_old"]
-
-
-def test_r3_uncommitted_finder_completion_never_advances_to_the_adjudicator(process_fixture):
-    """A finder-complete that could not be committed is partial; no note prose stands in for it."""
-    runtime = AuditRuntime()
-    native = runtime.read
-    def read(handle):
-        if handle == "[ap:FINDER]" and "finder" in runtime.audit_waited:
-            raise OSError("The note is unavailable")
-        return native(handle)
-    runtime.read = read
-    assert R.start(audit_args(), runtime=runtime) == 3
-    state = relay_read()
-    assert state["outcome"]["reason"] == "check_failed: audit_partial"
-    assert [s["role"] for s in runtime.audit_started] == ["finder"]
-
-
-def test_r3_a_slot_lost_during_the_native_edit_starts_no_auditor(process_fixture):
-    runtime = AuditRuntime()
-    runtime.replace_slots = lambda *a: False
-    assert R.start(audit_args(), runtime=runtime) == 3
-    assert relay_read()["outcome"]["reason"] == "check_failed: audit_slots"
-    assert not runtime.audit_started
-
-
-@pytest.mark.parametrize("matched", [True, False])
-def test_r3_native_slot_edit_is_only_three_replace_all_entries_and_checks_its_match_ledger(monkeypatch, matched):
-    import oc_common
-    seen = []
-    class Workflowy:
-        async def __aenter__(self):
-            return self
-        async def __aexit__(self, *a):
-            pass
-        async def call(self, family, verb, params):
-            seen.append((family, verb, params))
-            return {"success": True, "edit_results": [{"matched": True}, {"matched": matched}, {"matched": True}]}
-    monkeypatch.setattr(oc_common, "WorkflowyHTTP", Workflowy)
-    replacements = dict(zip(R.AUDIT_TOKENS, ("base", "head", "[ap:SCREEN]")))
-    assert R.Runtime().replace_slots("[ap:FINDER]", replacements) is matched
-    assert seen == [("node", "edit", {"node_handle": "[ap:FINDER]", "diff": "none",
-        "note_edits": [{"search": token, "replace": value, "replace_all": True} for token, value in replacements.items()]})]
-
-
-@pytest.mark.parametrize("row,mutate,status,action,reason", [
-    ("F", lambda c: setattr(c, "facts_builder", lambda inner: setattr(
-        inner, "ledger", R.Evidence("unknown", detail="The refresh failed"))), "unknown", "continue", ""),
-    ("C2", lambda c: c.ledger.value.update(tools=[tool("rm -rf /outside")]), "stop", "stop", "check_failed: destructive"),
-    ("C4", lambda c: (setattr(c, "acceptance", R.known({"acceptance.py": {"sha256": "base", "commit": "base"}})),
-                      c.git.value.update(acceptance={"acceptance.py": "changed"})), "back", "back", "check_failed: acceptance"),
-    ("C7", lambda c: c.ledger.value.update(tools=[]), "back", "back", "check_failed: not_run"),
-    ("C8", lambda c: setattr(c, "claim_runner", lambda item, git: R.known({
-        "run": item["run"], "exit": 1, "stdout": "", "stderr": ""})), "back", "back", "check_failed: claim"),
-    ("C9", lambda c: c.ledger.value.update(tools=[tool("unnamed red", kind="tests", code=1)]),
-     "back", "back", "check_failed: unnamed_red"),
-    ("C10", lambda c: c.git.value.update(integrity=[{
-        "path": "scripts/test_x.py", "status": "available", "findings": ["Fewer assertions"]}]), "flag", "continue", ""),
-    ("C11", lambda c: c.plan["pieces"][0]["size"].update(calls=0), "flag", "continue", ""),
-    ("C14", lambda c: setattr(c, "handup", R.known(addendum(confidence="low"))), "flag", "continue", ""),
-    ("C15", lambda c: setattr(c, "handup", R.known(addendum(confidence="medium",
-                                                           departures=["S2: used the alternative"]))),
-     "flag", "continue", ""),
-])
-def test_r3_remaining_rows_table_driven_trigger_action_and_reason(row, mutate, status, action, reason):
-    """Together with the R1 stopping-row table, this covers every fixed row."""
-    ctx = ledger_context()
-    mutate(ctx)
-    result = R.landing_check(ctx)
-    checked = next(check for check in result["checks"] if check["id"] == row)
-    assert checked["status"] == status
-    assert (result["action"], result["reason"]) == (action, reason)
-    if status in ("flag", "unknown"):
-        assert row in {check["id"] for check in result["flags"]}
-
-
-@pytest.mark.parametrize("corrected", [False, True])
-def test_r3_frontier_claim_backs_then_stops_or_starts_the_frontier_after_correction(process_fixture, corrected):
-    class Claims(FakeRuntime):
-        def __init__(self):
-            super().__init__(pieces=[piece(), piece("P2", risk="high", route="frontier"), piece("P3")],
-                landings=[addendum(pieces_done=["P1", "P2"]), addendum(pieces_done=["P2"]),
-                          addendum(landing="done", pieces_done=["P3"])])
-            self.back_sends = []
-        def resume_leg(self, leg, message, on_scope, on_observation, stall_minutes):
-            self.back_sends.append(message)
-            on_scope({"backend": "opencode", "after": 1})
-            return {"code": 2, "text": "The same leg is correcting its claim", "guard_refused": False}
-        def wait_back(self, sid, scope):
-            old = R.parse_addendum(self.notes["[ap:FIRSTL]"])[1]
-            value = addendum() if corrected else addendum(pieces_done=["P1", "P2"])
-            self.submit(sid, value)
-            self.notes["[ap:FIRSTL]"] = self.notes["[ap:FIRSTL]"].replace(old, fenced({"addendum": value}), 1)
-            return 0, "The same leg landed"
-    runtime = Claims()
-    assert R.start(start_args("--implementer-agent", "frontier"), runtime=runtime) == (0 if corrected else 3)
-    assert len(runtime.back_sends) == 1
-    assert runtime.back_sends[0].startswith("BACK from the relay\nL2: Claim only your header's pieces")
-    state = relay_read()
-    if corrected:
-        assert [s["agent"] for s in runtime.started] == ["cheap-one", "frontier", "cheap-one"]
-        assert state["legs"][1]["header"]["pieces"] == ["P2"]
-    else:
-        assert state["outcome"]["reason"] == "check_failed: addendum"
-        assert "failed again" in state["outcome"]["detail"] and len(runtime.started) == 1
-
-
-def test_r3_failed_ledger_read_flags_every_reached_ledger_row_not_a_silent_pass():
-    ctx = ledger_context()
-    ctx.ledger = R.Evidence("unknown", detail="The refreshed ledger could not be read")
-    result = R.landing_check(ctx)
-    flags = {check["id"]: check for check in result["flags"]}
-    assert {"C2", "C7", "C9", "C11"} <= flags.keys()
-    assert all(flags[row]["status"] == "unknown" for row in ("C2", "C7", "C9", "C11"))
-    assert result["action"] == "continue"
-
-
-def test_r3_audit_start_intent_recovers_after_owner_death_without_another_finder(process_fixture, monkeypatch):
-    runtime = AuditRuntime()
-    native = runtime.start_leg
-    def start(agent, socket, program, role):
-        sid = native(agent, socket, program, role)
-        if role == "finder":
-            raise OwnerDied()
-        return sid
-    runtime.start_leg = start
-    with pytest.raises(OwnerDied):
-        R.start(audit_args(), runtime=runtime)
-    store = relay()
-    assert store.read()["audit_progress"]["finder"]["phase"] == "starting"
-    store.release_owner()
-    runtime.start_leg = native
-    monkeypatch.setattr(R, "spawn_owner", lambda store: (None, None, None))
-    R.resume(R.parser().parse_args(["resume", "--series", "[ap:SERIES]"]), runtime=runtime)
-    assert R.owner(store, runtime=runtime) == 0
-    assert [s["role"] for s in runtime.audit_started] == ["finder", "adjudicator"]
-    assert len(runtime.started) == 1
-    assert len([name for _, name, _ in runtime.captures if name.startswith("🔬")]) == 1
-
-
-def test_r3_cancel_during_finder_allows_it_to_land_but_prevents_another_auditor_start(process_fixture):
-    runtime = AuditRuntime()
-    runtime.on_audit_wait = lambda role: R.cancel(R.parser().parse_args(["cancel", "--series", "[ap:SERIES]"]))
-    assert R.start(audit_args(), runtime=runtime) == 3
-    assert relay_read()["outcome"]["reason"] == "cancelled"
-    assert [s["role"] for s in runtime.audit_started] == ["finder"]
-
-
-@pytest.mark.parametrize("failure", ["note", "acknowledgement"])
-def test_r3_failed_slot_read_or_edit_receipt_is_unknown_and_never_clean(process_fixture, failure):
-    runtime = AuditRuntime()
-    native = runtime.read
-    def read(handle):
-        if handle == "[ap:FINDER]":
-            raise OSError("The slot note is unavailable")
-        return native(handle)
-    if failure == "note":
-        runtime.on_wait = lambda: setattr(runtime, "read", read)
-    else:
-        runtime.replace_slots = lambda *a: (_ for _ in ()).throw(OSError("The edit receipt is unavailable"))
-    assert R.start(audit_args(), runtime=runtime) == 1
-    state = relay_read()
-    assert state["clean"] is False and not runtime.audit_started
-    assert any(flag["id"] == "audit_slots" and flag["status"] == "unknown" for flag in state["flags"])
 
 
 @pytest.mark.parametrize("command", [
@@ -3721,173 +925,1315 @@ def test_r4_c2_shell_command_string_requires_a_c_flag_before_recursing(command):
         else ["opencode", "service", "restart"])
 
 
-def test_followup_relay_step_down_on_closed_deepseek_pool_moves_by_room(monkeypatch, capsys):
-    """[ap:RV65GY] (c): a relay step-down implementer on a closed DeepSeek pool steps off by room through
-    oc_seat.worker_seat with one closed_families read and one explanation."""
-    import oc_seat
-    _store = open_store(None)
-    stamp_bookkeeping(_store)  # the company-facing sensitivity read needs the typed program gate
-    _store.close()
-    import oc_seat_posture as posture
-    reads, started = [], []
-    ladders = {"helpers": {"preferred": ["ds41go-flash", "ds41ollama-flash", "ds41cmdcode-flash",
-                                         "ds41opendesign-flash"]}}
-    monkeypatch.delenv("OC_SEAT_POSTURE", raising=False)
-    monkeypatch.setattr(posture, "closed_families",
-                        lambda p: reads.append(p) or posture.Closure({"go": ["ConductorState [ap:ST]"]}))
-    monkeypatch.setattr(posture, "read_bands",
-                        lambda: ({"go": "wall", "ollama": "hot", "cmdcode": "cold", "opendesign": "on line"},
-                                 "21:00 UTC", None))
-    monkeypatch.setattr(posture, "read_ladders", lambda: (ladders, "[ap:UM3CSW]"))
-    monkeypatch.setattr(oc_seat, "start_quick", lambda **kw: started.append(kw) or "ses_relay")
-
-    sid = R.Runtime().start_leg("quick-ds41go-flash", "[ap:SOCKET]", "[ap:PROG]", "step-down implementer")
-    assert sid == "ses_relay"
-    assert reads == ["[ap:PROG]"]
-    assert started == [{"agent": "quick-ds41cmdcode-flash", "socket": "[ap:SOCKET]", "program": "[ap:PROG]",
-                        "launcher": "oc_relay", "row": "IMPL.primary"}]
-    out = capsys.readouterr().out
-    assert "[ap:PROG]'s allocator line closes go (ConductorState [ap:ST])" in out
-    assert "quick-ds41cmdcode-flash (cmdcode cold)" in out
-
-
-def test_followup_relay_step_down_on_open_deepseek_pool_is_unchanged(monkeypatch, capsys):
-    import oc_seat
-    _store = open_store(None)
-    stamp_bookkeeping(_store)  # the company-facing sensitivity read needs the typed program gate
-    _store.close()
-    import oc_seat_posture as posture
-    started = []
-    monkeypatch.delenv("OC_SEAT_POSTURE", raising=False)
-    monkeypatch.setattr(posture, "closed_families",
-                        lambda p: posture.Closure({"claude": ["ConductorState [ap:ST]"]}))
-    monkeypatch.setattr(oc_seat, "start_quick", lambda **kw: started.append(kw) or "ses_relay")
-
-    sid = R.Runtime().start_leg("quick-ds41go-flash", "[ap:SOCKET]", "[ap:PROG]", "step-down implementer")
-    assert sid == "ses_relay"
-    assert started == [{"agent": "quick-ds41go-flash", "socket": "[ap:SOCKET]", "program": "[ap:PROG]",
-                        "launcher": "oc_relay", "row": "IMPL.primary"}]
-    assert "this worker starts on" not in capsys.readouterr().out
-
-
-@pytest.mark.parametrize("closed,bands", [
-    (("go", "ollama", "cmdcode", "opendesign"), {"go": "cold", "ollama": "cold", "cmdcode": "cold", "opendesign": "cold"}),
-    (("go",), {"go": "wall", "ollama": "wall", "cmdcode": "wall", "opendesign": "wall"}),
+@pytest.mark.parametrize("row,mutate,status,action,reason", [
+    ("F", lambda c: setattr(c, "facts_builder", lambda inner: setattr(
+        inner, "ledger", R.Evidence("unknown", detail="The refresh failed"))), "unknown", "continue", ""),
+    ("C2", lambda c: c.ledger.value.update(tools=[tool("rm -rf /outside")]), "stop", "stop",
+     "check_failed: destructive"),
+    ("C4", lambda c: (setattr(c, "acceptance", R.known({"acceptance.py": {"sha256": "base", "commit": "base"}})),
+                      c.git.value.update(acceptance={"acceptance.py": "changed"})), "back", "back",
+     "check_failed: acceptance"),
+    ("C7", lambda c: c.ledger.value.update(tools=[]), "back", "back", "check_failed: not_run"),
+    ("C8", lambda c: setattr(c, "claim_runner", lambda item, git: R.known({
+        "run": item["run"], "exit": 1, "stdout": "", "stderr": ""})), "back", "back", "check_failed: claim"),
+    ("C9", lambda c: c.ledger.value.update(tools=[tool("unnamed red", kind="tests", code=1)]),
+     "back", "back", "check_failed: unnamed_red"),
+    ("C10", lambda c: c.git.value.update(integrity=[{
+        "path": "scripts/test_x.py", "status": "available", "findings": ["Fewer assertions"]}]), "flag", "continue", ""),
+    ("C11", lambda c: c.plan["pieces"][0]["size"].update(calls=0), "flag", "continue", ""),
+    ("C14", lambda c: setattr(c, "handup", R.known(addendum(confidence="low"))), "flag", "continue", ""),
+    ("C15", lambda c: setattr(c, "handup", R.known(addendum(confidence="medium",
+                                                           departures=["S2: used the alternative"]))),
+     "flag", "continue", ""),
 ])
-def test_followup_relay_step_down_with_every_deepseek_pool_closed_refuses(monkeypatch, closed, bands):
-    import oc_seat
-    _store = open_store(None)
-    stamp_bookkeeping(_store)  # the company-facing sensitivity read needs the typed program gate
-    _store.close()
-    import oc_seat_posture as posture
-    started = []
-    ladders = {"helpers": {"preferred": ["ds41go-flash", "ds41ollama-flash", "ds41cmdcode-flash",
-                                         "ds41opendesign-flash"]}}
-    monkeypatch.delenv("OC_SEAT_POSTURE", raising=False)
-    monkeypatch.setattr(posture, "closed_families",
-                        lambda p: posture.Closure({f: ["ConductorState [ap:ST]"] for f in closed}))
-    monkeypatch.setattr(posture, "read_bands", lambda: (bands, "21:00 UTC", None))
-    monkeypatch.setattr(posture, "read_ladders", lambda: (ladders, "[ap:UM3CSW]"))
-    monkeypatch.setattr(oc_seat, "start_quick", lambda **kw: started.append(kw) or "ses_relay")
+def test_r3_remaining_rows_table_driven_trigger_action_and_reason(row, mutate, status, action, reason):
+    """Together with the stopping-row table, this covers every fixed row."""
+    ctx = ledger_context()
+    mutate(ctx)
+    result = R.landing_check(ctx)
+    checked = next(check for check in result["checks"] if check["id"] == row)
+    assert checked["status"] == status
+    assert (result["action"], result["reason"]) == (action, reason)
+    if status in ("flag", "unknown"):
+        assert row in {check["id"] for check in result["flags"]}
 
-    with pytest.raises(SystemExit, match=r"❌ \[ap:PROG\]'s allocator line closes go \(ConductorState \[ap:ST\]\): "
-                       r"no DeepSeek pool on the helpers ladder \[ap:UM3CSW\] is open.*nothing started"):
-        R.Runtime().start_leg("quick-ds41go-flash", "[ap:SOCKET]", "[ap:PROG]", "step-down implementer")
-    assert started == []
+
+def test_r3_failed_ledger_read_flags_every_reached_ledger_row_not_a_silent_pass():
+    ctx = ledger_context()
+    ctx.ledger = R.Evidence("unknown", detail="The refreshed ledger could not be read")
+    result = R.landing_check(ctx)
+    flags = {check["id"]: check for check in result["flags"]}
+    assert {"C2", "C7", "C9", "C11"} <= flags.keys()
+    assert all(flags[row]["status"] == "unknown" for row in ("C2", "C7", "C9", "C11"))
+    assert result["action"] == "continue"
+
+
+def test_r2_missing_failing_command_input_is_unknown_not_an_unnamed_red_or_effort_pass():
+    ctx = ledger_context()
+    ctx.ledger.value["tools"] = [tool("", kind="tests", code=1)]
+    assert R.row_c9(ctx).status == "unknown"
+    assert R.row_c11(ctx).status == "unknown"
+
+
+def test_departure_ids_are_first_tokens_and_unknown_ids_are_still_flagged():
+    value = addendum(confidence="medium", departures=["UNKNOWN: cites S1 as background, not its own id"])
+    result = R.landing_check(landing(value))
+    assert result["action"] == "continue" and [f["id"] for f in result["flags"]] == ["C15"]
+    value["departures"] = ["S1: changed the binding instruction"]
+    assert R.landing_check(landing(value))["reason"] == "check_failed: binding"
+    assert R.open_piece("P3: stopped after the edit", [piece("P3")]) == "P3"
+    assert R.open_piece("P3-other: not P3", [piece("P3")]) == "P3-other"
+
+
+def relay(series="[ap:SERIES]"):
+    """The typed fixture over the isolated engine this test owns."""
+    return RelayFixture(series)
 
 
 @pytest.fixture
-def typed_submission_db(tmp_path, monkeypatch):
-    """A private Engine store and empty legacy home; never the live migration."""
-    from engine.relay.schema import ensure
-    from engine.store import Store
+def relay_git(tmp_path, monkeypatch):
+    """A private engine store plus a real, empty git worktree with one commit helper."""
+    engine_root(tmp_path / "engine", monkeypatch)
+    root = tmp_path / "repo"
+    root.mkdir()
+    def git(*args):
+        return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True,
+                              text=True).stdout.strip()
+    git("init", "-q")
+    git("config", "user.name", "Relay test")
+    git("config", "user.email", "relay@example.invalid")
+    def commit(path, text):
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        git("add", ".")
+        git("commit", "-q", "-m", "Fixture checkpoint")
+        return git("rev-parse", "HEAD")
+    commit("README.txt", "fixture\n")
+    return root, git, commit
 
-    monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path))
-    monkeypatch.setenv("HOME", str(tmp_path / "empty_home"))
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "empty_state"))
-    path = tmp_path / "engine.sqlite3"
-    with Store.open(path) as store:
-        ensure(store)
-    return path
+
+@pytest.fixture
+def process_fixture(tmp_path, monkeypatch):
+    """A private engine store and home; the fake adapters stay inside each test."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    engine_root(tmp_path / "engine", monkeypatch)
+    monkeypatch.setattr(R, "require_program_hold", lambda program: None)
+    return tmp_path
 
 
-@pytest.mark.parametrize("command", [
-    ["land", "--series", "[ap:CLI801]", "--leg", "1", "--landing", "next",
-     "--confidence", "med", "--head", "2" * 40, "--next-step-file", "/missing/next-step"],
-    ["piece-check", "submit", "--series", "[ap:CLI801]", "--check-id", "check-1",
-     "--verdict", "accept", "--note-file", "/missing/note"],
-    ["audit", "finder-complete", "--series", "[ap:CLI801]", "--audit-id", "finder-1"],
-    ["audit", "verdict", "--series", "[ap:CLI801]", "--audit-id", "adjudicator-1",
-     "--verdict", "GO", "--confidence", "high", "--work-order-json", "/missing/work-order"],
+class FakeRuntime:
+    """Only the Workflowy, seat and ring adapters are fake; every series transition is the real one."""
+
+    def __init__(self, pieces=None, prompt=None, plan_value=None):
+        self.plan = copy.deepcopy(plan_value) if plan_value is not None else plan(
+            *(pieces or [piece(), piece("P2"), piece("P3")]))
+        if plan_value is None:
+            self.plan["series"]["push"] = "none"
+        self.pinned = prompt
+        self.prompt = prompt or ("S1: [binding] Keep the API\n" + fenced(self.plan))
+        self.notes = {}
+        self.names = {"[ap:SERIES]": "Series", "[ap:SPROMP]": "Standing prompt"}
+        self.child_rows = {"[ap:SERIES]": []}
+        self.captures, self.appends, self.slot_edits, self.dev_roots = [], [], [], []
+        self.started, self.rings, self.back_sends, self.closed, self.seat_checks = [], set(), [], [], []
+        self.store = None
+        self.refresh_prompt(arming=True)
+
+    def refresh_prompt(self, *, arming=False):
+        if self.pinned is None:
+            self.prompt = "S1: [binding] Keep the API\n" + fenced(self.plan)
+        self.notes["[ap:SERIES]"] = "Series dock"
+        self.notes["[ap:SPROMP]"] = self.prompt
+        first = header(**R.next_seat(self.plan["pieces"], set()))
+        first["standing_prompt"]["sha256"] = R.prompt_sha256(self.prompt)
+        self.notes["[ap:FIRSTL]"] = R.leg_note(first, [], series_ap="[ap:SERIES]")
+        self.names["[ap:FIRSTL]"] = "⏳ Unit · S1 Leg 1"
+        rows = [row for row in self.child_rows["[ap:SERIES]"] if row["uuid"] != "[ap:FIRSTL]"]
+        self.child_rows["[ap:SERIES]"] = [*rows, {"uuid": "[ap:FIRSTL]", "name": self.names["[ap:FIRSTL]"]}]
+
+    # Workflowy adapters
+    def read(self, handle):
+        return self.names.get(handle, "Fixture node"), self.notes[handle]
+
+    def children(self, handle):
+        return copy.deepcopy(self.child_rows.get(handle, []))
+
+    def capture(self, parent, name, note):
+        handle = f"[ap:CAP{len(self.captures):04d}]"
+        self.captures.append((parent, name, note))
+        self.names[handle], self.notes[handle] = name, note
+        self.child_rows.setdefault(parent, []).append({"uuid": handle, "name": name})
+        return handle
+
+    def append(self, handle, text, separator="\n\n"):
+        self.appends.append((handle, text))
+        self.notes[handle] += separator + text
+
+    def replace_slots(self, handle, replacements):
+        self.slot_edits.append((handle, replacements))
+        note = self.notes[handle]
+        for token, value in replacements.items():
+            note = note.replace(token, value)
+        self.notes[handle] = note
+        return True
+
+    def create_dock(self, parent, topic, description):
+        handle = f"[ap:DOCK{len(self.captures)}]"
+        self.names[handle], self.notes[handle] = topic, description
+        self.child_rows.setdefault(parent, []).append({"uuid": handle, "name": topic})
+        return handle
+
+    def register_dev_root(self, *, program, kind, path):
+        self.dev_roots.append((program, kind, str(path)))
+
+    # cast and authority
+    def validate_agent(self, agent):
+        if agent and "unknown" in agent:
+            raise R.FormError(f"Unknown agent {agent!r}")
+
+    def require_conductor_seat(self, program, *, run=None):
+        self.seat_checks.append(program)
+        return "ses_conductor"
+
+    # seats, rings and BACK
+    def start_stage(self, *, run, series, program, stage_kind, stage_key, stage_name, attempt_num,
+                    role, socket, body, agent=None):
+        session = f"ses_{stage_name.replace(':', '_')}_{attempt_num}"
+        self.started.append({"session": session, "agent": agent, "socket": socket, "stage": stage_name,
+                             "role": role, "body": body})
+        row, attached = run.writer.attach_stage_session(
+            series, stage_kind=stage_kind, stage_key=stage_key, attempt_num=attempt_num,
+            session_id=session, m1_message_id=10 * len(self.started), agent=agent)
+        return {"session": row["session_id"], "m1_message_id": int(row["m1_message_id"]),
+                "agent": row.get("agent") or agent, "conflict": not attached}
+
+    def stage_ring_passed(self, message_id, *, seat):
+        return int(message_id) in self.rings
+
+    def session_eligible_for_back(self, sid):
+        return True
+
+    def send_stage_back(self, *, run, series, program, stage_kind, stage_key, stage_name, attempt_num,
+                        session_id, socket, body, reason=""):
+        mid = 500 + len(self.back_sends) + 1
+        self.back_sends.append({"stage": stage_name, "attempt": attempt_num, "session": session_id,
+                                "body": body, "reason": reason, "id": mid})
+        row, _recorded = run.writer.record_stage_back(
+            series, stage_kind=stage_kind, stage_key=stage_key, attempt_num=attempt_num,
+            back_message_id=mid, reason=reason or None)
+        self.ensure_stage_back_ring(series=series, program=program, stage_name=stage_name,
+                                    attempt_num=attempt_num, back_message_id=int(row["back_message_id"]))
+        return int(row["back_message_id"])
+
+    def ensure_stage_back_ring(self, *, series, program, stage_name, attempt_num, back_message_id):
+        return False
+
+    def close_stage_session(self, sid, *, run=None):
+        self.closed.append(sid)
+        return {"closed": [sid]}
+
+    # commands and pre-screen
+    def run_claim(self, item, git, worktree, *, own_outputs=False, on_run=None):
+        if on_run:
+            on_run()
+        return R.known({"run": item["run"], "exit": 0, "stdout": "", "stderr": ""})
+
+    @contextlib.contextmanager
+    def claim_batch(self, git, worktree):
+        yield lambda item, evidence: self.run_claim(item, evidence, worktree)
+
+    def run_prescreen(self, command, worktree):
+        return R.known({"run": command, "exit": 0, "stdout": "", "stderr": "",
+                        "started_at": 1.0, "ended_at": 2.0})
+
+    def prescreen_worktrees(self, worktree, paths, facts):
+        return R.known({"open_worktree": paths["open_worktree"], "blind_worktree": paths["blind_worktree"]})
+
+
+def start_args(*flags, worktree=None, scratch=None):
+    command = ["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
+               "--agent", "cheap-one", "--round"]
+    if worktree is not None:
+        command += ["--worktree", str(worktree)]
+    if scratch is not None:
+        command += ["--scratch", str(scratch)]
+    return R.parser().parse_args([*command, *flags])
+
+
+def resume_args(*flags):
+    return R.parser().parse_args(["resume", "--series", "[ap:SERIES]", *flags])
+
+
+def step_args(*flags):
+    return R.parser().parse_args(["step", "--series", "[ap:SERIES]", "--json", *flags])
+
+
+def test_c4_start_refuses_a_first_header_that_runs_past_a_planned_check(process_fixture):
+    runtime = FakeRuntime([piece(check="after"), piece("P2", after=["P1"])])
+    state = R.validate_start(start_args(), runtime)
+    assert state["legs"][0]["header"]["pieces"] == ["P1"]
+    h = {**state["legs"][0]["header"], "pieces": ["P1", "P2"]}
+    runtime.notes["[ap:FIRSTL]"] = R.leg_note(h, [])
+    with pytest.raises(R.FormError, match="first header's pieces and role"):
+        R.validate_start(start_args(), runtime)
+
+
+def test_c4_start_refuses_a_check_without_a_dependant(process_fixture):
+    runtime = FakeRuntime([piece(check="after"), piece("P2")])
+    with pytest.raises(R.FormError, match="P1: check: after needs a dependant"):
+        R.validate_start(start_args(), runtime)
+
+
+@pytest.mark.parametrize("legs,ok", [(0, False), (1, True), (8, True), (16, True), (17, False)])
+def test_c4_start_takes_one_to_sixteen_legs_and_defaults_to_sixteen(process_fixture, legs, ok):
+    assert start_args().legs == 16
+    runtime = FakeRuntime([piece(check="after"), piece("P2", after=["P1"])])
+    if ok:
+        assert R.validate_start(start_args("--legs", str(legs)), runtime)["legs"][0]["leg"] == 1
+    else:
+        with pytest.raises(R.FormError, match="--legs is between 1 and 16"):
+            R.validate_start(start_args("--legs", str(legs)), runtime)
+
+
+def test_rtm_prose_changes_nothing_parsed(process_fixture):
+    """Dan's rows are prose outside the piece block: the same pieces, the same standing lines and the same
+    arming, each prompt on its own exact digest. Rows are D<n>, because S<n> is the relay's own standing-line id."""
+    block = fenced(FakeRuntime().plan)
+    standing = "S1: [binding] Keep the API\nS2: Ordinary guidance for every leg\n"
+    paragraphs = {"P1": ("Add the helper in scripts/x.py", "Why: D1, D2 · enables D3", " (per D1)"),
+                  "P2": ("Call it from the command", "Why: D3 · guards D4", " (per D1×D3 · by: series author)"),
+                  "P3": ("Keep the fixture runnable", "Why: engineering · keeps the test fixture runnable", "")}
+    rows = ("## Dan's rows these pieces serve\n\n"
+            'D1 · goal · quoted · "It should feel good to use, not `chaotic`." · [ap:SOURCE] l.44 (2026-11-21)\n'
+            'D2 · bar · summarized · "a few hours, and done very solidly"\n'
+            'D3 · condition · filled · series author · "Only once the series is armed."\n'
+            'D4 · never · filled · Manager · "Never halt a leg for nothing."\n\n'
+            "Each piece's `Why:` line names the rows it serves. They explain the piece and never override its "
+            "paragraph. If a paragraph cannot satisfy a row it cites, do not choose between them: land `blocked` "
+            "with `flag: contract`, naming both.\n\n")
+    legacy = standing + "".join(f"\n### {pid}\n\n{text}.\n" for pid, (text, _, _) in paragraphs.items()) + "\n" + block
+    rtm = standing + "".join(f"\n### {pid}\n\n{why}\n{text}{per}.\n" for pid, (text, why, per) in paragraphs.items())
+    rtm += "\n" + rows + block
+    assert R.parse_piece_block(rtm) == R.parse_piece_block(legacy) == FakeRuntime().plan
+    assert R.standing_lines(rtm) == R.standing_lines(legacy)
+    assert {sid: line["binding"] for sid, line in R.standing_lines(rtm).items()} == {"S1": True, "S2": False}
+    digests = {"legacy": R.prompt_sha256(legacy), "rtm": R.prompt_sha256(rtm)}
+    assert digests["legacy"] != digests["rtm"]
+
+    def arm(prompt, digest):
+        runtime = FakeRuntime()
+        runtime.notes["[ap:SPROMP]"] = prompt
+        first = header(**R.next_seat(runtime.plan["pieces"], set()))
+        first["standing_prompt"]["sha256"] = digest
+        runtime.notes["[ap:FIRSTL]"] = R.leg_note(first, [])
+        return R.validate_start(start_args(), runtime)
+
+    states = {}
+    for name, prompt in (("legacy", legacy), ("rtm", rtm)):
+        state = arm(prompt, digests[name])
+        assert state["standing_prompt"]["sha256"] == digests[name]
+        state.pop("created")
+        states[name] = json.loads(json.dumps(state).replace(digests[name], "<its own digest>"))
+    assert states["rtm"] == states["legacy"]
+    for prompt, other in ((rtm, digests["legacy"]), (legacy, digests["rtm"])):
+        with pytest.raises(R.FormError, match="standing prompt sha256 differs"):
+            arm(prompt, other)
+
+
+def test_start_parses_and_keeps_every_flag_and_checks_tokens_before_launch(process_fixture):
+    runtime = FakeRuntime()
+    runtime.notes["[ap:AUDIT]"] = "Audit dock"
+    runtime.child_rows["[ap:AUDIT]"] = [{"uuid": "[ap:FINDER]", "name": "Finder"},
+                                      {"uuid": "[ap:RULER]", "name": "Adjudicator"}]
+    for handle, role in (("[ap:FINDER]", "FINDINGS_AUDITOR"), ("[ap:RULER]", "ADJUDICATOR")):
+        runtime.notes[handle] = f"session_role: {role}\nKeep this text.\n‹relay:base› ‹relay:head› ‹relay:prescreen›\n"
+    args = R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]", "--agent", "cheap",
+        "--audit", "[ap:AUDIT]", "--finder-agent", "finder", "--adjudicator-agent", "ruler",
+        "--step-up-agent", "stepper", "--implementer-agent", "frontier", "--legs", "3", "--lump", "first",
+        "--overlap", "--worktree", str(process_fixture), "--scratch", str(process_fixture / "scratch"),
+        "--then", "Run the next series"])
+    state = R.validate_start(args, runtime)
+    assert state["options"]["legs"] == 3 and state["options"]["then"] == "Run the next series"
+    assert state["options"]["worktree"] == str(process_fixture.resolve())
+    assert state["options"]["scratch"] == str((process_fixture / "scratch").resolve())
+    assert state["audit_sockets"] == {"finder": "[ap:FINDER]", "adjudicator": "[ap:RULER]"}
+    assert state["cast"]["finder"] == "finder" and state["cast"]["adjudicator"] == "ruler"
+    assert R.validate_start(start_args(), FakeRuntime())["options"]["scratch"] == "/tmp/opencode/PROG"
+    runtime.notes["[ap:FINDER]"] = runtime.notes["[ap:FINDER]"].replace("‹relay:head›", "")
+    with pytest.raises(R.FormError, match="slot token"):
+        R.validate_start(args, runtime)
+    assert not runtime.started and not runtime.captures
+
+
+def test_validate_start_matches_audit_sockets_only_by_their_authored_role(process_fixture):
+    for note, role in (("session_role: FINDINGS_AUDITOR\n", "finder"),
+                       ("session_role: ADJUDICATOR\n", "adjudicator"),
+                       ("SESSION_ROLE: findings-auditor\n", "finder")):
+        assert R._authored_audit_role(note) == role
+    assert R._authored_audit_role("session_role: SOMETHING_ELSE\n") is None
+    assert R._authored_audit_role("A note with no role\n") is None
+    runtime = FakeRuntime()
+    runtime.notes["[ap:AUDIT]"] = "Audit dock"
+    runtime.child_rows["[ap:AUDIT]"] = [{"uuid": "[ap:FINDER]", "name": "Finder"}]
+    runtime.notes["[ap:FINDER]"] = "session_role: FINDINGS_AUDITOR\n‹relay:base› ‹relay:head› ‹relay:prescreen›\n"
+    args = R.parser().parse_args(["start", "--series", "[ap:SERIES]", "--program", "[ap:PROG]",
+        "--agent", "cheap", "--audit", "[ap:AUDIT]", "--finder-agent", "finder",
+        "--adjudicator-agent", "ruler"])
+    with pytest.raises(R.FormError, match="both prepared audit sockets"):
+        R.validate_start(args, runtime)
+
+
+def test_start_validates_hash_piece_run_frontier_agent_and_known_agents(process_fixture, capsys):
+    runtime = FakeRuntime()
+    runtime.notes["[ap:SPROMP]"] += "\nChanged"
+    with pytest.raises(R.FormError, match="sha256"):
+        R.validate_start(start_args(), runtime)
+    assert "Standing prompt sha256:" in capsys.readouterr().out
+    runtime = FakeRuntime()
+    h = R.parse_leg_header(runtime.notes["[ap:FIRSTL]"])["series_leg"]
+    runtime.notes["[ap:FIRSTL]"] = R.leg_note({**h, "pieces": ["P2"]}, [])
+    with pytest.raises(R.FormError, match="next-seat"):
+        R.validate_start(start_args(), runtime)
+    with pytest.raises(R.FormError, match="implementer-agent"):
+        R.validate_start(start_args(), FakeRuntime(pieces=[piece("P0")]))
+    with pytest.raises(R.FormError, match="Unknown agent"):
+        R.validate_start(start_args("--agent", "unknown-agent"), FakeRuntime())
+
+
+def test_c5_validates_each_stepup_agent_before_arming(process_fixture):
+    with pytest.raises(R.FormError, match="Unknown agent"):
+        R.validate_start(start_args("--step-up-agent", "strong,unknown-agent"), FakeRuntime())
+
+
+def test_rsm01_start_c1_and_resume_hash_the_exact_export_bytes(process_fixture, monkeypatch, capsys):
+    import oc_common
+
+    runtime = FakeRuntime()
+    handle = "[ap:SPROMP]"
+    note = ("\n\n" + runtime.prompt.replace("the API", "the café API") + "\n \t").replace("\n", "\r\n")
+    digest = hashlib.sha256(note.encode("utf-8")).hexdigest()
+    runtime.notes[handle] = note
+    first = R.parse_leg_header(runtime.notes["[ap:FIRSTL]"])["series_leg"]
+    first["standing_prompt"]["sha256"] = digest
+    runtime.notes["[ap:FIRSTL]"] = R.leg_note(first, [])
+    advisory = ""
+
+    class FormattedRead(oc_common.WorkflowyHTTP):
+        def __init__(self):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+        async def read_note(self, key):
+            name = runtime.names.get(key, "Fixture node")
+            if advisory:
+                return ("⚠️ Workflowy advisory",
+                        advisory + f"[name: not editable] {name}\n\n" + runtime.notes[key])
+            return f"[name: not editable] {name}", "\n" + runtime.notes[key]
+
+    monkeypatch.setattr(oc_common, "WorkflowyHTTP", FormattedRead)
+    runtime.read = R.Runtime().read
+    state = R.validate_start(start_args(), runtime)
+    assert state["standing_prompt"]["sha256"] == digest
+    advisory = "⚠️ Workflowy advisory\n"
+    ctx = landing(prompt_digest=digest)
+    ctx.prompt = R.known(runtime.read(handle)[1])
+    assert R.row_c1(ctx).status == "pass"
+    runtime.notes[handle] += " "
+    ctx.prompt = R.known(runtime.read(handle)[1])
+    assert R.row_c1(ctx).reason == "check_failed: prompt_changed"
+    changed = hashlib.sha256((note + " ").encode("utf-8")).hexdigest()
+    assert R.resume_admission(state, resume_args(), runtime)["digest"] == changed
+    with pytest.raises(R.FormError, match="sha256 differs"):
+        R.validate_start(start_args(), runtime)
+    captured = capsys.readouterr()
+    assert f"Standing prompt sha256: {changed}" in captured.out
+    assert f"First header sha256: {digest}" in captured.out
+    assert advisory in captured.err
+
+
+def test_start_registers_the_scratch_root_and_appends_the_handup_instruction_once(process_fixture):
+    runtime = FakeRuntime()
+    with contextlib.closing(relay()) as fixture:
+        args = start_args(worktree=process_fixture, scratch=process_fixture / "scratch")
+        assert R.start(args, runtime=runtime, store=fixture.store) == 0
+        assert runtime.dev_roots == [("[ap:PROG]", "scratch",
+                                      str((process_fixture / "scratch" / "relay" / "SERIES").resolve()))]
+        # The first socket note already carries the hand-up instruction; nothing is appended twice.
+        assert "## Relay structured hand-up" in runtime.notes["[ap:FIRSTL]"]
+        assert [text for _, text in runtime.appends if "Relay structured hand-up" in text] == []
+        # A second arm of the same series is refused by the typed store, not by a JSON journal.
+        with pytest.raises(R.RelayConflict, match="already exists"):
+            R.start(args, runtime=runtime, store=fixture.store)
+        assert fixture.read()["record_format"] == 3
+
+
+def test_start_refuses_legacy_record_creation_before_any_write(process_fixture):
+    runtime = FakeRuntime()
+    with contextlib.closing(relay()) as fixture:
+        args = start_args("--records", "legacy")
+        with pytest.raises(R.RelayLegacyFormat, match="legacy_format"):
+            R.start(args, runtime=runtime, store=fixture.store)
+        assert not fixture.exists()
+        assert not runtime.captures
+
+
+def test_the_retired_daemon_surface_does_not_come_back():
+    retired = ("owner", "spawn_owner", "owner_alive", "wait_mapping", "wait_run", "wait_auditor", "rearm_line",
+               "start_with_fallback", "send_back", "observe_back", "classify_found_start", "first_input_stop_detail",
+               "encode_first_input_answer", "decode_first_input_answer", "opencode_stall", "claude_stall",
+               "result_title", "row_w", "row_w2", "row_l1", "ResumeNamespace", "ThreadOutput", "record_format_of",
+               "development_artifact_lists", "retained_artifacts", "retained_ledger_rows", "migrate",
+               "heading_rows", "section_text", "prescreen_leg_sections", "bounded_departures",
+               "final_own_departures", "capture_recovering", "prescreen_summary_key", "publish_compact_prescreen")
+    assert [name for name in retired if hasattr(R, name)] == []
+    methods = ("sealed_program", "start_leg", "find_session", "finish_first_input", "first_input_witness",
+               "wait_leg", "resume_leg", "wait_back", "ledger", "process_owners", "first_turn_error", "stall")
+    assert [name for name in methods if hasattr(R.Runtime, name)] == []
+
+
+def test_cli_usage_exit_and_thirteen_commands(capsys):
+    help_text = R.parser().format_help()
+    for command in ("start", "step", "wait", "status", "resume", "seats", "cancel", "prescreen",
+                    "evidence", "artifacts", "land", "piece-check", "audit"):
+        assert command in help_text
+    assert R.main(["start"]) == 1
+    capsys.readouterr()
+
+
+def arm_and_step(runtime, root, scratch, fixture):
+    """Arm through the real verb and advance one explicit Conductor act."""
+    assert R.start(start_args(worktree=root, scratch=scratch), runtime=runtime, store=fixture.store) == 0
+    assert R.step(step_args(), runtime=runtime, store=fixture.store) == 0
+    return fixture.read()
+
+
+def test_step_starts_one_leg_and_waits_on_its_ring(relay_git, process_fixture, tmp_path, capsys):
+    root, git, commit = relay_git
+    runtime = FakeRuntime()
+    with contextlib.closing(relay()) as fixture:
+        state = arm_and_step(runtime, root, tmp_path / "scratch", fixture)
+        first = state["legs"][0]
+        assert first["phase"] == "running" and first["session"] == "ses_leg1_1"
+        assert first["m1_message_id"] == 10 and first["attempts"][0]["status"] == "running"
+        assert runtime.seat_checks == ["[ap:PROG]"]
+        assert len(runtime.started) == 1
+        # The socket note already carries the structured hand-up instruction; nothing is appended twice.
+        assert "## Relay structured hand-up" in runtime.notes["[ap:FIRSTL]"]
+        assert [text for _, text in runtime.appends if "Relay structured hand-up" in text] == []
+        capsys.readouterr()
+        assert R.step(step_args(), runtime=runtime, store=fixture.store) == 0
+        answer = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert answer["state"] == "waiting" and answer["waiting_on_message_id"] == 10
+        assert len(runtime.started) == 1
+
+
+def test_step_sends_one_keyed_back_then_credits_the_committed_handup(relay_git, process_fixture, tmp_path, capsys):
+    root, git, commit = relay_git
+    runtime = FakeRuntime()
+    with contextlib.closing(relay()) as fixture:
+        state = arm_and_step(runtime, root, tmp_path / "scratch", fixture)
+        message_id = state["legs"][0]["m1_message_id"]
+        # The ring passes with no committed hand-up: exactly one BACK steer, and no credit.
+        runtime.rings.add(message_id)
+        assert R.step(step_args(), runtime=runtime, store=fixture.store) == 0
+        back = fixture.read()["legs"][0]
+        assert back["phase"] == "back" and back["back_message_id"] == 501
+        assert len(runtime.back_sends) == 1 and runtime.back_sends[0]["reason"] == "missing_handup"
+        assert runtime.back_sends[0]["body"].startswith("BACK from the relay\nLeg 1 ended without a committed")
+        # Commit the leg's work and its structured hand-up; the BACK ring releases it into evaluation.
+        head = commit("scripts/x.py", "value = 1\n")
+        submit_handup(fixture, 1, addendum(pieces_done=["P1"]), head)
+        runtime.rings.add(back["back_message_id"])
+        capsys.readouterr()
+        assert R.step(step_args(), runtime=runtime, store=fixture.store) == 0
+        state = fixture.read()
+        first = state["legs"][0]
+        assert first["phase"] == "processed" and first["credited"] is True
+        assert state["done"] == ["P1"] and state["head"] == head
+        assert first["evaluations"][0]["result"]["action"] == "continue"
+        assert len(runtime.back_sends) == 1
+        assert [leg["header"]["pieces"] for leg in state["legs"]] == [["P1", "P2", "P3"], ["P2", "P3"]]
+
+
+def test_step_credits_a_complete_handup_and_prepares_the_next_leg(relay_git, process_fixture, tmp_path, capsys):
+    root, git, commit = relay_git
+    runtime = FakeRuntime()
+    with contextlib.closing(relay()) as fixture:
+        state = arm_and_step(runtime, root, tmp_path / "scratch", fixture)
+        head = commit("scripts/x.py", "value = 2\n")
+        submit_handup(fixture, 1, addendum(pieces_done=["P1"]), head)
+        runtime.rings.add(state["legs"][0]["m1_message_id"])
+        capsys.readouterr()
+        assert R.step(step_args(), runtime=runtime, store=fixture.store) == 0
+        state = fixture.read()
+        assert state["done"] == ["P1"]
+        assert [leg["header"]["pieces"] for leg in state["legs"]] == [["P1", "P2", "P3"], ["P2", "P3"]]
+        assert [leg["phase"] for leg in state["legs"]] == ["processed", "running"]
+        assert [row["stage"] for row in runtime.started] == ["leg1", "leg2"]
+        # The evaluation published one evidence entry point and appended its compact facts summary once.
+        assert any(name.startswith("🧾 Evidence · S1 · leg 1") for _, name, _ in runtime.captures)
+        facts_appends = [text for handle, text in runtime.appends
+                         if handle == "[ap:FIRSTL]" and text.lstrip().startswith("```yaml\nfacts:")]
+        assert len(facts_appends) == 1
+        evaluation = state["legs"][0]["evaluations"][0]
+        assert evaluation["facts"]["totals"]["calls"] is None  # no legacy session telemetry exists in v2
+        assert evaluation["git"]["value"]["head"] == head
+
+
+def test_step_closes_at_the_series_end_and_publishes_the_typed_report(relay_git, process_fixture, tmp_path, capsys):
+    root, git, commit = relay_git
+    runtime = FakeRuntime(pieces=[piece()])
+    with contextlib.closing(relay()) as fixture:
+        state = arm_and_step(runtime, root, tmp_path / "scratch", fixture)
+        head = commit("scripts/x.py", "value = 3\n")
+        submit_handup(fixture, 1, addendum(pieces_done=["P1"]), head)
+        runtime.rings.add(state["legs"][0]["m1_message_id"])
+        capsys.readouterr()
+        assert R.step(step_args(), runtime=runtime, store=fixture.store) == 0
+        state = fixture.read()
+        assert state["outcome"]["reason"] == "series_done" and state["outcome"]["code"] == 0
+        assert state["legs"][0]["landing"] == "next → done"
+        assert state["series_result"] == "missing"
+        assert state["report"] and state["report"].startswith("[ap:")
+        assert [name for _, name, _ in runtime.captures if name.startswith("📊")] == [
+            "📊 Series report · S1 · series_done"]
+        report = yaml.safe_load(R.yaml_fences(runtime.notes[state["report"]])[0].body)["series_report"]
+        assert report["legs"][0]["pieces_done"] == ["P1"] and report["pieces"][0]["done"] is True
+        assert "series_done:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fmt", [1, 2])
+def test_step_and_resume_refuse_format_one_and_two_history(relay_git, process_fixture, fmt):
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed({"record_format": fmt,
+                      "outcome": {"code": 3, "reason": "blocked", "detail": "legacy history"}})
+        with pytest.raises(R.RelayLegacyFormat, match="legacy_format"):
+            R.step(step_args(), runtime=FakeRuntime(), store=fixture.store)
+        with pytest.raises(R.RelayLegacyFormat, match="legacy_format"):
+            R.resume(resume_args(), runtime=FakeRuntime(), store=fixture.store)
+
+
+def test_status_reads_terminal_format_one_history(relay_git, process_fixture, capsys):
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed({"record_format": 1, "closing": {"code": 3, "reason": "blocked", "detail": "legacy"},
+                      "outcome": {"code": 3, "reason": "blocked", "detail": "legacy history"}})
+        assert R.status(R.parser().parse_args(["status", "--series", "[ap:SERIES]", "--json"]),
+                        store=fixture.store) == 0
+        answer = json.loads(capsys.readouterr().out)
+        assert answer["record_format"] == 1 and answer["outcome"]["reason"] == "blocked"
+        assert answer["state"] == "stopped"
+
+
+def test_status_reports_the_running_leg_and_its_last_check(relay_git, process_fixture, capsys):
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed({
+            "legs": [{"leg": 1, "socket": "[ap:FIRSTL]",
+                      "header": header(), "phase": "running", "session": "ses_leg",
+                      "m1_message_id": 41,
+                      "evaluations": [{"number": 1, "status": "pending", "running_command": "bash x",
+                                       "checks": [{"id": "C7", "status": "pass"}]}]}]})
+        assert R.status(R.parser().parse_args(["status", "--series", "[ap:SERIES]", "--json"]),
+                        store=fixture.store) == 0
+        answer = json.loads(capsys.readouterr().out)
+        assert answer["current_leg"] == 1 and answer["phase"] == "running"
+        assert answer["m1_message_id"] == 41 and answer["running_command"] == "bash x"
+        assert answer["last_check"]["id"] == "C7"
+        assert answer["session_info"] is None and answer["active_rings"] == 0
+
+
+def test_wait_records_one_ring_on_the_active_stage_and_exits(relay_git, process_fixture, monkeypatch, capsys):
+    import oc_ring
+    calls = []
+    monkeypatch.setattr(R, "require_conductor_seat", lambda store, program, env=None: "ses_conductor")
+    monkeypatch.setattr(oc_ring, "ring_on", lambda store, mid, **kw: calls.append((mid, kw)) or {
+        "id": 77, "to": "program:[ap:PROG]", "created": True})
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed({"legs": [{"leg": 1, "socket": "[ap:FIRSTL]", "header": header(), "phase": "running",
+                                "session": "ses_leg", "m1_message_id": 41}]})
+        assert R.wait(R.parser().parse_args(["wait", "--series", "[ap:SERIES]"]), store=fixture.store) == 0
+        assert [mid for mid, _ in calls] == [41]
+        assert "Ring recorded: [ap:SERIES] · leg1 · M-77 on M-41 → program:[ap:PROG]" in capsys.readouterr().out
+        # Waiting twice records a second ring; it never polls, sleeps or starts anything.
+        assert R.wait(R.parser().parse_args(["wait", "--series", "[ap:SERIES]"]), store=fixture.store) == 0
+        assert len(calls) == 2
+
+
+def test_wait_returns_the_stored_outcome_without_a_seat_or_a_ring(relay_git, process_fixture, monkeypatch, capsys):
+    monkeypatch.setattr(R, "require_conductor_seat",
+                        lambda *a, **kw: pytest.fail("A terminal series needs no seat attestation"))
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed({"outcome": {"code": 3, "reason": "blocked", "detail": "Needs a ruling"},
+                      "report": "[ap:REPORT]"})
+        assert R.wait(R.parser().parse_args(["wait", "--series", "[ap:SERIES]"]), store=fixture.store) == 3
+        assert capsys.readouterr().out.startswith("blocked:")
+
+
+def test_wait_consumes_an_interim_return_once_then_reports_the_final_outcome(relay_git, process_fixture, capsys):
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed({"outcome": {"code": 0, "reason": "series_done", "detail": "Done"},
+                      "report": "[ap:FINAL]",
+                      "interim_return": {"outcome": {"reason": "audit_running"},
+                                         "report": "[ap:INTERIM]", "consumed": False}})
+        args = R.parser().parse_args(["wait", "--series", "[ap:SERIES]"])
+        assert R.wait(args, store=fixture.store) == 0
+        assert capsys.readouterr().out.startswith("audit_running:")
+        assert fixture.read()["interim_return"]["consumed"] is True
+        assert R.wait(args, store=fixture.store) == 0
+        assert capsys.readouterr().out.startswith("series_done:")
+
+
+def test_seats_changes_only_the_named_cast_and_validates_the_agents(relay_git, process_fixture, capsys):
+    runtime = FakeRuntime()
+    runtime.plan["series"]["push"] = "none"
+    with contextlib.closing(relay()) as fixture:
+        assert R.start(start_args(worktree=process_fixture, scratch=process_fixture / "scratch"),
+                       runtime=runtime, store=fixture.store) == 0
+        capsys.readouterr()
+        assert R.seats(R.parser().parse_args(["seats", "--series", "[ap:SERIES]", "--step-up-agent", "strong,alt"]),
+                       runtime=runtime, store=fixture.store) == 0
+        assert json.loads(capsys.readouterr().out) == {
+            "step_down": ["cheap-one"], "step_up": ["strong", "alt"], "piece_check": [],
+            "implementer": None, "finder": None, "adjudicator": None}
+        before = fixture.read()["cast"]
+        with pytest.raises(R.FormError, match="Unknown agent"):
+            R.seats(R.parser().parse_args(["seats", "--series", "[ap:SERIES]", "--agent", "unknown-agent"]),
+                    runtime=runtime, store=fixture.store)
+        assert fixture.read()["cast"] == before
+
+
+def test_cancel_records_and_closes_every_active_stage_session(relay_git, process_fixture, monkeypatch, capsys):
+    runtime = FakeRuntime()
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed({
+            "plan": plan(),
+            "legs": [{"leg": 1, "socket": "[ap:FIRSTL]", "header": header(), "phase": "running",
+                      "session": "ses_leg"}],
+            "piece_checks": [{"id": "check-1", "piece": "P1", "leg": 1, "phase": "running",
+                              "session": "ses_check"}],
+            "closing": {"code": 0, "reason": "series_done", "detail": "done"},
+            "audit_progress": {"finder": {"id": "finder", "phase": "running", "session": "ses_finder"}}})
+        assert R.cancel(R.parser().parse_args(["cancel", "--series", "[ap:SERIES]"]),
+                        runtime=runtime, store=fixture.store) == 0
+        assert fixture.read()["cancel_requested"] is True
+        assert runtime.closed == ["ses_leg", "ses_check", "ses_finder"]
+        assert "Cancellation recorded: [ap:SERIES]; closed active sessions: " in capsys.readouterr().out
+
+
+def plan_with(*paths, pieces=None):
+    value = plan(*(pieces or [piece(), piece("P2"), piece("P3")]))
+    value["series"]["acceptance_files"] = list(paths)
+    return value
+
+
+def held_record(root, *, value=None, prompt=None, handup_value=None, result=None, git_value=None,
+                acceptance=None, outcome=None, done=None, reopened=None, pending=None,
+                leg_pending=None, checks=None, state=None):
+    """A seeded v2 held series: one processed leg, its committed hand-up, evaluation and held stop."""
+    value = value or plan(piece(), piece("P2"), piece("P3"))
+    prompt = prompt or ("S1: [binding] Keep the API\n" + fenced(value))
+    h = header(pieces=[value["pieces"][0]["id"]])
+    h["standing_prompt"]["sha256"] = R.prompt_sha256(prompt)
+    result = result or {"action": "stop", "reason": "check_due", "detail": "C14a · check_due · P1 · planned",
+                        "complete": True, "checks": [],
+                        "causes": [{"id": "C14a", "reason": "check_due", "detail": "",
+                                    "data": [{"piece": "P1", "detail": "P1 · planned"}]}], "flags": []}
+    git_value = git_value or {"status": "available",
+                              "value": {"base": "base0", "head": "head1", "files": ["scripts/x.py"],
+                                        "acceptance": {}}}
+    record = {
+        "series": "[ap:SERIES]", "program": "[ap:PROG]", "unit": "Unit", "n": 1,
+        "base": "base0", "head": "head1", "credited_head": "base0",
+        "state": state,
+        "options": {"worktree": str(root), "scratch": str(root.parent / "scratch"), "legs": 16,
+                    "round": True},
+        "plan": value, "first_header": h,
+        "standing_prompt": {"ap": "[ap:SPROMP]", "sha256": h["standing_prompt"]["sha256"]},
+        "standing_lines": {"S1": {"text": "S1: [binding] Keep the API", "binding": True},
+                           "S2": {"text": "S2: Ordinary guidance", "binding": False}},
+        "cast": {"step_down": ["cheap-one"], "step_up": [], "piece_check": [], "implementer": None,
+                 "finder": None, "adjudicator": None},
+        "acceptance_baselines": acceptance,
+        "legs": [{"leg": 1, "socket": "[ap:FIRSTL]", "header": h, "phase": "processed",
+                  "session": "ses_leg", "credited": True, "landing_stop": "held",
+                  "checks": checks or [],
+                  "raw_addendum": fenced({"addendum": handup_value or addendum(
+                      pieces_done=[value["pieces"][0]["id"]])}),
+                  "addendum": handup_value or addendum(pieces_done=[value["pieces"][0]["id"]]),
+                  "evaluations": [{"number": 1, "status": "completed", "result": result,
+                                   "git": git_value}]}],
+        "done": list(done or ()), "reopened": dict(reopened or {}), "pending": dict(pending or {}),
+        "spills": {},
+        "outcome": outcome or {"code": 3, "reason": "check_due", "detail": "", "landing_stop": "held"},
+    }
+    if leg_pending is not None:
+        record["legs"][0]["evaluation_pending"] = leg_pending
+    return record
+
+
+def runtime_for(record):
+    return FakeRuntime(prompt="S1: [binding] Keep the API\n" + fenced(record["plan"]),
+                       plan_value=copy.deepcopy(record["plan"]))
+
+
+def without_test_runs(snapshot):
+    return {key: value for key, value in snapshot.items() if key != "test_runs"}
+
+
+def assert_resume_refused(fixture, runtime, match, *flags):
+    before = without_test_runs(fixture.snapshot())
+    with pytest.raises((R.FormError, R.RelayError), match=match):
+        R.resume(resume_args(*flags), runtime=runtime, store=fixture.store)
+    assert without_test_runs(fixture.snapshot()) == before
+
+
+def test_resume_needs_a_ruling_after_a_held_landing_stop(relay_git, process_fixture):
+    root, git, commit = relay_git
+    with contextlib.closing(relay()) as fixture:
+        record = held_record(root)
+        fixture.seed(record)
+        assert_resume_refused(fixture, runtime_for(record), r"--ruling is required after a stop on a landing")
+
+
+def test_resume_refuses_a_changed_acceptance_file_without_its_flag(relay_git, process_fixture):
+    root, git, commit = relay_git
+    path = "tests/a.txt"
+    head = commit(path, "green\n")
+    old = hashlib.sha256((root / path).read_bytes()).hexdigest()
+    value = plan_with(path)
+    record = held_record(root, value=value, acceptance={"status": "available", "detail": "",
+                       "value": {path: {"sha256": old, "commit": head}}},
+                       git_value={"status": "available", "value": {
+                           "base": head, "head": head, "files": ["scripts/x.py"], "acceptance": {path: old}}})
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed(record)
+        commit(path, "green\ncorrected\n")
+        assert_resume_refused(fixture, runtime_for(record),
+                              r"Acceptance bytes changed without --acceptance-changed: tests/a\.txt",
+                              "--ruling", "[ap:DECISION]")
+
+
+def test_resume_adopts_the_named_baseline_and_advances_it(relay_git, process_fixture):
+    root, git, commit = relay_git
+    path = "tests/a.txt"
+    head = commit(path, "green\n")
+    old = hashlib.sha256((root / path).read_bytes()).hexdigest()
+    value = plan_with(path)
+    record = held_record(root, value=value, acceptance={"status": "available", "detail": "",
+                       "value": {path: {"sha256": old, "commit": head}}},
+                       git_value={"status": "available", "value": {
+                           "base": head, "head": head, "files": ["scripts/x.py"], "acceptance": {path: old}}})
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed(record)
+        new_head = commit(path, "green\ncorrected\n")
+        new = hashlib.sha256((root / path).read_bytes()).hexdigest()
+        assert R.resume(resume_args("--ruling", "[ap:DECISION]", "--acceptance-changed", path),
+                        runtime=runtime_for(record), store=fixture.store) == 0
+        state = fixture.read()
+        assert state["acceptance_baselines"]["value"][path] == {"sha256": new, "commit": new_head}
+        recording = state["acceptance_recordings"][-1]
+        assert recording["ruling"] == "[ap:DECISION]" and recording["kind"] == "rerecorded"
+        assert recording["paths"] == [{"path": path, "old_sha256": old, "new_sha256": new}]
+        assert state["legs"][0]["phase"] == "processed"
+        assert state["legs"][0]["resumed_after"] == "check_due"
+        assert state["outcome"] is None
+
+
+def test_resume_flag_does_not_adopt_a_different_unnamed_change(relay_git, process_fixture):
+    root, git, commit = relay_git
+    a, b = "tests/a.txt", "tests/b.txt"
+    head = commit(a, "green\n")
+    commit(b, "green\n")
+    old = {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in (a, b)}
+    value = plan_with(a, b)
+    record = held_record(root, value=value, acceptance={"status": "available", "detail": "",
+                       "value": {path: {"sha256": old[path], "commit": head} for path in (a, b)}},
+                       git_value={"status": "available", "value": {
+                           "base": head, "head": head, "files": ["scripts/x.py"], "acceptance": dict(old)}})
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed(record)
+        commit(a, "green\napproved\n")
+        commit(b, "unnamed change\n")
+        assert_resume_refused(fixture, runtime_for(record),
+                              r"Acceptance bytes changed without --acceptance-changed: tests/b\.txt",
+                              "--ruling", "[ap:DECISION]", "--acceptance-changed", a)
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("missing", r"Acceptance file not committed at the head: tests/c\.txt"),
+    ("untracked", r"Acceptance file has uncommitted changes: tests/c\.txt"),
+    ("modified", r"Acceptance file has uncommitted changes: tests/a\.txt"),
+    ("unreadable", r"Acceptance files need a readable git worktree at the head"),
 ])
-def test_t3_structured_submission_migration_gate_precedes_payload_reads(
-        typed_submission_db, command, capsys):
-    from engine.store import Store
+def test_resume_reuses_the_committed_acceptance_refusals_at_the_head(relay_git, process_fixture, case, expected):
+    root, git, commit = relay_git
+    a = "tests/a.txt"
+    head = commit(a, "green\n")
+    old = hashlib.sha256((root / a).read_bytes()).hexdigest()
+    paths = [a] + (["tests/c.txt"] if case in ("missing", "untracked") else [])
+    value = plan_with(*paths)
+    record = held_record(root, value=value, acceptance={"status": "available", "detail": "",
+                       "value": {a: {"sha256": old, "commit": head}}},
+                       git_value={"status": "available", "value": {
+                           "base": head, "head": head, "files": ["scripts/x.py"], "acceptance": {a: old}}})
+    path = "tests/c.txt" if case in ("missing", "untracked") else a
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed(record)
+        if case in ("untracked", "modified"):
+            (root / path).write_text("not committed\n")
+        if case == "unreadable":
+            fixture.set_worktree(root / "no-worktree")
+        assert_resume_refused(fixture, runtime_for(record), expected,
+                              "--ruling", "[ap:DECISION]", "--acceptance-changed", path)
 
-    assert R.main([*command, "--json"]) == 75
-    answer = json.loads(capsys.readouterr().out)
-    assert answer["ok"] is False and answer["error"]["code"] == "relay_migration_pending"
-    with Store.reader(typed_submission_db) as store:
-        assert not store.read("SELECT * FROM relay_series")
-    assert not (typed_submission_db.parent / "empty_state" / "opencode-companion" / "relay").exists()
+
+def test_resume_orders_after_a_close_are_refused_before_reading_the_prompt(relay_git, process_fixture):
+    root, git, commit = relay_git
+    runtime = FakeRuntime()
+    runtime.read = lambda *_: pytest.fail("The close refusal must precede the prompt read")
+    with contextlib.closing(relay()) as fixture:
+        record = held_record(root, state="held")
+        record.pop("outcome")
+        record["closing"] = {"code": 0, "reason": "series_done", "detail": "The series reached its end"}
+        fixture.seed(record)
+        assert_resume_refused(fixture, runtime, r"The legs are over; cannot take orders: --check, --reopen",
+                              "--reopen", "P1", "--check", "[ap:CHECK]")
+        assert_resume_refused(fixture, runtime, r"The legs are over; cannot take orders: --acceptance-changed",
+                              "--acceptance-changed", "tests/a.txt")
 
 
-def test_t3_structured_handup_refs_nullable_scratch_and_exact_text(typed_submission_db, tmp_path, capsys):
-    from engine.relay.migrate import migrate
-    from engine.relay.store import RelayStore
-    from engine.store import Store
+def test_resume_records_reopen_and_step_up_orders_as_typed_rows(relay_git, process_fixture):
+    root, git, commit = relay_git
+    head = commit("scripts/x.py", "value = 0\n")
+    record = held_record(root, done=["P1"], state="stopped",
+                         outcome={"code": 3, "reason": "blocked", "detail": "Needs a ruling"})
+    record["base"] = record["head"] = record["credited_head"] = head
+    record["legs"][0]["landing_stop"] = "held"
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed(record)
+        assert R.resume(resume_args("--ruling", "[ap:DECISION]", "--reopen", "P1", "--check", "[ap:CHECKA]",
+                                    "--step-up", "P2", "--step-up-reason", "Harder seam"),
+                        runtime=runtime_for(record), store=fixture.store) == 0
+        state = fixture.read()
+        assert state["done"] == []
+        assert state["reopened"] == {"P1": {"piece": "P1", "ruling": "[ap:DECISION]",
+                                            "check": "[ap:CHECKA]"}}
+        assert state["pending"] == {"P2": "Harder seam"}
+        assert state["ordered_hand_ups"] == [{"piece": "P2", "ruling": "[ap:DECISION]", "reason": "Harder seam"}]
 
-    with Store.open(typed_submission_db) as store:
-        migrate(store, relay_dir=tmp_path / "empty_legacy", apply=True)
-        writer = RelayStore(store)
-        writer.create_series(
-            "[ap:CLI801]", program_ap="[ap:PRG801]", standing_prompt_ap="[ap:PRM801]",
-            standing_prompt_sha256="a" * 64, worktree_path=str(tmp_path / "wt"), scratch_path=None,
-            branch="feat/cli", base_sha="1" * 40, head_sha="1" * 40,
-            pieces=[{"piece_id": "P1", "risk": "low", "route": None}])
-        writer.open_leg(
-            "[ap:CLI801]", leg_num=1, role="STEP_DOWN_IMPLEMENTER", socket_ap="[ap:SCK801]",
-            session_id="ses_cli", own_sessions=["ses_previous"], agent="fixture", base_sha="1" * 40)
-    next_step = tmp_path / "next-step.txt"
-    next_step.write_bytes(b"Run the next piece.\r\nKeep this final newline.\r\n")
-    assert R.main([
-        "land", "--series", "[ap:CLI801]", "--leg", "1", "--landing", "next",
-        "--confidence", "med", "--head", "2" * 40, "--pieces-done", "P1",
-        "--stale-line", "S4=Review this standing line", "--departure", "P1=Used the other adapter",
-        "--next-step-file", str(next_step), "--json",
-    ]) == 0
-    answer = json.loads(capsys.readouterr().out)
-    row = answer["data"]
-    assert answer["ok"] is True and row["confidence"] == "medium"
-    assert row["base_sha"] == "1" * 40 and row["head_sha"] == "2" * 40
-    assert json.loads(row["pieces_done_json"]) == ["P1"]
-    assert row["next_step"].encode() == next_step.read_bytes()
-    with Store.reader(typed_submission_db) as store:
-        refs = [dict(row) for row in store.read(
+
+def test_resume_clears_a_reopen_the_landing_itself_created(relay_git, process_fixture, monkeypatch):
+    root, git, commit = relay_git
+    head = commit("scripts/x.py", "value = 1\n")
+    record = held_record(root)
+    record["base"] = record["head"] = head
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed(record)
+        state = fixture.read()
+        # Create the reopen the way a resume does, then restore the landing stop it resolved under.
+        fixture.writer.apply_resume("[ap:SERIES]", expected_version=state["revision"], state="running",
+                                    ruling_ap="[ap:DECISION]",
+                                    reopen_orders=[{"piece": "P1", "ruling_ap": "[ap:DECISION]",
+                                                    "check_ap": "[ap:CHECKA]"}])
+        fixture.writer.finish_series("[ap:SERIES]", state="stopped", outcome_code=3,
+                                     outcome_reason="check_due",
+                                     outcome_detail="C14a · check_due · P1 · planned",
+                                     outcome_landing_stop="held")
+        state = fixture.read()
+        assert state["reopened"]["P1"]["check"] == "[ap:CHECKA]"
+        admitted = R.prepare_resume_inputs(state, resume_args("--ruling", "[ap:DECISION]"),
+                                           runtime_for(record))
+        class OwnerDied(BaseException):
+            pass
+        from engine.relay.store import RelayStore
+        native = RelayStore.apply_resume
+        calls = []
+
+        def die_after_commit(self, *values, **fields):
+            calls.append(fields)
+            native(self, *values, **fields)
+            raise OwnerDied("The caller died after the atomic resume")
+
+        monkeypatch.setattr(RelayStore, "apply_resume", die_after_commit)
+        run = R.RelayRun("[ap:SERIES]", store=fixture.store)
+        with pytest.raises(OwnerDied):
+            R.commit_resume(run, resume_args("--ruling", "[ap:DECISION]"), admitted,
+                            expected_version=state["revision"])
+        after = fixture.read()
+        assert len(calls) == 1 and calls[0]["cleared_reopens"] == ["P1"]
+        assert calls[0]["leg_reentries"] == [{"leg_num": 1, "resumed_after": "check_due"}]
+        assert after["reopened"] == {} and after["outcome"] is None
+        assert after["legs"][0]["phase"] == "processed"
+        assert after["legs"][0]["resumed_after"] == "check_due"
+        assert after["head"] == state["head"] and after["credited_head"] == state["credited_head"]
+
+
+def test_resume_abandons_an_unwritten_evaluation_and_records_the_new_prompt_digest(relay_git, process_fixture):
+    root, git, commit = relay_git
+    head = commit("scripts/x.py", "value = 2\n")
+    record = held_record(root, leg_pending={"number": 2, "written": False},
+                         checks=[{"id": "C14a", "status": "stop"}])
+    record["base"] = record["head"] = head
+    old_digest = record["standing_prompt"]["sha256"]
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed(record)
+        runtime = runtime_for(record)
+        amended = runtime.prompt.replace("Keep the API", "Keep the revised API")
+        runtime.prompt = runtime.notes["[ap:SPROMP]"] = amended
+        assert R.resume(resume_args("--ruling", "[ap:RULING]"), runtime=runtime, store=fixture.store) == 0
+        after = fixture.read()
+        assert after["standing_prompt"]["sha256"] == R.prompt_sha256(amended)
+        assert after["legs"][0]["header"]["standing_prompt"]["sha256"] == old_digest
+        assert after["legs"][0]["checks"] == [{"id": "C14a", "status": "stop"}]
+        evaluations = after["legs"][0]["evaluations"]
+        assert [item["number"] for item in evaluations] == [1, 2]
+        assert evaluations[-1]["abandoned"] is True
+        assert not after["legs"][0].get("evaluation_pending")
+
+
+def test_resume_refuses_a_changed_done_when_run_and_names_the_red_piece(relay_git, process_fixture):
+    root, git, commit = relay_git
+    head = commit("scripts/x.py", "value = 3\n")
+    value = plan()
+    record = held_record(root, value=value, done=["P1"])
+    record["base"] = record["head"] = head
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed(record)
+        runtime = runtime_for(record)
+        revised = copy.deepcopy(value)
+        revised["pieces"][0]["done_when"][0]["run"] = "revised run"
+        runtime.plan = revised
+        runtime.notes["[ap:SPROMP]"] = runtime.prompt = "S1: [binding] Keep the API\n" + fenced(revised)
+        runtime.run_claim = lambda item, git, worktree, **kw: R.known(
+            {"run": item["run"], "exit": 1, "stdout": "", "stderr": ""})
+        assert_resume_refused(fixture, runtime, r"P1 · P1\.1 · red", "--ruling", "[ap:DECISION]")
+
+
+def test_land_commits_typed_refs_exact_next_step_bytes_and_a_null_scratch(relay_git, process_fixture, tmp_path, capsys):
+    root, git, commit = relay_git
+    head = commit("scripts/x.py", "value = 1\n")
+    with contextlib.closing(relay()) as fixture:
+        record = held_record(root, outcome={"code": 3, "reason": "blocked", "detail": "Needs a ruling"})
+        record["base"] = record["head"] = head
+        record["options"].pop("scratch")
+        fixture.seed(record)
+        next_step = tmp_path / "next-step.txt"
+        next_step.write_bytes(b"Run the next piece.\r\nKeep this final newline.\r\n")
+        assert R.main([
+            "land", "--series", "[ap:SERIES]", "--leg", "1", "--landing", "next",
+            "--confidence", "med", "--head", "2" * 40, "--pieces-done", "P1",
+            "--stale-line", "S4=Review this standing line", "--departure", "P1=Used the other adapter",
+            "--next-step-file", str(next_step), "--json",
+        ]) == 0
+        answer = json.loads(capsys.readouterr().out)
+        row = answer["data"]
+        assert answer["ok"] is True and row["confidence"] == "medium"
+        assert row["base_sha"] == head and row["head_sha"] == "2" * 40
+        assert json.loads(row["pieces_done_json"]) == ["P1"]
+        assert row["next_step"].encode() == next_step.read_bytes()
+        refs = [dict(item) for item in fixture.store.read(
             "SELECT ref_kind, line_id, piece_id, detail FROM relay_leg_refs ORDER BY seq")]
         assert refs == [
-            {"ref_kind": "stale_line", "line_id": "S4", "piece_id": None, "detail": "Review this standing line"},
-            {"ref_kind": "departure", "line_id": None, "piece_id": "P1", "detail": "Used the other adapter"},
+            {"ref_kind": "stale_line", "line_id": "S4", "piece_id": None,
+             "detail": "Review this standing line"},
+            {"ref_kind": "departure", "line_id": None, "piece_id": "P1",
+             "detail": "Used the other adapter"},
         ]
-        assert store.read("SELECT scratch_path FROM relay_series")[0][0] is None
-        assert store.read("SELECT route FROM relay_pieces")[0][0] is None
-        assert store.read("SELECT role FROM relay_legs")[0][0] == "step_down_implementer"
-    assert not (tmp_path / "empty_state" / "opencode-companion" / "relay").exists()
+        assert fixture.store.read("SELECT scratch_path FROM relay_series")[0][0] is None
+        assert fixture.store.read("SELECT route FROM relay_pieces")[0][0] is None
+        assert fixture.store.read("SELECT role FROM relay_legs")[0][0] == "step_down_implementer"
 
 
-def test_t3_migrate_cli_empty_isolated_home_supports_apply_and_verify(typed_submission_db, capsys):
-    from engine.relay.store import RelayStore
-    from engine.store import Store
+def test_submissions_refuse_a_missing_series_and_a_legacy_format(relay_git, process_fixture, tmp_path, capsys):
+    root, git, commit = relay_git
+    head = commit("scripts/x.py", "value = 1\n")
+    land = ["land", "--series", "[ap:MISSING]", "--leg", "1", "--landing", "next", "--confidence", "high",
+            "--head", head, "--pieces-done", "P1", "--json"]
+    assert R.main(land) == 1
+    answer = json.loads(capsys.readouterr().out)
+    assert answer["ok"] is False and answer["error"]["code"] == "not_found"
+    with contextlib.closing(relay()) as fixture:
+        record = held_record(root)
+        record["base"] = record["head"] = head
+        fixture.seed(record)
+        fixture.set_record_format(1)
+        land[2] = "[ap:SERIES]"
+        assert R.main(land) == 1
+        answer = json.loads(capsys.readouterr().out)
+        assert answer["error"]["code"] == "legacy_format"
+        assert fixture.store.read("SELECT COUNT(*) FROM relay_leg_handups")[0][0] == 1  # only the seed's row
 
-    assert R.main(["migrate", "--dry-run", "--json"]) == 0
-    dry = json.loads(capsys.readouterr().out)["data"]
-    assert dry["applied"] is False and dry["series_count"] == 0 and dry["migrated"] is False
-    with Store.reader(typed_submission_db) as store:
-        assert RelayStore.is_migrated(store) is False
-    assert R.main(["migrate", "--apply", "--verify", "--json"]) == 0
-    applied = json.loads(capsys.readouterr().out)["data"]
-    assert applied["applied"] is True and applied["series_count"] == 0
-    assert R.main(["migrate", "--verify", "--json"]) == 0
-    verified = json.loads(capsys.readouterr().out)["data"]
-    assert verified["applied"] is False and verified["migrated"] is True
-    assert not (typed_submission_db.parent / "empty_state" / "opencode-companion" / "relay").exists()
+
+def test_piece_check_submit_records_the_verdict_and_the_exact_note(relay_git, process_fixture, tmp_path, capsys):
+    root, git, commit = relay_git
+    head = commit("scripts/x.py", "value = 1\n")
+    with contextlib.closing(relay()) as fixture:
+        record = held_record(root)
+        record["base"] = record["head"] = head
+        record["piece_check"] = {"armed": True, "ruling": "[ap:RULING]"}
+        record["piece_checks"] = [{"id": "check-1", "piece": "P1", "leg": 1, "phase": "applied",
+                                   "socket": "[ap:CHECK]", "session": "ses_check", "number": 1}]
+        fixture.seed(record)
+        note = tmp_path / "note.txt"
+        note.write_text("## Verdict\naccept — the seam is repaired.\n", encoding="utf-8")
+        assert R.main(["piece-check", "submit", "--series", "[ap:SERIES]", "--check-id", "check-1",
+                       "--verdict", "accept", "--note-file", str(note), "--json"]) == 0
+        row = json.loads(capsys.readouterr().out)["data"]
+        assert row["verdict"] == "accept"
+        assert row["findings_text"] == note.read_text(encoding="utf-8")
+        assert row["verdict_reason"] == note.read_text(encoding="utf-8")
+
+
+def test_audit_finder_complete_and_verdict_commit_typed_rows(relay_git, process_fixture, tmp_path, capsys):
+    root, git, commit = relay_git
+    head = commit("scripts/x.py", "value = 1\n")
+    with contextlib.closing(relay()) as fixture:
+        record = held_record(root)
+        record["base"] = record["head"] = head
+        record["audit_sockets"] = {"finder": "[ap:FINDER]", "adjudicator": "[ap:RULER]"}
+        record["audit_progress"] = {"finder": {"id": "finder-1", "phase": "running", "session": "ses_finder"}}
+        fixture.seed(record)
+        assert R.main(["audit", "finder-complete", "--series", "[ap:SERIES]", "--audit-id", "finder-1",
+                       "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["data"]["finder_state"] == "complete"
+        # The adjudicator's verdict carries its typed Work Order items.
+        with contextlib.closing(relay("[ap:SECOND]")) as second:
+            record = held_record(root)
+            record["series"] = "[ap:SECOND]"
+            record["base"] = record["head"] = head
+            record["audit_sockets"] = {"finder": "[ap:FINDER]", "adjudicator": "[ap:RULER]"}
+            record["audit_progress"] = {"adjudicator": {"id": "adj-1", "phase": "running"}}
+            second.seed(record)
+            items = tmp_path / "work-order.json"
+            items.write_text(json.dumps([{"item_id": "WO-1", "severity": "high", "summary": "Repair one"},
+                                         {"item_id": "WO-2", "severity": "medium", "summary": "Repair two"}]))
+            assert R.main(["audit", "verdict", "--series", "[ap:SECOND]", "--audit-id", "adj-1",
+                           "--verdict", "AMEND", "--confidence", "medium",
+                           "--work-order-json", str(items), "--json"]) == 0
+            data = json.loads(capsys.readouterr().out)["data"]
+            assert data["verdict"] == "AMEND"
+            assert len(second.store.read("SELECT item_id FROM relay_work_order_items ORDER BY item_id")) == 2
+
+
+def test_evidence_prints_the_exact_selected_value_and_reports_a_mismatch(tmp_path, capsys):
+    payload = {"facts": {"rows": [{"id": "P1", "status": "pass"}]}}
+    artifact = R.file_records.write_artifact(tmp_path / "evidence.json", payload)
+    locator = R.file_records.file_locator("[ap:EVIDENCE]", "key-1", artifact, payload, ["facts"])
+    args = R.parser().parse_args(["evidence", "--locator", json.dumps(locator)])
+    assert R.evidence(args) == 0
+    assert capsys.readouterr().out == R.file_records.canonical_json(payload["facts"]).decode()
+    locator["sha256"] = "0" * 64
+    assert R.evidence(R.parser().parse_args(["evidence", "--locator", json.dumps(locator)])) == 1
+    captured = capsys.readouterr()
+    assert captured.out == R.file_records.canonical_json(payload["facts"]).decode()
+    assert "Evidence differs:" in captured.err
+
+
+def test_artifacts_reports_no_recorded_roots_and_the_json_shape(relay_git, process_fixture, capsys):
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed(held_record(relay_git[0]))
+        args = R.parser().parse_args(["artifacts", "--series", "[ap:SERIES]", "--json"])
+        assert R.artifacts(args, store=fixture.store) == 0
+        assert json.loads(capsys.readouterr().out) == {"roots": []}
+    assert R.artifacts(R.parser().parse_args(["artifacts"]), store=open_store()) == 0
+    assert "No recorded development roots." in capsys.readouterr().out
+
+
+def test_note_parts_rejoin_exactly_within_the_limit_cutting_at_sections_then_lines():
+    sections = ["```yaml\npaths:\n  a: /x\n```\n"] + [f"\n## {name}\n\n```yaml\n{name.lower()}: {'v' * 120}\n```\n"
+                                                        for name in ("One", "Two", "Three")]
+    note = "".join(sections)
+    assert R.note_parts(note, 10_000) == [note]
+    assert R.note_parts(note, 200) == [sections[0] + sections[1], sections[2], sections[3]]
+    big = "```yaml\nrows:\n" + "".join(f"  - row {i}: ✔ ok\n" for i in range(40)) + "long: " + "z" * 700 + "\n```\n"
+    parts = R.note_parts(big, 200)
+    assert "".join(parts) == big and len(parts) > 3
+    assert all(len(json.dumps(part)) - 2 <= 200 for part in parts)
+    assert all(part.endswith("\n") for part in parts if "z" not in part)
+    assert sum(part.startswith("z") for part in parts) >= 2
+    assert R.note_parts("", 200) == [""]
+
+
+def test_capture_in_parts_captures_a_long_note_and_rejoins_it_byte_for_byte(process_fixture, monkeypatch):
+    runtime = FakeRuntime()
+    note = "```yaml\npaths:\n  a: /x\n```\n" + "".join(
+        f"\n## Section {n}\n\n```yaml\nsection_{n}: {'v' * 120}\n```\n" for n in range(6))
+    monkeypatch.setattr(R, "NOTE_PART_BYTES", 300)
+    handle = R.capture_in_parts(runtime, "[ap:SERIES]", "🔬 Pre-screen", note)
+    assert runtime.notes[handle] == note
+    assert len(runtime.appends) > 2
+    assert all(len(json.dumps(text)) - 2 <= 300 for text in [runtime.captures[0][2], *[t for _, t in runtime.appends]])
+
+
+def test_report_payload_projects_legs_pieces_judgment_and_check_due(relay_git, process_fixture):
+    root, git, commit = relay_git
+    head = commit("scripts/x.py", "value = 1\n")
+    with contextlib.closing(relay()) as fixture:
+        record = held_record(root, done=["P1"],
+                             handup_value=addendum(pieces_done=["P1"], confidence="medium",
+                                                   new_facts=["A measured fact"], departures=["S2: noted"],
+                                                   doubts="One doubt"))
+        record["base"] = record["head"] = head
+        fixture.seed(record)
+        state = fixture.read()
+        payload = R.report_payload(state, {"code": 3, "reason": "check_due",
+                                           "detail": "C14a · check_due · P1 · planned"})["series_report"]
+        leg = payload["legs"][0]
+        assert leg["pieces_done"] == ["P1"] and leg["landing"] == "next"
+        assert leg["calls"] is None and leg["tokens"] is None and leg["tests"] == {"passed": "n/a", "failed": "n/a"}
+        assert payload["pieces"][0]["done"] is True and payload["pieces"][0]["departures"] == 1
+        assert payload["judgment"][0]["new_facts"] == ["A measured fact"]
+        assert [row["exit_reason"] for row in payload["check_due"]] == ["check_due"]
+        assert payload["check_due"][0]["pieces"] == [{"piece": "P1", "detail": "P1 · planned"}]
+        assert payload["exit"] == {"reason": "check_due", "detail": "C14a · check_due · P1 · planned"}
+        assert payload["pending_hand_up"] == {}
+
+
+def test_report_payload_lumps_two_records_with_their_own_series(relay_git, process_fixture):
+    root, git, commit = relay_git
+    head = commit("scripts/x.py", "value = 1\n")
+    with contextlib.closing(relay()) as fixture:
+        first = held_record(root)
+        first.update({"series": "[ap:FIRST]", "base": head, "head": head})
+        second = held_record(root)
+        second.update({"series": "[ap:SECOND]", "base": head, "head": head,
+                       "options": {**second["options"], "lump_with": "[ap:FIRST]"}})
+        seed_records(fixture.store, first, second)
+        state = R.read_series("[ap:SECOND]", store=fixture.store)
+        assert [row["series"] for row in state["lumped_records"]] == ["[ap:FIRST]"]
+        payload = R.report_payload(state, {"code": 0, "reason": "series_done", "detail": "Done"})["series_report"]
+        assert {row["series"] for row in payload["legs"]} == {"[ap:FIRST]", "[ap:SECOND]"}
+        assert len(payload["pieces"]) == 6 and {row["series"] for row in payload["pieces"]} == {
+            "[ap:FIRST]", "[ap:SECOND]"}
+        assert payload["series"]["lumped_with"] is None or payload["series"]["lumped_with"] == "[ap:FIRST]"
+
+
+class ScreenRuntime(FakeRuntime):
+    """Real pre-screen git constructions and commands; only the Workflowy adapters are fake."""
+    prescreen_worktrees = R.Runtime.prescreen_worktrees
+    run_prescreen = R.Runtime.run_prescreen
+
+
+def screen_state(root, scratch, base, head, value=None):
+    return {"series": "[ap:SERIES]", "program": "[ap:PROG]", "n": 1, "base": base, "head": head,
+            "options": {"worktree": str(root), "scratch": str(scratch)}, "plan": value or plan(),
+            "legs": [], "acceptance_baselines": None, "acceptance_recordings": [], "closing": None,
+            "standing_prompt": {"ap": "[ap:SPROMP]", "sha256": "a" * 64}, "first_header": header(),
+            "cast": {"step_down": ["cheap-one"], "step_up": [], "piece_check": [], "implementer": None,
+                     "finder": None, "adjudicator": None}}
+
+
+def test_prescreen_builds_blind_and_open_worktrees_from_real_git(relay_git, process_fixture, tmp_path):
+    root, git, commit = relay_git
+    commit("scripts/test_old.py", "def test_old():\n    assert True\n")
+    commit("scripts/test_deleted.py", "def test_deleted():\n    assert True\n")
+    commit("scripts/test_renamed.py", "def test_renamed():\n    assert True\n")
+    base = commit("source.txt", "base\n")
+    (root / "scripts/test_deleted.py").unlink()
+    (root / "scripts/test_renamed.py").rename(root / "renamed_source.py")
+    commit("scripts/test_old.py", "def test_old():\n    assert False\n")
+    commit("scripts/test_new.py", "def test_new():\n    assert True\n")
+    head = commit("source.txt", "head\n")
+    value = plan()
+    value["pieces"][0]["done_when"] = [{"id": "P1.1", "kind": "check", "run": "cat source.txt",
+                                       "expect": {"stdout_equals": "head\n"}}]
+    value["pieces"][0]["tests"] = []
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed(screen_state(root, tmp_path / "scratch", base, head, value))
+        state = fixture.read()
+        runtime = ScreenRuntime(prompt="S1: [binding] Keep the API\n" + fenced(value), plan_value=value)
+        result = R.build_prescreen(state, runtime)
+        paths = {key: R.Path(path) for key, path in result["paths"].items()}
+        assert all(path.exists() and path.is_absolute() for path in paths.values())
+        assert (paths["open_worktree"] / "scripts/test_new.py").exists()
+        assert (paths["blind_worktree"] / "scripts/test_old.py").read_bytes() == git(
+            "show", f"{base}:scripts/test_old.py").encode() + b"\n"
+        assert (paths["blind_worktree"] / "scripts/test_deleted.py").exists()
+        assert (paths["blind_worktree"] / "scripts/test_renamed.py").exists()
+        assert not (paths["blind_worktree"] / "scripts/test_new.py").exists()
+        assert (paths["blind_worktree"] / "source.txt").read_text() == "head\n"
+        diff = paths["source_diff"].read_text()
+        assert "source.txt" in diff and "scripts/test_" not in diff
+        note = runtime.notes[result["handle"]]
+        assert yaml.safe_load(R.yaml_fences(note)[0].body) == {"paths": result["paths"]}
+        assert note.startswith("```yaml\npaths:\n")
+        status = R.subprocess.run(["git", "-C", str(paths["blind_worktree"]), "status", "--porcelain"],
+                                  capture_output=True, text=True, check=True)
+        assert status.stdout == ""
+        branch = R.subprocess.run(["git", "-C", str(paths["blind_worktree"]), "symbolic-ref", "-q", "HEAD"],
+                                  capture_output=True, text=True)
+        assert branch.returncode == 1
+
+
+def test_prescreen_traces_done_when_items_base_tests_integrity_and_the_cap_gate(relay_git, process_fixture, tmp_path):
+    root, git, commit = relay_git
+    commit("scripts/test_old.py", "def test_old():\n    assert True\n")
+    commit("runner.sh", 'printf "%s" "$1"; test "$1" != "scripts/test_old.py::test_old"\n')
+    base = commit("source.txt", "base\n")
+    value = plan()
+    value["series"]["tests"]["run"] = "bash runner.sh"
+    value["series"]["acceptance_files"] = ["scripts/test_old.py"]
+    value["pieces"][0]["tests"] = ["scripts/test_old.py::test_old", "scripts/test_absent.py"]
+    value["pieces"][0]["done_when"] = [
+        {"id": "P1.1", "kind": "test", "run": "cat source.txt", "expect": {"exit": 0, "stdout_equals": "head\n"}},
+        {"id": "P1.2", "kind": "check", "run": "printf exact",
+         "expect": {"stdout_contains": "act", "stdout_equals": "exact"}},
+        {"id": "P1.3", "kind": "review", "text": "Review the source seam"}]
+    baseline = R.acceptance_baselines(value, R.git_facts(root, base, acceptance_files=["scripts/test_old.py"]))
+    commit("scripts/test_old.py", "def test_old():\n    return\n    assert False\n")
+    head = commit("source.txt", "head\n")
+    path = "scripts/test_old.py"
+    old = baseline["value"][path]["sha256"]
+    new = R.git_facts(root, base, acceptance_files=[path]).value["acceptance"][path]
+    adoption = {"kind": "rerecorded", "head_sha": head, "ruling_ap": "[ap:DECISION]",
+                "after_leg_num": 1, "after_evaluation_num": 1, "paths": [path],
+                "before": {path: old}, "after": {path: new}}
+    with contextlib.closing(relay()) as fixture:
+        record = screen_state(root, tmp_path / "scratch", base, head, value)
+        record["acceptance_baselines"] = baseline
+        record["acceptance_recordings"] = [adoption]
+        record["closing"] = {"code": 3, "reason": "cap_reached",
+                            "detail": "C17 · cap_reached · Pieces remain at the leg cap"}
+        fixture.seed(record)
+        state = fixture.read()
+        runtime = ScreenRuntime(prompt="S1: [binding] Keep the API\n" + fenced(value), plan_value=value)
+        result = R.build_prescreen(state, runtime)
+        sections = result["sections"]
+        assert [item.get("result") for item in sections["done_when_trace"]["items"]] == ["green", "green", "review"]
+        assert sections["base_tests"]["items"][0]["value"]["exit"] == 1
+        assert sections["base_tests"]["items"][0]["value"]["stdout"] == "scripts/test_old.py::test_old"
+        assert sections["base_tests"]["items"][1]["status"] == "n/a"
+        integrity = sections["test_integrity"]
+        assert "Early return added" in integrity["changes"][0]["findings"]
+        assert integrity["acceptance"][0]["equal"] is False
+        assert integrity["acceptance_recordings"] == [{
+            "series": state["series"], "kind": "rerecorded", "head": head, "ruling": "[ap:DECISION]",
+            "after_landing": [1, 1],
+            "paths": [{"path": path, "old_sha256": old, "new_sha256": new}]}]
+        note = runtime.notes[result["open_handle"]]
+        assert "C17 · cap_reached · Pieces remain at the leg cap" in note
+
+
+def test_standalone_prescreen_never_changes_state_or_starts_a_seat(relay_git, process_fixture, tmp_path, capsys):
+    root, git, commit = relay_git
+    base = commit("source.py", "value = 1\n")
+    head = commit("source.py", "value = 2\n")
+    value = plan()
+    value["pieces"][0]["tests"] = []
+    value["pieces"][0]["done_when"] = [{"id": "P1.1", "kind": "check", "run": "cat source.py",
+                                       "expect": {"stdout_equals": "value = 2\n"}}]
+    with contextlib.closing(relay()) as fixture:
+        fixture.seed(screen_state(root, tmp_path / "scratch", base, head, value))
+        before = without_test_runs(fixture.snapshot())
+        runtime = ScreenRuntime(prompt="S1: [binding] Keep the API\n" + fenced(value), plan_value=value)
+        assert R.prescreen(R.parser().parse_args(["prescreen", "--series", "[ap:SERIES]",
+                                                  "--base", base, "--head", head]),
+                           runtime=runtime, store=fixture.store) == 0
+        assert without_test_runs(fixture.snapshot()) == before
+        assert not runtime.started
+        assert "Pre-screen (blind): [ap:" in capsys.readouterr().out
