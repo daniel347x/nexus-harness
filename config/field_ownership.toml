@@ -187,6 +187,12 @@ kind = "job"
 unit = "usage-db-backup.service"
 acts = ["own_failure"]
 
+[[non_session_actors]]
+id = "job:oc-seat-cutoff"
+kind = "job"
+unit = "oc-seat-cutoff.service"
+acts = ["own_failure", "notice", "seat_cutoff_close"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
@@ -253,6 +259,14 @@ owner_unit = "unit9"
 manager = "system"
 class = "timer_job"
 timer = "usage-db-backup.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-seat-cutoff.service"
+owner_unit = "unit4"
+manager = "system"
+class = "timer_job"
+timer = "oc-seat-cutoff.timer"
 halt_class = "pause"
 
 [[fields]]
