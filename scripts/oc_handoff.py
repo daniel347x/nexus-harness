@@ -43,7 +43,7 @@ import oc_client  # noqa: E402
 import oc_launch  # noqa: E402
 import oc_receipt  # noqa: E402
 import oc_seat  # noqa: E402
-from engine import identity  # noqa: E402
+from engine import identity, state as engine_state  # noqa: E402
 from engine.identity import IdentityRefused  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import StateRefused, sessions as state_sessions  # noqa: E402
@@ -139,7 +139,7 @@ def _close_successor_on_failure(
     closed_generation: int | None = None
     try:
         room = Room.over(store)
-        with store.write("state") as tx:
+        with store.write(engine_state.close_write_modules()) as tx:
             state_sessions.request_close(tx, session=successor_id, by=caller_id, env=env)
             closed_ans = room.session(successor_id, tx=tx, live=False)
             if isinstance(closed_ans, dict) and closed_ans.get("ok") is True:
@@ -317,7 +317,7 @@ def execute_handoff(
         # For OpenCode, commit the successor's `sessions` row now (with holds_seat=0, no input).
         if succ_engine == "opencode":
             try:
-                with target_store.write("state") as tx:
+                with target_store.write(engine_state.start_write_modules()) as tx:
                     start_res = state_sessions.start(
                         tx,
                         core_row={
@@ -413,7 +413,7 @@ def execute_handoff(
         m1_key = f"handoff:{succ_id}"
         outgoing_closed_generation: int | None = None
         try:
-            with target_store.write("state") as tx:
+            with target_store.write(engine_state.seat_write_modules()) as tx:
                 prior_row = tx.execute(
                     "SELECT seat_number FROM sessions WHERE seat = ? AND seat IS NOT NULL ORDER BY seat_number DESC LIMIT 1",
                     (seat_name,),
