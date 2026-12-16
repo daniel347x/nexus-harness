@@ -116,7 +116,7 @@ def private_file(path: str | os.PathLike, data: bytes) -> None:
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,opc-host-store,
 #   kind=ast,
-#   comment=Plain inline PRAGMA synchronous=FULL WAL opener for host.sqlite3 holding strictly restart_operations and restart_drained_streams (zero meta or display-quota tables, group sync deleted) plus one-transaction 27-table legacy drop.,
+#   comment=Plain inline PRAGMA synchronous=FULL WAL opener for host.sqlite3 holding strictly restart_operations and restart_drained_streams (zero meta or display-quota tables, group sync deleted), PRAGMA table_info legacy-table probe (temporary until C7 step 11), and one-transaction 27-table legacy drop.,
 # ]
 class Store:
     """Sole opener and schema manager for ``host.sqlite3`` under plain inline ``PRAGMA synchronous=FULL``."""
@@ -157,6 +157,14 @@ class Store:
         with self.transaction():
             for statement in SCHEMA_SQL:
                 self.db.execute(statement)
+
+    def present_legacy_tables(self) -> tuple[str, ...]:
+        """Return the subset of LEGACY_TABLES currently present in host.sqlite3 (via PRAGMA table_info)."""
+        present: list[str] = []
+        for table in LEGACY_TABLES:
+            if self.db.execute(f'PRAGMA table_info("{table}")').fetchone() is not None:
+                present.append(table)
+        return tuple(present)
 
     def drop_legacy_tables(self) -> tuple[str, ...]:
         """Drop all 27 legacy host tables (including ``meta``) in one transaction."""

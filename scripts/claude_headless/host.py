@@ -1190,7 +1190,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Initialize Host over inline host.sqlite3 (restart_operations + restart_drained_streams only) and engine.sqlite3, take host.lock, attach Antigravity Runtime and metrics, and run I-9 adoption without shadow tables or sleep loops.,
+    #   comment=Initialize Host over inline host.sqlite3 (restart_operations + restart_drained_streams only) and engine.sqlite3, take host.lock, run one-time C7 transfer_at_c7 before adoption when legacy tables remain, attach Antigravity Runtime and metrics, and run I-9 adoption without shadow tables or sleep loops.,
     # ]
     def __init__(
         self,
@@ -1236,6 +1236,12 @@ class Host:
             self.engine_store = EngineStore.open()
             self._owns_engine_store = True
 
+        try:
+            self.c7_transfer = self.transfer_at_c7()
+        except BaseException:
+            self.close_stores()
+            raise
+
         self.launch_builder = launch_builder
         self.sessions: dict[str, NativeSession] = {}
         self.stopping = False
@@ -1261,6 +1267,17 @@ class Host:
         self.metrics = metrics.attach(self)
 
         adoption.adopt_all(self, proc=self.proc, boot_id_path=self.boot_id_path)
+
+    # @beacon[
+    #   id=opc@Host.transfer_at_c7,
+    #   slice_labels=opc-host-store,
+    #   kind=ast,
+    #   comment=One-time C7 host-store transfer (U3-P16, temporary until C7 step 11 deletion): while predecessor legacy tables remain in host.sqlite3, inserts live Claude and all live/closed Neon rows into engine.sqlite3 once each with atomic X6 purge rows, verifies Neon count, and drops all 27 legacy tables before adoption.,
+    # ]
+    def transfer_at_c7(self) -> dict[str, Any] | None:
+        from . import transfer
+
+        return transfer.transfer_host_at_c7(self.store, self.engine_store)
 
     def close_stores(self) -> None:
         """Close owned SQLite handles and host.lock (for clean test teardown)."""
