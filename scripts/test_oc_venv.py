@@ -20,7 +20,6 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 sys.path.insert(0, str(REPO_ROOT))
 
 import oc_venv  # noqa: E402
-from replay_box import box as replay_box  # noqa: E402
 
 # Spelled apart so this guard test itself never matches `grep -rn`.
 LEGACY_VENV_TOKEN = "venv" + "-wsl"
@@ -76,8 +75,8 @@ def _make_fast_creator(tmp_path: Path, *, marker_value: str, delay_file: Path | 
     return creator
 
 
-def test_no_stray_legacy_venv_references_in_scripts_or_replay_box() -> None:
-    """Acceptance: the legacy WSL venv token appears in scripts/ and replay_box/ ONLY in
+def test_no_stray_legacy_venv_references_in_scripts() -> None:
+    """Acceptance: the legacy WSL venv token appears in scripts/ ONLY in
     opencode_server.SERVICE_ENV and its aligned tests/fixtures (zero selector or launcher paths)."""
     allowed = {
         "scripts/opencode_server.py",
@@ -87,7 +86,7 @@ def test_no_stray_legacy_venv_references_in_scripts_or_replay_box() -> None:
         # Remaining pre-existing files until adjacent-file grant lands (if unchanged, checked explicitly below)
     }
     unexpected: list[str] = []
-    for sub in ("scripts", "replay_box"):
+    for sub in ("scripts",):
         root = REPO_ROOT / sub
         for folder, dirs, files in os.walk(root):
             dirs[:] = [d for d in dirs if d != "__pycache__"]
@@ -111,7 +110,7 @@ def test_only_wsl_env_and_oc_venv_name_the_companion_venv_link() -> None:
     """_oc_wsl_env.sh is the one selector that names ~/.local/share/opencode-companion/venv."""
     allowed_non_test = {"scripts/_oc_wsl_env.sh", "scripts/oc_venv.py"}
     found: list[str] = []
-    for sub in ("scripts", "replay_box"):
+    for sub in ("scripts",):
         root = REPO_ROOT / sub
         for folder, dirs, files in os.walk(root):
             dirs[:] = [d for d in dirs if d != "__pycache__"]
@@ -177,7 +176,6 @@ def test_missing_companion_venv_fails_with_repair_line_and_never_falls_back_to_e
         SCRIPTS_DIR / "oc_map_refresh.sh",
         SCRIPTS_DIR / "oc_self_resume.sh",
         SCRIPTS_DIR / "run_tests.sh",
-        REPO_ROOT / "replay_box" / "box.sh",
     ):
         text = path.read_text(encoding="utf-8")
         assert LEGACY_VENV_TOKEN not in text, path.name
@@ -501,88 +499,3 @@ def test_upgrade_keeps_live_process_on_its_own_folder_and_prunes_older_only_when
     assert not folder_a.exists()
     assert folder_b.is_dir()
     assert folder_c.is_dir()
-
-
-def test_replay_box_runtime_venv_and_bwrap_bind_realpath(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """replay_box chooses $REPLAY_PY -> test-venv -> _oc_wsl_env.sh and binds the realpath of whichever venv it chose."""
-    real_venv = tmp_path / "real-venv"
-    (real_venv / "bin").mkdir(parents=True)
-    (real_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
-    (real_venv / "bin" / "python").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    (real_venv / "bin" / "python").chmod(0o700)
-
-    link_venv = tmp_path / "venv-link"
-    os.symlink(str(real_venv), link_venv)
-
-    # Passing a symlinked REPLAY_PY resolves to the real venv folder path.
-    monkeypatch.setenv("REPLAY_PY", str(link_venv / "bin" / "python"))
-    resolved = replay_box.runtime_venv()
-    assert resolved == real_venv.resolve()
-
-    run = replay_box.Run("s12-test")
-    argv = replay_box.bwrap(run, ["/bin/true"], {"HOME": str(replay_box.AGENT_HOME)})
-    binds = [(argv[i + 1], argv[i + 2]) for i in range(len(argv) - 2) if argv[i] == "--ro-bind"]
-    assert (str(real_venv.resolve()), str(real_venv.resolve())) in binds
-    assert all(LEGACY_VENV_TOKEN not in src and LEGACY_VENV_TOKEN not in dst for src, dst in binds)
-
-
-def test_replay_box_sh_selector_order_override_test_venv_then_wsl_env(tmp_path: Path) -> None:
-    """replay_box/box.sh chooses $REPLAY_PY, then test-venv, then _oc_wsl_env.sh's answer (never /mnt/e)."""
-    fake_repo = tmp_path / "repo"
-    (fake_repo / "replay_box").mkdir(parents=True)
-    (fake_repo / "scripts").mkdir(parents=True)
-    (fake_repo / "replay_box" / "box.sh").write_bytes((REPO_ROOT / "replay_box" / "box.sh").read_bytes())
-    (fake_repo / "scripts" / "_oc_wsl_env.sh").write_bytes((SCRIPTS_DIR / "_oc_wsl_env.sh").read_bytes())
-
-    def make_fake_py(path: Path, label: str, *, has_pkgs: bool = True) -> Path:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            "#!/bin/sh\n"
-            'if [ "$1" = "-c" ]; then\n'
-            f'  exit {0 if has_pkgs else 1}\n'
-            "fi\n"
-            f'printf "%s|%s\\n" {shlex.quote(label)} "${{REPLAY_PY:-}}"\n'
-            "exit 0\n",
-            encoding="utf-8",
-        )
-        path.chmod(0o700)
-        return path
-
-    home = tmp_path / "home"
-    comp_folder = home / ".local/share/opencode-companion/venvs/abcdef1234567890"
-    comp_py = make_fake_py(comp_folder / "bin/python", "companion", has_pkgs=True)
-    os.symlink(str(comp_folder), home / ".local/share/opencode-companion/venv")
-    test_py = make_fake_py(home / ".local/share/opencode-companion/test-venv/bin/python", "test-venv", has_pkgs=True)
-    override_py = make_fake_py(tmp_path / "override/bin/python", "override", has_pkgs=True)
-
-    base_env = {"PATH": "/usr/bin:/bin", "HOME": str(home)}
-
-    # 1. REPLAY_PY wins first.
-    r1 = subprocess.run(
-        ["bash", str(fake_repo / "replay_box/box.sh"), "preserve"],
-        env={**base_env, "REPLAY_PY": str(override_py)},
-        capture_output=True, text=True, timeout=10,
-    )
-    assert r1.returncode == 0, r1.stderr
-    assert r1.stdout.strip() == f"override|{override_py}"
-
-    # 2. Without REPLAY_PY, test-venv wins second.
-    r2 = subprocess.run(
-        ["bash", str(fake_repo / "replay_box/box.sh"), "preserve"],
-        env=base_env,
-        capture_output=True, text=True, timeout=10,
-    )
-    assert r2.returncode == 0, r2.stderr
-    assert r2.stdout.strip() == f"test-venv|{test_py}"
-
-    # 3. Without test-venv (or if it lacks mcp/uvicorn/starlette), _oc_wsl_env.sh's resolved companion venv wins third.
-    make_fake_py(test_py, "test-venv", has_pkgs=False)
-    r3 = subprocess.run(
-        ["bash", str(fake_repo / "replay_box/box.sh"), "preserve"],
-        env=base_env,
-        capture_output=True, text=True, timeout=10,
-    )
-    assert r3.returncode == 0, r3.stderr
-    assert r3.stdout.strip() == f"companion|{comp_py.resolve().parent.parent / 'bin/python'}" or (
-        r3.stdout.strip() == f"companion|{comp_folder.resolve() / 'bin/python'}"
-    )

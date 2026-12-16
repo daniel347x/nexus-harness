@@ -1,5 +1,7 @@
-# The mailbox's closed vocabulary (W2-A §6.3 item 1). Loaded once by scripts/engine/msg/vocab.py; never edited at
-# runtime and never a shadow store. Actor tokens are atomic sender identities, not addresses.
+# Shared static actor/owed vocabulary (loaded by scripts/actors_vocab.py; never edited at runtime and never a shadow
+# store). Retired mailbox [sender_classes] and [policy_kinds] (incl. "offer") were removed in Unit 4 M2;
+# [authorities], [actors], and [author_kinds] remain temporarily while Unit 7 (oc_history) and O8 (backup.decisions)
+# still read them alongside the Owed stores' [owed_actors].
 
 [authorities]
 order = ["dan", "manager", "desk", "conductor", "worker", "system"]
@@ -11,20 +13,11 @@ values = [
     "archive", "system",
 ]
 
-[sender_classes]
-values = ["human", "standing_role", "conductor", "worker", "desk", "system"]
-
 [author_kinds]
 values = [
     "dan", "relayed_dan", "agent_steer", "desk_ruling", "inbox_batch",
     "system_notice", "opener", "diagnostic", "interrupt", "recovery",
     "manager_coordination", "unknown_legacy",
-]
-
-[policy_kinds]
-values = [
-    "steer", "ruling", "directive", "halt", "resume", "escalation",
-    "handover", "offer", "notice", "reminder", "wake", "note", "ask", "answer",
 ]
 
 # Additive extension (H18): closed atomic Owed-item owner vocabulary (every value MUST be in [actors].values).

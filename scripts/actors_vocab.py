@@ -1,9 +1,10 @@
-"""One shared, stdlib-only loader for ``config/actors.toml`` (H18): the closed actor vocabulary and the additive
-``[owed_actors]`` tables the Owed stores classify their owners with.
+"""One shared, stdlib-only loader for ``config/actors.toml`` (H18): the ``[owed_actors]`` tables the Owed stores
+classify their owners with, plus the remaining static ``[authorities]`` / ``[actors]`` / ``[author_kinds]`` tables
+while cross-unit callers still read them (retired mailbox ``[sender_classes]`` and ``[policy_kinds]`` removed).
 
-The mailbox (``engine.msg.vocab``) and the program cards (``engine.prog.cards``) read the same file, so its six
-sections are validated in one place instead of being re-parsed per consumer. The module imports stdlib only — no
-``engine.*`` module and no third-party package — so ``python3 -I`` can import it bare.
+Program cards (``engine.prog.cards``) and remaining cross-unit consumers read the same file, so its four tables are
+validated in one place instead of being re-parsed per consumer. The module imports stdlib only — no ``engine.*`` module
+and no third-party package — so ``python3 -I`` can import it bare.
 
 What a caller learns:
 
@@ -26,7 +27,7 @@ from typing import Any, Iterable, Sequence
 
 ACTORS_FILE = Path(__file__).resolve().parent.parent / "config" / "actors.toml"
 
-_TABLES = ("authorities", "actors", "sender_classes", "author_kinds", "policy_kinds", "owed_actors")
+_TABLES = ("authorities", "actors", "author_kinds", "owed_actors")
 _CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 
 
@@ -67,9 +68,7 @@ def _parse(source: Path) -> dict[str, Any]:
     authorities_order = tuple(item.strip() for item in order)
 
     actors = frozenset(_values(payload, "actors", source))
-    sender_classes = frozenset(_values(payload, "sender_classes", source))
     author_kinds = frozenset(_values(payload, "author_kinds", source))
-    policy_kinds = frozenset(_values(payload, "policy_kinds", source))
     owed_actors = frozenset(_values(payload, "owed_actors", source))
 
     owed_section = payload["owed_actors"]
@@ -101,9 +100,7 @@ def _parse(source: Path) -> dict[str, Any]:
         "authorities_order": authorities_order,
         "authorities": frozenset(authorities_order),
         "actors": actors,
-        "sender_classes": sender_classes,
         "author_kinds": author_kinds,
-        "policy_kinds": policy_kinds,
         "owed_actors": owed_actors,
         "human_attention_actor": human_attention_actor,
         "owed_actor_display": display,
@@ -114,14 +111,14 @@ def _parse(source: Path) -> dict[str, Any]:
 #   id=actors-vocab@load,
 #   slice_labels=opc-cards-reports,opc-engine,opc-basic,
 #   kind=ast,
-#   comment=Shared stdlib loader for config/actors.toml including additive [owed_actors] (bare python3 -I safe, zero engine imports).,
+#   comment=Shared stdlib loader for config/actors.toml ([owed_actors] plus retained cross-unit [authorities]/[actors]/[author_kinds]; retired mailbox [sender_classes]/[policy_kinds] removed; bare python3 -I safe, zero engine imports).,
 # ]
 def load_actors_vocab(*, path: Path | str | None = None) -> dict[str, Any]:
     """The validated vocabulary of ``config/actors.toml`` (or ``path``), cached against its stat stamp.
 
-    The answer carries ``authorities_order`` (tuple), ``authorities``/``actors``/``sender_classes``/``author_kinds``/
-    ``policy_kinds``/``owed_actors`` (frozensets), ``human_attention_actor`` (str) and ``owed_actor_display``
-    (dict[str, str]). A missing file, a parse error or a violated invariant raises ``InvalidActorsConfig``.
+    The answer carries ``authorities_order`` (tuple), ``authorities``/``actors``/``author_kinds``/``owed_actors``
+    (frozensets), ``human_attention_actor`` (str) and ``owed_actor_display`` (dict[str, str]). A missing file, a
+    parse error or a violated invariant raises ``InvalidActorsConfig``.
     """
     source = Path(path) if path is not None else ACTORS_FILE
     try:
@@ -142,9 +139,7 @@ _VOCABULARY = load_actors_vocab()
 AUTHORITIES_ORDER: tuple[str, ...] = tuple(_VOCABULARY["authorities_order"])
 AUTHORITIES: frozenset[str] = frozenset(_VOCABULARY["authorities"])
 ACTORS: frozenset[str] = frozenset(_VOCABULARY["actors"])
-SENDER_CLASSES: frozenset[str] = frozenset(_VOCABULARY["sender_classes"])
 AUTHOR_KINDS: frozenset[str] = frozenset(_VOCABULARY["author_kinds"])
-POLICY_KINDS: frozenset[str] = frozenset(_VOCABULARY["policy_kinds"])
 OWED_ACTORS: frozenset[str] = frozenset(_VOCABULARY["owed_actors"])
 HUMAN_ATTENTION_ACTOR: str = str(_VOCABULARY["human_attention_actor"])
 OWED_ACTOR_DISPLAY: dict[str, str] = dict(_VOCABULARY["owed_actor_display"])
