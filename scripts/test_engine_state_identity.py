@@ -77,16 +77,17 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "job", "oc-boom",
     )
 
-    # 2. Production config lists all 31 landed non-session actors (30 jobs + app:oc-manager-app):
+    # 2. Production config lists all 37 landed non-session actors (36 jobs + app:oc-manager-app):
     #    9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch
     #    + Unit 7 7i-a's 4 F2 jobs + Unit 4 4c-f5's phone-links + Unit 3 3l's login-watch
     #    + Unit 3 3k's session-recover + Unit 2 F4's mem-ingest & mem-claims notice act
     #    + Unit 2 owed-2's usage-db-sample & usage-db-backup + Unit 3 H3's oc-payload-proxy
-    #    + Unit 7 chunk 2's oc-archive-daily archive_target act
+    #    + Unit 7 chunk 2's oc-archive-daily archive_target act + G1's archive_program act
     #    + Unit 8 O1's oc-standing-recover & oc-check-in
     #    + Unit 4 M3's oc-seat-cutoff, oc-access-heal, oc-workflowy-tab & oc-windows-watch
     #    + C0's app:oc-manager-app (15 acts per locked 06-s6:126)
-    #    + Unit 3 H4's job:oc-opencode-restart.
+    #    + Unit 3 H4's job:oc-opencode-restart
+    #    + Unit 8 O7's 6 wsl-backup-{15m,1h,6h,daily,library,weekly} jobs (backup_deadline act).
     raw_prod = tomllib.load(DEFAULT_OWNERSHIP_CONFIG.open("rb"))
     expected_actors = {
         "oc-boom": ("job", ["own_failure", "notice"]),
@@ -104,7 +105,7 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "oc-history-sweep": ("job", ["own_failure", "notice", "purge_sweep"]),
         "oc-history-capture": ("job", ["own_failure", "history_capture"]),
         "oc-engine-retention": ("job", ["own_failure", "drop_body"]),
-        "oc-archive-daily": ("job", ["own_failure", "notice", "dev_artifacts_clean", "archive_target"]),
+        "oc-archive-daily": ("job", ["own_failure", "notice", "dev_artifacts_clean", "archive_target", "archive_program"]),
         "oc-phone-links": ("job", ["own_failure"]),
         "oc-login-watch": ("job", ["own_failure", "notice", "login_resume", "use_account"]),
         "oc-session-recover": ("job", ["own_failure", "notice", "session_recover"]),
@@ -127,9 +128,15 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
             ],
         ),
         "oc-opencode-restart": ("job", ["own_failure", "notice", "opencode_restart"]),
+        "wsl-backup-15m": ("job", ["own_failure", "notice", "backup_deadline"]),
+        "wsl-backup-1h": ("job", ["own_failure", "notice", "backup_deadline"]),
+        "wsl-backup-6h": ("job", ["own_failure", "notice", "backup_deadline"]),
+        "wsl-backup-daily": ("job", ["own_failure", "notice", "backup_deadline"]),
+        "wsl-backup-library": ("job", ["own_failure", "notice", "backup_deadline"]),
+        "wsl-backup-weekly": ("job", ["own_failure", "notice", "backup_deadline"]),
     }
     actors = load_non_session_actors()
-    assert len(raw_prod["non_session_actors"]) == 31
+    assert len(raw_prod["non_session_actors"]) == 37
     assert set(actors.keys()) == {f"{u}.service" for u in expected_actors}
     for bare, (kind, acts) in expected_actors.items():
         cg = _make_cgroup(tmp_path, f"0::/system.slice/{bare}.service\n", name=f"cg_{bare}")

@@ -745,11 +745,12 @@ def test_field_rows_name_each_column_once():
     # P1's 9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch + Unit 7 7i-a's 4 F2 jobs
     # + Unit 4 4c-f5's phone-links + Unit 3 3l's login-watch + Unit 3 3k's session-recover
     # + Unit 2 F4's mem-ingest & mem-claims notice act + Unit 2 owed-2's usage-db-sample & usage-db-backup
-    # + Unit 3 H3's oc-payload-proxy + Unit 7 chunk 2's oc-archive-daily archive_target act
+    # + Unit 3 H3's oc-payload-proxy + Unit 7 chunk 2's oc-archive-daily archive_target + G1's archive_program act
     # + Unit 8 O1's oc-standing-recover & oc-check-in
     # + Unit 4 M3's oc-seat-cutoff, oc-access-heal, oc-workflowy-tab & oc-windows-watch
     # + C0's app:oc-manager-app + Unit 3 H4's job:oc-opencode-restart
-    # (31 landed actors; oc-tripwire carries interrupt_all).
+    # + Unit 8 O7's 6 wsl-backup-{15m,1h,6h,daily,library,weekly} jobs (backup_deadline act)
+    # (37 landed actors; oc-tripwire carries interrupt_all).
     expected_actors = {
         "oc-boom.service": ("job:oc-boom", ["own_failure", "notice"]),
         "oc-allocator-loop.service": ("job:oc-allocator-loop", ["own_failure"]),
@@ -766,7 +767,7 @@ def test_field_rows_name_each_column_once():
         "oc-history-sweep.service": ("job:oc-history-sweep", ["own_failure", "notice", "purge_sweep"]),
         "oc-history-capture.service": ("job:oc-history-capture", ["own_failure", "history_capture"]),
         "oc-engine-retention.service": ("job:oc-engine-retention", ["own_failure", "drop_body"]),
-        "oc-archive-daily.service": ("job:oc-archive-daily", ["own_failure", "notice", "dev_artifacts_clean", "archive_target"]),
+        "oc-archive-daily.service": ("job:oc-archive-daily", ["own_failure", "notice", "dev_artifacts_clean", "archive_target", "archive_program"]),
         "oc-phone-links.service": ("job:oc-phone-links", ["own_failure"]),
         "oc-login-watch.service": ("job:oc-login-watch", ["own_failure", "notice", "login_resume", "use_account"]),
         "oc-session-recover.service": ("job:oc-session-recover", ["own_failure", "notice", "session_recover"]),
@@ -789,11 +790,17 @@ def test_field_rows_name_each_column_once():
             ],
         ),
         "oc-opencode-restart.service": ("job:oc-opencode-restart", ["own_failure", "notice", "opencode_restart"]),
+        "wsl-backup-15m.service": ("job:wsl-backup-15m", ["own_failure", "notice", "backup_deadline"]),
+        "wsl-backup-1h.service": ("job:wsl-backup-1h", ["own_failure", "notice", "backup_deadline"]),
+        "wsl-backup-6h.service": ("job:wsl-backup-6h", ["own_failure", "notice", "backup_deadline"]),
+        "wsl-backup-daily.service": ("job:wsl-backup-daily", ["own_failure", "notice", "backup_deadline"]),
+        "wsl-backup-library.service": ("job:wsl-backup-library", ["own_failure", "notice", "backup_deadline"]),
+        "wsl-backup-weekly.service": ("job:wsl-backup-weekly", ["own_failure", "notice", "backup_deadline"]),
     }
     raw_actors = data.get("non_session_actors")
-    assert isinstance(raw_actors, list) and len(raw_actors) == 31
+    assert isinstance(raw_actors, list) and len(raw_actors) == 37
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
-    assert len(loaded_actors) == 31
+    assert len(loaded_actors) == 37
     assert {u: (row["id"], row["acts"]) for u, row in loaded_actors.items()} == expected_actors
     assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
         "oc-engine-daily.service", "oc-mem-claims.service", "oc-optimizer.service",

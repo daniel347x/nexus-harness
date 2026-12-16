@@ -88,7 +88,7 @@ def test_the_memory_adapter_keeps_the_same_rules_and_backs_up_to_a_file(tmp_path
     assert store.path is None
     assert store.schema("mark", MARK_SCHEMA[:1]) == 1
     assert store.schema("mark", MARK_SCHEMA) == 2
-    assert store.schema("relay", RELAY_SCHEMA) == 1   # one version per name: schemas never collide
+    assert store.schema("relay", RELAY_SCHEMA) == 2   # one version per name: schemas never collide
     assert store.schema("mark", MARK_SCHEMA[:1]) == 2   # older code leaves a newer schema alone
     with store.write("mark") as tx:
         tx.execute("INSERT INTO mark_meta(key, value, updated_at) VALUES ('a', 'b', 1.0)")
@@ -102,7 +102,7 @@ def test_the_memory_adapter_keeps_the_same_rules_and_backs_up_to_a_file(tmp_path
             ("a", "b"), ("c", "d"),
         ]
         assert {r["name"]: r["version"] for r in reopened.read("SELECT name, version FROM engine_schema")} == {
-            "engine": len(ENGINE_SCHEMA), "mark": 2, "relay": 1,
+            "engine": len(ENGINE_SCHEMA), "mark": 2, "relay": 2,
         }
         with pytest.raises(StoreError, match="never overwrites the live store"):
             reopened.backup(copy)

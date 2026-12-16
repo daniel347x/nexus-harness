@@ -90,7 +90,7 @@ def test_c1_refusals_schema_ddl_prefix_isolation_and_cutover_7a(tmp_path: Path):
 
     store = Store.memory()
     try:
-        assert ensure_state(store) == 5
+        assert ensure_state(store) == 6
         assert ensure_refusals(store) == 1
         assert ensure_refusals(store) == 1  # idempotent
 
@@ -136,7 +136,14 @@ def test_c1_field_ownership_toml_usage_db_and_refusals_rows_and_no_manager_app()
     raw = tomllib.loads(FIELD_OWNERSHIP_PATH.read_text(encoding="utf-8"))
 
     actors_by_id = {row["id"]: row for row in raw["non_session_actors"]}
-    assert "app:oc-manager-app" not in actors_by_id  # §3.14.1:11 holds until 9g clears cgroup exclusivity
+    assert "app:oc-manager-app" in actors_by_id  # landed by C0 per locked 06-s6:126
+    assert actors_by_id["app:oc-manager-app"]["kind"] == "app"
+    assert actors_by_id["app:oc-manager-app"]["unit"] == "oc-manager-app.service"
+    assert actors_by_id["app:oc-manager-app"]["acts"] == [
+        "own_failure", "mail", "close", "seal", "reopen", "pause", "pairing",
+        "new_manager", "interrupt", "account_default", "account_switch",
+        "login_renewal", "chatgpt_switch", "effort", "resume",
+    ]
     for aid, unit_name in (
         ("job:usage-db-sample", "usage-db-sample.service"),
         ("job:usage-db-backup", "usage-db-backup.service"),
