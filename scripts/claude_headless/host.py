@@ -181,24 +181,20 @@ def _extract_claude_usage(usage: Mapping[str, Any] | None) -> int | None:
     return sum(v for v in parts if type(v) is int and v >= 0)
 
 
-def validate_protected_readback(
-    record: Any,
-    expanded_exclusions: frozenset[str],
-    catalog: Mapping[str, Any] | None,
-) -> tuple[bool, str | None, str | None, str | None]:
-    """Validate §11.3 leg 2 / §5.2 readback fields for a protected Claude write.
-
-    Returns ``(ok, applied_model, refusal_code, detail)``.
-    Refuses on: non-success status, missing response body, ``ineligible``, invalid/non-empty ``errors``,
-    ``withheld`` anything other than absent or literal ``False``, absent ``applied.model``,
-    non-first-party/API-key route fields, or catalog model family excluded / unproved.
-    """
+# @beacon[
+#   id=claude-headless@_validate_settings_readback,
+#   slice_labels=opc-claude-host-sessions,opc-claude-seats,
+#   kind=ast,
+#   comment=Validate the single native get_settings envelope and its actual installed-engine route facts: applied.apiProvider firstParty, served_settings_state ok and one source object naming flagSettings, plus model and optional refusal fields; the same validator serves initial confirmation and every protected write without a fallback reply shape.,
+# ]
+def _validate_settings_readback(record: Any) -> tuple[bool, str | None, str | None, str | None]:
+    """Return the native model only for the supported route in the observed Claude Code reply shape."""
     if not isinstance(record, Mapping) or record.get("status") != "success":
         return (False, None, "readback_failed", "get_settings readback did not succeed")
     outer = record.get("response")
     if not isinstance(outer, Mapping):
         return (False, None, "readback_missing_field", "get_settings response envelope missing")
-    body = outer.get("response") if isinstance(outer.get("response"), Mapping) else outer
+    body = outer.get("response")
     if not isinstance(body, Mapping):
         return (False, None, "readback_missing_field", "get_settings response body missing")
 
@@ -233,20 +229,47 @@ def validate_protected_readback(
     if not isinstance(applied_model, str) or not applied_model.strip():
         return (False, None, "readback_missing_field", "get_settings readback missing applied.model")
 
-    if "apiProvider" in body and body["apiProvider"] != "firstParty":
+    if applied.get("apiProvider") != "firstParty":
         return (
             False,
             None,
-            "readback_ineligible",
-            f"get_settings apiProvider={body['apiProvider']!r} is not firstParty",
+            "readback_missing_field" if "apiProvider" not in applied else "readback_ineligible",
+            "get_settings applied.apiProvider is missing or is not firstParty",
         )
-    if body.get("apiKey") or body.get("apiKeySource"):
+    if any(part.get(key) for part in (body, applied) for key in ("apiKey", "apiKeySource")):
         return (False, None, "readback_ineligible", "get_settings readback reports API key billing")
+    if body.get("served_settings_state") != "ok":
+        return (
+            False, None,
+            "readback_missing_field" if "served_settings_state" not in body else "readback_ineligible",
+            "get_settings served_settings_state is missing or is not ok",
+        )
+    sources = body.get("sources")
+    if not (
+        isinstance(sources, list) and len(sources) == 1
+        and isinstance(sources[0], Mapping) and sources[0].get("source") == "flagSettings"
+    ):
+        return (
+            False, None,
+            "readback_missing_field" if "sources" not in body else "readback_ineligible",
+            "get_settings sources must contain exactly one native entry naming flagSettings",
+        )
+    return (True, applied_model.strip(), None, None)
 
+
+def validate_protected_readback(
+    record: Any,
+    expanded_exclusions: frozenset[str],
+    catalog: Mapping[str, Any] | None,
+) -> tuple[bool, str | None, str | None, str | None]:
+    """Validate the native route once, then prove its canonical model against the protected program's catalog."""
     import oc_backend
 
+    ok, applied_model, code, detail = _validate_settings_readback(record)
+    if not ok:
+        return (False, None, code, detail)
     try:
-        canonical_applied = oc_backend.canonical_model_id("claude", applied_model.strip())
+        canonical_applied = oc_backend.canonical_model_id("claude", applied_model)
     except oc_backend.SeatError as err:
         return (False, None, "not_proved", f"unrecognized Claude readback model {applied_model!r}: {err}")
 
@@ -774,46 +797,31 @@ class NativeSession:
             self._pending_control_subtypes.pop(rid, None)
 
     def _apply_initial_settings_reply(self, reply: Mapping[str, Any]) -> None:
+        """Confirm the initial model only through the same native route validator used by protected writes."""
         import oc_backend
 
         self.confirmed_canonical_model = None
+        self.applied_model = None
         self.route_supported = False
-        parsed = controls.parse_readback(reply)
-        applied_model = parsed.get("model") if isinstance(parsed, Mapping) else None
-        if isinstance(applied_model, str) and applied_model.strip():
-            bare = applied_model.strip()
-            self.applied_model = bare
-            try:
-                canonical = oc_backend.canonical_model_id("claude", bare)
-            except oc_backend.SeatError:
-                return
-            self.confirmed_canonical_model = canonical
-            route_ok = False
-            if isinstance(reply, Mapping) and reply.get("status") == "success":
-                outer = reply.get("response")
-                body = outer.get("response") if isinstance(outer, Mapping) and isinstance(outer.get("response"), Mapping) else outer
-                if isinstance(body, Mapping):
-                    inelig = body.get("ineligible")
-                    errs = body.get("errors")
-                    withheld = body.get("withheld")
-                    api_provider = body.get("apiProvider")
-                    route_ok = (
-                        inelig in (False, None)
-                        and ("errors" not in body or (isinstance(errs, list) and len(errs) == 0))
-                        and ("withheld" not in body or withheld is False)
-                        and ("apiProvider" not in body or api_provider == "firstParty")
-                        and not body.get("apiKey")
-                        and not body.get("apiKeySource")
-                    )
-            self.route_supported = route_ok
-            if self.host.engine_store is not None:
-                with self.host.engine_store.write("state") as tx:
-                    session_writers.confirm_model(
-                        tx,
-                        session=self.execution_id,
-                        generation=self.generation,
-                        model=canonical,
-                    )
+        ok, bare, code, detail = _validate_settings_readback(reply)
+        if not ok:
+            logger.warning("Claude initial get_settings not confirmed for %s: %s: %s", self.execution_id, code, detail)
+            return
+        try:
+            canonical = oc_backend.canonical_model_id("claude", bare)
+        except oc_backend.SeatError:
+            return
+        self.applied_model = bare
+        self.confirmed_canonical_model = canonical
+        self.route_supported = True
+        if self.host.engine_store is not None:
+            with self.host.engine_store.write("state") as tx:
+                session_writers.confirm_model(
+                    tx,
+                    session=self.execution_id,
+                    generation=self.generation,
+                    model=canonical,
+                )
 
     async def verify_initial_settings(self) -> None:
         """Read native get_settings once initialized and confirm sessions.model by CAS (U3-P1)."""

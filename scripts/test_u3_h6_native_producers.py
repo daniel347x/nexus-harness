@@ -177,6 +177,12 @@ def _write_fake_writer_cli(
     assistant_model: str | None = None,
     result_model: str | None = None,
 ) -> Path:
+    from test_claude_host_protected_write import real_get_settings_record
+
+    settings_body = real_get_settings_record()["response"]["response"]
+    settings_body["applied"]["model"] = applied_model
+    if omit_get_settings_model:
+        settings_body["applied"].pop("model")
     script = tmp_path / filename
     script.write_text(
         "import json, os, socket, sys\n"
@@ -195,6 +201,7 @@ def _write_fake_writer_cli(
         f"RECORD_FILE = {str(record_file) if record_file else ''!r}\n"
         f"GATE_SOCK = {str(gate_sock) if gate_sock else ''!r}\n"
         f"OMIT_SETTINGS_MODEL = {omit_get_settings_model!r}\n"
+        f"SETTINGS_BODY = {settings_body!r}\n"
         "received = []\n"
         "def _flush_record():\n"
         "    if RECORD_FILE:\n"
@@ -219,8 +226,7 @@ def _write_fake_writer_cli(
         "            body = {'account': {'email': EMAIL}, 'stored_login_organization_uuid': ORG_UUID}\n"
         "            print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': body}}), flush=True)\n"
         "        elif sub == 'get_settings':\n"
-        "            applied = {'effort': 'high'} if OMIT_SETTINGS_MODEL else {'model': MODEL, 'effort': 'high'}\n"
-        "            body = {'applied': applied, 'errors': [], 'withheld': False, 'apiProvider': 'firstParty'}\n"
+        "            body = SETTINGS_BODY\n"
         "            print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': body}}), flush=True)\n"
         "    elif msg.get('type') == 'user':\n"
         "        if GATE_SOCK:\n"
