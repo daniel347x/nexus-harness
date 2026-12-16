@@ -25,6 +25,9 @@ STANDING_SEATS: frozenset[str] = frozenset({
 })
 _PRIMARY_REPORTING_ROLES: frozenset[str] = frozenset({
     "standing",
+    "inbox",
+    "desk",
+    "allocator",
     "desk-run",
     "desk-grill",
     "desk-explain",

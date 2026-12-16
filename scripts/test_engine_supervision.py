@@ -753,7 +753,7 @@ def test_reporting_seat_check_in_seconds_and_checkin(tmp_path: Path) -> None:
         assert reporting_seat_for(role) == "role:inbox"
     assert reporting_seat_for("manager", seat="role:primary") == "role:inbox"
     assert reporting_seat_for("manager", seat=None) == "role:primary"
-    for role in ("standing", "desk-run", "desk-grill", "desk-explain", "manager_fork"):
+    for role in ("standing", "inbox", "desk", "allocator", "desk-run", "desk-grill", "desk-explain", "manager_fork"):
         assert reporting_seat_for(role) == "role:primary"
     for standing_seat in ("role:inbox", "role:desk", "role:allocator"):
         assert reporting_seat_for("worker", seat=standing_seat) == "role:primary"
@@ -766,6 +766,9 @@ def test_reporting_seat_check_in_seconds_and_checkin(tmp_path: Path) -> None:
     assert check_in_seconds("helper") == 1800
     assert check_in_seconds("base") == 3600
     assert check_in_seconds("standing") == 1800
+    assert check_in_seconds("inbox") == 1800
+    assert check_in_seconds("desk") == 1800
+    assert check_in_seconds("allocator") == 1800
 
     with pytest.raises(StateRefused) as err:
         check_in_seconds("unconfigured_role_xyz")
@@ -782,6 +785,8 @@ def test_reporting_seat_check_in_seconds_and_checkin(tmp_path: Path) -> None:
     assert err2.value.code == "check_in_unconfigured"
 
     # Deadlines.checkin attests I-3 caller, renews monotonically, stamps last_checkin_at, avoids forbidden prose.
+    work_dir = tmp_path / "cwd"
+    work_dir.mkdir()
     store = _open_store(tmp_path)
     try:
         with store.write(("state", "supervision")) as tx:
@@ -805,6 +810,39 @@ def test_reporting_seat_check_in_seconds_and_checkin(tmp_path: Path) -> None:
         for forbidden in ("stuck", "idle", "hung", "answered"):
             assert forbidden not in body
         assert "inspect room for uncovered inputs as of this claim" not in body
+
+        # Pre-seating standing-role births (`inbox`, `desk`, `allocator`, seat=None): X1 uses exact [check_in_s]=1800
+        # and reports to role:primary (never self-reporting to role:inbox); checkin renews to role:primary with +1800.
+        with store.write(start_write_modules()) as tx:
+            for standing_role in ("inbox", "desk", "allocator"):
+                state_sessions.start(
+                    tx,
+                    core_row=_core_row(
+                        f"agy-birth-{standing_role}",
+                        role=standing_role,
+                        seat=None,
+                        cwd=str(work_dir),
+                        effort="high",
+                    ),
+                    now=2000.0,
+                )
+        for standing_role in ("inbox", "desk", "allocator"):
+            s_dl = Room(store).deadline(f"agy-birth-{standing_role}")["data"]
+            assert s_dl["deadline_n"] == 1
+            assert s_dl["auto_resume_on_mail"] == 0
+            assert s_dl["message"]["to"] == "role:primary"
+            assert s_dl["message"]["wake"] == "at:3800.0"
+
+        with store.write(("state", "supervision")) as tx:
+            c_in = Deadlines.checkin(
+                tx,
+                caller="agy-birth-inbox",
+                env={"AGY_CONTEXT_GENERATION": "1", "AGY_CONTEXT_BINDING": "bind-tok"},
+                now=2500.0,
+            )
+            assert c_in["deadline_n"] == 2
+            assert c_in["to"] == "role:primary"
+            assert c_in["until"] == 4300.0
     finally:
         store.close()
 
