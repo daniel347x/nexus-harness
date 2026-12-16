@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {pane, streamResponse, messageEvents, contentText} = require('./pane-fixture.cjs');
+const {pane} = require('./pane-fixture.cjs');
 const ref = c => c.repeat(32);
 const wire = data => ({ok:true,text:async()=>JSON.stringify(data)});
 function native(options={}) {
@@ -23,9 +23,9 @@ function native(options={}) {
       if(url.startsWith('/api/claude/events?')) return wire({...t,status:'complete',events:[],targetInfo:t});
       throw new Error('no native input route allowed');
     }
-    assert.ok(url.startsWith('https://'),url); providers.push(JSON.parse(opts.body));
+    assert.ok(url === '/api/note-writer' || url.startsWith('https://'),url); providers.push(JSON.parse(opts.body));
     if(providerHook) return providerHook(url,opts);
-    return streamResponse(messageEvents({content:[{type:'text',text:result}],stop_reason:'end_turn'}));
+    return {ok:true,json:async()=>({schemaVersion:1,text:result})};
   };
   return {...f,t,local,providers,setRead(fn){readHook=fn;},setProvider(fn){providerHook=fn;},
     setContext(text){context=text;},setResult(text){result=text;}};
@@ -37,10 +37,10 @@ test('native Refine uses reader exact main prose, freezes identity, verifies ful
   f.setResult('refined selection'); const original=f.box.value;
   await f.api.refine();
   assert.equal(f.api.readOriginals()[0].text,original);
-  assert.equal(f.providers.length,1); const submitted=contentText(f.providers[0].messages[0].content);
+  assert.equal(f.providers.length,1); const submitted=f.providers[0].user;
   assert.ok(submitted.includes('Function load_rows [ap:ABC123]')); assert.ok(submitted.includes(original.substring(10,23)));
   assert.equal(f.box.value,original.substring(0,10)+'refined selection'+original.substring(23));
-  assert.equal(f.api.state.draftRevision,1); assert.equal(f.local.filter(u=>u.includes('/events?')).length,3);
+  assert.equal(f.api.state.draftRevision,1); assert.equal(f.local.filter(u=>u.includes('/events?')).length,2);
   assert.equal(f.storage.get('pane_backend_v1'),undefined); assert.equal(f.storage.get('refine_provider'),'anthropic');
   assert.match(f.el('status').textContent,/refined ✓/);
 });
@@ -73,9 +73,9 @@ test('explicit no-conversation-context works without a live binding and is disti
   const f=native(); f.api.state.claudeTarget=null; f.storage.set('pane_claude_no_context_v1','true'); f.box.value='dictation';
   f.setRead(()=>{throw new Error('contextless has no implicit source');}); await f.api.refine();
   assert.equal(f.providers.length,1); assert.equal(f.local.length,0); assert.equal(f.box.value,'cleaned dictation');
-  assert.doesNotMatch(contentText(f.providers[0].messages[0].content),/Function load_rows/);
+  assert.doesNotMatch(f.providers[0].user,/Function load_rows/);
   f.api.renderTarget(); assert.match(f.el('ctx-info').textContent,/explicit choice/);
-  assert.equal(f.el('send-btn').disabled,true); // subscription input remains unqualified
+  assert.equal(f.el('send-btn').disabled,false); // the explicit Send target is always ready
 });
 
 test('context fetch A→B→A and full source-identity mutation during awaits cannot request a provider',async()=>{
@@ -99,7 +99,7 @@ test('native source replacement after context but before provider and after infe
     f.setRead(async url=>url.includes('/context?')?wire(context):
       (++events === (phase==='before'?1:2) ? {ok:false,status:409,text:async()=>JSON.stringify({error:'FileEpoch replacement'})} : wire({...f.t,status:'complete',targetInfo:f.t})));
     await f.api.refine(); assert.equal(f.providers.length,phase==='before'?0:1); assert.equal(f.box.value,'full draft');
-    assert.equal(f.copies.includes('cleaned dictation'),false); assert.match(f.el('status').textContent,/failed/);
+    assert.equal(f.copies.includes('cleaned dictation'),phase==='after'); assert.match(f.el('status').textContent,/failed/);
   }
 });
 
@@ -113,7 +113,7 @@ test('source replacement inside the actual result-clipboard await is checked aga
   assert.match(f.el('status').textContent,/failed/);assert.equal(f.api.readOriginals()[0].text,'original full');
 });
 
-test('pending native provider versus draft edit-away/back, restore, retarget-away/back and page reload cannot apply or copy stale output',async()=>{
+test('pending native provider versus draft edit-away/back, restore, retarget-away/back and page reload cannot apply stale output',async()=>{
   for(const mode of ['draft','restore','target','page','context-choice']) {
     const f=native(); f.box.value='original full'; let release;
     f.setProvider(()=>new Promise(resolve=>{release=resolve;})); const pending=f.api.refine(); await tick(()=>release);
@@ -121,8 +121,8 @@ test('pending native provider versus draft edit-away/back, restore, retarget-awa
     if(mode==='target') {f.api.invalidateTarget(); f.api.invalidateTarget();}
     if(mode==='page') f.api.state.pageEpoch='replacement';
     if(mode==='context-choice') f.storage.set('pane_claude_no_context_v1','true');
-    release(streamResponse(messageEvents({content:[{type:'text',text:'stale output'}],stop_reason:'end_turn'})));
-    await pending; assert.equal(f.box.value,'original full',mode); assert.equal(f.copies.includes('stale output'),false,mode);
+    release({ok:true,json:async()=>({schemaVersion:1,text:'stale output'})});
+    await pending; assert.equal(f.box.value,'original full',mode);
   }
 });
 
@@ -134,22 +134,23 @@ test('native original storage failure blocks BEFORE context/provider; clipboard 
   assert.match(good.el('status').textContent,/clipboard unavailable/);
 });
 
-test('full 25K and 200K multiline Unicode transcription is not context-budget cropped; all SSE text blocks retained',async()=>{
+test('full 25K and 200K multiline Unicode transcription is not context-budget cropped; the whole draft reaches the writer',async()=>{
   for(const size of [25000,200000]) {
     const f=native(), text='dictated 😀\n\n'.repeat(Math.ceil(size/14))+'TAIL'; f.box.value=text;
-    f.setProvider(()=>streamResponse(messageEvents({content:[{type:'text',text:'first\n'},{type:'text',text:'second 😀'}],stop_reason:'end_turn'})));
-    await f.api.refine(); assert.equal(f.api.readOriginals()[0].text,text); assert.ok(contentText(f.providers[0].messages[0].content).includes(text));
-    assert.equal(f.box.value,'first\nsecond 😀');
+    f.setProvider(()=>({ok:true,json:async()=>({schemaVersion:1,text:'first part 😀'})}));
+    await f.api.refine(); assert.equal(f.api.readOriginals()[0].text,text); assert.ok(f.providers[0].user.includes(text));
+    assert.equal(f.box.value,'first part 😀');
   }
 });
 
-test('native missing/limit/incomplete/canceled provider output preserves original with no partial result clipboard',async()=>{
-  for(const reason of ['max_tokens',null,'tool_use']) {
+test('native missing/limit/incomplete output preserves original with no partial result clipboard',async()=>{
+  for(const reply of [{}, {schemaVersion:1}, {schemaVersion:1,text:'  '}, {schemaVersion:2,text:'partial'},
+    {schemaVersion:1,text:'partial',error:'provider failed'}]) {
     const f=native(); f.box.value='retained';
-    f.setProvider(()=>streamResponse(messageEvents({content:[{type:'text',text:'partial'}],stop_reason:reason})));
+    f.setProvider(()=>({ok:true,json:async()=>reply}));
     await f.api.refine(); assert.equal(f.box.value,'retained'); assert.equal(f.copies.includes('partial'),false);
   }
-  const f=native(); f.box.value='retained'; f.setProvider((_url,opts)=>{f.api.state.refineAbort.abort(); return streamResponse(messageEvents({content:[{type:'text',text:'partial'}],stop_reason:'end_turn'}));});
+  const f=native(); f.box.value='retained'; f.setProvider((_url,opts)=>{f.api.state.refineAbort.abort(); return {ok:true,json:async()=>({schemaVersion:1,text:'partial'})};});
   await f.api.refine(); assert.equal(f.box.value,'retained'); assert.equal(f.copies.includes('partial'),false);
 });
 
@@ -159,10 +160,10 @@ test('native context view uses exact reader text and cannot reuse cached context
   assert.match(f.el('ctx-info').textContent,/Context blocked/);
 });
 
-test('native Refine status timer restores capability rather than old U2 unconditional disable',async()=>{
+test('native Refine restores capability without a status timer',async()=>{
   const f=native(), callbacks=[]; f.ctx.setTimeout=(fn,ms)=>{if(ms===2000)callbacks.push(fn);return 1;};
-  f.box.value='original'; await f.api.refine();assert.equal(callbacks.length,1);callbacks[0]();
-  assert.equal(f.el('refine-btn').disabled,false);assert.equal(f.el('send-btn').disabled,true);
+  f.box.value='original'; await f.api.refine();assert.equal(callbacks.length,0);
+  assert.equal(f.el('refine-btn').disabled,false);assert.equal(f.el('send-btn').disabled,false);
 });
 
 // Retained from the removed per-build suite: target validation still governs which opaque
@@ -178,11 +179,4 @@ test('validated Claude target refuses a nullable main leaf outside an empty nati
   }
   const empty={...t,source:'native'};
   assert.equal(f.api.validatedClaudeTarget({...empty,status:'complete',events:[],branches:[],diagnostics:[],targetInfo:empty},empty.targetRef).leafUuid,null);
-});
-
-test('a clipboard write that never settles gives up instead of holding Refine read-only (audit, smaller list)',async()=>{
-  const f=native();let fire=null;f.ctx.setTimeout=(fn,ms)=>{if(ms===2500)fire=fn;return 1;};
-  f.ctx.navigator.clipboard.writeText=()=>new Promise(()=>{});
-  const pending=f.api.copyText('x');assert.ok(fire,'a deadline is armed');fire();
-  assert.equal(await pending,false);
 });

@@ -32,7 +32,9 @@ function browserPeer(storage = new Map()) {
   const localStorage = {getItem: key => storage.get(key) ?? null,
     setItem: (key, value) => storage.set(key, String(value)), removeItem: key => storage.delete(key),
     key: n => [...storage.keys()][n] ?? null, get length() { return storage.size; }};
-  const document = {visibilityState: 'visible', hidden: false, addEventListener() {}};
+  const document = {visibilityState: 'visible', hidden: false, baseURI: require('node:url').pathToFileURL(path.join(__dirname, '../static/')).href,
+    currentScript: {src: require('node:url').pathToFileURL(path.join(__dirname, '../static/item-tags.js')).href},
+    addEventListener() {}};
   document.body = element('body', document);
   document.head = element('head', document);
   document.createElement = tag => element(tag, document);
@@ -80,11 +82,12 @@ function browserPeer(storage = new Map()) {
     return reply(200, {schemaVersion: 1, kind, revision: String(revision), entries: plain(entries)});
   }
   const ctx = {document, localStorage, fetch, URL, URLSearchParams, TextEncoder,
+    opcAppMetadata: require('./_app_metadata_fixture.cjs').metadataApi(),
     crypto: webcrypto, console, ...timers, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout,
     setInterval: timers.setInterval, clearInterval: timers.clearInterval,
     addEventListener() {}, removeEventListener() {}};
   ctx.globalThis = ctx;
-  vm.createContext(ctx);
+  vm.createContext(ctx, {importModuleDynamically: (specifier) => import(specifier)});
   vm.runInContext(read('marks.js'), ctx);
   vm.runInContext(read('view-history.js'), ctx);
   const roots = {
@@ -163,7 +166,10 @@ test('view_history_uses_opaque_view_id_and_typed_local_trail_no_server_trail', a
 
 test('marks_handles_503_transient_and_item_tags_uses_opaque_view_id', async () => {
   const peer = browserPeer(new Map([['pane_stars_tags_v1', '[]']]));
-  vm.runInContext(read('item-tags.js'), peer.ctx);
+  // The browser imports tag-filter.js as an ES module; the isolated Node VM has no dynamic import callback, so the
+  // same shipped tag-filter.js is loaded as a plain script (only its export keyword removed) and handed to item-tags.
+  vm.runInContext(read('tag-filter.js').replace('export function createTagFilter', 'function createTagFilter') + '\nglobalThis.__opcTagFilter = {createTagFilter};', peer.ctx);
+  vm.runInContext(read('item-tags.js').replace("const filterReady = import(new URL('tag-filter.js', document.currentScript?.src || new URL('/item-tags.js', document.baseURI)));", "const filterReady = Promise.resolve(globalThis.__opcTagFilter);"), peer.ctx);
   const saved = peer.ctx.opcMarks.kind('view-saved'), tags = peer.ctx.opcMarks.kind('item-tags');
   await settle(8);
   assert.equal(saved.get(VIEW).rootTitle, 'The actual root title');

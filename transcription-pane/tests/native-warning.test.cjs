@@ -144,36 +144,40 @@ test('the line is item.say, or item.key when it has no say; unread alone is not 
   assert.equal(mounted.panel.children.length, 0);
 });
 
-test('a failed poll keeps a real problem up for two polls and hides it on the third; a good reading resets the misses', async () => {
+test('a failed poll shows its own visible status read error at once, never a silent miss; a good reading hides or restores', async () => {
   const { mounted, state } = await mount();
   state.answer = TWO;
   await mounted.poll();
   assert.equal(mounted.box.hidden, false);
   state.answer = new Error('network down');
   await mounted.poll();
-  assert.equal(mounted.box.hidden, false, 'one missed poll shows nothing new and clears nothing');
+  assert.equal(mounted.box.hidden, false, 'a failed read keeps a visible item, now its own read error');
+  let row = mounted.panel.children[0];
+  assert.equal(row.getAttribute('data-login-mode'), 'native-read-error');
+  assert.equal(row.getAttribute('data-read-error'), 'true');
+  assert.match(row.text, /Runtime compatibility could not be read[\s\S]*network down/);
   state.answer = { ok: false, error: 'oc.sh native status --json gave no output (exit 1)' };
   await mounted.poll();
-  assert.equal(mounted.box.hidden, false, 'two missed polls keep it: unknown is still not a problem');
+  row = mounted.panel.children[0];
+  assert.equal(row.getAttribute('data-login-mode'), 'native-read-error');
+  assert.match(row.text, /could not be read[\s\S]*oc\.sh native status --json gave no output \(exit 1\)/);
   state.answer = null;
   await mounted.poll();
-  assert.equal(mounted.box.hidden, true, 'the third poll in a row with no reading hides it');
-  assert.equal(mounted.panel.children.length, 0, 'and clears the rows');
-  // A good reading with items shows it again at once, and resets the misses.
-  const again = await mount();
-  again.state.answer = TWO;
-  await again.mounted.poll();
-  again.state.answer = new Error('x');
-  await again.mounted.poll();
-  await again.mounted.poll();
-  assert.equal(again.mounted.box.hidden, false, 'two misses do not hide what a good reading then restores');
-  again.state.answer = TWO;
-  await again.mounted.poll();
-  again.state.answer = new Error('x');
-  await again.mounted.poll();
-  again.state.answer = new Error('x');
-  await again.mounted.poll();
-  assert.equal(again.mounted.box.hidden, false, 'a good reading reset the count, so two new misses do not hide it');
+  row = mounted.panel.children[0];
+  assert.equal(row.getAttribute('data-login-mode'), 'native-read-error');
+  assert.match(row.text, /the pane answered no JSON/);
+  // A good reading with items restores the review item at once.
+  state.answer = TWO;
+  await mounted.poll();
+  row = mounted.panel.children[0];
+  assert.equal(row.getAttribute('data-login-mode'), 'native-surface');
+  assert.equal(row.getAttribute('data-read-error'), null);
+  assert.equal(mounted.box.hidden, false);
+  // A good empty reading hides the item and clears the rows.
+  state.answer = EMPTY;
+  await mounted.poll();
+  assert.equal(mounted.box.hidden, true);
+  assert.equal(mounted.panel.children.length, 0);
 });
 
 test('a good reading empties it at once, and one more good reading with items brings it back', async () => {

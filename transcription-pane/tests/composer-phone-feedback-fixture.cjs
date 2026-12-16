@@ -44,9 +44,13 @@ function phone({providerText = 'Clean words.', holdProvider = false, holdSend = 
     clearTimeout(id) { timers.delete(id); }, setInterval() { throw new Error('No phone provider deadline'); },
     fetch: async (url, options = {}) => {
       url = String(url); urls.push(url);
-      if (url.startsWith('/api/claude/context?')) return json({...target, ...pin, schemaVersion: 1,
-        status: 'stored', targetRevision: 0, historyMode: 'whole', text: '[USER]\nQuestion\n\n[ASSISTANT]\nAnswer',
-        bytes: Buffer.byteLength('[USER]\nQuestion\n\n[ASSISTANT]\nAnswer'), leafUuid: null, historyBoundaries: []});
+      if (url === '/api/app/metadata') return json(appMetadata().get());
+      if (url.startsWith('/api/claude/context?')) {
+        const history = '[USER]\nQuestion\n\n[ASSISTANT]\nAnswer';
+        return json({...target, ...pin, schemaVersion: 1, status: 'stored', targetRevision: 0, historyMode: 'whole',
+          history, historyBoundaries: [], historyTurns: 0, users: 0, historyBytes: Buffer.byteLength(history),
+          text: history, bytes: Buffer.byteLength(history), leafUuid: null});
+      }
       if (url.startsWith('/api/claude/events?')) return json({...target, ...pin, schemaVersion: 1, status: 'complete', events: [],
         targetInfo: {...target, ...pin, schemaVersion: 1}});
       if (url.startsWith('/api/claude/state?')) return json({...target, schemaVersion: 1, liveState: {busy: false}});
@@ -58,7 +62,12 @@ function phone({providerText = 'Clean words.', holdProvider = false, holdSend = 
           original: body.original, submitted: body.submitted}});
       }
       if (url === '/api/v2/managers') return json({schemaVersion: 1, managers: []});
-      if (url.startsWith('/api/v2/sessions/')) return json({schemaVersion: 1, session: {...target, liveState: {busy: false}}});
+      if (url.startsWith('/api/v2/sessions/')) {
+        const sid = decodeURIComponent(url.slice('/api/v2/sessions/'.length).split(/[?#]/)[0]);
+        return json({schemaVersion: 1, session: {id: sid, runtime: target.backend || 'claude', role: 'manager',
+          display_name: target.title || 'Manager', state: 'open', generation: target.generation ?? 1,
+          turn_live: false, context: null, model: null}});
+      }
       if (url !== '/api/note-writer') throw new Error('Unexpected closed IO: ' + url);
       providers.push(JSON.parse(options.body));
       if (holdProvider) await providerHold.promise;
@@ -71,6 +80,9 @@ function phone({providerText = 'Clean words.', holdProvider = false, holdSend = 
     'context-service.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js', 'composer-view.js',
     'phone-composer.js', 'composer-delivery.js'].map(read).join('\n;\n') + '\n;\n' +
     read('m.js').replace(/phoneManager\.start\(\);\s*$/, '') + '\nthis.phone = phoneManager;', ctx);
+  // The page boot has already settled the live model catalog before any tap; hydrate the
+  // descriptor synchronously from the real /api/app/metadata payload so every tap sees it.
+  ctx.opcModelDescriptors.hydrate(appMetadata().get());
   const c = ctx.opcComposer.get();
   ctx.opcComposerView.mount({composer: c, box: 'main', textarea: el('m-draft'), document: doc});
   const id = c.state().shown.main;

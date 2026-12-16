@@ -75,7 +75,7 @@ test('a captured Send target is used without reading the later selected Manager'
   assert.equal(f.log.selectedReads, 0);
   assert.equal(f.log.contexts[0].target.executionId, 'cc-captured');
   assert.ok(f.log.pins.every(item => item.target.executionId === 'cc-captured'));
-  assert.match(f.log.requests[0].cacheKey, /cc-captured$/);
+  assert.equal(Object.hasOwn(f.log.requests[0], 'cacheKey'), false, 'no browser cache key: the native route owns placement');
 });
 
 test('settings and target are captured once before context awaits; later selection and settings do not follow', async () => {
@@ -90,7 +90,7 @@ test('settings and target are captured once before context awaits; later selecti
   release(); await pending;
   assert.equal(f.log.selectedReads, 1);
   assert.equal(f.log.requests[0].model, 'fixture-model');
-  assert.match(f.log.requests[0].cacheKey, /cc-fixture-a$/);
+  assert.equal(Object.hasOwn(f.log.requests[0], 'cacheKey'), false, 'no browser cache key: the native route owns placement');
 });
 
 test('Claude context uses the existing pin port before and after inference', async () => {
@@ -107,14 +107,14 @@ test('explicit no-context makes no history or pin reads, but keeps draft-before 
   assert.equal(f.log.contexts.length, 0); assert.equal(f.log.pins.length, 0);
   assert.doesNotMatch(f.log.requests[0].user, /Earlier user and assistant/);
   assert.match(f.log.requests[0].user, /before/); assert.match(f.log.requests[0].user, /after/);
-  assert.equal(f.log.requests[0].cacheKey, 'no-context');
+  assert.equal(Object.hasOwn(f.log.requests[0], 'cacheKey'), false, 'an omitted context needs no cache hint');
 });
 
 test('OpenCode context follows its own owner without taking a Claude pin read', async () => {
   const f = fixture(); f.select({ backend: 'opencode', sessionId: 'ses_fixture', witness: 'fixture witness' });
   await f.adapter.refine(f.context());
   assert.equal(f.log.contexts.length, 1); assert.equal(f.log.pins.length, 0);
-  assert.equal(f.log.requests[0].cacheKey, 'opencode:ses_fixture');
+  assert.equal(Object.hasOwn(f.log.requests[0], 'cacheKey'), false, 'OpenCode history needs no browser cache hint');
 });
 
 test('a chunk uses the real Scribe doubt block and removes only marks absent from its original passage', async () => {

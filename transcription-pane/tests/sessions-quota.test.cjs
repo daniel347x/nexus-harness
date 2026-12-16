@@ -41,13 +41,15 @@ test('one provider unavailable greys only its own gauges',()=>{
   assert.deepEqual(brief(gpt).slice(2),[['chatgpt','wk',null,'unknown']]);
 });
 
-test('stale and old readings stay visible but marked; a window that reset after the reading is ?',()=>{
+test('a server-stale reading stays visible but marked; an old reading keeps its age without a stale claim; a window that reset after the reading is ?',()=>{
   const stale=quotaGauges(reading({chatgpt:{...reading().chatgpt,ok:false,stale:true,error:'timeout'},chatgptAgeSeconds:4000}),NOW);
   assert.deepEqual(brief(stale)[2],['chatgpt','wk',70,'stale']);
   assert.match(stale[2].title,/stale: the current reading is unavailable[\s\S]*read 1.1 h ago/);
+  // Age alone no longer invents a stale state: a server-declared reading stays known and names its failed refresh.
   const old=quotaGauges(reading({ageSeconds:900,chatgptAgeSeconds:900,error:'usage tool exited 1'}),NOW);
-  assert.deepEqual(plain(old.map(g=>g.state)),['stale','stale','stale']);
-  assert.match(old[0].title,/stale: this reading is old\nread 15 min ago · last refresh failed: usage tool exited 1/);
+  assert.deepEqual(plain(old.map(g=>g.state)),['known','known','known']);
+  assert.match(old[0].title,/read 15 min ago · last refresh failed: usage tool exited 1/);
+  assert.doesNotMatch(old[0].title,/stale: this reading is old/);
   const reset=reading();reset.claude.windows[0].resets_at=new Date((NOW-60)*1000).toISOString();
   const passed=quotaGauges(reset,NOW);
   assert.deepEqual(brief(passed)[0],['claude','wk',null,'unknown']);
@@ -96,17 +98,14 @@ test('a stale Claude last-good reading keeps its windows with the provider age a
   assert.doesNotMatch(noGood[0].title,/HTTP 429/);
 });
 
-test('the default annual quota never uses the monthly stale-grace period or an absent reset',()=>{
-  const {claude}=JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures/claude-annual-meter.json'),'utf8'));
-  const now=claude.observed_at+6;
-  const u=reading({claude,ageSeconds:6,now,chatgpt:{ok:true,windows:[{label:'weekly',percent:70,resets_at:now+86400}]}});
-  const good=quotaGauges(u,now);
-  assert.deepEqual(brief(good),[['claude','wk',41,'known'],['claude','five-hour',20,'known'],['chatgpt','wk',70,'known']]);
-  assert.match(good[0].title,/Annual fallback.*as of/);
-  assert.deepEqual(brief(quotaGauges({...u,ageSeconds:120},now+114)).slice(0,2),
-    [['claude','wk',null,'unknown'],['claude','five-hour',null,'unknown']]);
-  claude.windows[0].resets_at=null;
-  assert.deepEqual(brief(quotaGauges(u,now))[0],['claude','wk',null,'unknown']);
+test('only the reported windows appear: no annual fallback is invented and an absent reset reads unknown on hover',()=>{
+  const u=reading();
+  delete u.claude.windows[0].resets_at;
+  const gauges=quotaGauges(u,NOW);
+  assert.deepEqual(brief(gauges).slice(0,2),[['claude','wk',3,'known'],['claude','Fable',4,'known']]);
+  assert.doesNotMatch(gauges[0].title,/Annual fallback|annual/i);
+  assert.match(gauges[0].title,/reset time unknown/);
+  assert.deepEqual(gauges[0].left,null);
 });
 
 test('narrow rows give up the bracketed time first (short, then gone), then the provider words, then the window names',()=>{
