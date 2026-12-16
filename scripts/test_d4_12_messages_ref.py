@@ -47,8 +47,8 @@ def _seed_sender(store: Store, sid: str = "ses_c2_sender") -> dict[str, str]:
 
 def test_state_step6_to_step7_migration_and_fresh_ddl(tmp_path: Path) -> None:
     """Both step 6 -> 7 migration and fresh step 7 DDL produce nullable messages.ref + idx_messages_ref."""
-    assert len(state_schema.STATE_SCHEMA) == 8
-    assert engine_store.SCHEMA_CODE_VERSIONS["state"] == (8, "kept")
+    assert len(state_schema.STATE_SCHEMA) == 9
+    assert engine_store.SCHEMA_CODE_VERSIONS["state"] == (9, "kept")
 
     # 1. Step 6 -> step 7 upgrade preserves existing rows with ref=NULL.
     mig_path = tmp_path / "mig.sqlite3"
@@ -66,7 +66,7 @@ def test_state_step6_to_step7_migration_and_fresh_ddl(tmp_path: Path) -> None:
             )
 
         ver = state_schema.ensure(store)
-        assert ver == 8
+        assert ver == 9
         info_v7 = {r["name"]: r for r in store.read("PRAGMA table_info(messages)")}
         assert len(info_v7) == 36
         assert "ref" in info_v7

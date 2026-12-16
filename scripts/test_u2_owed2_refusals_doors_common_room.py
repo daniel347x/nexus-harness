@@ -90,7 +90,7 @@ def test_c1_refusals_schema_ddl_prefix_isolation_and_cutover_7a(tmp_path: Path):
 
     store = Store.memory()
     try:
-        assert ensure_state(store) == 8
+        assert ensure_state(store) == 9
         assert ensure_refusals(store) == 1
         assert ensure_refusals(store) == 1  # idempotent
 
