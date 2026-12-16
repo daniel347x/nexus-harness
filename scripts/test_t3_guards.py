@@ -336,24 +336,6 @@ def check_n9(root: Path) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# N10: Zero note.count(search) == 1 optimistic locking in conductor_bookkeeping.py
-# ---------------------------------------------------------------------------
-
-def check_n10(root: Path) -> list[str]:
-    path = root / "scripts" / "conductor_bookkeeping.py"
-    if not path.is_file():
-        return []
-    found: list[str] = []
-    rx = re.compile(r"note\.count\([^)]*\)\s*(?:==|!=)\s*1\b")
-    for lineno, line in enumerate(_read(path).splitlines(), 1):
-        if line.strip().startswith("#"):
-            continue
-        if rx.search(line):
-            found.append(f"scripts/conductor_bookkeeping.py:{lineno} retired note.count(...) == 1 lock")
-    return found
-
-
-# ---------------------------------------------------------------------------
 # N11: Zero SQL json_extract and zero foreign-module writes in new T3 engine modules
 # ---------------------------------------------------------------------------
 
@@ -530,11 +512,7 @@ def check_n13(root: Path) -> list[str]:
                 continue
             if rx.search(line):
                 found.append(f"{rel}:{lineno} {desc}")
-    for rel in (
-        "scripts/relay_piece_checks.py",
-        "scripts/engine/switchboard/return_lanes.py",
-        "scripts/conductor_bookkeeping.py",
-    ):
+    for rel in ("scripts/relay_piece_checks.py",):
         path = root / rel
         if path.is_file():
             found.extend(_ast_has_series_store_or_owner_alive(_read(path), rel))
@@ -606,7 +584,6 @@ GUARDS = {
     "N7": check_n7,
     "N8": check_n8,
     "N9": check_n9,
-    "N10": check_n10,
     "N11": check_n11,
     "N12": check_n12,
     "N13": check_n13,
@@ -712,13 +689,6 @@ def test_n09_planted_violation(tmp_path):
     assert len(violations(tmp_path, "N9")) >= 2
 
 
-def test_n10_planted_violation(tmp_path):
-    _write(tmp_path, "scripts/conductor_bookkeeping.py", "def record_row():\n    return True\n")
-    assert violations(tmp_path, "N10") == []
-    _write(tmp_path, "scripts/conductor_bookkeeping.py", "assert note.count(search) == 1\n")
-    assert violations(tmp_path, "N10")
-
-
 def test_n11_planted_violation(tmp_path):
     _write(tmp_path, "scripts/engine/relay/store.py", "def save(store):\n    with store.write('relay') as tx:\n        tx.execute('SELECT 1')\n")
     assert violations(tmp_path, "N11") == []
@@ -733,12 +703,9 @@ def test_n11_planted_violation(tmp_path):
 def test_n12_planted_violation(tmp_path):
     # Quarantined relay/migrate.py may reference legacy SeriesStore; live modules may NOT
     _write(tmp_path, "scripts/engine/relay/migrate.py", "# legacy migrator\nLEGACY = 'SeriesStore'\n")
-    _write(tmp_path, "scripts/engine/switchboard/return_lanes.py", "def _series_state(s, *, store=None):\n    return {}\n")
     _write(tmp_path, "plugins/relay-leg-guard.ts", "export async function relayRoots() { return null }\n")
     assert violations(tmp_path, "N12") == []
-    _write(tmp_path, "scripts/engine/switchboard/return_lanes.py", "from oc_relay import SeriesStore, owner_alive\n")
-    _write(tmp_path, "scripts/conductor_bookkeeping.py", "from oc_relay import SeriesStore\n")
-    _write(tmp_path, "scripts/oc_relay.py", "def process_start(pid): return None\nRUNNER_TOTAL_LINE = None\n")
+    _write(tmp_path, "scripts/oc_relay.py", "from oc_relay import SeriesStore, owner_alive\ndef process_start(pid): return None\nRUNNER_TOTAL_LINE = None\n")
     _write(tmp_path, "scripts/relay_piece_checks.py", "def parse_piece_check(line): return None\n")
     _write(tmp_path, "plugins/relay-leg-guard.ts", "const d = '.local/state/opencode-companion/relay'\nif (roots) for (const t of []) {}\n")
     assert len(violations(tmp_path, "N12")) >= 7

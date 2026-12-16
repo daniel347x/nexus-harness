@@ -350,7 +350,7 @@ def test_cancel_and_close_from_rows_engine(tmp_path, monkeypatch):
         _seed_session(store, sid="cc-caller-close", engine="claude", role="manager", seat="role:primary", holds_seat=1)
 
         interrupted: list[str] = []
-        monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: interrupted.append(sid))
+        monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: (interrupted.append(sid), (200, {}))[1])
         host = _FakeHost()
 
         # Cancel routes strictly by Room.session(S)['engine']
@@ -526,9 +526,9 @@ def test_c5_second_chooser_deleted_and_dispatch_pins_ladder_rung(tmp_path, capsy
         assert rc == 0
         assert len(host.calls) == 1
         method, params = host.calls[0]
-        assert method == "start_session"
+        assert method == "launch"
         assert params["model"] == "anthropic/claude-haiku-5-5"
-        assert params["requested_model"] == "anthropic/claude-haiku-5-5"
+        assert "requested_model" not in params
         assert params["requested_ladder"] == "global-workers-c5"
         assert params["requested_rung"] == "acceptable:0"
     finally:

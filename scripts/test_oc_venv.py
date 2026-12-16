@@ -82,6 +82,8 @@ def test_no_stray_legacy_venv_references_in_scripts() -> None:
         "scripts/opencode_server.py",
         "scripts/test_service_env.py",
         "scripts/test_engine_guards.py",
+        "scripts/test_ap_guards.py",   # PRUNE_DIRS static-guard walk filter, same as test_engine_guards.py
+        "scripts/test_t3_guards.py",   # PRUNE_DIRS static-guard walk filter, same as test_engine_guards.py
         "scripts/fixtures/root_search_vectors.json",
         # Remaining pre-existing files until adjacent-file grant lands (if unchanged, checked explicitly below)
     }
@@ -155,7 +157,7 @@ def test_missing_companion_venv_fails_with_repair_line_and_never_falls_back_to_e
     scripts.mkdir(parents=True)
     write_bound_snapshot_manifest(snap)
 
-    for fname in ("oc.sh", "_oc_wsl_env.sh", "oc_map_refresh.sh", "oc_self_resume.sh", "oc_venv.py"):
+    for fname in ("oc.sh", "_oc_cli_run.py", "_oc_wsl_env.sh", "oc_map_refresh.sh", "oc_venv.py"):
         (scripts / fname).write_bytes((SCRIPTS_DIR / fname).read_bytes())
 
     # Synthetic command that imports mcp (must fail on system python3, never reach /mnt/e).
@@ -174,7 +176,6 @@ def test_missing_companion_venv_fails_with_repair_line_and_never_falls_back_to_e
         SCRIPTS_DIR / "oc.sh",
         SCRIPTS_DIR / "_oc_wsl_env.sh",
         SCRIPTS_DIR / "oc_map_refresh.sh",
-        SCRIPTS_DIR / "oc_self_resume.sh",
         SCRIPTS_DIR / "run_tests.sh",
     ):
         text = path.read_text(encoding="utf-8")
@@ -230,7 +231,7 @@ def test_missing_companion_venv_fails_with_repair_line_and_never_falls_back_to_e
     assert p_venv.returncode == 0, p_venv.stderr
     assert "oc.sh venv build" in p_venv.stdout
 
-    # 4. oc_map_refresh.sh and oc_self_resume.sh also refuse with exit 3 and `oc.sh venv build`.
+    # 4. oc_map_refresh.sh also refuses with exit 3 and `oc.sh venv build`.
     p_mr = subprocess.run(
         ["bash", str(scripts / "oc_map_refresh.sh"), "12345678", "--mode", "folder"],
         cwd=tmp_path,
@@ -241,17 +242,6 @@ def test_missing_companion_venv_fails_with_repair_line_and_never_falls_back_to_e
     )
     assert p_mr.returncode == 3, (p_mr.returncode, p_mr.stderr)
     assert "oc.sh venv build" in p_mr.stderr
-
-    p_sr = subprocess.run(
-        ["bash", str(scripts / "oc_self_resume.sh"), "[ap:TEST]"],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    assert p_sr.returncode == 3, (p_sr.returncode, p_sr.stderr)
-    assert "oc.sh venv build" in p_sr.stderr
 
 
 def test_smoke_import_every_oc_script_under_companion_venv() -> None:

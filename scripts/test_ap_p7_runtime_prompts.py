@@ -45,18 +45,16 @@ LEAKED_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 UNEXPANDED_TOKEN_RE = re.compile(r"\{\{OC_(?:SEAT|SH)\}\}")
-ALL_14_ROUTES = (
+ALL_12_ROUTES = (
     "opencode_worker_doctrine",
     "opencode_quick_doctrine",
     "opencode_conductor",
     "opencode_manager",
     "opencode_manager_gpt",
-    "opencode_manager_quick",
     "claude_quick_worker",
     "claude_cast_worker",
     "claude_conductor",
     "claude_manager",
-    "claude_manager_quick",
     "agy_quick_worker",
     "agy_conductor",
     "agy_manager",
@@ -206,26 +204,23 @@ def test_at_ap12_all_14_routes_structural_composition():
     assert pc.check_all_profiles() == []
 
     import opencode_server as s
-    from claude_headless import seat_prompt as sp, manager as mg, quick_agent as qa, antigravity as agy
+    from claude_headless import seat_prompt as sp, manager as mg, antigravity as agy
 
     manifest = pc.load_manifest()
-    assert set(manifest.profiles) == set(ALL_14_ROUTES)
+    assert set(manifest.profiles) == set(ALL_12_ROUTES)
     worker_only_headings = _live_worker_only_headings()
     rendered_oc = s.rendered_agent_bytes()
 
-    # Compose all 14 live routes strictly
+    # Compose all 12 surviving live routes strictly (manager-quick cut by Dan [ap:U2PV19])
     r_oc_wd = pc.compose("opencode_worker_doctrine", strict=True)
     r_oc_qd = pc.compose("opencode_quick_doctrine", strict=True)
     r_oc_cd = pc.compose("opencode_conductor", strict=True)
     r_oc_mg = pc.compose("opencode_manager", strict=True)
     r_oc_mgg = pc.compose("opencode_manager_gpt", strict=True)
-    r_oc_mq = pc.compose("opencode_manager_quick", strict=True)
     r_cc_qw = sp.compose_quick_worker_prompt("quick-opus55-high", strict=True)
     r_cc_cw = sp.compose_cast_worker_prompt("opus55", strict=True)
     r_cc_cd = sp.compose_conductor_prompt(strict=True)
     r_cc_mg = mg.compose_manager_prompt(strict=True)
-    mq_defs, mq_prov = qa.manager_quick_definition()
-    r_cc_mq = pc.compose("claude_manager_quick", strict=True)
     r_ag_qw = agy.compose_quick_worker_prompt("quick-neon-xhigh", strict=True)
     r_ag_cd = sp.compose_agy_conductor_prompt(strict=True)
     r_ag_cd_via_agy = agy.compose_conductor_prompt(strict=True)
@@ -237,17 +232,15 @@ def test_at_ap12_all_14_routes_structural_composition():
         "opencode_conductor": r_oc_cd,
         "opencode_manager": r_oc_mg,
         "opencode_manager_gpt": r_oc_mgg,
-        "opencode_manager_quick": r_oc_mq,
         "claude_quick_worker": r_cc_qw,
         "claude_cast_worker": r_cc_cw,
         "claude_conductor": r_cc_cd,
         "claude_manager": r_cc_mg,
-        "claude_manager_quick": r_cc_mq,
         "agy_quick_worker": r_ag_qw,
         "agy_conductor": r_ag_cd,
         "agy_manager": r_ag_mg,
     }
-    for route in ALL_14_ROUTES:
+    for route in ALL_12_ROUTES:
         overlays = tuple(
             part["path"] for part in manifest.profiles[route]["parts"] if "path" in part
         )
@@ -266,25 +259,16 @@ def test_at_ap12_all_14_routes_structural_composition():
         ("opencode_conductor", "conductor", "conductor.md"),
         ("opencode_manager", "manager", "manager.md"),
         ("opencode_manager_gpt", "manager-gpt", "manager-gpt.md"),
-        ("opencode_manager_quick", "manager-quick", "manager-quick.md"),
     ):
         body_text = ac.agent_body_text(agent_name)[0]
         _assert_route_structural(route, body_text, pc=pc, manifest=manifest, worker_only_headings=worker_only_headings)
         rendered_body = _strip_frontmatter_bytes(rendered_oc[fname])
         assert rendered_body == body_text, f"{route}: rendered {fname} differs from agent_catalog body"
 
-    assert mq_defs["manager-quick"]["prompt"] == r_cc_mq["text"]
-
     # Contract keys & ceilings
     assert r_ag_cd["text"] == r_ag_cd_via_agy["text"]
     assert r_cc_cd["bytes"] <= 26_000 and r_ag_cd["bytes"] <= 26_000
     assert r_ag_qw.get("doctrine_source") and r_ag_mg.get("doctrine_source")
-
-    # claude_manager_quick effort variants come from model_catalog.manager_quick_efforts()
-    expected_variants = [f"manager-quick-{lvl}" for lvl in mc.manager_quick_efforts()]
-    assert mq_prov["effort_variants"] == expected_variants
-    for vname in expected_variants:
-        assert vname in mq_defs
 
     # oc_pocock.py isolation: zero import of seat_prompt
     pocock_src = (SCRIPTS / "oc_pocock.py").read_text(encoding="utf-8")
@@ -549,28 +533,7 @@ def test_at_ap13_opencode_staging_managed_doctrine_interim_sh_and_probe_refusal(
         f"A4 H22 cutover: expected managed runtime quick-worker/AGENTS.md, got {entry['doctrine_source']!r}"
     )
 
-    # 3. claude_manager_interim.sh composes opencode_manager via prompt_composer with ZERO leaked @slot markers
-    interim_sh = SCRIPTS / "claude_manager_interim.sh"
-    sh_text = interim_sh.read_text(encoding="utf-8")
-    assert "prompt_composer" in sh_text and "opencode_manager" in sh_text
-    proc = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-c",
-            f"import sys; sys.path.insert(0, {str(SCRIPTS)!r}); import prompt_composer; "
-            "print(prompt_composer.compose('opencode_manager', strict=True)['text'], end='')",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=20,
-        check=False,
-    )
-    assert proc.returncode == 0, f"interim prompt_composer invocation failed: {proc.stderr}"
-    assert "# CONVERSATION CONTINUITY AGENT" in proc.stdout
-    assert not LEAKED_MARKER_RE.search(proc.stdout)
-
-    # 4. probe_candidate_config() refuses when check_all_profiles() detects a broken @slot marker
+    # 3. probe_candidate_config() refuses when check_all_profiles() detects a broken @slot marker
     with patch.object(
         pc,
         "check_all_profiles",

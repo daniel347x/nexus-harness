@@ -58,7 +58,11 @@ def _load_from_snapshot(snap: Path, rel_script: str, module_name: str):
     spec = importlib.util.spec_from_file_location(module_name, dst)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    sys.modules[module_name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(module_name, None)
     return mod
 
 
@@ -76,13 +80,12 @@ def _bind_file(monkeypatch, module, snap: Path, rel_script: str) -> Path:
 
 def test_bound_snapshot_optimizer_emits_canonical_and_keeps_internal_subprocesses_pinned(tmp_path, monkeypatch):
     """From a bound runtime snapshot, oc_optimizer's reusable prompts/commands use stable_entry,
-    while its internal child subprocesses (_meta_now, start_seat) stay pinned to the snapshot."""
+    while its internal child subprocess (start_seat) stays pinned to the snapshot."""
     snap, checkout = _make_bound_snapshot(tmp_path)
     mod = _load_from_snapshot(snap, "oc_optimizer.py", "_test_snap_oc_optimizer")
 
     expected_oc = checkout / "scripts" / "oc.sh"
     expected_seat = checkout / "scripts" / "oc_seat.sh"
-    snap_oc = snap / "scripts" / "oc.sh"
     snap_seat = snap / "scripts" / "oc_seat.sh"
 
     assert mod.LAUNCHER == f"bash {expected_oc}"
@@ -92,22 +95,20 @@ def test_bound_snapshot_optimizer_emits_canonical_and_keeps_internal_subprocesse
 
     records = {"name": "[ap:PROG01] Demo", "quick": True, "plan": "[ap:JOB001]", "maps": ["[ap:MAP001]"]}
     tower_prompt = mod.compose_prompt(
-        program="[ap:PROG01]", records=records, blocks=[], line_error=None, closed=set(), note="check", mode="tower",
+        program="[ap:PROG01]", records=records, allocator=None, closed=set(), note="check", mode="tower",
     )
     clock_prompt = mod.compose_prompt(
         program="[ap:PROG01]", records=records, since=1700000000.0, until=1700003600.0,
-        digest_path="/tmp/digest.md", previous=None, blocks=[], line_error=None, closed=set(), note=None, mode="clock",
+        digest_path="/tmp/digest.md", previous=None, allocator=None, closed=set(), note=None, mode="clock",
     )
     wait_cmd = mod.wait_line("cc-12345678-1234-1234-1234-123456789abc")
     printed_seat_cmd = mod.seat_command("quick-sol61-xhigh", "[ap:SOCK01]", "[ap:PROG01]")
-    ring = mod.ring_text("[ap:PROG01]", "Demo", {})
-    fleet = mod.fleet_brief("FO-1", tmp_path / "fleet", 1700000000.0, [], None)
+    once_over = mod.once_over_brief(1700000000.0, [])
 
     for label, text in (
         ("tower", tower_prompt),
         ("clock", clock_prompt),
-        ("ring_text", ring),
-        ("fleet_brief", fleet),
+        ("once_over_brief", once_over),
     ):
         assert f"bash {expected_oc}" in text, f"{label} did not emit canonical oc.sh"
         assert str(snap) not in text, f"{label} leaked runtime snapshot path"
@@ -124,9 +125,6 @@ def test_bound_snapshot_optimizer_emits_canonical_and_keeps_internal_subprocesse
         return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
 
     monkeypatch.setattr(mod.subprocess, "run", fake_run)
-    mod._meta_now("[ap:PROG01]")
-    assert seen_calls[-1][:2] == ["bash", str(snap_oc)]
-
     mod.start_seat("quick-sol61-xhigh", "[ap:SOCK01]", "[ap:PROG01]")
     assert seen_calls[-1][:2] == ["bash", str(snap_seat)]
 
@@ -136,33 +134,24 @@ def test_bound_snapshot_optimizer_emits_canonical_and_keeps_internal_subprocesse
 # ---------------------------------------------------------------------------
 
 def test_bound_snapshot_engine_daily_brief_and_cli_emit_canonical_paths(tmp_path, monkeypatch, capsys):
-    """oc_engine.daily_brief (all repo/scripts/systemd/status paths) and `daily` CLI wait/dry-run lines
+    """oc_engine.daily_brief (all repo/scripts/systemd paths) and `daily` CLI dry-run/start lines
     never embed runtime snapshot paths when running from a bound snapshot."""
     snap, checkout = _make_bound_snapshot(tmp_path)
     mod = _load_from_snapshot(snap, "oc_engine.py", "_test_snap_oc_engine")
 
     expected_oc = checkout / "scripts" / "oc.sh"
-    expected_seat = checkout / "scripts" / "oc_seat.sh"
 
-    assert mod.LAUNCHER == f"bash {expected_oc}"
-
-    brief = mod.daily_brief("DP-20261207-113000", tmp_path / "run", 1700000000.0, {}, None, None)
+    brief = mod.daily_brief("DP-20261207-113000", tmp_path / "run", 1700000000.0, None)
     for expected in (
         f"bash {expected_oc}",
-        str(checkout / "scripts" / "oc_engine.py"),
-        f"bash {checkout / 'proxy' / 'oc_payload_proxy.sh'} status.",
-        f"bash {checkout / 'transcription-pane' / 'start.sh'} status.",
-        f"bash {checkout / 'scripts' / 'claude_host.sh'} call health.",
-        str(checkout / "docs"),
-        f"5. The scripts and their units: {checkout / 'scripts'} (the unit templates in {checkout / 'scripts' / 'systemd'})",
-        f"8. Git: {checkout} and nexus-data:",
-        f"against {checkout / 'scripts' / 'systemd'} ",
+        str(checkout / "scripts"),
+        str(checkout / "scripts" / "systemd"),
     ):
         assert expected in brief, f"missing canonical path in daily_brief: {expected}"
     assert str(snap) not in brief
     assert "/var/lib/opencode-companion/runtime" not in brief
 
-    monkeypatch.setattr(mod, "daily", lambda dry_run=False: (
+    monkeypatch.setattr(mod, "daily", lambda dry_run=False, direct=False: (
         {"state": "dry run", "code": 0, "brief": brief, "reason": "nothing started"}
         if dry_run else
         {"state": "started", "code": 0, "run": "DP-1", "session": "cc-11111111-2222-3333-4444-555555555555",
@@ -171,12 +160,12 @@ def test_bound_snapshot_engine_daily_brief_and_cli_emit_canonical_paths(tmp_path
 
     assert mod.main(["daily", "--dry-run"]) == 0
     dry_out = capsys.readouterr().out
-    assert str(checkout / "agents" / "memory" / "engine-daily.md") in dry_out
+    assert f"bash {expected_oc}" in dry_out
     assert str(snap) not in dry_out
 
     assert mod.main(["daily"]) == 0
     start_out = capsys.readouterr().out
-    assert f"Wait: bash {expected_seat} wait cc-11111111-2222-3333-4444-555555555555 --max 540" in start_out
+    assert "cc-11111111-2222-3333-4444-555555555555" in start_out
     assert str(snap) not in start_out
 
 
@@ -218,31 +207,15 @@ def test_bound_snapshot_oc_ask_constant_and_claims_emit_canonical_while_ingest_s
     claims_mod._ingest("1,2")
     assert seen == [["bash", str(snap / "scripts" / "oc.sh"), "mem", "ingest", "--levels", "1,2", "--no-embed"]]
 
-    # engine/seats/batch.LAUNCHER resolves canonical scripts/oc.sh (Desk-411 Cause 1, EW9074).
-    import engine.seats.batch as real_batch
-    snap_batch = snap / "scripts" / "engine" / "seats" / "batch.py"
-    snap_batch.parent.mkdir(parents=True, exist_ok=True)
-    snap_batch.write_text((SCRIPTS_DIR / "engine" / "seats" / "batch.py").read_text(encoding="utf-8"), encoding="utf-8")
-    from published_source import stable_entry
-    assert str(stable_entry("scripts/oc.sh", origin=snap_batch)) == str(expected_oc)
-    assert str(snap) not in str(stable_entry("scripts/oc.sh", origin=snap_batch))
-    assert real_batch.LAUNCHER.endswith("/scripts/oc.sh")
-
 
 def test_bound_snapshot_shlex_quote_and_join_writers_emit_canonical_paths(tmp_path, monkeypatch, capsys):
-    """Covers shlex.quote prompt builders, shlex.join command builders, receipt start_argv, and rearm writers."""
+    """Covers shlex.quote prompt builders, receipt start_argv, and view wait/fork-question writers."""
     snap, checkout = _make_bound_snapshot(tmp_path, checkout_name="canonical checkout")
     expected_oc = checkout / "scripts" / "oc.sh"
     expected_seat = checkout / "scripts" / "oc_seat.sh"
     quoted_oc = shlex.quote(str(expected_oc))
 
-    import conductor_bookkeeping
-    import oc_allocator_plan
-    import oc_archive_cut
     import oc_html
-    import oc_launch
-    import oc_quick
-    import oc_relay
     import oc_view
     import oc_view_answer
     import oc_view_find
@@ -256,16 +229,10 @@ def test_bound_snapshot_shlex_quote_and_join_writers_emit_canonical_paths(tmp_pa
         (oc_view_now, "oc_view_now.py"),
         (oc_view, "oc_view.py"),
         (oc_html, "oc_html.py"),
-        (oc_launch, "oc_launch.py"),
-        (oc_quick, "oc_quick.py"),
-        (oc_relay, "oc_relay.py"),
-        (oc_allocator_plan, "oc_allocator_plan.py"),
-        (oc_archive_cut, "oc_archive_cut.py"),
-        (conductor_bookkeeping, "conductor_bookkeeping.py"),
     ):
         _bind_file(monkeypatch, mod, snap, rel)
 
-    # shlex.quote prompt writers: oc_view_answer, oc_view_research (sealed + tool), oc_allocator_plan
+    # shlex.quote prompt writers: oc_view_answer, oc_view_research (sealed + tool)
     ans_scratch = tmp_path / "ans"
     ans = oc_view_answer.prepare_answer(
         {"runId": "r1", "target": "[ap:PROG01]", "title": "Demo", "scratch": str(ans_scratch)},
@@ -288,110 +255,60 @@ def test_bound_snapshot_shlex_quote_and_join_writers_emit_canonical_paths(tmp_pa
     )
     assert f"bash {quoted_oc}" in tool_res["prompt"] and str(snap) not in tool_res["prompt"]
 
-    # oc_allocator_plan.efficient_set (unavailable branch needs no solver)
-    monkeypatch.setattr(oc_allocator_plan, "solve", lambda *a, **k: {})
-    problem = {
-        "language": {
-            "classes": {"urgent": {"patience_hours": 1, "share": 1.0}},
-            "care": {"strict": {"importance": 9}, "open": {"importance": 5}},
-            "defaults": {"solve_seconds": 1},
-            "tiers": {},
-        },
-        "programs": [
-            {"key": "[ap:PROG01]", "class": "urgent", "care": "open", "share": 1.0, "patience_hours": 1,
-             "ladders": {}, "role_overrides": {}, "audit_levels": []},
-        ],
-    }
-    rows = oc_allocator_plan.efficient_set(problem, "[ap:PROG01]")
-    assert rows and f"bash {quoted_oc} allocator set" in rows[0]["command"] and str(snap) not in rows[0]["command"]
-
-    # shlex.join command builders: oc_launch, oc_quick, oc_archive_cut
-    rerun = oc_launch.rerun_command(
-        SimpleNamespace(
-            program="[ap:PROG01]", self_resume=False, resume=False, authority="Dan",
-            model="anthropic/claude-opus-5-5", variant="xhigh", brief=[], name=None,
-            target=None, quick=True, human_present=False, force=False,
-        )
-    )
-    assert shlex.split(rerun)[:2] == ["bash", str(expected_oc)] and str(snap) not in rerun
-
-    relaunch = oc_quick.relaunch_command(
-        "[ap:PROG01]", "anthropic/claude-opus-5-5", "xhigh", "Dan", "Demo"
-    )
-    assert shlex.split(relaunch)[:2] == ["bash", str(expected_oc)] and str(snap) not in relaunch
-
-    oc_archive_cut.print_next_calls(
-        {"title": "Demo", "ap_id": "[ap:PROG01]", "uuid": "u" * 36},
-        "dock-1", "cut-001", 1, path="/mnt/c/tmp/a.json", frozen=["f1"],
-    )
-    cut_out = capsys.readouterr().out
-    assert shlex.join(["bash", str(expected_oc), "export", "now", "dock-1", "--reason", "cut-001"]) in cut_out
-    assert str(snap) not in cut_out
-
-    # oc_view_find, oc_view_now, oc_relay, conductor_bookkeeping
+    # oc_view_find, oc_view_now
     fp = oc_view_find.find_prompt("where is it?", index_path="/tmp/i", answer_path="/tmp/a", programs=1, recent=0)
     assert str(expected_oc) in fp and str(snap) not in fp
-    find_wait = oc_view_find.wait_on_line({"runId": "find-1"}, 30)
+    find_wait = oc_view_find.wait_on_line({"runId": "find-1"})
     assert str(expected_oc) in find_wait and str(snap) not in find_wait
 
-    now_wait = oc_view_now.wait_on_line([("[ap:PROG01]", "run-1")], 30)
+    now_wait = oc_view_now.wait_on_line([("[ap:PROG01]", "run-1")])
     assert str(expected_oc) in now_wait and str(snap) not in now_wait
 
-    relay_rearm = oc_relay.rearm_line("series-1", 6900)
-    assert str(expected_oc) in relay_rearm and str(snap) not in relay_rearm
-
-    fake_journal = SimpleNamespace(data={"starts": {"j1": {"kind": "seat", "target": "cc-1"}}})
-    wt = conductor_bookkeeping._wait_target(fake_journal, {"key": "j1", "compiled_start": {}}, 3000)
-    assert shlex.split(wt["rearm"])[:2] == ["bash", str(expected_oc)] and str(snap) not in wt["rearm"]
-    rt = conductor_bookkeeping.BookkeepingRuntime(None)
-    assert rt.launcher == str(expected_oc) and str(snap) not in rt.launcher
-
     # oc_html.open_report (seat line, structured receipt start_argv, land line)
-    async def fake_find_home(_wf, _about):
-        return {"state": "live", "core": "PROG01", "subject": "[ap:PROG01]", "root": {"id": "root-1"}, "children": []}
+    from engine.state import schema as state_schema
+    from engine.store import Store
 
-    async def fake_programs(_wf, _home, _also):
-        return [], []
-
-    async def fake_call(_wf, family, verb, _params):
-        if (family, verb) == ("anchor", "point.capture"):
-            return {"ap_id": "[ap:RPT001]"}
-        return {"success": True}
-
-    async def fake_gather_words(_wf, _home, _ident):
-        return ""
-
-    async def fake_card_lines(_wf, _programs, _item):
-        return []
-
-    class FakeExporter:
-        repo = SimpleNamespace(path=tmp_path / "nexus")
-
-        async def folder_for(self, _about, *, token):
-            p = tmp_path / "nexus" / "artifacts" / token
-            p.mkdir(parents=True, exist_ok=True)
-            return p
-
-    monkeypatch.setattr(oc_html, "find_home", fake_find_home)
-    monkeypatch.setattr(oc_html, "_programs", fake_programs)
-    monkeypatch.setattr(oc_html, "_exporter", lambda _wf, _clock: FakeExporter())
-    monkeypatch.setattr(oc_html.phone_links_server, "address", lambda ident: f"https://example/{ident}")
-    monkeypatch.setattr(oc_html, "_call", fake_call)
-    monkeypatch.setattr(oc_html, "gather_words", fake_gather_words)
-    monkeypatch.setattr(oc_html, "_card_lines", fake_card_lines)
-
-    receipt: dict = {}
-    html_lines = asyncio.run(
-        oc_html.open_report(
-            None, about="[ap:PROG01]", name="Demo", trigger="stop", brief="Brief", by="cc-1",
-            clock=lambda: 1700000000.0, receipt_out=receipt,
+    html_store = Store.memory()
+    state_schema.ensure(html_store)
+    with html_store.write("state") as tx:
+        tx.execute(
+            """INSERT INTO sessions (
+                id, engine, role, program_kind, close_on_done, holds_seat, covered_seq, started_at
+            ) VALUES ('ses_1', 'opencode', 'manager', 'freestanding', 0, 0, 0, 1700000000.0)"""
         )
-    )
-    joined_html = "\n".join(html_lines)
-    assert f"bash {expected_seat} quick" in joined_html
-    assert f"bash {expected_oc} html land" in joined_html
-    assert receipt["report"]["start"][:2] == ["bash", str(expected_seat)]
-    assert str(snap) not in joined_html
+    try:
+        async def fake_capture(_wf, _parent, _name, _body):
+            return "[ap:RPT001]", ""
+
+        async def fake_call(_wf, _family, _verb, _params):
+            return {"success": True}
+
+        monkeypatch.setattr(oc_html.oc_seal, "capture", fake_capture)
+        monkeypatch.setattr(oc_html, "_call", fake_call)
+        monkeypatch.setattr(oc_html.phone_links_server, "address", lambda ident: f"https://example/{ident}")
+
+        receipt: dict = {}
+        html_lines = asyncio.run(
+            oc_html.open_report(
+                None,
+                about="[ap:PROG01]",
+                name="Demo",
+                trigger="stop",
+                brief="Brief",
+                by="ses_1",
+                clock=lambda: 1700000000.0,
+                receipt_out=receipt,
+                store=html_store,
+                repo=SimpleNamespace(path=tmp_path / "nexus"),
+            )
+        )
+        joined_html = "\n".join(html_lines)
+        assert f"bash {expected_seat} quick" in joined_html
+        assert f"bash {expected_oc} html land" in joined_html
+        assert receipt["report"]["start"][:2] == ["bash", str(expected_seat)]
+        assert str(snap) not in joined_html
+    finally:
+        html_store.close()
 
     # oc_view.run_result_pages fork-question command hint
     class FakeWF:
@@ -412,7 +329,7 @@ def test_bound_snapshot_shlex_quote_and_join_writers_emit_canonical_paths(tmp_pa
     monkeypatch.setattr(vf_mod, "read_fork_dates", lambda _forks: {})
     monkeypatch.setattr(vf_mod, "page_facts", lambda _note: {"fork": "ses_fork1", "ms": "374", "route": "DIRECT",
                                                              "reported": True, "programs": [], "humanHandle": None})
-    monkeypatch.setattr(oc_view, "last_words", lambda _fork: (None, None))
+    monkeypatch.setattr(oc_view, "last_words", lambda _fork, *, room=None: (None, None))
     rc = asyncio.run(oc_view.run_result_pages(SimpleNamespace(hint="Why?", json=False), ["[ap:FRK001]"]))
     assert rc == 0
     view_out = capsys.readouterr().out
@@ -421,13 +338,13 @@ def test_bound_snapshot_shlex_quote_and_join_writers_emit_canonical_paths(tmp_pa
 
 
 # ---------------------------------------------------------------------------
-# 4. Static AST + source guard across all 15 writers, oc_ask.OC_SH & allowlist
+# 4. Static AST + source guard across surviving reusable writers, oc_ask.OC_SH & allowlist
 # ---------------------------------------------------------------------------
 
-# The 15 reusable writers + oc_ask.OC_SH from UnitSpec [ap:C7MJ6Y] §6.4.
+# Surviving reusable writers + oc_ask.OC_SH (realigned from UnitSpec [ap:C7MJ6Y] §6.4 onto Destination 2).
 REQUIRED_STABLE_WRITERS: dict[str, tuple[str, ...]] = {
-    "oc_optimizer.py": ("<module>", "compose_prompt", "ring_text", "fleet_brief"),
-    "oc_engine.py": ("daily_brief", "main"),
+    "oc_optimizer.py": ("<module>", "compose_prompt", "once_over_brief"),
+    "oc_engine.py": ("daily_brief",),
     "oc_view_answer.py": ("prepare_answer",),
     "oc_view_research.py": ("prepare_research", "_prepare_tool_research", "trim_research"),
     "oc_view_find.py": ("find_prompt", "wait_on_line"),
@@ -435,28 +352,16 @@ REQUIRED_STABLE_WRITERS: dict[str, tuple[str, ...]] = {
     "oc_view.py": ("run_result_pages",),
     "oc_html.py": ("open_report",),
     "memory/claims.py": ("_first_message",),
-    "oc_launch.py": ("rerun_command",),
-    "oc_quick.py": ("relaunch_command",),
-    "oc_relay.py": ("start", "rearm_line"),
-    "oc_allocator_plan.py": ("efficient_set",),
-    "oc_archive_cut.py": ("print_next_calls",),
-    "conductor_bookkeeping.py": ("_wait_target", "BookkeepingRuntime.__init__"),
+    "oc_relay.py": ("start",),
     "oc_ask.py": ("<module>",),
-    "engine/seats/batch.py": ("<module>",),  # Desk offer launcher (EW9074)
 }
 
 # Explicit same-snapshot internal child subprocess allowlist (§6.4 / §14 Over-correction counterweight).
 # Keyed by (relative_path, enclosing_function_or_<module>) -> expected substring proving it stays pinned.
 INTERNAL_SUBPROCESS_ALLOWLIST: dict[tuple[str, str], str] = {
-    ("oc_optimizer.py", "_meta_now"): 'HERE / "oc.sh"',
     ("oc_optimizer.py", "start_seat"): 'HERE / "oc_seat.sh"',
-    ("oc_desk.py", "ingest_level5"): 'REPO / "scripts/oc.sh"',
-    ("oc_desk.py", "cmd_finish"): 'REPO / "scripts/oc.sh"',
-    ("oc_desk.py", "explain_door"): 'REPO / "scripts/oc.sh"',
-    ("oc_switchboard.py", "run_verb"): 'Path(__file__).with_name("oc.sh")',
+    ("oc_desk.py", "_run_foreground_l5_ingest"): 'REPO / "scripts/oc.sh"',
     ("memory/claims.py", "_ingest"): 'REPO / "scripts/oc.sh"',
-    ("oc_relay.py", "spawn_owner"): 'Path(__file__).with_name("oc.sh")',
-    ("oc_relay.py", "Runtime.ledger"): 'Path(__file__).with_name("oc.sh")',
 }
 
 # All production files/scopes legitimately permitted to build same-snapshot oc.sh/oc_seat.sh
@@ -465,22 +370,16 @@ REPO_INTERNAL_PIN_SCOPES: set[tuple[str, str]] = {
     *INTERNAL_SUBPROCESS_ALLOWLIST.keys(),
     ("claude_headless/login_warnings.py", "<module>"),
     ("engine/keeper.py", "<module>"),
-    ("engine/seats/handover.py", "RealStarter.start"),
-    ("engine/switchboard/actions.py", "<module>"),
-    ("engine/switchboard/conductor_forks.py", "<module>"),
-    ("engine/switchboard/return_actions.py", "<module>"),
+    ("engine/prog/boom.py", "<module>"),
     ("history_restore_proof.py", "Proof.cli"),
     ("history_restore_proof.py", "Proof.two_terminal_runs"),
     ("oc_allocator.py", "<module>"),
-    ("oc_allocator_queue.py", "card_done"),
     ("oc_census.py", "_vitals"),
     ("oc_census.py", "intake_available"),
     ("oc_census.py", "publish_items"),
     ("oc_feature_smoke.py", "<module>"),
     ("oc_fork_packet.py", "<module>"),
     ("oc_inbox_agent.py", "<module>"),
-    ("oc_meter_check.py", "after_build"),
-    ("oc_seal.py", "start_archive_child"),
     ("oc_view_run.py", "spawn_owner"),
     ("oc_wfsize.py", "<module>"),
     ("usage_db_quota.py", "<module>"),

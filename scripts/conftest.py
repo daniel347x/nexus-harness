@@ -52,22 +52,8 @@ def _no_live_neon_login(tmp_path, monkeypatch):
 # throughout. A serial run (no --parallel) ignores the marker; @pytest.mark.exclusive on a test does the same as an
 # entry. test_run_tests.py checks that every entry still names a file and a test that exist.
 EXCLUSIVE = {
-    "test_claude_observations.py::test_current_and_legacy_full_effect_grammar":
-        "random ids: uuid.uuid4() in its parametrize",
-    "test_claude_questions_c2_views.py::test_the_tripwire_stops_asking_at_its_timeout":
-        "a 2 s window that must see 1-3 asks",
-    "test_claude_reader_catalog.py": "0.9-3 s waits and sub-second wakes",
-    "test_claude_reader_exit.py": "the END_GRACE window (1-3.5 s)",
-    "test_claude_reader_failures.py": "event-loop lag (LOOP_LAG_BLOCKED_MS) and sub-1.5 s waits",
-    "test_claude_reader_life.py": "a kill noticed within 2 s",
-    "test_claude_reader_waits.py": "0.9-3 s waits and sub-second wakes",
-    "test_claude_stdio_probe.py::test_failed_slow_or_unavailable_proof_launches_on_pipes_and_warns_dan_once":
-        "a slow proof is cut within 2 s",
-    "test_claude_stdio_probe.py::test_timeout_requires_matching_replies_and_exit_kills_only_its_pid":
-        "a 0.75 s timeout",
     "test_engine_deadline.py": "deadline windows (2-8 s) against a real daemon stand-in",
     "test_memory_cap_native.py": "real runtimes in a disposable systemd namespace",
-    "test_neon_close_race.py": "real-process proof: real Neon seats on a scratch host (opt-in, marked slow)",
     "test_observer_budget_real.py": "real-process proofs; a 0.3-2.5 s cleanup window",
     "test_oc_cached_reads.py::test_a_bounded_run_returns_raises_or_times_out_without_waiting_for_the_work":
         "returns within 1 s",
