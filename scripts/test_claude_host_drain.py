@@ -261,6 +261,7 @@ def test_reader_failure_does_not_record_drain_or_release_x12(tmp_path, monkeypat
 
     async def scenario():
         directory = tmp_path / "failed-reader"
+        directory.mkdir(mode=0o700)
         process = channels.spawn(
             [sys.executable, "-c", "pass"],
             run_dir=directory,

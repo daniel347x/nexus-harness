@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 import uuid
 
@@ -69,11 +70,18 @@ def _seed_row(store, tmp_path, *, engine="claude", **overrides):
             login_scope=REAL_PREFLIGHT["login_scope"],
         )
     row.update(overrides)
-    with store.write(("state", "login")) as tx:
+    login_fields = {key: row.pop(key) for key in ("login", "login_dir", "login_scope") if key in row}
+    with store.write("state") as tx:
         tx.execute(
             f"INSERT INTO sessions ({', '.join(row)}) VALUES ({', '.join('?' for _ in row)})",
             tuple(row.values()),
         )
+    if login_fields:
+        with store.write("login") as tx:
+            tx.execute(
+                f"UPDATE sessions SET {', '.join(f'{key} = ?' for key in login_fields)} WHERE id = ?",
+                (*login_fields.values(), row["id"]),
+            )
     return row["id"]
 
 
@@ -170,7 +178,10 @@ def test_native_start_authority_is_checked_inside_sessions_start(
 def test_adoption_compares_canonical_store_model_with_bare_native_model(tmp_path, monkeypatch):
     store, host = _offline_world(tmp_path, monkeypatch)
     generation_dir = tmp_path / "adopted-generation"
-    channels.prepare(generation_dir)
+    generation_dir.mkdir(mode=0o700)
+    os.mkfifo(generation_dir / "stdin.fifo", 0o600)
+    (generation_dir / "stdout.bin").touch()
+    (generation_dir / "stderr.bin").touch()
     sid = _seed_row(
         store,
         tmp_path,
