@@ -262,3 +262,82 @@ def test_nexus_files_use_only_the_injected_writer(nexus):
     assert [c[0] for c in calls] == ["seed"]
     assert [c[2]["part"] for c in calls] == ["readme"]
     assert repo.head() == head and repo.show("memory/README.md") is None
+
+
+def _write_mem_registry(path: Path, *, manager: str = "system", omit: tuple[str, ...] = ()) -> Path:
+    rows = []
+    for service, timer in units.UNIT_PAIRS:
+        if timer in omit:
+            continue
+        rows.append(
+            f'[[units]]\nunit = "{service}"\nowner_unit = "unit9"\n'
+            f'manager = "{manager}"\nclass = "timer_job"\n'
+            f'timer = "{timer}"\nhalt_class = "pause"\n'
+        )
+    path.write_text("\n".join(rows), encoding="utf-8")
+    return path
+
+
+def test_x12_registry_derives_user_manager_and_refuses_missing_or_mismatched(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(units.Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(units.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_name="dev", pw_gid=2222, pw_dir=str(fake_home)))
+    monkeypatch.setattr(units.grp, "getgrgid", lambda gid: SimpleNamespace(gr_name="staff"))
+
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        assert "timeout" not in kwargs
+        calls.append(tuple(argv))
+        if argv[:3] == ["systemctl", "--user", "show"]:
+            stdout = "\n".join(
+                f"Id={name}\nLoadState=loaded\nActiveState=active\nUnitFileState=enabled\nNeedDaemonReload=no\n"
+                for name in argv[4:]
+            )
+            return subprocess.CompletedProcess(argv, 0, stdout, "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(units.subprocess, "run", fake_run)
+
+    # Synthetic user-manager registry installs to ~/.config/systemd/user without sudo and uses systemctl --user.
+    user_reg = _write_mem_registry(tmp_path / "user.toml", manager="user")
+    user_dir = fake_home / ".config" / "systemd" / "user"
+    assert units.install(Namespace(), {}, registry_path=user_reg) == 0
+    assert all((user_dir / name).is_file() for name in units.UNITS)
+    assert calls == [("systemctl", "--user", "daemon-reload")]
+    assert not any("enable" in cmd for cmd in calls)
+
+    calls.clear()
+    assert units.on(Namespace(), {}, registry_path=user_reg) == 0
+    assert units.off(Namespace(), {}, registry_path=user_reg) == 0
+    assert calls == [
+        ("systemctl", "--user", "enable", "--now", *units.TIMERS),
+        ("systemctl", "--user", "disable", "--now", *units.TIMERS),
+    ]
+
+    calls.clear()
+    data = units.status(Namespace(json=True), {}, registry_path=user_reg)
+    assert calls == [
+        ("systemctl", "--user", "show", "--property=Id,LoadState,UnitFileState,ActiveState,NeedDaemonReload", *units.UNITS)
+    ]
+    assert all(row["installed"] and row["matches"] for row in data["units"].values())
+
+    # Missing timer row refuses install and on before any write, reload, or enable.
+    calls.clear()
+    missing_dir = tmp_path / "missing-out"
+    missing_reg = _write_mem_registry(tmp_path / "missing.toml", omit=("oc-mem-claims.timer",))
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        units.install(Namespace(), {}, unit_dir=missing_dir, registry_path=missing_reg)
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        units.on(Namespace(), {}, unit_dir=missing_dir, registry_path=missing_reg)
+    assert not missing_dir.exists() and calls == []
+
+    # Target-dir mismatch (systemd/user against system registry) refuses before daemon-reload/enable.
+    sys_reg = _write_mem_registry(tmp_path / "sys.toml", manager="system")
+    bad_user_dir = tmp_path / "systemd" / "user"
+    bad_user_dir.mkdir(parents=True)
+    (bad_user_dir / units.TIMERS[0]).write_text("[Timer]\nOnCalendar=daily\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        units.on(Namespace(), {}, unit_dir=bad_user_dir, registry_path=sys_reg)
+    assert calls == []
