@@ -83,7 +83,7 @@ bash scripts/oc.sh permission_preflight --probe-session ses_RETURNED --since-ms 
 ```
 
 The same payload belongs in the route-specific native/seat dispatch, under that route's doctrine.
-Do not create a second conductor/program or test by self-resuming an existing held program.
+Do not create a second conductor/program or interfere with an existing held program.
 Nightly only test the routes the job will use; the larger matrix below is rollout work.
 
 ## Initial rollout certification (owner/Manager-coordinated, not nightly overhead)
@@ -95,9 +95,8 @@ Nightly only test the routes the job will use; the larger matrix below is rollou
 | Program worker / fresh lead seat | `oc_seat.sh dispatch` (never `subagent`) / home | Top-level, no ParentID: agent + model/level + `fresh` metadata; execute payload |
 | Fresh quick worker / quick helper | `oc_seat.sh quick`, helper with real `--parent-seat` / quick-worker | Both fresh top-level routes, connected MCPs before tool turn; execute payload |
 | Lead / ordinary helper seat | Normal manifested `seat create` + `seat fork` / home | Inspect parked base and fork policy; execute new, not inherited, records |
-| Manager-fork quick worker / forklift | One background `seat quick --fork-self [--forklift] --title 'short words'` / inherited Manager Location (`--fork-from` remains the socket route) | Inspect native source/fork policy, current-turn call boundary and completion doorbell; no assumption of quick-worker folder or Yolo inheritance |
+| Manager-fork quick worker / forklift | One background `seat quick --fork-self [--forklift] --title 'short words'` / inherited Manager Location (`--fork-from` remains the socket route) | Inspect native source/fork policy, current-turn call boundary and Mail ring wake; no assumption of quick-worker folder or Yolo inheritance |
 | Seat continuation | Normal `seat resume` on scratch seat / retained Location | Observe a newly executed payload after continuation cutoff |
-| Self-resumed conductor | Normal `oc_self_resume.sh` only in authorized scratch program / home | New conductor session, not fork; execute payload; preserve real HALTs |
 
 Record each as EXECUTED / STATIC ONLY / DEFERRED, with session id, Location, timestamps and receipt.
 Close CodeNomad browser/TUI approval clients for owner-controlled acceptance; no UI approval is
@@ -122,8 +121,8 @@ bash -lc 'bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts
 ```
 
 Wait for READY, inspect live per-Location config/agent/MCP/queues with this preflight, then run the
-fresh payload and coordinated matrix. `--check` is an isolated candidate load, not rollout
-certification; it can regenerate the repo's generated Manager quick agent before probing.
+fresh payload and coordinated matrix. `--check` is an isolated candidate load (`prompt_composer.check_all_profiles()`
+plus throwaway server probe), not rollout certification.
 Preserve any extra installed plugins: installation is copy-only. Record prepared commit and live
 version; compare the live installed policy before calling it active. Failed/previously refused
 commands are not automatically rerun by restart. Held programs remain held until their own owner

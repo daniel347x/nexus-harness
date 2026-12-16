@@ -6,10 +6,12 @@ restarted by OpenCode itself): 127.0.0.1:4096, Basic auth with user `opencode` a
 `opencode service status | start | stop | restart | get | set` manage it.
 
 The command paths below are separate: **`--activate` installs without replacing OpenCode**;
-**`--warm` replaces OpenCode while worker turns run**; the default restart requires a quiet
-OpenCode service and also restarts its proxy. Warm commands apply once the updated scripts are
-installed; they do not require a preliminary cold OpenCode restart. `restart_oc_server.sh --help` prints every
-flag; it takes at most one, and an unknown or second one is refused before anything runs.
+**`--warm` replaces OpenCode while worker turns run**; **`--after-stop --key KEY` queues a
+stop-gated warm restart** for `oc-opencode-restart.service`; and the default restart also reloads
+the payload proxy (`systemctl reload oc-payload-proxy.service`). Warm commands apply once the updated
+scripts are installed; they do not require a preliminary cold OpenCode restart.
+`restart_oc_server.sh --help` prints every flag; it takes at most one mode, and an unknown or second
+mode is refused (exit 2) before anything runs.
 
 ## Activate changes without a restart
 
@@ -20,9 +22,11 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 ```
 
 Edit the repository copies, commit and push, then run `--activate`. It runs the same throwaway-server check as a
-restart **before installing anything**, then uses the same installer for `opencode.json`, `~/AGENTS.md`, plugins
-and agents. A failed probe stops with its diagnostic: nothing is installed or reloaded. The previous config is
-kept as `opencode.json.bak-prev-sync`; the installer reports which files changed.
+restart **before installing anything**, then uses the same installer for `config/opencode.json`, `prompt_composer`
+outputs (`~/AGENTS.md` and `~/.local/share/opencode-companion/quick-worker/AGENTS.md`), `plugins/*.ts`, and rendered
+OpenCode agents from `config/agents.toml` + `agents/prompts/`. A failed probe stops with its diagnostic: nothing is
+installed or reloaded. The previous config is kept as `opencode.json.bak-prev-sync`; the installer reports which files
+changed and verifies the active companion plugin RPC bundle.
 
 OpenCode 2 watches plugins and agent files: copying them activates them automatically, with no reload. Agent
 updates reach a running session at its next turn. `~/AGENTS.md` reaches new sessions; existing sessions retain
@@ -72,7 +76,7 @@ shell, settles a foreground call of an interrupted turn as moved to the backgrou
 notice as usual, an idle owner's included. **Without it** (an older binary, no route, a refused, timed-out or expired
 handoff: the capability is checked, never the version) shells in flight are cancelled (`Command cancelled`), as
 before: a long test run may need to be redone, and an **idle** session whose background shell was cancelled is not
-resumed by OpenCode; the strand sweep wakes it ([below](#background-shells-across-reloads-and-restarts)). One line
+resumed by OpenCode ([below](#background-shells-across-reloads-and-restarts)). One line
 says which path ran (`Warm path: PTY handoff.` or `Warm path: no PTY handoff (‹why›)`), and after the start one more
 whether the new server lists every handed background shell job (no job list shows a foreground call, though it is
 handed over too). The route is experimental upstream and may change without notice:
@@ -98,23 +102,32 @@ stop and before ticket publication and start; neither `--check` nor `--activate`
 The measured copy and handoff margin are recorded at [ap:XH67GS]. A maintenance error is reported but
 does not leave the service down. No extra deadline, confirmation or progress registry is added.
 
-The only session refusal is a **running OpenCode Manager conversation**, named with its session ID and how to go
-on: end that Manager turn and rerun. `manager` and `manager-gpt` are the Manager agents; `manager-quick` is a worker
-subagent, not a Manager conversation. Idle Managers, workers and Claude Code Managers do not hold the restart.
-From inside an OpenCode Manager, queue `oc.sh restart --warm` as the last action and end the turn. The detached
-worker waits, within `--timeout`, until no OpenCode Manager turn is running (that one included; an unreadable service
-keeps it waiting), then invokes the warm script once; it never waits for workers. A Manager turn still running at the
-timeout ends it with a TIMED OUT popup that names it; a restart that meets another restart's lock says NOT RUN.
-
-`bash scripts/oc_upgrade.sh [VERSION]` (and `--rollback`) uses this warm route automatically. Its pre-upgrade check
-refuses only running OpenCode Managers; `--check` also verifies the native boot-resume path, ten-attempt limit and
-restart notice in the candidate source. No binary upgrade or restart is done by `--check`.
-
-**The proxy is left running by OpenCode `--warm`.** Binary changes do not need a proxy change. To activate
-**proxy code alone** with OpenCode sessions running, after this revision is installed:
+**Stop-gated in-turn OpenCode restart (`oc-opencode-restart.{service,timer}`):** from inside a primary seat
+(`role:primary`), queue a stop-gated restart request with a stable key instead of restarting in-turn:
 
 ```bash
-bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/proxy/oc_payload_proxy.sh restart
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh --after-stop --key KEY
+```
+
+The request is recorded idempotently in `engine.sqlite3` (`engine.operations.store`, primary-only) and waits for the
+requester's X5 stop. The serial system unit `oc-opencode-restart.service` (driven every minute by
+`oc-opencode-restart.timer`, installed via `restart_oc_server.sh --install-restart-unit`) executes
+`restart_oc_server.sh --drain-ready`: it marks any prior still-`started` run `'not known'`, cancels closed or I-9
+preflight-gone waiting requesters without guessing on `'not known'`, atomically claims the visible ready cohort in one
+short SQLite transaction, invokes `--warm` strictly outside SQLite, and records the terminal outcome (`completed`,
+`refused`, or `'not known'`). Companion flags on `restart_oc_server.sh`: `--request-status [ID]` (read-only through
+`Room`), `--cancel-request ID --reason TEXT` (requester or primary), and `--recover-run RUN_ID` (primary-only; checks
+kernel `boot_id` and `systemctl show` before marking an ended `started` run `'not known'`).
+
+`bash scripts/oc_upgrade.sh [VERSION]` (and `--rollback`) uses `--warm` automatically (`restart_oc_server.sh --warm`).
+`--check` verifies the candidate source contracts and OpenAPI shapes without upgrading or restarting.
+
+**The proxy is left running by OpenCode `--warm`.** Binary changes do not need a proxy change. To activate
+**proxy code alone** with OpenCode sessions running (warm FD handoff via `systemctl reload oc-payload-proxy.service`;
+`restart` delegates to a cold `systemctl restart oc-payload-proxy.service`):
+
+```bash
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/proxy/oc_payload_proxy.sh reload
 ```
 
 This independent restart has no fleet-idle/quiet check and does not replace OpenCode or its sessions. The successor
@@ -247,32 +260,22 @@ there is no automatic rollback or work replay.
 ## Background shells across reloads and restarts
 
 OpenCode delivers a background shell's completion notice from inside its own process, so whatever ends that process
-without a handoff (or, on 2.2.x, a folder's services) ends the shell **and** the notice. A Conductor idle on
-`oc_seat wait`, an `oc.sh timer`, or a worker's background test run is then never woken (11-07 03:37 warm; 11-08
-18:45, 19:55, 20:22 config reloads):
+without a handoff (or, on 2.2.x, a folder's services) ends the shell **and** the notice — for example, a worker's
+background test run or long shell command (11-07 03:37 warm; 11-08 18:45, 19:55, 20:22 config reloads):
 
 - **Config reload, on 2.2.x** (`--activate` with a changed `opencode.json`, or any other rebuild of a folder's
   services): the shell is killed with the fiber that would notify; the job settles `cancelled` in OpenCode's live job
   list (`GET /api/experimental/job`) while its durable row still reads `running`, and the owner hears nothing. On
   2.3+ a reload keeps the shell and its notice.
 - **Process restart** (a crash, a reboot, or any restart when no PTY handoff ran: the guarded restart,
-  `oc.sh restart`, `--warm`, `oc_upgrade.sh`): at boot OpenCode admits `Command cancelled because the server restarted` with
+  `oc-opencode-restart.service`, `--warm`, `oc_upgrade.sh`): at boot OpenCode admits `Command cancelled because the server restarted` with
   `resume: false` (`session/execution/restart.ts`: "Restart notices must not revive idle owners"). It waits in the
   session's inbox (`session_inbox`) for a run that never comes; only sessions that were mid-turn are resumed. A
-  restart that hands off keeps the shells, so their own notices arrive and the sweep finds nothing.
+  restart that hands off keeps the shells, so their own notices arrive normally.
 
-**The strand sweep** (`scripts/oc_strands.py`, `oc.sh strands`) finds both from those two records, whatever caused
-them, and sends each owner one labelled notice (`🔁 RESTART NOTICE from the harness's strand sweep … not Dan`)
-naming the shells and asking it to re-check its workers and re-arm only what it still needs, as the lost notice
-would have woken it. A reload loss reaches a busy owner too, at its next step; a held restart notice needs a wake
-only when its owner is idle. A ledger (`~/.local/state/opencode-companion/strands/ledger.json`) keyed by the job id,
-which both records share, notifies each loss once, also when OpenCode re-announces a reload loss at its next boot;
-each notice's native `msg_` id is recorded before the send, so a lost reply is resent with the same id and admitted
-once. Unreadable records mean no action. `restart_oc_server.sh` runs the sweep after a config reload and after
-every restart (about 12 s); a systemd user timer (`oc.sh strands --install`, every 2 minutes, `--status`) covers a
-crash and a folder released late. The first sweep with no ledger records older losses as found; `--install`
-records all of them. A normal sweep prints nothing. Not covered: native subagent notices need no cover (their
-observer is global: a reload keeps it, a restart resumes the child and wakes the parent), and image jobs.
+Wakes between seats use first-class Mail rings (`oc.sh ring`) rather than background shell wait loops, and OpenCode
+2.3+ preserves running shells across reloads and PTY-handoff restarts. If a restart runs without a PTY handoff,
+inspect cancelled background commands and re-run only what is still needed.
 
 ## Guarded restart
 
@@ -293,32 +296,35 @@ The script:
    then continues. OpenCode itself does not reject a bad config: it drops the bad value (or the whole file, if the
    JSON is malformed) and logs a warning, so this check is where a mistake shows before it costs a session. An unknown
    top-level key is ignored silently and no check can see it.
-3. Refuses if any session is running (`/api/session/active`).
-4. Installs `config/opencode.json` (the previous copy kept as `opencode.json.bak-prev-sync`), `plugins/*.ts` and
-   `agents/agent/*.md` (into `~/.config/opencode/agents/`), and the worker instructions `agents/AGENTS.md` into the
-   **home folder**, `~/AGENTS.md`, removing any global `~/.config/opencode/AGENTS.md`. Copy-only otherwise: never
-   deletes a file. Why home: OpenCode reads `~/AGENTS.md` as a project instruction file for every session located in
-   home (every conductor, seat, helper and worker), and never for a session outside it, such as the Manager's in
-   `manager-sessions` on `/mnt/e`, whose prompt is the `manager` agent's body (`agents/agent/manager.md`).
-5. Restarts the payload proxy when a provider routes through it (first: its drain has no deadline, a handoff
-   ticket only 120 s).
-6. Asks the old service for a **PTY handoff**, as `--warm` does. With a ticket: SIGTERM to the old service and a wait
-   for its exit, then the service settings (port 4096, hostname 127.0.0.1, `UV_PROJECT_ENVIRONMENT=.venv-wsl`), the
-   ticket published, and `opencode service start`: every shell idle sessions still run (a Conductor's `oc_seat wait`,
-   a background test run) passes to the new server and keeps running, and its completion notice arrives as usual.
-   Without one (an older binary, no route, a refusal: the capability is checked, never the version), today's path:
-   the settings, then `opencode service restart`, which ends those shells. One line says which ran
-   (`Restart path: PTY handoff.` or `Restart path: no PTY handoff (‹why›)`); `oc.sh restart`'s pop-up shows it.
-7. Waits for a new server process and a connected Workflowy MCP; after a handoff, one line says whether the new
-   server lists every handed background shell job.
-8. Runs the strand sweep once: idle sessions are not "running", so step 3 does not wait for a Conductor idle on an
-   `oc_seat wait`; a restart without the handoff cancels that wait, and the sweep wakes the Conductor
-   ([below](#background-shells-across-reloads-and-restarts)).
+3. Acquires the non-blocking restart lock (`/tmp/opencode-restart-<uid>.lock`) so concurrent restarts fail fast;
+   schedule a quiet restart at an operator-chosen idle boundary or use `--after-stop --key KEY` when queuing from a
+   running primary seat.
+4. Installs `config/opencode.json` (the previous copy kept as `opencode.json.bak-prev-sync`), `plugins/*.ts`
+   (copy-only), OpenCode agent files rendered in memory by `agent_catalog` from `config/agents.toml` +
+   `agents/prompts/` into `~/.config/opencode/agents/` (Claude Code and Antigravity agents are never installed;
+   obsolete companion-managed files are removed by their inline header while foreign agent files are preserved), and
+   strict `prompt_composer` outputs (`opencode_worker_doctrine` → `~/AGENTS.md` and `opencode_quick_doctrine` →
+   `~/.local/share/opencode-companion/quick-worker/AGENTS.md`), removing any global `~/.config/opencode/AGENTS.md`.
+   Why home: OpenCode reads `~/AGENTS.md` as a project instruction file for every session located in home (every
+   conductor, seat, helper and worker), and never for a session outside it, such as the Manager's in
+   `manager-sessions` on `/mnt/e`, whose prompt is composed from `agents/prompts/manager.md`.
+5. Reloads the payload proxy via `systemctl reload oc-payload-proxy.service` when a provider routes through it (first:
+   its drain has no deadline, a handoff ticket only 120 s).
+6. Asks the old service for a **PTY handoff**, as `--warm` does. With a ticket: pidfd+I-9 verified SIGTERM to the old
+   service and a wait for its exit, then the service settings (port 4096, hostname 127.0.0.1,
+   `UV_PROJECT_ENVIRONMENT=.venv-wsl`), optional offline store maintenance (`--compact-store` / disabled snapshot
+   removal), the ticket published, and `opencode service start`: every running shell (for example, a background test
+   run) passes to the new server and keeps running, and its completion notice arrives as usual. Without a ticket (an
+   older binary, no route, a refusal: the capability is checked, never the version): the settings, then
+   `opencode service restart`, which ends those shells. One line says which ran
+   (`Restart path: PTY handoff.` or `Restart path: no PTY handoff (‹why›)`).
+7. Confirms the new server PID via one `GET /api/info`, verifies the loaded companion plugin RPC bundle, checks
+   `/api/mcp` for a connected Workflowy MCP, and after a handoff reports whether the new server lists every handed
+   background shell job.
 
-`--check` runs the isolated candidate check without installing or restarting the live service. The same foreign-plugin
-move-aside applies, so a check is not blocked by a plugin that is not ours.
-Before probing, the script can regenerate the repository's `agents/agent/manager-quick.md` from
-`quick-worker/AGENTS.md`; inspect/commit any generated change, never edit the installed copy.
+`--check` runs the isolated candidate check (`prompt_composer.check_all_profiles()` plus throwaway server load) without
+installing or restarting the live service. The same foreign-plugin move-aside applies, so a check is not blocked by a
+plugin that is not ours.
 Candidate acceptance is not no-click execution certification: see
 [unattended execution readiness](unattended-execution.md) for fresh tool receipts and route checks.
 
@@ -332,14 +338,16 @@ OpenCode; a changed tool catalog needs the affected client connection/catalog re
 
 `opencode service start | restart` starts the new server with the environment the start builds for it, under the
 service's registered env (`opencode service get`; it wins), and every OpenCode shell, terminal and MCP child inherits
-the server's. Every restart (`--warm`, the guarded one, `oc.sh restart`) runs its service commands on
+the server's. Every restart (`--warm`, the guarded one, and `oc-opencode-restart.service`) runs its service commands on
 `service_env.service_environment("opencode")`: the systemd user manager's environment, less every name a runtime's
 namespace claims, the names `config/native_surface.toml` declares for `opencode`, and a built `PATH`. Nothing is
 copied from the calling shell, so no name of a calling session reaches the server, its shells or its MCP children,
 whatever a future version calls it. One names-only line records the build (counts and whether the manager had to be
-read from the starter). `start_after_reboot.sh` starts the service and the proxy through the same builder. The
-upgrade smoke probe can also start a missing service, so it runs `service_env.py --service opencode` too. Nothing
-needs stripping by hand.
+read from the starter). `start_after_reboot.sh` starts `oc-engine.service`, `oc-manager-app.service`,
+`oc-payload-proxy.service`, runs `opencode service start` through `memory_cap_host.py` and
+`service_env.py --service opencode`, starts the Claude host, requests the Windows Workflowy daemon, and starts
+`oc-standing-recover.service`. The upgrade smoke probe can also start a missing service, so it runs
+`service_env.py --service opencode` too. Nothing needs stripping by hand.
 
 ## Claude host: a different warm boundary
 
@@ -359,7 +367,7 @@ role and MCP launch-snapshot changes also need a new native process; warm adopti
 The default **guarded Claude restart** remains for Move everything now and rollback
 to code without the channel reader. Neither OpenCode activation nor its warm restart replaces that host.
 
-Tests (WSL): `python3 -m pytest scripts/test_opencode_server.py -q`.
+Tests (WSL): `bash scripts/run_tests.sh scripts/test_opencode_server.py`.
 
 Scratch activation checks can set `HOME` to an isolated home (including its own `.config/opencode` and a
 `.opencode/bin/opencode` symlink to the binary), `OPENCODE_BASE` and `OPENCODE_PASSWORD` to their scratch server,
