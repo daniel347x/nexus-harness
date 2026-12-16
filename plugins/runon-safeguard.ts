@@ -12,10 +12,13 @@
  *      `oc-payload-proxy`'s OpenAI route (`config/transport_routes.json`) carrying the hooked
  *      `event.sessionID`, bounded by `AbortSignal.any([fiberAbortController.signal, AbortSignal.timeout(REPAIR_BOUND_MS)])`
  *      (transport bound meaning only "this repair failed") and gated by detector `--full` validation.
- *   4. Runs `oc.sh runon_alert --parent [ap:ELHX6D]` through `runScopedJSON` in `execute.before` once
- *      repair returns (never detached, zero capture-once claim / Window A stands; `short_joins_only`
- *      recorded silently; O21 attested notice sender & `close_requested_at IS NULL` fence are Unit 4's
- *      seam — until O21 lands, notice refuses `not_attested` visibly while detection/repair/capture run).
+ *   4. Runs `oc.sh runon_alert --parent [ap:ELHX6D] [--key <call_id>]` through `runScopedJSON`
+ *      in `execute.before` once repair returns, passing top-level `repair_status` from actual
+ *      repair outcomes and forwarding `event.sessionID` via a clean single-identity
+ *      `OPENCODE_SESSION_ID` child env (locked O21 route, Desk D-899 rev 1 / packet-so-r22;
+ *      never detached, zero capture-once claim / Window A stands; `short_joins_only` recorded
+ *      silently; `oc_runon_alert` attests the writer via existing I-3 and checks subject
+ *      `Room.session(...).close_requested_at IS NULL` before capture and before Mail).
  *
  * No global caches, no cross-hook carrier, no after-hook, no ambient overrides, no silent catches.
  */
@@ -38,6 +41,36 @@ export const REPAIR_BOUND_MS = 900_000
 type Field = { path: string; text: string; set: (text: string) => void }
 type Selection = { fields: Field[]; context: any; apply: (texts: string[]) => any }
 type Findings = { triggered: boolean; glue?: boolean; excerpt: string; candidates?: any[] }
+export type RepairStatus = "repaired" | "refused" | "failed" | "none"
+export type FieldRepairClass = "repaired" | "unchanged" | "refused" | "failed" | "none"
+export type AlertContext = {
+  key?: string
+  sessionID?: unknown
+  baseEnv?: NodeJS.ProcessEnv
+  ocSh?: string
+}
+
+/**
+ * Derive the closed top-level `repair_status` (`repaired` | `refused` | `failed` | `none`)
+ * strictly from the repair operation's actual per-field outcomes (per-field `hits[].repair` stays
+ * preserved alongside it). On mixed fields, worst-case severity dominates so a partial failure or
+ * validator refusal never claims `repaired`:
+ *   1. cleanup disabled (or no fields attempted) -> `"none"`
+ *   2. any transport/provider/bound/validator execution error (`"failed"`) -> `"failed"`
+ *   3. else any space-only validator rejection (`"refused"`) -> `"refused"`
+ *   4. else any validly space-repaired change (`"repaired"`) -> `"repaired"`
+ *   5. else (all fields validly `"unchanged"`) -> `"none"`
+ */
+export function aggregateRepairStatus(
+  cleanupEnabled: boolean,
+  classes: readonly FieldRepairClass[],
+): RepairStatus {
+  if (!cleanupEnabled || classes.length === 0) return "none"
+  if (classes.includes("failed")) return "failed"
+  if (classes.includes("refused")) return "refused"
+  if (classes.includes("repaired")) return "repaired"
+  return "none"
+}
 
 const object = (value: any) => value !== null && typeof value === "object" && !Array.isArray(value)
 
@@ -384,7 +417,12 @@ export async function cleanupText(
   return Effect.runPromise(cleanupTextEffect(ctx, prompt, sessionID, signal, send), { signal })
 }
 
-function invokeScopedJSON(command: string, args: readonly string[], stdinPayload: unknown): Effect.Effect<any, Error> {
+function invokeScopedJSON(
+  command: string,
+  args: readonly string[],
+  stdinPayload: unknown,
+  env?: NodeJS.ProcessEnv,
+): Effect.Effect<any, Error> {
   return Effect.gen(function* () {
     // Lazy import avoids ESM circular TDZ when unit tests import runon-safeguard.ts directly
     // while plugins/index.ts statically imports RunOnSafeguardPlugin at module top level.
@@ -392,7 +430,7 @@ function invokeScopedJSON(command: string, args: readonly string[], stdinPayload
       try: () => import("./index.ts"),
       catch: asError,
     })
-    return yield* runScopedJSON(command, args, stdinPayload)
+    return yield* runScopedJSON(command, args, stdinPayload, env)
   })
 }
 
@@ -404,12 +442,23 @@ function bridge(request: any): Effect.Effect<any, Error> {
   )
 }
 
-function alert(payload: any): Effect.Effect<any, Error> {
-  return invokeScopedJSON(
-    "bash",
-    [stableEntry("scripts/oc.sh"), "runon_alert", "--parent", ALERT_PARENT],
-    payload,
-  )
+export function alertArgs(key?: string, ocSh?: string): string[] {
+  const args = [ocSh ?? stableEntry("scripts/oc.sh"), "runon_alert", "--parent", ALERT_PARENT]
+  if (typeof key === "string" && key.trim()) {
+    args.push("--key", key.trim())
+  }
+  return args
+}
+
+function alert(payload: any, context: AlertContext = {}): Effect.Effect<any, Error> {
+  return Effect.gen(function* () {
+    const { opencodeSessionEnv, runScopedJSON } = yield* Effect.tryPromise({
+      try: () => import("./index.ts"),
+      catch: asError,
+    })
+    const childEnv = opencodeSessionEnv(context.sessionID, context.baseEnv)
+    return yield* runScopedJSON("bash", alertArgs(context.key, context.ocSh), payload, childEnv)
+  })
 }
 
 function readMessageModel(
@@ -446,14 +495,14 @@ function readMessageModel(
 //   id=opc-runon@setupSafeguard,
 //   slice_labels=opc-basic,opc-opencode-sessions,
 //   kind=ast,
-//   comment=Effect-native execute.before Workflowy safeguard: detects via runScopedJSON over runon_detector.py with tracked config/runon-vocabulary.json (zero local subprocess deadlines), reads model once from ctx.session.context by event.messageID else not known, runs parallel GPT-6.1 Sol repairs through oc-payload-proxy carrying event.sessionID with AbortSignal.any([fiberAbortController.signal, AbortSignal.timeout(REPAIR_BOUND_MS)]) and --full validation, and awaits oc.sh runon_alert via runScopedJSON in the same hook (O21 notice sender & Unit 4 close_requested_at fence seam; zero caches or detached alerts).,
+//   comment=Effect-native execute.before Workflowy safeguard: detects via runScopedJSON over runon_detector.py with tracked config/runon-vocabulary.json (zero local subprocess deadlines), reads model once from ctx.session.context by event.messageID else not known, runs parallel GPT-6.1 Sol repairs through oc-payload-proxy carrying event.sessionID with AbortSignal.any([fiberAbortController.signal, AbortSignal.timeout(REPAIR_BOUND_MS)]) and --full validation, emits explicit aggregate repair_status alongside per-field hits[].repair, and awaits oc.sh runon_alert --parent [ap:ELHX6D] --key <call_id> via runScopedJSON with a clean single-identity OPENCODE_SESSION_ID child env (locked O21 route, Desk D-899 rev 1; zero caches or detached alerts).,
 // ]
 export function setupSafeguard(ctx: any, options: any = {}): Effect.Effect<void, any, any> {
   const tap = options.tap ?? TAP_ENABLED
   const cleanup = options.cleanup ?? CLEANUP_ENABLED
   const repairBoundMs: number = options.repairBoundMs ?? REPAIR_BOUND_MS
   const detect: (request: any) => Effect.Effect<any, Error> = options.bridge ?? bridge
-  const notify: (payload: any) => Effect.Effect<any, Error> = options.alert ?? alert
+  const notify: (payload: any, context?: AlertContext) => Effect.Effect<any, Error> = options.alert ?? alert
   const warn: (message: string) => void = options.warn ?? ((message: string) => console.warn(message))
   const loadText = options.readText ?? readText
 
@@ -495,6 +544,7 @@ export function setupSafeguard(ctx: any, options: any = {}): Effect.Effect<void,
           const model = yield* readMessageModel(ctx, event.sessionID, event.messageID, warn)
 
           const repairOutcomes = new Map<number, string>()
+          const repairClasses = new Map<number, FieldRepairClass>()
           if (cleanup) {
             let generate:
               | ((prompt: string, signal: AbortSignal, sessionID: string) => Promise<{ text: string; usage?: any }>)
@@ -510,6 +560,7 @@ export function setupSafeguard(ctx: any, options: any = {}): Effect.Effect<void,
               if ("__error" in transport) {
                 for (const index of hitIndices) {
                   repairOutcomes.set(index, `failed (${transport.__error})`)
+                  repairClasses.set(index, "failed")
                 }
               } else {
                 const sendFn = options.send ?? fetch
@@ -571,6 +622,7 @@ export function setupSafeguard(ctx: any, options: any = {}): Effect.Effect<void,
                   usable.push({ index: outcome.index, text: outcome.text })
                 } else {
                   repairOutcomes.set(outcome.index, `failed (${outcome.error})`)
+                  repairClasses.set(outcome.index, "failed")
                 }
               }
 
@@ -585,12 +637,14 @@ export function setupSafeguard(ctx: any, options: any = {}): Effect.Effect<void,
                 if ("__error" in validation) {
                   for (const { index } of usable) {
                     repairOutcomes.set(index, `failed (${validation.__error})`)
+                    repairClasses.set(index, "failed")
                   }
                 } else if (!Array.isArray(validation.results) || validation.results.length !== usable.length) {
                   const detail = "invalid detector --full response"
                   warn(`Run-on repair validation failed: ${detail}`)
                   for (const { index } of usable) {
                     repairOutcomes.set(index, `failed (${detail})`)
+                    repairClasses.set(index, "failed")
                   }
                 } else {
                   const chosen = [...texts]
@@ -598,11 +652,14 @@ export function setupSafeguard(ctx: any, options: any = {}): Effect.Effect<void,
                     const result = validation.results[k]
                     if (result?.valid === true && typeof result.text === "string") {
                       chosen[index] = result.text
-                      repairOutcomes.set(index, result.text !== texts[index] ? "repaired" : "unchanged")
+                      const fieldResult = result.text !== texts[index] ? "repaired" : "unchanged"
+                      repairOutcomes.set(index, fieldResult)
+                      repairClasses.set(index, fieldResult)
                     } else {
                       const detail = "validation rejected non-space change"
                       warn(`Run-on repair rejected for ${selection.fields[index].path}: ${detail}`)
                       repairOutcomes.set(index, `failed (${detail})`)
+                      repairClasses.set(index, "refused")
                     }
                   })
                   if (chosen.some((text, i) => text !== texts[i])) {
@@ -614,31 +671,52 @@ export function setupSafeguard(ctx: any, options: any = {}): Effect.Effect<void,
           } else {
             for (const index of hitIndices) {
               repairOutcomes.set(index, "disabled")
+              repairClasses.set(index, "none")
             }
           }
 
           if (tap) {
             const label = selection.fields.some((field) => /^TEST\b/.test(field.text.trimStart())) ? "TEST" : "DETECTION"
+            const repairStatus = aggregateRepairStatus(
+              cleanup,
+              hitIndices.map((index: number) => repairClasses.get(index) ?? "failed"),
+            )
             const hits = hitIndices.map((index: number) => ({
               ...detected.results[index],
               field: selection.fields[index].path,
               repair: repairOutcomes.get(index) ?? "not known",
             }))
-            // Notice sender is Unit 4's O21 seam (never event.sessionID, which is only the subject).
-            // Notice key shape: `runon:<sender>:<call id>` once O21 attests the sender; until then
-            // detection, repair and capture run and unattested notice failures log visibly here.
+            const callId =
+              typeof event.id === "string" && event.id.trim()
+                ? event.id.trim()
+                : typeof event.callID === "string" && event.callID.trim()
+                  ? event.callID.trim()
+                  : undefined
+            // Locked O21 route (Desk D-899 rev 1, packet-so-r22): pass event.sessionID in a clean
+            // single-identity OPENCODE_SESSION_ID child env via runScopedJSON and forward native
+            // call_id as --key so oc_runon_alert namespaces `runon:<sender>:<call id>` through
+            // existing I-3 (`_resolve_writer`) and checks subject `close_requested_at IS NULL`.
             yield* catchFailure(
-              notify({
-                label,
-                session: event.sessionID,
-                model,
-                agent: event.agent,
-                message: event.messageID,
-                call: event.id,
-                short_joins_only: shortJoinsOnly(hits),
-                ...selection.context,
-                hits,
-              }),
+              notify(
+                {
+                  label,
+                  repair_status: repairStatus,
+                  session: event.sessionID,
+                  model,
+                  agent: event.agent,
+                  message: event.messageID,
+                  call: callId ?? event.id,
+                  short_joins_only: shortJoinsOnly(hits),
+                  ...selection.context,
+                  hits,
+                },
+                {
+                  key: callId,
+                  sessionID: event.sessionID,
+                  baseEnv: options.baseEnv,
+                  ocSh: options.ocSh,
+                },
+              ),
               (error) => {
                 warn(`Run-on tap alert failed; original write proceeds: ${error.message}`)
               },

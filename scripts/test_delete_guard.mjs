@@ -2,6 +2,7 @@
 // Runs strictly in tmpdir with zero live server, model launch, or destructive command.
 import assert from "node:assert/strict"
 import test, { after } from "node:test"
+import { execFileSync } from "node:child_process"
 import { copyFileSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { registerHooks } from "node:module"
 import { tmpdir } from "node:os"
@@ -413,5 +414,187 @@ test("failed bridge fails closed, session error delegates to bridge unknown_cove
     assert.ok(warns.some((w) => w.includes("would_refuse")))
   } finally {
     console.warn = origWarn
+  }
+})
+
+test("O21 hook env forwarding strips CC/AGY/stale identity vars and sets OPENCODE_SESSION_ID + call_id cleanly", async () => {
+  const seen = []
+  const f = makeCtx()
+  const poisonedBaseEnv = {
+    ...process.env,
+    CC_CONTEXT_EXECUTION_ID: "cc-poison",
+    CC_CONTEXT_GENERATION: "7",
+    CC_CONTEXT_BINDING: "cc-secret",
+    AGY_CONTEXT_EXECUTION_ID: "agy-poison",
+    AGY_CONTEXT_GENERATION: "3",
+    AGY_CONTEXT_BINDING: "agy-secret",
+    OPENCODE_SESSION_ID: "ses_stale",
+  }
+  await runEff(
+    Plugin.effect(f.ctx, {
+      baseEnv: poisonedBaseEnv,
+      bridge: (request, env) => {
+        seen.push({ request, env })
+        return Effect.succeed({ deny: false, mode: "enforce", message: null, outcome: "pass" })
+      },
+    }),
+  )
+
+  // Normal event.id + event.sessionID
+  await runBefore(f.hooks, "rm -rf /tmp/ok", { sessionID: "ses_child", id: "call_o21_1" })
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].request.call_id, "call_o21_1")
+  assert.equal(seen[0].env.OPENCODE_SESSION_ID, "ses_child")
+  for (const forbidden of [
+    "CC_CONTEXT_EXECUTION_ID",
+    "CC_CONTEXT_GENERATION",
+    "CC_CONTEXT_BINDING",
+    "AGY_CONTEXT_EXECUTION_ID",
+    "AGY_CONTEXT_GENERATION",
+    "AGY_CONTEXT_BINDING",
+  ]) {
+    assert.equal(seen[0].env[forbidden], undefined, `${forbidden} must be stripped`)
+  }
+
+  // Blank event.id falls back to event.callID; missing sessionID omits OPENCODE_SESSION_ID (never leaks stale env).
+  await runEff(
+    f.hooks["execute.before"]({
+      tool: "shell",
+      id: "   ",
+      callID: "call_alt_2",
+      sessionID: "",
+      messageID: "msg_1",
+      input: { command: "rm -rf /tmp/ok" },
+    }),
+  )
+  assert.equal(seen.length, 2)
+  assert.equal(seen[1].request.call_id, "call_alt_2")
+  assert.equal(seen[1].env.OPENCODE_SESSION_ID, undefined, "blank sessionID must never inherit stale OPENCODE_SESSION_ID")
+})
+
+test("joined real OpenCode O21 delete-guard: plugins/delete-guard.ts -> runScopedJSON -> real scripts/oc_delete_guard.py commits I-3 notice", async () => {
+  const root = mkdtempSync(join(tmpdir(), "delete-guard-o21-e2e-"))
+  try {
+    const dbPath = join(root, "engine.sqlite3")
+    const decisionsDir = join(root, "decisions")
+    mkdirSync(decisionsDir, { recursive: true })
+
+    // Seed private tmp SQLite store with state + operations schemas, enforce mode, and OpenCode session ses_oc_dg.
+    execFileSync(
+      "python3",
+      [
+        "-c",
+        `
+import sys
+sys.path.insert(0, ${JSON.stringify(SCRIPTS)})
+from engine.operations import ensure as operations_ensure, set_delete_guard_mode
+from engine.state import schema as state_schema
+from engine.store import Store
+
+store = Store.open(${JSON.stringify(dbPath)}, create=True)
+try:
+    state_schema.ensure(store)
+    operations_ensure(store)
+    with store.write("state") as tx:
+        tx.execute(
+            "INSERT INTO sessions (id, engine, role, seat, holds_seat, seat_number, covered_seq, close_on_done) "
+            "VALUES ('mgr-dg-1', 'opencode', 'manager', 'role:primary', 1, 1, 0, 0)"
+        )
+        tx.execute(
+            "INSERT INTO sessions (id, engine, role, seat, holds_seat, seat_number, covered_seq, close_on_done) "
+            "VALUES ('desk-dg-1', 'opencode', 'standing', 'role:desk', 1, 1, 0, 0)"
+        )
+        tx.execute(
+            "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
+            "VALUES ('ses_oc_dg', 'opencode', 'worker', 0, 0, 0)"
+        )
+    set_delete_guard_mode(store, mode="enforce", expected_version=0, caller="mgr-dg-1", env={}, now=100.0)
+finally:
+    store.close()
+`,
+      ],
+      { encoding: "utf8" },
+    )
+
+    // Real bridge wrapper runs real scripts/oc_delete_guard.py::main(["bridge", "--db", ..., "--decisions-dir", ...])
+    // inside the exact child environment produced by plugins/index.ts::runScopedJSON + opencodeSessionEnv.
+    const bridgeWrapper = join(root, "real_bridge_wrapper.py")
+    writeFileSync(
+      bridgeWrapper,
+      [
+        "import sys",
+        `sys.path.insert(0, ${JSON.stringify(SCRIPTS)})`,
+        "import oc_delete_guard",
+        `raise SystemExit(oc_delete_guard.main(["bridge", "--db", ${JSON.stringify(dbPath)}, "--decisions-dir", ${JSON.stringify(decisionsDir)}]))`,
+      ].join("\n") + "\n",
+      "utf8",
+    )
+
+    const queryNotices = () =>
+      JSON.parse(
+        execFileSync(
+          "python3",
+          [
+            "-c",
+            `
+import json, sys
+sys.path.insert(0, ${JSON.stringify(SCRIPTS)})
+from engine.store import Store
+store = Store.reader(${JSON.stringify(dbPath)})
+try:
+    rows = [dict(r) for r in store.read("SELECT id, kind, sender, \\"to\\", delivery, key, body FROM messages ORDER BY id ASC")]
+    print(json.dumps(rows))
+finally:
+    store.close()
+`,
+          ],
+          { encoding: "utf8" },
+        ),
+      )
+
+    const f = makeCtx({
+      ses_oc_dg: { id: "ses_oc_dg", location: { directory: "/tmp" } },
+    })
+    const poisonedBaseEnv = {
+      ...process.env,
+      CC_CONTEXT_EXECUTION_ID: "cc-poison-dg",
+      AGY_CONTEXT_EXECUTION_ID: "agy-poison-dg",
+      OPENCODE_SESSION_ID: "ses_stale_dg",
+    }
+    await runEff(
+      Plugin.effect(f.ctx, {
+        scriptPath: bridgeWrapper,
+        baseEnv: poisonedBaseEnv,
+      }),
+    )
+
+    // 1. Denied delete throws Tool.Error AND commits I-3 notice delete-guard:ses_oc_dg:call_dg_1 to role:desk.
+    const r1 = await runBefore(f.hooks, 'rm -rf "$HOME"', { sessionID: "ses_oc_dg", id: "call_dg_1" })
+    assert.equal(r1.allowed, false)
+    assert.match(r1.message, /Refused by the delete guard/)
+    let notices = queryNotices()
+    assert.equal(notices.length, 1)
+    assert.equal(notices[0].key, "delete-guard:ses_oc_dg:call_dg_1")
+    assert.equal(notices[0].sender, "ses_oc_dg")
+    assert.equal(notices[0].to, "role:desk")
+    assert.equal(notices[0].kind, "notice")
+    assert.equal(notices[0].delivery, "queue")
+
+    // 2. Retry of identical call_dg_1 still denies and deduplicates on the same key (still 1 row).
+    const r1Dup = await runBefore(f.hooks, 'rm -rf "$HOME"', { sessionID: "ses_oc_dg", id: "call_dg_1" })
+    assert.equal(r1Dup.allowed, false)
+    assert.equal(queryNotices().length, 1)
+
+    // 3. New call_dg_2 for the same command denies and commits a second distinct notice.
+    const r2 = await runBefore(f.hooks, 'rm -rf "$HOME"', { sessionID: "ses_oc_dg", id: "call_dg_2" })
+    assert.equal(r2.allowed, false)
+    notices = queryNotices()
+    assert.equal(notices.length, 2)
+    assert.deepEqual(
+      notices.map((n) => n.key),
+      ["delete-guard:ses_oc_dg:call_dg_1", "delete-guard:ses_oc_dg:call_dg_2"],
+    )
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

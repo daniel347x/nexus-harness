@@ -9,7 +9,7 @@
  * (including untouched `context-status.ts`) under the same plugin `Scope` via `fromPromise`,
  * and registers `opencode-companion.source/status` RPC only after every child plugin succeeds.
  */
-import { spawn } from "node:child_process"
+import { spawn, type SpawnOptions } from "node:child_process"
 import { Effect } from "effect"
 import { fromPromise } from "@opencode/plugin/promise/adapter"
 import AnthropicCacheRolePlugin from "./anthropic-cache-role.ts"
@@ -50,25 +50,64 @@ export const SOURCE_RPC = {
   events: {},
 } as const
 
+export const SESSION_IDENTITY_ENV_VARS = [
+  "CC_CONTEXT_EXECUTION_ID",
+  "CC_CONTEXT_GENERATION",
+  "CC_CONTEXT_BINDING",
+  "AGY_CONTEXT_EXECUTION_ID",
+  "AGY_CONTEXT_GENERATION",
+  "AGY_CONTEXT_BINDING",
+  "OPENCODE_SESSION_ID",
+] as const
+
+/**
+ * Build a clean single-identity child environment for OpenCode hook subprocesses (O21, Desk D-899 rev 1).
+ *
+ * Strips every Claude, Neon, and inherited OpenCode session-identity variable so I-3
+ * (`engine.identity.session_identity`) never sees `several_identities` or a stale ambient ID,
+ * and sets `OPENCODE_SESSION_ID` strictly from a non-empty hooked `event.sessionID`.
+ *
+ * Tolerated (Design §6.5 same-user limit, Desk D-899 rev 1): deliberate same-user forging of
+ * `OPENCODE_SESSION_ID` in a process environment stays outside the same-user trust boundary.
+ */
+export function opencodeSessionEnv(
+  sessionID: unknown,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const childEnv: NodeJS.ProcessEnv = { ...baseEnv }
+  for (const name of SESSION_IDENTITY_ENV_VARS) {
+    delete childEnv[name]
+  }
+  if (typeof sessionID === "string" && sessionID.trim()) {
+    childEnv.OPENCODE_SESSION_ID = sessionID.trim()
+  }
+  return childEnv
+}
+
 // @beacon[
 //   id=opc-plugin@runScopedJSON,
 //   slice_labels=opc-opencode-sessions,opc-proxy-plugins,opc-runtime-code,
 //   kind=ast,
-//   comment=Shared Effect-native process-group child JSON runner built on Effect.scoped and Effect.acquireRelease: spawns detached:true with zero local child.kill() deadlines, sends SIGKILL to -pgid and awaits reap inside an uninterruptible finalizer on fiber interruption or scope close, and fails visibly on non-zero exit or invalid JSON.,
+//   comment=Shared Effect-native process-group child JSON runner built on Effect.scoped and Effect.acquireRelease: spawns detached:true with optional explicit env forwarding (used with opencodeSessionEnv for locked O21 single-identity OPENCODE_SESSION_ID forwarding) and zero local child.kill() deadlines, sends SIGKILL to -pgid and awaits reap inside an uninterruptible finalizer on fiber interruption or scope close, and fails visibly on non-zero exit or invalid JSON.,
 // ]
 export function runScopedJSON(
   command: string,
   args: readonly string[],
   stdinPayload?: unknown,
+  env?: NodeJS.ProcessEnv,
 ): Effect.Effect<any, Error> {
   return Effect.scoped(
     Effect.gen(function* () {
       const handle = yield* Effect.acquireRelease(
         Effect.sync(() => {
-          const child = spawn(command, [...args], {
+          const spawnOptions: SpawnOptions = {
             detached: true,
             stdio: [stdinPayload !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
-          })
+          }
+          if (env !== undefined) {
+            spawnOptions.env = env
+          }
+          const child = spawn(command, [...args], spawnOptions)
           let stdout = ""
           let stderr = ""
           let closed = false

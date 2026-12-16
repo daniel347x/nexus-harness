@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Run-on alert publisher: validate repair_status, admit declared writers only, capture, notify, receipt.
+"""Run-on alert publisher: validate repair_status, admit declared writers, subject fence, capture, notify, receipt.
 
 Run through `oc.sh runon_alert --parent HANDLE [--key K] [--no-notify]`; JSON arrives on stdin.
-Admits ONLY declared writers per Unit 4 4g (11-s11:20,83,108):
-  1. I-3 calling session (`engine.identity.session_identity` + `state_sessions.check_caller`), or
+Admits ONLY declared writers per Unit 4 U4-P15 / O21 (Desk D-899 rev 1, packet-so-r22):
+  1. I-3 calling session (`engine.identity.session_identity` + `state_sessions.check_caller`,
+     covering both a session's own run and OpenCode `plugins/runon-safeguard.ts` forwarding the
+     hooked `event.sessionID` in a clean `OPENCODE_SESSION_ID` child env; deliberate same-user
+     forging stays on Design §6.5's same-user Tolerated line), or
   2. Kernel-attested `job:oc-upgrade-watch` (`engine.identity.attested_unit`).
 
-Zero broad exception swallows, zero receipt delivery status, zero env-based state-dir overrides,
-and zero birth-metadata arguments on Workflowy captures.
+Checks subject `Room.session(subject_session, live=False).close_requested_at IS NULL` before capture
+and again before `Mail.send` (skipping late side effects on closed sessions, never treating an
+unknown or missing subject as open). Zero broad exception swallows, zero receipt delivery status,
+zero env-based state-dir overrides, and zero birth-metadata arguments on Workflowy captures.
 """
 from __future__ import annotations
 
@@ -255,11 +260,40 @@ def notify_manager(
             owned_store.close()
 
 
+def _check_subject_open(
+    store: Store,
+    payload: Mapping[str, Any],
+) -> tuple[str, Any]:
+    """Read subject session's close_requested_at strictly through Room (never treating unknown as open).
+
+    Returns (subject_session, close_requested_at):
+      - close_requested_at is None -> subject is positively known open.
+      - close_requested_at is not None -> subject is positively known closed (fence skips late effects).
+    Raises AlertRefused on missing/blank session id, missing session row (not_found), or Room error.
+    """
+    raw_subject = payload.get("session")
+    if not isinstance(raw_subject, str) or not raw_subject.strip():
+        raise AlertRefused(
+            "subject_session_unknown",
+            "payload.session must be a non-empty session id to check close_requested_at",
+        )
+    subject_session = raw_subject.strip()
+    ans = Room.over(store).session(subject_session, live=False)
+    if not ans.get("ok") or not isinstance(ans.get("data"), Mapping):
+        code = str(ans.get("code") or "room_error")
+        message = str(ans.get("message") or "Room.session failed")
+        raise AlertRefused(
+            "subject_not_found" if code == "not_found" else code,
+            f"subject session {subject_session!r}: {message}",
+        )
+    return subject_session, ans["data"].get("close_requested_at")
+
+
 # @beacon[
 #   id=opc-runon@publish_alert,
 #   slice_labels=opc-basic,opc-mail,
 #   kind=ast,
-#   comment=Six-step run-on alert publisher: validates repair_status verbatim, admits ONLY declared writers (I-3 session or attested job:oc-upgrade-watch) before capture unless --no-notify or short joins only, pre-checks Room.message_by_key for Window B deduplication on --key, captures via WorkflowyHTTP with zero birth metadata, sends one keyed Mail.send notice to role:primary, and writes a fixed-path 7-key diagnostic receipt with zero delivery status or swallows.,
+#   comment=Locked run-on alert publisher (U4-P15 / O21 Desk D-899 rev 1): validates repair_status verbatim, admits ONLY declared writers (I-3 session including OpenCode clean OPENCODE_SESSION_ID forwarding, or attested job:oc-upgrade-watch) before capture unless --no-notify or short joins only, checks subject Room.session(..., live=False).close_requested_at IS NULL before capture and again before Mail.send (skipping late effects on closed subjects and refusing unknown/missing subjects), pre-checks Room.message_by_key for Window B deduplication on --key, captures via WorkflowyHTTP with zero birth metadata, sends one keyed Mail.send notice to role:primary, and writes a fixed-path 7-key diagnostic receipt with zero delivery status or swallows.,
 # ]
 async def publish_alert(
     payload: Mapping[str, Any],
@@ -273,7 +307,7 @@ async def publish_alert(
     capture_fn: Callable[[str, str, str], Any] = capture,
     notify_fn: Callable[..., tuple[dict[str, Any], bool]] | None = None,
 ) -> dict[str, Any]:
-    """Execute the locked 6-step run-on alert contract (11-s11:108)."""
+    """Execute the locked run-on alert contract (common-base-r22 11-s11:100, O21 Desk D-899 rev 1)."""
     if not isinstance(payload, Mapping):
         raise AlertRefused("invalid_payload", "payload must be a JSON object")
 
@@ -291,20 +325,39 @@ async def publish_alert(
     full_key: str | None = None
 
     try:
-        if needs_notice or (key is not None and store is not None):
-            if cur_store is None:
-                owned_store = Store.open()
-                cur_store = owned_store
-            if needs_notice:
-                caller_id, attested_actor, act = _resolve_writer(env, cur_store)
-            else:
-                try:
-                    caller_id, attested_actor, act = _resolve_writer(env, cur_store)
-                except AlertRefused:
-                    caller_id = None
+        if cur_store is None:
+            owned_store = Store.open() if needs_notice else Store.reader()
+            cur_store = owned_store
 
-        # (3) Window B pre-check on --key K BEFORE capturing.
-        if key is not None and caller_id is not None and cur_store is not None:
+        if needs_notice:
+            caller_id, attested_actor, act = _resolve_writer(env, cur_store)
+        elif key is not None:
+            try:
+                caller_id, attested_actor, act = _resolve_writer(env, cur_store)
+            except AlertRefused:
+                caller_id = None
+
+        # (3) Pre-capture subject close fence through the ONE Room path (never decide unknown as open).
+        subject_session, close_requested_at = _check_subject_open(cur_store, payload)
+        if close_requested_at is not None:
+            return {
+                "skipped": True,
+                "skip_reason": "subject_close_requested",
+                "stage": "before_capture",
+                "subject_session": subject_session,
+                "close_requested_at": close_requested_at,
+                "alert_id": None,
+                "detected_at": None,
+                "source": dict(payload),
+                "repair_status": repair_status,
+                "parent": parent,
+                "anchor": None,
+                "message_id": None,
+                "receipt_path": None,
+            }
+
+        # (4) Window B pre-check on --key K BEFORE capturing.
+        if key is not None and caller_id is not None:
             full_key = vocab.namespace_key("runon", caller_id, key)
             hit = Room.over(cur_store).message_by_key(full_key)
             if hit["ok"]:
@@ -328,7 +381,7 @@ async def publish_alert(
         elif needs_notice and caller_id is not None:
             full_key = f"runon:{caller_id}:{uuid.uuid4().hex}"
 
-        # (4) Capture Anchor Point under --parent (fails loudly, zero swallow).
+        # (5) Capture Anchor Point under --parent (fails loudly, zero swallow).
         text = alert_text(payload, repair_status=repair_status)
         label = "test" if payload.get("label") == "TEST" else "detection"
         anchor = await capture_fn(parent, text, label)
@@ -337,14 +390,31 @@ async def publish_alert(
         receipt_root = default_receipt_root() if root is None else Path(root)
         receipt_path = receipt_root / f"{alert_id}.json"
 
-        # (5) Send notice when required (fails loudly, zero swallow).
+        # (6) Re-check subject close fence immediately before Mail.send, then send notice when required.
         message_id: int | None = None
         if needs_notice:
+            subject_session, close_requested_at = _check_subject_open(cur_store, payload)
+            if close_requested_at is not None:
+                return {
+                    "skipped": True,
+                    "skip_reason": "subject_close_requested",
+                    "stage": "before_mail",
+                    "subject_session": subject_session,
+                    "close_requested_at": close_requested_at,
+                    "alert_id": None,
+                    "detected_at": None,
+                    "source": dict(payload),
+                    "repair_status": repair_status,
+                    "parent": parent,
+                    "anchor": anchor,
+                    "message_id": None,
+                    "receipt_path": None,
+                }
             notice_body = _bounded_notice(text, footer=f"Anchor: {anchor}\nLocal alert receipt: {receipt_path}")
             if notify_fn is not None:
                 row, _created = notify_fn(notice_body, key=key, record=anchor, store=cur_store, env=env)
             else:
-                assert cur_store is not None and full_key is not None
+                assert full_key is not None
                 norm_record = (
                     anchor
                     if isinstance(anchor, str) and anchor.lower().startswith("[ap:") and anchor.endswith("]")
@@ -364,7 +434,7 @@ async def publish_alert(
                 )
             message_id = int(row["id"])
 
-        # (6) Write diagnostic receipt under fixed path with exact 7 keys (zero "status" key).
+        # (7) Write diagnostic receipt under fixed path with exact 7 keys (zero "status" key).
         receipt: dict[str, Any] = {
             "alert_id": alert_id,
             "detected_at": datetime.now(timezone.utc).isoformat(),
@@ -432,7 +502,17 @@ def main(
         json.dumps(
             {
                 key_name: result.get(key_name)
-                for key_name in ("alert_id", "repair_status", "anchor", "message_id", "receipt_path", "deduplicated")
+                for key_name in (
+                    "alert_id",
+                    "repair_status",
+                    "anchor",
+                    "message_id",
+                    "receipt_path",
+                    "deduplicated",
+                    "skipped",
+                    "skip_reason",
+                    "stage",
+                )
                 if key_name in result
             },
             ensure_ascii=False,
