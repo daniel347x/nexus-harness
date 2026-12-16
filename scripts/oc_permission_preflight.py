@@ -584,58 +584,61 @@ def verify_tools(messages, since_ms, *, now_ms, location, agent_id, session_crea
     return result
 
 
+# @beacon[
+#   id=oc_permission_preflight@observe_probe,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Single-read probe observation against OpenCode's own API with zero sleep or polling loop: unfinished probes (running or nonempty inbox) report UNKNOWN/not known for human re-run; terminal timing is displayed from engine timestamps without deciding pass/fail.,
+# ]
 def observe_probe(reader, sid, since_ms, location, agent_id, session_created_ms, probe_budget,
-                  *, max_receipt_age=90, historical=False, sleep=time.sleep, wall_clock=time.time):
+                  *, max_receipt_age=90, historical=False, wall_clock=time.time):
+    """Observe a dispatched probe in ONE read (no sleep loop); report not known if still unfinished."""
     last = []
     queues = []
-    while True:
-        try:
-            queues.extend(inspect_queues(reader, location))
-            messages = reader.listing(f"/api/session/{quote(sid, safe='')}/message", params={"order": "asc", "limit": 200})
-            last = verify_tools(messages, since_ms, now_ms=int(wall_clock() * 1000), location=location, agent_id=agent_id,
-                                session_created_ms=session_created_ms, probe_budget=probe_budget, probe_sid=sid,
-                                max_receipt_age=max_receipt_age, historical=historical)
-            active = reader.object("/api/session/active")
-            if any(not isinstance(key, str) or not isinstance(value, dict) or value.get("type") != "running" for key, value in active.items()):
-                raise ObservationError("malformed active-session observation")
-            inbox = reader.listing(f"/api/session/{quote(sid, safe='')}/inbox")
-            terminal = sid not in active and not inbox
-            if terminal:
-                current = reader.object(f"/api/session/{quote(sid, safe='')}")
-                if current.get("id") != sid or (current.get("location") or {}).get("directory") != location or current.get("agent", agent_id) != agent_id:
-                    raise ObservationError("terminal session provenance changed")
-                # Capture a final turn that may have finished between the first
-                # history read and idle observation; a late tool/error must count.
-                messages = reader.listing(f"/api/session/{quote(sid, safe='')}/message", params={"order": "asc", "limit": 200})
-                last = verify_tools(messages, since_ms, now_ms=int(wall_clock() * 1000), location=location, agent_id=agent_id,
-                                    session_created_ms=session_created_ms, probe_budget=probe_budget, probe_sid=sid,
-                                    max_receipt_age=max_receipt_age, historical=historical)
-                final_active = reader.object("/api/session/active")
-                if any(not isinstance(key, str) or not isinstance(value, dict) or value.get("type") != "running"
-                       for key, value in final_active.items()):
-                    raise ObservationError("malformed active-session observation")
-                if sid in final_active or reader.listing(f"/api/session/{quote(sid, safe='')}/inbox"):
-                    continue
-                idle_ms = (current.get("time") or {}).get("idle")
-                latest_receipt = max((r["receipt"]["completed_ms"] for r in last if "receipt" in r), default=since_ms)
-                terminal_known = epoch(idle_ms) and max(since_ms, session_created_ms, latest_receipt) <= idle_ms <= wall_clock() * 1000
-                terminal_duration = (idle_ms - since_ms) / 1000 if terminal_known else None
-                last.append(row("probe_terminal", "UNKNOWN" if not terminal_known else "PASS" if terminal_duration <= probe_budget else "FAIL",
-                                "missing terminal timestamp" if not terminal_known else
-                                "session idle and inbox empty; terminal completion within budget" if terminal_duration <= probe_budget else
-                                "terminal session completion exceeded probe budget", scope=sid, category="execution",
-                                terminal_duration_seconds=terminal_duration))
-                break
-            if aggregate(last) == "FAIL" or any(r["status"] != "PASS" for r in queues):
-                last.append(row("probe_terminal", "UNKNOWN", "session running or inbox nonempty", scope=sid, category="execution"))
-                break
-            remaining = reader.deadline - reader.clock()
-            if remaining <= 0:
-                raise ObservationError("shared deadline exceeded")
-            sleep(min(1.0, remaining))
-        except ObservationError as error:
-            last.append(row("probe_observation", "UNKNOWN", str(error), scope=sid, category="execution"))
-            break
+    try:
+        queues = inspect_queues(reader, location)
+        messages = reader.listing(f"/api/session/{quote(sid, safe='')}/message", params={"order": "asc", "limit": 200})
+        last = verify_tools(
+            messages, since_ms, now_ms=int(wall_clock() * 1000), location=location, agent_id=agent_id,
+            session_created_ms=session_created_ms, probe_budget=probe_budget, probe_sid=sid,
+            max_receipt_age=max_receipt_age, historical=historical,
+        )
+        active = reader.object("/api/session/active")
+        if any(not isinstance(key, str) or not isinstance(value, dict) or value.get("type") != "running"
+               for key, value in active.items()):
+            raise ObservationError("malformed active-session observation")
+        inbox = reader.listing(f"/api/session/{quote(sid, safe='')}/inbox")
+        terminal = sid not in active and not inbox
+        if not terminal:
+            last.append(row(
+                "probe_terminal",
+                "UNKNOWN",
+                "probe unfinished at single read (session running or inbox nonempty): not known; run the check again once idle",
+                scope=sid,
+                category="execution",
+            ))
+            return last + queues
+        current = reader.object(f"/api/session/{quote(sid, safe='')}")
+        if (
+            current.get("id") != sid
+            or (current.get("location") or {}).get("directory") != location
+            or current.get("agent") != agent_id
+        ):
+            raise ObservationError("terminal session provenance changed")
+        idle_ms = (current.get("time") or {}).get("idle")
+        latest_receipt = max((r["receipt"]["completed_ms"] for r in last if "receipt" in r), default=since_ms)
+        terminal_known = epoch(idle_ms) and max(since_ms, session_created_ms, latest_receipt) <= idle_ms <= wall_clock() * 1000
+        terminal_duration = (idle_ms - since_ms) / 1000 if terminal_known else None
+        last.append(row(
+            "probe_terminal",
+            "UNKNOWN" if not terminal_known else "PASS",
+            "terminal timestamp not known" if not terminal_known else "session idle and inbox empty; engine completion timing shown",
+            scope=sid,
+            category="execution",
+            terminal_duration_seconds=terminal_duration,
+        ))
+    except ObservationError as error:
+        last.append(row("probe_observation", "UNKNOWN", str(error), scope=sid, category="execution"))
     return last + queues
 
 
@@ -643,12 +646,12 @@ def observe_probe(reader, sid, since_ms, location, agent_id, session_created_ms,
 #   id=oc_permission_preflight@run_preflight,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only deadline-bound Location policy and queue checks; optional fresh stored TOOL receipts certify only exact harmless probes.,
+#   comment=Read-only single-read Location policy and queue checks; optional fresh stored TOOL receipts certify exact harmless probes without polling or defaulting an absent session agent.,
 # ]
 def run_preflight(*, locations=None, sessions=(), probe_session=None, since_ms=None,
                   probe_location=QUICK_LOCATION, timeout=90, probe_budget=90, max_receipt_age=90, historical=False,
                   raw=None, clock=time.monotonic,
-                  sleep=time.sleep, wall_clock=time.time):
+                  wall_clock=time.time):
     if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be a positive finite number")
     if not isinstance(probe_budget, (int, float)) or not math.isfinite(probe_budget) or probe_budget <= 0:
@@ -687,16 +690,11 @@ def run_preflight(*, locations=None, sessions=(), probe_session=None, since_ms=N
         try:
             location = absolute_location(info["location"]["directory"])
             agents = location_agents[location]
-            # /api/agent puts the effective selected default first, exactly as
-            # Agent.resolve(undefined). Explicit session.agent always wins.
             aid = info.get("agent")
-            if aid is None and agents:
-                default = next(iter(agents.values()))
-                if default.get("mode") == "subagent" or default.get("hidden") is not False:
-                    raise ObservationError("effective default agent unavailable")
-                aid = default["id"]
+            if not isinstance(aid, str) or not aid.strip():
+                raise ObservationError("selected agent not known (absent on session)")
             if aid not in agents:
-                raise ObservationError("effective selected agent unavailable")
+                raise ObservationError("selected agent not known (absent from /api/agent)")
             session_rules = ruleset(info.get("permissions", []), allow_empty=True)
             effective_agents[sid] = aid
             rows.extend(policy_rows(agents[aid], session_rules, sid))
@@ -714,8 +712,8 @@ def run_preflight(*, locations=None, sessions=(), probe_session=None, since_ms=N
     else:
         rows.extend(observe_probe(reader, probe_session, since_ms, probe_location, effective_agents[probe_session],
                                   (session_info[probe_session].get("time") or {}).get("created"), probe_budget,
-                                   max_receipt_age=max_receipt_age, historical=historical,
-                                   sleep=sleep, wall_clock=wall_clock))
+                                  max_receipt_age=max_receipt_age, historical=historical,
+                                  wall_clock=wall_clock))
         # Probe observation can consume most of the budget. Recheck EVERY
         # requested Location, not only the probe's: an MCP-global Form elsewhere
         # may have appeared since the initial snapshot. Deadline failure is UNKNOWN.

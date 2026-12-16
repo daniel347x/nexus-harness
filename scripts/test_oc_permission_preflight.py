@@ -252,7 +252,9 @@ def test_session_location_derived_agent_and_omitted_permissions():
     assert "/different/location" in result["locations"]
     assert result["policy_queue_status"] == "PASS"
     del api.info["agent"]
-    assert run(api, sessions=[SID])["policy_queue_status"] == "PASS"
+    missing_agent = run(api, sessions=[SID])
+    assert missing_agent["policy_queue_status"] == "UNKNOWN"
+    assert "not known" in by_check(missing_agent["checks"], "session_policy")["detail"].lower()
 
 
 def test_all_completed_receipts_and_cleanup():
@@ -328,10 +330,9 @@ def test_later_recreation_cannot_claim_cleanup_and_time_is_latest():
 def test_running_session_cannot_pass_and_later_error_detected():
     api = API()
     api.active = {SID: {"type": "running"}}
-    tick = [0]
-    result = run(api, probe_session=SID, since_ms=START, timeout=2,
-                 clock=lambda: tick[0], sleep=lambda n: tick.__setitem__(0, tick[0] + n))
+    result = run(api, probe_session=SID, since_ms=START, timeout=2)
     assert result["execution_status"] == "UNKNOWN"
+    assert "not known" in by_check(result["checks"], "probe_terminal")["detail"].lower()
     api.active = {}
     api.messages.append(tool("unrelated", {}, "", 8))
     api.messages[-1]["content"][0]["state"].update(status="error", error={"message": "SECRET"})
@@ -341,9 +342,9 @@ def test_running_session_cannot_pass_and_later_error_detected():
 def test_nonempty_inbox_cannot_pass_and_probe_location_mismatch():
     api = API()
     api.inbox = [{"id": "msg_pending"}]
-    tick = [0]
-    assert run(api, probe_session=SID, since_ms=START, timeout=1, clock=lambda: tick[0],
-               sleep=lambda n: tick.__setitem__(0, tick[0] + n))["execution_status"] == "UNKNOWN"
+    res = run(api, probe_session=SID, since_ms=START, timeout=1)
+    assert res["execution_status"] == "UNKNOWN"
+    assert "not known" in by_check(res["checks"], "probe_terminal")["detail"].lower()
     api.info["location"]["directory"] = "/different"
     assert run(api, probe_session=SID, since_ms=START)["execution_status"] == "FAIL"
 
@@ -351,7 +352,9 @@ def test_nonempty_inbox_cannot_pass_and_probe_location_mismatch():
 def test_terminal_timestamp_and_completion_budget():
     api = API()
     result = run(api, probe_session=SID, since_ms=START, probe_budget=.8)
-    assert by_check(result["checks"], "probe_terminal")["status"] == "FAIL"
+    # Engine completion timing is shown on probe_terminal without letting timing decide pass/fail.
+    term = by_check(result["checks"], "probe_terminal")
+    assert term["status"] == "PASS" and term["terminal_duration_seconds"] == pytest.approx(0.9)
     del api.info["time"]["idle"]
     assert run(api, probe_session=SID, since_ms=START)["execution_status"] == "UNKNOWN"
 
@@ -379,22 +382,39 @@ def test_final_queues_cover_other_locations_and_unavailable_is_unknown():
         assert result["status"] != "PASS" and "SECRET" not in json.dumps(result)
 
 
-def test_terminal_final_history_catches_late_error():
+def test_one_read_no_sleep_loop():
+    src = Path(p.__file__).read_text(encoding="utf-8")
+    assert "sleep(" not in src
     api = API()
-    reads = 0
-    def raw(method, path, body, timeout):
-        nonlocal reads
-        if urlsplit(path).path.endswith("/message"):
-            reads += 1
-            if reads == 2:
-                failure = tool("unrelated", {}, "", 8)
-                failure["content"][0]["state"].update(status="error", error={"message": "SECRET"})
-                api.messages.append(failure)
-        return api(method, path, body, timeout)
-    result = p.run_preflight(locations=[LOCATION], raw=raw, probe_session=SID,
-                             since_ms=START, wall_clock=lambda: (START + 1000) / 1000)
-    assert result["execution_status"] == "FAIL" and reads == 2
-    assert "SECRET" not in json.dumps(result)
+    api.active = {SID: {"type": "running"}}
+    result = run(api, probe_session=SID, since_ms=START)
+    assert result["execution_status"] == "UNKNOWN"
+    msg_reads = [path for path, _ in api.calls if urlsplit(path).path.endswith("/message")]
+    active_reads = [path for path, _ in api.calls if urlsplit(path).path == "/api/session/active"]
+    assert len(msg_reads) == 1 and len(active_reads) == 1
+
+
+def test_unfinished_probe_not_known():
+    for mutator in (
+        lambda a: a.active.update({SID: {"type": "running"}}),
+        lambda a: a.inbox.append({"id": "msg_pending"}),
+    ):
+        api = API()
+        mutator(api)
+        result = run(api, probe_session=SID, since_ms=START)
+        assert result["execution_status"] == "UNKNOWN"
+        term = by_check(result["checks"], "probe_terminal")
+        assert term["status"] == "UNKNOWN" and "not known" in term["detail"].lower()
+
+
+def test_absent_agent_not_known():
+    api = API()
+    del api.info["agent"]
+    result = run(api, sessions=[SID])
+    row_pol = by_check(result["checks"], "session_policy")
+    assert row_pol["status"] == "UNKNOWN"
+    assert "not known" in row_pol["detail"].lower()
+    assert result["policy_queue_status"] == "UNKNOWN"
 
 
 def test_idle_timestamp_before_tool_completion_is_not_terminal_evidence():

@@ -46,6 +46,8 @@ def _run_synthetic_launcher(tmp_path: Path, cmd_name: str, args: list[str], *, s
 
     launcher = root / "oc.sh"
     launcher.write_bytes(OC_SH.read_bytes())
+    wrapper = root / "_oc_cli_run.py"
+    wrapper.write_bytes((SCRIPTS_DIR / "_oc_cli_run.py").read_bytes())
 
     canonical = cmd_name[:-3] if cmd_name.endswith(".py") else cmd_name
     canonical = canonical[3:] if canonical.startswith("oc_") else canonical
@@ -95,6 +97,7 @@ def _run_synthetic_launcher(tmp_path: Path, cmd_name: str, args: list[str], *, s
         "cwd": (tmp_path / "cwd").read_text(encoding="utf-8") if (tmp_path / "cwd").exists() else None,
         "setup": (tmp_path / "setup").read_text(encoding="utf-8") if (tmp_path / "setup").exists() else None,
         "interp": (tmp_path / "interp").read_text(encoding="utf-8") if (tmp_path / "interp").exists() else None,
+        "expected_wrapper": str(wrapper),
         "expected_script": str(target_script),
         "expected_cwd": str(caller),
     }
@@ -116,10 +119,12 @@ def _run_synthetic_launcher(tmp_path: Path, cmd_name: str, args: list[str], *, s
         ("mem", ["ingest", "--help"], False),
         ("mem", ["embed", "-h"], False),
         ("oc_mem.py", ["status"], False),
-        # venv is on the fast list so oc.sh venv build runs on system python3 with no venv present
+        # venv and engine_retention are on the stdlib fast list (zero venv required)
         ("venv", ["build"], False),
         ("venv", ["status"], False),
         ("venv", ["--help"], False),
+        ("engine_retention", [], False),
+        ("engine_retention", ["--limit", "10"], False),
         # mem search, wfsize, and mutating / Workflowy / diagnostic mem subcommands -> _oc_wsl_env.sh
         ("mem", ["search", "desk cards"], True),
         ("mem", ["search", "desk cards", "--no-vectors", "--for", "decide"], True),
@@ -141,7 +146,7 @@ def _run_synthetic_launcher(tmp_path: Path, cmd_name: str, args: list[str], *, s
 def test_mem_fast_path_routing(tmp_path: Path, cmd_name: str, args: list[str], expect_setup: bool) -> None:
     res = _run_synthetic_launcher(tmp_path, cmd_name, args)
     assert res["returncode"] == 23 and not res["stdout"] and not res["stderr"]
-    assert res["argv"] == ["-X", "utf8", res["expected_script"], *args]
+    assert res["argv"] == ["-X", "utf8", res["expected_wrapper"], res["expected_script"], *args]
     assert res["cwd"] == res["expected_cwd"]
     assert res["setup"] == ("yes" if expect_setup else "no")
 
@@ -149,52 +154,27 @@ def test_mem_fast_path_routing(tmp_path: Path, cmd_name: str, args: list[str], e
 @pytest.mark.parametrize(
     "cmd_name,args,expect_setup",
     [
-        # Read-only seat subcommands, help, and non-Neon/non-socket/non-fork waits -> fast path
+        # Read-only seat subcommands (info, state) and help -> fast path
         ("seat", [], False),
         ("seat", ["-h"], False),
         ("seat", ["--help"], False),
         ("seat", ["quick", "--help"], False),
         ("seat", ["fork", "-h"], False),
-        ("seat", ["wait", "--help"], False),
-        ("seat", ["wait", "-h"], False),
         ("seat", ["info", "agy-fe35dd39-52e7-4e72-bc45-304ce6738ae7"], False),
         ("seat", ["info", "cc-11111111", "--tail", "500", "--diagnostics"], False),
         ("seat", ["info", "ses_abc123", "--relay"], False),
         ("seat", ["state", "agy-fe35dd39", "--json"], False),
         ("seat", ["state", "cc-11111111"], False),
-        ("seat", ["socket", "[ap:WBSFG9]"], False),
-        ("seat", ["list"], False),
-        ("seat", ["list", "--all"], False),
-        ("seat", ["list", "--program", "[ap:WIOHDG]"], False),
-        ("seat", ["forks", "[ap:WIOHDG]"], False),
-        ("seat", ["forks", "[ap:WIOHDG]", "--live"], False),
-        ("seat", ["forks", "[ap:WIOHDG]", "--all"], False),
-        ("seat", ["fork-reads"], False),
-        ("seat", ["fork-reads", "--group", "routing", "--fork", "cc-11111111", "--max", "30"], False),
         ("seat", ["--session", "375", "info", "agy-fe35dd39"], False),
         ("seat", ["--session=375", "state", "cc-11111111", "--json"], False),
         ("seat", ["--session", "375", "quick", "--help"], False),
-        ("seat", ["wait", "cc-11111111-1111-4111-8111-111111111111", "--max", "540"], False),
-        ("seat", ["wait", "11111111-1111-4111-8111-111111111111", "--max", "30", "--tail", "2000"], False),
-        ("seat", ["wait", "ses_abc123", "--max", "60", "--all", "--keep-others", "--force"], False),
-        ("seat", ["wait", "--max=30", "--tail=500", "cc-11111111"], False),
-        ("seat", ["--session", "375", "wait", "cc-11111111", "--max", "60"], False),
         ("oc_seat.py", ["info", "agy-fe35dd39"], False),
-        # All seat waits (including agy-*, --socket, --fork/--forklift) now use stdlib WorkflowyHTTP -> fast path
-        ("seat", ["wait", "agy-fe35dd39-52e7-4e72-bc45-304ce6738ae7", "--max", "540"], False),
-        ("seat", ["wait", "AGY-FE35DD39", "--max", "60"], False),
-        ("seat", ["wait", "'agy-fe35dd39'", "--max", "60"], False),
-        ("seat", ["wait", "`agy-fe35dd39`", "--max", "60"], False),
-        ("seat", ["wait", "--socket", "[ap:JOB123]", "--max", "540"], False),
-        ("seat", ["wait", "--socket=[ap:JOB123]"], False),
-        ("seat", ["wait", "--fork", "cc-11111111", "--max", "3000"], False),
-        ("seat", ["wait", "--fork", "agy-fe35dd39", "--doorbell", "auto", "--max", "3000"], False),
-        ("seat", ["wait", "--forklift", "ses_abc123", "--doorbell", "auto"], False),
-        ("seat", ["--session", "375", "wait", "--socket", "[ap:JOB123]", "--max", "60"], False),
-        ("seat", ["--session=375", "wait", "--fork", "cc-11111111", "--max", "60"], False),
-        ("seat", ["wait", "cc-11111111", "--unknown-flag"], False),
-        ("seat", ["wait"], False),
-        ("seat", ["wait", "cc-11111111", "cc-22222222"], False),
+        # Retired seat verbs (wait, socket, list, forks, fork-reads) are no longer on _OC_FAST_SEAT -> full path
+        ("seat", ["wait", "cc-11111111"], True),
+        ("seat", ["socket", "[ap:WBSFG9]"], True),
+        ("seat", ["list"], True),
+        ("seat", ["forks", "[ap:WIOHDG]"], True),
+        ("seat", ["fork-reads"], True),
         # Start, fork, resume, report, cancel, close, resolve, malformed global flags -> full path
         ("seat", ["create", "--program", "[ap:P]", "--agent", "sol61-xhigh", "--role", "lead", "--manifest-ap", "[ap:M]"], True),
         ("seat", ["fork", "--base", "sb-1234", "--socket", "[ap:S]"], True),
@@ -215,7 +195,7 @@ def test_mem_fast_path_routing(tmp_path: Path, cmd_name: str, args: list[str], e
 def test_seat_fast_path_routing(tmp_path: Path, cmd_name: str, args: list[str], expect_setup: bool) -> None:
     res = _run_synthetic_launcher(tmp_path, cmd_name, args)
     assert res["returncode"] == 23 and not res["stdout"] and not res["stderr"]
-    assert res["argv"] == ["-X", "utf8", res["expected_script"], *args]
+    assert res["argv"] == ["-X", "utf8", res["expected_wrapper"], res["expected_script"], *args]
     assert res["cwd"] == res["expected_cwd"]
     assert res["setup"] == ("yes" if expect_setup else "no")
 
@@ -244,6 +224,7 @@ def test_mem_search_and_wfsize_select_companion_venv_via_wsl_env_while_mem_statu
     root_fast.mkdir(parents=True)
     write_bound_snapshot_manifest(snap_fast)
     (root_fast / "oc.sh").write_bytes(OC_SH.read_bytes())
+    (root_fast / "_oc_cli_run.py").write_bytes((SCRIPTS_DIR / "_oc_cli_run.py").read_bytes())
     (root_fast / "_oc_wsl_env.sh").write_text("echo PROBE_SHOULD_NOT_RUN >&2; exit 99\n", encoding="utf-8")
     (root_fast / "oc_mem.py").write_text(
         'import json, sys; print(json.dumps({"exe": sys.executable, "argv": sys.argv[1:]}))\n',
@@ -273,6 +254,7 @@ def test_mem_search_and_wfsize_select_companion_venv_via_wsl_env_while_mem_statu
     root_sel.mkdir(parents=True)
     write_bound_snapshot_manifest(snap_sel)
     (root_sel / "oc.sh").write_bytes(OC_SH.read_bytes())
+    (root_sel / "_oc_cli_run.py").write_bytes((SCRIPTS_DIR / "_oc_cli_run.py").read_bytes())
     (root_sel / "_oc_wsl_env.sh").write_bytes((SCRIPTS_DIR / "_oc_wsl_env.sh").read_bytes())
     for script_name in ("oc_mem.py", "oc_wfsize.py"):
         (root_sel / script_name).write_text(
@@ -372,8 +354,6 @@ def test_real_help_and_mem_offline_output_identical_on_fast_path(tmp_path: Path)
 
     for cmd, args in [
         ("seat", ["--help"]),
-        ("seat", ["wait", "--help"]),
-        ("seat", ["list"]),
         ("mem", ["--help"]),
         ("mem", ["status"]),
         ("mem", ["show", "h:claude:cc-1#t1¶0"]),
@@ -423,35 +403,6 @@ def test_real_help_and_mem_offline_output_identical_on_fast_path(tmp_path: Path)
     f_lines, d_lines = fast_search.stdout.splitlines(), direct_search.stdout.splitlines()
     assert f_lines[:-1] == d_lines[:-1]
     assert f_lines[-1].rsplit(" · ", 1)[0] == d_lines[-1].rsplit(" · ", 1)[0]
-    # Re-poison _oc_wsl_env.sh before the fast seat wait validation checks below.
-    (snap_scripts / "_oc_wsl_env.sh").write_text("echo PROBE_SHOULD_NOT_RUN >&2; exit 99\n", encoding="utf-8")
-
-    # Newly fast seat wait error/validation routes also match direct execution byte-for-byte with _oc_wsl_env.sh poisoned.
-    for args in [
-        ["wait"],
-        ["wait", "cc-11111111", "--socket", "[ap:JOB123]"],
-        ["wait", "--fork", "not-a-sid"],
-        ["wait", "cc-11111111", "--doorbell", "auto"],
-    ]:
-        fast = subprocess.run(
-            ["bash", str(snap_scripts / "oc.sh"), "seat", *args],
-            cwd=tmp_path,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        direct = subprocess.run(
-            [sys.executable, "-X", "utf8", str(SCRIPTS_DIR / "oc_seat.py"), *args],
-            cwd=tmp_path,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=20,
-        )
-        assert fast.returncode == direct.returncode == 1, (args, fast.returncode, fast.stderr, direct.stderr)
-        assert fast.stdout == direct.stdout
-        assert fast.stderr == direct.stderr
 
 
 def test_wsl_env_selects_interpreter_without_running_probes_and_honors_keep_pwd(tmp_path: Path) -> None:
@@ -592,6 +543,7 @@ def test_oc_sh_full_path_with_real_wsl_env_starts_python_once_and_preserves_env(
     write_bound_snapshot_manifest(snap)
 
     (scripts / "oc.sh").write_bytes(OC_SH.read_bytes())
+    (scripts / "_oc_cli_run.py").write_bytes((SCRIPTS_DIR / "_oc_cli_run.py").read_bytes())
     (scripts / "_oc_wsl_env.sh").write_bytes((SCRIPTS_DIR / "_oc_wsl_env.sh").read_bytes())
     (scripts / "oc_desk.py").write_text(
         "import json, os, sys\n"
