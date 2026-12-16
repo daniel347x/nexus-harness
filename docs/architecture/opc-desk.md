@@ -1,12 +1,12 @@
-# The Desk: 5-minute intake flow, fresh run sessions, Grill Me, and ruling custody
+# The Desk: 5-minute intake flow, fresh run sessions, Grill Me, `oc-seat-cutoff`, and standing seats
 
 **Beacon tags:** `opc-desk-delivery`, `opc-memory`, `opc-desk-rulings`.
 **Related diagrams:** [Desk rulings store](opc-desk-rulings.md) (`opc-desk-rulings`), [memory stores](opc-memory.md) (`opc-memory`), [return loop](opc-return-loop.md) (`opc-mail`), [addressing and identity](opc-addressing.md) (`opc-addressing`).
-**Status:** Reconciled against joined `346e1db56` source (`scripts/engine/desk/{schema,store,fillers}.py` v4, `scripts/oc_desk.py`, `config/seat_roles.toml`, `[ap:95BZJ7]` & `[ap:U2PV19]` settled cuts). Consumer-pending for `10d`: `M3` (`job:oc-seat-cutoff`) and `O5` standing-role client updates (`oc_standing.py`).
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/engine/desk/{schema,store,fillers}.py` v4, `scripts/oc_desk.py`, `scripts/oc_standing.py`, `scripts/oc_engine.py`, `scripts/systemd/oc-{seat-cutoff,standing-recover,check-in}.{service,timer}`, `config/seat_roles.toml`, `config/standing_roles.toml`; `M3` `job:oc-seat-cutoff`, `O1` `oc_standing.py`, `[ap:95BZJ7]`, and `[ap:U2PV19]` applied).
 
-All Desk coordination runs through the one store (`engine.sqlite3`), the one read path (`Room`), and Dan's 5-minute `role:inbox -> role:desk -> role:primary` cadence (`[scheduled_seats]` in `config/seat_roles.toml`, `period_s = 300`). `role:desk` is a dispatcher only: every batch runs in a fresh `role=desk-run` session started through `U2-P5` + `X8`, bounded by `O22` deadline rings and Dan's 1-hour cutoff (`[ap:MGS0KW]`). Answer revisions travel as ordinary messages with `supersedes`; removed retry rings, multi-hop revision chains, and stateful explanation lifecycles (`[ap:95BZJ7]`) do not exist.
+All Desk coordination runs through the one store (`engine.sqlite3`), the one read path (`Room`), and Dan's 5-minute `role:inbox -> role:desk -> role:primary` cadence (`[scheduled_seats]` in `config/seat_roles.toml`, `period_s = 300`). `role:desk` is a dispatcher only: every batch runs in a fresh `role=desk-run` session started through `U2-P5` + `X8`, bounded by `O22` deadline rings and landed `M3` `oc-seat-cutoff.{service,timer}` (Dan's 1-hour cutoff `[ap:MGS0KW]`). Answer revisions travel as ordinary messages with `supersedes`; removed retry rings, multi-hop revision chains, and stateful explanation lifecycles (`[ap:95BZJ7]`) do not exist.
 
-## 1. The 5-minute `role:inbox -> role:desk -> role:primary` Desk flow (`§5.4`, F6 v4)
+## 1. The 5-minute `role:inbox -> role:desk -> role:primary` Desk flow (`§5.4`, F6 v4, `M3`, `O1`)
 
 ```mermaid
 flowchart LR
@@ -33,13 +33,13 @@ flowchart LR
     PR -- "oc.sh desk fate -> Desk.record_fate (desk,state)<br/>close | confirm | overrule | wipe<br/>overrule/wipe sends superseding notice desk:fate:<id>:<rev>" --> PR
     PR -- "oc.sh desk relay -> Desk.relay_from_primary (desk,state)<br/>primary_relay | primary_revision steer (X14 at:T) + desk_relays(seq+1)" --> DK
 
-    SW["M3 pending 10d: job:oc-seat-cutoff (5-min)<br/>X19 · Dan [ap:MGS0KW] 1 h cutoff"] -. "1 h after started_at: close_requested_by=job:oc-seat-cutoff<br/>fires covered:M1 + notice seat-cutoff:W -> role:primary" .-> W
+    SW["oc-seat-cutoff.{service,timer} (M3 landed · pause-class)<br/>job:oc-seat-cutoff -> oc_engine.seat_cutoff<br/>X19 · Dan [ap:MGS0KW] 1 h cutoff"] -- "1 h after started_at: close_requested_by=job:oc-seat-cutoff<br/>fires covered:M1 + notice seat-cutoff:W -> role:primary" --> W
 ```
 
-## 2. Kept Desk features, read-only explain default, and retired machinery
+## 2. Kept Desk features, standing-seat verbs (`O1`), read-only explain default, and retired machinery
 
-- **Standing-seat lifecycle (`O5` client updates pending `10d`; `operations` tables joined):** `oc.sh standing holder`, `hand-over`, `recover`, `stop` (`operations.standing_stand_downs`), `wait-on` (`operations.program_waits`, cleared on seal and non-sealing lead `--done` via `F8` `X7`/`X5`), and `oc.sh standing check-in` (50-min timer).
-- **Delete-guard decisions (`G5`):** `role:desk` issues approved delete decisions through `oc.sh backup decide --action delete --apply`.
+- **Standing-seat lifecycle (`O1` landed in `scripts/oc_standing.py`, 6 kept verbs):** `oc.sh standing holder`, `hand-over`, `recover` (`oc-standing-recover.{service,timer}`), `stop` (`operations.standing_stand_downs`), `wait-on` (`operations.program_waits`, cleared on seal and non-sealing lead `--done` via `F8` `X7`/`X5`), and `oc.sh standing check-in` (`oc-check-in.{service,timer}`, 50-min timer sending `check-in:<INVOCATION_ID>` notice to `role:inbox`).
+- **Delete-guard decisions (`G5`):** `role:desk` issues approved delete decisions through `oc.sh backup decide` (`scripts/backup/decisions.py`).
 - **Read-only explanation default (`scripts/oc_desk.py:cmd_explain`):** `oc.sh desk explain DR-... [--json]` prints stored rulings from `Room.desk_history` without mutating state. Passing `--write-report`, `--start`, or `--owed` captures `report_ap` via `Desk.record_report_ap` when `NULL` and dispatches a `role=desk-explain` worker via `oc_seat.dispatch_two_tx` (`m1_key = desk-explain:<rid>` or `desk-explain:<rid>:again:<ts>`).
 - **Desk wake (`oc.sh desk wake`):** schedules one `kind='ring'`, `wake='at:<epoch>'` message through `Mail.send` under the caller's attested `I-3` identity.
 - **Removed/retired:** legacy Desk sweep service/timer, Docket, legacy batch/item and delivery tables, legacy Desk proxy tables, wake wrapper units, retry rings, stateful explanation claim/takeover machinery, and multi-hop answer-revision chains (`[ap:95BZJ7]`).

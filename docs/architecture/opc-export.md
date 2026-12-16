@@ -1,17 +1,17 @@
-# `nexus-data` Git export: `Room.programs`, `RootBoundaries`, fail-closed chapters, and act-2 notices
+# `nexus-data` Git export: `Room.programs`, `RootBoundaries`, fail-closed chapters, `J2` X-12 unit gate, and act-2 notices
 
 **Beacon tags:** `opc-export`, `opc-memory`, `opc-html-report`.
 **Related diagrams:** [Workflowy archiving](opc-archive.md) (`opc-archive`), [Workflowy size](opc-workflowy-size.md) (`opc-workflowy-size`), [memory stores](opc-memory.md) (`opc-memory`), [program cards and reports](opc-cards-reports.md) (`opc-cards-reports`).
-**Status:** Drafted against locked Destination 2 contracts at `d2/part2 @ 51fe65433` (tree `2d81d715f86ea29a8df7520d7019a8fa7fcab99d`): Unit 9 LOCK `[ap:NDZTU4]` (`U9-P4`), Unit 7 LOCK `[ap:Z2IMWS]`, and Dan `[ap:ERM79I]`. Pending `10d` final source-edge check against merged `d2/part2` tip.
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_export.py`, `scripts/oc_export_layout.py`, `scripts/systemd/oc-export.{service,timer}`, `config/field_ownership.toml`; `U9-P4`, `J2` X-12 `check_timer_registry_for_enable` installer gate, and Dan `[ap:ERM79I]` applied).
 
-`oc.sh export` renders selected programs and Docks from Workflowy into Git (`nexus-data`) using `Room.programs` and explicit `export_opt_out` — with zero Workflowy tag discovery (`#prog-root`/`#git--nexus`/`#git--none`), zero Workflowy write-log `Journal` reading, and zero record-kind metadata (`[ap:ERM79I]`).
+`oc.sh export` renders selected programs and Docks from Workflowy into Git (`nexus-data`) using `Room.programs` and explicit `export_opt_out` — with zero Workflowy tag discovery (`#prog-root`/`#git--nexus`/`#git--none`), zero Workflowy write-log `Journal` reading, and zero retired record-type metadata (`[ap:ERM79I]`). Its scheduled timer unit (`oc-export.{service,timer}`) installs strictly through O9's X-12 `oc_tripwire.check_timer_registry_for_enable` gate (`J2`).
 
-## 1. Selection, `RootBoundaries`, recursive chapter composition, and fail-closed commit
+## 1. Selection, `RootBoundaries`, recursive chapter composition, `J2` X-12 unit gate, and fail-closed commit
 
 ```mermaid
 flowchart TB
-    subgraph SCHED["Scheduled Unit · Unit 9 (Dan [ap:ERSQ0A])"]
-        TMR["oc-export.{service,timer} (pause-class)<br/>literal systemd deadline + ExecStopPost=<br/>job:oc-export (I-13 acts 1 & 2)"]
+    subgraph SCHED["Scheduled Unit · scripts/systemd/oc-export.{service,timer} (J2 · Dan [ap:ERSQ0A])"]
+        TMR["oc-export.{service,timer} (pause-class)<br/>installed via X-12 oc_tripwire.check_timer_registry_for_enable (J2)<br/>literal systemd deadline + ExecStopPost= · job:oc-export (I-13 acts 1 & 2)"]
     end
 
     subgraph SEL["Unit Selection vs. Nested-Root Exclusion · oc_export.py + oc_export_layout.py"]
@@ -45,8 +45,8 @@ flowchart TB
     CUTS -. "checkpoint before delete" .-> GIT
 ```
 
-## 2. Deleted export discovery and journal machinery (`[ap:ERM79I]`, Unit 9 LOCK)
+## 2. Deleted export discovery and journal machinery (`2a578068a`, `[ap:ERM79I]`)
 
-- **Deleted tag & record-kind discovery:** `oc_export_layout` `is_program_root`, `is_unit_root`, `OPT_OUT_TAG`, `DOCK_TAG`, manifest record-kind inference, `backfill_from_git`, `_backfill_unit`, and `oc_session._program_ledger`.
+- **Deleted tag & record-type discovery:** `oc_export_layout` `is_program_root`, `is_unit_root`, `OPT_OUT_TAG`, `DOCK_TAG`, manifest type-label inference, `backfill_from_git`, `_backfill_unit`, and `oc_session._program_ledger`.
 - **Deleted Workflowy write-log & git-message scrapers (`[ap:ERM79I]`):** `oc_export.Journal` / `journal_folder` / `journaled_removals` (zero Workflowy write-log reading), `oc_export_git.latest_export_message`, `oc_export.earlier_index` / `earlier_unit`, and `oc_export_relocate.wait_for_no_unverified_holders` / `_rename_dir_retry_eacces`.
 - **Fail-closed error handling:** zero `suppress(Exception)` swallows (failed status writes or subtree reads exit non-zero and send a keyed `job:oc-export` act-2 notice to `role:inbox` / `role:primary`).

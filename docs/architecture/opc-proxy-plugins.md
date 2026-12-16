@@ -2,27 +2,27 @@
 
 **Beacon tags:** `opc-proxy-plugins`, `opc-runtime-compat`.
 **Related diagrams:** [provider policy and billing](opc-provider-billing.md) (`opc-provider-billing`), [usage store](opc-usage-store.md) (`opc-usage-store`), [delete guard](opc-delete-guard.md) (`opc-delete-guard`), [relay series](opc-relay-series.md) (`opc-relay-series`), [data map](opc-data-map.md) (`opc-data-map`).
-**Status:** Replaced whole against joined `346e1db56` source (H3 `f07634bdb`: `scripts/engine/proxy/{schema,store}.py`, `proxy/oc_payload_proxy.py`, `proxy/stream_observation.py`; kept `plugins/*.ts`; `[ap:95BZJ7]` & `[ap:HAOAN5]` removals applied). Consumer-pending for `10d`: `A3`/`A4` provider meter cleanup and `H4` OpenCode stop-gated restart client.
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/engine/proxy/{schema,store}.py`, `proxy/oc_payload_proxy.py`, `proxy/stream_observation.py`, `proxy/raw_argument_recorder.py`, `plugins/*.ts`, `scripts/opencode_server.py`, `scripts/systemd/oc-opencode-restart.{service,timer}`; `H3`, `H4`, `A3`/`A4`, `O11` `plugins/delete-guard.ts` N-3 & `call_id` rebuild, `[ap:95BZJ7]`, `[ap:HAOAN5]`, and `[ap:CDRNX9]` keeping run-on safeguard applied).
 
-OpenCode routes outbound provider calls through one local payload proxy (`oc-payload-proxy.service`, `:4097`, declared as `job:oc-payload-proxy` in `config/field_ownership.toml`) and loads a minimal set of Effect-native TypeScript plugins under `plugins/`. Per-attempt wire billing and upstream HTTP/stream outcomes commit directly into `engine.sqlite3` `proxy_exchanges` (`Store.write("proxy")`). Removed crash-protocol extras (`[ap:95BZJ7]`), per-call login-note plugins (`[ap:HAOAN5]`), and legacy retired-conductor guards do not exist.
+OpenCode routes outbound provider calls through one local payload proxy (`oc-payload-proxy.service`, `:4097`, declared as `job:oc-payload-proxy` in `config/field_ownership.toml`) and loads a minimal set of Effect-native TypeScript plugins under `plugins/`. Per-attempt wire billing and upstream HTTP/stream outcomes commit directly into `engine.sqlite3` `proxy_exchanges` (`Store.write("proxy")`). Removed crash-protocol extras (`[ap:95BZJ7]`), per-call login-note plugins (`[ap:HAOAN5]`), and legacy retired-conductor guards do not exist; `plugins/runon-safeguard.ts` stays intact (`[ap:CDRNX9]`).
 
-## 1. H3 payload proxy (`proxy_exchanges`), stream observation, and kept OpenCode plugins
+## 1. H3 payload proxy (`proxy_exchanges`), stream observation, and kept OpenCode plugins (`O11` · `H4`)
 
 ```mermaid
 flowchart TB
-    subgraph OC["OpenCode Server (:4096) & Kept TypeScript Plugins (plugins/*.ts)"]
-        P_GUARD["Guard & Safety Plugins (Effect-native execute.before via plugins/index.ts runScopedJSON)<br/>runon-safeguard.ts (rebuilt: runon_detector.py --bridge + config/runon-vocabulary.json;<br/>reads model once from ctx.session.context; zero private model cache)<br/>delete-guard.ts (oc.sh delete_guard bridge -> Tool.Error)<br/>relay-leg-guard.ts (I-15 Room.session_chain on literal bash kill PID/PGID)"]
+    subgraph OC["OpenCode Server (:4096 · oc-opencode-restart.{service,timer} H4) & Kept TypeScript Plugins"]
+        P_GUARD["Guard & Safety Plugins (Effect-native execute.before via plugins/index.ts runScopedJSON)<br/>runon-safeguard.ts (kept [ap:CDRNX9]: runon_detector.py --bridge + config/runon-vocabulary.json;<br/>reads model once from ctx.session.context; zero private model cache)<br/>delete-guard.ts (O11: gatherSessionChain + call_id -> oc_delete_guard.py bridge on N-3 Room.delete_guard_mode -> Tool.Error)<br/>relay-leg-guard.ts (I-15 Room.session_chain on literal bash kill PID/PGID)"]
         P_CTX["Runtime & Prompt Plugins<br/>context-status.ts · tool-output-stub.ts · mcp-fetch-timeout.ts<br/>command-memory-cap.ts · anthropic-cache-role.ts · readable-prose.ts<br/>openai-usage-tap.ts · source-context.ts · companion-schema.ts"]
     end
 
-    subgraph PROXY["Payload Proxy · oc-payload-proxy.service (:4097 · H3 f07634bdb)"]
+    subgraph PROXY["Payload Proxy · oc-payload-proxy.service (:4097 · H3)"]
         PX["proxy/oc_payload_proxy.py<br/>strips inbound credential headers · allocates unique e-<uuid4> exchange_id<br/>prompt-cache control · 429 backoff · upstream forward"]
         OBS["proxy/stream_observation.py<br/>observes SSE / streaming responses -> stream_outcome & response_model"]
         RAW["proxy/raw_argument_recorder.py<br/>wire-level tool argument capture"]
     end
 
     subgraph STORE["engine.sqlite3 · proxy module (v1) + Room (I-4)"]
-        PS["engine/proxy/store.py · ProxyStore (Store.write('proxy'))<br/>record_forwarded: strict plain INSERT state='forwarded'<br/>complete_exchange: CAS -> 'completed' (http_status, response_model, stream_outcome)<br/>fail_exchange: CAS -> 'failed' (error_type)<br/>retention: fail-closed proxy_exchange_retention_days in scripts/.oc_config.json"]
+        PS["engine/proxy/store.py · ProxyStore (Store.write('proxy'))<br/>record_forwarded: strict plain INSERT state='forwarded'<br/>complete_exchange: CAS -> 'completed' (http_status, response_model, stream_outcome)<br/>fail_exchange: CAS -> 'failed' (error_type)<br/>retention: fail-closed proxy_exchange_retention_days pruned by job:oc-engine-retention"]
         TBL[("proxy_exchanges (13 cols · 3 proxy_* indexes)<br/>exchange_id · session_id · route · requested_model · response_model<br/>wire_account_id · wire_account_kind (chatgpt_account_id | opencode_credential_id)<br/>state (forwarded | completed | failed) · http_status · stream_outcome ·<br/>error_type · forwarded_at · ended_at")]
         ROOM["Room.proxy_exchanges · Room.proxy_exchanges_by_account<br/>consumed by usage_db_login.py & usage_db_refusals.py"]
     end
@@ -33,8 +33,8 @@ flowchart TB
     PX --> PS --> TBL --> ROOM
 ```
 
-## 2. Kept vs. deleted plugins and proxy invariants (`346e1db56`)
+## 2. Kept vs. deleted plugins and proxy invariants (`2a578068a`)
 
-- **Kept plugins (`plugins/`):** `index.ts` (shared `runScopedJSON`, detached process group, zero local subprocess deadlines), `runon-safeguard.ts` (rebuilt stateless Workflowy write guard), `delete-guard.ts`, `relay-leg-guard.ts`, `context-status.ts`, `mcp-fetch-timeout.ts`, `openai-usage-tap.ts`, `readable-prose.ts`, `tool-output-stub.ts`, `command-memory-cap.ts`, `anthropic-cache-role.ts`, `companion-schema.ts`, `source-context.ts`.
-- **Deleted plugins (confirmed absent on `346e1db56`):** `billing-identity.ts` (replaced by H3 `proxy_exchanges`; zero per-call non-ChatGPT login-note JSONL `[ap:HAOAN5]`) and `retired-conductor-guard.ts`.
+- **Kept plugins (`plugins/`):** `index.ts` (shared `runScopedJSON`, detached process group, zero local subprocess deadlines), `runon-safeguard.ts` (rebuilt stateless Workflowy write guard, explicitly not cut `[ap:CDRNX9]`), `delete-guard.ts` (`O11`: `gatherSessionChain` + `call_id` + N-3 `Room.delete_guard_mode`), `relay-leg-guard.ts`, `context-status.ts`, `mcp-fetch-timeout.ts`, `openai-usage-tap.ts`, `readable-prose.ts`, `tool-output-stub.ts`, `command-memory-cap.ts`, `anthropic-cache-role.ts`, `companion-schema.ts`, `source-context.ts`.
+- **Deleted plugins:** `billing-identity.ts` (replaced by H3 `proxy_exchanges`; zero per-call non-ChatGPT login-note JSONL `[ap:HAOAN5]`) and `retired-conductor-guard.ts`.
 - **Proxy invariants (`scripts/engine/proxy/{schema,store}.py`):** `wire_account_id` and `wire_account_kind` are paired `NULL` or both non-null (`chatgpt_account_id` | `opencode_credential_id`); `state='completed'` requires `http_status` + `stream_outcome` (`normal_end` | `read_error` | `write_error` | `unknown`); `state='failed'` requires `error_type`; `ended_at` is `NULL` iff `state='forwarded'`; zero proxy crash-protocol side tables (`[ap:95BZJ7]`).
