@@ -2,11 +2,12 @@
 """chatgpt_accounts.py — fixed-path ChatGPT account registry and R11 login evidence.
 
 Each label in ``~/.config/opencode-companion/chatgpt-accounts.json`` maps one native Codex login
-folder (``codex_home``) to its saved OpenCode credential ID (``opencode_credential_id``):
+folder (``codex_home``) to its saved OpenCode credential ID (``opencode_credential_id``) and optional
+non-secret ChatGPT OAuth account ID (``chatgpt_account_id``):
 
     {
-      "personal": {"codex_home": "/home/dan/.codex",      "opencode_credential_id": "cred_…"},
-      "work":     {"codex_home": "/home/dan/.codex-work", "opencode_credential_id": "cred_…"}
+      "personal": {"codex_home": "/home/dan/.codex",      "opencode_credential_id": "cred_…", "chatgpt_account_id": "acct_…"},
+      "work":     {"codex_home": "/home/dan/.codex-work", "opencode_credential_id": "cred_…", "chatgpt_account_id": "acct_…"}
     }
 
 Three facts are kept strictly separate:
@@ -27,7 +28,7 @@ from typing import Any, Callable
 
 INTEGRATION_ROUTE = "/api/integration"  # public, secret-free: Integration.Info[] with connections
 OPENAI_INTEGRATION_ID = "openai"
-FIELDS = ("codex_home", "opencode_credential_id")
+FIELDS = ("codex_home", "opencode_credential_id", "chatgpt_account_id")
 CODEX_QUOTA_NOTE = (
     "Codex credential auth/quota (`oc.sh usage --provider chatgpt`) is bound to that Codex home's "
     "own credential only and never proves OpenCode loaded the paired OpenCode credential or can "
@@ -55,6 +56,7 @@ class Account:
     label: str
     codex_home: Path
     credential_id: str | None = None
+    chatgpt_account_id: str | None = None
 
     @property
     def auth_path(self) -> Path:
@@ -98,7 +100,7 @@ def _home(value: Any, label: str, path: Path) -> Path:
 #   id=chatgpt-accounts@load_registry,
 #   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Reads the fixed-path ~/.config/opencode-companion/chatgpt-accounts.json (or explicit test path) label -> {codex_home, opencode_credential_id} registry; missing or malformed files raise RegistryError loudly with zero env override and zero legacy default.,
+#   comment=Reads the fixed-path ~/.config/opencode-companion/chatgpt-accounts.json (or explicit test path) label -> {codex_home, opencode_credential_id, chatgpt_account_id?} registry; validates unique non-empty strings without inferring chatgpt_account_id from auth.json or secrets, and raises RegistryError loudly on missing/malformed files.,
 # ]
 def load_registry(path: str | Path | None = None) -> dict[str, Account]:
     """Read configured ChatGPT accounts from the fixed registry path (or explicit test path).
@@ -145,6 +147,7 @@ def load_registry(path: str | Path | None = None) -> dict[str, Account]:
     accounts: dict[str, Account] = {}
     homes: dict[str, str] = {}
     credentials: dict[str, str] = {}
+    chatgpt_ids: dict[str, str] = {}
     for label, entry in raw.items():
         if not isinstance(label, str) or not label.strip():
             raise RegistryError(f"empty ChatGPT account label in {where}")
@@ -177,7 +180,23 @@ def load_registry(path: str | Path | None = None) -> dict[str, Account]:
                     f"credential {credential}; one saved credential is one account"
                 )
             credentials[credential] = label
-        accounts[label] = Account(label=label, codex_home=home, credential_id=credential)
+        chatgpt_id = entry.get("chatgpt_account_id")
+        if chatgpt_id is not None:
+            if not isinstance(chatgpt_id, str) or not chatgpt_id.strip():
+                raise RegistryError(f"the ChatGPT account {label} in {where} has an empty chatgpt_account_id")
+            chatgpt_id = chatgpt_id.strip()
+            if chatgpt_id in chatgpt_ids:
+                raise RegistryError(
+                    f"ChatGPT accounts {chatgpt_ids[chatgpt_id]} and {label} share chatgpt_account_id "
+                    f"{chatgpt_id}; one ChatGPT account id is one account"
+                )
+            chatgpt_ids[chatgpt_id] = label
+        accounts[label] = Account(
+            label=label,
+            codex_home=home,
+            credential_id=credential,
+            chatgpt_account_id=chatgpt_id,
+        )
     return accounts
 
 
@@ -394,19 +413,38 @@ def _open_default_room() -> tuple[Any | None, Any | None, str | None]:
     return opened, Room.over(opened), None
 
 
-def _account_exchange_evidence(room: Any, credential_id: str) -> tuple[str, str | None, dict[str, Any] | None, dict[str, Any] | None]:
-    """Read newest completed and newest failed R11 proxy_exchanges rows for one credential via Room."""
+def _pick_newer(first: dict[str, Any] | None, second: dict[str, Any] | None) -> dict[str, Any] | None:
+    if first is None:
+        return second
+    if second is None:
+        return first
+    t1 = first.get("ended_at")
+    t2 = second.get("ended_at")
+    if isinstance(t1, str) and isinstance(t2, str):
+        return first if t1 >= t2 else second
+    return first if t1 is not None else second
+
+
+def _account_exchange_evidence(
+    room: Any,
+    wire_account_id: str,
+    *,
+    expected_kind: str,
+) -> tuple[str, str | None, dict[str, Any] | None, dict[str, Any] | None]:
+    """Read newest completed and newest failed R11 proxy_exchanges rows for one wire identity and kind via Room."""
     last_completed: dict[str, Any] | None = None
     last_failed: dict[str, Any] | None = None
     cursor: str | None = None
     while True:
-        ans = room.proxy_exchanges_by_account(credential_id, limit=200, cursor=cursor)
+        ans = room.proxy_exchanges_by_account(wire_account_id, limit=200, cursor=cursor)
         if not ans.get("ok"):
             reason = str(ans.get("code") or "room_error")
             detail = ans.get("message")
             return "not_known", f"{reason}: {detail}" if detail else reason, None, None
         for item in ans.get("items") or []:
             if not isinstance(item, dict):
+                continue
+            if item.get("wire_account_kind") != expected_kind:
                 continue
             state = item.get("state")
             if last_completed is None and state == "completed":
@@ -431,9 +469,12 @@ def _account_exchange_evidence(room: Any, credential_id: str) -> tuple[str, str 
                 }
             if last_completed is not None and last_failed is not None:
                 return "ok", None, last_completed, last_failed
-        if not ans.get("has_more") or not ans.get("cursor"):
+        if not ans.get("has_more"):
             break
-        cursor = ans["cursor"]
+        next_cursor = ans.get("next_cursor")
+        if not isinstance(next_cursor, str) or not next_cursor:
+            raise RuntimeError("Room.proxy_exchanges_by_account returned has_more=True without next_cursor")
+        cursor = next_cursor
     if last_completed is None and last_failed is None:
         return "not_known", "no_proxy_exchanges_recorded", None, None
     return "ok", None, last_completed, last_failed
@@ -443,7 +484,7 @@ def _account_exchange_evidence(room: Any, credential_id: str) -> tuple[str, str 
 #   id=chatgpt-accounts@login_evidence,
 #   slice_labels=opc-basic,opc-agents-prompts,opc-provider-billing,
 #   kind=ast,
-#   comment=Keeps three ChatGPT facts strictly separate with zero age thresholds or swallows: (1) live GET /api/integration active selection, (2) Codex auth/quota distinctness (never proving OpenCode inference usability), and (3) direct R11 Room.proxy_exchanges_by_account newest completed and newest failed rows labelled sent_and_answered.,
+#   comment=Keeps three ChatGPT facts strictly separate with zero age thresholds or swallows: (1) live GET /api/integration active selection, (2) Codex auth/quota distinctness (never proving OpenCode inference usability), and (3) direct R11 Room.proxy_exchanges_by_account newest completed and newest failed rows queried strictly by declared chatgpt_account_id and/or opencode_credential_id with wire_account_kind separation and next_cursor pagination.,
 # ]
 def login_evidence(
     path: str | Path | None = None,
@@ -456,7 +497,8 @@ def login_evidence(
     """Return strictly separated live active selection, Codex distinctness, and R11 proxy_exchanges evidence.
 
     Propagates RegistryError loudly when chatgpt-accounts.json is absent or malformed.
-    Reads R11 proxy_exchanges directly via Room without age thresholds or secret decoding.
+    Reads R11 proxy_exchanges directly via Room without age thresholds or secret decoding,
+    keeping ``chatgpt_account_id`` and ``opencode_credential_id`` strictly separated by ``wire_account_kind``.
     """
     del now  # zero age-threshold classification; retained only for pinned caller signature compatibility
     registry = load_registry(path)
@@ -483,10 +525,16 @@ def login_evidence(
                 if not live_active["known"] or account.credential_id is None
                 else account.credential_id == live_active["credential_id"]
             )
-            if account.credential_id is None:
+            lookups: list[tuple[str, str]] = []
+            if account.chatgpt_account_id is not None:
+                lookups.append((account.chatgpt_account_id, "chatgpt_account_id"))
+            if account.credential_id is not None:
+                lookups.append((account.credential_id, "opencode_credential_id"))
+
+            if not lookups:
                 ex_status, ex_reason, last_completed, last_failed = (
                     "not_known",
-                    "no_opencode_credential_id",
+                    "no_account_identity_declared",
                     None,
                     None,
                 )
@@ -498,16 +546,34 @@ def login_evidence(
                     None,
                 )
             else:
-                ex_status, ex_reason, last_completed, last_failed = _account_exchange_evidence(
-                    target_room, account.credential_id
-                )
-                if ex_reason and ex_reason.startswith("unknown_coverage"):
-                    store_status = "not_known"
-                    store_reason = ex_reason
+                last_completed = None
+                last_failed = None
+                room_error: str | None = None
+                for wire_id, expected_kind in lookups:
+                    st, rsn, lc, lf = _account_exchange_evidence(
+                        target_room, wire_id, expected_kind=expected_kind
+                    )
+                    if st == "not_known" and rsn != "no_proxy_exchanges_recorded":
+                        room_error = rsn
+                        if rsn and rsn.startswith("unknown_coverage"):
+                            store_status = "not_known"
+                            store_reason = rsn
+                        break
+                    last_completed = _pick_newer(last_completed, lc)
+                    last_failed = _pick_newer(last_failed, lf)
+                if room_error is not None:
+                    ex_status, ex_reason, last_completed, last_failed = "not_known", room_error, None, None
+                elif last_completed is not None or last_failed is not None:
+                    ex_status, ex_reason = "ok", None
+                elif account.chatgpt_account_id is None:
+                    ex_status, ex_reason = "not_known", "chatgpt_account_id_not_declared"
+                else:
+                    ex_status, ex_reason = "not_known", "no_proxy_exchanges_recorded"
             account_rows.append({
                 "label": label,
                 "active": active_match,
                 "credential_bound": account.credential_id is not None,
+                "chatgpt_account_id_declared": account.chatgpt_account_id is not None,
                 "codex_auth_present": account.auth_path.is_file(),
                 "inference_usability": "not_known",
                 "evidence_kind": "sent_and_answered",
@@ -628,6 +694,7 @@ def list_accounts(path: str | Path | None = None, get: Get | None = None) -> dic
             "label": account.label,
             "codex_home": str(account.codex_home),
             "opencode_credential_id": account.credential_id,
+            "chatgpt_account_id": account.chatgpt_account_id,
             "auth_present": account.auth_path.is_file(),
             "active": (
                 None

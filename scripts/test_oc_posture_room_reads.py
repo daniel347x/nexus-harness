@@ -13,16 +13,34 @@ import json
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
 from typing import Any
 
 import pytest
 
+import chatgpt_accounts
+from claude_headless import accounts as claude_accounts
+from claude_headless import census as claude_census
 import oc_posture
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 POSTURE_SRC = (SCRIPTS_DIR / "oc_posture.py").read_text(encoding="utf-8")
 STATEMENTS_SRC = (SCRIPTS_DIR / "oc_allocator_statements.py").read_text(encoding="utf-8")
 QUEUE_SRC = (SCRIPTS_DIR / "oc_allocator_queue.py").read_text(encoding="utf-8")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_live_owners(tmp_path, monkeypatch):
+    """Ensure zero posture test ever reads live HOME registries, Neon login token, or live OpenCode HTTP."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(claude_census, "NEON_LOGIN_PATH", tmp_path / "neon-oauth-token.json")
+
+    def _offline_integrations(route: str, timeout: int | None = None):
+        raise ConnectionRefusedError("offline in tests")
+
+    monkeypatch.setattr(chatgpt_accounts, "_public_integrations", _offline_integrations)
 
 
 def _make_usage_db(path: Path, *, rows_calls: list[tuple] = (), rows_sessions: list[tuple] = (),
@@ -98,6 +116,8 @@ class _StubRoom:
         programs_error: dict | None = None,
         program_errors: dict[str, dict] | None = None,
         session_errors: dict[str, dict] | None = None,
+        login_selection_row: dict | None = None,
+        login_selection_error: dict | None = None,
     ) -> None:
         self.store = _DummyStore()
         self.calls: list[str] = []
@@ -113,6 +133,8 @@ class _StubRoom:
         self._programs_error = programs_error
         self._program_errors = dict(program_errors or {})
         self._session_errors = dict(session_errors or {})
+        self._login_selection_row = login_selection_row
+        self._login_selection_error = login_selection_error
 
     def allocator_queue(self, **kwargs: Any) -> dict:
         self.calls.append("allocator_queue")
@@ -159,6 +181,16 @@ class _StubRoom:
         if row is None:
             return {"ok": False, "code": "not_found", "error": {"code": "not_found", "message": f"session not found: {sid}"}}
         return {"ok": True, "data": dict(row), "error": None}
+
+    def login_selection(self, **kwargs: Any) -> dict:
+        self.calls.append("login_selection")
+        if self._login_selection_error is not None:
+            return self._login_selection_error
+        return {
+            "ok": True,
+            "data": dict(self._login_selection_row) if self._login_selection_row is not None else None,
+            "error": None,
+        }
 
 
 def test_pause_unreadable_is_unknown(tmp_path):
@@ -309,7 +341,8 @@ def test_read_path_writes_nothing(tmp_path):
             "note": "planned",
         }]
         assert all(
-            c in ("allocator_queue", "allocator_holds", "allocator_spikes", "programs") or c.startswith(("program:", "session:"))
+            c in ("allocator_queue", "allocator_holds", "allocator_spikes", "programs", "login_selection")
+            or c.startswith(("program:", "session:"))
             for c in room.calls
         )
     finally:
@@ -391,10 +424,16 @@ def test_posture_decides_nothing_and_has_no_band(tmp_path, monkeypatch):
         raise RuntimeError("socket refused")
 
     monkeypatch.setattr(oc_usage_api, "read_provider", fake_read_provider)
-    meters = oc_posture.read_provider_meters(providers=["claude", "kimi", "go"], now=now)
+    meters = oc_posture.read_provider_meters(
+        providers=["claude", "kimi", "go"],
+        now=now,
+        room=room,
+        claude_registry_path=tmp_path / "missing-claude-accounts.json",
+    )
     by_prov = {m["provider"]: m for m in meters}
     assert by_prov["claude"]["status"] == "not_known"
-    assert "pending F1" in by_prov["claude"]["error"]
+    assert "pending F1" not in by_prov["claude"]["error"]
+    assert "FileNotFoundError" in by_prov["claude"]["error"]
     assert by_prov["kimi"]["status"] == "ok"
     assert by_prov["go"]["status"] == "not_known"
     assert "socket refused" in by_prov["go"]["error"]
@@ -441,7 +480,10 @@ def test_no_selected_login_fallback(tmp_path, monkeypatch):
     room = _StubRoom()
     with oc_posture.open_usage_db_ro(db) as conn:
         report = oc_posture.build_posture(conn, now=now, room=room, provider_readings=[])
-    assert report["selected"] == {"claude": "not known", "chatgpt": "not known"}
+    assert report["selected"]["claude"] == "not known (unrecorded)"
+    assert report["selected"]["chatgpt"].startswith("not known (")
+    assert "work" not in report["selected"]["claude"]
+    assert "gpt-acct" not in report["selected"]["chatgpt"]
 
 
 def test_no_propose_logins_runaways_or_read_view():
@@ -468,9 +510,10 @@ def test_no_propose_logins_runaways_or_read_view():
             imported_modules.add(node.module)
     for forbidden_mod in (
         "engine.meta", "engine.meta.rules", "usage_db_quota", "oc_subscriptions",
-        "oc_seal_ledger", "program_cards", "oc_view_now", "oc_backend", "oc_usage", "usage_db_sources",
+        "oc_seal_ledger", "program_cards", "oc_view_now", "oc_backend", "usage_db_sources",
     ):
         assert forbidden_mod not in imported_modules, f"forbidden import in oc_posture.py: {forbidden_mod}"
+    assert "pending F1 design" not in POSTURE_SRC
 
 
 def test_room_error_refuses_not_swallowed(tmp_path, monkeypatch, capsys):
@@ -544,6 +587,7 @@ def test_usage_db_opened_read_only_never_writable(tmp_path, monkeypatch, capsys)
         assert kwargs.get("uri") is True
 
         monkeypatch.setattr(oc_posture, "_open_room", lambda: _StubRoom())
+        monkeypatch.setattr(oc_posture, "read_provider_meters", lambda **kwargs: [])
         connect_calls.clear()
         rc = oc_posture.main(["--json", "--db", str(bad_db)])
         assert rc == 2
@@ -872,3 +916,165 @@ def test_render_missing_hold_state_and_non_bool_paused_not_guessed():
     assert " · unpaused · " in p_false
     assert " · paused · " not in p_false
     assert "pause unknown" not in p_false
+
+
+def test_wo12_live_claude_readings_selected_logins_and_replay(tmp_path, monkeypatch):
+    """WO-12: posture reads real F1 Claude accounts, Room.login_selection(), and live ChatGPT active; replay stays not known with zero live calls."""
+    import oc_usage_api
+    from engine.alloc import schema as alloc_schema
+    from engine.login import schema as login_schema
+    from engine.room import Room
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    now = 1_797_300_000.0
+    db = _make_usage_db(tmp_path / "usage.sqlite")
+
+    # Set up real enrolled Claude account folder + credentials + registry on tmp_path.
+    claude_dir = tmp_path / "claude-home"
+    claude_dir.mkdir()
+    (claude_dir / ".credentials.json").write_text(
+        json.dumps({"claudeAiOauth": {"accessToken": "tok_test_home"}}),
+        encoding="utf-8",
+    )
+    home_email = "home@example.com"
+    home_ident = claude_accounts.email_identity(home_email)
+    claude_reg = tmp_path / "claude-accounts.json"
+    claude_reg.write_text(
+        json.dumps({
+            "emails": {"home": home_email},
+            "directories": [str(claude_dir)],
+            "scopes": {"home": "acc-1/org-1"},
+            "folders": {"home": str(claude_dir)},
+        }),
+        encoding="utf-8",
+    )
+
+    def fake_auth_runner(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({
+                "loggedIn": True,
+                "authMethod": "claude.ai",
+                "apiProvider": "firstParty",
+                "subscriptionType": "max_20x",
+                "email": home_email,
+            }),
+            stderr="",
+        )
+
+    def fake_claude_fetch(url: str, headers):
+        assert headers["Authorization"] == "Bearer tok_test_home"
+        if "profile" in url:
+            return 200, {"account": {"uuid": "acc-1", "email": home_email}, "organization": {"uuid": "org-1"}}
+        return 200, {
+            "five_hour": {"utilization": 18.0, "resets_at": "2026-12-16T10:00:00Z"},
+            "seven_day": {"utilization": 42.5, "resets_at": "2026-12-22T00:00:00Z"},
+        }
+
+    # Set up real ChatGPT account registry and stubbed public /api/integration reader.
+    cg_reg = tmp_path / "chatgpt-accounts.json"
+    cg_reg.write_text(
+        json.dumps({
+            "work": {"codex_home": str(tmp_path / "codex-work"), "opencode_credential_id": "cred_work"},
+            "personal": {"codex_home": str(tmp_path / "codex-personal"), "opencode_credential_id": "cred_personal"},
+        }),
+        encoding="utf-8",
+    )
+
+    def fake_cg_get(route: str):
+        assert route == "/api/integration"
+        return [{
+            "id": "openai",
+            "connections": [
+                {"type": "credential", "id": "cred_work", "label": "Work", "method": "oauth"},
+                {"type": "credential", "id": "cred_personal", "label": "Personal", "method": "oauth"},
+            ],
+        }]
+
+    # Real Store.memory() + Room.over(store) with real login_selection row.
+    store = Store.memory()
+    state_schema.ensure(store)
+    alloc_schema.ensure(store)
+    login_schema.ensure(store)
+    with store.write("login") as tx:
+        tx.execute(
+            "INSERT INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at, selected_by) "
+            "VALUES ('claude', 'home', ?, ?, 'acc-1/org-1', 1, '2026-12-16T00:00:00Z', 'cc-mgr')",
+            (str(claude_dir), home_ident),
+        )
+
+    monkeypatch.setattr(oc_usage_api, "active_providers", lambda: [])
+    try:
+        room = Room.over(store)
+        with oc_posture.open_usage_db_ro(db) as conn:
+            report = oc_posture.build_posture(
+                conn,
+                now=now,
+                replay=False,
+                room=room,
+                claude_registry_path=claude_reg,
+                claude_fetch=fake_claude_fetch,
+                claude_auth_runner=fake_auth_runner,
+                chatgpt_registry_path=cg_reg,
+                chatgpt_get=fake_cg_get,
+            )
+
+        assert len(report["providers"]) == 1
+        claude_row = report["providers"][0]
+        assert claude_row["provider"] == "claude"
+        assert claude_row["ok"] is True and claude_row["status"] == "ok"
+        assert claude_row["account"]["label"] == "home"
+        assert claude_row["account"]["active"] is True
+        win_by_label = {w["label"]: w["percent_used"] for w in claude_row["windows"]}
+        assert win_by_label["five-hour"] == 18.0
+        assert win_by_label["weekly"] == 42.5
+
+        assert report["selected"]["claude"] == f"home ({home_ident})"
+        assert report["selected"]["chatgpt"] == "work (cred_work)"
+
+        rendered = oc_posture.render(report)
+        assert "claude:home · ok" in rendered
+        assert "18.0% used" in rendered and "42.5% used" in rendered
+        assert f"claude: home ({home_ident})" in rendered
+        assert "chatgpt: work (cred_work)" in rendered
+        assert "pending F1" not in rendered
+
+        # Unmapped live OpenAI credential reports credential id with (unmapped) rather than guessing a label.
+        unmapped_sel = oc_posture.read_selected_logins(
+            room=room,
+            chatgpt_registry_path=cg_reg,
+            chatgpt_get=lambda route: [{
+                "id": "openai",
+                "connections": [{"type": "credential", "id": "cred_unlisted", "label": "Other", "method": "oauth"}],
+            }],
+        )
+        assert unmapped_sel["chatgpt"] == "cred_unlisted (unmapped)"
+
+        # Room error on login_selection reports honest not known naming the error.
+        err_room = _StubRoom(
+            login_selection_error={"ok": False, "error": {"code": "unknown_coverage", "message": "login table absent"}}
+        )
+        err_sel = oc_posture.read_selected_logins(room=err_room, chatgpt_registry_path=cg_reg, chatgpt_get=fake_cg_get)
+        assert err_sel["claude"] == "not known (login table absent)"
+
+        # replay=True makes ZERO live calls to Room.login_selection, chatgpt_accounts.opencode_active, or oc_usage.
+        replay_room = _StubRoom()
+        with oc_posture.open_usage_db_ro(db) as conn:
+            replay_report = oc_posture.build_posture(
+                conn,
+                now=now,
+                replay=True,
+                room=replay_room,
+                claude_registry_path=claude_reg,
+                claude_fetch=lambda *a, **k: pytest.fail("replay must not fetch Claude usage"),
+                claude_auth_runner=lambda *a, **k: pytest.fail("replay must not run Claude auth"),
+                chatgpt_registry_path=cg_reg,
+                chatgpt_get=lambda *a, **k: pytest.fail("replay must not read live OpenCode integration"),
+            )
+        assert replay_report["providers"] == []
+        assert replay_report["selected"] == {"claude": "not known", "chatgpt": "not known"}
+        assert "login_selection" not in replay_room.calls
+    finally:
+        store.close()

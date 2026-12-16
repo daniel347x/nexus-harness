@@ -56,15 +56,13 @@ def _subscription_allowed_provider_data() -> dict[str, set[str]]:
 
 
 def _subscription_switch_modes() -> dict[str, tuple[str, ...]]:
-    """Switch modes supported per provider; Neon supports manual instructions only."""
+    """Switch modes supported per provider, read straight from config/allocator-providers.json."""
     modes: dict[str, tuple[str, ...]] = {}
     for provider in _ap.subscription_providers():
-        if provider == "neon":
-            modes[provider] = ("manual",)
-            continue
         spec = _ap.provider_spec(provider)
-        if spec["switch_unsupported_reason"] is None:
-            modes[provider] = tuple(spec["capabilities"]["switch_modes"])
+        declared = tuple(spec["capabilities"]["switch_modes"])
+        if spec["switch_unsupported_reason"] is None or declared:
+            modes[provider] = declared
     return modes
 
 
@@ -853,16 +851,11 @@ def _normalize_banked(rows: Any) -> list[dict] | None:
 #   id=oc-subscriptions@static_capabilities,
 #   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Declare account coverage from config/allocator-providers.json without wake renewal hooks, Neon synthetic host special-cases, or ledger allowance concurrency synthesis.,
+#   comment=Declare account coverage straight from config/allocator-providers.json with zero compensating renew or Neon switch_modes overrides, adjusting only dynamic at_limit and ledger model_families.,
 # ]
 def _static_capabilities(provider: str, account: Account | None, raw: dict | None = None) -> dict:
     spec = _ap.provider_spec(provider)
     base = copy.deepcopy(spec["capabilities"])
-    base["renew"] = "none"
-    if provider == "neon":
-        base["switch_modes"] = ["manual"]
-        base["model_families"] = ["antigravity/"]
-        return base
     if provider == "claude":
         extra = (raw or {}).get("extra_usage") if isinstance(raw, dict) else None
         enabled = isinstance(extra, dict) and extra.get("is_enabled") is True and extra.get("spend_limit_reached") is not True

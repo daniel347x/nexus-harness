@@ -606,3 +606,22 @@ def test_validate_rejects_undeclared_or_malformed_bracket_codes(tmp_path):
         with pytest.raises(providers.ProviderDataError) as caught:
             providers.load_provider_data(p)
         assert expected_where in str(caught.value)
+
+
+def test_provider_capabilities_reconciled_single_truth():
+    """WO-2: config/allocator-providers.json holds zero read-time renewals, zero Neon selected_at/record, zero deleted ledger settings."""
+    data = providers.load_provider_data()
+    for meter_id, row in data["providers"].items():
+        renew = row["capabilities"]["renew"]
+        assert renew not in ("automatic", "background"), f"{meter_id} still has read-time renew={renew!r}"
+        expected_renew = "explicit" if meter_id == "grok" else "none"
+        assert renew == expected_renew, f"{meter_id}: expected renew={expected_renew!r}, got {renew!r}"
+
+    neon = data["providers"]["neon"]
+    assert neon["settings_keys"] == []
+    assert neon["capabilities"]["switch_modes"] == ["manual"]
+
+    ledger = data["providers"]["ledger"]
+    assert ledger["settings_keys"] == ["providers"]
+    for deleted_key in ("concurrency", "limits", "windows"):
+        assert deleted_key not in ledger["settings_keys"]

@@ -96,6 +96,11 @@ def test_registry_path_is_fixed_and_ignores_env(monkeypatch, tmp_path):
       "work": {"codex_home": "{home}", "opencode_credential_id": "cred_b"}}, "share codex_home"),
     ({"personal": {"codex_home": "{home}", "opencode_credential_id": "cred_a"},
       "work": {"codex_home": "{other}", "opencode_credential_id": "cred_a"}}, "share OpenCode credential"),
+    ({"personal": {"codex_home": "{home}", "chatgpt_account_id": ""}}, "empty chatgpt_account_id"),
+    ({"personal": {"codex_home": "{home}", "chatgpt_account_id": "   "}}, "empty chatgpt_account_id"),
+    ({"personal": {"codex_home": "{home}", "chatgpt_account_id": 42}}, "empty chatgpt_account_id"),
+    ({"personal": {"codex_home": "{home}", "chatgpt_account_id": "acct_dup"},
+      "work": {"codex_home": "{other}", "chatgpt_account_id": "acct_dup"}}, "share chatgpt_account_id"),
 ])
 def test_registry_rejects_unsafe_or_ambiguous_bindings(tmp_path, data, why):
     raw = json.dumps(data).replace("{home}", str(tmp_path / "home")).replace("{other}", str(tmp_path / "other"))
@@ -397,3 +402,33 @@ def test_use_account_http_refusal_and_lost_reply_no_retry_no_rollback(tmp_path):
     lost = cli.use_account(registry["work"], get=get, post=lost_post)
     assert lost["ok"] is False and lost["phase"] == "not_known" and lost["restored"] is False
     assert lost["attempted"] is True and lost["active_after"] is None and len(posts) == 1
+
+
+def test_registry_accepts_optional_chatgpt_account_id_without_inferring_from_auth_json(tmp_path, monkeypatch):
+    """WO-7: optional non-secret chatgpt_account_id is loaded and listed; never inferred from codex_home/auth.json."""
+    a, b = _homes(tmp_path)
+    auth = Path(b) / "auth.json"
+    auth.parent.mkdir(parents=True)
+    auth.write_text(json.dumps({"chatgpt_account_id": "acct_secret_must_never_be_read"}), encoding="utf-8")
+
+    original_open = Path.open
+
+    def no_auth_open(p, *args, **kwargs):
+        assert p != auth, "load_registry must never open codex_home/auth.json to infer chatgpt_account_id"
+        return original_open(p, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", no_auth_open)
+    reg_path = _write(tmp_path, {
+        "personal": {"codex_home": a, "opencode_credential_id": "cred_a", "chatgpt_account_id": " acct_personal_1 "},
+        "work": {"codex_home": b, "opencode_credential_id": "cred_b"},
+    })
+    loaded = ca.load_registry(reg_path)
+    assert loaded["personal"].chatgpt_account_id == "acct_personal_1"
+    assert loaded["work"].chatgpt_account_id is None
+
+    listed = ca.list_accounts(reg_path, get=lambda *a, **k: _public([
+        {"type": "credential", "id": "cred_a", "label": "Personal", "method": "oauth"},
+    ]))
+    by_label = {row["label"]: row for row in listed["accounts"]}
+    assert by_label["personal"]["chatgpt_account_id"] == "acct_personal_1"
+    assert by_label["work"]["chatgpt_account_id"] is None

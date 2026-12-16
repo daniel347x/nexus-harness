@@ -1266,7 +1266,7 @@
       "capabilities": {
         "quota_kind": "both",
         "read_usage": true,
-        "renew": "background",
+        "renew": "none",
         "switch_modes": [
           "new_work",
           "migrate"
@@ -1299,7 +1299,7 @@
       "capabilities": {
         "quota_kind": "windows",
         "read_usage": true,
-        "renew": "automatic",
+        "renew": "none",
         "switch_modes": [
           "activate"
         ],
@@ -1393,7 +1393,7 @@
       "capabilities": {
         "quota_kind": "windows",
         "read_usage": true,
-        "renew": "background",
+        "renew": "explicit",
         "switch_modes": [],
         "running_account_semantics": "unknown",
         "switch_spends_quota": null,
@@ -1483,7 +1483,7 @@
       "capabilities": {
         "quota_kind": "both",
         "read_usage": true,
-        "renew": "background",
+        "renew": "none",
         "switch_modes": [],
         "running_account_semantics": "unknown",
         "switch_spends_quota": null,
@@ -1598,16 +1598,13 @@
       ],
       "switch_unsupported_reason": "Dan selects the account through the official native sign-in flow; no automatic switching is implemented",
       "credential_kind": "local",
-      "settings_keys": [
-        "selected_at"
-      ],
+      "settings_keys": [],
       "capabilities": {
         "quota_kind": "windows",
         "read_usage": true,
         "renew": "none",
         "switch_modes": [
-          "manual",
-          "record"
+          "manual"
         ],
         "running_account_semantics": "unknown",
         "switch_spends_quota": false,
@@ -1633,15 +1630,12 @@
       "switch_unsupported_reason": "a usage-ledger estimate has no login of its own; switch the provider's own account instead",
       "credential_kind": "ledger",
       "settings_keys": [
-        "concurrency",
-        "limits",
-        "providers",
-        "windows"
+        "providers"
       ],
       "capabilities": {
         "quota_kind": "windows",
         "read_usage": true,
-        "renew": "background",
+        "renew": "none",
         "switch_modes": [],
         "running_account_semantics": "unknown",
         "switch_spends_quota": null,
