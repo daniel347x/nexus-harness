@@ -370,50 +370,28 @@ def _no_live_doorbell_registry(tmp_path, monkeypatch):
 #   id=oc-conftest@_private_standing_agent_state,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Autouse standing-agent state isolation: eagerly imports oc_allocator_agent to redirect its STATE_DIR into tmp_path/allocator-agent and registers _guard_module_on_import("oc_inbox_agent", ...) to redirect oc_inbox_agent.STATE_DIR into tmp_path/inbox-agent on import or reload.,
+#   comment=Autouse standing-agent state isolation: eagerly imports oc_allocator_agent to redirect its STATE_DIR into tmp_path/allocator-agent; rebuilt oc_inbox_agent holds zero module-level live paths.,
 # ]
 @pytest.fixture(autouse=True)
 def _private_standing_agent_state(tmp_path, monkeypatch):
-    """Steering and status tests read and write only private inbox and allocator registrations."""
+    """Steering and status tests read and write only private allocator registrations."""
     import oc_allocator_agent
     monkeypatch.setattr(oc_allocator_agent, "STATE_DIR", tmp_path / "allocator-agent")
-    with _guard_module_on_import(
-        "oc_inbox_agent",
-        lambda mod: monkeypatch.setattr(mod, "STATE_DIR", tmp_path / "inbox-agent"),
-    ):
-        yield
 
 
 # @beacon[
 #   id=oc-conftest@_private_engine_store,
 #   slice_labels=opc-stores,
 #   kind=ast,
-#   comment=Autouse engine store, send-refusal, and inbox _SEATS guard: unconditionally points OC_ENGINE_DIR at tmp_path/engine, clears OC_STANDING_ROLES, and sets OC_ENGINE_SENDS=off so Door refuses live sends and host lifecycle calls; registers _guard_module_on_import("oc_inbox_agent", ...) to swap oc_inbox_agent._SEATS to a per-test dict and closes every opened store and clears the dict in baseline plain teardown to prevent FD exhaustion past select()'s 1023 limit.,
+#   comment=Autouse engine store and send-refusal guard: unconditionally points OC_ENGINE_DIR at tmp_path/engine, clears OC_STANDING_ROLES, and sets OC_ENGINE_SENDS=off so Door refuses live sends and host lifecycle calls.,
 # ]
 @pytest.fixture(autouse=True)
 def _private_engine_store(tmp_path, monkeypatch):
     """No test may open the live engine store or read another declarations file: Store.open() finds its folder here
-    (scripts/engine/store.py, OC_ENGINE_DIR), and the standing roles are the shipped ones unless a test says otherwise.
-
-    The store is the test's own, so the inbox's Seats on it (oc_inbox_agent.seats(), kept one per store path for the
-    life of a process) are too: they are closed when the test ends, whichever thread opened them (oc_managers reads the
-    inbox through asyncio.to_thread; any thread may use or close an engine store). Kept, every such test would leave its
-    store open (three descriptors: the file, -wal and -shm) to the end of the run; a long run passes descriptor 1023,
-    and select() refuses a socket numbered above it (the payload proxy's tests then fail, spin and hang)."""
+    (scripts/engine/store.py, OC_ENGINE_DIR), and the standing roles are the shipped ones unless a test says otherwise."""
     monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
     monkeypatch.delenv("OC_STANDING_ROLES", raising=False)
     monkeypatch.setenv("OC_ENGINE_SENDS", "off")   # a Door built without fakes refuses: no test reaches a live session
-    opened: dict = {}
-    with _guard_module_on_import(
-        "oc_inbox_agent",
-        lambda mod: monkeypatch.setattr(mod, "_SEATS", opened),
-    ):
-        try:
-            yield
-        finally:
-            for seats in opened.values():
-                seats.store.close()
-            opened.clear()
 
 
 # @beacon[
