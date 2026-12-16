@@ -2992,3 +2992,90 @@ def test_wo12_clockless_originals_land_in_unknown_and_claude_cwd_none_not_slash(
         assert o_apath.name == f'opencode-{oc_id}.tar.gz'
     finally:
         srv.stop()
+
+
+def test_wo13_rowed_claude_explicit_paths_honored_and_unexpected_refused(env, tmp_path):
+    """WO-13 (F19): rowed Claude purge validates every caller-named --path (transcript, sibling dir,
+    and explicit run_dir when unrecorded), archives and deletes all of them under manifest verification,
+    and refuses loudly on any unexpected/conflicting/symlink extra --path even when transcript_path is recorded."""
+    env.set_cutover(BOOT_1)
+    env.set_boot_id(BOOT_2)
+
+    # A. Carried Claude row (transcript_path=None, run_dir=None) with BOTH --path <uuid>.jsonl and --path <run_dir>
+    #    (plus sibling dir) -> all validated, archived into .tar.gz, and unlinked!
+    c1_uuid = _uuid(992)
+    c1_sid = 'cc-' + c1_uuid
+    c1_tpath = _write_jsonl(env.claude_projects / 'wo13' / f'{c1_uuid}.jsonl', _claude_records('wo13 carried'))
+    c1_sib = env.claude_projects / 'wo13' / c1_uuid
+    (c1_sib / 'tool-results').mkdir(parents=True, exist_ok=True)
+    (c1_sib / 'tool-results' / 'out.txt').write_text('sibling-payload', encoding='utf-8')
+    c1_rd = env.host_state / c1_uuid
+    (c1_rd / 'g000001').mkdir(parents=True, exist_ok=True)
+    (c1_rd / 'g000001' / 'prompt.md').write_text('carried-run-prompt', encoding='utf-8')
+
+    env.insert_session(
+        c1_sid, engine='claude', transcript_path=None, run_dir=None, boot_id=None, drained_generation=None,
+    )
+    env.close_via_x6(c1_sid)
+
+    # Unexpected extra path on carried row MUST fail loudly and leave everything untouched!
+    extra_file = tmp_path / 'unexpected.jsonl'
+    extra_file.write_text('{"x":1}\n', encoding='utf-8')
+    bad_carried = trim.purge_one(
+        c1_sid, **env.sweep_kwargs(), paths=[str(c1_tpath), str(c1_rd), str(extra_file)],
+    )
+    assert bad_carried['ok'] is False and 'claude_explicit_path_unrecognized:' in bad_carried['reason']
+    assert c1_tpath.exists() and c1_rd.exists() and extra_file.exists()
+
+    # Unexpected extra directory with wrong basename MUST fail loudly too!
+    extra_dir = tmp_path / 'unrelated-dir'
+    extra_dir.mkdir()
+    bad_dir = trim.purge_one(
+        c1_sid, **env.sweep_kwargs(), paths=[str(c1_tpath), str(extra_dir)],
+    )
+    assert bad_dir['ok'] is False and 'claude_explicit_path_unrecognized:' in bad_dir['reason']
+    assert c1_tpath.exists() and extra_dir.exists()
+
+    # Symlink extra path MUST fail loudly!
+    sym_path = tmp_path / 'sym-link'
+    sym_path.symlink_to(c1_rd)
+    bad_sym = trim.purge_one(
+        c1_sid, **env.sweep_kwargs(), paths=[str(c1_tpath), str(sym_path)],
+    )
+    assert bad_sym['ok'] is False and 'claude_explicit_path_symlink:' in bad_sym['reason']
+    assert c1_tpath.exists() and c1_rd.exists()
+
+    # Valid --path <uuid>.jsonl, --path <sibling>, --path <run_dir> -> all archived & unlinked!
+    ok_carried = trim.purge_one(
+        c1_sid, **env.sweep_kwargs(), paths=[str(c1_tpath), str(c1_sib), str(c1_rd)],
+    )
+    assert ok_carried['ok'] is True and ok_carried['outcome'] == 'purged'
+    assert not c1_tpath.exists() and not c1_sib.exists() and not c1_rd.exists()
+    parsed1 = history.read_original(Path(ok_carried['archive_path']))
+    assert f'run/{c1_uuid}/g000001/prompt.md' in parsed1['members']
+    assert f'projects/wo13/{c1_uuid}.jsonl' in parsed1['members']
+    assert f'projects/wo13/{c1_uuid}/tool-results/out.txt' in parsed1['members']
+
+    # B. Rowed Claude session whose transcript_path & run_dir ARE ALREADY recorded:
+    #    passing an unexpected/conflicting --path MUST refuse loudly, never silently ignore it!
+    c2_uuid = _uuid(993)
+    c2_sid = 'cc-' + c2_uuid
+    c2_tpath = _write_jsonl(env.claude_projects / 'wo13' / f'{c2_uuid}.jsonl', _claude_records('wo13 recorded'))
+    c2_rd = env.host_state / c2_uuid
+    (c2_rd / 'g000001').mkdir(parents=True, exist_ok=True)
+    (c2_rd / 'g000001' / 'prompt.md').write_text('recorded-prompt', encoding='utf-8')
+    env.insert_session(
+        c2_sid, engine='claude', transcript_path=str(c2_tpath), run_dir=str(c2_rd), boot_id=BOOT_2,
+    )
+    env.close_via_x6(c2_sid)
+
+    bad_recorded = trim.purge_one(c2_sid, **env.sweep_kwargs(), paths=[str(extra_file)])
+    assert bad_recorded['ok'] is False and 'claude_explicit_path_unrecognized:' in bad_recorded['reason']
+    assert c2_tpath.exists() and c2_rd.exists()
+    assert env.room.purge(c2_sid)['data']['state'] == 'pending'
+
+    other_rd = tmp_path / 'alt-state' / c2_uuid
+    other_rd.mkdir(parents=True)
+    bad_conflict_rd = trim.purge_one(c2_sid, **env.sweep_kwargs(), paths=[str(other_rd)])
+    assert bad_conflict_rd['ok'] is False and 'claude_explicit_path_conflicts_recorded_run_dir:' in bad_conflict_rd['reason']
+    assert c2_tpath.exists() and c2_rd.exists() and other_rd.exists()

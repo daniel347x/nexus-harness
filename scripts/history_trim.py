@@ -1223,6 +1223,74 @@ def _claude_carried_archive_path(con, key, sources):
     return None
 
 
+def _resolve_claude_rowed_paths(target, facts, explicit_paths, *, con, sources):
+    """Validate every caller-supplied --path for a rowed Claude purge (F19 / WO-13).
+
+    Returns (transcript_path, run_dir). Refuses loudly on any missing, symlink, conflicting,
+    or unrecognized path; never silently ignores extra paths even when transcript_path is recorded.
+    """
+    native = target.removeprefix('cc-')
+    recorded_tpath = facts.get('transcript_path')
+    recorded_run_dir = facts.get('run_dir')
+    tpath = recorded_tpath
+    run_dir = recorded_run_dir
+
+    explicit_dirs = []
+    if explicit_paths:
+        norm_recorded_tpath = os.path.abspath(str(recorded_tpath)) if recorded_tpath else None
+        explicit_tpath = None
+        for raw in explicit_paths:
+            if not isinstance(raw, (str, Path)) or not str(raw).strip():
+                raise PurgeHold(f'claude_explicit_path_invalid:{raw!r}')
+            p = Path(raw)
+            if not os.path.lexists(p):
+                raise PurgeHold(f'claude_explicit_path_missing:{p}')
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                raise PurgeHold(f'claude_explicit_path_symlink:{p}')
+            if stat.S_ISREG(st.st_mode):
+                if p.name != native + '.jsonl':
+                    raise PurgeHold(f'claude_explicit_path_unrecognized:{p}')
+                norm_p = os.path.abspath(str(p))
+                if norm_recorded_tpath is not None and norm_p != norm_recorded_tpath:
+                    raise PurgeHold(f'claude_explicit_path_conflicts_recorded_transcript:{p}')
+                if explicit_tpath is not None and norm_p != os.path.abspath(explicit_tpath):
+                    raise PurgeHold(f'claude_explicit_path_conflict_transcript:{p}')
+                explicit_tpath = str(p)
+            elif stat.S_ISDIR(st.st_mode):
+                explicit_dirs.append(p)
+            else:
+                raise PurgeHold(f'claude_explicit_path_not_regular_or_dir:{p}')
+        if not tpath and explicit_tpath is not None:
+            tpath = explicit_tpath
+
+    if not tpath:
+        tpath = _claude_carried_archive_path(con, 'claude:' + target, sources)
+    if not tpath:
+        raise PurgeHold('transcript_path_not_recorded')
+
+    norm_sib = os.path.abspath(str(Path(tpath).with_suffix('')))
+    norm_recorded_run_dir = os.path.abspath(str(recorded_run_dir)) if recorded_run_dir else None
+    explicit_run_dir = None
+    for p in explicit_dirs:
+        norm_p = os.path.abspath(str(p))
+        if norm_p == norm_sib:
+            continue
+        if norm_recorded_run_dir is not None:
+            if norm_p == norm_recorded_run_dir:
+                continue
+            raise PurgeHold(f'claude_explicit_path_conflicts_recorded_run_dir:{p}')
+        if p.name != native:
+            raise PurgeHold(f'claude_explicit_path_unrecognized:{p}')
+        if explicit_run_dir is not None and norm_p != os.path.abspath(explicit_run_dir):
+            raise PurgeHold(f'claude_explicit_path_conflict_run_dir:{p}')
+        explicit_run_dir = str(p)
+    if run_dir is None and explicit_run_dir is not None:
+        run_dir = explicit_run_dir
+
+    return tpath, run_dir
+
+
 def _collect_claude_files(transcript_path, run_dir, *, native_uuid, sources=None):
     """Build exact Claude archive members and disk manifest entries (non-symlink files only)."""
     file_specs = []  # (tar_name, disk_path, is_transcript, witness_key)
@@ -2540,8 +2608,12 @@ def _execute_rowed_purge(
         )
         if qhold:
             raise PurgeHold(qhold)
+
+        tpath, run_dir = _resolve_claude_rowed_paths(
+            target, facts, explicit_paths, con=con, sources=sources,
+        )
         live_hold = _claude_live_in_use(
-            [target], [facts.get('run_dir')],
+            [target], [run_dir],
             current_boot_id=current_boot,
             proc_root=proc_root,
             claude_sessions_dir=claude_sessions_dir,
@@ -2550,17 +2622,8 @@ def _execute_rowed_purge(
         if live_hold:
             raise PurgeHold(live_hold)
 
-        tpath = facts.get('transcript_path')
-        if not tpath:
-            if explicit_paths:
-                tpath = explicit_paths[0]
-            else:
-                tpath = _claude_carried_archive_path(con, 'claude:' + target, sources)
-        if not tpath:
-            raise PurgeHold('transcript_path_not_recorded')
-
         native = target.removeprefix('cc-')
-        file_specs, dirs = _collect_claude_files(tpath, facts.get('run_dir'), native_uuid=native, sources=sources)
+        file_specs, dirs = _collect_claude_files(tpath, run_dir, native_uuid=native, sources=sources)
         archive_path, archive_sha256, disk_entries = _build_claude_original(
             target, facts, file_specs, con=con, settings=settings,
         )
