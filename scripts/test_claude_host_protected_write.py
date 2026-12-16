@@ -234,28 +234,42 @@ def _seed_passing(eng: EngineStore, *, session_id: str, generation: int, native_
 
 
 @pytest.mark.parametrize(
-    "label,expected_code",
+    "label,expected_code,should_clear",
     [
-        ("ineligible_true", "readback_ineligible"),
-        ("missing_applied", "readback_missing_field"),
-        ("missing_model", "readback_missing_field"),
-        ("errors_null", "readback_errors"),
-        ("errors_nonlist", "readback_errors"),
-        ("errors_nonempty", "readback_errors"),
-        ("withheld_true", "readback_withheld"),
-        ("withheld_null", "readback_withheld"),
-        ("api_provider_other", "readback_ineligible"),
-        ("missing_api_provider", "readback_missing_field"),
-        ("api_key_set", "readback_ineligible"),
-        ("missing_served_settings_state", "readback_missing_field"),
-        ("served_settings_state_not_ok", "readback_ineligible"),
-        ("missing_sources", "readback_missing_field"),
-        ("sources_other", "readback_ineligible"),
-        ("flat_envelope", "readback_missing_field"),
-        ("excluded_family", "not_proved"),
+        # Positive other-provider or other/extra settings source -> refuse AND clear sessions.model + resident confirmations
+        ("api_provider_other", "readback_ineligible", True),
+        ("api_key_set", "readback_ineligible", True),
+        ("api_key_body", "readback_ineligible", True),
+        ("api_key_applied", "readback_ineligible", True),
+        ("sources_other", "readback_ineligible", True),
+        ("sources_extra", "readback_ineligible", True),
+        # Every other refusal -> refuse AND leave sessions.model + resident confirmations unchanged
+        ("readback_failed", "readback_failed", False),
+        ("flat_envelope", "readback_missing_field", False),
+        ("ineligible_true", "readback_ineligible", False),
+        ("missing_applied", "readback_missing_field", False),
+        ("missing_model", "readback_missing_field", False),
+        ("errors_null", "readback_errors", False),
+        ("errors_nonlist", "readback_errors", False),
+        ("errors_nonempty", "readback_errors", False),
+        ("withheld_true", "readback_withheld", False),
+        ("withheld_null", "readback_withheld", False),
+        ("missing_api_provider", "readback_missing_field", False),
+        ("api_provider_null", "readback_ineligible", False),
+        ("missing_served_settings_state", "readback_missing_field", False),
+        ("served_settings_state_pending", "readback_ineligible", False),
+        ("served_settings_state_stale_cache", "readback_ineligible", False),
+        ("served_settings_state_failed", "readback_ineligible", False),
+        ("served_settings_state_ineligible", "readback_ineligible", False),
+        ("missing_sources", "readback_missing_field", False),
+        ("sources_empty", "readback_ineligible", False),
+        ("excluded_family", "not_proved", False),
+        ("unrecognized_model", "not_proved", False),
     ],
 )
-def test_protected_write_readback_failures_clear_model_and_refuse(tmp_path, monkeypatch, label, expected_code):
+def test_protected_write_readback_refusals_clear_only_on_positive_other_route(
+    tmp_path, monkeypatch, label, expected_code, should_clear
+):
     from test_u23_c1a_host_and_mcp import _offline_world
 
     readback = real_get_settings_record()
@@ -268,10 +282,21 @@ def test_protected_write_readback_failures_clear_model_and_refuse(tmp_path, monk
         "withheld_true": ("withheld", True),
         "withheld_null": ("withheld", None),
         "api_key_set": ("apiKeySource", "env"),
-        "served_settings_state_not_ok": ("served_settings_state", "pending"),
+        "api_key_body": ("apiKey", "sk-test"),
+        "served_settings_state_pending": ("served_settings_state", "pending"),
+        "served_settings_state_stale_cache": ("served_settings_state", "stale_cache"),
+        "served_settings_state_failed": ("served_settings_state", "failed"),
+        "served_settings_state_ineligible": ("served_settings_state", "ineligible"),
         "sources_other": ("sources", [{"source": "policySettings", "settings": {}}]),
+        "sources_extra": (
+            "sources",
+            [{"source": "flagSettings", "settings": {}}, {"source": "policySettings", "settings": {}}],
+        ),
+        "sources_empty": ("sources", []),
     }
-    if label in changes:
+    if label == "readback_failed":
+        readback = {"status": "error", "error": "control failed"}
+    elif label in changes:
         key, value = changes[label]
         body[key] = value
     elif label == "missing_applied":
@@ -280,6 +305,10 @@ def test_protected_write_readback_failures_clear_model_and_refuse(tmp_path, monk
         body["applied"].pop("model")
     elif label == "api_provider_other":
         body["applied"]["apiProvider"] = "bedrock"
+    elif label == "api_provider_null":
+        body["applied"]["apiProvider"] = None
+    elif label == "api_key_applied":
+        body["applied"]["apiKeySource"] = "apiKeyHelper"
     elif label == "missing_api_provider":
         body["applied"].pop("apiProvider")
     elif label == "missing_served_settings_state":
@@ -290,6 +319,16 @@ def test_protected_write_readback_failures_clear_model_and_refuse(tmp_path, monk
         readback["response"] = body
     elif label == "excluded_family":
         body["applied"]["model"] = "deepseek-v4"
+    elif label == "unrecognized_model":
+        body["applied"]["model"] = "claude-unrecognized-99"
+
+    # Direct validator contract check: 4-tuple unpacking preserved and clear_model matches exactly.
+    v_res = host_mod.validate_protected_readback(readback, frozenset({"deepseek", "glm"}), TEST_CATALOG)
+    v_ok, _v_model, v_code, _v_detail = v_res
+    assert v_ok is False
+    assert v_code == expected_code
+    assert v_res.clear_model is should_clear
+
     eng, h = _offline_world(tmp_path, monkeypatch)
     _seed_protected_world(eng)
     h.model_catalog = TEST_CATALOG
@@ -311,6 +350,8 @@ def test_protected_write_readback_failures_clear_model_and_refuse(tmp_path, monk
         exec_id = res["execution_id"]
         sess = h.sessions[uid]
         sess.ready = True
+        sess.applied_model = "claude-opus-4-6"
+        sess.confirmed_canonical_model = "anthropic/claude-opus-4-6"
         with eng.write("state") as tx:
             session_writers.confirm_model(tx, session=exec_id, generation=1, model="anthropic/claude-opus-4-6")
 
@@ -320,8 +361,17 @@ def test_protected_write_readback_failures_clear_model_and_refuse(tmp_path, monk
         ans = await sess.send(generation=1, message_id=mid, native_id=f"nid-{label}", witness=w, text="secret", delivery="steer")
         assert ans["status"] == "refused"
         assert ans["code"] == expected_code
-        # §5.2 rev 15: failing protected readback clears sessions.model to NULL by CAS!
-        assert eng.read("SELECT model FROM sessions WHERE id = ?", (exec_id,))[0]["model"] is None
+        stored_model = eng.read("SELECT model FROM sessions WHERE id = ?", (exec_id,))[0]["model"]
+        if should_clear:
+            # §5.2:46 & §11.3:39: positive other-provider or other/extra-source report clears model + resident confirmations.
+            assert stored_model is None
+            assert sess.applied_model is None
+            assert sess.confirmed_canonical_model is None
+        else:
+            # §5.2:46 & §11.3:39: every other refusal preserves previously confirmed sessions.model + resident confirmations.
+            assert stored_model == "anthropic/claude-opus-4-6"
+            assert sess.applied_model == "claude-opus-4-6"
+            assert sess.confirmed_canonical_model == "anthropic/claude-opus-4-6"
 
         await h.stop_session(exec_id, 1, stop_grace_s=1.0, kill_grace_s=1.0)
         await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)

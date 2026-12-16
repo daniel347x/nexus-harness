@@ -584,7 +584,7 @@ def sessions_on_socket(socket: str, *, room: Any = None, store: Any = None) -> l
 #   id=oc-claude@cancel,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Close a non-Manager Claude session under I-3 using composed X6 close modules, durable request_close, and the I-8 passing-message wait before host close_session receives the recorded integer generation.,
+#   comment=Close a non-Manager Claude session under I-3 using composed X6 close modules, durable request_close, and the I-8 passing-message wait before host close_session receives the recorded integer generation and requires structured status already_absent or orphans_ended.,
 # ]
 def cancel(
     execution_id: str,
@@ -596,7 +596,7 @@ def cancel(
     env: Mapping[str, Any] | None = None,
     out: Callable[[str], Any] = print,
 ) -> dict[str, Any]:
-    """Compose I-8 close and X6, wait for passing messages, then stop the recorded generation; never close a Manager."""
+    """Compose I-8 close and X6, wait for passing messages, then stop the recorded generation and validate its structured close outcome; never close a Manager."""
     from engine.state import close_write_modules
     from engine.room import Room
     from engine.state import sessions as state_sessions
@@ -619,6 +619,33 @@ def cancel(
         state_sessions.wait_for_no_passing(active_store, session=eid)
         conn = host if host is not None else connect(wait=True)
         stop_res = conn.call("close_session", session_id=eid, generation=row["generation"], reason="close")
+        if not isinstance(stop_res, Mapping):
+            raise SeatError(
+                f"Claude host close_session failed for {eid}: "
+                f"status=None code='malformed_close_reply' pids=[] detail={stop_res!r}",
+                EXIT_ERROR,
+                code="malformed_close_reply",
+            )
+        stop_status = stop_res.get("status")
+        if stop_status not in ("already_absent", "orphans_ended"):
+            stop_code = stop_res.get("code")
+            stop_pids = stop_res.get("pids")
+            stop_detail = stop_res.get("detail")
+            err_code = (
+                stop_code.strip()
+                if isinstance(stop_code, str) and stop_code.strip()
+                else (
+                    stop_status
+                    if stop_status in ("not_known", "close_stuck")
+                    else "malformed_close_reply"
+                )
+            )
+            raise SeatError(
+                f"Claude host close_session did not stop {eid}: "
+                f"status={stop_status!r} code={stop_code!r} pids={stop_pids!r} detail={stop_detail!r}",
+                EXIT_ERROR,
+                code=err_code,
+            )
         out(f"🛑 {eid} closed" + (f" ({note.strip()})" if note.strip() else ""))
         return {"execution_id": eid, "close": closed_row, "stop": stop_res}
     finally:

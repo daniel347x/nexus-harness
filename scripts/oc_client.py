@@ -69,7 +69,7 @@ def _password(*, password: str | None = None) -> str:
         with open(os.path.expanduser(SERVICE_CONFIG), encoding="utf-8") as f:
             return _extract_service_password(json.load(f))
     out = subprocess.run(["wsl.exe", "-e", "sh", "-c", 'cat "$HOME/.config/opencode/service.json"'],
-                         capture_output=True, timeout=60)
+                         capture_output=True)
     if out.returncode != 0:
         raise RuntimeError("cannot read the OpenCode service password from WSL ~/.config/opencode/service.json: "
                            + out.stderr.decode("utf-8", "replace").strip()[:300])
@@ -88,9 +88,9 @@ def _unwrap(parsed: Any) -> Any:
 #   id=oc-client@oc_raw,
 #   slice_labels=opc-opencode-sessions,
 #   kind=ast,
-#   comment=Shared authenticated OpenCode HTTP boundary reading origin at the act from transport_routes.opencode_base() (or explicit throwaway-probe base_url=); preserves status plus wrapped JSON or text, returning HTTP errors while transport failures raise.,
+#   comment=Shared authenticated OpenCode HTTP boundary reading origin at the act from transport_routes.opencode_base() (or explicit throwaway-probe base_url=); imposes no client timeout by default (passing timeout to urlopen only when explicitly supplied), returning HTTP errors while transport failures raise.,
 # ]
-def oc_raw(method: str, path: str, body: Any = None, timeout: int = 60,
+def oc_raw(method: str, path: str, body: Any = None, timeout: float | None = None,
            *, password: str | None = None, base_url: str | None = None) -> tuple[int, Any]:
     """(status, parsed JSON — still wrapped — or text). Never raises on HTTP errors."""
     data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -98,8 +98,11 @@ def oc_raw(method: str, path: str, body: Any = None, timeout: int = 60,
     if data is not None:
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(_base_url(base_url=base_url) + path, data=data, method=method, headers=headers)
+    open_kwargs: dict[str, Any] = {}
+    if timeout is not None:
+        open_kwargs["timeout"] = timeout
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, **open_kwargs) as resp:
             raw = resp.read()
             status = resp.status
     except urllib.error.HTTPError as e:
@@ -112,7 +115,7 @@ def oc_raw(method: str, path: str, body: Any = None, timeout: int = 60,
         return status, raw.decode("utf-8", "replace")
 
 
-def oc_request(method: str, path: str, body: Any = None, timeout: int = 60,
+def oc_request(method: str, path: str, body: Any = None, timeout: float | None = None,
                *, password: str | None = None, base_url: str | None = None) -> tuple[int, Any]:
     """(status, unwrapped data, or the server's error object/text). Never raises on HTTP errors."""
     kwargs: dict[str, Any] = {"password": password}
@@ -122,7 +125,7 @@ def oc_request(method: str, path: str, body: Any = None, timeout: int = 60,
     return status, (_unwrap(parsed) if status < 400 else parsed)
 
 
-def oc_call(method: str, path: str, body: Any = None, timeout: int = 60,
+def oc_call(method: str, path: str, body: Any = None, timeout: float | None = None,
             *, password: str | None = None, base_url: str | None = None) -> Any:
     """The unwrapped data; raises OpenCodeError on an HTTP error."""
     kwargs: dict[str, Any] = {"password": password}
@@ -136,7 +139,7 @@ def oc_call(method: str, path: str, body: Any = None, timeout: int = 60,
     return _unwrap(parsed)
 
 
-def oc_get(path: str, timeout: int = 60, *, password: str | None = None, base_url: str | None = None) -> Any:
+def oc_get(path: str, timeout: float | None = None, *, password: str | None = None, base_url: str | None = None) -> Any:
     kwargs: dict[str, Any] = {"password": password}
     if base_url is not None:
         kwargs["base_url"] = base_url
@@ -152,9 +155,9 @@ def _query(params: dict[str, Any] | None) -> str:
 #   id=oc-client@oc_list,
 #   slice_labels=opc-opencode-sessions,
 #   kind=ast,
-#   comment=Page native session or message lists through cursor.next with filters only on the first request; accumulate every item unless a caller supplies a count or monotonic deadline.,
+#   comment=Page native session or message lists through cursor.next with filters only on the first request; imposes no default client timeout and accumulates every item unless a caller supplies max_items, timeout, or a monotonic deadline.,
 # ]
-def oc_list(path: str, params: dict[str, Any] | None = None, timeout: int = 60, max_items: int | None = None,
+def oc_list(path: str, params: dict[str, Any] | None = None, timeout: float | None = None, max_items: int | None = None,
             deadline: float | None = None, *, password: str | None = None, base_url: str | None = None) -> list:
     """Every item of a paged list (following cursor.next), or the first max_items. A cursor already encodes the
     order and the filters, so a follow-up page sends only the cursor and the page size.
@@ -167,8 +170,12 @@ def oc_list(path: str, params: dict[str, Any] | None = None, timeout: int = 60, 
     if base_url is not None:
         raw_kwargs["base_url"] = base_url
     while True:
-        remaining = timeout if deadline is None else min(timeout, deadline - time.monotonic())
-        if remaining <= 0:
+        if deadline is None:
+            remaining = timeout
+        else:
+            until_deadline = deadline - time.monotonic()
+            remaining = until_deadline if timeout is None else min(timeout, until_deadline)
+        if remaining is not None and remaining <= 0:
             raise TimeoutError("OpenCode list deadline exceeded")
         status, parsed = oc_raw("GET", path + query, None, remaining, **raw_kwargs)
         if status >= 400:
@@ -188,12 +195,12 @@ def oc_list(path: str, params: dict[str, Any] | None = None, timeout: int = 60, 
 
 
 def oc_info() -> dict:
-    return oc_get("/api/info", timeout=20)
+    return oc_get("/api/info")
 
 
 def oc_sessions(**filters: Any) -> list[dict]:
     """Sessions across every project, newest updated first (filters: parentID, directory, project, search)."""
-    return oc_list("/api/session", filters, timeout=120)
+    return oc_list("/api/session", filters)
 
 
 def oc_session(sid: str) -> dict:
@@ -223,7 +230,7 @@ def oc_children(parent_sid: str, *, password: str | None = None, base_url: str |
 # ]
 def oc_status() -> tuple[bool, dict[str, str]]:
     """(True, {session_id: "busy"}) — display only; raises visibly on HTTP, transport, or shape failure."""
-    d = oc_get("/api/session/active", timeout=20)
+    d = oc_get("/api/session/active")
     if not isinstance(d, dict):
         raise OpenCodeError(502, "read-failure", "OpenCode /api/session/active returned non-object payload")
     return True, {sid: "busy" for sid in d}
@@ -276,23 +283,22 @@ def oc_running_shells(*, directories=None, get=None) -> dict[str, list[dict]]:
 #   id=oc_client@oc_messages,
 #   slice_labels=opc-addressing,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Read one OpenCode session's full message history oldest-first via paged GET /api/session/<sid>/message (120 s timeout).,
+#   comment=Read one OpenCode session's full message history oldest-first via paged GET /api/session/<sid>/message with no default client timeout.,
 # ]
 def oc_messages(sid: str, type: str | None = None) -> list[dict]:
     """The whole history of one session, oldest first. The list index is a stable pin (append-only)."""
-    return oc_list(f"/api/session/{sid}/message", {"order": "asc", "type": type}, timeout=120)
+    return oc_list(f"/api/session/{sid}/message", {"order": "asc", "type": type})
 
 
 # @beacon[
 #   id=oc_client@oc_recent_messages,
 #   slice_labels=opc-addressing,opc-opencode-sessions,
 #   kind=ast,
-#   comment=Read up to n newest messages of one OpenCode session newest-first via bounded GET /api/session/<sid>/message (60 s timeout) without paging full history.,
+#   comment=Read up to n newest messages of one OpenCode session newest-first via bounded GET /api/session/<sid>/message with no default client timeout and without paging full history.,
 # ]
 def oc_recent_messages(sid: str, n: int = 20, type: str | None = None) -> list[dict]:
     """The newest `n` messages of one session (optionally one type), newest first, without paging the whole history."""
-    return oc_list(f"/api/session/{sid}/message", {"order": "desc", "type": type, "limit": n},
-                   timeout=60, max_items=n)
+    return oc_list(f"/api/session/{sid}/message", {"order": "desc", "type": type, "limit": n}, max_items=n)
 
 
 # @beacon[
@@ -440,7 +446,7 @@ probe_wait = oc_wait
 #   kind=ast,
 #   comment=Delete one native shell via DELETE /api/shell/<id>; 404 is idempotent already_absent, and transport or non-200/204/404 HTTP errors raise visibly with zero swallow.,
 # ]
-def oc_delete_shell(shell_id: str, directory: str | None = None, *, timeout: float = 20.0) -> dict:
+def oc_delete_shell(shell_id: str, directory: str | None = None, *, timeout: float | None = None) -> dict:
     """Delete one native shell; 404 is idempotent absence, and HTTP/transport failures raise visibly."""
     code, answer = oc_request("DELETE", f"/api/shell/{urllib.parse.quote(shell_id, safe='')}" +
                               _query({"location[directory]": directory}), timeout=timeout)
@@ -459,7 +465,7 @@ def oc_delete_shell(shell_id: str, directory: str | None = None, *, timeout: flo
 #   kind=ast,
 #   comment=Single POST /api/session/<sid>/interrupt call with no resume field and zero state recording.,
 # ]
-def oc_interrupt(sid: str, *, timeout: float = 20.0) -> tuple[int, Any]:
+def oc_interrupt(sid: str, *, timeout: float | None = None) -> tuple[int, Any]:
     return oc_request("POST", f"/api/session/{sid}/interrupt", timeout=timeout)
 
 
@@ -540,10 +546,10 @@ def oc_switch_model(sid: str, model: dict) -> tuple[int, Any]:
 
 
 def oc_mcp() -> list[dict]:
-    return oc_get("/api/mcp", timeout=30) or []
+    return oc_get("/api/mcp") or []
 
 
-def oc_models(directory: str | None = None, *, timeout: float = 60) -> list[dict]:
+def oc_models(directory: str | None = None, *, timeout: float | None = None) -> list[dict]:
     """Available models at the default or explicit Location; an optional timeout shares the caller's budget."""
     return oc_get("/api/model" + _query({"location[directory]": directory}), timeout=timeout) or []
 
