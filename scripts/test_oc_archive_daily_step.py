@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,12 +15,13 @@ import pytest
 from engine import identity
 from engine.mark import schema as mark_schema
 from engine.operations import schema as operations_schema
-from engine.operations.store import set_archive_target
+from engine.operations.store import record_program_archive, set_archive_target
 from engine.room import Room
 from engine.state import StateRefused, schema as state_schema
 from engine.store import Store
 import oc_archive_cut as C
 import oc_archive_daily as D
+import oc_export
 import oc_freeze
 
 
@@ -1306,3 +1308,236 @@ def test_daily_cut_creates_next_dock_after_positively_archived_target_and_holds_
         assert not any(verb == "move" for _, verb, _ in wf_transient.calls)
     finally:
         store.close()
+
+
+def test_daily_apply_archives_due_sealed_program_and_publishes_program_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """G1: production config/field_ownership.toml lists 'archive_program' on job:oc-archive-daily,
+    and run_daily(..., apply=True) archives a due sealed program via real oc_archive_sealed.export_sealed_root
+    and publishes operations.program_archives (basis='confirmed_delete', observed_by='job:oc-archive-daily'),
+    readable via Room.program_archive(P) and reported in receipt_body — on both writable Store and default
+    read-only Room.open() paths, while keeping narrow injected export_sealed_fn doubles working."""
+    import engine.store as store_mod
+
+    # 1) Production config/field_ownership.toml lists 'archive_program' on job:oc-archive-daily.
+    actors = identity.load_non_session_actors()
+    daily_actor = actors["oc-archive-daily.service"]
+    assert daily_actor["id"] == "job:oc-archive-daily"
+    assert "archive_program" in daily_actor["acts"]
+
+    async def fake_checkpoint(wf, handle, *, archive=None, reason=None):
+        return None
+
+    monkeypatch.setattr(oc_export, "checkpoint", fake_checkpoint)
+
+    def _make_sealed_wf(prog_handle: str, root_id: str, *, tx_probe_store: Store | None = None) -> FakeWF:
+        tree_nodes = [
+            {"id": root_id, "parent_id": "u-ms", "name": f"{prog_handle} Due Sealed", "note": "", "modifiedAt": 1700000100},
+            {"id": f"{root_id}-c1", "parent_id": root_id, "name": "Child", "note": "body", "modifiedAt": 1700000101},
+        ]
+
+        def handle_export(params: dict[str, Any]) -> dict[str, Any]:
+            if tx_probe_store is not None:
+                assert tx_probe_store._tx is None, "Store write tx must never span node.export"
+            if "output_file" not in params:
+                return {"success": True, "nodes": tree_nodes}
+            out_path = Path(str(params["output_file"]).replace("\\", "/"))
+            raw = json.dumps({"archive": {"root_id": root_id, "format_version": 1}, "nodes": tree_nodes}).encode("utf-8")
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(raw)
+            return {
+                "success": True,
+                "verified": True,
+                "node_id": root_id,
+                "node_count": len(tree_nodes),
+                "bytes_written": len(raw),
+                "nodes_sha256": hashlib.sha256(raw).hexdigest(),
+            }
+
+        def handle_delete(_params: dict[str, Any]) -> dict[str, Any]:
+            if tx_probe_store is not None:
+                assert tx_probe_store._tx is None, "Store write tx must never span node.delete"
+            return {"success": True, "detail": {"deleted_id": root_id}}
+
+        return FakeWF({
+            ("system", "cache.refresh"): {"success": True, "deduplicated": False},
+            ("system", "ping"): {
+                "ok": True,
+                "capabilities": {
+                    "node.delete.verified_export": {
+                        "version": 1,
+                        "unconditional": True,
+                        "rules": ["pinned_target", "export_mismatch"],
+                    }
+                },
+            },
+            ("system", "archives.list"): {"success": True, "files": []},
+            ("node", "scry"): {
+                "success": True,
+                "root": {"id": root_id, "name": f"{prog_handle} Due Sealed", "note": "", "parent_id": "u-ms"},
+            },
+            ("node", "freeze.status"): {
+                "success": True,
+                "register": {"readable": True},
+                "enclosing_frozen_roots": [],
+                "pins": [],
+                "registered_without_mark": [],
+                "frozen_roots": [],
+            },
+            ("node", "export"): handle_export,
+            ("node", "delete"): handle_delete,
+        })
+
+    now = 1_800_002_000.0
+    archive_cfg = _write_archive_config(tmp_path, "[archive_sealed_after_days]\nquick = 2\n")
+    lib = tmp_path / "lib"
+    (lib / "workflowy").mkdir(parents=True)
+
+    # 2) Unit without 'archive_program' is refused act_not_listed against real config/field_ownership.toml.
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(
+            store,
+            "[ap:SLDAY1]",
+            kind="quick",
+            title="DailySealedOne",
+            lifecycle="sealed",
+            sealed_at=now - 5 * 86400,
+        )
+        _attest_unit_in_tmp(tmp_path, monkeypatch, "oc-phone-links.service")
+        with pytest.raises(StateRefused) as exc_unlisted:
+            record_program_archive(
+                store,
+                program="[ap:SLDAY1]",
+                archive_path="/tmp/fake.json",
+                archive_sha256="a" * 64,
+                basis="confirmed_delete",
+                attested_actor=True,
+                act="archive_program",
+                env={},
+                now=now,
+            )
+        assert exc_unlisted.value.code == "act_not_listed"
+
+        # 3) Real run_daily(..., apply=True) with attested job:oc-archive-daily archives [ap:SLDAY1]
+        #    and publishes operations.program_archives (basis='confirmed_delete').
+        _attest_unit_in_tmp(tmp_path, monkeypatch, "oc-archive-daily.service")
+        room = Room.over(store)
+        wf = _make_sealed_wf("[ap:SLDAY1]", "u-slday-1", tx_probe_store=store)
+        mail = FakeMail()
+
+        def fake_clean(prog: str, *, apply: bool = False) -> dict[str, Any]:
+            return {"ok": True, "program": prog, "apply": apply}
+
+        res = run(D.run_daily(
+            wf,
+            apply=True,
+            room=room,
+            store=store,
+            mail=mail,
+            ledger=tmp_path / "cuts-sealed.jsonl",
+            library_dir=lib,
+            daily_dir=tmp_path / "daily-sealed",
+            archive_config=archive_cfg,
+            now_fn=lambda: now,
+            clean_dev_fn=fake_clean,
+            environ={},
+        ))
+        assert len(res["sealed"]) == 1
+        entry = res["sealed"][0]
+        assert entry["program"] == "[ap:SLDAY1]"
+        assert entry["outcome"] == "archived"
+        expected_sha = hashlib.sha256(Path(entry["local_file"]).read_bytes()).hexdigest()
+        assert entry["archive_sha256"] == expected_sha
+        assert entry["program_archive"]["basis"] == "confirmed_delete"
+        assert entry["program_archive"]["observed_by"] == "job:oc-archive-daily"
+        assert entry["program_archive"]["changed"] is True
+
+        ans = room.program_archive("[ap:SLDAY1]")
+        assert ans["ok"] is True
+        assert ans["data"] == {
+            "program": "[ap:SLDAY1]",
+            "archive_path": entry["local_file"],
+            "archive_sha256": expected_sha,
+            "observed_by": "job:oc-archive-daily",
+            "observed_at": now,
+            "basis": "confirmed_delete",
+        }
+        assert expected_sha[:12] in res["receipt_body"]
+        assert "basis=confirmed_delete" in res["receipt_body"]
+        assert expected_sha[:12] in mail.sent[0]["body"]
+        assert "basis=confirmed_delete" in mail.sent[0]["body"]
+
+        # 4) Narrow custom export_sealed_fn double (without **kwargs) still works cleanly.
+        narrow_seen: list[tuple[str, bool]] = []
+
+        async def narrow_export_sealed(wf_, prog, *, apply=False, room=None, library_dir=None, actor=None):
+            narrow_seen.append((prog, apply))
+            return {"program": prog, "outcome": "already_archived", "by": actor}
+
+        res_narrow = run(D.run_daily(
+            FakeWF({}),
+            apply=False,
+            room=room,
+            store=store,
+            ledger=tmp_path / "cuts-sealed.jsonl",
+            library_dir=lib,
+            daily_dir=tmp_path / "daily-narrow",
+            archive_config=archive_cfg,
+            now_fn=lambda: now,
+            export_sealed_fn=narrow_export_sealed,
+            clean_dev_fn=fake_clean,
+        ))
+        assert narrow_seen == [("[ap:SLDAY1]", False)]
+        assert res_narrow["sealed"][0]["outcome"] == "already_archived"
+    finally:
+        store.close()
+
+    # 5) Default systemd path (room=None, store=None -> Room.open() read_only=True) publishes cleanly.
+    ro_dir = tmp_path / "default-ro"
+    ro_dir.mkdir()
+    seed_ro = _open_store(ro_dir)
+    try:
+        _seed_program(
+            seed_ro,
+            "[ap:SLDAY2]",
+            kind="quick",
+            title="DailySealedDefaultRO",
+            lifecycle="sealed",
+            sealed_at=now - 5 * 86400,
+        )
+        ro_db_path = seed_ro.path
+    finally:
+        seed_ro.close()
+
+    monkeypatch.setattr(store_mod, "default_path", lambda: ro_db_path)
+    _attest_unit_in_tmp(tmp_path, monkeypatch, "oc-archive-daily.service")
+    wf_ro = _make_sealed_wf("[ap:SLDAY2]", "u-slday-2")
+    mail_ro = FakeMail()
+    res_ro = run(D.run_daily(
+        wf_ro,
+        apply=True,
+        room=None,
+        store=None,
+        mail=mail_ro,
+        ledger=ro_dir / "cuts.jsonl",
+        library_dir=lib,
+        daily_dir=ro_dir / "daily",
+        archive_config=archive_cfg,
+        now_fn=lambda: now + 5.0,
+        clean_dev_fn=lambda prog, *, apply=False: {"ok": True, "program": prog, "apply": apply},
+        environ={},
+    ))
+    assert res_ro["sealed"][0]["outcome"] == "archived"
+    expected_sha2 = hashlib.sha256(Path(res_ro["sealed"][0]["local_file"]).read_bytes()).hexdigest()
+    verify_room = Room.open(ro_db_path)
+    try:
+        ans2 = verify_room.program_archive("[ap:SLDAY2]")
+        assert ans2["ok"] is True
+        assert ans2["data"]["archive_path"] == res_ro["sealed"][0]["local_file"]
+        assert ans2["data"]["archive_sha256"] == expected_sha2
+        assert ans2["data"]["basis"] == "confirmed_delete"
+        assert ans2["data"]["observed_by"] == "job:oc-archive-daily"
+    finally:
+        verify_room.store.close()
