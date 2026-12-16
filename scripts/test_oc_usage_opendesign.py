@@ -5,7 +5,6 @@ import json
 import pytest
 
 import oc_seat_posture as posture
-import oc_usage
 import oc_usage_api as api
 import oc_usage_opendesign as od
 
@@ -102,7 +101,7 @@ def test_opendesign_summary_failure_reports_wallet_not_known_explicitly(tmp_path
     cfg = _write_config(tmp_path)
 
     def fail_summary():
-        raise oc_usage.UsageHTTPError(503)
+        raise api.UsageHTTPError(503)
 
     reading = od.opendesign_usage(fetch=_make_fetch(summary=fail_summary), now=NOW, config_path=cfg)
     assert reading["ok"] is True

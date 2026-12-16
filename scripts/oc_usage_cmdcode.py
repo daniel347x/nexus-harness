@@ -47,10 +47,9 @@ def _date(value: Any) -> float | None:
 
 def _optional(fetch: Callable[[str, dict], Any], url: str, headers: dict, result: dict, key: str) -> None:
     """Fetch a secondary endpoint and record any failure explicitly as 'not known (...)'."""
-    from oc_usage import UsageHTTPError
     try:
         result[key] = fetch(url, headers)
-    except UsageHTTPError as error:
+    except api.UsageHTTPError as error:
         if error.status in (401, 403):
             raise
         result[key + "_error"] = f"not known ({error})"
@@ -160,7 +159,6 @@ def parse_cmdcode(body: Any) -> dict:
 
 def render_cmdcode(reading: dict) -> list[str]:
     """Command Code's live credit windows and month."""
-    from oc_usage import when
     title = "🐐 Command Code" + api.account_suffix(reading)
     http_status = (reading.get("provider_data") or {}).get("error_status")
     if http_status is None and isinstance(reading.get("error_status"), int):
@@ -176,7 +174,7 @@ def render_cmdcode(reading: dict) -> list[str]:
     statuses = (reading.get("provider_data") or {}).get("window_statuses") or {}
     for window in reading.get("windows") or []:
         reset = window.get("resets_at")
-        reset_text = ("resets " + when(reset)) if reset is not None else "reset not reported"
+        reset_text = ("resets " + api.when(reset)) if reset is not None else "reset not reported"
         full = " · limit reached" if statuses.get(window["id"]) == "rate-limited" else ""
         lines.append(f"   {window['label']:<16}{api.fmt_count(window.get('used'))} / "
                      f"{api.fmt_count(window.get('limit'))} credits used "

@@ -12,16 +12,117 @@ files, or stdout.
 from __future__ import annotations
 
 import copy
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import json
 import math
 import re
 import time
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 API_TIMEOUT = 8
+HTTP_TIMEOUT = 20
 _RETIRED_READ_KWARGS = frozenset({"cache_dir", "force", "wake", "renew", "force_refresh"})
 
 PROVIDERS: dict[str, dict[str, Any]] = {}
+
+
+class UsageHTTPError(RuntimeError):
+    """Fixed, secret-free HTTP status/code error shared across usage meters."""
+
+    def __init__(self, status: int, code: str = "", retry_after: float | None = None):
+        self.status, self.code, self.retry_after = status, code, retry_after
+        super().__init__(f"HTTP {status}" + (f" ({code})" if code else ""))
+
+
+def _retry_after(value: str | None) -> float | None:
+    """Retry-After's delta seconds or HTTP date; malformed/non-finite values are absent."""
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            seconds = max(0.0, date.timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # never forward credentials to a redirect target
+
+
+def _request_json(url: str, headers: dict, body: dict | None = None, timeout: float | None = None) -> Any:
+    req = urllib.request.Request(url, headers=headers, data=None if body is None else json.dumps(body).encode())
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=HTTP_TIMEOUT if timeout is None else timeout) as r:
+            return json.loads(r.read(2 * 1024 * 1024))
+    except urllib.error.HTTPError as e:
+        code = ""
+        try:
+            data = json.loads(e.read(65536) or b"{}")
+            err = data.get("error") if isinstance(data, dict) else None
+            candidate = (err.get("code") or err.get("type")) if isinstance(err, dict) else err
+            if candidate in {"invalid_grant", "refresh_token_expired", "refresh_token_reused", "refresh_token_invalidated",
+                              "rejected_by_access_enforcement", "no_matching_rule"}:
+                code = candidate
+        except Exception:  # noqa: BLE001
+            pass
+        raise UsageHTTPError(e.code, code, _retry_after((e.headers or {}).get("Retry-After"))) from None
+    except Exception as e:  # do not echo server bodies, request headers or tokens
+        raise RuntimeError(f"request failed ({type(e).__name__})") from None
+
+
+def http_json(url: str, headers: dict, timeout: float | None = None) -> Any:
+    return _request_json(url, headers, timeout=timeout)
+
+
+def _epoch(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, (int, float)):
+            fval = float(value)
+            return fval if math.isfinite(fval) else None
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def when(value: Any, now: float | None = None) -> str:
+    """Local weekday/time, with the date included when a reset is over six days out; '?' when unreadable."""
+    try:
+        if isinstance(value, bool):
+            return "?"
+        if isinstance(value, (int, float)):
+            ts = float(value)
+        else:
+            ts = datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+        current = time.time() if now is None else now
+        pattern = "%a %m-%d %H:%M" if ts - current > 6 * 86400 else "%a %H:%M"
+        return time.strftime(pattern, time.localtime(round(ts / 60) * 60))
+    except (TypeError, ValueError, OverflowError):
+        return "?"
+
+
+def _as_of(reading: dict) -> str:
+    at = reading.get("observed_at")
+    if not isinstance(at, (int, float)) or isinstance(at, bool):
+        return "as of unknown"
+    age = reading.get("age_seconds")
+    if type(age) not in (int, float):
+        return f"as of {when(at)} (age unknown)"
+    age = max(0, age)
+    age_text = f"{age:.0f}s" if age < 60 else f"{age / 60:.0f}m" if age < 3600 else f"{age / 3600:.1f}h"
+    return f"as of {datetime.fromtimestamp(at).astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')} ({age_text} old)"
 
 
 class ProviderError(RuntimeError):
@@ -244,7 +345,6 @@ def read_provider(name: str, *, credential_id: str | None = None,
         if account is not None:
             public_account = {**public_account, "label": account}
         if fetch is None:
-            from oc_usage import http_json
             fetch = lambda url, headers: http_json(url, headers, timeout=API_TIMEOUT)
         compose = spec.get("fetch")
         if compose is None:
@@ -257,7 +357,6 @@ def read_provider(name: str, *, credential_id: str | None = None,
         observed_at = current if fixed_now else time.time()
         return _success(spec, public_account, parsed, observed_at)
     except Exception as error:  # noqa: BLE001 - normalize to a secret-free failed reading
-        from oc_usage import UsageHTTPError
         observed_at = current if fixed_now else time.time()
         account_meta = (public_account if isinstance(public_account, dict)
                         else _account(label=account, identity=credential_id, active=None))
@@ -303,7 +402,6 @@ def account_suffix(reading: dict, *, include_plan: bool = True) -> str:
 
 def source_lines(reading: dict) -> list[str]:
     """Shared provenance and note lines for a provider's own renderer."""
-    from oc_usage import _as_of
     lines = [f"   source: {reading.get('source') or '?'} · {_as_of(reading)}"]
     lines.extend(f"   note: {note}" for note in reading.get("notes") or [])
     return lines

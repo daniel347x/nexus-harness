@@ -4,7 +4,6 @@ import json
 
 import pytest
 
-import oc_usage
 import oc_usage_api as api
 import oc_usage_kimi as kimi
 import oc_usage_zai as zai
@@ -195,9 +194,9 @@ def test_every_read_hits_provider_directly_with_zero_cache_or_backoff():
     def fetch(url, headers):
         calls.append(1)
         if len(calls) == 2:
-            raise oc_usage.UsageHTTPError(503)
+            raise api.UsageHTTPError(503)
         if len(calls) == 3:
-            raise oc_usage.UsageHTTPError(429, retry_after=45)
+            raise api.UsageHTTPError(429, retry_after=45)
         return KIMI_BODY
 
     first = kimi.kimi_usage(fetch=fetch, credential_get=credential_get, now=NOW)
@@ -226,7 +225,7 @@ def test_missing_credential_rejected_key_and_server_failure_are_explicit_and_sec
     assert not missing["ok"] and not missing["stale"] and missing["status"] == "auth_needed"
     assert "OpenCode lists no saved credentials" in missing["error"]
 
-    rejected = kimi.kimi_usage(fetch=lambda *a: (_ for _ in ()).throw(oc_usage.UsageHTTPError(401)),
+    rejected = kimi.kimi_usage(fetch=lambda *a: (_ for _ in ()).throw(api.UsageHTTPError(401)),
                                credential_get=credential_get, now=NOW)
     assert not rejected["ok"] and not rejected["stale"] and rejected["status"] == "auth_needed"
     assert rejected["provider_data"]["error_status"] == 401

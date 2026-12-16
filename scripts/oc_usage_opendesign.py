@@ -37,17 +37,16 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _get_json(url: str, headers: dict) -> Any:
     """One bounded GET without redirects; neither response bodies nor request details become errors."""
-    from oc_usage import UsageHTTPError, _retry_after
     try:
         request = urllib.request.Request(url, headers=headers, method="GET")
         with urllib.request.build_opener(_NoRedirect()).open(request, timeout=api.API_TIMEOUT) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as error:
-        status, retry = error.code, _retry_after((error.headers or {}).get("Retry-After"))
+        status, retry = error.code, api._retry_after((error.headers or {}).get("Retry-After"))
         error.close()
         if status in (401, 403):
             raise api.AuthNeededError(f"Open Design control login rejected (HTTP {status}); {SIGN_IN}") from None
-        raise UsageHTTPError(status, retry_after=retry) from None
+        raise api.UsageHTTPError(status, retry_after=retry) from None
     except Exception as error:
         raise api.ProviderError(f"Open Design billing GET failed ({type(error).__name__})") from None
 
@@ -100,7 +99,6 @@ def _money(value: Any) -> float | None:
 
 def _fetch_billing(fetch: Callable, headers: dict) -> dict:
     """Discover the current workspace, read model-specific windows, and fetch wallet summary."""
-    from oc_usage import UsageHTTPError
     try:
         current = fetch(CURRENT_URL, headers)
         workspace = current.get("workspaceId") if isinstance(current, dict) else None
@@ -115,7 +113,7 @@ def _fetch_billing(fetch: Callable, headers: dict) -> dict:
                 or not isinstance(funding.get("workspaceMemberId"), str)
                 or not funding["workspaceMemberId"].strip()):
             raise api.ProviderError("Open Design returned an invalid workspace billing response")
-    except UsageHTTPError as error:
+    except api.UsageHTTPError as error:
         if error.status in (401, 403):
             raise api.AuthNeededError(
                 f"Open Design control login rejected (HTTP {error.status}); {SIGN_IN}") from None
@@ -248,9 +246,8 @@ def _read_control(*, credential_id=None, fetch=None, now=None, credential_get=No
         observed_at = current if fixed_now else time.time()
         return api._success(spec, public, parsed, observed_at)
     except Exception as error:  # noqa: BLE001 - secret-free failure reading
-        from oc_usage import UsageHTTPError
         observed_at = current if fixed_now else time.time()
-        error_status = (error.status if isinstance(error, UsageHTTPError)
+        error_status = (error.status if isinstance(error, api.UsageHTTPError)
                         and isinstance(error.status, int) and not isinstance(error.status, bool) else None)
         status = "auth_needed" if isinstance(error, api.AuthNeededError) or error_status in (401, 403) else "not_known"
         return api._base_reading(spec, public, api._safe_error(error),
@@ -259,7 +256,6 @@ def _read_control(*, credential_id=None, fetch=None, now=None, credential_get=No
 
 def render_opendesign(reading: dict) -> list[str]:
     """Render live credits, resets, separate wallet balances, and explicit failure reasons."""
-    from oc_usage import when
     title = "🎨 Open Design" + api.account_suffix(reading)
     if not reading.get("ok"):
         return [f"{title}: {reading.get('status') or 'not_known'}: {reading.get('error')}",
@@ -267,7 +263,7 @@ def render_opendesign(reading: dict) -> list[str]:
     lines = [title, *api.source_lines(reading)]
     for window in reading.get("windows") or []:
         reset = window.get("resets_at")
-        reset_text = ("resets " + when(reset)) if reset is not None else "reset not reported"
+        reset_text = ("resets " + api.when(reset)) if reset is not None else "reset not reported"
         lines.append(f"   {window.get('label')}: {api.fmt_count(window.get('used'))} / "
                      f"{api.fmt_count(window.get('limit'))} credits used "
                      f"({api.fmt_percent(window.get('percent_used'))}) · "

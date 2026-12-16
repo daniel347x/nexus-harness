@@ -5,7 +5,6 @@ import json
 import pytest
 
 import oc_seat_posture as posture
-import oc_usage
 import oc_usage_api as api
 import oc_usage_ollama as ollama
 
@@ -97,11 +96,11 @@ def test_parse_ollama_rejects_booleans_nulls_partial_legacy_and_out_of_range(bad
 
 
 def test_ollama_missing_credential_and_http_error_are_explicit_and_uncached():
-    missing = ollama.ollama_usage(fetch=lambda *a: pytest.fail("no key"), credential_get=lambda r, t: [], now=NOW)
+    missing = ollama.ollama_usage(fetch=lambda *a: pytest.fail("no key"), credential_get=lambda route, timeout: [], now=NOW)
     assert missing["status"] == "auth_needed"
     assert "no credential saved" in "\n".join(ollama.render_ollama(missing))
 
-    failed = ollama.ollama_usage(fetch=lambda *a: (_ for _ in ()).throw(oc_usage.UsageHTTPError(503)),
+    failed = ollama.ollama_usage(fetch=lambda *a: (_ for _ in ()).throw(api.UsageHTTPError(503)),
                                  credential_get=_cred_get, now=NOW)
     assert failed["ok"] is False and failed["status"] == "not_known" and "HTTP 503" in failed["error"]
     assert OLLAMA_KEY not in json.dumps(failed)

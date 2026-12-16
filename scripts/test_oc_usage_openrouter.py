@@ -3,7 +3,6 @@ import json
 
 import pytest
 
-import oc_usage
 import oc_usage_api as api
 import oc_usage_openrouter as orouter
 
@@ -71,7 +70,7 @@ def test_read_endpoints_a5_contract_preserves_key_and_names_credits_error():
     assert bundle_ok == {"key": KEY_BODY, "credits": CREDITS_BODY, "credits_error": None}
 
     def fail_403():
-        raise oc_usage.UsageHTTPError(403)
+        raise api.UsageHTTPError(403)
 
     bundle_403 = orouter._read_endpoints(_make_fetch(credits_body=fail_403), headers)
     assert bundle_403["key"] == KEY_BODY and bundle_403["credits"] is None
@@ -83,9 +82,9 @@ def test_read_endpoints_a5_contract_preserves_key_and_names_credits_error():
     assert any("HTTP 403" in note for note in reading["notes"])
 
     def fail_key():
-        raise oc_usage.UsageHTTPError(500)
+        raise api.UsageHTTPError(500)
 
-    with pytest.raises(oc_usage.UsageHTTPError):
+    with pytest.raises(api.UsageHTTPError):
         orouter._read_endpoints(_make_fetch(key_body=fail_key), headers)
 
     failed_reading = orouter.openrouter_usage(fetch=_make_fetch(key_body=fail_key), credential_get=_cred_get, now=NOW)

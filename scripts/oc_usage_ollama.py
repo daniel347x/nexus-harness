@@ -19,8 +19,7 @@ def _number(value: Any) -> float | None:
 
 
 def _iso(value: Any) -> float | None:
-    from oc_usage import _epoch
-    return _epoch(value)
+    return api._epoch(value)
 
 
 def _monthly_window(allowance: float, left: float, period: dict) -> dict:
@@ -143,7 +142,6 @@ def _no_credential(reading: dict) -> bool:
 
 def render_ollama(reading: dict) -> list[str]:
     """Ollama's live block: monthly dollar allowance, purchased credits kept separate, legacy plans honest."""
-    from oc_usage import when
     account = reading.get("account") or {}
     plan = account.get("plan") or reading.get("plan")
     title = f"🦙 Ollama Cloud{f' ({plan})' if plan else ''}" + api.account_suffix(reading, include_plan=False)
@@ -157,7 +155,7 @@ def render_ollama(reading: dict) -> list[str]:
         unit = window.get("unit") or "units"
         label = window.get("label") or "window"
         reset = window.get("resets_at")
-        reset_text = ("resets " + when(reset)) if reset else "reset not reported"
+        reset_text = ("resets " + api.when(reset)) if reset else "reset not reported"
         if unit == "percent":
             lines.append(f"   {label:<16}{api.fmt_count(window.get('used'))}% used · "
                          f"{api.fmt_count(window.get('remaining'))}% left · {reset_text}")

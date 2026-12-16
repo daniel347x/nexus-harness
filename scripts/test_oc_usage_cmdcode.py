@@ -5,7 +5,6 @@ import json
 import pytest
 
 import oc_seat_posture as posture
-import oc_usage
 import oc_usage_api as api
 import oc_usage_cmdcode as cmdcode
 
@@ -63,7 +62,7 @@ def test_cmdcode_queries_all_three_endpoints_directly_every_read_and_posture_eva
 
 def test_cmdcode_summary_failure_fails_closed_not_known():
     def fail_summary():
-        raise oc_usage.UsageHTTPError(503)
+        raise api.UsageHTTPError(503)
 
     reading = cmdcode.cmdcode_usage(fetch=_make_fetch(summary=fail_summary), credential_get=_cred_get, now=NOW)
     assert reading["ok"] is False and reading["status"] == "not_known"
@@ -73,7 +72,7 @@ def test_cmdcode_summary_failure_fails_closed_not_known():
 
 def test_cmdcode_subscription_failure_is_named_explicitly_not_swallowed():
     def fail_sub():
-        raise oc_usage.UsageHTTPError(502)
+        raise api.UsageHTTPError(502)
 
     reading = cmdcode.cmdcode_usage(fetch=_make_fetch(subscription=fail_sub), credential_get=_cred_get, now=NOW)
     assert reading["ok"] is True
@@ -117,7 +116,7 @@ def test_cmdcode_exceeded_or_zero_monthly_credits_is_ineligible():
 
 def test_cmdcode_403_maps_to_auth_needed_and_never_leaks_key():
     reading = cmdcode.cmdcode_usage(
-        fetch=lambda *a: (_ for _ in ()).throw(oc_usage.UsageHTTPError(403)),
+        fetch=lambda *a: (_ for _ in ()).throw(api.UsageHTTPError(403)),
         credential_get=_cred_get, now=NOW,
     )
     assert reading["ok"] is False and reading["status"] == "auth_needed"

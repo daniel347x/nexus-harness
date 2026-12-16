@@ -21,8 +21,7 @@ def _number(value: Any) -> float | None:
 
 
 def _epoch(value: Any) -> float | None:
-    from oc_usage import _epoch as epoch
-    return epoch(value)
+    return api._epoch(value)
 
 
 def _percent_window(identifier: str, percent: float, resets_at: float | None, *, legacy: bool = False) -> dict:
@@ -175,7 +174,6 @@ def parse_kimi(body: Any) -> dict:
 
 def render_kimi(reading: dict) -> list[str]:
     """Kimi's live block; ratio-only counts stay honest and the wallet stays separate."""
-    from oc_usage import when
     title = "🌙 Kimi Code subscription" + api.account_suffix(reading)
     if not reading.get("ok"):
         return [f"{title}: {reading.get('status') or 'not_known'}: {reading.get('error')}"]
@@ -185,7 +183,7 @@ def render_kimi(reading: dict) -> list[str]:
     for window in reading.get("windows") or []:
         percent, left = window.get("percent_used"), window.get("remaining")
         reset = window.get("resets_at")
-        reset_text = ("resets " + when(reset)) if reset else "reset not reported"
+        reset_text = ("resets " + api.when(reset)) if reset else "reset not reported"
         lines.append(f"   {window.get('label') or 'window':<16}{api.fmt_percent(percent):>8} used · "
                      f"{api.fmt_percent(left)} left · {reset_text}")
     for balance in reading.get("balances") or []:

@@ -5,7 +5,6 @@ import json
 import pytest
 
 import oc_seat_posture as posture
-import oc_usage
 import oc_usage_api as api
 import oc_usage_go as go
 
@@ -92,7 +91,7 @@ def test_go_usage_direct_every_call_no_cache_or_secret_leak():
     def fetch(url, headers):
         calls.append((url, headers["Authorization"]))
         if len(calls) == 2:
-            raise oc_usage.UsageHTTPError(503)
+            raise api.UsageHTTPError(503)
         return GO_BODY
 
     first = go.go_usage(fetch=fetch, credential_get=_cred_get, now=NOW)

@@ -72,7 +72,6 @@ def parse_go(body: Any) -> dict:
 
 def render_go(reading: dict) -> list[str]:
     """Show OpenCode Go's live counters and resets."""
-    from oc_usage import when
     title = "🔋 OpenCode Go" + api.account_suffix(reading)
     if not reading.get("ok"):
         return [f"{title}: {reading.get('status') or 'not_known'}: {reading.get('error')}"]
@@ -80,7 +79,7 @@ def render_go(reading: dict) -> list[str]:
     statuses = (reading.get("provider_data") or {}).get("window_statuses") or {}
     for window in reading.get("windows") or []:
         reset = window.get("resets_at")
-        reset_text = ("resets " + when(reset)) if reset else "reset unknown"
+        reset_text = ("resets " + api.when(reset)) if reset else "reset unknown"
         full = " · limit reached" if statuses.get(window["id"]) == "rate-limited" else ""
         lines.append(f"   {window['label']:<16}{api.fmt_percent(window.get('percent_used'))} used · "
                      f"{api.fmt_percent(window.get('remaining'))} left · {reset_text}{full}")

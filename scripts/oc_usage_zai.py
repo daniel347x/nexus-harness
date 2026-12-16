@@ -98,7 +98,6 @@ def parse_zai(body: Any) -> dict:
 
 def render_zai(reading: dict) -> list[str]:
     """Z.AI's live block with exact counts and honest reset absence."""
-    from oc_usage import when
     level = (reading.get("provider_data") or {}).get("level")
     title = f"🔷 z.ai GLM Coding Plan ({level or 'plan unknown'})" + api.account_suffix(reading, include_plan=False)
     if not reading.get("ok"):
@@ -111,7 +110,7 @@ def render_zai(reading: dict) -> list[str]:
         used, remaining = api.fmt_count(window.get("used")), api.fmt_count(window.get("remaining"))
         reset = window.get("resets_at")
         if reset:
-            reset_text = "resets " + when(reset)
+            reset_text = "resets " + api.when(reset)
         else:
             reset_text = "reset not reported yet" if window.get("kind") == "rolling_5h" else "reset not reported"
         lines.append(f"   {window.get('label') or 'window':<16}{used} / {api.fmt_count(window.get('limit'))} {measure} used "
