@@ -316,7 +316,7 @@ def test_a_birth_stamped_accounting_owner_files_its_session_under_that_lane(ledg
     add_lane_session(ledger, 'desk7', 'job:manager-label:255:[ap:DESKAA]', 'desk')
     answer = ask(ledger, ALL)
     rows = {row['key']: row for row in answer['rows']}
-    assert rows['lane:desk']['trips'] == 1 and rows['lane:desk']['label'] == 'Desk'
+    assert rows['lane:desk']['trips'] == 1 and rows['lane:desk']['label'] == 'Desk agent'
     assert 'lane:desk' in {program['key'] for program in answer['programs']}
     picker = {program['key']: program for program in answer['programs']}
     assert picker['lane:desk']['lane'] is True and picker['lane:desk']['life']['trips'] == 1
@@ -934,12 +934,12 @@ def test_a_reset_starts_a_new_period_and_nothing_is_carried_or_negative(meters):
     assert (new['from'], new['usedAtStart'], new['resetsAt']) == (T0 + 65 * M, 0, T0 + 62 * M + 7 * 86400)
     assert math.isclose(sum(cells_of(answer, old).values()), 2) and math.isclose(sum(cells_of(answer, new).values()), 3)
     assert min(value for period in (old, new) for cell in period['cells'] for value in cell[1:]) >= 0
-    segments = usage_db_quota._segments                              # the pane leans on this private function: its rules, pinned
-    assert len(segments([(0, 50, 1000), (10, 4, 1000)])) == 2        # a falling reading starts a new period
-    assert len(segments([(0, 5, 1000), (10, 4, 1000)])) == 1         # a wobble under the tolerance stays in its period
-    assert len(segments([(0, 5, 1000), (2000, 5, 1000)])) == 2       # a reset that passed before the reading
-    assert len(segments([(0, 5, 1000), (10, 5, 30000)])) == 2        # a reset moved by more than six hours
-    assert len(segments([(0, 5, 1000), (10, 6, 1900), (20, 6, None)])) == 1   # a rolling window's drift, and a missing reset time
+    runs = pane_tokens._burn_period_runs                              # reset periods: exact whole-second round(resets_at) only
+    assert len(runs([(0, 50, 1795330800.224112), (10, 52, 1795330800.189017), (20, 54, 1795330799.823145)])) == 1
+    assert len(runs([(0, 50, 1000.0), (10, 4, 1000.0)])) == 1         # no percent-drop heuristic: same round(resets_at) stays one period
+    assert len(runs([(0, 5, 1000.0), (2000, 5, 1000.0)])) == 1        # no time-gap heuristic: same round(resets_at) stays one period
+    assert len(runs([(0, 5, 1000.0), (10, 5, 1001.0)])) == 2          # distinct whole-second resets_at starts a new period
+    assert len(runs([(0, -100.0, None), (10, -96.0, None), (20, -200.0, None)])) == 1   # cash balances (None): single run, no inferred reset
 
 
 def test_default_merges_with_one_other_label_never_with_two_and_never_for_enrolled_logins(meters):
@@ -1042,9 +1042,11 @@ def test_a_balance_is_dollars_spent_and_a_top_up_starts_a_new_stretch(meters):
     router = pill(answer, 'openrouter')
     assert router['windows'] == [] and router['name'] == 'OpenRouter' and router['balance']['id'] == 'credits' and router['balance']['unit'] == 'usd'
     assert router['balance']['reading'] == {'at': T0 + 120 * M, 'remaining': 197.5, 'stale': True}
-    first, second = router['balance']['periods']
-    assert cells_of(answer, first, 1) == {0: 3.0, 900: 1.0} and second['from'] == T0 + 60 * M     # $4 spent, by its calls; the top-up is no burn
-    assert cells_of(answer, second, 1) == {3600: 1.0} and math.isclose(sum(cells_of(answer, second, 3).values()), 1.5)   # $1.50 no call of ours explains
+    assert len(router['balance']['periods']) == 1                     # cash balances have no inferred reset periods
+    (only,) = router['balance']['periods']
+    assert cells_of(answer, only, 1) == {0: 3.0, 900: 1.0, 3600: 1.0}  # $5 metered spend across all calls; top-up is never counted as spend
+    assert math.isclose(sum(cells_of(answer, only, 3).values()), 1.5)   # $1.50 no call of ours explains
+    assert router['balance']['topUps'] == [{'at': T0 + 60 * M, 'amount': 104.0, 'remaining': 200.0}]
 
 
 def test_every_pill_carries_its_meter_at_the_ledgers_edge_whatever_window_the_view_shows(meters):
@@ -1174,7 +1176,8 @@ def test_the_browser_burn_fixture_is_this_modules_own_answers(ledger):
     by = {p['key']: p for p in day['burn']['pills']}
     assert by['go']['noMeter'] == {'since': T0 - 72 * H} and by['grok']['windows'][0]['reading']['stale'] is True
     assert [w['id'] for w in by['glm']['windows']] == ['5h', 'weekly'] and len(by['glm']['windows'][0]['periods']) == 2
-    assert by['glm']['labels'] == ['default', 'main'] and len(by['openrouter']['balance']['periods']) == 2
+    assert by['glm']['labels'] == ['default', 'main'] and len(by['openrouter']['balance']['periods']) == 1
+    assert by['openrouter']['balance']['topUps'] == [{'at': T0 + 2 * H + 1800, 'amount': 101.5, 'remaining': 400.0}]
     assert day['burn']['unmatched'] == [{'provider': 'openai', 'account': 'work', 'trips': 0, 'usd': 0.0}][:0]   # every login's calls carry its label here
     assert day['burn']['edge'] == wide['burn']['edge'] == T0 + 3 * H             # the line under each pill: the meter at the edge,
     assert {p['key']: p['now'] for p in wide['burn']['pills']} == {p['key']: p['now'] for p in day['burn']['pills']}   # the same in both views
@@ -1312,7 +1315,8 @@ def test_gauges_give_the_sessions_outside_a_program_one_by_one_with_the_ledgers_
     assert by[HELPJOB] == ('lane:unattributed', None, 'helper') and by['job'] == ('lane:unattributed', None, 'quick worker')
     assert by['cc-fork1'] == (QUICK, 'forklift', 'fork / forklift') and by['mgr'] == ('lane:managers', None, 'Manager')
     assert by['ghost'] == ('lane:unattributed', None, 'unknown')                         # round trips with no session row at all
-    assert g['standing'] == {'lane:allocator': 'Allocator agent', 'lane:inbox': 'Inbox agent'}
+    assert g['standing'] == {
+        'lane:allocator': 'Allocator agent', 'lane:desk': 'Desk agent', 'lane:inbox': 'Inbox agent'}
     assert 'claude-fable-5-2' in {g['models'][part[0]]['key'] for part in g['sessions']['mgr']['models']}   # the Manager's own model
     assert g['sessions'][INBOX19]['tokens'] == running_tokens('k1', 'k2') and g['sessions'][INBOX19]['cells'] == [
         [0, running_tokens('k1')], [2, running_tokens('k2')]]
@@ -1347,7 +1351,8 @@ def test_gauges_tell_no_tokens_in_the_range_from_what_the_ledger_does_not_hold(l
 def test_standing_lanes_are_the_registered_held_roles(ledger, monkeypatch):
     """gauges.standing is usage_db_sources.standing_roles() through lane_title: the declarations file, never the frozen
     pre-cutover socket map and never a title. A new held role appears with no code change here."""
-    assert gauges(ledger)['gauges']['standing'] == {'lane:allocator': 'Allocator agent', 'lane:inbox': 'Inbox agent'}
+    assert gauges(ledger)['gauges']['standing'] == {
+        'lane:allocator': 'Allocator agent', 'lane:desk': 'Desk agent', 'lane:inbox': 'Inbox agent'}
 
     class Held:
         title, how, row = 'Memory', 'held', 'MGR_TOOL.memory'

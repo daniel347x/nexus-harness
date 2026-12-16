@@ -1200,20 +1200,30 @@ def _burn_since(conn, lib, families, before):
 
 
 def _burn_period_runs(points):
-    """Group ordered (observed_at, used_percent, resets_at) readings strictly by exact recorded resets_at."""
+    """Group ordered (observed_at, value, resets_at) readings by whole-second recorded resets_at (round).
+
+    Readings with resets_at None (cash balances) stay in one run with no inferred reset.
+    Tolerated: two readings whose stored resets_at straddle a half second can split one period in the chart.
+    """
     runs = []
+    last_key = None
     for point in points:
-        if not runs or runs[-1][-1][2] != point[2]:
+        key = None if point[2] is None else round(point[2])
+        if not runs or key != last_key:
             runs.append([point])
+            last_key = key
         else:
             runs[-1].append(point)
     return runs
 
 
-def _burn_spread(points, steps, values, trips, grid, resolution, segments):
+def _burn_spread(points, steps, values, trips, grid, resolution, segments, *, is_balance=False):
     """One window's burn, the meter's own movement placed in time: (periods, facts). Inside one reset period (grouped
-    by `segments`), between two readings that differ the movement is shared over this window's calls in between
-    by their value, each at its start step; with no call in between it is spread evenly and counted outside the ledger.
+    by `segments`, i.e. equal round(resets_at) for timed windows; one unsplit run for cash balances whose resets_at is
+    None), between two readings that differ the movement is shared over this window's calls in between by their value,
+    each at its start step; with no call in between it is spread evenly and counted outside the ledger. For a cash
+    balance (`is_balance=True`, values stored as -remaining), a decrease in remaining is spend and an increase is
+    recorded in `topUps` while advancing the anchor (never counted as spend, never dropped, no inferred reset).
     Calls since the newest movement are provisional: their value at the rate of the span's last day (points moved by
     value), never more than one meter step in all; without a rate (under three steps moved in that day) they get no
     number and are counted as pending. A period's cells are {cell: [metered, provisional, outside]} and add up to the
@@ -1223,7 +1233,7 @@ def _burn_spread(points, steps, values, trips, grid, resolution, segments):
     prefix = [0.0]
     for value in values:
         prefix.append(prefix[-1] + value)
-    periods, smallest, moves, k_points, k_value = [], resolution or None, 0, 0.0, 0.0
+    periods, smallest, moves, k_points, k_value, top_ups = [], resolution or None, 0, 0.0, 0.0, []
     rate = pending = None
     parts = segments(points)
     for number, segment in enumerate(parts):
@@ -1237,6 +1247,10 @@ def _burn_spread(points, steps, values, trips, grid, resolution, segments):
         anchor = segment[0]
         for point in segment[1:]:
             delta = point[1] - anchor[1]
+            if is_balance and delta < -1e-9:
+                top_ups.append({'at': point[0], 'amount': round(-delta, 5), 'remaining': -point[1]})
+                anchor = point
+                continue
             if delta <= 1e-9:
                 continue
             a = max(int(anchor[0] // step) + 1, lo)
@@ -1272,7 +1286,7 @@ def _burn_spread(points, steps, values, trips, grid, resolution, segments):
                     pending = {'trips': int(sum(trips[i0:])), 'value': round(tail, 4)}
         periods.append({'from': segment[0][0], 'usedAtStart': segment[0][1], 'resetsAt': segment[-1][2],
                         'cells': [[index] + [round(v, 5) for v in slot] for index, slot in sorted(cells.items())]})
-    return periods, {'step': smallest, 'rate': rate, 'pending': pending, 'moves': moves}
+    return periods, {'step': smallest, 'rate': rate, 'pending': pending, 'moves': moves, 'topUps': top_ups}
 
 
 def _burn_newest(conn, provider, labels, window, edge, *, is_balance=False):
@@ -1352,7 +1366,7 @@ def _burn_now(conn, lib, cache, pills, sources, hi, asof):
 #   id=opc-pane@_burn,
 #   slice_labels=opc-pane,opc-usage-store,opc-provider-billing,
 #   kind=ast,
-#   comment=The subscription-burn layer of one Tokens view (the answer's burn, asked with burn true): one pill per thing that can be burned through, each account its own and a model-scoped window (Fable's weekly) a pill of its own, with the meter's own movement placed in time by the ledger's calls. Reads the meter readings stored in quota_readings from a day before the view's grid up to min(the window's end, asOf), each one's meter kind, window kind, parent window, rollup and budget period taken from the v7 typed columns (never a sliced window name), and one pass over the calls (value per start step by provider, billing account and model), then spreads each window's movement between two differing readings over that subscription's calls by value (_burn_spread; periods by _burn_period_runs; a gap with no call of ours is outside the ledger; calls since the newest movement are provisional, capped at one meter step, or pending without a rate). Cells are 15 min up to 8 days, 1 h up to 45, 6 h beyond, on New York's grid, listed per reset period with what was used at its start and its recorded reset time, so the page judges any granularity without asking again (tokens-core.js burnJudge). A cash balance is cells of dollars, a family with calls and no reading a pill with noMeter and list-price dollars only; a provider with one subscription gives it all its calls, a login (an enrolled account) only those carrying its label, and calls no login's label holds are listed unmatched, never given to a pill. Each pill's name, family and account order come from the one provider catalog (allocator_providers.subscription_family_display / account_display_order), never a hardcoded table. Every pill also carries now, its subscription's meter at the ledger's edge (burn.edge) whatever window the view shows, for the line under the pill (_burn_now: its windows or cash balance as read in the day before the edge, else since, when a meter of it was last read; a view that ends at the edge has it in its own newest readings, an earlier view takes it from the pills of a view ending at the edge, or looks its own windows' newest readings up to the edge). Never a reading after asOf or the edge, never a write. Kept in RequestWork.burns for the request.,
+#   comment=The subscription-burn layer of one Tokens view (the answer's burn, asked with burn true): one pill per thing that can be burned through, each account its own and a model-scoped window (Fable's weekly) a pill of its own, with the meter's own movement placed in time by the ledger's calls. Reads the meter readings stored in quota_readings from a day before the view's grid up to min(the window's end, asOf), each one's meter kind, window kind, parent window, rollup and budget period taken from the v7 typed columns (never a sliced window name), and one pass over the calls (value per start step by provider, billing account and model), then spreads each window's movement between two differing readings over that subscription's calls by value (_burn_spread; timed periods grouped strictly by equal round(resets_at) in _burn_period_runs with zero gap/drop/tolerance heuristics — Tolerated: two readings whose stored resets_at straddle a half second can split one period in the chart — and cash balances with resets_at None computed over one unsplit run where decreases are spend and increases record explicit topUps without inferred resets; a gap with no call of ours is outside the ledger; calls since the newest movement are provisional, capped at one meter step, or pending without a rate). Cells are 15 min up to 8 days, 1 h up to 45, 6 h beyond, on New York's grid, listed per reset period with what was used at its start and its recorded reset time, so the page judges any granularity without asking again (tokens-core.js burnJudge). A cash balance is cells of dollars, a family with calls and no reading a pill with noMeter and list-price dollars only; a provider with one subscription gives it all its calls, a login (an enrolled account) only those carrying its label, and calls no login's label holds are listed unmatched, never given to a pill. Each pill's name, family and account order come from the one provider catalog (allocator_providers.subscription_family_display / account_display_order), never a hardcoded table. Every pill also carries now, its subscription's meter at the ledger's edge (burn.edge) whatever window the view shows, for the line under the pill (_burn_now: its windows or cash balance as read in the day before the edge, else since, when a meter of it was last read; a view that ends at the edge has it in its own newest readings, an earlier view takes it from the pills of a view ending at the edge, or looks its own windows' newest readings up to the edge). Never a reading after asOf or the edge, never a write. Kept in RequestWork.burns for the request.,
 # ]
 def _burn(conn, lib, cache, grid, t, asof):
     """The view's subscription burn for its grid (t0, bucket seconds, count) ending at t; see the beacon above."""
@@ -1430,11 +1444,16 @@ def _burn(conn, lib, cache, grid, t, asof):
     def window(acct, w, column):
         series = acct['series'][w['model'].lower() if w['model'] else None]
         steps = sorted(at for at, v in series.items() if v[column] > 0)
+        is_balance = bool(w['balance'])
         periods, facts = _burn_spread(w['points'], steps, [series[at][column] for at in steps], [series[at][3] for at in steps],
-                                      shape, w['resolution'] if type(w['resolution']) in (int, float) else None, _burn_period_runs)
-        return w['points'][-1], {
+                                      shape, w['resolution'] if type(w['resolution']) in (int, float) else None, _burn_period_runs,
+                                      is_balance=is_balance)
+        body = {
             'step': facts['step'], 'rate': None if facts['rate'] is None else {'pointsPerUnit': facts['rate'], 'unit': 'credits' if column == 1 else 'usd'},
             'pending': facts['pending'], 'periods': periods}
+        if is_balance:
+            body['topUps'] = facts['topUps']
+        return w['points'][-1], body
 
     def cells(usd):
         return [[index, round(value, 4)] for index, value in sorted(usd.items())]
