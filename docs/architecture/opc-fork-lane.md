@@ -1,41 +1,44 @@
-# Forks, `fork_return` lane, whole-conversation self-forks, and `seats.forks` reports
+# Forks, `fork_return` lane, whole-conversation self-forks, `K2e` sealed one-shot writer, and `seats.forks`
 
 **Beacon tags:** `opc-fork-lane`, `opc-engine`, `opc-claude-seats`.
 **Related diagrams:** [return loop](opc-return-loop.md) (`opc-mail`), [Claude seats](opc-claude-seats.md) (`opc-claude-seats`), [program core](opc-program-core.md) (`opc-program-core`), [data map](opc-data-map.md) (`opc-data-map`).
-**Status:** Replaced whole against joined `346e1db56` source (`scripts/oc_seat.py`, `scripts/oc_fork_packet.py`, `scripts/engine/seats/forks.py`, `scripts/engine/login/fillers.py`, `scripts/engine/room.py`; Switchboard deleted; Dan's settled cuts `[ap:U2PV19]` applied). Consumer-pending for `10d`: `H4` native carrier & retirement cleanup for the cut Manager native-subagent route.
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_seat.py`, `scripts/oc_fork_packet.py`, `scripts/engine/seats/forks.py`, `scripts/engine/login/fillers.py`, `scripts/engine/room.py`, `scripts/claude_headless/{host,launch,manager,seat_prompt,antigravity}.py`; `C1`, `H4`, `H6`, `K2 L1`, `K2e`, and Dan's settled cuts `[ap:U2PV19]` applied).
 
-Dan's settled cuts (`[ap:U2PV19]`) remove the retired Switchboard package (`scripts/engine/switchboard/**`), remove automatic PAGE/COMMITMENT execution (`G-U10-12`), and retire the Manager's native-subagent route, while **keeping** whole-conversation Manager self-forks (`oc.sh seat quick --fork-self`), top-level quick seats (`oc.sh seat quick --agent ...`), Conductor self-forks and base forks (`oc.sh seat fork`), and the automatic `fork_return` lane on a worker's return.
+Dan's settled cuts (`[ap:U2PV19]`) remove the retired Switchboard package (`scripts/engine/switchboard/**`), remove automatic PAGE/COMMITMENT execution (`G-U10-12`), and retire the Manager's native-subagent route (`claude_headless/quick_agent.py` and `frontdoor.py` deleted in `H4`; `launch.py` never writes `agents.json` for fresh Manager launches), while **keeping** whole-conversation Manager self-forks (`oc.sh seat quick --fork-self`), top-level quick seats (`oc.sh seat quick --agent ...`), Conductor self-forks and base forks (`oc.sh seat fork`), the automatic `fork_return` lane on a worker's return, and rowed sealed one-shot Claude writers (`K2e` + `H6`).
 
-## 1. Whole-conversation self-forks, base forks, `oc_fork_packet`, and `seats.forks`
+## 1. Whole-conversation self-forks, base forks, `K2 L1`/`K2e` start client, `H4`/`H6` native carriers, and `seats.forks`
 
 ```mermaid
 flowchart TB
-    subgraph CALLERS["Kept Fork & Quick-Seat Entry Points · scripts/oc_seat.py"]
+    subgraph CALLERS["Kept Fork & Quick-Seat Entry Points · scripts/oc_seat.py (C1 · K2 L1 · K2e)"]
         MFORK["Manager Self-Fork (kept [ap:U2PV19])<br/>oc.sh seat quick --fork-self [--before <msgID> on OpenCode]<br/>[--override-context] [--title ...]<br/>(enforces Dan's max_live_manager_forks = 12 in F1 X1)"]
         CFORK["Conductor Self-Fork & fork_return Lane (kept [ap:U2PV19])<br/>oc.sh seat fork --self [--return [ap:OUTPUT]] [--note ...]<br/>[--before <msgID> on OpenCode] [--override-context]"]
-        BFORK["Base Fork & Top-Level Quick Seats (kept [ap:U2PV19])<br/>oc.sh seat fork --base <S> --socket [ap:SOCKET]<br/>oc.sh seat quick --agent <A> --socket [ap:SOCKET] [--helper]<br/>(engine read from Room.session, zero prefix guessing)"]
+        BFORK["Base Fork, Top-Level Quick Seats & K2e One-Shot Passthrough<br/>oc.sh seat fork --base <S> --socket [ap:SOCKET]<br/>oc.sh seat quick --agent <A> --socket [ap:SOCKET] [--helper]<br/>_walk_choose_seat_and_start (K2 L1 pool_read) · sealed_writer/one_shot_user (K2e)<br/>_resolve_prompt_source -> sessions.prompt_source (H4)"]
     end
 
-    subgraph PACKET["Fork Packet & Doctrine · scripts/oc_fork_packet.py"]
+    subgraph PACKET["Fork Packet & Declarative Prompt Carriers (H4)"]
         PKT["oc_fork_packet.gather / Packet.save / menu<br/>always group inline in first message · on-demand reads saved on disk<br/>QUICK_RULES_REL = agents/prompts/quick_worker_doctrine.md"]
+        CARR["claude_headless/{manager,seat_prompt,launch}.py (H4)<br/>declarative prompt_composer profiles · ZERO agents.json on fresh Manager launch<br/>(claude_headless/quick_agent.py & frontdoor.py deleted)"]
     end
 
-    subgraph ENGINES["Three-Engine Native Fork Mechanics"]
-        CL_AG["Claude Code & Antigravity (Neon)<br/>whole-conversation native fork on host<br/>Claude admission via F1 X1 (cap 50, D5 quota, fork limit 12)<br/>Neon admission via F3 X1 (neon_gate.require_open) + background_seat_policy"]
+    subgraph ENGINES["Three-Engine Native Fork & Launch Mechanics (H4 C2b · H6)"]
+        CL_AG["Claude Code (host.py · launch.py · H6) & Antigravity (antigravity.py)<br/>whole-conversation native fork on host · kernel SO_PEERPIDFD peer attestation (H4 C2b)<br/>H6 sealed one-shot Claude writer (one_shot_future / writer_result)<br/>Claude admission via F1 X1 (cap 50, D5 quota, fork limit 12)<br/>Neon admission via F3 X1 (neon_gate.require_open) + background_seat_policy"]
         OC_FK["OpenCode<br/>forks at explicit --before <calling messageID><br/>supplied by oc_self_fork plugin tool (no implicit cut guessing)"]
     end
 
-    subgraph STORE["engine.sqlite3 · state + seats.forks (v1) + Room (I-4)"]
-        ST[("state.sessions + state.messages<br/>sessions.parent · sessions.role · sessions.program<br/>U2-P5 Tx1 (row + X1/X12 gates) + Tx2 (M1 + covered:M1 ring)")]
+    subgraph STORE["engine.sqlite3 · state (v6) + seats.forks (v1) + Room (I-4)"]
+        ST[("state.sessions (50 cols) + state.messages<br/>sessions.parent · role · program · prompt_source · pool · pool_read<br/>U2-P5 Tx1 (row + X1/X12 gates) + Tx2 (M1 + covered:M1 ring)")]
         SF[("seats.forks (scripts/engine/seats/forks.py)<br/>seats_fork_reports · seats_fork_programs<br/>sole writer: ForkReports.record")]
-        ROOM["Room (I-4)<br/>Room.open_sessions · Room.open_forks_for_curation<br/>Room.fork_report · Room.fork_reports · Room.session"]
+        ROOM["Room (I-4 · 135 public methods)<br/>Room.open_sessions · Room.open_forks_for_curation<br/>Room.fork_report · Room.fork_reports · Room.session"]
     end
 
     MFORK --> PKT
+    MFORK --> CARR
     MFORK --> CL_AG
     MFORK --> OC_FK
     CFORK --> CL_AG
     CFORK --> OC_FK
+    BFORK --> CARR
     BFORK --> CL_AG
     BFORK --> OC_FK
     CL_AG --> ST
@@ -45,7 +48,7 @@ flowchart TB
     SF --> ROOM
 ```
 
-## 2. Settled `[ap:U2PV19]` dispositions and invariants (`346e1db56`)
+## 2. Settled `[ap:U2PV19]` dispositions and landed `H4`/`H6`/`K2` invariants (`2a578068a`)
 
-- **Kept:** Manager self-forks (`oc.sh seat quick --fork-self`, forklifts included), top-level quick seats (`oc.sh seat quick --agent ...`), Conductor self-forks and base forks (`oc.sh seat fork`), the `fork_return` lane on a worker's return, `--override-context` (`scripts/oc_seat.py:4090,4110`), Dan's `max_live_manager_forks = 12` cap (`F1` `X1` from `scripts/.oc_config.json`), and `seats.forks` (`seats_fork_reports` / `seats_fork_programs`).
-- **Deleted / cut (`[ap:U2PV19]`):** `scripts/engine/switchboard/**` (deleted on `346e1db56`), Switchboard commitments and automatic PAGE/COMMITMENT starts (`G-U10-12`), and the Manager's native-subagent quick route (code/prompt retirement in `H4`/`D2`/`D3` pending `10d`; native subagents stay forbidden inside programs).
+- **Kept:** Manager self-forks (`oc.sh seat quick --fork-self`, forklifts included), top-level quick seats (`oc.sh seat quick --agent ...`), Conductor self-forks and base forks (`oc.sh seat fork`), the `fork_return` lane on a worker's return, `--override-context` (`scripts/oc_seat.py`), Dan's `max_live_manager_forks = 12` cap (`F1` `X1` from `scripts/.oc_config.json`), `K2e`/`H6` rowed sealed one-shot Claude writers (`sealed_writer=True`, `one_shot_user`), and `seats.forks` (`seats_fork_reports` / `seats_fork_programs`).
+- **Deleted / retired (`[ap:U2PV19]`, `H4`):** `scripts/engine/switchboard/**`, Switchboard commitments and automatic PAGE/COMMITMENT starts (`G-U10-12`), `scripts/claude_headless/quick_agent.py`, `scripts/claude_headless/frontdoor.py`, fresh-Manager `agents.json` generation (`launch.py:1243`), and native subagents inside programs.

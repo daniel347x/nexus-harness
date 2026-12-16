@@ -1,21 +1,21 @@
-# Manager memory: `index.sqlite3`, `claims.sqlite3`, hourly claims cutoff, and L1–L5 ingestion
+# Manager memory: `index.sqlite3`, `claims.sqlite3`, hourly claims cutoff, `J2` X-12 units, and L1–L5 ingestion
 
 **Beacon tags:** `opc-memory`, `opc-memory-time`, `opc-desk-rulings`.
 **Related diagrams:** [memory event dates](opc-memory-time.md) (`opc-memory-time`), [Desk rulings](opc-desk-rulings.md) (`opc-desk-rulings`), [Desk flow](opc-desk.md) (`opc-desk-delivery`), [nexus-data export](opc-export.md) (`opc-export`), [trim and History](opc-trim.md) (`opc-history`).
-**Status:** Drafted against locked Destination 2 contracts at `d2/part2 @ 51fe65433` (tree `2d81d715f86ea29a8df7520d7019a8fa7fcab99d`): Unit 9 LOCK `[ap:NDZTU4]` (`U9-P5`/`U9-P7`/`U9-P11`), Dan `[ap:MGS0KW]` (1 h `oc-mem-claims.timer` cutoff), and Dan `[ap:ERM79I]` (zero record-kind metadata / zero Workflowy write-log reader). Pending `10d` final source-edge check against merged `d2/part2` tip.
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/oc_mem.py`, `scripts/memory/**`, `scripts/memory/units.py`, `scripts/systemd/oc-mem-{ingest,claims}.{service,timer}`, `config/field_ownership.toml`; `U9-P5`/`U9-P7`/`U9-P11`, `J2` X-12 `check_timer_registry_for_enable` installer gate, Dan `[ap:MGS0KW]`, and Dan `[ap:ERM79I]` applied).
 
-Manager Memory builds searchable episodic and semantic indexes (`index.sqlite3`, `vectors/`, `claims.sqlite3`) strictly from first-class sources: `Room` (`engine.sqlite3`), read-only `archive.sqlite3` (reduced History), and native engine records. Every record-kind tag/title scraper, `require_live` cutover gate, and regex mid-turn classifier is deleted whole.
+Manager Memory builds searchable episodic and semantic indexes (`index.sqlite3`, `vectors/`, `claims.sqlite3`) strictly from first-class sources: `Room` (`engine.sqlite3`), read-only `archive.sqlite3` (reduced History), and native engine records. Both scheduled units (`oc-mem-ingest` and `oc-mem-claims`) install through `scripts/memory/units.py` gated by O9's X-12 `oc_tripwire.check_timer_registry_for_enable` (`J2`). Every retired type-label tag/title scraper, `require_live` cutover gate, and regex mid-turn classifier is deleted whole.
 
-## 1. Ingestion levels (L1–L5), hourly claims pass, and read-only search
+## 1. Ingestion levels (L1–L5), `J2` X-12 units, hourly claims pass, and read-only search
 
 ```mermaid
 flowchart TB
-    subgraph SCHED["Scheduled Units (Unit 9 · Dan [ap:ERSQ0A] & [ap:MGS0KW])"]
-        ING_U["oc-mem-ingest.{service,timer}<br/>per-level ingest & oc.sh mem prune<br/>literal systemd deadline + ExecStopPost="]
-        CLM_U["oc-mem-claims.{service,timer} (hourly, act 5)<br/>starts bounded claim-writer session via U2-P5<br/>1 h cutoff (Dan [ap:MGS0KW], close_requested_at / I-9 gone + finished_at_ms);<br/>session ends with oc.sh card --... --covers M1 --close"]
+    subgraph SCHED["Scheduled Units · scripts/memory/units.py (J2 X-12 gated · Dan [ap:ERSQ0A] & [ap:MGS0KW])"]
+        ING_U["oc-mem-ingest.{service,timer} (pause-class)<br/>installed via X-12 oc_tripwire.check_timer_registry_for_enable (J2)<br/>per-level ingest & oc.sh mem prune · literal systemd deadline + ExecStopPost="]
+        CLM_U["oc-mem-claims.{service,timer} (hourly, pause-class, act 5 · X-12 gated J2)<br/>starts bounded claim-writer session via U2-P5<br/>1 h cutoff (Dan [ap:MGS0KW], close_requested_at / I-9 gone + finished_at_ms);<br/>session ends with oc.sh card --... --covers M1 --close"]
     end
 
-    subgraph INPUTS["First-Class Sources (Zero record-kind Scrapers · Zero Regex Classifiers)"]
+    subgraph INPUTS["First-Class Sources (Zero Type-Label Scrapers · Zero Regex Classifiers)"]
         ROOM["Room (I-4, engine.sqlite3)<br/>Room.programs (L2 filter) · Room.open_sessions ·<br/>L1 message provenance (author_kind, original_text,<br/>reply_segments_json, engine_turn_id) ·<br/>Desk rulings (Desk.settled_since / history via Room, L5)"]
         ARCH["archive.sqlite3 (read-only · Unit 7 sole writer)<br/>memory/manager_turns.py reads reduced History<br/>(zero live-state inference)"]
         NAT["Pure engine readers (Unit 9):<br/>claude_records.queued_delivery · opencode_records · agy_records"]
@@ -40,7 +40,7 @@ flowchart TB
     CLM --> SRCH
 ```
 
-## 2. Deleted memory mechanisms (`[ap:ERM79I]`, Unit 9 LOCK)
+## 2. Deleted memory mechanisms (`2a578068a`, `[ap:ERM79I]`)
 
-- **Deleted record-kind & title scrapers (`[ap:ERM79I]`):** `memory/labels.py` `_stored_kind` and `kind_of_title`, `memory/l2_sessions.py` `is_program_subtree`, and every Workflowy tag/title record-kind fallback.
+- **Deleted type-label & title scrapers (`[ap:ERM79I]`):** `memory/labels.py` `_stored_kind` and `kind_of_title`, `memory/l2_sessions.py` `is_program_subtree`, and every Workflowy tag/title type-label fallback.
 - **Deleted cutover gates & legacy readers:** `require_live` / `CutoverNotLive` (all 5 call sites across `oc_mem.py`, `l45_files.py`, `retention.py`, `search.py`), `caller_details`, `claims_store.import_from_git` / `_stage_legacy_run`, `l1_history.live_turns` folder scans, regex mid-turn classifiers, `st_mtime` prune fallbacks, and `suppress(Exception)` swallows.

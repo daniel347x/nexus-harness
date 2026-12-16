@@ -1,12 +1,12 @@
-# The three engines' native conversation stores: readers, archival, and purge rules
+# The three engines' native conversation stores: readers (`B1 L1`), archival, and purge rules
 
 **Beacon tag:** `opc-engine-stores`.
 **Related diagrams:** [trim and History](opc-trim.md) (`opc-trim`, `opc-history`), [stores and retention](opc-stores.md) (`opc-stores`), [host persistence](opc-host-store.md) (`opc-host-store`), [usage store](opc-usage-store.md) (`opc-usage-store`), [OpenCode sessions](opc-opencode-sessions.md) (`opc-opencode-sessions`), [OpenCode PTY outputs](opc-pty.md) (`opc-pty`).
-**Status:** Drafted against locked Destination 2 contracts at `d2/part2 @ 51fe65433` (tree `2d81d715f86ea29a8df7520d7019a8fa7fcab99d`): Core LOCK `[ap:ZOOST3]`, F2 LOCK `[ap:ZY46P7]`, Unit 7 LOCK `[ap:Z2IMWS]`, Unit 3 `3e`, Unit 9 `9r-a`/`9r-b` (`scripts/{claude,agy,opencode}_records.py`), Dan `[ap:TNKX15]`, and Dan `[ap:HAOAN5]`. Pending `10d` final source-edge check against merged `d2/part2` tip.
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/{claude,agy,opencode}_records.py`, `transcription-pane/claude_glance.py`, `scripts/oc_history.py`, `scripts/history_trim.py`, `config/backup.json`; `B1 L1` byte-bounded `claude_records.read_tail_records`, `O7`/`O8`, Dan `[ap:TNKX15]`, and Dan `[ap:HAOAN5]` applied).
 
-All three engines keep their own native conversation storage on disk. Destination 2 keeps strict separation between **state** (`engine.sqlite3`, read via `Room`), **pure conversation readers** (`scripts/{claude,opencode,agy}_records.py`, Unit 9), **reduced History** (`archive.sqlite3`, sole writer Unit 7 `scripts/oc_history.py`), and **first-class F2 purge/archive cleanup** (`scripts/history_trim.py`, Unit 7).
+All three engines keep their own native conversation storage on disk. Destination 2 keeps strict separation between **state** (`engine.sqlite3`, read via `Room`), **pure conversation readers** (`scripts/{claude,opencode,agy}_records.py`, including byte-bounded `claude_records.read_tail_records` wired to `transcription-pane/claude_glance.py` in `B1 L1`), **reduced History** (`archive.sqlite3`, sole writer Unit 7 `scripts/oc_history.py`), and **first-class F2 purge/archive cleanup** (`scripts/history_trim.py`, Unit 7).
 
-## 1. Native stores, pure readers, History capture, and F2 purge paths
+## 1. Native stores, pure readers (`B1 L1`), History capture, and F2 purge paths
 
 ```mermaid
 flowchart LR
@@ -16,8 +16,8 @@ flowchart LR
         AG_FS["Antigravity (Neon)<br/>~/.gemini/antigravity-cli/<br/>conversations/<cid>.pb · brain/<cid>/ · annotations/<br/>+ host run_dir wire spool (transcript_full.jsonl)<br/>keyed by sessions.engine_session_id"]
     end
 
-    subgraph READERS["Pure Engine Readers (Unit 9, 9r-a / 9r-b · read-only, zero state)"]
-        CL_R["scripts/claude_records.py<br/>parses JSONL turns + typed queued_delivery<br/>(zero regex speaker classifiers)"]
+    subgraph READERS["Pure Engine Readers (read-only, zero state · B1 L1)"]
+        CL_R["scripts/claude_records.py<br/>parses JSONL turns + typed queued_delivery +<br/>byte-bounded read_tail_records (-> claude_glance.py, B1 L1)<br/>(zero regex speaker classifiers)"]
         OC_R["scripts/opencode_records.py<br/>+ opencode_parts.py<br/>reads API / session_part records"]
         AG_R["scripts/agy_records.py<br/>reads native conversation & host spool<br/>(display & reduced History input only)"]
     end
@@ -43,12 +43,12 @@ flowchart LR
     AG_FS -. "unowned foreign:antigravity:*" .-> FOR_P
 ```
 
-## 2. Per-engine storage, reader, backup, and cleanup contract
+## 2. Per-engine storage, reader, backup, and cleanup contract (`2a578068a`)
 
 | Dimension | Claude Code | OpenCode | Antigravity (Neon) |
 |---|---|---|---|
 | **Native store** | `~/.claude/projects/<slug>/<uuid>.jsonl` (+ subagents) + Claude host `run_dir` | `~/.local/share/opencode/opencode.db` (managed via OpenCode HTTP API) | `~/.gemini/antigravity-cli/{conversations,brain,annotations}` + host `run_dir` wire spool |
-| **Pure reader** | `scripts/claude_records.py` | `scripts/opencode_records.py` + `scripts/opencode_parts.py` | `scripts/agy_records.py` |
+| **Pure reader** | `scripts/claude_records.py` (incl. `read_tail_records` `B1 L1` for `claude_glance.py`) | `scripts/opencode_records.py` + `scripts/opencode_parts.py` | `scripts/agy_records.py` |
 | **Path authority** | `sessions.transcript_path` (written once per generation by hook CAS; zero cwd-slug guesses) + `sessions.run_dir` | `sessions.id` / OpenCode HTTP session id | `sessions.engine_session_id` + `sessions.run_dir` + `sessions.run_scope` |
 | **Reduced History (`archive.sqlite3`)** | Captured by `oc_history.py` via `claude_records.py` | Captured by `oc_history.py` via OpenCode HTTP API | Captured by `oc_history.py` via `agy_records.py`; capture fact read back before purge |
 | **F2 lossless original (`.tar.gz`)** | Yes (verified SHA-256 readback before delete) | Yes (verified SHA-256 readback before delete) | **None** (`[ap:TNKX15]`: purge-only; zero new `antigravity-agy-*.tar.gz`) |

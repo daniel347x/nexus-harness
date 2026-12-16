@@ -2,7 +2,7 @@
 
 **Beacon tag:** `opc-desk-rulings`.
 **Related diagrams:** [Desk intake and run flow](opc-desk.md) (`opc-desk-delivery`, `opc-memory`), [memory stores](opc-memory.md) (`opc-memory`), [nexus-data export](opc-export.md) (`opc-export`), [addressing and identity](opc-addressing.md) (`opc-addressing`).
-**Status:** Reconciled against joined `346e1db56` source (`scripts/engine/desk/{schema,store,fillers}.py` v4 floors 4/4, `scripts/oc_desk.py`, `scripts/engine/room.py`, `[ap:95BZJ7]` removals).
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/engine/desk/{schema,store,fillers}.py` v4 floors 4/4, `scripts/oc_desk.py`, `scripts/engine/room.py`, `transcription-pane/static/*`; `9h` Manager App Desk UI and `[ap:95BZJ7]` removals applied).
 
 Every Desk ruling and its delivering message commit together in **one** `Store.write(("desk", "state"))` transaction under the calling session's `I-3` identity. `desk` schema step 4 drops legacy delivery, proxy, and import-error tables and introduces `desk_relays` with exactly six closed `transfer_kind` values. There is no post-commit sweep, no Docket table, no legacy proxy table, no stateful explanation-claim lifecycle, and no multi-hop answer-revision chain.
 
@@ -33,7 +33,7 @@ flowchart TB
 
     subgraph READ["One Read Path · Room (I-4) & Kept Desk Readers"]
         R_ROOM["Room.rulings · Room.desk_ruling · Room.desk_run · Room.desk_open_runs<br/>Room.desk_run_items · Room.desk_open_item_for_root · Room.desk_items_for_source<br/>Room.desk_explanations_active (report_ap IS NULL) · Room.desk_relay_for_root<br/>Room.desk_relays_for_message · Room.desk_seq_witness · Room.desk_settled_since<br/>Room.desk_history · Room.desk_changes_since · Room.desk_modes<br/>Room.active_answer_for · Room.answers_for"]
-        R_CONS["Consumers:<br/>oc.sh desk status | history | cards | settled | conversation | explain<br/>Unit 9 memory Level-5 ingest · Manager App Desk views (9h pending 10d)"]
+        R_CONS["Consumers:<br/>oc.sh desk status | history | cards | settled | conversation | explain<br/>Unit 9 memory Level-5 ingest · Manager App Desk views (9h landed)"]
     end
 
     A_RUN --> T_RUN

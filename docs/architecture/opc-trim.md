@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-history`, `opc-trim`, `opc-stores`.
 **Related diagrams:** [engine stores](opc-engine-stores.md) (`opc-engine-stores`), [host persistence](opc-host-store.md) (`opc-host-store`), [Neon host](opc-neon-host.md) (`opc-neon-host`), [Workflowy archiving](opc-archive.md) (`opc-archive`), [delete guard](opc-delete-guard.md) (`opc-delete-guard`).
-**Status:** Reconciled against joined `346e1db56` source (`scripts/engine/purge/{schema,fillers}.py`, `scripts/engine/dev_roots/schema.py`, `scripts/engine/snapshots/schema.py`, `scripts/engine/neon_gate/schema.py`, `scripts/agy_records.py`, `scripts/oc_history.py`, `scripts/history_trim.py`; Dan `[ap:TNKX15]`, `[ap:HAOAN5]`, and M-7848 / Desk D-713 keeping `purge_uses` and boot-id rules). Consumer-pending for `10d`: `O7`/`O8` history/trim client reconciliation.
+**Status:** Replaced whole against merged `2a578068a` source (`scripts/engine/purge/{schema,fillers}.py`, `scripts/engine/dev_roots/schema.py`, `scripts/engine/snapshots/schema.py`, `scripts/engine/neon_gate/schema.py`, `scripts/history_capture_units.py`, `scripts/agy_records.py`, `scripts/oc_history.py`, `scripts/history_trim.py`, `scripts/systemd/oc-history-{capture,sweep}.{service,timer}`; `O7`/`O8`, `J2` X-12 unit registry gate, Dan `[ap:TNKX15]`, `[ap:HAOAN5]`, and M-7848 / Desk D-713 keeping `purge_uses` and boot-id rules applied).
 
 ## 1. F2 purge state machine and 5-level Neon lock order (`§3.9`)
 
@@ -39,12 +39,12 @@ flowchart TD
     WD -- "later run (rowed)" --> PL
 ```
 
-## 2. History capture, sweep, `archive.sqlite3`, and serialized restore
+## 2. History capture, sweep (`J2` X-12 gated), `archive.sqlite3`, and serialized restore
 
 ```mermaid
 flowchart TD
-    CapTimer["oc-history-capture.timer (15m, system unit, oneshot)<br/>oc.sh history capture · literal TimeoutStartSec >= 1 h (Dan [ap:ERSQ0A])<br/>ExecStopPost= stop report"]
-    SwpTimer["oc-history-sweep.timer (daily, system unit, oneshot)<br/>oc.sh history sweep · literal TimeoutStartSec >= 4 h (Dan [ap:ERSQ0A])<br/>ExecStopPost= stop report"]
+    CapTimer["oc-history-capture.{service,timer} (15m, pause-class system unit)<br/>scripts/history_capture_units.py gated via X-12 oc_tripwire.check_timer_registry_for_enable (J2)<br/>oc.sh history capture · literal TimeoutStartSec >= 1 h (Dan [ap:ERSQ0A]) · ExecStopPost="]
+    SwpTimer["oc-history-sweep.{service,timer} (daily, pause-class system unit)<br/>scripts/history_capture_units.py gated via X-12 check_timer_registry_for_enable (J2)<br/>oc.sh history sweep · literal TimeoutStartSec >= 4 h (Dan [ap:ERSQ0A]) · ExecStopPost="]
     DevWork["Development roots & snapshots (§3.9.10)<br/>oc.sh worktree add -> dev_roots<br/>oc.sh sessions -> snapshots · neon_gate"]
     Sources["Conversation byte discovery ONLY<br/>Claude: Room transcript_path + ~/.claude/projects/*/*.jsonl (claude_records.py)<br/>OpenCode: GET /api/session + messages (opencode_records.py)<br/>Antigravity: Room/F2 source via pure Unit 9 agy_records.py"]
     RoomAttr["Room (I-4 / I-15)<br/>Claude parent: Room.session('cc-'+uuid) · subagent: Room.session('cc-'+parent)<br/>OpenCode: Room.session_chain(ids) · normalize_role(None) ALWAYS None<br/>Room.marks(kind='name')"]
@@ -61,7 +61,7 @@ flowchart TD
     DevWork -. "F2 companion tables in engine.sqlite3" .-> DryPlan
 ```
 
-## 3. Store tables and retired paths
+## 3. Store tables and retired paths (`2a578068a`)
 
 - **F2 tables in `engine.sqlite3`:** `purge` module (`purges`, `purge_uses`, `history_captures`), plus companion modules `dev_roots` (`dev_roots`), `snapshots` (`snapshots`), and `neon_gate` (`neon_gate`).
 - **Pre-cutover Antigravity originals (`§7.4:186`):** existing pre-cutover `antigravity-agy-*.tar.gz` archives retain read-only files-only `os.link` restore (`_restore_antigravity_original`, readable not resumable, zero host rows) until they age out; post-C7 Neon sessions write zero `.tar.gz` originals and restore refuses `antigravity_not_archived`.
