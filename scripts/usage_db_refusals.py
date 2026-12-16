@@ -1,6 +1,7 @@
-"""First-class refusal ledger ingest from R11 Room.proxy_exchanges.
+"""First-class refusal ledger ingest from F4 Room.refusals and R11 Room.proxy_exchanges.
 
-Upstream proxied HTTP/stream refusals arrive strictly from R11
+Local start/admission/dispatch refusals arrive via keyset-paged Room.refusals(since_id=..., limit=200)
+over F4 refusals_events. Upstream proxied HTTP/stream refusals arrive strictly from R11
 Room.proxy_exchanges(session) for unsettled sessions. No log files, timestamp match windows,
 default account guesses, or derived seat-failure heuristics exist here.
 """
@@ -14,6 +15,7 @@ import allocator_providers as provider_table
 import transport_routes
 from usage_db_store import state_get, state_put, upsert_refusal
 
+REFUSALS_CURSOR_KEY = "refusals:last_id"
 REFUSALS_UNTIL_KEY = "refusals:until"
 UPSTREAM_REFUSAL_STATUSES = frozenset({401, 402, 403, 429, 502, 503, 529})
 
@@ -78,6 +80,60 @@ def _unwrap_room_page(resp: Any, op: str) -> tuple[list[dict[str, Any]], bool]:
     if isinstance(err, dict):
         raise RuntimeError(f"{op}: {err.get('code')}: {err.get('message')}")
     raise RuntimeError(f"{op}: {err or resp}")
+
+
+def _ingest_room_refusals(db, room, *, limit: int = 200) -> dict[str, Any]:
+    if room is None or not hasattr(room, "refusals"):
+        return {"status": "Room.refusals unavailable (pending Unit 2 2f4)", "events": 0, "pages": 0}
+    cursor_id = int(state_get(db, REFUSALS_CURSOR_KEY, 0) or 0)
+    max_id = cursor_id
+    counts = Counter()
+    while True:
+        items, more = _unwrap_room_page(room.refusals(since_id=max_id, limit=limit), "Room.refusals")
+        counts["pages"] += 1
+        page_max = max_id
+        for row in items:
+            eid = int(row["id"])
+            if eid <= max_id:
+                continue
+            at = _parse_epoch(row.get("at"))
+            if at is None:
+                continue
+            provider = row.get("provider") or row.get("pool") or row.get("engine")
+            code = row.get("code")
+            act = row.get("act")
+            detail = str(row.get("detail") or code or "")[:300]
+            upsert_refusal(
+                db,
+                {
+                    "id": f"room:{eid}",
+                    "timestamp": at,
+                    "provider": provider,
+                    "account": row.get("login"),
+                    "route": None,
+                    "http_status": None,
+                    "provider_code": code,
+                    "kind": code or act or "refusal",
+                    "session_id": row.get("session"),
+                    "model": row.get("model"),
+                    "retried": None,
+                    "retry_attempts": None,
+                    "retry_wait_s": None,
+                    "seat_failed": None,
+                    "source": "room_refusals",
+                    "reason": act,
+                    "detail": detail,
+                },
+            )
+            counts["events"] += 1
+            if eid > page_max:
+                page_max = eid
+        max_id = page_max
+        if not more or not items:
+            break
+    if max_id > cursor_id:
+        state_put(db, REFUSALS_CURSOR_KEY, max_id)
+    return {"events": counts["events"], "pages": counts["pages"], "since_id": max_id}
 
 
 def _ingest_proxy_exchanges_refusals(db, room, sessions: Iterable[str]) -> dict[str, Any]:
@@ -149,7 +205,7 @@ def _ingest_proxy_exchanges_refusals(db, room, sessions: Iterable[str]) -> dict[
 #   id=usage-db-refusals@ingest_refusals,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Ingests upstream proxied HTTP/stream refusals strictly via R11 Room.proxy_exchanges(session) for unsettled sessions, advancing refusals:until only in the committing transaction with zero log scans, match windows, or default accounts.,
+#   comment=Ingests local start/admission/dispatch refusals via keyset-paged Room.refusals(since_id=...) and upstream proxied HTTP/stream refusals via R11 Room.proxy_exchanges(session) for unsettled sessions, advancing since_id and refusals:until only in the committing transaction with zero log scans, match windows, or default accounts.,
 # ]
 def ingest_refusals(
     db,
@@ -157,12 +213,14 @@ def ingest_refusals(
     sessions: Iterable[str] = (),
     *,
     until: float | None = None,
+    limit: int = 200,
 ) -> dict[str, Any]:
-    """Ingest R11 proxy_exchanges refusal rows into the ledger."""
+    """Ingest structured Room.refusals and R11 proxy_exchanges refusal rows into the ledger."""
+    room_receipt = _ingest_room_refusals(db, room, limit=limit)
     proxy_receipt = _ingest_proxy_exchanges_refusals(db, room, sessions)
     if until is not None:
         prev = state_get(db, REFUSALS_UNTIL_KEY, 0.0)
         prev_val = float(prev) if isinstance(prev, (int, float)) else 0.0
         state_put(db, REFUSALS_UNTIL_KEY, max(float(until), prev_val))
-    total = int(proxy_receipt.get("events", 0))
-    return {"proxy": proxy_receipt, "events": total}
+    total = int(room_receipt.get("events", 0)) + int(proxy_receipt.get("events", 0))
+    return {"room": room_receipt, "proxy": proxy_receipt, "events": total}

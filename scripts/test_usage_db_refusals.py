@@ -1,4 +1,4 @@
-"""The refusal ledger (usage_db_refusals): classification and first-class R11 proxy_exchanges ingest."""
+"""The refusal ledger (usage_db_refusals): classification and first-class F4 Room.refusals + R11 proxy_exchanges ingest."""
 import sys
 import time
 import unittest
@@ -15,18 +15,32 @@ AT = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(T0))
 
 
 class Room:
-    """A strict Room double: R11 proxy_exchanges only (deliberately lacking removed .refusals), in Room._answer shape."""
+    """A strict Room double: F4 refusals keyset pages and R11 proxy_exchanges, in Room._answer shape."""
 
-    def __init__(self, proxies=None, *, proxy_error=None, proxy_reply=None):
+    def __init__(self, refusal_rows=None, proxies=None, *, refusals_error=None, proxy_error=None, limit_reply=None):
+        self.refusal_rows = list(refusal_rows or [])
         self.proxies = dict(proxies or {})
+        self.refusals_error = refusals_error
         self.proxy_error = proxy_error
-        self.proxy_reply = proxy_reply
+        self.limit_reply = limit_reply
         self.calls = []
+
+    def refusals(self, since_id=0, limit=200):
+        self.calls.append(("refusals", since_id, limit))
+        if self.limit_reply is not None:
+            return self.limit_reply
+        if self.refusals_error:
+            code, message = self.refusals_error
+            return {"ok": False, "code": code, "message": message, "as_of": T0, "data": None, "items": None,
+                    "has_more": False, "next_cursor": None, "error": {"code": code, "message": message}}
+        pending = [row for row in self.refusal_rows if int(row["id"]) > int(since_id)]
+        page, more = pending[:limit], len(pending) > limit
+        cursor = f"id:{page[-1]['id']}" if page else None
+        return {"ok": True, "as_of": T0, "items": page, "has_more": more, "next_cursor": cursor,
+                "data": {"count": len(page), "items": page}, "error": None}
 
     def proxy_exchanges(self, session_id):
         self.calls.append(("proxy_exchanges", session_id))
-        if self.proxy_reply is not None:
-            return self.proxy_reply
         if self.proxy_error:
             code, message = self.proxy_error
             return {"ok": False, "code": code, "message": message, "as_of": T0, "data": None, "items": None,
@@ -38,6 +52,12 @@ class Room:
 
 class Unavailable:
     pass
+
+
+def room_refusal(ident, *, at=AT, code="1308", act="start_refused", provider="zai-coding-plan",
+                 session="ses_a", model="glm-5.3", login="main", detail="Usage limit reached"):
+    return {"id": ident, "at": at, "provider": provider, "code": code, "act": act,
+            "detail": detail, "session": session, "model": model, "login": login}
 
 
 def proxy_row(exchange_id, *, status=429, route="zai", state="completed", ended_at=AT,
@@ -84,6 +104,45 @@ class Classification(unittest.TestCase):
         self.assertIsNone(refusals.provider_code_of('{"error":{"message":"plain"}}'))
 
 
+class RoomRefusals(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = connect(Path(self.tmp.name) / "ledger.sqlite")
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_keyset_pages_land_once_and_advance_the_cursor(self):
+        room = Room([room_refusal(1), room_refusal(2, code="1313", provider="kimi-code-plan-global")])
+        receipt = refusals.ingest_refusals(self.db, room, limit=1)
+        self.assertEqual((receipt["room"]["events"], receipt["room"]["pages"]), (2, 2))
+        rows = {r["id"]: dict(r) for r in self.db.execute("SELECT * FROM refusals ORDER BY id")}
+        self.assertEqual(set(rows), {"room:1", "room:2"})
+        self.assertEqual((rows["room:1"]["kind"], rows["room:1"]["source"]), ("1308", "room_refusals"))
+        self.assertEqual((rows["room:1"]["account"], rows["room:1"]["session_id"]), ("main", "ses_a"))
+        self.assertEqual(rows["room:2"]["provider"], "kimi-code-plan-global")
+        self.assertEqual(state_get(self.db, "refusals:last_id"), 2)
+        again = refusals.ingest_refusals(self.db, room, limit=1)
+        self.assertEqual(again["room"]["events"], 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM refusals").fetchone()[0], 2)
+
+    def test_a_refusal_without_a_usable_clock_is_skipped(self):
+        receipt = refusals.ingest_refusals(self.db, Room([room_refusal(1, at="not a time")]))
+        self.assertEqual(receipt["room"]["events"], 0)
+        self.assertIsNone(state_get(self.db, "refusals:last_id"))
+
+    def test_an_absent_program_is_empty_and_a_real_room_error_raises(self):
+        receipt = refusals.ingest_refusals(self.db, Room(refusals_error=("not_found", "no refusals coverage")))
+        self.assertEqual(receipt["room"]["events"], 0)
+        with self.assertRaises(RuntimeError):
+            refusals.ingest_refusals(self.db, Room(refusals_error=("boom", "fixture failure")))
+        with self.assertRaises(RuntimeError):
+            refusals.ingest_refusals(self.db, Room(limit_reply={"ok": True, "items": "not-a-list",
+                                                               "has_more": False, "next_cursor": None}))
+
+
 class ProxyExchanges(unittest.TestCase):
     def setUp(self):
         import tempfile
@@ -95,8 +154,6 @@ class ProxyExchanges(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_only_refusal_statuses_and_failed_streams_land(self):
-        self.assertFalse(hasattr(refusals, "_ingest_room_refusals"))
-        self.assertFalse(hasattr(refusals, "REFUSALS_CURSOR_KEY"))
         room = Room(proxies={"ses_a": [
             proxy_row("ex-429", status=429, route="zai", error_type="rate_limit_error"),
             proxy_row("ex-402", status=402, route="openrouter"),
@@ -104,12 +161,8 @@ class ProxyExchanges(unittest.TestCase):
             proxy_row("ex-failed", status=200, route="kimi", state="failed", stream_outcome="stream_reset"),
             proxy_row("ex-ok", status=200, route="openai"),
         ]})
-        self.assertFalse(hasattr(room, "refusals"))
         receipt = refusals.ingest_refusals(self.db, room, sessions=("ses_a",))
-        self.assertNotIn("room", receipt)
-        self.assertEqual(receipt["events"], 4)
         self.assertEqual(receipt["proxy"]["events"], 4)
-        self.assertIsNone(state_get(self.db, "refusals:last_id"))
         rows = {r["id"]: dict(r) for r in self.db.execute("SELECT * FROM refusals ORDER BY id")}
         self.assertEqual(set(rows), {"proxy:ex-429", "proxy:ex-402", "proxy:ex-503", "proxy:ex-failed"})
         self.assertEqual(rows["proxy:ex-429"]["provider"], refusals.ROUTE_PROVIDER["zai"])
@@ -130,23 +183,13 @@ class ProxyExchanges(unittest.TestCase):
         self.assertEqual((row["account"], row["model"]), ("acct-1", "gpt-6.1-sol"))
 
     def test_proxy_exchanges_errors_and_missing_rooms_are_statuses(self):
-        absent = refusals.ingest_refusals(
-            self.db, Room(proxy_error=("not_found", "no proxy coverage")), sessions=("ses_a",),
-        )
-        self.assertEqual(absent["events"], 0)
         with self.assertRaises(RuntimeError):
             refusals.ingest_refusals(self.db, Room(proxy_error=("boom", "fixture")), sessions=("ses_a",))
-        with self.assertRaises(RuntimeError):
-            refusals.ingest_refusals(
-                self.db,
-                Room(proxy_reply={"ok": True, "items": "not-a-list", "has_more": False, "next_cursor": None}),
-                sessions=("ses_a",),
-            )
         missing = refusals.ingest_refusals(self.db, None)
-        self.assertNotIn("room", missing)
+        self.assertIn("status", missing["room"])
         self.assertIn("status", missing["proxy"])
         bare = refusals.ingest_refusals(self.db, Unavailable(), sessions=("ses_a",))
-        self.assertNotIn("room", bare)
+        self.assertIn("status", bare["room"])
         self.assertIn("status", bare["proxy"])
 
 
@@ -161,11 +204,8 @@ class Cut(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_until_mark_and_the_report_cut(self):
-        room = Room(proxies={"ses_a": [
-            proxy_row("ex-1", status=429, route="zai", wire_account_id="main"),
-            proxy_row("ex-2", status=429, route="zai", wire_account_id="main"),
-        ]})
-        self.assertFalse(hasattr(room, "refusals"))
+        room = Room([room_refusal(1)], proxies={"ses_a": [proxy_row("ex-1", status=429, route="zai",
+                                                               wire_account_id="main")]})
         receipt = refusals.ingest_refusals(self.db, room, sessions=("ses_a",), until=T0)
         self.assertEqual(receipt["events"], 2)
         self.assertEqual(state_get(self.db, "refusals:until"), T0)
