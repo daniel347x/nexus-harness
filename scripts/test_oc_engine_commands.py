@@ -1385,30 +1385,85 @@ def test_stop_pass_releases_sqlite_writer_before_finish_on_all_refusal_paths(tmp
 
 # ---------------------------------------------------------------------------------------------- restart, status, pass/settle
 
-def test_restart_no_block_prints_systemds_reading_and_keeps_no_clock(tmp_path: Path) -> None:
-    seen_cmds: list[tuple[list[str], dict[str, Any]]] = []
+def test_restart_synchronous_prints_systemds_reading_and_keeps_no_clock(tmp_path: Path) -> None:
+    """WO 12 (F18): synchronous `sudo -n systemctl restart oc-engine.service` (no `--no-block`),
+    captures OS job result, reads the five unit facts once with zero poll or timeout."""
+    import inspect
 
-    def _run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    assert "--no-block" not in inspect.getsource(oc_engine.restart)
+
+    seen_cmds: list[tuple[list[str], dict[str, Any]]] = []
+    read_calls: list[tuple[str, bool]] = []
+
+    def _run_ok(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         seen_cmds.append((list(cmd), dict(kwargs)))
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
+    def _read_ok(name: str, is_user: bool) -> dict[str, Any]:
+        read_calls.append((name, is_user))
+        return {
+            "ok": True,
+            "unit": name,
+            "active_state": "active",
+            "sub_state": "running",
+            "result": "success",
+            "main_pid": 456,
+            "invocation_id": "inv-r1",
+        }
+
     res = oc_engine.restart(
-        run=_run,
+        run=_run_ok,
         take_capture=lambda _why: {"outcome": "captured", "pid": 123, "path": str(tmp_path), "python": {}},
-        read_unit=lambda _n, _u: {
-            "ok": True, "unit": "oc-engine.service", "active_state": "activating",
-            "sub_state": "start", "result": "success", "main_pid": 456, "invocation_id": "inv-r1",
-        },
+        read_unit=_read_ok,
     )
     assert len(seen_cmds) == 1
-    assert seen_cmds[0][0] == ["sudo", "-n", "systemctl", "restart", "--no-block", "oc-engine.service"]
+    assert seen_cmds[0][0] == ["sudo", "-n", "systemctl", "restart", "oc-engine.service"]
+    assert "--no-block" not in seen_cmds[0][0]
     assert "timeout" not in seen_cmds[0][1]
+    assert read_calls == [("oc-engine.service", False)]
     assert res["restart"]["ok"] is True
-    assert res["restart"]["unit"]["active_state"] == "activating"
-    assert res["restart"]["ready_note"] == "activating (not yet ready)"
+    assert res["restart"]["returncode"] == 0
+    assert res["restart"]["unit"]["active_state"] == "active"
+    assert res["restart"]["unit"]["sub_state"] == "running"
+    assert res["restart"]["unit"]["result"] == "success"
+    assert res["restart"]["unit"]["main_pid"] == 456
+    assert res["restart"]["unit"]["invocation_id"] == "inv-r1"
+    assert res["restart"]["ready_note"] is None
     words = oc_engine.restart_words(res)
-    assert "activating" in words
-    assert "inv-r1" in words
+    assert "Restarted (sudo -n systemctl restart oc-engine.service [exit 0])." in words
+    assert "active=active" in words
+    assert "sub=running" in words
+    assert "result=success" in words
+    assert "main_pid=456" in words
+    assert "invocation=inv-r1" in words
+
+    # Nonzero synchronous OS job failure is captured directly and followed by ONE unit read.
+    fail_reads: list[tuple[str, bool]] = []
+    res_fail = oc_engine.restart(
+        run=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, "", "Job for oc-engine.service failed."),
+        take_capture=lambda _why: {"outcome": "captured", "pid": 123, "path": str(tmp_path), "python": {}},
+        read_unit=lambda name, is_user: (
+            fail_reads.append((name, is_user))
+            or {
+                "ok": True,
+                "unit": name,
+                "active_state": "failed",
+                "sub_state": "failed",
+                "result": "exit-code",
+                "main_pid": None,
+                "invocation_id": "inv-r2",
+            }
+        ),
+    )
+    assert fail_reads == [("oc-engine.service", False)]
+    assert res_fail["restart"]["ok"] is False
+    assert res_fail["restart"]["returncode"] == 1
+    assert "Job for oc-engine.service failed." in (res_fail["restart"]["detail"] or "")
+    words_fail = oc_engine.restart_words(res_fail)
+    assert "NOT restarted" in words_fail
+    assert "[exit 1]" in words_fail
+    assert "active=failed" in words_fail
+    assert "invocation=inv-r2" in words_fail
 
 
 def test_status_shows_active_sub_result_nrestarts_invocation_and_probe_timeout_not_known(

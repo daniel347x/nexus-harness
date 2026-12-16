@@ -11,7 +11,7 @@
     oc.sh engine infra-watch [--json]         declared-unit watch over owner managers, never self (U4-P10 duty 2)
     oc.sh engine status [--json]              live systemctl show + loopback probes (display only; zero heartbeat)
     oc.sh engine capture [--json]             save keeper stacks via engine.capture (diagnostic only)
-    oc.sh engine restart [--json]             capture first, then systemctl restart --no-block + single live reading
+    oc.sh engine restart [--json]             capture first, then synchronous systemctl restart + single live reading
     oc.sh engine daily [--dry-run] [--direct] act-5 daily pass through oc-engine-daily.service (--direct for unit/tests)
     oc.sh engine seat-cutoff [--json]         candidate-only SW-1 one-hour cutoff client (job:oc-seat-cutoff, CH-CUT/X19)
     oc.sh engine access-heal [--json]         D4-9 Windows Tailscale service & Serve single-attempt self-heal
@@ -1205,7 +1205,7 @@ def capture_keeper(
 #   id=oc-engine@restart,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=oc.sh engine restart (U4-P17, Desk D-476): captures keeper stacks first, invokes sudo -n systemctl restart --no-block oc-engine.service with zero timeout or wait clock, then reads live systemd ActiveState/SubState/Result/MainPID/InvocationID once and records it in capture.json.,
+#   comment=oc.sh engine restart (U4-P17, F5 §3.15.3:50): captures keeper stacks first, invokes synchronous sudo -n systemctl restart oc-engine.service capturing systemd's exit/job result with zero timeout or poll loop, then reads live systemd ActiveState/SubState/Result/MainPID/InvocationID once and records it in capture.json.,
 # ]
 def restart(
     *,
@@ -1213,18 +1213,28 @@ def restart(
     read_unit: Callable[[str, bool], dict[str, Any]] | None = None,
     take_capture: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Capture first, then `sudo -n systemctl restart --no-block oc-engine.service` with zero wait clock."""
+    """Capture first, then synchronous `sudo -n systemctl restart oc-engine.service` with zero poll or wait clock."""
     from engine import capture
 
     captured = capture_keeper("restart", read_unit=read_unit) if take_capture is None else take_capture("restart")
-    command = ["sudo", "-n", "systemctl", "restart", "--no-block", f"{UNIT}.service"]
+    command = ["sudo", "-n", "systemctl", "restart", f"{UNIT}.service"]
     runner = subprocess.run if run is None else run
     try:
         done = runner(command, capture_output=True, text=True)
         detail = " ".join(((done.stderr or "") + " " + (done.stdout or "")).split())[:300] or None
-        restarted: dict[str, Any] = {"ok": done.returncode == 0, "command": " ".join(command), "detail": detail}
+        restarted: dict[str, Any] = {
+            "ok": done.returncode == 0,
+            "returncode": int(done.returncode),
+            "command": " ".join(command),
+            "detail": detail,
+        }
     except (OSError, subprocess.SubprocessError) as error:
-        restarted = {"ok": False, "command": " ".join(command), "detail": f"{type(error).__name__}: {error}"[:300]}
+        restarted = {
+            "ok": False,
+            "returncode": None,
+            "command": " ".join(command),
+            "detail": f"{type(error).__name__}: {error}"[:300],
+        }
 
     reader = (lambda name, is_user: unit_state(name, user=is_user)) if read_unit is None else read_unit
     after = reader(f"{UNIT}.service", False)
@@ -1235,16 +1245,18 @@ def restart(
 
 
 def restart_words(result: Mapping[str, Any]) -> str:
-    """Concise operator summary of capture + `--no-block` restart + live systemd reading."""
+    """Concise operator summary of capture + synchronous restart result + live systemd reading."""
     from engine import capture
 
     lines = [capture.summary(result["capture"])]
     done = result.get("restart")
     if done is not None:
+        rc = done.get("returncode")
+        rc_tag = f" [exit {rc}]" if rc is not None else ""
         lines.append(
-            f"Restart requested ({done['command']})."
+            f"Restarted ({done['command']}{rc_tag})."
             if done.get("ok")
-            else f"⚠️ {UNIT} NOT restarted: {done['command']}: {done.get('detail') or 'failed'}"
+            else f"⚠️ {UNIT} NOT restarted ({done['command']}{rc_tag}): {done.get('detail') or 'failed'}"
         )
         u = done.get("unit") or {}
         if u.get("ok"):
@@ -1986,7 +1998,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
     capture_p = verbs.add_parser("capture", help="capture live keeper stacks via engine.capture")
     capture_p.add_argument("--json", action="store_true")
 
-    restart_p = verbs.add_parser("restart", help="capture first, then systemctl restart --no-block")
+    restart_p = verbs.add_parser("restart", help="capture first, then synchronous systemctl restart")
     restart_p.add_argument("--json", action="store_true")
 
     daily_p = verbs.add_parser("daily", help="act-5 daily pass through oc-engine-daily.service")
