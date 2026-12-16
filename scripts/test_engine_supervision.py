@@ -1089,16 +1089,10 @@ def test_x19_seat_cutoff_cohort_a_with_real_f5_filler(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Copy production config/field_ownership.toml (keeping exact F5 filler) + add job:oc-seat-cutoff actor.
-    prod_toml = Path(identity.DEFAULT_OWNERSHIP_CONFIG).read_text(encoding="utf-8")
-    cfg = tmp_path / "field_ownership_x19.toml"
-    cfg.write_text(
-        prod_toml
-        + '\n[[non_session_actors]]\nid = "job:oc-seat-cutoff"\nkind = "job"\n'
-        + 'unit = "oc-seat-cutoff.service"\nacts = ["own_failure", "notice", "seat_cutoff_close"]\n',
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+    # Production config/field_ownership.toml declares both F5 filler and M3's job:oc-seat-cutoff actor.
+    actors = identity.load_non_session_actors()
+    assert actors["oc-seat-cutoff.service"]["id"] == "job:oc-seat-cutoff"
+    assert actors["oc-seat-cutoff.service"]["acts"] == ["own_failure", "notice", "seat_cutoff_close"]
     monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-seat-cutoff"))
 
     store = _open_store(tmp_path)

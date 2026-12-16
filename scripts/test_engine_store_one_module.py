@@ -414,6 +414,7 @@ def test_retired_names_admitted_until_cutover(tmp_path):
     assert SCHEMA_CODE_VERSIONS["operations"] == (1, "kept")
     assert SCHEMA_CODE_VERSIONS["neon_gate"] == (1, "kept")
     assert SCHEMA_CODE_VERSIONS["proxy"] == (1, "kept")
+    assert SCHEMA_CODE_VERSIONS["prog.boom"] == (3, "kept")
 
     path = tmp_path / "retired.sqlite3"
     with Store.open(path) as store:
@@ -448,9 +449,9 @@ def test_retired_names_admitted_until_cutover(tmp_path):
 
 def test_cutover_7a_runs_each_kept_schema(tmp_path):
     """P1 pending check activated in 2h: cutover.apply_7a runs every kept schema built on this branch
-    (22 non-engine kept schemas incl. state v5, desk v4, optimizer v1, supervision v1, purge v1,
-    dev_roots v1, snapshots v1, login v1, app v1, refusals v1, operations v1, neon_gate v1, proxy v1,
-    plus engine v11) idempotently with zero baton tables."""
+    (22 non-engine kept schemas incl. state v5, desk v4, prog.boom v3, optimizer v1, supervision v1,
+    purge v1, dev_roots v1, snapshots v1, login v1, app v1, refusals v1, operations v1, neon_gate v1,
+    proxy v1, plus engine v11) idempotently with zero baton tables."""
     from engine.state import cutover
 
     path = tmp_path / "cutover_7a.sqlite3"
@@ -482,6 +483,7 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
         assert rows["engine"] == (11, 11, 10)
         assert rows["state"] == (5, 5, 5)
         assert rows["desk"] == (4, 4, 4)
+        assert rows["prog.boom"] == (3, 3, 3)
         assert rows["warm"][0] == 1
         assert rows["supervision"] == (1, 1, 1)
         assert rows["purge"] == (1, 1, 1)
