@@ -769,24 +769,67 @@ def _wake_is_due(tx: Any, wake: str, now: float) -> bool:
         raw_mid = wake[len("covered:") :].strip()
         if not raw_mid.isdigit() or int(raw_mid) <= 0:
             return False
-        target = tx.execute(
-            "SELECT state, passed_to, passed_seq FROM messages WHERE id = ?",
-            (int(raw_mid),),
+        mid = int(raw_mid)
+        origin = tx.execute(
+            'SELECT id, "to", state, passed_to, passed_seq, carry_of FROM messages WHERE id = ?',
+            (mid,),
         ).fetchone()
-        if target is None:
+        if origin is None:
             return False
-        if target["state"] == "returned":
-            return True
-        if target["state"] == "passed" and target["passed_to"] is not None:
-            sess = tx.execute(
-                "SELECT covered_seq, close_requested_at FROM sessions WHERE id = ?",
-                (target["passed_to"],),
+        root_id = int(origin["carry_of"]) if origin["carry_of"] is not None else int(origin["id"])
+        carry_row = tx.execute(
+            'SELECT id, "to", state, passed_to, passed_seq FROM messages '
+            "WHERE carry_of = ? ORDER BY id DESC LIMIT 1",
+            (root_id,),
+        ).fetchone()
+        if carry_row is not None and int(carry_row["id"]) >= root_id:
+            newest = carry_row
+        elif origin["carry_of"] is None:
+            newest = origin
+        else:
+            newest = tx.execute(
+                'SELECT id, "to", state, passed_to, passed_seq FROM messages WHERE id = ?',
+                (root_id,),
             ).fetchone()
-            if sess is not None:
-                if sess["close_requested_at"] is not None:
-                    return True
-                if target["passed_seq"] is not None and sess["covered_seq"] >= target["passed_seq"]:
-                    return True
+            if newest is None:
+                return False
+        if newest["state"] == "returned":
+            return True
+
+        sess = None
+        if newest["passed_to"] is not None:
+            sess = tx.execute(
+                "SELECT id, engine, pid, pid_start, boot_id, covered_seq, close_requested_at "
+                "FROM sessions WHERE id = ?",
+                (newest["passed_to"],),
+            ).fetchone()
+        else:
+            target_to = newest["to"]
+            if isinstance(target_to, str) and target_to:
+                sess = tx.execute(
+                    "SELECT id, engine, pid, pid_start, boot_id, covered_seq, close_requested_at "
+                    "FROM sessions WHERE id = ?",
+                    (target_to,),
+                ).fetchone()
+                if sess is None:
+                    sess = tx.execute(
+                        "SELECT id, engine, pid, pid_start, boot_id, covered_seq, close_requested_at "
+                        "FROM sessions WHERE seat = ? AND holds_seat = 1",
+                        (target_to,),
+                    ).fetchone()
+        if sess is None:
+            return False
+        if (
+            newest["state"] == "passed"
+            and newest["passed_to"] is not None
+            and newest["passed_seq"] is not None
+            and sess["covered_seq"] >= newest["passed_seq"]
+        ):
+            return True
+        if sess["close_requested_at"] is not None:
+            return True
+        if sess["engine"] in ("claude", "antigravity"):
+            return read_process(sess["pid"], sess["pid_start"], sess["boot_id"]) == "gone"
         return False
     if wake.startswith("gone:"):
         target_sid = wake[len("gone:") :].strip()
@@ -810,7 +853,7 @@ def _wake_is_due(tx: Any, wake: str, now: float) -> bool:
 #   id=engine.state.messages@first_due_waiting_message,
 #   slice_labels=opc-data-map,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=ONE shared core due-waiting-message admissibility evaluator (CH-R; consumed by sessions.recovery_work and later loop step 3): scans idx_messages_to_state_id across addresses ordered by id ASC, optionally excluding job:oc-base-warm while keeping NULL sender, checks open program: lifecycle, skips superseded roots, evaluates now/at/covered/gone wakes on core facts only (excluding recipient liveness), and returns lowest admissible id or None.,
+#   comment=ONE shared core due-waiting-message admissibility evaluator (CH-R; consumed by sessions.recovery_work and later loop step 3): scans idx_messages_to_state_id across addresses ordered by id ASC, optionally excluding job:oc-base-warm while keeping NULL sender, checks open program: lifecycle, skips superseded roots, evaluates now/at/covered/gone wakes on core facts (covered:M follows root carry_of chains and checks newest returned/covered/closed/I-9 gone, holding False on not known, while excluding recipient liveness), and returns lowest admissible id or None.,
 # ]
 def first_due_waiting_message(
     tx: Any,

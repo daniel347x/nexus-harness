@@ -29,7 +29,7 @@ from actors_vocab import normalize_owed_owners
 from .desk.store import ruling_to_dict
 from .mark.addresses import MarkNotFoundError, subject_for_note, to_wire
 from .mark.store import _ATTEMPT_KEYS, _NOTE_PAYLOAD_KEYS, note_version_id
-from .prog.boom import Boom, BoomAnswerError
+from .prog.boom import Boom, BoomAnswerError, TERMINAL_STATES as _BOOM_TERMINAL_STATES
 from .prog.schema import RECORD_KINDS
 from .relay.schema import canon_ap
 from .relay.store import RelayStore
@@ -68,7 +68,11 @@ _LIBC_INOTIFY: Any = None
 
 
 class RoomWatchError(StoreError):
-    """Raised loudly when Room.open_state_watch() cannot initialize or its store directory disappears/moves."""
+    """Raised loudly when Room.open_state_watch() or Room.await_boom_runs() cannot initialize or its watched path disappears/moves."""
+
+
+class BoomRunNotFoundError(LookupError):
+    """Raised loudly when Room.await_boom_runs() encounters a missing run id (never coerced to terminal)."""
 
 
 def _libc_inotify() -> Any:
@@ -4672,6 +4676,104 @@ class Room:
         )
 
     # @beacon[
+    #   id=engine-room@Room.await_boom_runs,
+    #   slice_labels=opc-room-api,opc-boom,
+    #   kind=ast,
+    #   comment=Arm-before-read Linux inotify wait on 0-byte <store_dir>/boom.wake until every requested Boom run enters TERMINAL_STATES (ready, failed, cancelled): checks Store.check_reader_floors, holds zero read_snapshot or Store lock while blocking, handles IN_Q_OVERFLOW by re-reading, and raises RoomWatchError or BoomRunNotFoundError loudly with zero sleep or polling.,
+    # ]
+    def await_boom_runs(self, run_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """Block via Linux inotify on <store_dir>/boom.wake until every requested Boom run is terminal."""
+        if isinstance(run_ids, (str, bytes)) or not isinstance(run_ids, Sequence):
+            raise ValueError("invalid_argument: run_ids must be a non-empty sequence of run ids")
+        ordered: list[str] = []
+        seen: set[str] = set()
+        for raw in run_ids:
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError(f"invalid_argument: run_id must be a non-empty string, got {raw!r}")
+            rid = raw.strip()
+            if rid not in seen:
+                seen.add(rid)
+                ordered.append(rid)
+        if not ordered:
+            raise ValueError("invalid_argument: run_ids must not be empty")
+
+        self.store.check_reader_floors()
+        if self.store.path is None:
+            raise RoomWatchError("await_boom_runs requires a file-backed store (in-memory stores are unsupported)")
+
+        wake_path = Path(self.store.path).parent / "boom.wake"
+        try:
+            init_fd = os.open(wake_path, os.O_CREAT | os.O_RDONLY | os.O_CLOEXEC, 0o644)
+            os.close(init_fd)
+        except OSError as err:
+            raise RoomWatchError(f"cannot ensure {wake_path}: {err}") from err
+
+        lib = _libc_inotify()
+        in_fd = int(lib.inotify_init1(_IN_CLOEXEC))
+        if in_fd < 0:
+            err_no = ctypes.get_errno()
+            raise RoomWatchError(f"inotify_init1 failed: {os.strerror(err_no)}")
+        mask = _IN_ATTRIB | _IN_CLOSE_WRITE | _IN_DELETE_SELF | _IN_MOVE_SELF
+        wd = int(lib.inotify_add_watch(in_fd, os.fsencode(wake_path), mask))
+        if wd < 0:
+            err_no = ctypes.get_errno()
+            try:
+                os.close(in_fd)
+            except OSError:
+                pass
+            raise RoomWatchError(f"inotify_add_watch({wake_path}) failed: {os.strerror(err_no)}")
+
+        try:
+            finished: dict[str, dict[str, Any]] = {}
+            pending: list[str] = list(ordered)
+            while True:
+                missing: list[str] = []
+                still_pending: list[str] = []
+                for rid in pending:
+                    ans = self.boom_run(rid)
+                    if not ans.get("ok"):
+                        err_obj = ans.get("error") or {}
+                        code = ans.get("code") or err_obj.get("code") or "unknown_coverage"
+                        msg = ans.get("message") or err_obj.get("message") or f"boom_run({rid!r}) failed"
+                        if code == "not_found":
+                            missing.append(rid)
+                            continue
+                        raise StoreError(f"{code}: {msg}")
+                    row = ans["data"]
+                    if row.get("state") in _BOOM_TERMINAL_STATES:
+                        finished[rid] = row
+                    else:
+                        still_pending.append(rid)
+                if missing:
+                    raise BoomRunNotFoundError(f"boom run not found: {', '.join(missing)}")
+                if not still_pending:
+                    return {rid: finished[rid] for rid in ordered}
+                pending = still_pending
+
+                # Zero read_snapshot(), zero SQLite transaction, and zero Store lock held while blocking.
+                try:
+                    buf = os.read(in_fd, 4096)
+                except OSError as err:
+                    raise RoomWatchError(f"inotify read failed on {wake_path}: {err}") from err
+                if not buf:
+                    raise RoomWatchError(f"inotify watch on {wake_path} returned EOF")
+                offset = 0
+                total = len(buf)
+                while offset + _INOTIFY_EVENT_HDR.size <= total:
+                    _wd, ev_mask, _cookie, name_len = _INOTIFY_EVENT_HDR.unpack_from(buf, offset)
+                    offset += _INOTIFY_EVENT_HDR.size + name_len
+                    if ev_mask & (_IN_DELETE_SELF | _IN_MOVE_SELF | _IN_IGNORED):
+                        raise RoomWatchError(
+                            f"boom wake doorbell {wake_path} was deleted, moved, or unwatched (mask=0x{ev_mask:x})"
+                        )
+                    # IN_Q_OVERFLOW, IN_ATTRIB, and IN_CLOSE_WRITE all trigger a full re-read pass.
+        finally:
+            try:
+                os.close(in_fd)
+            except OSError:
+                pass
+
+    # @beacon[
     #   id=engine-room@Room.boom_runs,
     #   slice_labels=opc-room-api,opc-boom,
     #   kind=ast,
@@ -5753,6 +5855,37 @@ class Room:
             _cursor("dev_roots", [items[-1]["state"], items[-1]["root_path"]]) if (more and items) else None
         )
         return self._answer(items=items, more=more, cursor=next_cursor)
+
+    # @beacon[
+    #   id=engine-room@Room.dev_artifacts,
+    #   slice_labels=opc-room-api,opc-trim,opc-engine-stores,
+    #   kind=ast,
+    #   comment=Unit 5 B6 thin read-only alias over Room.dev_roots(program=P) for seal account listing: checks reader floors via @_query and projects path=root_path and need=kind alongside all dev_roots fields with zero duplicated SQL.,
+    # ]
+    @_query
+    def dev_artifacts(
+        self,
+        *,
+        program: str,
+        state: str | None = "active",
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Unit 5 B6 program dev-root reader delegating strictly to `Room.dev_roots`."""
+        res = self.dev_roots(program=program, state=state, limit=limit, cursor=cursor, tx=tx)
+        if not res.get("ok"):
+            return res
+        items = [
+            {
+                **row,
+                "path": row["root_path"],
+                "root": row["root_path"],
+                "need": row["kind"],
+            }
+            for row in (res.get("items") or ())
+        ]
+        return self._answer(items=items, more=bool(res.get("has_more")), cursor=res.get("next_cursor"))
 
     # @beacon[
     #   id=engine-room@Room.snapshots,
