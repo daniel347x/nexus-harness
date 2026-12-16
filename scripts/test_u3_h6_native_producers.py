@@ -79,6 +79,43 @@ def _stage_oc_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return cfg
 
 
+def _seed_h6_login(store: EngineStore) -> None:
+    with store.write("login") as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO login_selection "
+            "(engine, label, config_dir, identity, scope, version, selected_at, selected_by) "
+            "VALUES ('claude', ?, 'default', ?, ?, 1, '2026-12-16T00:00:00Z', 'test')",
+            ("writer-acct", REAL_PREFLIGHT["login"], REAL_PREFLIGHT["login_scope"]),
+        )
+
+
+def _h6_auth_reader(_config_dir: str | None) -> dict[str, Any]:
+    return {
+        "loggedIn": True,
+        "authMethod": "claude.ai",
+        "apiProvider": "firstParty",
+        "email": WRITER_EMAIL,
+        "accountId": "acct-uuid-h6",
+        "subscriptionType": "max",
+        "loginExpiresAt": None,
+    }
+
+
+def _h6_bound_usage_reader(_config_dir: str | None) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "auth_refused": False,
+        "profile_ok": True,
+        "usage_ok": True,
+        "scope": REAL_PREFLIGHT["login_scope"],
+        "profile_email": WRITER_EMAIL,
+        "profile_identity": REAL_PREFLIGHT["login"],
+        "usage": dict(REAL_PREFLIGHT["usage"]),
+        "profile_error": None,
+        "usage_error": None,
+    }
+
+
 def _open_full_engine(tmp_path: Path, name: str = "engine.sqlite3") -> EngineStore:
     store = EngineStore.open(tmp_path / name, create=True)
     state_schema.ensure(store)
@@ -90,6 +127,7 @@ def _open_full_engine(tmp_path: Path, name: str = "engine.sqlite3") -> EngineSto
     login_schema.ensure(store)
     app_schema.ensure(store)
     operations_ensure(store)
+    _seed_h6_login(store)
     return store
 
 
@@ -425,7 +463,7 @@ def test_host_launch_sealed_one_shot_writer_over_existing_launch_ipc(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Existing 'launch' IPC verb runs rowed one-shot sealed Claude writer, drains cleanly, never forges close."""
-    _stage_oc_config(tmp_path, monkeypatch)
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
     monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", tmp_path / "missing.json")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     eng = _open_full_engine(tmp_path)
@@ -445,6 +483,9 @@ def test_host_launch_sealed_one_shot_writer_over_existing_launch_ipc(
         socket_path=tmp_path / "host.sock",
         engine_store=eng,
         launch_builder=_real_build_with_fake_cli(script),
+        auth_reader=_h6_auth_reader,
+        bound_usage_reader=_h6_bound_usage_reader,
+        f1_config_path=cfg,
     )
 
     async def scenario() -> None:
@@ -465,8 +506,6 @@ def test_host_launch_sealed_one_shot_writer_over_existing_launch_ipc(
                         "output_tokens": 4096,
                         "one_shot_user": "EXACT_USER_BODY",
                         "start_key": "note-writer:op-001",
-                        "preflight": dict(REAL_PREFLIGHT),
-                        "account": dict(DEFAULT_ACCOUNT),
                     },
                 },
             )
@@ -539,7 +578,7 @@ def test_host_launch_sealed_writer_unconfirmed_model_is_none_and_account_is_row_
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """When get_settings omits applied.model, writer_result.model is None (never from modelUsage); account is sessions.login."""
-    _stage_oc_config(tmp_path, monkeypatch)
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
     monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", tmp_path / "missing.json")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     eng = _open_full_engine(tmp_path)
@@ -555,6 +594,9 @@ def test_host_launch_sealed_writer_unconfirmed_model_is_none_and_account_is_row_
         socket_path=tmp_path / "host.sock",
         engine_store=eng,
         launch_builder=_real_build_with_fake_cli(script),
+        auth_reader=_h6_auth_reader,
+        bound_usage_reader=_h6_bound_usage_reader,
+        f1_config_path=cfg,
     )
 
     async def scenario() -> None:
@@ -573,8 +615,6 @@ def test_host_launch_sealed_writer_unconfirmed_model_is_none_and_account_is_row_
                         "close_on_done": 1,
                         "sealed_writer": True,
                         "one_shot_user": "hello",
-                        "preflight": dict(REAL_PREFLIGHT),
-                        "account": {"label": "ignored-caller-label", "identity": "oauth:ignored"},
                     },
                 },
             )
@@ -605,7 +645,7 @@ def test_host_launch_sealed_writer_releases_launch_lock_during_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A second Host.launch is NOT blocked by self.launch_lock while a sealed one-shot writer awaits its result."""
-    _stage_oc_config(tmp_path, monkeypatch)
+    oc_cfg = _stage_oc_config(tmp_path, monkeypatch)
     cfg_path = _stage_workflowy_config(tmp_path)
     monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -656,6 +696,9 @@ def test_host_launch_sealed_writer_releases_launch_lock_during_turn(
         socket_path=tmp_path / "host.sock",
         engine_store=eng,
         launch_builder=_dispatch_builder,
+        auth_reader=_h6_auth_reader,
+        bound_usage_reader=_h6_bound_usage_reader,
+        f1_config_path=oc_cfg,
     )
 
     async def scenario() -> None:
@@ -690,8 +733,6 @@ def test_host_launch_sealed_writer_releases_launch_lock_during_turn(
                             "close_on_done": 1,
                             "sealed_writer": True,
                             "one_shot_user": "hold on gate",
-                            "preflight": dict(REAL_PREFLIGHT),
-                            "account": dict(DEFAULT_ACCOUNT),
                         },
                     },
                 )
@@ -716,8 +757,6 @@ def test_host_launch_sealed_writer_releases_launch_lock_during_turn(
                         "system_prompt": "sys2",
                         "role": "worker",
                         "close_on_done": 0,
-                        "preflight": dict(REAL_PREFLIGHT),
-                        "account": dict(DEFAULT_ACCOUNT),
                     },
                 },
             )
@@ -755,7 +794,7 @@ def test_host_launch_sealed_writer_crash_and_error_and_empty_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Crash before result, is_error=True, and empty text all fail loudly with extra['execution_id'] and drain."""
-    _stage_oc_config(tmp_path, monkeypatch)
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
     monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", tmp_path / "missing.json")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     eng = _open_full_engine(tmp_path)
@@ -773,6 +812,9 @@ def test_host_launch_sealed_writer_crash_and_error_and_empty_text(
             socket_path=tmp_path / f"host-{label}.sock",
             engine_store=eng,
             launch_builder=_real_build_with_fake_cli(script),
+            auth_reader=_h6_auth_reader,
+            bound_usage_reader=_h6_bound_usage_reader,
+            f1_config_path=cfg,
         )
 
         async def _run() -> None:
@@ -794,8 +836,6 @@ def test_host_launch_sealed_writer_crash_and_error_and_empty_text(
                             "close_on_done": 1,
                             "sealed_writer": True,
                             "one_shot_user": "write",
-                            "preflight": dict(REAL_PREFLIGHT),
-                            "account": dict(DEFAULT_ACCOUNT),
                         },
                     },
                 )
@@ -830,6 +870,8 @@ def test_host_launch_sealed_writer_invalid_args_refused_before_store_or_spawn(tm
         socket_path=tmp_path / "host.sock",
         engine_store=eng,
         launch_builder=lambda *a, **kw: (spawned.append(True), {})[1],
+        auth_reader=_h6_auth_reader,
+        bound_usage_reader=_h6_bound_usage_reader,
     )
 
     base = {
@@ -841,7 +883,6 @@ def test_host_launch_sealed_writer_invalid_args_refused_before_store_or_spawn(tm
         "close_on_done": 1,
         "sealed_writer": True,
         "one_shot_user": "hello",
-        "preflight": dict(REAL_PREFLIGHT),
     }
     bad_param_sets: list[dict[str, Any]] = [
         {**base, "one_shot_user": None},
@@ -858,6 +899,8 @@ def test_host_launch_sealed_writer_invalid_args_refused_before_store_or_spawn(tm
         {**base, "start_key": "   "},
         {**base, "attested_peer": "job:oc-optimizer"},
         {**base, "auto_initialize": False},
+        {**base, "preflight": dict(REAL_PREFLIGHT)},
+        {**base, "account": dict(DEFAULT_ACCOUNT)},
     ]
 
     async def scenario() -> None:
@@ -1156,7 +1199,7 @@ def test_host_initialize_calls_real_f1_x4_with_expected_identity_scope_and_body(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Real-config sealed-writer launch calls F1 X4 with expected_identity, expected_scope, and unwrapped body."""
-    _stage_oc_config(tmp_path, monkeypatch)
+    cfg = _stage_oc_config(tmp_path, monkeypatch)
     monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", tmp_path / "missing.json")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     eng = _open_full_engine(tmp_path)
@@ -1228,12 +1271,18 @@ def test_host_initialize_calls_real_f1_x4_with_expected_identity_scope_and_body(
         socket_path=tmp_path / "host-x4-ok.sock",
         engine_store=eng,
         launch_builder=_real_build_with_fake_cli(ok_script),
+        auth_reader=_h6_auth_reader,
+        bound_usage_reader=_h6_bound_usage_reader,
+        f1_config_path=cfg,
     )
     h_bad = host_mod.Host(
         root=tmp_path / "host-x4-bad",
         socket_path=tmp_path / "host-x4-bad.sock",
         engine_store=eng,
         launch_builder=_real_build_with_fake_cli(bad_org_script),
+        auth_reader=_h6_auth_reader,
+        bound_usage_reader=_h6_bound_usage_reader,
+        f1_config_path=cfg,
     )
 
     async def scenario() -> None:
@@ -1255,8 +1304,6 @@ def test_host_initialize_calls_real_f1_x4_with_expected_identity_scope_and_body(
                         "sealed_writer": True,
                         "output_tokens": 2048,
                         "one_shot_user": "verify x4",
-                        "preflight": dict(REAL_PREFLIGHT),
-                        "account": dict(DEFAULT_ACCOUNT),
                     },
                 },
             )
@@ -1293,8 +1340,6 @@ def test_host_initialize_calls_real_f1_x4_with_expected_identity_scope_and_body(
                         "close_on_done": 1,
                         "sealed_writer": True,
                         "one_shot_user": "should fail x4",
-                        "preflight": dict(REAL_PREFLIGHT),
-                        "account": dict(DEFAULT_ACCOUNT),
                     },
                 },
             )
@@ -1323,7 +1368,7 @@ def test_host_initialize_x4_wrong_signature_double_fails_loudly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An X4 double omitting expected_identity/expected_scope raises TypeError instead of being probed/tolerated."""
-    _stage_oc_config(tmp_path, monkeypatch)
+    oc_cfg = _stage_oc_config(tmp_path, monkeypatch)
     cfg_path = _stage_workflowy_config(tmp_path)
     monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -1340,6 +1385,9 @@ def test_host_initialize_x4_wrong_signature_double_fails_loudly(
         socket_path=tmp_path / "host-x4-sig.sock",
         engine_store=eng,
         launch_builder=_real_build_with_fake_cli(script),
+        auth_reader=_h6_auth_reader,
+        bound_usage_reader=_h6_bound_usage_reader,
+        f1_config_path=oc_cfg,
     )
 
     async def scenario() -> None:
@@ -1356,8 +1404,6 @@ def test_host_initialize_x4_wrong_signature_double_fails_loudly(
                     effort="high",
                     system_prompt="sys",
                     role="worker",
-                    preflight=dict(REAL_PREFLIGHT),
-                    account=dict(DEFAULT_ACCOUNT),
                     await_confirmation=True,
                 )
             sess1 = h.sessions.get(uid1)
@@ -1385,8 +1431,6 @@ def test_host_initialize_x4_wrong_signature_double_fails_loudly(
                         "close_on_done": 1,
                         "sealed_writer": True,
                         "one_shot_user": "hello",
-                        "preflight": dict(REAL_PREFLIGHT),
-                        "account": dict(DEFAULT_ACCOUNT),
                     },
                 },
             )
@@ -1413,7 +1457,7 @@ def test_host_initialize_x4_wrong_reply_shape_fails_loudly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A single-wrapped or flat initialize reply fails loudly with KeyError instead of cascading."""
-    _stage_oc_config(tmp_path, monkeypatch)
+    oc_cfg = _stage_oc_config(tmp_path, monkeypatch)
     cfg_path = _stage_workflowy_config(tmp_path)
     monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -1426,6 +1470,9 @@ def test_host_initialize_x4_wrong_reply_shape_fails_loudly(
         socket_path=tmp_path / "host-bad-reply-real.sock",
         engine_store=eng,
         launch_builder=_real_build_with_fake_cli(bad_reply_script),
+        auth_reader=_h6_auth_reader,
+        bound_usage_reader=_h6_bound_usage_reader,
+        f1_config_path=oc_cfg,
     )
 
     async def scenario_real() -> None:
@@ -1441,8 +1488,6 @@ def test_host_initialize_x4_wrong_reply_shape_fails_loudly(
                     effort="high",
                     system_prompt="sys",
                     role="worker",
-                    preflight=dict(REAL_PREFLIGHT),
-                    account=dict(DEFAULT_ACCOUNT),
                     await_confirmation=True,
                 )
             sess1 = h_real.sessions.get(uid1)
@@ -1468,8 +1513,6 @@ def test_host_initialize_x4_wrong_reply_shape_fails_loudly(
                         "close_on_done": 1,
                         "sealed_writer": True,
                         "one_shot_user": "hello",
-                        "preflight": dict(REAL_PREFLIGHT),
-                        "account": dict(DEFAULT_ACCOUNT),
                     },
                 },
             )
@@ -1522,6 +1565,9 @@ def test_host_initialize_x4_wrong_reply_shape_fails_loudly(
         socket_path=tmp_path / "host-bad-reply-double.sock",
         engine_store=eng,
         launch_builder=_real_build_with_fake_cli(bad_reply_script),
+        auth_reader=_h6_auth_reader,
+        bound_usage_reader=_h6_bound_usage_reader,
+        f1_config_path=oc_cfg,
     )
 
     async def scenario_double() -> None:
@@ -1536,8 +1582,6 @@ def test_host_initialize_x4_wrong_reply_shape_fails_loudly(
                     effort="high",
                     system_prompt="sys",
                     role="worker",
-                    preflight=dict(REAL_PREFLIGHT),
-                    account=dict(DEFAULT_ACCOUNT),
                     await_confirmation=True,
                 )
             sess3 = h_double.sessions.get(uid3)
@@ -1564,7 +1608,7 @@ def test_host_launch_builder_always_receives_sealed_writer_and_output_tokens(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Host.launch always passes sealed_writer & output_tokens to launch_builder; wrong-signature double raises TypeError."""
-    _stage_oc_config(tmp_path, monkeypatch)
+    oc_cfg = _stage_oc_config(tmp_path, monkeypatch)
     cfg_path = _stage_workflowy_config(tmp_path)
     monkeypatch.setattr(workflowy_endpoint, "DEFAULT_OPENCODE_CONFIG", cfg_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -1624,12 +1668,18 @@ def test_host_launch_builder_always_receives_sealed_writer_and_output_tokens(
         socket_path=tmp_path / "host-builder-strict.sock",
         engine_store=eng,
         launch_builder=_strict_real_sig_builder,
+        auth_reader=_h6_auth_reader,
+        bound_usage_reader=_h6_bound_usage_reader,
+        f1_config_path=oc_cfg,
     )
     h_old = host_mod.Host(
         root=tmp_path / "host-builder-old",
         socket_path=tmp_path / "host-builder-old.sock",
         engine_store=eng,
         launch_builder=_old_sig_builder,
+        auth_reader=_h6_auth_reader,
+        bound_usage_reader=_h6_bound_usage_reader,
+        f1_config_path=oc_cfg,
     )
 
     async def scenario() -> None:
@@ -1642,8 +1692,6 @@ def test_host_launch_builder_always_receives_sealed_writer_and_output_tokens(
                 effort="high",
                 system_prompt="ord",
                 role="worker",
-                preflight=dict(REAL_PREFLIGHT),
-                account=dict(DEFAULT_ACCOUNT),
                 await_confirmation=True,
             )
             ord_sess = h_strict.sessions[ord_res["native_uuid"]]
@@ -1663,8 +1711,6 @@ def test_host_launch_builder_always_receives_sealed_writer_and_output_tokens(
                 sealed_writer=True,
                 output_tokens=2048,
                 one_shot_user="hi",
-                preflight=dict(REAL_PREFLIGHT),
-                account=dict(DEFAULT_ACCOUNT),
             )
             assert sealed_res["writer_result"]["account"] == REAL_PREFLIGHT["login"]
             assert sealed_res["writer_result"]["model"] == "anthropic/claude-opus-4-6"
@@ -1685,8 +1731,6 @@ def test_host_launch_builder_always_receives_sealed_writer_and_output_tokens(
                     effort="high",
                     system_prompt="old",
                     role="worker",
-                    preflight=dict(REAL_PREFLIGHT),
-                    account=dict(DEFAULT_ACCOUNT),
                 )
             bad_row = eng.read("SELECT close_requested_by FROM sessions WHERE id = ?", (bad_eid,))[0]
             assert bad_row["close_requested_by"] == "claude-host"

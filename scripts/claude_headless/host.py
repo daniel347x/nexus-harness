@@ -43,7 +43,7 @@ from engine.state import StateRefused, sessions as session_writers
 from engine.state.process import BOOT_ID_PATH, PROC, _read_boot_id, capture_witness, read_process
 from engine.store import Store as EngineStore
 
-from . import adoption, channels, close_task, controls, launch as launch_mod, metrics
+from . import accounts, adoption, channels, close_task, controls, launch as launch_mod, metrics
 from .delete_guard import check as check_delete
 from .errors import (
     EXECUTION_NOT_FOUND,
@@ -1326,7 +1326,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-host-core,
     #   kind=ast,
-    #   comment=Initialize Host over inline host.sqlite3 (restart_operations + restart_drained_streams only) and engine.sqlite3, take host.lock, run one-time C7 transfer_at_c7 before adoption when legacy tables remain, attach Antigravity Runtime and metrics, and run I-9 adoption without shadow tables or sleep loops.,
+    #   comment=Initialize Host over inline host.sqlite3 (restart_operations + restart_drained_streams only) and engine.sqlite3 with optional F1 preflight reader DI (auth_reader, bound_usage_reader, f1_config_path), take host.lock, run one-time C7 transfer_at_c7 before adoption when legacy tables remain, attach Antigravity Runtime and metrics, and run I-9 adoption without shadow tables or sleep loops.,
     # ]
     def __init__(
         self,
@@ -1338,6 +1338,9 @@ class Host:
         launch_builder: Callable[..., dict[str, Any]] | None = None,
         agy_launch_builder: Callable[..., dict[str, Any]] | None = None,
         agy_scope_spawner: Callable[..., Any] | None = None,
+        auth_reader: Callable[[str | None], dict[str, Any]] | None = None,
+        bound_usage_reader: Callable[[str | None], dict[str, Any]] | None = None,
+        f1_config_path: str | os.PathLike[str] | None = None,
         host_lock_fd: int | None = None,
         operation_id: str | None = None,
         ready_fd: int | None = None,
@@ -1379,6 +1382,9 @@ class Host:
             raise
 
         self.launch_builder = launch_builder
+        self.auth_reader = auth_reader
+        self.bound_usage_reader = bound_usage_reader
+        self.f1_config_path = f1_config_path
         self.sessions: dict[str, NativeSession] = {}
         self.stopping = False
         self.shutdown_task: asyncio.Task[Any] | None = None
@@ -1472,11 +1478,36 @@ class Host:
             )
         return sess
 
+    async def _resolve_claude_preflight(
+        self,
+        *,
+        mode: str,
+        role: str,
+        canonical_model: str,
+        base_session: Mapping[str, Any] | None = None,
+        expect_login: str | None = None,
+        is_fork_session: bool = False,
+    ) -> tuple[dict[str, Any], dict[str, Any], str | None]:
+        """Compute F1 bound-login & quota preflight once strictly outside launch_lock and SQLite."""
+        return await asyncio.to_thread(
+            accounts.prepare_claude_preflight,
+            self.engine_store,
+            mode=mode,
+            role=role,
+            canonical_model=canonical_model,
+            base_session=base_session,
+            expect_login=expect_login,
+            is_fork_session=is_fork_session,
+            auth_reader=self.auth_reader,
+            bound_usage_reader=self.bound_usage_reader,
+            config_path=self.f1_config_path,
+        )
+
     # @beacon[
     #   id=opc@Host.launch,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=D-3/B2/U1/O1/H6 Claude generation-1 launch: mints or validates native_uuid, requires canonical anthropic/<native> model (translated once via oc_backend.native_model_arg for launch.build_launch), required canonical effort and absolute cwd, enforces kernel-attested job peer when attested_job_start=True, supports sealed_writer=True (rowed one-shot writer with output_tokens, one_shot_user, start_key, event-driven result-frame return outside launch_lock and clean stop/drain without forging close_requested_by), writes birth snapshot directly under session_dir, commits sessions.start under start_write_modules(), spawns g000001 FIFO with pre-exec vs post-spawn close_failed_start distinction, and runs host-owned _initialize_session.,
+    #   comment=D-3/B2/U1/O1/H6/F1 Claude generation-1 launch: mints or validates native_uuid, requires canonical anthropic/<native> model (translated once via oc_backend.native_model_arg for launch.build_launch), required canonical effort and absolute cwd, computes F1 bound-login and quota preflight strictly outside launch_lock and SQLite via accounts.prepare_claude_preflight (one path, zero caller-supplied preflight/account), enforces kernel-attested job peer when attested_job_start=True, supports sealed_writer=True, writes birth snapshot directly under session_dir, commits sessions.start under start_write_modules(), spawns g000001 FIFO with that exact admitted account and pre-exec vs post-spawn close_failed_start distinction, and runs host-owned _initialize_session.,
     # ]
     async def launch(
         self,
@@ -1503,10 +1534,8 @@ class Host:
         prompt_source: str | None = None,
         workflowy_url: str | None = None,
         caller_check: Mapping[str, Any] | None = None,
-        preflight: Mapping[str, Any] | None = None,
         start_args: Mapping[str, Any] | None = None,
         catalog: Mapping[str, Any] | None = None,
-        account: dict[str, Any] | None = None,
         auto_initialize: bool = True,
         attested_job_start: bool = False,
         attested_peer: str | None = None,
@@ -1580,6 +1609,12 @@ class Host:
         if not isinstance(effort, str) or effort not in efforts:
             raise ValueError(f"effort must be one of {', '.join(efforts)}: {effort!r}")
 
+        eff_preflight, eff_account, _ = await self._resolve_claude_preflight(
+            mode="launch",
+            role=role,
+            canonical_model=canonical_model,
+        )
+
         async with self.launch_lock:
             current_boot = _read_boot_id(self.boot_id_path)
             if current_boot is None:
@@ -1630,7 +1665,7 @@ class Host:
                     tx,
                     core_row=core_row,
                     caller_check=caller_check,
-                    preflight=preflight,
+                    preflight=eff_preflight,
                     start_args=start_args,
                     start_key=start_key,
                     catalog=eff_catalog,
@@ -1682,7 +1717,7 @@ class Host:
                         resume=False,
                         workflowy_url=workflowy_url,
                         role=role,
-                        account=account,
+                        account=eff_account,
                         generation=1,
                         sealed_writer=sealed_writer,
                         output_tokens=output_tokens,
@@ -1936,7 +1971,7 @@ class Host:
     #   id=claude-headless@Host.fork,
     #   slice_labels=opc-claude-host-sessions,opc-host-core,
     #   kind=ast,
-    #   comment=D-3/B2/U1 Claude native fork: reads base via Room.session(live=False), verifies root birth snapshot (snapshot_missing), inherits canonical model/effort/cwd/prompt (and base prompt_source only when keeping base prompt bytes), commits sessions.start with X12 native_source under start_write_modules(), materializes birth snapshot under child session_dir, executes launch.build_launch(--resume base --fork-session --session-id child) with U1 pre-exec vs post-spawn close_failed_start, and runs host-owned _initialize_session.,
+    #   comment=D-3/B2/U1/F1 Claude native fork: reads base via Room.session(live=False), verifies root birth snapshot (snapshot_missing), inherits canonical model/effort/cwd/prompt, computes F1 fork-affinity and quota preflight strictly outside launch_lock and SQLite via accounts.prepare_claude_preflight (one path, surfacing parent_login_not_kept on fallback), commits sessions.start with X12 native_source under start_write_modules(), materializes birth snapshot under child session_dir, executes launch.build_launch(--resume base --fork-session --session-id child) with that exact admitted account and U1 pre-exec vs post-spawn close_failed_start, and runs host-owned _initialize_session.,
     # ]
     async def fork(
         self,
@@ -1963,10 +1998,8 @@ class Host:
         prompt_source: str | None = None,
         workflowy_url: str | None = None,
         caller_check: Mapping[str, Any] | None = None,
-        preflight: Mapping[str, Any] | None = None,
         start_args: Mapping[str, Any] | None = None,
         catalog: Mapping[str, Any] | None = None,
-        account: dict[str, Any] | None = None,
         auto_initialize: bool = True,
     ) -> dict[str, Any]:
         """Fork an existing Claude session into a new child execution row on engine.sqlite3."""
@@ -2034,6 +2067,13 @@ class Host:
         execution_id = _execution_id_for(sid)
         native_source = base.get("engine_session_id") or base["id"]
 
+        eff_preflight, eff_account, parent_login_not_kept = await self._resolve_claude_preflight(
+            mode="fork",
+            role=role,
+            canonical_model=canonical_model,
+            base_session=base,
+        )
+
         async with self.launch_lock:
             current_boot = _read_boot_id(self.boot_id_path)
             if current_boot is None:
@@ -2084,7 +2124,7 @@ class Host:
                     tx,
                     core_row=core_row,
                     caller_check=caller_check,
-                    preflight=preflight,
+                    preflight=eff_preflight,
                     start_args=start_args,
                     native_source=native_source,
                     catalog=eff_catalog,
@@ -2127,7 +2167,7 @@ class Host:
                         snapshot_source=str(base_dir),
                         workflowy_url=workflowy_url,
                         role=role,
-                        account=account,
+                        account=eff_account,
                         generation=1,
                     )
                     launch_mod._write_private(
@@ -2239,7 +2279,7 @@ class Host:
                     task = asyncio.create_task(self._initialize_session(session, is_new_start=True, raise_on_error=False))
                     session.control_tasks.add(task)
                     task.add_done_callback(session.control_tasks.discard)
-            return {
+            fork_reply: dict[str, Any] = {
                 "execution_id": execution_id,
                 "native_uuid": sid,
                 "generation": 1,
@@ -2250,6 +2290,9 @@ class Host:
                 "spool": spool_path if witness_dict else None,
                 "run_dir": str(child_session_dir),
             }
+            if parent_login_not_kept is not None:
+                fork_reply["parent_login_not_kept"] = parent_login_not_kept
+            return fork_reply
 
     async def _initialize_session(
         self,
@@ -2338,7 +2381,7 @@ class Host:
     #   id=opc@Host.resume,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=Narrow D-3/B2/CH-R Claude resume: requires execution_id and expect_generation only (zero caller cwd/system_prompt/effort defaults), verifies root run_dir birth snapshot before advancing generation, enforces CH-R attested_peer on recovery=True (forbidding model/effort overrides and forcing live_replacement=False), commits next_generation under resume_write_modules(), drains prior generation under drain_write_modules(), translates canonical requested_model once via oc_backend.native_model_arg, and runs host-owned _initialize_session.,
+    #   comment=Narrow D-3/B2/CH-R/F1 Claude resume: requires execution_id and expect_generation only (zero caller cwd/system_prompt/effort/preflight/account), verifies root run_dir birth snapshot and computes F1 bound-login/quota preflight (applying fork affinity on fork sessions) strictly outside launch_lock and SQLite via accounts.prepare_claude_preflight, enforces CH-R attested_peer on recovery=True, commits next_generation with that preflight under resume_write_modules(), drains prior generation under drain_write_modules(), passes that exact admitted account to launch.build_launch, and runs host-owned _initialize_session.,
     # ]
     async def resume(
         self,
@@ -2384,6 +2427,89 @@ class Host:
 
         sid = _session_key(execution_id)
         exec_id = _execution_id_for(sid)
+
+        # Pre-lock snapshot validation and F1 preflight strictly outside launch_lock and SQLite
+        # (all session state checks are re-verified atomically inside launch_lock before next_generation).
+        pre_boot = _read_boot_id(self.boot_id_path)
+        if pre_boot is None:
+            raise SendBusy("boot_id_unreadable", "kernel boot_id is unreadable")
+        with self.engine_store.read_snapshot() as snap:
+            pre_rows = snap.read("SELECT * FROM sessions WHERE id = ?", (exec_id,))
+            if not pre_rows:
+                raise coded(ValueError(f"session {exec_id!r} not found"), EXECUTION_NOT_FOUND)
+            pre_row = dict(pre_rows[0])
+            pre_cut_rows = snap.read("SELECT boot_id FROM cutover WHERE id = 1")
+            pre_cutover_boot = pre_cut_rows[0]["boot_id"] if pre_cut_rows else None
+        if pre_row["engine"] != "claude":
+            raise ValueError(f"Host.resume handles Claude sessions only, got engine={pre_row['engine']!r}")
+        if pre_row["close_requested_at"] is not None:
+            raise SendBusy("close_requested", f"session {exec_id!r} has close requested")
+        if pre_row["generation"] != expect_generation:
+            raise SendBusy(
+                "stale_generation",
+                f"expected generation {expect_generation}, stored generation is {pre_row['generation']!r}",
+            )
+        pre_run_dir = pre_row.get("run_dir")
+        pre_snap_dir = Path(pre_run_dir) if isinstance(pre_run_dir, str) and pre_run_dir.strip() else None
+        if pre_snap_dir is None or not pre_snap_dir.is_dir() or any(
+            not (pre_snap_dir / fname).is_file() for fname in ("prompt.md", "settings.json", "mcp.json", "launch.json")
+        ):
+            raise SendBusy(
+                "snapshot_missing",
+                f"birth snapshot missing under {pre_run_dir!r} for session {exec_id!r}",
+            )
+        pre_g_boot = pre_row["boot_id"]
+        pre_g_drained = pre_row["drained_generation"]
+        pre_g_witness = (
+            {"pid": int(pre_row["pid"]), "pid_start": int(pre_row["pid_start"]), "boot_id": str(pre_g_boot)}
+            if pre_row["pid"] is not None and pre_row["pid_start"] is not None and isinstance(pre_g_boot, str)
+            else None
+        )
+        pre_ended_later = (
+            (pre_boot != pre_g_boot)
+            if pre_g_boot is not None
+            else (bool(pre_cutover_boot) and pre_boot != pre_cutover_boot if pre_g_drained is None else False)
+        )
+        if pre_g_witness is not None:
+            pre_g_state = read_process(
+                pre_g_witness["pid"],
+                pre_g_witness["pid_start"],
+                pre_g_witness["boot_id"],
+                proc=self.proc,
+                boot_id_path=self.boot_id_path,
+            )
+        elif pre_g_drained == expect_generation or pre_ended_later:
+            pre_g_state = "gone"
+        else:
+            pre_g_state = "not known"
+        if pre_g_state == "not known" and not pre_ended_later:
+            raise SendBusy("frontend_not_known", f"generation {expect_generation} process state is not known")
+        if pre_g_state == "alive" and not live_replacement:
+            raise SendBusy("frontend_alive", f"generation {expect_generation} is still alive; live_replacement=True required")
+        pre_old_session = self.sessions.get(sid)
+        if pre_old_session is not None and pre_old_session.generation != expect_generation:
+            pre_old_session = None
+        if pre_g_state == "gone" and pre_g_drained != expect_generation and not pre_ended_later and pre_old_session is None:
+            raise SendBusy("generation_end_not_known", f"generation {expect_generation} is not drained on same boot")
+
+        is_fork_session = pre_row["role"] in ("manager_fork", "conductor_fork")
+        if not is_fork_session:
+            launch_doc = json.loads((pre_snap_dir / "launch.json").read_text(encoding="utf-8"))
+            if isinstance(launch_doc, Mapping):
+                argv_val = launch_doc.get("argv")
+                is_fork_session = (
+                    (isinstance(argv_val, list) and "--fork-session" in argv_val)
+                    or bool(launch_doc.get("forked_from"))
+                )
+        pre_eff_model = canonical_model if canonical_model is not None else (pre_row.get("requested_model") or "")
+        eff_preflight, eff_account, parent_login_not_kept = await self._resolve_claude_preflight(
+            mode="resume",
+            role=str(pre_row["role"]),
+            canonical_model=str(pre_eff_model),
+            base_session=pre_row,
+            expect_login=expect_login,
+            is_fork_session=is_fork_session,
+        )
 
         async with self.launch_lock:
             current_boot = _read_boot_id(self.boot_id_path)
@@ -2493,6 +2619,7 @@ class Host:
                     effort=effort,
                     live_replacement=(g_state == "alive"),
                     current_boot_id=current_boot,
+                    preflight=eff_preflight,
                     start_args=resume_start_args,
                     catalog=self.model_catalog,
                     attested_peer=attested_peer if recovery else None,
@@ -2568,6 +2695,7 @@ class Host:
                     resume=True,
                     snapshot_source=str(session_dir),
                     role=row["role"],
+                    account=eff_account,
                     generation=new_gen,
                 )
             child_env = dict(spec["env"])
@@ -2650,7 +2778,7 @@ class Host:
                     task = asyncio.create_task(self._initialize_session(session, is_new_start=False, raise_on_error=False))
                     session.control_tasks.add(task)
                     task.add_done_callback(session.control_tasks.discard)
-            return {
+            resume_reply: dict[str, Any] = {
                 "execution_id": exec_id,
                 "native_uuid": sid,
                 "generation": new_gen,
@@ -2662,6 +2790,9 @@ class Host:
                 "run_dir": str(session_dir),
                 "carries": next_res["carries"],
             }
+            if parent_login_not_kept is not None:
+                resume_reply["parent_login_not_kept"] = parent_login_not_kept
+            return resume_reply
 
     # @beacon[
     #   id=opc@Host.stop_session,
@@ -2994,15 +3125,25 @@ class Host:
         if method == "drain":
             return await self.antigravity.drain(**params)
         if method == "launch":
-            if "auto_initialize" in params or "attested_peer" in params:
-                raise SendBusy("invalid_argument", "auto_initialize and attested_peer cannot be supplied over IPC")
+            forbidden = {"auto_initialize", "attested_peer", "preflight", "account"} & set(params.keys())
+            if forbidden:
+                raise SendBusy(
+                    "invalid_argument",
+                    f"IPC launch forbids parameters: {', '.join(sorted(forbidden))}",
+                )
             return await self.launch(**params, attested_peer=attested_peer)
         if method == "fork":
-            if "auto_initialize" in params or "attested_peer" in params:
-                raise SendBusy("invalid_argument", "auto_initialize and attested_peer cannot be supplied over IPC")
+            forbidden = {"auto_initialize", "attested_peer", "preflight", "account"} & set(params.keys())
+            if forbidden:
+                raise SendBusy(
+                    "invalid_argument",
+                    f"IPC fork forbids parameters: {', '.join(sorted(forbidden))}",
+                )
             return await self.fork(**params)
         if method == "resume":
-            forbidden = {"auto_initialize", "attested_peer", "cwd", "system_prompt"} & set(params.keys())
+            forbidden = {"auto_initialize", "attested_peer", "cwd", "system_prompt", "preflight", "account"} & set(
+                params.keys()
+            )
             if forbidden:
                 raise SendBusy(
                     "invalid_argument",

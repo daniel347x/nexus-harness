@@ -741,6 +741,285 @@ def evaluate_admission_result(
     }
 
 
+def _read_login_preflight_candidate(
+    *,
+    label: str,
+    config_dir: Any,
+    identity: str,
+    scope: str,
+    role: str,
+    read_auth: Callable[[str | None], dict[str, Any]],
+    read_bound: Callable[[str | None], dict[str, Any]],
+    config_path: str | os.PathLike[str] | None,
+) -> tuple[dict[str, Any], dict[str, Any], bool, str | None]:
+    """Read engine auth + single-token bound profile/usage once for one candidate login folder."""
+    dir_arg = None if is_default_config_dir(config_dir) else str(config_dir)
+    login_dir = DEFAULT_CONFIG_DIR_TOKEN if is_default_config_dir(config_dir) else str(config_dir)
+
+    engine_auth: dict[str, Any] | None = None
+    engine_auth_error: str | None = None
+    auth_ok = False
+    auth_fail_reason: str | None = None
+    try:
+        raw_auth = read_auth(dir_arg)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        engine_auth_error = str(exc) or type(exc).__name__
+        auth_fail_reason = engine_auth_error
+    else:
+        auth_ok, _, auth_fail_reason = validate_engine_auth(raw_auth, expected_identity=identity)
+        if isinstance(raw_auth, Mapping):
+            engine_auth = dict(raw_auth)
+        else:
+            engine_auth_error = auth_fail_reason or "engine auth report is not an object"
+
+    bound: dict[str, Any] | None = None
+    if auth_ok:
+        try:
+            raw_bound = read_bound(dir_arg)
+            bound = dict(raw_bound) if isinstance(raw_bound, Mapping) else None
+        except (OSError, ValueError) as exc:
+            err_msg = str(exc) or type(exc).__name__
+            bound = {
+                "ok": False,
+                "auth_refused": False,
+                "profile_ok": False,
+                "usage_ok": False,
+                "scope": None,
+                "usage": None,
+                "profile_error": err_msg,
+                "usage_error": err_msg,
+            }
+
+    observed_scope = bound.get("scope") if isinstance(bound, Mapping) else None
+    profile_ok = bool(bound.get("profile_ok")) if isinstance(bound, Mapping) else False
+    usage_payload = bound.get("usage") if isinstance(bound, Mapping) else None
+    auth_refused = bool(bound.get("auth_refused")) if isinstance(bound, Mapping) else False
+
+    preflight: dict[str, Any] = {
+        "label": label,
+        "login": identity,
+        "login_dir": login_dir,
+        "login_scope": scope,
+        "engine_auth": engine_auth,
+        "engine_auth_error": engine_auth_error,
+        "bound": bound,
+        "observed_scope": observed_scope,
+        "profile_ok": profile_ok,
+        "usage": usage_payload,
+        "auth_refused": auth_refused,
+    }
+    if config_path is not None:
+        preflight["config_path"] = str(config_path)
+
+    if role in ("manager", "Manager"):
+        if engine_auth_error is not None:
+            preflight["account_mismatch"] = f"login {label}: {engine_auth_error}"
+        elif not auth_ok:
+            preflight["account_mismatch"] = f"login {label}: engine auth check failed ({auth_fail_reason})"
+        if observed_scope is not None and observed_scope != scope:
+            preflight["scope_mismatch"] = (
+                f"the quota answer's sign-in holds another account or organization: "
+                f"observed {observed_scope!r} != admitted {scope!r}"
+            )
+
+    account: dict[str, Any] = {
+        "label": label,
+        "config_dir": login_dir,
+        "identity": identity,
+        "scope": scope,
+    }
+    return preflight, account, auth_ok, auth_fail_reason
+
+
+# @beacon[
+#   id=opc@prepare_claude_preflight,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=Single host-side F1 preflight builder for Claude launch/fork/resume strictly outside SQLite: reads Room.login_selection() once, runs claude auth status + one-read bound profile/usage (at most 2 reads on fork fallback, reusing when selected==parent), enforces §3.7 fork subscription-room affinity with explicit parent_login_not_kept, sets Manager account/scope mismatch flags, and returns (preflight, account, parent_login_not_kept).,
+# ]
+def prepare_claude_preflight(
+    engine_store: Any,
+    *,
+    mode: str,
+    role: str,
+    canonical_model: str,
+    base_session: Mapping[str, Any] | None = None,
+    expect_login: str | None = None,
+    is_fork_session: bool = False,
+    auth_reader: Callable[[str | None], dict[str, Any]] | None = None,
+    bound_usage_reader: Callable[[str | None], dict[str, Any]] | None = None,
+    config_path: str | os.PathLike[str] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], str | None]:
+    """Compute F1 bound-login & quota preflight once for a Claude host start act strictly outside SQLite."""
+    if mode not in ("launch", "fork", "resume"):
+        raise ValueError(f"unsupported Claude preflight mode: {mode!r}")
+
+    from engine.room import Room
+
+    read_auth = auth_status if auth_reader is None else auth_reader
+    read_bound = read_bound_usage_and_profile if bound_usage_reader is None else bound_usage_reader
+
+    sel_ans = Room(engine_store).login_selection()
+    raw_sel = sel_ans.get("data") if sel_ans.get("ok") else None
+    selected: Mapping[str, Any] | None = raw_sel if isinstance(raw_sel, Mapping) else None
+
+    use_affinity = (mode == "fork") or (mode == "resume" and is_fork_session and expect_login is None)
+    if not use_affinity:
+        if selected is None:
+            raise StateRefused("no_claude_login_selected", "no Claude login is selected")
+        sel_label = str(selected["label"])
+        sel_dir = (
+            DEFAULT_CONFIG_DIR_TOKEN
+            if is_default_config_dir(selected.get("config_dir"))
+            else str(selected["config_dir"])
+        )
+        sel_identity = str(selected["identity"])
+        sel_scope = str(selected["scope"])
+        preflight, account, _, _ = _read_login_preflight_candidate(
+            label=sel_label,
+            config_dir=sel_dir,
+            identity=sel_identity,
+            scope=sel_scope,
+            role=role,
+            read_auth=read_auth,
+            read_bound=read_bound,
+            config_path=config_path,
+        )
+        return preflight, account, None
+
+    # Fork / fork-resume affinity (§3.7 item 2(a)): keep parent login ONLY on subscription room.
+    parent_pre: dict[str, Any] | None = None
+    parent_account: dict[str, Any] | None = None
+    parent_login: str | None = None
+    parent_login_dir: str | None = None
+    parent_login_scope: str | None = None
+    not_kept_why: str | None = None
+
+    raw_p_login = base_session.get("login") if isinstance(base_session, Mapping) else None
+    raw_p_dir = base_session.get("login_dir") if isinstance(base_session, Mapping) else None
+    raw_p_scope = base_session.get("login_scope") if isinstance(base_session, Mapping) else None
+    raw_p_model = base_session.get("model") if isinstance(base_session, Mapping) else None
+
+    if (
+        not isinstance(raw_p_login, str)
+        or not raw_p_login.strip()
+        or not isinstance(raw_p_dir, str)
+        or not raw_p_dir.strip()
+        or not isinstance(raw_p_scope, str)
+        or not raw_p_scope.strip()
+    ):
+        not_kept_why = "parent has no recorded login or scope"
+    elif not isinstance(raw_p_model, str) or not raw_p_model.strip():
+        not_kept_why = "parent has no confirmed model"
+    else:
+        import oc_backend
+        from . import controls
+
+        req_bare = oc_backend.native_model_arg("claude", canonical_model) if canonical_model else ""
+        try:
+            parent_bare = oc_backend.native_model_arg("claude", raw_p_model)
+        except oc_backend.SeatError:
+            parent_bare = raw_p_model.strip()
+        if controls.compare_model(req_bare, parent_bare) != "match":
+            not_kept_why = "different model"
+
+    if not_kept_why is None:
+        assert isinstance(raw_p_login, str) and isinstance(raw_p_dir, str) and isinstance(raw_p_scope, str)
+        parent_login = raw_p_login.strip()
+        parent_login_dir = (
+            DEFAULT_CONFIG_DIR_TOKEN if is_default_config_dir(raw_p_dir) else str(raw_p_dir)
+        )
+        parent_login_scope = raw_p_scope.strip()
+        sel_matches_parent = (
+            selected is not None
+            and str(selected["identity"]) == parent_login
+            and (
+                DEFAULT_CONFIG_DIR_TOKEN
+                if is_default_config_dir(selected.get("config_dir"))
+                else str(selected["config_dir"])
+            )
+            == parent_login_dir
+            and str(selected["scope"]) == parent_login_scope
+        )
+        parent_label = str(selected["label"]) if (sel_matches_parent and selected is not None) else "parent"
+        parent_pre, parent_account, p_auth_ok, p_auth_fail = _read_login_preflight_candidate(
+            label=parent_label,
+            config_dir=parent_login_dir,
+            identity=parent_login,
+            scope=parent_login_scope,
+            role=role,
+            read_auth=read_auth,
+            read_bound=read_bound,
+            config_path=config_path,
+        )
+        if parent_pre.get("engine_auth_error") is not None or not p_auth_ok:
+            fail_detail = parent_pre.get("engine_auth_error") or p_auth_fail or "unknown"
+            not_kept_why = f"parent login folder auth failed ({fail_detail})"
+        elif (
+            parent_pre.get("auth_refused")
+            or not parent_pre.get("profile_ok")
+            or parent_pre.get("observed_scope") != parent_login_scope
+        ):
+            not_kept_why = "parent profile scope mismatch or read failed"
+        else:
+            metrics = parse_usage_metrics(parent_pre.get("usage"))
+            if metrics is None:
+                not_kept_why = "parent quota read failed"
+            else:
+                from engine.login import fillers as login_fillers
+
+                seven_day_limit = login_fillers.read_config_fraction(
+                    "claude_quota_seven_day",
+                    config_path=config_path,
+                )
+                if (
+                    metrics["seven_day_utilization"] < seven_day_limit
+                    and metrics["max_window_utilization"] < 1.0
+                ):
+                    return parent_pre, parent_account, None
+                not_kept_why = "parent login has no subscription room"
+
+    if selected is None:
+        raise StateRefused(
+            "no_claude_login_selected",
+            f"no Claude login is selected (and parent login not kept: {not_kept_why})",
+        )
+    parent_login_not_kept = f"parent login not kept: {not_kept_why}"
+    sel_label = str(selected["label"])
+    sel_dir = (
+        DEFAULT_CONFIG_DIR_TOKEN
+        if is_default_config_dir(selected.get("config_dir"))
+        else str(selected["config_dir"])
+    )
+    sel_identity = str(selected["identity"])
+    sel_scope = str(selected["scope"])
+
+    if (
+        parent_pre is not None
+        and parent_account is not None
+        and sel_identity == parent_login
+        and sel_dir == parent_login_dir
+        and sel_scope == parent_login_scope
+    ):
+        reused_pre = dict(parent_pre)
+        reused_pre["label"] = sel_label
+        reused_account = dict(parent_account)
+        reused_account["label"] = sel_label
+        return reused_pre, reused_account, parent_login_not_kept
+
+    sel_pre, sel_account, _, _ = _read_login_preflight_candidate(
+        label=sel_label,
+        config_dir=sel_dir,
+        identity=sel_identity,
+        scope=sel_scope,
+        role=role,
+        read_auth=read_auth,
+        read_bound=read_bound,
+        config_path=config_path,
+    )
+    return sel_pre, sel_account, parent_login_not_kept
+
+
 # @beacon[
 #   id=opc@resolve_claude_account,
 #   slice_labels=opc-basic,opc-claude-seats,
