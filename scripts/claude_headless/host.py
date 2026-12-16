@@ -569,7 +569,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,opc-claude-host-sessions,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=I-12 Claude write-and-answer: requires explicit delivery ('steer'|'queue'), writes native priority:'later' for 'queue' and omits priority for 'steer' (never 'now'), verifies passing/marked/witness row in engine.sqlite3, runs §5.2 protected readback before NativeSession.writer's synchronous guard, and answers written only once every frame byte is in the zero-buffered FIFO pipe (or refused / stdin_ended_mid_frame) with zero host receipts.,
+    #   comment=I-12 Claude write-and-answer: requires explicit delivery ('steer'|'queue'), writes native priority:'later' for 'queue' and omits priority for 'steer' (never 'now'), verifies passing/marked/witness row in engine.sqlite3, runs §5.2 protected readback before NativeSession.writer's synchronous guard, clears both resident model confirmations when the store model is cleared, and answers written only once every frame byte is in the zero-buffered FIFO pipe (or refused / stdin_ended_mid_frame) with zero host receipts.,
     # ]
     async def send(
         self,
@@ -655,6 +655,7 @@ class NativeSession:
                     with self.host.engine_store.write("state") as tx:
                         session_writers.clear_model(tx, session=self.execution_id, generation=self.generation)
                 self.applied_model = None
+                self.confirmed_canonical_model = None
                 return {
                     "status": "refused",
                     "code": ref_code or "protected_write_refused",
@@ -898,13 +899,13 @@ class NativeSession:
         from engine.identity import IdentityRefused
         from engine.store import StoreError
 
-        rec = getattr(decision, "record", None)
+        rec = decision.record
         refusal = (
             rec.get("refusal")
             if isinstance(rec, Mapping) and rec.get("refusal")
             else {
                 "outcome": rec.get("outcome") if isinstance(rec, Mapping) else None,
-                "message": getattr(decision, "message", ""),
+                "message": decision.message or "",
             }
         )
         # Full Claude I-3 session attestation checked by engine.state.sessions.check_caller:
@@ -1109,6 +1110,7 @@ class NativeSession:
                 if self.verify_model_witness(init_model):
                     clear_model = True
                     self.applied_model = None
+                    self.confirmed_canonical_model = None
             elif typ == "stream_event":
                 stream = event.get("event") if isinstance(event.get("event"), Mapping) else {}
                 s_type = stream.get("type")
@@ -1139,6 +1141,7 @@ class NativeSession:
                 if self.verify_model_witness(msg.get("model"), api_error=api_err):
                     clear_model = True
                     self.applied_model = None
+                    self.confirmed_canonical_model = None
                 toks = _extract_claude_usage(msg.get("usage"))
                 if toks is not None:
                     context_tokens = toks
@@ -1159,6 +1162,7 @@ class NativeSession:
                     if self.verify_model_witness(m_name, api_error=bool(event.get("is_error"))):
                         clear_model = True
                         self.applied_model = None
+                        self.confirmed_canonical_model = None
                     if isinstance(m_info, Mapping) and type(m_info.get("contextWindow")) is int:
                         context_window = m_info["contextWindow"]
                 if self.one_shot_future is not None and not self.one_shot_future.done():
