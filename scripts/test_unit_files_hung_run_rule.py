@@ -260,23 +260,11 @@ def test_oc_phone_links_continuous_service_and_stop_report(tmp_path, monkeypatch
     ok2, msg2 = relocate.SystemdOps().restart_phone_links()
     assert ok2 is False and "unit failed" in msg2
 
-    # Prove act-1 own_failure stop report with a tmp_path registry copy (repo row stays Unit 2 2f4's).
-    cfg = tmp_path / "field_ownership.toml"
-    cfg.write_text(
-        "extension_fillers = []\n"
-        "message_key_families = []\n\n"
-        "[[non_session_actors]]\n"
-        'id = "job:oc-phone-links"\n'
-        'kind = "job"\n'
-        'unit = "oc-phone-links.service"\n'
-        'acts = ["own_failure"]\n',
-        encoding="utf-8",
-    )
+    # Prove act-1 own_failure stop report against the real repo config/field_ownership.toml (job:oc-phone-links + F4).
     cg = tmp_path / "cgroup"
     cg.write_text("0::/system.slice/oc-phone-links.service\n", encoding="utf-8")
     ns = tmp_path / "ns_cgroup"
     os.symlink(identity.INIT_CGROUP_NS, ns)
-    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
     monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", cg)
     monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns)
     for var in identity.SESSION_ENV_VARS:
