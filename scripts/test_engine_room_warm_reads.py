@@ -1,6 +1,7 @@
-"""Unit 2 checkpoint 2b tests for Room.seat_holders and pending U3-P12 Room.warm_bases."""
+"""Unit 2/3 tests for Room.seat_holders and F7 Room.warm_bases (incl. active_after indexed seek)."""
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from engine.room import Room
@@ -94,8 +95,8 @@ def test_seat_holders_carry_seat():
 
 
 def test_warm_bases():
-    """Unit 3 U3-P12 (CQ-1 Option A): Room.warm_bases refuses absent table, then serves exact PK and ordered reads."""
-    from engine.warm.schema import ensure as ensure_warm
+    """F7 [ap:1GR8BN] rev 38d: Room.warm_bases refuses absent table/index, serves PK, active_after, and all-rows modes."""
+    from engine.warm.schema import WARM_SCHEMA, ensure as ensure_warm
 
     store = Store.memory()
     try:
@@ -108,11 +109,36 @@ def test_warm_bases():
         assert absent["code"] == "unknown_coverage"
         assert "warm_bases" in (absent["message"] or "")
 
-        assert ensure_warm(store) == 1
+        absent_active = room.warm_bases(active_after=100.0)
+        assert absent_active["ok"] is False
+        assert absent_active["code"] == "unknown_coverage"
+
+        # v1-only table (step 1 without step 2 partial index): active_after MUST refuse unknown_coverage (no fallback scan).
+        assert store.schema("warm", WARM_SCHEMA[:1]) == 1
+        with store.write("warm") as tx:
+            tx.execute(
+                "INSERT INTO warm_bases (session, max_age, until, set_by, released_at, released_by) "
+                "VALUES (?, ?, ?, ?, NULL, NULL)",
+                ("cc-v1", 28800.0, 30000.0, "cc-caller-0"),
+            )
+        no_idx = room.warm_bases(active_after=100.0)
+        assert no_idx["ok"] is False
+        assert no_idx["code"] == "unknown_coverage"
+        assert "idx_warm_bases_active_until" in (no_idx["message"] or "")
+        # Unfiltered and PK reads still work on v1.
+        assert [r["session"] for r in room.warm_bases()["items"]] == ["cc-v1"]
+        assert [r["session"] for r in room.warm_bases(session="cc-v1")["items"]] == ["cc-v1"]
+
+        # Upgrade to v2 (adds idx_warm_bases_active_until) and clear seed row for deterministic assertions.
+        assert ensure_warm(store) == 2
+        with store.write("warm") as tx:
+            tx.execute("DELETE FROM warm_bases")
 
         empty = room.warm_bases()
         assert empty["ok"] is True
         assert empty["items"] == []
+        assert empty["has_more"] is False
+        assert empty["next_cursor"] is None
 
         with store.write("warm") as tx:
             tx.execute(
@@ -125,10 +151,40 @@ def test_warm_bases():
                 "VALUES (?, NULL, NULL, NULL, ?, ?)",
                 ("cc-a", 1200.0, "cc-caller-2"),
             )
+            tx.execute(
+                "INSERT INTO warm_bases (session, max_age, until, set_by, released_at, released_by) "
+                "VALUES (?, ?, ?, ?, NULL, NULL)",
+                ("cc-expired", 28800.0, 10000.0, "cc-caller-1"),
+            )
+            tx.execute(
+                "INSERT INTO warm_bases (session, max_age, until, set_by, released_at, released_by) "
+                "VALUES (?, ?, ?, ?, NULL, NULL)",
+                ("cc-boundary", 28800.0, 20000.0, "cc-caller-1"),
+            )
+            tx.execute(
+                "INSERT INTO warm_bases (session, max_age, until, set_by, released_at, released_by) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("cc-released-active", 28800.0, 40000.0, "cc-caller-1", 15000.0, "cc-caller-2"),
+            )
+            tx.execute(
+                "INSERT INTO warm_bases (session, max_age, until, set_by, released_at, released_by) "
+                "VALUES (?, ?, ?, ?, NULL, NULL)",
+                ("cc-soon-b", 28800.0, 25000.0, "cc-caller-1"),
+            )
+            tx.execute(
+                "INSERT INTO warm_bases (session, max_age, until, set_by, released_at, released_by) "
+                "VALUES (?, ?, ?, ?, NULL, NULL)",
+                ("cc-soon-a", 28800.0, 25000.0, "cc-caller-1"),
+            )
 
         all_res = room.warm_bases()
         assert all_res["ok"] is True
-        assert [row["session"] for row in all_res["items"]] == ["cc-a", "cc-b"]
+        assert all_res["has_more"] is False
+        assert all_res["next_cursor"] is None
+        assert [row["session"] for row in all_res["items"]] == [
+            "cc-a", "cc-b", "cc-boundary", "cc-expired",
+            "cc-released-active", "cc-soon-a", "cc-soon-b",
+        ]
         assert all_res["items"][0] == {
             "session": "cc-a",
             "max_age": None,
@@ -151,6 +207,7 @@ def test_warm_bases():
         try:
             one_res = room.warm_bases(session="cc-b")
             missing_res = room.warm_bases(session="cc-missing")
+            active_res = room.warm_bases(active_after=20000.0)
         finally:
             store.db.set_trace_callback(None)
 
@@ -160,7 +217,15 @@ def test_warm_bases():
         assert missing_res["ok"] is True
         assert missing_res["items"] == []
 
-        # Filtered lookup uses the primary key index (no table scan).
+        # active_after returns strictly unreleased rows with until > active_after ordered by (until ASC, session ASC).
+        assert active_res["ok"] is True
+        assert active_res["has_more"] is False
+        assert active_res["next_cursor"] is None
+        assert [row["session"] for row in active_res["items"]] == [
+            "cc-soon-a", "cc-soon-b", "cc-b",
+        ]
+
+        # Filtered PK lookup uses the primary key index (no table scan).
         pk_selects = [
             s for s in traced
             if s.lstrip().upper().startswith("SELECT")
@@ -173,9 +238,29 @@ def test_warm_bases():
             assert any("SEARCH warm_bases USING INDEX" in p for p in plans), plans
             assert not any("SCAN warm_bases" in p for p in plans), plans
 
-        # Blank session refuses invalid_argument loudly.
+        # active_after lookup uses idx_warm_bases_active_until with zero table scan.
+        active_selects = [
+            s for s in traced
+            if s.lstrip().upper().startswith("SELECT")
+            and "idx_warm_bases_active_until" in s
+        ]
+        assert len(active_selects) == 1
+        active_plans = [r[3] for r in store.read("EXPLAIN QUERY PLAN " + active_selects[0])]
+        assert any("idx_warm_bases_active_until" in p for p in active_plans), active_plans
+        assert not any("SCAN warm_bases" in p for p in active_plans), active_plans
+
+        # Invalid arguments refuse invalid_argument loudly.
         bad_res = room.warm_bases(session="   ")
         assert bad_res["ok"] is False
         assert bad_res["code"] == "invalid_argument"
+
+        both_res = room.warm_bases(session="cc-b", active_after=20000.0)
+        assert both_res["ok"] is False
+        assert both_res["code"] == "invalid_argument"
+
+        for bad_after in (True, False, math.nan, math.inf, -math.inf, "20000"):
+            res = room.warm_bases(active_after=bad_after)  # type: ignore[arg-type]
+            assert res["ok"] is False, f"expected refusal for active_after={bad_after!r}"
+            assert res["code"] == "invalid_argument"
     finally:
         store.close()
