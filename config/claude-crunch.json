@@ -1,0 +1,9 @@
+{
+  "_note": "Reserve Claude for Managers and their own forks during the December 16 crunch, through the December 20 and 21 resets. Existing sealed callers use ordinary GPT-6.1 Sol through the established OpenCode stopgap. This file has no automatic expiry or restore. Remove it deliberately after the crunch. The allocator owns its SQLite ladders and closures; they are not duplicated here.",
+  "sealed_opencode": true,
+  "sealed_models": {
+    "standing": "openai/gpt-6.1-sol:xhigh",
+    "selector": "openai/gpt-6.1-sol:xhigh",
+    "checker": "openai/gpt-6.1-sol:high"
+  }
+}

@@ -841,7 +841,7 @@ def test_the_allow_list_classifies_every_registered_agent_and_sample_swarm_by_an
         assert not research.non_chinese_agent(agent), agent
     for agent in (research.DEFAULT_RESEARCH_AGENT, research.COMPANY_HELPER_AGENT, "quick-sol61-high", "quick-opus55-high"):
         assert research.non_chinese_agent(agent), agent
-    assert research.COMPANY_HELPER_AGENT == "quick-haiku55-high"  # the helper-only Haiku choice
+    assert research.COMPANY_HELPER_AGENT == "quick-sol61-medium"  # no Claude or Chinese model during the freeze
     assert research.non_chinese_model("xai/grok-4.7") and research.non_chinese_model("claude-haiku-5-5")
     assert research.non_chinese_model({"providerID": "anthropic", "id": "claude-haiku-5-5"})
     assert not research.non_chinese_model({"providerID": "zai-coding-plan", "id": "glm-5.3"})
@@ -1138,12 +1138,12 @@ def test_the_select_job_keeps_today_s_evidence_order_and_aims_at_s_never_below_h
     assert floor["aimTokens"] == 100_000 and floor["roomTokens"] < 100_000
 
 
-def test_the_tool_brief_under_the_no_chinese_rule_names_only_haiku_helpers_and_no_web(tmp_path):
+def test_the_tool_brief_under_the_no_chinese_rule_names_only_gpt_helpers_and_no_web(tmp_path):
     brief = research.prepare_research(tool_run(tmp_path, noChinese=True, helperAgent="quick-ds41go-flash"),
                                       tool_bundle(), tools=TOOLS)["prompt"]
     assert f"Start a helper only as {research.COMPANY_HELPER_AGENT}, never DeepSeek, GLM" in brief
     assert "quick-ds41go-flash" not in brief and "No web lookups: this program is company-facing." in brief
-    assert research.helper_agent_choice("quick-ds41go-flash", no_chinese=True) == "quick-haiku55-high"
+    assert research.helper_agent_choice("quick-ds41go-flash", no_chinese=True) == "quick-sol61-medium"
     assert research.helper_agent_choice("quick-sol61-high") == "quick-sol61-high"
     assert research.helper_agent_choice(None) == research.DEFAULT_HELPER_AGENT
 

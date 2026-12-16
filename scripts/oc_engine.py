@@ -2389,7 +2389,7 @@ def restart_words(result: dict) -> str:
 # ---------------------------------------------------------------------------------------------- the daily pass
 
 DAILY_KIND = "engine-daily"   # the seat's kind: memory.seats.start_seat reads its doctrine, agents/memory/‹kind›.md
-DAILY_SEAT = {"model": "anthropic/claude-opus-5-5", "effort": "xhigh", "context_target": 0.6}   # frontier, as the Desk's
+DAILY_SEAT = {"agent": "quick-sol61-xhigh", "model": "openai/gpt-6.1-sol", "effort": "xhigh", "context_target": 0.6}
 REPO = HERE.parent
 
 
@@ -2542,7 +2542,7 @@ def _seat_busy(session: str) -> bool:
 #   id=oc-engine@daily,
 #   slice_labels=opc-engine,opc-addressing,opc-engine-check,
 #   kind=ast,
-#   comment=oc.sh engine daily, once a day by oc-engine-daily.timer (11:30 UTC): writes a run folder beside the engine's store (daily/DP-<UTC stamp>: run.json, brief.md) and starts one fresh frontier Claude seat (Opus xhigh) via memory.seats.start_seat (kind engine-daily; doctrine agents/memory/engine-daily.md) using daily_brief with canonical stable_entry paths to inspect documentation, scripts, files, databases, sentinels, non-systemd services, landed-vs-live drift, expired policy exceptions, archives, and sizes. Skips while the previous seat is busy, locked, or halted; --dry-run prints the brief without writing or starting.,
+#   comment=oc.sh engine daily, once a day by oc-engine-daily.timer (11:30 UTC): writes a run folder beside the engine's store (daily/DP-<UTC stamp>: run.json, brief.md) and starts one fresh ordinary GPT-6.1 Sol xhigh seat via memory.seats.start_seat (kind engine-daily; doctrine agents/memory/engine-daily.md) using daily_brief with canonical stable_entry paths to inspect documentation, scripts, files, databases, sentinels, non-systemd services, landed-vs-live drift, expired policy exceptions, archives, and sizes. Skips while the previous seat is busy, locked, or halted; --dry-run prints the brief without writing or starting.,
 # ]
 def daily(now: float | None = None, *, dry_run: bool = False, start_seat=None, busy=None) -> dict:
     """One daily pass → {state (started · dry run · skipped · halted · busy · failed), code, reason, run, folder,

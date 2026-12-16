@@ -19,7 +19,7 @@ LABELS = {"**Dan's words:**": "dan", "**Topic summary:**": "summary",
           "**Opening overview:**": "overview"}
 ENVELOPE = re.compile(r"\A<!-- app-note-parts:v1 sha256=([a-f0-9]{64}) -->\n")
 VERSION = 1
-MODEL = "claude-opus-5-5"
+MODEL = "openai/gpt-6.1-sol"
 EFFORT = "high"
 SYSTEM = """Classify the authorship of saved notes from Dan's Manager App.
 The note writer combines Dan's cleaned own commentary with its generated topic
@@ -142,7 +142,7 @@ def labelled(text: str) -> list[dict] | None:
 
 
 def sealed_call(system, user, *, cfg=None):
-    """Reuse the App's sealed Max call directly, not its HTTP service."""
+    """Reuse the shared sealed writer on ordinary Sol, not the App's HTTP service."""
     import sys
     from pathlib import Path
 

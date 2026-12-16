@@ -33,7 +33,7 @@ ladder = "allocator_agent"
 row = "MGR_TOOL.allocator"
 target = 0.3
 grace = "65m"
-agent = "quick-opus55-max"
+agent = "quick-sol61-xhigh"
 duties = [
   { name = "wake", kind = "wake", every = "50m", text = "Allocator wake due: run one wake." },
 ]

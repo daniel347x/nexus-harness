@@ -26,7 +26,7 @@ RUN = "DP-20270115-080000"
 
 
 def eid(n: int) -> str:
-    return f"cc-{n:08d}-0000-4000-8000-000000000000"
+    return f"ses_{n:026x}"
 
 
 @pytest.fixture
@@ -34,12 +34,13 @@ def no_model(monkeypatch, tmp_path):
     """Every way to a model or a message fails the test: oc_claude's start and status, the Desk's launcher, the steer
     and the engine check's send. No tripwire halt."""
     import oc_claude
+    import oc_seat
     import oc_steer
     from memory import seats
 
     def refuse(*a, **k):
         pytest.fail("the daily pass reached a model or sent a message")
-    for module, name in ((oc_claude, "start"), (oc_claude, "status"), (seats, "start_seat"),
+    for module, name in ((oc_claude, "start"), (oc_claude, "status"), (oc_seat, "start_quick"), (seats, "start_seat"),
                          (oc_steer, "run_manager"), (oc_engine, "send")):
         monkeypatch.setattr(module, name, refuse)
     monkeypatch.setenv("OC_TRIPWIRE_STATE", str(tmp_path / "tripwire-state.json"))
@@ -138,16 +139,17 @@ def test_the_pass_may_fix_documentation_but_never_a_script(no_model):
 
     def launch(**kw):
         launched.update(kw)
-        return {"execution_id": kw["execution_id"]}
+        launched["prompt"] = kw["first_message"](kw["session_id"])
+        return kw["session_id"]
 
     def through_the_desks_launcher(kind, run_dir, first_message, **settings):
-        return DESK_LAUNCHER(kind, run_dir, first_message, **settings, start=launch, new_execution_id=lambda: eid(1),
-                             launch_choice=lambda model, variant: chosen.update(model=model, variant=variant)
-                             or {"model": "claude-opus-5-5", "effort": variant})
+        chosen.update(settings)
+        return DESK_LAUNCHER(kind, run_dir, first_message, **settings, quick_start=launch,
+                             new_execution_id=lambda: eid(1))
 
     assert oc_engine.daily(T, start_seat=through_the_desks_launcher)["state"] == "started"
     system, first = launched["system_prompt"], launched["prompt"]
-    assert system.startswith("# You are the engine's daily pass")
+    assert "# You are the engine's daily pass" in system
     assert "not installed or down" in system
     assert "**Documentation only**" in system and "the repository's `docs/*.md`" in system
     assert "**Never a script**, a unit, a config file, a test, an agent file, a database" in system
@@ -155,10 +157,11 @@ def test_the_pass_may_fix_documentation_but_never_a_script(no_model):
     assert "oc.sh steer --manager --asks --file" in system and "Nothing is wrong: tell nobody." in system
     assert "You may fix documentation, never a script: a script that is wrong goes to the inbox." in first
     folder = oc_engine.daily_dir() / RUN
-    assert launched["cwd"] == str(folder) and not folder.resolve().is_relative_to(oc_engine.REPO.resolve())
-    assert launched["role"] == "worker" and launched["labels"]["kind"] == "engine-daily"
-    assert chosen == {"model": "anthropic/claude-opus-5-5", "variant": "xhigh"}   # a frontier model, as the Desk's
-    assert launched["context_target"] == 0.6
+    assert launched["directory"] == str(folder) and not folder.resolve().is_relative_to(oc_engine.REPO.resolve())
+    assert launched["extra_metadata"]["kind"] == "engine-daily"
+    assert chosen == {"agent": "quick-sol61-xhigh", "model": "openai/gpt-6.1-sol",
+                      "effort": "xhigh", "context_target": 0.6, "extra_labels": {"run": RUN}}
+    assert launched["target"] == 0.6
 
 
 # ---------------------------------------------------------------------------------------------- a run, on record
@@ -169,7 +172,7 @@ def test_a_run_starts_one_seat_records_it_and_a_previous_pass_still_working_star
     [first] = seat.started
     assert (first["kind"], first["folder"]) == ("engine-daily", oc_engine.daily_dir() / RUN)
     assert {k: record()[k] for k in ("state", "session", "model", "effort", "started_at")} == {
-        "state": "running", "session": eid(1), "model": "anthropic/claude-opus-5-5", "effort": "xhigh",
+        "state": "running", "session": eid(1), "model": "openai/gpt-6.1-sol", "effort": "xhigh",
         "started_at": T}
     brief = (oc_engine.daily_dir() / RUN / "brief.md").read_text(encoding="utf-8")
     assert brief == first["text"] + "\n" and brief.startswith(f"Daily pass {RUN} · run folder ")

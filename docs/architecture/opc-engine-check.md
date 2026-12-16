@@ -48,7 +48,7 @@ flowchart TB
     subgraph StatusAndDaily["Status readback and daily frontier pass"]
         Status["oc.sh engine status --json (engine-status/1 + source_mode): keeper heartbeat + /proc cmdline source + engine-check.json + last daily run"]
         DailyTimer["oc-engine-daily.timer (11:30 UTC) -> oc_engine.daily()"]
-        DailyBrief["daily_brief() [incl. landed-vs-live unit/pinned-copy/daemon/policy-expiry drift] + agents/memory/engine-daily.md -> memory.seats.start_seat (Opus xhigh)"]
+        DailyBrief["daily_brief() [incl. landed-vs-live unit/pinned-copy/daemon/policy-expiry drift] + agents/memory/engine-daily.md -> memory.seats.start_seat (ordinary Sol xhigh)"]
         DailyOut["report.md + docs-only commits + oc.sh steer --manager --asks (inbox batch)"]
         Save -.-> Status
         Save -.-> DailyBrief

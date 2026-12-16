@@ -17,12 +17,18 @@ Memory seats accept a registered quick `agent` as well as the existing Claude
 `config/claude-crunch.json` can choose a temporary agent for a seat; the user's
 `~/.config/opencode-companion/memory.json` overlay wins. The first crunch chose Grok 4.7
 for the Desk and proxy; it ended and its file was retired on 2026-12-13 (`8cd82b088`), so
-the committed Claude defaults in `config/memory.json` apply (Opus 5.5 at xhigh for the Desk,
-at high for the proxy). Removing those choices
-returns to the committed Claude defaults, or set a seat's `agent` to `null` in
+the committed defaults in `config/memory.json` apply. During the December 16
+crunch, the Desk, proxy, claim writer and Desk report writer use ordinary
+GPT-6.1 Sol at xhigh, and company-sensitive claim helpers use Sol at medium.
+Removing temporary memory choices returns to these committed defaults, or set a seat's `agent` to `null` in
 the user overlay to use its `model`. An explicit user `model` without an
-`agent` also replaces the temporary agent choice. GPT is not a Desk or proxy choice, and
-the existing Neon background exclusion remains.
+`agent` also replaces the temporary agent choice. The superseded no-GPT Desk
+and proxy check is removed for this freeze; the Neon background exclusion remains.
+
+The December 16 `config/claude-crunch.json` selects ordinary Sol for the boom's
+sealed account writer and question selector at xhigh, and its answer checker
+at high. It uses the existing stateless OpenCode route; the allocator still
+owns ladders and closures. There is no automatic restore after the reset.
 
 On OpenCode, `memory.seats.start_seat` uses `oc_seat.start_quick` with the same
 memory doctrine installed through the public instruction-entry API before its

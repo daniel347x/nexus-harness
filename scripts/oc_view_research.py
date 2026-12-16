@@ -50,7 +50,7 @@ RESEARCH_AGENT_ENV = "OC_VIEW_RESEARCH_AGENT"
 # behind prog_meta['engine_typed_migrated_at']), fail-closed; the providers are an allow-list, so a new Chinese
 # provider never slips through.
 NO_CHINESE_ENV = "OC_VIEW_NO_CHINESE"
-COMPANY_HELPER_AGENT = "quick-haiku55-high"
+COMPANY_HELPER_AGENT = "quick-sol61-medium"
 NON_CHINESE_PROVIDERS = ("anthropic", "openai", "xai", "antigravity")
 # The gatherer's legwork helpers keep their own CAST rule.
 DEFAULT_HELPER_AGENT = "quick-ds41go-flash"
@@ -284,7 +284,7 @@ def crunch_first(role, *, no_chinese=False) -> str | None:
 def helper_agent_choice(value=None, *, no_chinese=False) -> str:
     """The tool-mode gatherer's legwork helper: an explicit name (--helper-agent), else OC_VIEW_HELPER_AGENT, else
     CAST's default quick-ds41go-flash; an unknown name warns and uses the next default. Under the no-Chinese rule it
-    is always COMPANY_HELPER_AGENT (quick-haiku55-high), whatever was asked."""
+    is always COMPANY_HELPER_AGENT (quick-sol61-medium), whatever was asked."""
     from background_seat_policy import check_launch
     if no_chinese:
         return COMPANY_HELPER_AGENT
