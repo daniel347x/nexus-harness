@@ -571,7 +571,8 @@ def _clear_open_fault_on_completed_pass(
     *,
     env: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Clear an open unit_notices fault head for oc-memory-cap-watch.service via UnitNotices.completed_pass."""
+    """Clear an open unit_notices fault head for oc-memory-cap-watch.service via UnitNotices.completed_pass after I-3 attestation."""
+    from engine.identity import IdentityRefused, attested_unit, load_non_session_actors
     from engine.room import Room
     from engine.supervision import UnitNotices
 
@@ -586,6 +587,21 @@ def _clear_open_fault_on_completed_pass(
     if (notice_ans.get("data") or {}).get("meaning") != "fault":
         return None
     eff_env = os.environ if env is None else env
+    kind, bare_unit = attested_unit(environ=eff_env)
+    actor_id = f"{kind}:{bare_unit}"
+    unit_name = f"{bare_unit}.service"
+    if actor_id != "job:oc-memory-cap-watch" or unit_name != WATCH:
+        raise IdentityRefused(
+            "not_attested",
+            f"completed_pass requires job:oc-memory-cap-watch ({WATCH}), got {actor_id!r}",
+        )
+    actors = load_non_session_actors()
+    row = actors.get(WATCH)
+    if row is None or "notice" not in row.get("acts", ()):
+        raise IdentityRefused(
+            "act_not_listed",
+            f"{actor_id} does not list act 'notice' in config/field_ownership.toml",
+        )
     raw_inv = eff_env.get("INVOCATION_ID")
     invocation_id = raw_inv.strip() if isinstance(raw_inv, str) and raw_inv.strip() else None
     with store.write(("state", "supervision")) as tx:
@@ -597,7 +613,7 @@ def _clear_open_fault_on_completed_pass(
                 "meaning": "all_clear",
                 "reason": "completed_pass",
                 "source": "completed_pass",
-                "sender": "job:oc-memory-cap-watch",
+                "sender": actor_id,
                 "invocation_id": invocation_id,
                 "observed_at": time.time(),
             },
@@ -608,7 +624,7 @@ def _clear_open_fault_on_completed_pass(
 #   id=oc-memory-cap@watch,
 #   slice_labels=opc-basic,opc-runtime-code,opc-stores,
 #   kind=ast,
-#   comment=Type=notify OOM watcher: initializes commands-only DB, sends READY=1 before replaying every journald-retained boot over kernel and PID 1 OOM match sets, commits idempotent act-2 Mail.send notices, clears any open oc-memory-cap-watch.service unit_notices fault head strictly via UnitNotices.completed_pass after a clean pass (propagating read/write errors loudly without sending WATCHDOG=1), and tails the current boot with a 60 s quiet wake sending WATCHDOG=1 from the main thread.,
+#   comment=Type=notify OOM watcher: initializes commands-only DB, sends READY=1 before replaying every journald-retained boot over kernel and PID 1 OOM match sets, commits idempotent act-2 Mail.send notices, clears any open oc-memory-cap-watch.service unit_notices fault head strictly via I-3 attested job:oc-memory-cap-watch (act 'notice' via attested_unit + load_non_session_actors) and UnitNotices.completed_pass after a clean pass (no-oping with zero writes when no fault is open; propagating attestation/read/write errors loudly without sending WATCHDOG=1), and tails the current boot with a 60 s quiet wake sending WATCHDOG=1 from the main thread.,
 # ]
 def watch(
     config: cap.Profile,

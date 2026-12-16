@@ -1248,3 +1248,170 @@ def test_watch_completed_pass_clears_open_fault_and_noops_without_fault(tmp_path
         assert broken_notifies == ["READY=1"]
     finally:
         broken_store.close()
+
+
+def test_watch_completed_pass_refuses_unattested_caller_when_fault_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """WO-1 ([ap:BFXY9D], Design §3.1/I-3): unattested callers (plain shell, wrong unit, session env var, missing 'notice' act) cannot clear an open fault head via _clear_open_fault_on_completed_pass or watch(), write zero all_clear rows, and suppress WATCHDOG=1; no-fault passes still return None with zero writes."""
+    config = cap.Profile(tmp_path / "cap-state")
+    cap.initialize(config)
+    ns_link = tmp_path / "proc_self_ns_cgroup"
+    os.symlink(engine_identity.INIT_CGROUP_NS, ns_link)
+    cg_file = tmp_path / "proc_self_cgroup"
+    monkeypatch.setattr(engine_identity, "DEFAULT_NS_LINK", ns_link)
+    monkeypatch.setattr(engine_identity, "DEFAULT_CGROUP_FILE", cg_file)
+    monkeypatch.setattr(engine_identity, "DEFAULT_OWNERSHIP_CONFIG", REPO / "config" / "field_ownership.toml")
+
+    # 1. Seed a real open fault head for oc-memory-cap-watch.service.
+    store = _open_test_store(tmp_path / "engine_unattested.sqlite3")
+    try:
+        with store.write(("state", "supervision")) as tx:
+            fault = UnitNotices.stopped(
+                tx,
+                {
+                    "manager": "system",
+                    "unit": "oc-memory-cap-watch.service",
+                    "meaning": "fault",
+                    "reason": "execution_failed",
+                    "source": "stop",
+                    "sender": "job:oc-memory-cap-watch",
+                    "invocation_id": "inv-mem-fail-unattested",
+                    "service_result": "watchdog",
+                    "exit_code": "killed",
+                    "exit_status": 6,
+                    "observed_at": 1000.0,
+                },
+            )
+        fault_msg_id = fault["message_id"]
+
+        def _assert_fault_unchanged() -> None:
+            head_ans = Room.over(store).unit_notice("system", "oc-memory-cap-watch.service")
+            assert head_ans["ok"] is True
+            assert head_ans["data"]["meaning"] == "fault"
+            assert head_ans["data"]["message_id"] == fault_msg_id
+            assert (
+                Room.over(store).message_by_key(
+                    f"unit-notice:system:oc-memory-cap-watch.service:clear:{fault_msg_id}"
+                )["ok"]
+                is False
+            )
+            with store.read_snapshot() as snap:
+                rows = snap.read("SELECT id, key, sender FROM messages")
+                assert len(rows) == 1
+                assert rows[0]["id"] == fault_msg_id
+
+        cases = [
+            (
+                "plain_shell",
+                "0::/user.slice/user-1000.slice/session-1.scope\n",
+                {"HOME": str(tmp_path)},
+                "not_attested",
+            ),
+            (
+                "wrong_listed_unit",
+                "0::/system.slice/oc-boom.service\n",
+                {"HOME": str(tmp_path)},
+                "not_attested",
+            ),
+            (
+                "session_env_present",
+                "0::/system.slice/oc-memory-cap-watch.service\n",
+                {"HOME": str(tmp_path), "OPENCODE_SESSION_ID": SID},
+                "not_attested",
+            ),
+        ]
+
+        for label, cg_line, call_env, expected_code in cases:
+            cg_file.write_text(cg_line, encoding="utf-8")
+
+            # Direct helper refuses before store.write / UnitNotices.completed_pass.
+            with pytest.raises(engine_identity.IdentityRefused) as direct_err:
+                watcher._clear_open_fault_on_completed_pass(store, env=call_env)
+            assert direct_err.value.code == expected_code, label
+            _assert_fault_unchanged()
+
+            # watch() quiet-wake pass propagates IdentityRefused loudly and MUST NOT emit WATCHDOG=1.
+            seen_notifies: list[str] = []
+            r_fd, w_fd = os.pipe()
+            with os.fdopen(r_fd, "rb", buffering=0) as r_stream, os.fdopen(w_fd, "wb", buffering=0) as _w_stream:
+                reader = SimpleNamespace(stdout=r_stream, poll=lambda: None, terminate=lambda: None, wait=lambda: None)
+                with pytest.raises(engine_identity.IdentityRefused) as watch_err:
+                    watcher.watch(
+                        config,
+                        store=store,
+                        env=call_env,
+                        notify=seen_notifies.append,
+                        list_boots=lambda: ["boot-cur"],
+                        open_live=lambda _b: reader,
+                        quiet_wake_s=0.02,
+                        max_wakes=1,
+                    )
+                assert watch_err.value.code == expected_code, label
+            assert seen_notifies == ["READY=1"], label
+            _assert_fault_unchanged()
+
+        # Boot-replay pass also refuses unattested caller and suppresses WATCHDOG=1.
+        cg_file.write_text("0::/system.slice/oc-boom.service\n", encoding="utf-8")
+        replay_notifies: list[str] = []
+        with pytest.raises(engine_identity.IdentityRefused) as replay_err:
+            watcher.watch(
+                config,
+                store=store,
+                env={"HOME": str(tmp_path)},
+                notify=replay_notifies.append,
+                list_boots=lambda: ["boot-old", "boot-cur"],
+                replay_boot=lambda _b: [],
+                open_live=lambda _b: (_ for _ in ()).throw(AssertionError("open_live must not run")),
+                quiet_wake_s=0.02,
+                max_wakes=1,
+            )
+        assert replay_err.value.code == "not_attested"
+        assert replay_notifies == ["READY=1"]
+        _assert_fault_unchanged()
+
+        # Listed unit missing 'notice' act raises IdentityRefused("act_not_listed") and suppresses WATCHDOG=1.
+        cg_file.write_text("0::/system.slice/oc-memory-cap-watch.service\n", encoding="utf-8")
+        no_notice_toml = tmp_path / "field_ownership_no_notice.toml"
+        no_notice_toml.write_text(
+            '[[non_session_actors]]\n'
+            'id = "job:oc-memory-cap-watch"\n'
+            'kind = "job"\n'
+            'unit = "oc-memory-cap-watch.service"\n'
+            'acts = ["own_failure"]\n',
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(engine_identity, "DEFAULT_OWNERSHIP_CONFIG", no_notice_toml)
+        act_notifies: list[str] = []
+        r_fd2, w_fd2 = os.pipe()
+        with os.fdopen(r_fd2, "rb", buffering=0) as r_stream2, os.fdopen(w_fd2, "wb", buffering=0) as _w_stream2:
+            reader2 = SimpleNamespace(stdout=r_stream2, poll=lambda: None, terminate=lambda: None, wait=lambda: None)
+            with pytest.raises(engine_identity.IdentityRefused) as act_err:
+                watcher.watch(
+                    config,
+                    store=store,
+                    env={"HOME": str(tmp_path)},
+                    notify=act_notifies.append,
+                    list_boots=lambda: ["boot-cur"],
+                    open_live=lambda _b: reader2,
+                    quiet_wake_s=0.02,
+                    max_wakes=1,
+                )
+            assert act_err.value.code == "act_not_listed"
+        assert act_notifies == ["READY=1"]
+        _assert_fault_unchanged()
+    finally:
+        store.close()
+
+    # 2. Without an open fault head (not_found), unattested caller returns None with zero SQLite writes.
+    monkeypatch.setattr(engine_identity, "DEFAULT_OWNERSHIP_CONFIG", REPO / "config" / "field_ownership.toml")
+    cg_file.write_text("0::/user.slice/user-1000.slice/session-1.scope\n", encoding="utf-8")
+    clean_store = _open_test_store(tmp_path / "engine_no_fault.sqlite3")
+    try:
+        assert watcher._clear_open_fault_on_completed_pass(clean_store, env={"HOME": str(tmp_path)}) is None
+        with clean_store.read_snapshot() as snap:
+            assert snap.read("SELECT count(*) AS c FROM messages")[0]["c"] == 0
+            assert snap.read("SELECT count(*) AS c FROM unit_notices")[0]["c"] == 0
+    finally:
+        clean_store.close()
