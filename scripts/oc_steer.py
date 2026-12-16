@@ -229,7 +229,6 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Accepted so pending-design flags refuse visibly by pending ID rather than looking cut or being dropped.
     ap.add_argument("--about", metavar="REF", default=None, help="PENDING D4-12: structured message reference")
-    ap.add_argument("--offer", action="store_true", help="PENDING D4-13: offer flag")
     ap.add_argument("--fallback-program", metavar="AP", default=None, help="PENDING D4-14: fallback program")
     ap.add_argument("--resend", metavar="M-N", default=None, help="PENDING 2q: resend via oc.sh room mail resolve")
     return ap
@@ -343,8 +342,6 @@ def _read_only_tx(store: Store) -> Any:
 def _check_pending_flags(args: argparse.Namespace) -> str | None:
     if getattr(args, "about", None) is not None:
         return "pending_d4_12: --about requires messages.ref (PENDING D4-12)"
-    if getattr(args, "offer", False):
-        return "pending_d4_13: --offer is PENDING D4-13"
     if getattr(args, "fallback_program", None) is not None:
         return "pending_d4_14: --fallback-program is PENDING D4-14"
     if getattr(args, "resend", None) is not None:
@@ -356,6 +353,205 @@ def _check_pending_flags(args: argparse.Namespace) -> str | None:
     if getattr(args, "follow_up", None) is not None:
         return "pending_4h: --follow-up lands in checkpoint 4h (U4-P17, packet-u4k 11-s11-BVE3OL.md:103, :154)"
     return None
+
+
+# @beacon[
+#   id=oc-steer@manager_admission,
+#   slice_labels=opc-mail,opc-addressing,
+#   kind=ast,
+#   comment=Sole strictly read-only Manager-steer admission predicate (11-s11:103, S1 [ap:CGDE07], X-8 for oc_managers): evaluates (room, caller_id, target) over built Room + I-3 facts, permitting Manager self-sends with zero 'yourself' refusal, classifying manager_fork and attested units as non-Managers (keeping job:oc-tripwire 8000-char --asks cap), enforcing no_primary_holder / non_manager_rules / too_long / no_longer_current, and returning action='continue_closed_primary' rather than delivering to closed former primaries.,
+# ]
+def manager_admission(
+    room: Room,
+    caller_id: str,
+    target: str | Mapping[str, Any],
+    *,
+    kind: str = "asks",
+    text_len: int | None = None,
+    attested_actor: bool = False,
+) -> tuple[bool, str | None, str | None, str | None, str | None, bool]:
+    """Return (allowed, code, why, instead, action, reopen) — strictly read-only.
+
+    Reads ONLY the passed open `Room` (never writes, never starts a session, never scrapes
+    Workflowy). Implements Unit 4 §11 (`11-s11:103`, X-8), Conductor -052 CQ-M2-4 (`[ap:S64B06]`),
+    and LOCK amendment S1 (`[ap:CGDE07]` / Dan `[ap:JPPLWL]`): a Manager may send to itself with
+    zero `yourself` refusal. `attested_actor` is a strict bool passed from the caller's own
+    first-class attestation at the act (never inferred from `caller_id`'s prefix).
+    """
+    primary_ans = room.seat("role:primary")
+    if not primary_ans.get("ok"):
+        return (
+            False,
+            str(primary_ans.get("code") or "room_error"),
+            str(primary_ans.get("message") or "failed to read role:primary seat"),
+            None,
+            None,
+            False,
+        )
+    primary_data = primary_ans.get("data") or {}
+    primary_id = primary_data.get("holder") if primary_data.get("status") == "held" else None
+    if not isinstance(primary_id, str) or not primary_id:
+        return (
+            False,
+            "no_primary_holder",
+            "no session holds role:primary; launch a Manager primary first",
+            None,
+            None,
+            False,
+        )
+
+    is_attested = bool(attested_actor)
+    is_manager_caller = False
+    if not is_attested:
+        caller_ans = room.session(caller_id, live=False)
+        if not caller_ans.get("ok"):
+            code = "no_session_row" if caller_ans.get("code") == "not_found" else str(caller_ans.get("code") or "room_error")
+            return (
+                False,
+                code,
+                str(caller_ans.get("message") or f"caller session {caller_id!r} has no row"),
+                None,
+                None,
+                False,
+            )
+        caller_row = caller_ans["data"]
+        # Only current or former role:primary holders are Managers on built schema;
+        # role == "manager_fork" (seat is None) is explicitly a non-Manager.
+        is_manager_caller = caller_row.get("seat") == "role:primary"
+
+    is_tripwire = is_attested and caller_id == "job:oc-tripwire"
+
+    # Resolve target into either the role:primary seat sentinel or a Room.session row dict.
+    target_row: Mapping[str, Any] | None = None
+    if isinstance(target, Mapping):
+        target_row = target
+    elif target == "role:primary":
+        target_row = None
+    elif isinstance(target, str) and target.strip():
+        t_ans = room.session(target.strip(), live=False)
+        if not t_ans.get("ok"):
+            code = "no_session_row" if t_ans.get("code") == "not_found" else str(t_ans.get("code") or "room_error")
+            return (
+                False,
+                code,
+                str(t_ans.get("message") or f"target session {target!r} has no row"),
+                None,
+                None,
+                False,
+            )
+        target_row = t_ans["data"]
+    else:
+        return (False, "invalid_target", f"invalid Manager target {target!r}", None, None, False)
+
+    # Current primary holder or role:primary seat (S1: Manager self-send admitted with zero 'yourself' refusal).
+    if target_row is None or target_row.get("id") == primary_id:
+        if is_manager_caller:
+            return (True, None, None, None, "deliver", False)
+        if is_tripwire:
+            if kind != "asks":
+                return (
+                    False,
+                    "non_manager_rules",
+                    "job:oc-tripwire may send --asks only to the current primary",
+                    None,
+                    None,
+                    False,
+                )
+            if text_len is not None and text_len > TRIPWIRE_CAP:
+                return (
+                    False,
+                    "too_long",
+                    f"job:oc-tripwire steer exceeds {TRIPWIRE_CAP} chars ({text_len})",
+                    None,
+                    None,
+                    False,
+                )
+            return (True, None, None, None, "deliver", False)
+        if kind != "asks":
+            return (
+                False,
+                "non_manager_rules",
+                "non-Manager callers may send --asks only to a Manager",
+                None,
+                None,
+                False,
+            )
+        if text_len is not None and text_len > MANAGER_CAP:
+            return (
+                False,
+                "too_long",
+                f"non-Manager steer exceeds {MANAGER_CAP} chars ({text_len})",
+                None,
+                None,
+                False,
+            )
+        return (True, None, None, None, "deliver", False)
+
+    # Former role:primary holder.
+    if target_row.get("seat") == "role:primary":
+        if not is_manager_caller:
+            return (
+                False,
+                "no_longer_current",
+                f"{target_row.get('id')} is a former primary; current primary is {primary_id}",
+                "current",
+                None,
+                False,
+            )
+        status_line = f"status: current primary is {primary_id}"
+        if target_row.get("close_requested_at") is None:
+            return (True, None, status_line, None, "deliver", False)
+        return (True, None, status_line, None, "continue_closed_primary", False)
+
+    # Non-primary session row (e.g. an open manager_fork listed by oc.sh managers before D4-24 sub-session schema).
+    if is_tripwire:
+        return (
+            False,
+            "no_longer_current",
+            "job:oc-tripwire may address only the current role:primary holder or seat",
+            "current",
+            None,
+            False,
+        )
+    if target_row.get("close_requested_at") is not None:
+        if not is_manager_caller:
+            return (
+                False,
+                "target_closed",
+                f"session {target_row.get('id')} is closed",
+                "current",
+                None,
+                False,
+            )
+        return (
+            False,
+            "pending_d4_24",
+            f"closed session {target_row.get('id')} requires D4-24 continuation contract",
+            None,
+            None,
+            False,
+        )
+    if is_manager_caller:
+        return (True, None, None, None, "deliver", False)
+    if kind != "asks":
+        return (
+            False,
+            "non_manager_rules",
+            "non-Manager callers may send --asks only",
+            None,
+            None,
+            False,
+        )
+    if text_len is not None and text_len > MANAGER_CAP:
+        return (
+            False,
+            "too_long",
+            f"non-Manager steer exceeds {MANAGER_CAP} chars ({text_len})",
+            None,
+            None,
+            False,
+        )
+    return (True, None, None, None, "deliver", False)
 
 
 def _resolve_target(
@@ -683,7 +879,7 @@ def _run_impl(
                 _err(f"REFUSED: {exc}")
                 return EXIT_ATTENTION
 
-        # 6. Read message text and compose with zero shell-command reply strings.
+        # 6. Read message text and enforce read-only Manager-steer admission before capture or write.
         try:
             raw_text = text_override.strip() if text_override is not None else _read_text(args.file, "--file")
             if not raw_text:
@@ -692,6 +888,32 @@ def _run_impl(
         except (OSError, ValueError) as exc:
             _err(f"REFUSED: invalid_argument: {exc}")
             return EXIT_CLI_REFUSED
+
+        is_manager_target = to == "role:primary" or (
+            target_sess is not None and target_sess.get("seat") == "role:primary"
+        )
+        if is_manager_target:
+            admit_kind = "asks" if args.asks else ("rules" if args.rules else "writes")
+            allowed, code, why, instead, action, _reopen = manager_admission(
+                room,
+                caller_id,
+                target_sess if target_sess is not None else to,
+                kind=admit_kind,
+                text_len=len(raw_text),
+                attested_actor=attested_actor,
+            )
+            if not allowed:
+                instead_suffix = f" (instead: {instead})" if instead else ""
+                _err(f"REFUSED: {code}: {why}{instead_suffix}")
+                return EXIT_ATTENTION if code == "no_primary_holder" else EXIT_CLI_REFUSED
+            if action == "continue_closed_primary":
+                _err(
+                    "REFUSED: pending_d4_24: continuation of closed former primary requires "
+                    "D4-24 (e) compound continuation-and-send contract"
+                )
+                return EXIT_CLI_REFUSED
+            if why:
+                out(why)
 
         caller_sess: dict[str, Any] | None = None
         if not attested_actor:
@@ -805,7 +1027,7 @@ def _run_impl(
 #   id=oc_steer@run,
 #   slice_labels=opc-basic,opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Single 4a+U4-P9 oc.sh steer execution path: rejects pending flags visibly, resolves caller by I-3, pre-checks Room.message_by_key before capture, resolves target strictly by argument, files --record under --socket or one locked home per target kind (Room.program(P).notes_ap / target socket / caller socket) with zero fallthrough, commits one Mail.send row (delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
+#   comment=Single 4a+U4-P9+M2 oc.sh steer execution path: rejects cut and pending flags visibly, resolves caller by I-3, pre-checks Room.message_by_key before capture, resolves target strictly by argument, enforces read-only manager_admission for Manager targets (S1 self-send admitted; closed former primary refused pending_d4_24), files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
 # ]
 def run(
     args: argparse.Namespace,
