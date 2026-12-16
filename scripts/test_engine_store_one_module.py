@@ -485,7 +485,7 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
         assert rows["desk"] == (4, 4, 4)
         assert rows["prog.boom"] == (3, 3, 3)
         assert rows["relay"] == (2, 2, 2)
-        assert rows["warm"][0] == 1
+        assert rows["warm"][0] == 2
         assert rows["supervision"] == (1, 1, 1)
         assert rows["purge"] == (1, 1, 1)
         assert rows["dev_roots"] == (1, 1, 1)
@@ -527,7 +527,7 @@ def test_kept_schema_steps_name_no_baton_table():
     }
     kept_declared = {k for k, (_, status) in SCHEMA_CODE_VERSIONS.items() if status == "kept"}
     assert set(kept_on_branch) | {"warm"} == kept_declared
-    assert SCHEMA_CODE_VERSIONS["warm"] == (1, "kept")
+    assert SCHEMA_CODE_VERSIONS["warm"] == (2, "kept")
 
     baton_tables = (
         "prog_bookkeeping_meta",
