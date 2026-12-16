@@ -21,7 +21,7 @@ Start a fresh Engine Room Manager in WSL using these exact commands (no extra fl
 
 3. Read back the host health and the launched Manager's state directly (replace <EXEC_ID> with the returned execution_id):
    printf '{}' | bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_host.sh call health
-   printf '{"execution_id":"<EXEC_ID>"}' | bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/claude_host.sh call state
+   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh room session <EXEC_ID>
 
 Report the exact execution_id, seat_number, host_pid, and state readback.
 ```
