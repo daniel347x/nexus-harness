@@ -1273,32 +1273,40 @@ def test_finish_refuses_a_run_that_is_not_running(env, capsys):
     capsys.readouterr()
 
 
-def test_ingest_tolerates_only_an_unbuilt_a2(env, monkeypatch, capsys):
+@pytest.mark.parametrize("returncode", [
+    pytest.param("INGEST_SUCCESS", id="success"),
+    pytest.param("INGEST_UNBUILT_ONLY", id="unbuilt-only"),
+    pytest.param("INGEST_LOCK_HELD", id="lock-held"),
+    pytest.param("INGEST_FAILED", id="failed"),
+    pytest.param(7, id="unknown-nonzero"),
+    pytest.param(-15, id="signal"),
+])
+def test_ingest_uses_only_the_declared_exit_codes(env, monkeypatch, capsys, returncode):
+    import oc_mem
+
+    code = getattr(oc_mem, returncode) if isinstance(returncode, str) else returncode
     monkeypatch.setattr(claims, "_ingest", REAL_INGEST)
     calls = []
 
     def run(command, **kwargs):
         calls.append((command, kwargs))
-        return Namespace(returncode=1, stdout='ingest L1: {"documents": 10}\n'
-                         'ingest L2: not built yet (piece A2)\ningest finished in 1 s\n', stderr="")
+        return Namespace(returncode=code, stdout="", stderr="")
 
     monkeypatch.setattr(claims.subprocess, "run", run)
-    claims._ingest("1,2")
+    if code in (oc_mem.INGEST_SUCCESS, oc_mem.INGEST_UNBUILT_ONLY):
+        claims._ingest("1,2")
+    else:
+        with pytest.raises(RuntimeError) as caught:
+            claims._ingest("1,2")
+        assert str(caught.value) == f"Memory ingest exited {code}: "
     assert calls[0][0] == ["bash", str(claims.REPO / "scripts/oc.sh"), "mem", "ingest",
                            "--levels", "1,2", "--no-embed"]
     assert calls[0][1] == {"capture_output": True, "text": True}
-    assert "ingest L1" in capsys.readouterr().err
-    for stdout in ("ingest L2: not built yet (piece A2)\ningest failed: broken reader",
-                   'ingest L2: {"exit_code": 1}\ningest L2: not built yet (piece A2)'):
-        monkeypatch.setattr(claims.subprocess, "run", lambda *a, _out=stdout, **kw: Namespace(
-            returncode=1, stdout=_out, stderr=""))
-        with pytest.raises(RuntimeError, match="Memory ingest exited 1"):
-            claims._ingest("1,2")
-        capsys.readouterr()
+    assert capsys.readouterr().err == ""
 
 
 def test_held_ingest_lock_refuses_loudly_and_preserves_anchor(env, monkeypatch, capsys):
-    """WO-14: held ingest.lock makes oc_mem.cmd_ingest return 1, claims._ingest raise RuntimeError,
+    """WO-14: held ingest.lock returns INGEST_LOCK_HELD, making claims._ingest raise RuntimeError,
     and _start_run stop before building digests, writing mem_claim_run_days, or moving newest_finished().
     """
     import contextlib
@@ -1342,10 +1350,11 @@ def test_held_ingest_lock_refuses_loudly_and_preserves_anchor(env, monkeypatch, 
         fcntl.flock(held_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         # (a) Direct claims._ingest("1,2") raises RuntimeError loudly on held ingest.lock.
-        with pytest.raises(RuntimeError, match=r"Memory ingest exited 1:.*another run is already going; skipped"):
+        with pytest.raises(RuntimeError, match=rf"Memory ingest exited {oc_mem.INGEST_LOCK_HELD}:"):
             claims._ingest("1,2")
         log_rows = [json.loads(line) for line in (state_dir / "ingest.log").read_text(encoding="utf-8").splitlines()]
-        assert log_rows[-1]["skipped"] is True and log_rows[-1]["exit_code"] == 1
+        assert log_rows[-1]["skipped"] is True
+        assert log_rows[-1]["exit_code"] == oc_mem.INGEST_LOCK_HELD
 
         # (b) _start_run stops with non-zero return, builds zero digests, records zero run days,
         #     launches zero seats, and leaves claims.newest_finished() unchanged.
@@ -1363,7 +1372,7 @@ def test_held_ingest_lock_refuses_loudly_and_preserves_anchor(env, monkeypatch, 
         assert len(failed_runs) == 1
         failed = failed_runs[0]
         assert failed["state"] == "failed" and failed["session"] is None
-        assert "another run is already going; skipped" in (failed["error"] or "")
+        assert (failed["error"] or "").startswith(f"Memory ingest exited {oc_mem.INGEST_LOCK_HELD}:")
         assert claims_store.get_run(failed["run"])["days"] == []
         day_count = claims_store.db.execute(
             "SELECT count(*) FROM mem_claim_run_days WHERE run_id=?",
@@ -1373,19 +1382,6 @@ def test_held_ingest_lock_refuses_loudly_and_preserves_anchor(env, monkeypatch, 
     failed_folder = state_dir / "claims/runs" / failed["run"]
     assert list(failed_folder.glob("digest-*.md")) == []
     assert not (failed_folder / "inventory.md").exists()
-
-    # Even if stdout also contains A2 missing text, a lock skip never sets missing_only=True.
-    monkeypatch.setattr(
-        claims.subprocess,
-        "run",
-        lambda *a, **kw: Namespace(
-            returncode=1,
-            stdout="ingest L2: not built yet (piece A2)\ningest: another run is already going; skipped\n",
-            stderr="",
-        ),
-    )
-    with pytest.raises(RuntimeError, match="another run is already going; skipped"):
-        claims._ingest("1,2")
 
 
 def test_close_and_notice_hooks_receive_the_documented_arguments():
