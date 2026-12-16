@@ -52,11 +52,13 @@ def _open_store() -> tuple[Store, Room]:
     schema.ensure(store)
     from engine.alloc.store import Allocator
     from engine.login import schema as login_schema
+    from engine.operations import schema as operations_schema
     from engine.purge import schema as purge_schema
     from engine.supervision import schema as supervision_schema
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
     login_schema.ensure(store)
+    operations_schema.ensure(store)
     Allocator(store)
     return store, Room.over(store)
 
@@ -693,7 +695,7 @@ def test_c3_programs_seal_locked_seal_answer_and_idempotent_repeat():
 
     store, _room = _open_store()
     try:
-        with store.write("state") as tx:
+        with store.write(state_pkg.seal_write_modules()) as tx:
             tx.execute(
                 """INSERT INTO sessions (
                     id, engine, role, model, generation, boot_id, binding_sha256, run_dir, cwd, effort,
@@ -792,7 +794,8 @@ def test_c3_sessions_stop_locked_shape_done_notice_paused_lifecycle_and_x5_order
     cfg.write_text(
         'message_key_families = []\n\n'
         f'[[extension_fillers]]\npiece = "F5"\nfactory = "{mod_name}:make_hooks"\ninterfaces = ["X5", "X6", "X7"]\n\n'
-        '[[extension_fillers]]\npiece = "F4"\nfactory = "engine.app.fillers:build_f4_fillers"\ninterfaces = ["X14"]\nstore_modules = []\n',
+        '[[extension_fillers]]\npiece = "F4"\nfactory = "engine.app.fillers:build_f4_fillers"\ninterfaces = ["X14"]\nstore_modules = []\n\n'
+        '[[extension_fillers]]\npiece = "F8"\nfactory = "engine.operations.fillers:build_f8_fillers"\ninterfaces = ["X1", "X5", "X7", "X21"]\nstore_modules = ["operations"]\n',
         encoding="utf-8",
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)

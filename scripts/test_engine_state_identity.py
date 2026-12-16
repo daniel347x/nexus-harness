@@ -77,56 +77,67 @@ def test_job_and_app_attested_by_system_unit_cgroup(tmp_path):
         "job", "oc-boom",
     )
 
-    # 2. Production config lists the 9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch
+    # 2. Production config lists all 31 landed non-session actors (30 jobs + app:oc-manager-app):
+    #    9 B4 jobs + F4's optimizer + Unit 4 4b+4c's engine-alert & infra-watch
     #    + Unit 7 7i-a's 4 F2 jobs + Unit 4 4c-f5's phone-links + Unit 3 3l's login-watch
     #    + Unit 3 3k's session-recover + Unit 2 F4's mem-ingest & mem-claims notice act
     #    + Unit 2 owed-2's usage-db-sample & usage-db-backup + Unit 3 H3's oc-payload-proxy
     #    + Unit 7 chunk 2's oc-archive-daily archive_target act
     #    + Unit 8 O1's oc-standing-recover & oc-check-in
     #    + Unit 4 M3's oc-seat-cutoff, oc-access-heal, oc-workflowy-tab & oc-windows-watch
-    #    (29 landed actors; oc-tripwire carries interrupt_all; app stays excluded per CQ-1=(a)).
+    #    + C0's app:oc-manager-app (15 acts per locked 06-s6:126)
+    #    + Unit 3 H4's job:oc-opencode-restart.
     raw_prod = tomllib.load(DEFAULT_OWNERSHIP_CONFIG.open("rb"))
-    expected_jobs = {
-        "oc-boom": ["own_failure", "notice"],
-        "oc-allocator-loop": ["own_failure"],
-        "oc-memory-cap-watch": ["own_failure", "notice"],
-        "oc-tripwire": ["own_failure", "notice", "interrupt_all"],
-        "usage-db-build": ["own_failure", "notice"],
-        "oc-upgrade-watch": ["own_failure", "notice"],
-        "oc-base-warm": ["own_failure", "warm_prompt"],
-        "oc-engine-daily": ["own_failure", "scheduled_start", "close"],
-        "oc-mem-claims": ["own_failure", "notice", "scheduled_start", "close"],
-        "oc-optimizer": ["own_failure", "notice", "scheduled_start", "close"],
-        "oc-engine-alert": ["own_failure", "notice"],
-        "oc-infra-watch": ["own_failure", "notice"],
-        "oc-history-sweep": ["own_failure", "notice", "purge_sweep"],
-        "oc-history-capture": ["own_failure", "history_capture"],
-        "oc-engine-retention": ["own_failure", "drop_body"],
-        "oc-archive-daily": ["own_failure", "notice", "dev_artifacts_clean", "archive_target"],
-        "oc-phone-links": ["own_failure"],
-        "oc-login-watch": ["own_failure", "notice", "login_resume", "use_account"],
-        "oc-session-recover": ["own_failure", "notice", "session_recover"],
-        "oc-mem-ingest": ["own_failure"],
-        "usage-db-sample": ["own_failure"],
-        "usage-db-backup": ["own_failure"],
-        "oc-payload-proxy": [],
-        "oc-standing-recover": ["own_failure", "notice", "standing_recover", "close"],
-        "oc-check-in": ["own_failure", "notice"],
-        "oc-seat-cutoff": ["own_failure", "notice", "seat_cutoff_close"],
-        "oc-access-heal": ["own_failure", "notice", "access_heal"],
-        "oc-workflowy-tab": ["own_failure", "notice", "workflowy_tab"],
-        "oc-windows-watch": ["own_failure", "notice"],
+    expected_actors = {
+        "oc-boom": ("job", ["own_failure", "notice"]),
+        "oc-allocator-loop": ("job", ["own_failure"]),
+        "oc-memory-cap-watch": ("job", ["own_failure", "notice"]),
+        "oc-tripwire": ("job", ["own_failure", "notice", "interrupt_all"]),
+        "usage-db-build": ("job", ["own_failure", "notice"]),
+        "oc-upgrade-watch": ("job", ["own_failure", "notice"]),
+        "oc-base-warm": ("job", ["own_failure", "warm_prompt"]),
+        "oc-engine-daily": ("job", ["own_failure", "scheduled_start", "close"]),
+        "oc-mem-claims": ("job", ["own_failure", "notice", "scheduled_start", "close"]),
+        "oc-optimizer": ("job", ["own_failure", "notice", "scheduled_start", "close"]),
+        "oc-engine-alert": ("job", ["own_failure", "notice"]),
+        "oc-infra-watch": ("job", ["own_failure", "notice"]),
+        "oc-history-sweep": ("job", ["own_failure", "notice", "purge_sweep"]),
+        "oc-history-capture": ("job", ["own_failure", "history_capture"]),
+        "oc-engine-retention": ("job", ["own_failure", "drop_body"]),
+        "oc-archive-daily": ("job", ["own_failure", "notice", "dev_artifacts_clean", "archive_target"]),
+        "oc-phone-links": ("job", ["own_failure"]),
+        "oc-login-watch": ("job", ["own_failure", "notice", "login_resume", "use_account"]),
+        "oc-session-recover": ("job", ["own_failure", "notice", "session_recover"]),
+        "oc-mem-ingest": ("job", ["own_failure"]),
+        "usage-db-sample": ("job", ["own_failure"]),
+        "usage-db-backup": ("job", ["own_failure"]),
+        "oc-payload-proxy": ("job", []),
+        "oc-standing-recover": ("job", ["own_failure", "notice", "standing_recover", "close"]),
+        "oc-check-in": ("job", ["own_failure", "notice"]),
+        "oc-seat-cutoff": ("job", ["own_failure", "notice", "seat_cutoff_close"]),
+        "oc-access-heal": ("job", ["own_failure", "notice", "access_heal"]),
+        "oc-workflowy-tab": ("job", ["own_failure", "notice", "workflowy_tab"]),
+        "oc-windows-watch": ("job", ["own_failure", "notice"]),
+        "oc-manager-app": (
+            "app",
+            [
+                "own_failure", "mail", "close", "seal", "reopen", "pause", "pairing",
+                "new_manager", "interrupt", "account_default", "account_switch",
+                "login_renewal", "chatgpt_switch", "effort", "resume",
+            ],
+        ),
+        "oc-opencode-restart": ("job", ["own_failure", "notice", "opencode_restart"]),
     }
     actors = load_non_session_actors()
-    assert len(raw_prod["non_session_actors"]) == 29
-    assert set(actors.keys()) == {f"{u}.service" for u in expected_jobs}
-    for bare, acts in expected_jobs.items():
+    assert len(raw_prod["non_session_actors"]) == 31
+    assert set(actors.keys()) == {f"{u}.service" for u in expected_actors}
+    for bare, (kind, acts) in expected_actors.items():
         cg = _make_cgroup(tmp_path, f"0::/system.slice/{bare}.service\n", name=f"cg_{bare}")
-        assert attested_unit(cg, ns_link=ns_link, environ={}) == ("job", bare)
+        assert attested_unit(cg, ns_link=ns_link, environ={}) == (kind, bare)
         assert actors[f"{bare}.service"]["acts"] == acts
 
-    # app:oc-manager-app and veto-excluded/unlisted units refuse not_attested on production TOML.
-    for unlisted in ("oc-manager-app", "opencode", "claude-host", "oc-engine-check", "oc-desk-sweep"):
+    # Veto-excluded/unlisted units refuse not_attested on production TOML.
+    for unlisted in ("opencode", "claude-host", "oc-engine-check", "oc-desk-sweep"):
         cg = _make_cgroup(tmp_path, f"0::/system.slice/{unlisted}.service\n", name=f"cg_unlisted_{unlisted}")
         with pytest.raises(IdentityRefused) as exc_info:
             attested_unit(cg, ns_link=ns_link, environ={})

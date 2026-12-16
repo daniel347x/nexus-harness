@@ -24,12 +24,18 @@ BOARD = "[ap:BRD001]"
 def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
+    from engine.alloc.store import Allocator
+    from engine.dev_roots import schema as dev_roots_schema
     from engine.login import schema as login_schema
+    from engine.operations import schema as operations_schema
     from engine.purge import schema as purge_schema
     from engine.supervision import schema as supervision_schema
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
     login_schema.ensure(store)
+    operations_schema.ensure(store)
+    dev_roots_schema.ensure(store)
+    Allocator(store)
     return store
 
 
@@ -432,7 +438,9 @@ def test_reopen_brings_nothing_back(tmp_path: Path) -> None:
             )
         msg_id = msg_row["id"]
 
-        with store.write("state") as tx:
+        from engine.state import seal_write_modules
+
+        with store.write(seal_write_modules()) as tx:
             programs.seal(tx, id=PROG, caller="ses_mgr", env=env_mgr)
 
         with store.write("state") as tx:
