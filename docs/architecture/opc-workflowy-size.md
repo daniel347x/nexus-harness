@@ -16,8 +16,8 @@ flowchart TD
     U7Title["Display-only block size labels<br/>Unit 7: oc_archive_inventory.title<br/>Unit 8: manager_session_ids.extract_from_dock_name<br/>(NEVER used for archival or cleanup membership)"]
     RoomP["Unit 2 Room (I-4) & Unit 8 read-only<br/>Room.programs · Room.program_kind<br/>oc_relay.retained_artifacts (read-only)"]
     Store[("~/.local/state/opencode-companion/workflowy-size/<br/>status.json (50 MB budget & diff)<br/>reports/ · nights/ (30-night retention)")]
-    Mail["Mail.send (Design §5.1 act 2, I-5)<br/>sender: job:oc-wfsize · key: wfsize:<day><br/>recipient: role:inbox (zero notices/.notices.lock sidecars)"]
-    Consumers["Read-only consumers<br/>Unit 8: oc.sh managers (oc_wfsize.status(), overdue > 36 h)<br/>Unit 9: oc_census (Workflowy budget & large-program feed)"]
+    Mail["Mail.send (Design §5.1 act 2, I-5)<br/>sender: job:oc-wfsize · key: wfsize:&lt;kind&gt;:&lt;day&gt;<br/>recipient: role:inbox (zero notices/.notices.lock sidecars)"]
+    Consumers["Read-only consumers<br/>Unit 8: oc.sh managers (oc_wfsize.status(), overdue &gt; 36 h)<br/>Unit 9: oc_census.py via config/census.json (workflowy / finished / manager-sessions / held reading status.json + referenced report)"]
 
     Timer --> WfSize
     WfSize --> U7Cache
@@ -35,5 +35,5 @@ flowchart TD
 | Scheduled unit | Unit 9 (`oc-wfsize.{service,timer}`) | `pause`-class system unit under Dan `[ap:ERSQ0A]` literal deadline; attested `job:oc-wfsize` (I-13 acts 1 & 2). |
 | Cache reader | Unit 7 (`oc_archive.measure_cache`) | Reads local cache snapshot strictly by manifest/snapshot v1 epoch; resolves programs solely from `Room.programs(include_sealed=True, live=False)` + `leading_ap`. |
 | Block-label helpers | Unit 7 (`oc_archive_inventory.title`) + Unit 8 (`manager_session_ids.extract_from_dock_name`) | Strictly display-only formatting of Manager-Session block sizes; never determines archival or carry-forward scope. |
-| Notice delivery | Unit 4 `Mail.send` (act 2) | Sends keyed `wfsize:<day>` notice to `role:inbox` on budget breach or failure; retired sidecar notice files deleted with `oc_archive_alerts.py`. |
-| Status consumers | Unit 8 (`oc_managers.py`), Unit 9 (`oc_census.py`) | Read `workflowy-size/status.json` directly for the budget line and large-program summary. |
+| Notice delivery | Unit 4 `Mail.send` (act 2) | Sends keyed `wfsize:<kind>:<day>` notice to `role:inbox` on budget breach or failure; retired sidecar notice files deleted with `oc_archive_alerts.py`. |
+| Status consumers | Unit 8 (`oc_managers.py`), Unit 9 (`oc_census.py` via `config/census.json`) | `oc_managers.py` reads `status.json` via `oc_wfsize.status()`; `oc_census.py` reads `workflowy-size/status.json` (and its referenced nightly report) via `config/census.json` lines `workflowy`, `workflowy:finished`, `workflowy:manager-sessions`, and `workflowy:held`. |

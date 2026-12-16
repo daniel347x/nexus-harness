@@ -60,13 +60,10 @@ original response to the SDK. JSON and SSE bytes are preserved, but this buffers
 reply is known; SSE progress does not reach the SDK ahead of that reply. No new size limit, timeout or deadline
 is introduced. The existing MCP idle-timeout fix and all configured hour budgets remain unchanged.
 
-**Core gaps remain:** OpenCode does not self-heal a failed first connection. The seat-side `wait_quick_mcp` handles
-that narrow case: it POSTs the same folder's connect route, waits the existing five-second settle inside `max_s`,
-re-observes connected status, then lets the original prompt go once. This is not a plugin/core repair or a fresh
-folder/session/host restart. Reconnect can close in-flight sibling transports; failed/recovering servers lose their
-last tool catalog. The plugin does not restart OpenCode, manufacture a catalog or change core. An unresolved call
-whose tools disappeared needs core reconnection before its model can re-issue it. Invocation/adoption memory lives
-for the OpenCode process, not across an OpenCode restart.
+**Core gaps remain:** OpenCode does not self-heal a failed first connection, and reconnect can close in-flight
+sibling transports; failed/recovering servers lose their last tool catalog. The plugin does not restart OpenCode,
+manufacture a catalog or change core. An unresolved call whose tools disappeared needs core reconnection before
+its model can re-issue it. Invocation/adoption memory lives for the OpenCode process, not across an OpenCode restart.
 
 `WORKFLOWY_MCP_HTTP_STATELESS=1` remains off. It removes the stale-session 404, not lost replies, failed catalogs
 or job loss, and is not needed by the identity protocol. Synthetic sessionless cases are covered, not a real

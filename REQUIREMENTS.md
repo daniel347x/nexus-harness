@@ -83,9 +83,8 @@ inputs, not packages. The [install guide](docs/install.md) puts them in order.
 | ElevenLabs API access | Manager App dictation and Read Aloud; local chat does not depend on it | Try a short dictation and Read Aloud in the App after adding the keys |
 | Git for Windows and Windows Python for optional local commit hooks | Optional repo-specific pre-commit hooks, not the Engine Room delete guard | `python --version` in Windows |
 
-Development and diagnostics are not runtime prerequisites. The existing
-`oc.sh allocator setup` (if using the local solver) and
+Development and diagnostics are not runtime prerequisites.
 [`scripts/run_tests.sh --setup`](scripts/run_tests.sh) (for companion tests)
-use Ubuntu's `python3-venv`; check `python3 -m venv --help`. They manage their
+uses Ubuntu's `python3-venv`; check `python3 -m venv --help`. It manages its
 own dependencies, not a replacement for `.venv-wsl`. The App's
 [browser checks](transcription-pane/README.md#checks) have their own driver.

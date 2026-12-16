@@ -371,7 +371,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="oc.sh ring",
         description=(
             "Arm a covered:<M> ring or at:<time> timer through Mail.send, "
-            "or run 'oc.sh ring checkin [--until T]' / 'oc.sh checkin [--until T]' to renew your deadline."
+            "or run 'oc.sh checkin [--until T]' to renew your deadline."
         ),
     )
     target = parser.add_mutually_exclusive_group(required=True)

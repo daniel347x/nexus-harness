@@ -1,20 +1,27 @@
 # Raw Responses function-argument evidence
 
-The payload proxy normally retains no provider text. For a specific investigation,
-`proxy/features.json` can opt into an argument-event recorder:
+The payload proxy normally retains no provider text: `proxy/oc_payload_proxy.py`
+hardcodes `FEATURES["raw_arguments"] = False` in `_load_tracked_config()` (and
+`_feature_defaults()`) and passes `FEATURES.get("raw_arguments")` to
+`ObservationStore` -> `RawArgumentRecorder`; no external feature-override file is
+read at startup. For a specific investigation or isolated test run, opt in by
+setting `FEATURES["raw_arguments"]` in `proxy/oc_payload_proxy.py` (or passing
+`raw_arguments=` directly to `ObservationStore` / `RawArgumentRecorder`) to a
+config dict:
 
-```json
-{"raw_arguments":{"enabled":true,"sessions":["ses_example"],"max_bytes":16777216,"directory":"/absolute/evidence/path"}}
+```python
+{
+    "enabled": True,
+    "sessions": ["ses_example"],
+    "max_bytes": 16777216,
+    "directory": "/absolute/evidence/path",
+}
 ```
 
-Merge that key into any existing feature settings. `sessions: ["*"]` selects all
-GPT sessions on the proxy's OpenAI Responses route. Omitted/false `raw_arguments`
-is off; an empty session list selects nothing. Restart with
-`bash proxy/oc_payload_proxy.sh restart` to enable or disable it. The staged U2
-lifecycle hands the same kernel listener to its successor and drains admitted
-responses/backoffs without a deadline. Until Manager installation, the live legacy
-restart can still cut in-flight responses; its one installing transition is
-explicitly `legacy stop/start`. Neither path restarts OpenCode. See
+`sessions: ["*"]` selects all GPT sessions on the proxy's OpenAI Responses route.
+`False` / omitted `"enabled"` is off; an empty session list selects nothing.
+Restart `oc-payload-proxy.service` with `bash proxy/oc_payload_proxy.sh restart`
+to enable or disable a code-level toggle; neither path restarts OpenCode. See
 [server-lifecycle.md](server-lifecycle.md).
 
 The existing relay remains the sole response reader and forwards unchanged bytes.
@@ -58,10 +65,18 @@ insertion is part of this diagnostic.
 ## Finite production-request witnesses
 
 When a reconstruction fails to reproduce a production response, an additional
-explicit option retains original request entity bytes for an unexecuted replay:
+`"requests"` sub-dict inside `FEATURES["raw_arguments"]` (passed to
+`RawArgumentRecorder`) retains original request entity bytes for an unexecuted
+replay:
 
-```json
-{"raw_arguments":{"enabled":true,"sessions":["*"],"max_bytes":33554432,"directory":"/absolute/evidence/path","requests":{"sessions":["*"],"agents":["conductor"],"max_records":4}}}
+```python
+{
+    "enabled": True,
+    "sessions": ["*"],
+    "max_bytes": 33554432,
+    "directory": "/absolute/evidence/path",
+    "requests": {"sessions": ["*"], "agents": ["conductor"], "max_records": 4},
+}
 ```
 
 This uses the existing original-body hand-off to the same worker, never a new

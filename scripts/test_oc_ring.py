@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
+import subprocess
+import sys
 from typing import Any
 
 import pytest
@@ -745,3 +749,67 @@ def test_ring_explicit_key_namespaced_by_waiter_and_refuses_envelope_mismatch(
         assert err_deliv.value.code == "key_envelope_mismatch"
     finally:
         store.close()
+
+
+def test_oc_sh_checkin_dispatch_no_ring_checkin_alias_and_prompt_profiles(tmp_path: Path) -> None:
+    """WO-9: every agents/** check-in invocation resolves via oc.sh checkin (exit 0), oc.sh ring checkin exits 2, and prompt_composer stays clean."""
+    import prompt_composer
+    from test_published_source_fixture import stage_bound_worktree_view
+
+    repo_root = Path(__file__).resolve().parent.parent
+    agents_dir = repo_root / "agents"
+    checkin_re = re.compile(r"oc\.sh\s+([A-Za-z0-9_.\s-]*?\bcheckin)\b")
+    extracted: list[tuple[str, list[str]]] = []
+    for path in sorted(agents_dir.rglob("*.md")):
+        text = path.read_text(encoding="utf-8")
+        for match in checkin_re.finditer(text):
+            tokens = match.group(1).split()
+            extracted.append((str(path.relative_to(repo_root)), tokens))
+
+    assert len({rel for rel, _ in extracted}) == 16
+    unique_invocations = sorted({tuple(tokens) for _, tokens in extracted})
+    assert unique_invocations == [("checkin",)]
+
+    bound = stage_bound_worktree_view(tmp_path / "bound", checkout=repo_root)
+    oc_sh = bound / "scripts/oc.sh"
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    env = {**os.environ, "HOME": str(home_dir), "OC_PY": sys.executable}
+
+    for tokens in unique_invocations:
+        proc = subprocess.run(
+            ["bash", str(oc_sh), *tokens, "--help"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{tokens}: {proc.stderr}"
+        assert "usage: oc.sh checkin" in proc.stdout
+
+    # No second `oc.sh ring checkin` alias beside `oc.sh checkin`.
+    refused = subprocess.run(
+        ["bash", str(oc_sh), "ring", "checkin", "--help"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert refused.returncode == 2
+    assert "oc.sh checkin" in refused.stderr
+
+    # `oc.sh ring --help` names only `oc.sh checkin`, never `oc.sh ring checkin`.
+    ring_help = subprocess.run(
+        ["bash", str(oc_sh), "ring", "--help"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert ring_help.returncode == 0, ring_help.stderr
+    normalized_ring_help = " ".join(ring_help.stdout.split())
+    assert "oc.sh checkin" in normalized_ring_help
+    assert "ring checkin" not in normalized_ring_help
+
+    # Prompt composer profiles remain green.
+    assert prompt_composer.check_all_profiles() == []

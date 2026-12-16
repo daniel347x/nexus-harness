@@ -88,15 +88,23 @@ if [ $# -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
   echo "usage: bash $_OC_HERE/oc.sh ‹name› [args…]   (e.g. view, sessions, steer, launch, standing, preflight, seal, peek, search, session, shelves, seat)"
   echo "scripts:"; for f in "$_OC_HERE"/oc_*.py; do n="$(basename "$f" .py)"; echo "  ${n#oc_}"; done
   echo "  (freeze also answers as: unfreeze, frozen, pin, unpin, release)"
+  echo "  (ring also answers as: checkin)"
   echo "free text: use --X-file PATH, or --X-file - with a quoted heredoc; short uncomplicated argv values remain valid"
   echo "exceptions: self-fork title and note stay short, one line and single-quoted; caller proofs are unchanged"
   exit 2
 fi
 
 _OC_NAME="${1%.py}"; _OC_NAME="${_OC_NAME#oc_}"; shift
+# Locked O22 check-in has one name: oc.sh checkin (no second oc.sh ring checkin alias).
+if [ "$_OC_NAME" = "ring" ] && [ "${1:-}" = "checkin" ]; then
+  echo "oc.sh: use 'oc.sh checkin' (not 'oc.sh ring checkin')" >&2
+  exit 2
+fi
 # The frozen state's commands share one script (MasterSpec [ap:NMAS6N] §7.1, §8.1): oc_freeze.py ‹command› …
+# O22 check-in shares oc_ring.py (07-s7:40, 11-s11:59): oc_ring.py checkin …
 case "$_OC_NAME" in
   freeze|unfreeze|frozen|pin|unpin|release) set -- "$_OC_NAME" "$@"; _OC_NAME=freeze ;;
+  checkin) set -- checkin "$@"; _OC_NAME=ring ;;
 esac
 # Contract C v2: --receipt-file PATH is a launcher-level transport flag, never a producer argument.
 # Extract it here (after the shared prelude, so a source_entry.sh re-exec still sees it), pair

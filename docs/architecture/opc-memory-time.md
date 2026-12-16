@@ -17,12 +17,12 @@ flowchart LR
     end
 
     subgraph STORE["Memory Index & Claims Stores · scripts/memory/**"]
-        ING["oc_mem.py ingest (per-level)<br/>stores recorded event_at verbatim;<br/>missing date stays NULL (never coerced to mtime or 1970-01)"]
-        IDX[("index.sqlite3 + claims.sqlite3<br/>event_at column per document / claim")]
+        ING["oc_mem.py ingest (per-level)<br/>writes docs.event_ts INTEGER NOT NULL;<br/>undated sources mark meta_json.date_unknown = true (never mtime)"]
+        IDX[("index.sqlite3 (docs.event_ts INTEGER NOT NULL)<br/>+ claims.sqlite3 (mem_claims.said_at TEXT NOT NULL)")]
     end
 
     subgraph READ["Current Read Path (Zero require_live / CutoverNotLive)"]
-        Q["oc.sh mem search --event-since <ISO-date><br/>filters strictly on recorded event_at >= cutoff<br/>(unrecorded event_at rows never fabricated into range)"]
+        Q["oc.sh mem search --event-since <ISO-date><br/>filters dated rows on event_ts >= cutoff;<br/>rows with meta.date_unknown = true are exempt from the cutoff"]
     end
 
     S_ARCH --> ING
@@ -33,6 +33,6 @@ flowchart LR
 
 ## 2. Invariants and retired fallbacks
 
-- **No fabricated timestamps:** absent source timestamps stay `NULL` rather than falling back to file `st_mtime`, `now`, or epoch `0`.
+- **No fabricated timestamps (`event_ts` + `date_unknown`):** `index.sqlite3` stores `docs.event_ts INTEGER NOT NULL` (`scripts/memory/store.py`) and `claims.sqlite3` stores `mem_claims.said_at TEXT NOT NULL` (`scripts/memory/claims_store.py`). Undated sources (such as undated app notes) mark `meta_json.date_unknown = true` rather than falling back to file `st_mtime` or `now`; `scripts/memory/search.py` exempts `date_unknown` rows from the `--event-since` cutoff (`passes()`), while `labels.py` and `quote.py` keep them undated instead of displaying a fabricated date.
 - **Zero cutover or record-kind gates (`[ap:ERM79I]`):** `require_live`, `CutoverNotLive`, `labels.kind_of_title`, and `_stored_kind` are deleted whole.
 - **Bounded retention (`oc.sh mem prune`):** prunes strictly on recorded timestamps (zero file-time prune fallback; `timed_out` claim runs are prunable once ended).

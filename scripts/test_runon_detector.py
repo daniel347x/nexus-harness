@@ -1,5 +1,8 @@
 """Targeted pure tests; no provider, OpenCode service, daemon or Workflowy writes."""
 import json
+from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -394,3 +397,38 @@ def test_bridge_emits_the_glue_class_beside_each_result(capsys, monkeypatch, tmp
     results = json.loads(capsys.readouterr().out)["results"]
     assert [result["triggered"] for result in results] == [True, True, False]
     assert [result["glue"] for result in results] == [False, True, False]
+
+
+def test_tracked_runon_vocabulary_bridge_detects_glue_and_passes_clean_prose():
+    """WO-16: tracked config/runon-vocabulary.json loads and classifies glue vs clean prose via --bridge."""
+    repo_root = Path(__file__).resolve().parent.parent
+    vocab_path = repo_root / "config/runon-vocabulary.json"
+    assert vocab_path.is_file()
+    snapshot = json.loads(vocab_path.read_text(encoding="utf-8"))
+    assert isinstance(snapshot, dict)
+    assert isinstance(snapshot.get("known_tokens"), list) and len(snapshot["known_tokens"]) > 1000
+
+    glued = (
+        "theunitlanded beforefinalcommit afterreview passedcleanly " * 5
+    ).strip()
+    clean = "This is normal readable prose with ordinary spaces between every word."
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(repo_root / "scripts/runon_detector.py"),
+            "--bridge",
+            "--vocabulary",
+            str(vocab_path),
+        ],
+        input=json.dumps({"texts": [glued, clean]}) + "\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    results = json.loads(proc.stdout)["results"]
+    assert len(results) == 2
+    assert results[0]["triggered"] is True
+    assert results[0]["glue"] is True
+    assert results[1]["triggered"] is False
+    assert results[1]["glue"] is False
