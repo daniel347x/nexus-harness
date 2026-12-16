@@ -62,7 +62,7 @@
 
     // ---- Discovery: the complete actual m.html, and its production styles/scripts in document order.
     const staticBase = new URL('../static/', location.href);
-    const sharedBase = new URL('../../chrome-extension/codenomad-session-watcher/', staticBase);
+    const sharedBase = new URL('../static/', staticBase);
     const cache = new Map();
     const asset = async name => {
       const clean = String(name).replace(/^\//, '');

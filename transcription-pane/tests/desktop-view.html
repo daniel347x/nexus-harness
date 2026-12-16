@@ -39,7 +39,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const contextService = await read('context-service.js');
     const [html, conversationReader, app, defaults, refineCore, refineSettings, refineView, inspector, reading, historyHTML, model, viewer, historyCSS, linksJS, glimpseHTML, glimpseJS, accountsJS]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'tool-inspector.js', 'tool-reading.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css', 'handle-links.js', 'glimpse.html', 'glimpse.js', 'account-switch.js'].map(read));
     const historyJS=model+'\n'+viewer;
-    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const sharedBase=new URL('../static/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32);
     // ---- the inventory: a Manager with a 140-row conversation, and a freestanding quick worker with a socket

@@ -93,12 +93,11 @@
     }
   }
   const deskStyled = new WeakSet();
-  let deskHistory = null;
   // @beacon[
   //   id=opc-conversation@deskMessageEntries,
   //   slice_labels=opc-conversation,opc-pane,
   //   kind=ast,
-  //   comment=Reads one compact identity per Desk stamp using the record parser's numeric id suffix grammar; a numeric Attention header adds its integer without changing older entry shapes. Recognizes older Desk-only notices but not Inbox messages or incidental ids; old labels still come from the existing history read. Stored text and model input stay exact.,
+  //   comment=Reads one compact identity per Desk stamp using the record parser's numeric id suffix grammar; a numeric Attention header adds its integer without changing older entry shapes. Recognizes older Desk-only notices but not Inbox messages or incidental ids; the full labels are read fresh per render. Stored text and model input stay exact.,
   // ]
   function deskMessageEntries(source) {
     if (typeof source !== 'string') return [];
@@ -132,20 +131,26 @@
     }
     return entries;
   }
+  // The Desk's own rulings list, read fresh for this render: no page-wide copy outlives a render, so a ruling
+  // settled since the last paint is never shown as it was. A reply that is not a rulings list is an error with the
+  // server's own words, never an empty list.
   function readDeskLabels(win) {
-    if (!deskHistory && typeof win.fetch === 'function') {
-      deskHistory = win.fetch('/api/desk/history?since=all', {headers:{Accept:'application/json'}})
-        .then(response => response.ok ? response.json() : null)
-        .then(data => data?.ok === true && Array.isArray(data.rulings) ? new Map(data.rulings.map(r => [r.id,r])) : null)
-        .catch(() => null);
-    }
-    return deskHistory || Promise.resolve(null);
+    if (!win || typeof win.fetch !== 'function') return Promise.reject(new Error('this page has no fetch to read the Desk history'));
+    return win.fetch('/api/desk/history?since=all', {cache: 'no-store', headers: {Accept: 'application/json'}})
+      .then(response => response.text().then(text => {
+        let data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (_) { data = null; }
+        if (!response.ok) throw new Error((data && (data.error || data.message)) || 'HTTP ' + response.status);
+        if (!data || data.ok !== true || !Array.isArray(data.rulings))
+          throw new Error((data && data.error) || 'the Desk history reply carried no rulings list');
+        return new Map(data.rulings.map(ruling => [ruling.id, ruling]));
+      }));
   }
   // @beacon[
   //   id=opc-conversation@renderDeskMessage,
   //   slice_labels=opc-conversation,opc-pane,
   //   kind=ast,
-  //   comment=The display-only Desk painter for desktop and phone: sender then compact ruling rows with a title clamped to three whole-word lines and its full tooltip. Only high-attention information gets the orange ring; a current integer record overrides the stamp and can clear it. Existing history labels and active to-dan hands remain; delayed labels wait while selected. Copy and model input stay exact.,
+  //   comment=The display-only Desk painter for desktop and phone: sender then compact ruling rows with a title clamped to three whole-word lines and its full tooltip. Only high-attention information gets the orange ring; a current integer record overrides the stamp and can clear it. The full labels come from one fresh history read taken for this render, and a failed read is said in place beside the ruling rows (the ids still open in View); delayed labels wait while selected. Copy and model input stay exact.,
   // ]
   function renderDeskMessage(node, source, entries) {
     const doc = node.ownerDocument, win = doc.defaultView || globalThis;
@@ -195,7 +200,7 @@
     for (const line of source.split('\n').filter(line => /✂️|^Cut at [\d,]+ characters/.test(line))) parts.push(el('div','opc-desk-cut',line));
     node.replaceChildren(...parts);
     if (entries.some(entry => entry.legacy || entry.outcome === 'to-dan')) void readDeskLabels(win).then(records => {
-      if (!records) return;
+      if (node._messageSource !== source || node.dataset.rendering !== 'desk') return;
       const update = () => {
         if (node._messageSource !== source || node.dataset.rendering !== 'desk') {doc.removeEventListener('selectionchange',update); return;}
         const selection = doc.getSelection?.();
@@ -206,6 +211,10 @@
         for (const {entry,label} of rows) if (entry.legacy || entry.outcome === 'to-dan') label(records.get(entry.id));
       };
       update();
+    }, error => {
+      // Said beside the ruling rows it belongs to, never swallowed: the ids still open in View; only the labels are missing.
+      if (node._messageSource !== source || node.dataset.rendering !== 'desk') return;
+      node.append(el('div','opc-desk-cut','History labels unavailable: ' + (error?.message || String(error)) + ' · each ruling id still opens in View'));
     });
   }
   // @beacon[

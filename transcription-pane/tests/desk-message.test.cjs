@@ -71,17 +71,17 @@ test('legacy pass-up labels use one shared history read and wait for a held sele
   f.api.render(f.node,text,true,{desk:true});
   const line=f.node.children[1],title=line.children[1];
   f.doc.selection={isCollapsed:false,anchorNode:title,focusNode:title};
-  answer({ok:true,json:async()=>({ok:true,rulings:[{id:'DR-20261203-063',title:'The real record title',outcome:'to-manager',state:'answered',item:{program:'[ap:QJ17FX]'}}]})});
+  answer({ok:true,text:async()=>JSON.stringify({ok:true,rulings:[{id:'DR-20261203-063',title:'The real record title',outcome:'to-manager',state:'answered',item:{program:'[ap:QJ17FX]'}}]})});
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(title.textContent,'DR-20261203-063','selected words stay mounted');
   f.doc.selection={isCollapsed:true};f.listeners.get('selectionchange')();
   assert.equal(title.textContent,'The real record title');assert.equal(line.children[2].textContent,'[ap:QJ17FX]');
   f.api.render(f.node,text+'\n',true,{desk:true});await new Promise(resolve=>setImmediate(resolve));
-  assert.equal(reads,1,'legacy rows share the same read, not one fetch per ruling');
+  assert.equal(reads,2,'each render takes its own single fresh history read');
 });
 
 test('a new stamped card that has since been answered becomes information from its current record',async()=>{
-  const f=setup({fetch:async()=>({ok:true,json:async()=>({ok:true,rulings:[
+  const f=setup({fetch:async()=>({ok:true,text:async()=>JSON.stringify({ok:true,rulings:[
     {id:'DR-20261203-064',title:'The answered card',outcome:'to-dan',state:'answered',item:{program:'[ap:QJ17FX]'}}]})})});
   f.api.render(f.node,stamp('DR-20261203-064',{outcome:'to-dan'}),true,{desk:true});
   assert.equal(f.node.children[1].children[0].textContent,'✋');

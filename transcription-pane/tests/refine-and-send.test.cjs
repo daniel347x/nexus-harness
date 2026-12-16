@@ -1,4 +1,4 @@
-// Desktop RA&S through the actual app.js (offline VM; inert provider stream and /api/send): a click on RA&S opens its two
+// Desktop RA&S through the actual app.js (offline VM; inert note-writer reply and /api/send): a click on RA&S opens its two
 // choices; Refine, then Send refines the selection or everything, After ---, then Send the selection, else the text after
 // the last break line, else everything; only an applied result goes on to the ordinary send() of the whole box. The phone's
 // RA&S is the refine-and-send browser suite.
@@ -9,10 +9,10 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { pane } = require('./pane-fixture.cjs');
 
-function fixture(response = { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned whole.' }] }) {
+function fixture(response = { schemaVersion: 1, text: 'Cleaned whole.' }) {
   const f = pane({ response });
-  f.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
-  vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', f.ctx);
+  f.api.state.ocManagerTarget = { backend: 'opencode', sessionId: 'ses_offline', witness: 'w-offline', title: 'Offline Manager', agent: 'manager' };
+  f.plainContext('ses_offline', '[USER]\nEarlier.');
   // The page's document listeners (a tap outside RA&S's menu, Escape), kept so a test can fire them.
   const listeners = [];
   f.ctx.document.addEventListener = (type, fn) => listeners.push({ type, fn });
@@ -22,7 +22,7 @@ function fixture(response = { stop_reason: 'end_turn', content: [{ type: 'text',
   return f;
 }
 const sends = f => f.requests.filter(([url]) => url === '/api/send').map(([, body]) => body);
-const calls = f => f.requests.filter(([url]) => url.startsWith('https://'));
+const calls = f => f.requests.filter(([url]) => url === '/api/note-writer' || url.startsWith('https://'));
 // RA&S, then one of its choices ('refine' or 'break'), through the actual handlers wire() set.
 const press = (f, passage = 'refine') => { f.el('refine-send-btn').onclick(); return f.el(passage === 'break' ? 'ras-break' : 'ras-refine').onclick(); };
 const menuOpen = f => f.el('ras-menu').hidden === false;
@@ -30,13 +30,13 @@ const statusText = f => f.el('status').textContent;
 // The provider call, with something happening while it is out (the box edited, a cancel, the target changed).
 function during(f, act) {
   const fetch = f.ctx.fetch;
-  f.ctx.fetch = async (url, options) => { if (url.startsWith('https://')) await act(); return fetch(url, options); };
+  f.ctx.fetch = async (url, options) => { if (url === '/api/note-writer' || url.startsWith('https://')) await act(); return fetch(url, options); };
 }
 
 test('RA&S sits beside 📤 Send, a menu button over its two choices', () => {
   const html = fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8');
-  assert.match(html, /<button id="send-btn"[^>]*>📤 Send<\/button>\s*<button id="claude-send-release"[^>]*hidden>Release held Send…<\/button>\s*<button id="opencode-send-release"[^>]*hidden>Release held Send…<\/button>\s*<span id="ras-slot"><button id="refine-send-btn" class="btn btn-send" aria-haspopup="menu" aria-expanded="false" aria-controls="ras-menu" aria-label="Refine or After ---, then Send" title="Refine or After ---, then Send[^"]*">✨📤 RA&amp;S<\/button>/);
-  assert.match(html, /<span id="ras-menu" role="menu"[^>]*hidden>\s*<button id="ras-refine"[^>]*>Refine, then Send<small>[^<]+<\/small><\/button>\s*<button id="ras-break"[^>]*>After ---, then Send<small>[^<]+<\/small><\/button>\s*<\/span><\/span>/);
+  assert.match(html, /<button id="send-btn" class="btn btn-send">📤 Send<\/button>\s*<span id="ras-slot"><button id="refine-send-btn" class="btn btn-send" aria-haspopup="menu" aria-expanded="false" aria-controls="ras-menu" aria-label="Refine or After ---, then Send" title="Refine or After ---, then Send[^"]*">✨📤 RA&amp;S<\/button>/);
+  assert.match(html, /<span id="ras-menu" role="menu" aria-label="Refine or After ---, then Send" hidden>\s*<button id="ras-refine"[^>]*>Refine, then Send<small>[^<]+<\/small><\/button>\s*<button id="ras-break"[^>]*>After ---, then Send<small>[^<]+<\/small><\/button>\s*<\/span><\/span>/);
   const f = fixture();
   for (const id of ['refine-send-btn', 'ras-refine', 'ras-break']) assert.equal(typeof f.el(id).onclick, 'function');
 });
@@ -56,37 +56,37 @@ test('Refine, then Send refines everything, then sends exactly the refined box o
   const f = fixture(); f.box.value = 'raw dictated words';
   await press(f);
   assert.equal(calls(f).length, 1);
-  assert.deepEqual(sends(f).map(body => body.text), ['Cleaned whole.']);
+  assert.deepEqual(sends(f).map(body => body.submitted), ['Cleaned whole.']);
   assert.equal(f.api.state.refineAbort, null); assert.equal(f.api.state.sending, false);
 });
 
 test('a selection is refined alone and the whole box is sent, by either choice', async () => {
   for (const passage of ['refine', 'break']) {
-    const f = fixture({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned middle.' }] });
+    const f = fixture({ schemaVersion: 1, text: 'Cleaned middle.' });
     f.box.value = 'Keep this. RAW MIDDLE. Keep that.\n\n---\n\ntail'; f.box.setSelectionRange(11, 22);
     await press(f, passage);
-    assert.deepEqual(sends(f).map(body => body.text), ['Keep this. Cleaned middle. Keep that.\n\n---\n\ntail']);
+    assert.deepEqual(sends(f).map(body => body.submitted), ['Keep this. Cleaned middle. Keep that.\n\n---\n\ntail']);
   }
 });
 
 test('After ---, then Send refines only the text after the last break line and sends the whole box once', async () => {
-  const f = fixture({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned tail.' }] });
+  const f = fixture({ schemaVersion: 1, text: 'Cleaned tail.' });
   f.box.value = 'Part one, done.\n---\n...\n\nraw tail words\n```\n---\n```\n';
   await press(f, 'break');
   assert.equal(calls(f).length, 1); assert.equal(menuOpen(f), false);
   // Only the tail went as the passage: the fenced --- did not count, and everything above was draft-before context.
   const user = JSON.stringify(calls(f)[0][1]);
   assert.match(user, /raw tail words/); assert.match(user, /Part one, done\./);
-  assert.deepEqual(sends(f).map(body => body.text), ['Part one, done.\n---\n...\n\nCleaned tail.']);  // Send trims, as ever
+  assert.deepEqual(sends(f).map(body => body.submitted), ['Part one, done.\n---\n...\n\nCleaned tail.']);  // Send trims, as ever
 });
 
 test('After ---, then Send with no --- refines the whole box; Refine, then Send refines the whole box even with one', async () => {
   const none = fixture(); none.box.value = 'no break here';
   await press(none, 'break');
-  assert.deepEqual(sends(none).map(body => body.text), ['Cleaned whole.']);
+  assert.deepEqual(sends(none).map(body => body.submitted), ['Cleaned whole.']);
   const whole = fixture(); whole.box.value = 'Part one.\n\n---\n\npart two';
   await press(whole, 'refine');
-  assert.deepEqual(sends(whole).map(body => body.text), ['Cleaned whole.']);
+  assert.deepEqual(sends(whole).map(body => body.submitted), ['Cleaned whole.']);
 });
 
 test('nothing after the last break: After ---, then Send refuses before any call and sends nothing', async () => {
@@ -112,7 +112,7 @@ test('a click on RA&S while a Refine runs cancels it, as before, and opens no me
 });
 
 test('a failed Refine sends nothing, keeps the text and says so', async () => {
-  const f = fixture({ error: { type: 'overloaded_error', message: 'fixture provider down' } }); f.box.value = 'Fail me';
+  const f = fixture({ schemaVersion: 1, error: 'fixture provider down' }); f.box.value = 'Fail me';
   await press(f);
   assert.equal(sends(f).length, 0); assert.equal(f.box.value, 'Fail me');
   assert.match(statusText(f), /^refine failed: .* · Refine & Send: nothing sent$/);
@@ -149,7 +149,7 @@ test('Refine alone and Send alone are unchanged: no Send after Refine, no Refine
   assert.doesNotMatch(statusText(f), /nothing sent/);
   f.requests.length = 0; f.box.value = 'send as typed';
   await f.el('send-btn').onclick();
-  assert.deepEqual(sends(f).map(body => body.text), ['send as typed']); assert.equal(calls(f).length, 0);
+  assert.deepEqual(sends(f).map(body => body.submitted), ['send as typed']); assert.equal(calls(f).length, 0);
 });
 
 test('the button follows Send: unavailable whenever Send is', () => {

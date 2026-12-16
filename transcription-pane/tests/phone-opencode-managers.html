@@ -16,7 +16,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,why)=>{for(let i=0;i<800;i++){if(fn())return;await sleep(5);}throw new Error('fixture wait did not settle'+(why?' · '+why:''));};
   try {
-    const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const base=new URL('../static/',location.href),shared=new URL('../static/',base);
     const read=async(name,root=base)=>(await fetch(new URL(name,root))).text();
     const [html,css,marked,purify,markdown,defaults,core,refineSettings,refineView,app,manifest,reading,previews,records,seenLatest,highlighter,diffView,diffCss,statusToastCss,statusToast,quotaHalt,accountsJS,accountsCSS,teamsCss,glareCss,managerJs,teamsJs,handleLinks,managerOrder,opcLoaderStructurePass,opcLoaderDictation,opcLoaderComposerCore,opcLoaderComposer,opcLoaderComposerView,opcLoaderPhoneComposer,opcLoaderComposerDelivery,opcLoaderFlowCss]=await Promise.all([
       read('m.html'),read('m.css'),read('vendor/marked.umd.js'),read('vendor/purify.min.js'),read('message-markdown.js'),

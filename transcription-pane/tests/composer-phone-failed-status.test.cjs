@@ -9,7 +9,7 @@ const {element, read} = require('./dictation-scopes-fixture.cjs');
 // the real composer-core, composer, composer-view and dictation modules.
 const mSource = read('m.js');
 const mountStart = mSource.indexOf('  function mountMainComposer() {');
-const mountEnd = mSource.indexOf('  function phoneComposerPorts() {', mountStart);
+const mountEnd = mSource.indexOf('  function element(tag,', mountStart);
 assert.ok(mountStart > 0 && mountEnd > mountStart, 'mountMainComposer located in static/m.js');
 const mountBody = mSource.slice(mountStart, mountEnd);
 

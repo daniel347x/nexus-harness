@@ -29,7 +29,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const [dictation,dictationFlow,noteCSS,flowCSS]=await Promise.all(['dictation.js','dictation-flow.js','note-editor.css','dictation-flow.css'].map(read));
     const [html, conversationReader, app, defaults, refineCore, refineSettings, refineView, ocJournal, draftsJS, editRecords, historyHTML, model, viewer, historyCSS, order, marksJs, itemStars, marked, purify, markdown]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'opencode-manager.js', 'drafts.js', 'edit-records.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css', 'manager-order.js', 'marks.js', 'item-stars.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js'].map(read));
     const historyJS=model+'\n'+viewer;
-    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const sharedBase=new URL('../static/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32),now=Date.now()/1000;
     const row=(uuid,name,c,extra={})=>({schemaVersion:1,backend:'claude',source:'host',role:'Manager',displayRole:'manager',uuid,leafUuid:null,executionId:'cc-'+uuid,generation:1,

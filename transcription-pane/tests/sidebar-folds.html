@@ -22,7 +22,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       (p==='conversation.js'||p==='sessions.css'?await fetch(new URL(p==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const [desktop, css, conversationReader, model, viewer, order]=await Promise.all(['sessions.html', 'sessions.css', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'manager-order.js'].map(read));
     const js=model+'\n'+viewer;
-    const core=await (await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',base))).text();
+    const core=await (await fetch(new URL('../static/tool-preview-core.js',base))).text();
     const errors=[],calls=[];window.foldsFixture={errors,calls};
     const mock=`
       const fixture=parent.foldsFixture;addEventListener('error',e=>fixture.errors.push(e.message));

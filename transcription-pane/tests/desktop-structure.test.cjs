@@ -1,5 +1,5 @@
 // 🧱 The desktop's background structure pass (app.js desktopStructure, Leg 10) through the actual app.js offline (inert
-// provider stream and /api/send, a fake clock through startStructure): a pass about 9 s after a region Refine (a selection
+// note-writer reply and /api/send, a fake clock through startStructure): a pass about 9 s after a region Refine (a selection
 // or After ---) that applied, none after a whole-box Refine; Send waiting for a running pass in #structure, with Send now
 // (a second Send) and ✕ Cancel send; the pass landing before a waiting Send; the wording guard; ↶.
 const test = require('node:test');
@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { pane, streamResponse, messageEvents } = require('./pane-fixture.cjs');
+const { pane } = require('./pane-fixture.cjs');
 const structureJs = fs.readFileSync(path.join(__dirname, '../static/structure-pass.js'), 'utf8');
 const settle = async (n = 40) => { for (let i = 0; i < n; i++) await new Promise(setImmediate); };
 
@@ -37,7 +37,7 @@ function clock() {
 }
 function fixture({ ops = HEADING, hold = false } = {}) {
   const calls = { refine: 0, structure: 0 }, held = [];
-  const answer = text => streamResponse(messageEvents({ stop_reason: 'end_turn', content: [{ type: 'text', text }] }));
+  const answer = text => ({ ok: true, status: 200, json: async () => ({ schemaVersion: 1, text }) });
   const f = pane({ coreHook: ctx => vm.runInContext(structureJs, ctx), responseHook: async (ctx, url, options) => {
     if (String(options?.body || '').includes('STRUCTURE MODE')) {
       calls.structure++;
@@ -47,14 +47,14 @@ function fixture({ ops = HEADING, hold = false } = {}) {
     calls.refine++;
     return answer('Cleaned middle.');
   } });
-  f.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
-  vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', f.ctx);
+  f.api.state.ocManagerTarget = { backend: 'opencode', sessionId: 'ses_offline', witness: 'w-offline', title: 'Offline Manager', agent: 'manager' };
+  f.plainContext('ses_offline', '[USER]\nEarlier.');
   f.el('ras-menu').hidden = true;  // as index.html has it
   f.api.wire();
   const c = clock();
   vm.runInContext('startStructure', f.ctx)({ now: () => c.t, timers: c });
   return Object.assign(f, { calls, clock: c, release: () => { for (const r of held.splice(0)) r(); },
-    sends: () => f.requests.filter(([url]) => url === '/api/send').map(([, body]) => body.text),
+    sends: () => f.requests.filter(([url]) => url === '/api/send').map(([, body]) => body.submitted),
     bar: () => f.el('structure').hidden ? null : f.el('structure-text').textContent });
 }
 // A region Refine of the last paragraph (a selection), applied: the pass is scheduled from that moment.

@@ -26,7 +26,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const contextService = await read('context-service.js');
     const [html, conversationReader, app, defaults, refineCore, refineSettings, refineView, historyHTML, model, viewer, historyCSS, marksJs, itemStars, marked, purify, markdown]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css', 'marks.js', 'item-stars.js', 'vendor/marked.umd.js', 'vendor/purify.min.js', 'message-markdown.js'].map(read));
     const historyJS=model+'\n'+viewer;
-    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const sharedBase=new URL('../static/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32);
     window.inert={requests:[],channels:[],stores:{editor:new Map(),viewer:new Map()},stars:{},starsRev:0};

@@ -20,7 +20,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const contextService = await read('context-service.js');
     const [html, conversationReader, conversation, viewer, css, readAloudCss, refineDefaults, refineCore, refineSettings, readAloud]=await Promise.all(['sessions.html', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'sessions.css', 'read-aloud.css', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'read-aloud.js'].map(read));
     const js=conversation+'\n'+viewer;
-    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const sharedBase=new URL('../static/',base);
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
     const reading=await read('tool-reading.js'); // sessions.html loads it too: tool rows' and glances' call times
     const quotaHalt=await read('quota-halt.js'); // and the usage-limit halt's wording

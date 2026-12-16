@@ -18,7 +18,8 @@ test('actual phone RA&S refines a second pill while the page slot is occupied, w
   assert.equal(pending.phase, 'waiting');
   assert.equal(pending.text, 'The second exact refined words.');
   assert.equal(pending.sendId, null);
-  assert.equal(pending.to.executionId, f.target.executionId);
+  assert.equal(pending.to.manager.executionId, f.target.executionId);
+  assert.equal(pending.to.target, 'role:primary');
   assert.equal(f.sends.length, 1);
   const laterPill = f.c.state().shown.main;
   f.c.type(laterPill, 'Independent later words. ');
@@ -28,7 +29,8 @@ test('actual phone RA&S refines a second pill while the page slot is occupied, w
   assert.equal(f.sends[0].original, 'The first exact words.');
   assert.equal(f.sends[1].original, 'The second exact refined words.');
   assert.notEqual(f.sends[1].messageUuid, firstId);
-  assert.equal(f.sends[1].executionId, f.target.executionId);
+  assert.equal(f.sends[1].target, 'role:primary');
+  assert.equal(f.sends[1].submitted, 'The second exact refined words.');
   assert.equal(f.c.state().pills[secondPill], undefined);
   assert.equal(f.c.state().pills[laterPill].text, 'Independent later words. ');
   await f.c.destroy();
@@ -49,7 +51,7 @@ test('actual phone refusal and explicit real-pill retry keep the captured words,
   await f.ctx.phone.send(); await f.c.settled();
   assert.equal(f.sends.length, 2);
   assert.equal(f.sends[1].messageUuid, first.messageUuid);
-  assert.equal(f.sends[1].executionId, first.executionId);
+  assert.equal(f.sends[1].target, first.target);
   assert.equal(f.sends[1].original, words);
   assert.equal(f.c.state().pills[f.id].phase, 'failed');
   assert.equal(f.c.state().pills[fresh].text, 'Independent fresh words. ');
@@ -95,73 +97,4 @@ test('a stopped phone RA&S names the full reason on the captured pill and a seco
   assert.equal(f.c.state().pills[f.id].text, 'Fail me');
   assert.equal(f.el('m-status').textContent, 'Refine failed: Inert provider refusal · words kept. · Nothing sent.');
   await f.c.destroy();
-});
-
-test('phone delivery adopts an accepted reconnected Manager identity without a second reconnect, while still rejecting unaccepted server drift', async () => {
-  const f = phone();
-  const sleeping = {...f.target, lifecycle: 'sleeping', capabilities: {nativeInput: false, controls: false, reconnect: true}};
-  const reconnected = {...f.target, generation: 2, targetRef: 'reconnected-target', lifecycle: 'live',
-    capabilities: {send: true, nativeInput: true, controls: true, reconnect: true}};
-  let reconnectCalls = 0;
-  const baseFetch = f.ctx.fetch;
-  f.ctx.fetch = async (url, options = {}) => {
-    url = String(url);
-    if (url === '/api/claude/reconnect') { reconnectCalls++; throw new Error('unexpected second reconnect'); }
-    if (url.startsWith('/api/claude/state?')) {
-      return {ok: true, status: 200,
-        text: async () => JSON.stringify({...reconnected, schemaVersion: 1, liveState: {busy: false}}),
-        json: async () => ({...reconnected, schemaVersion: 1, liveState: {busy: false}})};
-    }
-    if (url === '/api/claude/send') {
-      const body = JSON.parse(options.body); f.sends.push(body);
-      return {ok: true, status: 200,
-        text: async () => JSON.stringify({...reconnected, schemaVersion: 1, receipt: {
-          execution_id: body.executionId, generation: body.generation, message_uuid: body.messageUuid,
-          original: body.original, submitted: body.submitted, durable: true, acknowledged: true}}),
-        json: async () => ({...reconnected, schemaVersion: 1, receipt: {
-          execution_id: body.executionId, generation: body.generation, message_uuid: body.messageUuid,
-          original: body.original, submitted: body.submitted, durable: true, acknowledged: true}})};
-    }
-    return baseFetch(url, options);
-  };
-  // Earlier main Send already reconnected this Manager into state.target while this pill captured the sleeping copy.
-  f.ctx.phone.state.target = reconnected;
-  f.type('Reply after earlier phone reconnect.');
-  f.c.send(f.id, {to: sleeping});
-  await f.c.settled();
-  assert.equal(reconnectCalls, 0);
-  assert.equal(f.sends.length, 1);
-  assert.equal(f.sends[0].generation, 2);
-  assert.equal(f.sends[0].targetRef, 'reconnected-target');
-  assert.equal(f.c.state().pills[f.id], undefined);
-  await f.c.destroy();
-
-  // Unaccepted server-only drift (state.target stays at generation 1 while server answers generation 2) still fails.
-  const drift = phone();
-  const driftBase = drift.ctx.fetch;
-  drift.ctx.fetch = async (url, options = {}) => {
-    if (String(url).startsWith('/api/claude/state?')) {
-      return {ok: true, status: 200,
-        text: async () => JSON.stringify({...drift.target, generation: 2, schemaVersion: 1, liveState: {busy: false}}),
-        json: async () => ({...drift.target, generation: 2, schemaVersion: 1, liveState: {busy: false}})};
-    }
-    return driftBase(url, options);
-  };
-  drift.type('Should reject unaccepted server drift.');
-  await drift.ctx.phone.send();
-  await drift.c.settled();
-  assert.equal(drift.c.state().pills[drift.id].phase, 'failed');
-  assert.equal(drift.sends.length, 0);
-  await drift.c.destroy();
-
-  // An already-live captured pill keeps its captured generation across a local bindManager generation bump.
-  const local = phone();
-  local.type('Captured at live gen 1.');
-  local.ctx.phone.state.target = {...local.target, generation: 2};
-  local.c.send(local.id, {to: {...local.target, generation: 1}});
-  await local.c.settled();
-  assert.equal(local.sends.length, 1);
-  assert.equal(local.sends[0].generation, 1, 'live captured pill must not adopt a later local bindManager generation');
-  assert.equal(local.c.state().pills[local.id], undefined);
-  await local.c.destroy();
 });

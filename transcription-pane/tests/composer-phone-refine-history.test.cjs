@@ -14,16 +14,17 @@ function notices(f) {
   f.ctx.document.getElementById = id => id === 'm-status' ? observed : get(id);
   return rows;
 }
-test('phone applied RA&S records its Refined notice before Sending and keeps the max reminder', async () => {
+test('phone applied RA&S records its Refining and Refined notices before the held Send and keeps the max reminder', async () => {
   const f = phone({holdSend: true}), rows = notices(f);
   f.ctx.localStorage.setItem('refine_think_level', 'max');
   f.type('Raw words for the captured Manager.');
   const run = f.ctx.phone.refineSend('whole');
   try {
     await f.until(() => f.sends.length);
+    const refining = rows.findIndex(text => text.startsWith('Refining…'));
     const refined = rows.findIndex(text => text.startsWith('Refined.'));
-    assert.ok(refined >= 0, JSON.stringify(rows));
-    assert.ok(rows.findIndex(text => text.startsWith('Sending.')) > refined);
+    assert.ok(refining >= 0, JSON.stringify(rows));
+    assert.ok(refined > refining, JSON.stringify(rows));
     assert.equal(f.el('m-status').querySelector('.m-think-warn').textContent, 'Reminder: you are currently set to max');
     assert.equal(f.sends.length, 1);
     assert.equal(f.sends[0].original, 'Clean words.');

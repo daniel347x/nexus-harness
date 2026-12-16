@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Approve Pairing · Manager App</title>
+  <link rel="stylesheet" href="/pairing.css">
+</head>
+<body class="opc-pair-page">
+  <main class="opc-pair-shell">
+    <header class="opc-pair-card">
+      <h1>Approve a device pairing</h1>
+      <p class="opc-pair-note">Cloudflare Access door required. Type the one-time code shown on the device you want to pair; no pending-request list is shown.</p>
+      <nav class="opc-pair-links">
+        <a href="/">Desktop App</a>
+        <a href="/m">Phone App (/m)</a>
+        <a href="/pair">Pair this device</a>
+      </nav>
+    </header>
+    <div id="pair-approve-host"></div>
+  </main>
+  <script src="/pairing.js"></script>
+  <script>
+    globalThis.opcPairing.mountPairing(document.getElementById('pair-approve-host'), { mode: 'approve' });
+  </script>
+</body>
+</html>

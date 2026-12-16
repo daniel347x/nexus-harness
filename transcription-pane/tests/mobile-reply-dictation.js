@@ -4,7 +4,7 @@
 async function mobileReplyDictationFixture() {
   'use strict';
   const H = ConversationHarness, assetFetch = window.fetch.bind(window), base = new URL('../static/', location.href);
-  const shared = new URL('../../chrome-extension/codenomad-session-watcher/', base);
+  const shared = new URL('../static/', base);
   const checks = [], errors = [], observations = [], requests = [], screenshots = [], writers = [], sends = [], passes = [], trace = [], clicks = [],
     audioReplies = [], writerReplies = [], source = H.makeScaleFixture({source:'host-stored',rows:18});
   const transport = H.makeReader({fixtures:[source]}).actor('phone','reply-visibility');

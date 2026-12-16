@@ -221,7 +221,7 @@ test('evidence follows the viewed binding, keeps its own clock and ages even whe
   assert.doesNotMatch(p.ui.evidence.text,/Last observed/);
   assert.equal(p.ui.switch.disabled,false);
   p.advance(60);p.ui.button(A).listeners.click();await tick();
-  assert.match(p.ui.evidence.text,/Stale evidence.*1d 0h ago/);
+  assert.match(p.ui.evidence.text,/Last observed GPT work:.*1d 0h ago/);
   assert.ok(p.ui.evidence.text.includes(date),'the original work clock did not move');
   assert.equal(p.requests.filter(r=>r.url==='/api/chatgpt/accounts').length,1);
   assert.ok(p.requests.every(r=>r.method==='GET'&&!r.url.includes('refresh=1')));
@@ -244,26 +244,31 @@ test('absent or remapped evidence stays unavailable or unverified while quota an
   assert.equal(posts(p).length,0);
 });
 
-test('only a recent typed OpenAI authorization issue gets a single unbound notice alongside Codex history',async()=>{
+test('the newest typed OpenAI authorization issue is shown once, however old, beside Codex history',async()=>{
   const nonAuth=['http_403','http_401','transport','quota','cancelled','entitlement_rejected']
     .map(category=>observation(1,category,'opencode_native'));
   const terminal=observation(1,'authorization_provider_unknown','opencode_execution');
   const stale=observation(86400,'authentication_rejected','opencode_native');
   const grant=observation(3660,'grant_rejected','opencode_native');
   const latest=observation(240,'authorization_without_http','opencode_native');
+  // Generic HTTP/quota/terminal events and older authorization failures alone never qualify.
+  const clean=withEvidence(status(),{failures:[...nonAuth],terminal});
+  const cleanPage=boot({body:()=>clean,quotaRoute:id=>{const q=quota(id,{ageSeconds:900});q.error='Last provider read failed';return q;}});await tick();
+  assert.equal(cleanPage.ui['auth-warning'].text,'');
   let body=withEvidence(status(),{failures:[...nonAuth,stale],terminal});
-  const p=boot({body:()=>body,quotaRoute:id=>quota(id,{ageSeconds:900})});await tick();
-  assert.equal(p.ui['auth-warning'].text,'');
-  body=withEvidence(status(),{failures:[...nonAuth,latest,grant],terminal});
+  const p=boot({body:()=>body,quotaRoute:id=>{const q=quota(id,{ageSeconds:900});q.error='Last provider read failed';return q;}});await tick();
+  assert.equal(p.ui['auth-warning'].text,`OpenAI authorization problem recorded ${new Date(stale.at).toLocaleString()} (1d 0h ago). The affected login is unknown.`);
+  assert.doesNotMatch(p.ui['auth-warning'].text,/Family|Studio|403|terminal/);
+  body=withEvidence(status(),{failures:[...nonAuth,stale,latest,grant],terminal});
   await p.api.refresh();await tick();p.api.viewAccount(B);await tick();
   const warning=p.ui['auth-warning'].text;
-  assert.equal(warning,`OpenAI authorization problem recorded ${new Date(latest.at).toLocaleString()}. The affected login is unknown.`);
+  assert.equal(warning,`OpenAI authorization problem recorded ${new Date(latest.at).toLocaleString()} (4m ago). The affected login is unknown.`);
   assert.doesNotMatch(warning,/Family|Studio|403|terminal/);
   assert.match(p.ui.quotas.text,/Codex quota is stale/);
   assert.match(p.ui.quotas.text,/72% used/);
   assert.equal(p.ui.switch.disabled,false);
   p.advance(86400);p.api.paintQuota();
-  assert.equal(p.ui['auth-warning'].text,'');
+  assert.match(p.ui['auth-warning'].text,/OpenAI authorization problem recorded .*\(1d 0h ago\)/,'the newest recorded authorization failure stays visible however old');
   assert.equal(posts(p).length,0);
 });
 
@@ -325,8 +330,8 @@ test('late old quota for the same ID cannot overwrite a newer explicit provider 
 
 test('explicit Switch posts once with the immutable ID and expected active, while both views remain usable',async()=>{
   const family='family@example.test', studio='studio@example.test';
-  let op=null;const p=boot({route:r=>{if(r.method==='POST'){op=receipt();assert.deepEqual(JSON.parse(p.storage.get(STORE)),{id:'gpt-operation-1',credentialId:B,expectedActiveCredentialId:A});}
-    const answer=status({operation:op});answer.accounts[0].email=family;answer.accounts[1].email=studio;return answer;}});
+  let op=null,active=A;const p=boot({route:r=>{if(r.method==='POST'){op=receipt();active=B;return status({active,operation:op});}
+    const answer=status({active,operation:op});answer.accounts[0].email=family;answer.accounts[1].email=studio;return answer;}});
   await tick();
   assert.equal(p.ui.button(A).textContent,`${LABEL_A} · ${family} · active`);
   assert.equal(p.ui.button(B).textContent,`${LABEL_B} · ${studio}`);
@@ -336,12 +341,13 @@ test('explicit Switch posts once with the immutable ID and expected active, whil
   assert.match(p.ui.viewing.textContent,/studio@example\.test/);
   assert.doesNotMatch(p.ui.viewing.textContent,/family@example\.test/);
   assert.equal(p.requests.filter(r=>r.url==='/api/chatgpt/accounts').length,1);
-  await Promise.all([p.api.switchAccount(),p.api.switchAccount()]);await tick();
+  await Promise.all([p.api.switchAccount(),p.api.switchAccount()]);await tick();await tick();
   assert.equal(posts(p).length,1);assert.deepEqual(posts(p)[0].body,{schemaVersion:1,backend:'chatgpt',credentialId:B,operationId:'gpt-operation-1',expectedActiveCredentialId:A});
-  assert.equal(p.ui.root.getAttribute('data-busy'),'true');assert.equal(p.ui.button(A).disabled,false);assert.equal(p.ui.button(B).disabled,false);
-  p.api.viewAccount(A);await tick();assert.equal(JSON.parse(p.storage.get(STORE)).credentialId,B);assert.equal(p.ui.button(A).getAttribute('data-active'),'true');
-  assert.ok(p.requests.some(r=>r.url==='/api/chatgpt/account-switch?operationId=gpt-operation-1'));
-  assert.equal(p.events[0].type,'oc-chatgpt-account-switch');assert.equal(p.events[0].detail.provider,'openai');
+  assert.equal(p.ui.root.getAttribute('data-busy'),'false');assert.equal(p.ui.button(A).disabled,false);assert.equal(p.ui.button(B).disabled,false);
+  assert.equal(p.api.snapshot().status.active.credential_id,B);
+  assert.equal(p.storage.size,0,'no browser delivery memory is written');
+  assert.equal(p.requests.some(r=>r.url.includes('operationId=')),false,'no receipt poll after the synchronous reply');
+  assert.equal(p.events.some(e=>e.type==='oc-chatgpt-account-switch'&&e.detail.provider==='openai'),true);
 });
 
 test('a native GPT label already containing its email is not duplicated or lent to a generic label',async()=>{
@@ -363,22 +369,30 @@ test('an unknown native active login remains unknown and an explicit switch carr
   assert.equal(p.ui.switch.disabled,false);await p.api.switchAccount();await tick();assert.equal(posts(p)[0].body.expectedActiveCredentialId,null);
 });
 
-test('lost reply and page reload query exactly the saved operation and never replay a POST',async()=>{
-  let op=null;const storage=new Map();const route=r=>{if(r.method==='POST'){op=receipt();return new Error('Fixture lost reply');}return status({operation:op});};
-  const first=boot({storage,route});await tick();first.api.viewAccount(B);await first.api.switchAccount();await tick();
-  assert.equal(posts(first).length,1);const intent=copy(JSON.parse(storage.get(STORE)));
-  const reloaded=boot({storage,route});await tick();assert.equal(posts(reloaded).length,0);assert.equal(reloaded.requests[0].url,'/api/chatgpt/account-switch?operationId='+intent.id);
-  assert.deepEqual(JSON.parse(storage.get(STORE)),intent);assert.equal(reloaded.ui.switch.disabled,true);
-  op=receipt('confirmed');await reloaded.api.refresh();await tick();assert.equal(storage.has(STORE),false);
-  assert.equal(posts(reloaded).length,0);assert.equal(reloaded.ui.button(A).getAttribute('data-active'),'true');
-  assert.match(reloaded.ui.status.textContent,/historical receipt/);
+test('a lost Switch reply reports uncertainty, writes no browser memory and a reload reads status only',async()=>{
+  const storage=new Map();let release;
+  const route=r=>{if(r.method==='POST')throw new Error('Fixture lost reply');
+    if(release===undefined && r.url==='/api/chatgpt/accounts' && ++readsSeen>1) return new Promise(resolve=>{release=()=>resolve(status());});
+    return status();};
+  let readsSeen=0;
+  const first=boot({storage,route});await tick();first.api.viewAccount(B);
+  const pending=first.api.switchAccount();await tick();await tick();
+  assert.equal(posts(first).length,1,'one synchronous POST, never replayed');
+  assert.equal(storage.size,0,'no saved operation exists in browser storage');
+  assert.match(first.ui.status.textContent,/Fixture lost reply · the switch outcome is not known; nothing was replayed\. Read the active login before a new explicit Switch\./);
+  release();await pending;await tick();await tick();
+  const reloaded=boot({storage,route:r=>status()});await tick();
+  assert.equal(posts(reloaded).length,0,'a reload never posts');
+  assert.equal(reloaded.requests[0].url,'/api/chatgpt/accounts');
+  assert.equal(reloaded.requests.some(r=>r.url.includes('operationId=')),false,'a reload never polls a remembered operation');
+  assert.equal(reloaded.ui.button(A).getAttribute('data-active'),'true');
 });
 
-test('a historical confirmed receipt never overrides a fresh external active selection or unknown readback',async()=>{
+test('historical status operation fields never override a fresh external active selection or unknown readback',async()=>{
   let active=B,known=true;const p=boot({body:()=>status({active,known,operation:receipt('confirmed')})});await tick();
   assert.equal(p.ui.button(B).getAttribute('data-active'),'true');active=A;await p.api.refresh();await tick();
   assert.equal(p.api.snapshot().shown,A);assert.equal(p.ui.button(A).getAttribute('aria-pressed'),'true');assert.equal(p.ui.button(B).getAttribute('data-active'),'false');
-  assert.equal(p.ui.button(A).getAttribute('data-active'),'true');assert.match(p.ui.status.textContent,/NOT currently confirmed active/);assert.equal(p.ui.switch.disabled,true);
+  assert.equal(p.ui.button(A).getAttribute('data-active'),'true');assert.equal(p.ui.status.textContent,'');
   known=false;await p.api.refresh();await tick();assert.equal(p.ui.current.textContent,'Active unknown');assert.ok(p.ui.accounts.children.every(n=>n.getAttribute('data-active')==='false'));
 });
 
@@ -388,10 +402,14 @@ test('failed fresh status read removes the old active ring without replaying a p
   assert.match(p.ui.status.textContent,/disconnected/);assert.equal(posts(p).length,0);
 });
 
-test('a forgotten receipt after reload reports uncertainty and performs no hidden retry',async()=>{
+test('a legacy saved switch key is ignored after reload, with no operation poll and no hidden retry',async()=>{
   const storage=new Map([[STORE,JSON.stringify({id:'retained-id',credentialId:B,expectedActiveCredentialId:A})]]);
-  const p=boot({storage});await tick();assert.equal(p.requests[0].url,'/api/chatgpt/account-switch?operationId=retained-id');
-  assert.match(p.ui.status.textContent,/No retained receipt.*Nothing was replayed/);assert.equal(posts(p).length,0);assert.equal(storage.has(STORE),false);
+  const p=boot({storage});await tick();
+  assert.equal(p.requests[0].url,'/api/chatgpt/accounts');
+  assert.equal(p.requests.filter(r=>r.url==='/api/chatgpt/accounts').length,1,'one fresh status read; the rest are optional quota reads');
+  assert.equal(p.requests.some(r=>r.url.includes('operationId=')),false);
+  assert.equal(posts(p).length,0);assert.equal(storage.has(STORE),true,'the retired key is never read or rewritten');
+  assert.equal(p.ui.status.textContent,'');
 });
 
 test('single-login enrollment help is informational and starts no enrollment or native action',async()=>{
@@ -400,7 +418,7 @@ test('single-login enrollment help is informational and starts no enrollment or 
   assert.equal(posts(p).length,0);assert.ok(p.requests.every(r=>r.url.startsWith('/api/chatgpt/')));
 });
 
-test('an unresolved POST cannot strand receipt recovery, and its late reply cannot restore an old active badge',async()=>{
+test('a late stale Switch reply cannot overwrite a newer external active read and never reposts',async()=>{
   const late=deferred();let active=A,op=null;
   const p=boot({route:r=>{
     if(r.method==='POST'){op=receipt('attempting');return late.promise;}
@@ -408,11 +426,12 @@ test('an unresolved POST cannot strand receipt recovery, and its late reply cann
   }});
   await tick();p.api.viewAccount(B);await tick();const posting=p.api.switchAccount();await tick();
   assert.equal(posts(p).length,1);assert.equal(p.api.snapshot().submitting,true);
-  active=B;op=receipt('confirmed');await p.api.refresh();await tick();
-  assert.equal(p.api.snapshot().intent,null);assert.equal(p.api.snapshot().submitting,false);
-  p.api.viewAccount(A);await tick();assert.equal(p.ui.switch.disabled,false,'a terminal receipt releases the UI while POST is still unanswered');
-  active=A;await p.api.refresh();await tick();
-  late.resolve(status({active:B,operation:receipt('confirmed')}));await posting;await tick();
-  assert.equal(posts(p).length,1);assert.equal(p.ui.current.textContent,LABEL_A);
-  assert.equal(p.ui.button(B).getAttribute('data-active'),'false');
+  active=B;await p.api.refresh();await tick();
+  assert.equal(p.api.snapshot().submitting,true,'a pending synchronous Switch stays pending until its own reply settles');
+  p.api.viewAccount(A);await tick();
+  late.resolve(status({active:A,operation:receipt('confirmed')}));await posting;await tick();await tick();
+  assert.equal(posts(p).length,1,'the switch was never replayed');
+  assert.equal(p.ui.current.textContent,LABEL_B,'the late stale reply did not overwrite the newer external active login');
+  assert.equal(p.ui.button(B).getAttribute('data-active'),'true');
+  assert.equal(p.api.snapshot().status.active.credential_id,B);
 });

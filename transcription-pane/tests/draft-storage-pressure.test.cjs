@@ -72,13 +72,12 @@ test('Leg 7: an index-only write failure keeps loaded drafts usable and reports 
   assert.equal(errors.length, 1);
 });
 
-test('Leg 7: current Undo survives, and a journal-held old tuple is not retired by later edits', () => {
+test('Leg 7: current Undo survives, and a later verified edit retires the superseded revision', () => {
   const f = fixture(), store = f.create(), draft = store.load('First raw words.');
   store.transition(draft.id, { text: 'First clean words.', alt: { text: 'First raw words.', kind: 'original' } });
   const witness = store.witnessOf(draft.id);
-  f.storage.setItem('pane_m_v1:send:fixture', JSON.stringify({ state: 'accepted', witness: { draftWitness: witness } }));
   store.transition(draft.id, { text: 'Second clean words.', alt: { text: 'Second raw words.', kind: 'original' } });
-  assert.equal(f.storage.getItem(witness.key), witness.value);
+  assert.equal(f.storage.getItem(witness.key), null, 'the superseded revision is retired after the newer tuple is verified');
   store.swapAlt(draft.id);
   assert.equal(store.get(draft.id).text, 'Second raw words.');
   store.swapAlt(draft.id);

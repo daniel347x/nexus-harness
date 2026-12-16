@@ -12,7 +12,10 @@ const vm = require('node:vm');
 const staticDir = path.join(__dirname, '..', 'static');
 const defaults = fs.readFileSync(path.join(staticDir, 'refine-defaults.js'), 'utf8');
 const core = fs.readFileSync(path.join(staticDir, 'refine-core.js'), 'utf8');
-const settings = fs.readFileSync(path.join(staticDir, 'refine-settings.js'), 'utf8');
+const catalog = JSON.parse(fs.readFileSync(path.join(__dirname, '../../config/models.json'), 'utf8'));
+const settings = '\nglobalThis.parent = { opcModelDescriptors: { state: { status: "ready", models: ' + JSON.stringify(catalog) + ' } } };\n'
+  + fs.readFileSync(path.join(staticDir, 'refine-settings.js'), 'utf8')
+  + '\nopcModelDescriptors.hydrate(' + JSON.stringify({ schema_version: 1, models: catalog }) + ');\n';
 const contextService = fs.readFileSync(path.join(staticDir, 'context-service.js'), 'utf8');
 const readAloud = fs.readFileSync(path.join(staticDir, 'read-aloud.js'), 'utf8');
 

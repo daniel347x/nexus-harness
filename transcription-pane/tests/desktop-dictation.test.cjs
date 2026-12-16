@@ -4,13 +4,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { pane, streamResponse, messageEvents } = require('./pane-fixture.cjs');
+const { pane } = require('./pane-fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
-const answer = text => streamResponse(messageEvents({ stop_reason: 'end_turn', content: [{ type: 'text', text }] }));
+const answer = text => ({ ok: true, status: 200, json: async () => ({ schemaVersion: 1, text }) });
 function fixture({ output = 'Clean words.', hold = false } = {}) {
   let release;
   const f = pane({ coreHook: ctx => vm.runInContext(read('dictation-flow.js'), ctx),
     responseHook: async () => { if (hold) await new Promise(done => { release = done; }); return answer(output); } });
+  f.storage.set('pane_claude_no_context_v1', 'true');  // the explicit no-context choice: these cases exercise the draft seam alone
   f.run = code => vm.runInContext(code, f.ctx);
   vm.runInContext(read('edit-records.js') + '\n' + read('drafts.js'), f.ctx);
   f.box.style.setProperty = () => {};
@@ -18,7 +19,7 @@ function fixture({ output = 'Clean words.', hold = false } = {}) {
   f.type = text => { f.box.value = text; f.api.draftChanged(); };
   f.id = () => f.run('drafts.activeId()');
   f.draft = id => f.run(`drafts.get(${JSON.stringify(id)})`);
-  f.provider = () => f.requests.find(([url]) => url.startsWith('https://'))?.[1];
+  f.provider = () => f.requests.find(([url]) => url === '/api/note-writer' || url.startsWith('https://'))?.[1];
   f.release = () => release?.();
   return f;
 }

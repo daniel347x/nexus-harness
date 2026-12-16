@@ -127,7 +127,7 @@ test('failed RA&S keeps raw words and base and never calls Save', async () => {
   assert.equal(n.saved.length, 0); assert.equal(n.c.state().pills[id].text, 'Keep this raw note.');
   assert.equal(snapshotPill(f, id).meta.base, 'Original saved base.');
   assert.equal(f.ctx.opcNoteEditor.status(key), 'failed');
-  assert.ok(f.state.notices.some(n => n.text.includes('provider refused')));
+  assert.ok(f.state.notices.some(n => n.text.includes('Refine & Save stopped') && n.text.includes('Refine failed') && n.text.includes('words kept')));
 });
 
 test('the note uses the page microphone, exact doubt cleanup and final structure before Save, not its own lane', async () => {
@@ -175,8 +175,7 @@ test('the ordinary note writer waits for checked blocks in the core slot and pub
   const rows = f.q('.opc-note-picker-list').children;
   rows[1].querySelector('input').checked = true; f.q('.opc-note-picker-ok').click();
   await n.c.settled();
-  const envelope = f.ctx.opcNoteEditor.noteParts.envelope(pill(n.c).text);
-  assert.equal(envelope.body, blocks[1]); assert.equal(pill(n.c).undo, 'Existing note instruction.');
+  assert.equal(pill(n.c).text, blocks[1]); assert.equal(pill(n.c).undo, 'Existing note instruction.');
   assert.equal(snapshotPill(f, id).text, pill(n.c).text);
   assert.equal(n.c.state().order['note:' + key].length, 1);
   f.q('.opc-note-undo').click(); assert.equal(f.q('textarea').value, 'Existing note instruction.');
@@ -195,7 +194,7 @@ test('Full then Save closes at admission, keeps every writer block and acknowled
   complete(); await settle();
   assert.equal(saved[0].capture.base, 'Original saved base.');
   assert.equal(snapshotPill(f, id).undo, 'Writer source.');
-  assert.equal(f.ctx.opcNoteEditor.noteParts.envelope(saved[0].text).body, blocks.join('\n\n---\n\n'));
+  assert.equal(saved[0].text, blocks.join('\n\n---\n\n'));
   assert.equal(n.after.length, 0);
   acknowledge(true); await n.c.settled();
   assert.equal(n.c.state().pills[id], undefined);

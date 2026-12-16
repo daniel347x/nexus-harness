@@ -1,0 +1,176 @@
+<!doctype html><meta charset="utf-8"><title>Desktop draft deletion and stale Refine recovery</title>
+<style>body{background:#111;color:white}iframe{width:800px;height:650px;border:0}pre{white-space:pre-wrap}</style>
+<div id="editors"></div><pre id="results">running…</pre>
+<script>
+(async()=>{
+  const checks=[],sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+  const check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw Error(name);};
+  const until=async(fn,what)=>{for(let n=0;n<300;n++){if(fn())return;await sleep(10);}throw Error(what+' did not settle');};
+  const baseline=new URLSearchParams(location.search).has('baseline');
+  const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+  const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+  const WORDS='The cyan draft contains these complete invented words.';
+  window.desktopDeleteFixture={};
+  try{
+    // This is the runner's disposable origin and profile, never a production pane origin or browser profile.
+    localStorage.clear();
+    const names=['refine-defaults.js','refine-core.js','refine-settings.js','context-service.js','edit-records.js','drafts.js'];
+    const [html,css,draftCss,...scripts]=await Promise.all(['index.html','style.css','drafts.css',...names,'app.js'].map(read));
+    async function open(name){
+      const fx=desktopDeleteFixture[name]||={errors:[],calls:[],confirmations:0};
+      fx.api=null;
+      const mock=`{
+        const fx=parent.desktopDeleteFixture[${JSON.stringify(name)}],owner=${JSON.stringify(name)};
+        addEventListener('error',event=>fx.errors.push(event.message));
+        addEventListener('unhandledrejection',event=>fx.errors.push(String(event.reason?.message||event.reason)));
+        Object.defineProperty(window,'sessionStorage',{configurable:true,value:{getItem:()=>owner,setItem:()=>{}}});
+        Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});
+        Object.defineProperty(navigator,'sendBeacon',{configurable:true,value:()=>true});
+        window.confirm=()=>{fx.confirmations++;return true;};
+        const set=Storage.prototype.setItem,get=Storage.prototype.getItem;
+        let unverified=null;
+        Storage.prototype.setItem=function(key,value){
+          if(fx.failVersions&&String(key).startsWith('pane_drafts_v1:'))throw new DOMException('Fixture version write failed.','QuotaExceededError');
+          const result=set.call(this,key,value);
+          if(fx.failReadback&&String(key).startsWith('pane_drafts_v1:'))unverified=key;
+          return result;
+        };
+        Storage.prototype.getItem=function(key){
+          if(fx.failReadback&&key===unverified)throw new Error('Fixture version readback failed.');
+          return get.call(this,key);
+        };
+        localStorage.setItem('refine_provider','anthropic');localStorage.setItem('refine_anthropic_model','claude-opus-5-5');
+        window.fetch=async url=>{throw Error('No live transport permitted: '+url);};
+      }`;
+      const stub=`{
+        const fx=parent.desktopDeleteFixture[${JSON.stringify(name)}],core=opcRefineCore;
+        window.opcRefineCore={...core,callWithRetry:options=>new Promise((resolve,reject)=>{
+          fx.calls.push({resolve,reject});
+          options.signal?.addEventListener('abort',()=>reject(Object.assign(Error('Refine canceled.'),{userCanceled:true})),{once:true});
+        })};
+      }`;
+      const tail=scripts.at(-1).replace(/main\(\);\s*$/,'')+`
+        wire(); state.backend='claude'; localStorage.setItem(K.nativeNoContext,'true');
+        parent.desktopDeleteFixture[${JSON.stringify(name)}].api={drafts:()=>drafts,refine,switchDraft,draftAction,jobs};
+      `;
+      const frame=fx.frame||document.createElement('iframe');fx.frame=frame;
+      if(!frame.parentNode)document.getElementById('editors').append(frame);
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"[^>]*><\/script>/g,'')
+        .replace('</head>',()=>'<style>'+css+draftCss+'</style></head>')
+        .replace('</body>',()=>[mock,...scripts.slice(0,2),stub,...scripts.slice(2,-1),tail].map(text=>'<script>'+safe(text)+'<\/script>').join('')+'</body>');
+      await until(()=>fx.api?.drafts()?.active(),'desktop '+name);
+      fx.w=frame.contentWindow;fx.doc=fx.w.document;fx.store=fx.api.drafts();fx.box=fx.doc.getElementById('transcript');
+      fx.type=text=>{fx.box.value=text;fx.box.dispatchEvent(new fx.w.Event('input',{bubbles:true}));};
+      fx.remove=id=>fx.doc.querySelector('.dr-pick[data-id="'+id+'"]').parentNode.querySelector('.dr-delete').click();
+      return fx;
+    }
+    const a=await open('tab-a');
+    a.type('Yellow draft stays.');
+    a.api.switchDraft(null);a.type(WORDS);const id=a.store.activeId();
+    a.store.mark(id,'refining'); // A persisted mark with no AbortController: the orphan being investigated.
+    const b=await open('tab-b');
+    await sleep(100);
+    check('Two actual desktop pages share the real browser store without a real Refine job',a.api.jobs.size===0&&b.api.jobs.size===0&&b.store.get(id)?.text===WORDS);
+    // An unrelated index event reloads metadata through the same storage listener used by another open tab.
+    a.w.localStorage.setItem('pane_drafts_v1',a.w.localStorage.getItem('pane_drafts_v1')+' ');
+    await sleep(100);
+    check(baseline?'Baseline: storage sync restores the stale Refining mark':'Storage sync never restores a stale Refining mark',
+      baseline?b.store.get(id)?.mark==='refining':b.store.get(id)?.mark!=='refining');
+    b.remove(id);await sleep(250);
+    check('The actual pill X asked once and the delete action ran',b.confirmations===1&&/draft deleted/.test(b.doc.getElementById('status').textContent));
+    check(baseline?'Baseline: the other page rewrites the deleted cyan draft and the pill returns':'An idle peer does not rewrite a deleted cyan draft',
+      baseline?b.store.get(id)?.text===WORDS:!b.store.get(id)&&!a.store.get(id));
+    await open('tab-b');await sleep(100);
+    check(baseline?'Baseline: the resurrected draft survives a full document reload':'Deletion remains deleted after a full document reload',
+      baseline?b.store.get(id)?.text===WORDS:!b.store.get(id));
+    if(!baseline){
+      b.api.switchDraft(null);b.type('A fresh draft deletes normally.');
+      const fresh=b.store.activeId();b.remove(fresh);await sleep(150);
+      check('A fresh draft deletes normally with the same X action',!b.store.get(fresh)&&!a.store.get(fresh));
+
+      a.api.switchDraft(null);a.type('These words are genuinely mid Refine.');
+      const liveId=a.store.activeId(),pending=a.api.refine();
+      await until(()=>a.calls.length,'actual held Refine');
+      b.api.switchDraft(null);b.type('An unrelated other-tab edit.');
+      await sleep(150);
+      check('A real in-flight Refine keeps its words and live job through storage events',
+        a.api.jobs.has(liveId)&&a.store.get(liveId)?.text==='These words are genuinely mid Refine.'&&
+        a.store.get(liveId)?.mark==='refining'&&a.box.dataset.draftRefining==='true');
+      b.remove(liveId);await sleep(150);
+      check('Deleting another tab copy cannot discard words held by a real live Refine',
+        a.api.jobs.has(liveId)&&a.store.get(liveId)?.text==='These words are genuinely mid Refine.'&&a.store.get(liveId)?.mark==='refining');
+      a.calls.at(-1).resolve({text:'These words were refined.',cost:0,estimated:false});
+      await pending;
+      check('The held real Refine applies to its own draft and keeps its complete Undo',
+        a.store.get(liveId)?.text==='These words were refined.'&&a.store.get(liveId)?.alt?.text==='These words are genuinely mid Refine.'&&!a.api.jobs.has(liveId));
+      await open('tab-a');
+      check('Reload keeps the finished Refine words and Undo without starting another job',
+        a.store.get(liveId)?.text==='These words were refined.'&&a.store.get(liveId)?.alt?.text==='These words are genuinely mid Refine.'&&a.calls.length===1&&a.api.jobs.size===0);
+      a.api.switchDraft(null);a.type('A reload during Refine must keep these exact words.');
+      const interruptedId=a.store.activeId();void a.api.refine();
+      await until(()=>a.calls.length===2,'second held Refine');
+      await open('tab-a');await sleep(100);
+      check('Reload during a real Refine keeps the exact words but not an orphaned job or pulse',
+        a.store.get(interruptedId)?.text==='A reload during Refine must keep these exact words.'&&
+        a.store.get(interruptedId)?.mark==='failed'&&a.api.jobs.size===0&&a.box.dataset.draftRefining==='false'&&a.calls.length===2);
+
+      // Seed the pre-fix deleted slot and a later resurrection, including the legacy single-box mirror.
+      // Both real desktop documents are unloaded first; this is not a write to any production origin.
+      a.frame.remove();b.frame.remove();localStorage.clear();
+      const zombie='cccccccccccc',alt={text:'Original cyan words.',kind:'original',at:100};
+      localStorage.setItem('pane_drafts_v1:'+zombie,JSON.stringify({schemaVersion:1,id:zombie,color:1,text:WORDS,
+        rev:4,createdAt:100,updatedAt:300,mark:'refining',alt}));
+      localStorage.setItem('pane_drafts_v1',JSON.stringify({schemaVersion:1,order:[zombie],active:zombie,
+        deleted:{text:WORDS,alt,color:1,at:200}}));
+      localStorage.setItem('pane_draft',WORDS);
+      const repaired=await open('repair');
+      check('Reload stops the stale pulse without guessing a draft identity from the old bin',
+        repaired.store.get(zombie)?.text===WORDS&&repaired.box.value===WORDS&&!repaired.doc.querySelector('.dr-pick[data-mark="refining"]'));
+      check('The old bin and the stopped draft both retain their complete words and original',
+        repaired.store.get(zombie)?.alt?.text==='Original cyan words.'&&
+        repaired.store.deleted()?.text===WORDS&&repaired.store.deleted()?.alt?.text==='Original cyan words.');
+      await open('repair');
+      check('A second reload keeps the words without restoring the stale pulse',
+        repaired.store.get(zombie)?.text===WORDS&&repaired.store.get(zombie)?.mark==='failed'&&repaired.api.jobs.size===0);
+      repaired.remove(zombie);await open('repair');
+      check('A later deliberate deletion stays deleted after a full document reload',!repaired.store.get(zombie)&&repaired.box.value==='');
+      await repaired.api.draftAction('restore',repaired.store.activeId());
+      check('Restore deleted deliberately recovers the full cyan words and Undo',
+        repaired.box.value===WORDS&&repaired.store.active()?.alt?.text==='Original cyan words.');
+      check('The repaired desktop has no unhandled errors',repaired.errors.length===0);
+      if(new URLSearchParams(location.search).has('memory')){
+        repaired.frame.remove();
+        for(const failure of ['write','readback']){
+          localStorage.clear();
+          const owner=await open('memory-'+failure);
+          owner.type('Invented raw words before the failed Refine save.');
+          const target=owner.store.activeId();
+          owner.failVersions=failure==='write';owner.failReadback=failure==='readback';
+          const pending=owner.api.refine();await until(()=>owner.calls.length===1,'held memory-only Refine');
+          owner.calls[0].resolve({text:'Invented cleaned words after Refine.',cost:0,estimated:false});
+          await pending;
+          check(failure+': a failed Refine save keeps the current words and full Undo in memory',
+            owner.store.get(target)?.memoryOnly===true&&owner.store.get(target)?.text==='Invented cleaned words after Refine.'&&
+            owner.store.get(target)?.alt?.text==='Invented raw words before the failed Refine save.'&&owner.api.jobs.size===0);
+          owner.failVersions=false;owner.failReadback=false;
+          owner.remove(target);
+          check(failure+': the confirmed X removes the pill and its unverified physical and memory owners',
+            owner.confirmations===1&&!owner.store.get(target)&&
+            !Object.keys(localStorage).filter(key=>key.startsWith('pane_drafts_v1:')).some(key=>JSON.parse(localStorage.getItem(key)).key===target));
+          owner.store.sync({key:'pane_drafts_v1'});
+          await open('memory-'+failure);
+          check(failure+': a full document reload cannot discover the deleted draft again',!owner.store.get(target));
+          await owner.api.draftAction('restore',owner.store.activeId());
+          check(failure+': Restore deleted keeps complete current words and Undo',
+            owner.box.value==='Invented cleaned words after Refine.'&&owner.store.active()?.alt?.text==='Invented raw words before the failed Refine save.');
+          check(failure+': the fixture reported no unhandled errors',owner.errors.length===0);
+          owner.frame.remove();
+        }
+      }
+    }
+    check('No fixture page reported an unhandled error',a.errors.length===0&&b.errors.length===0);
+    document.body.dataset.testPassed='true';
+  }catch(error){checks.push({name:'exception',passed:false,error:String(error.stack||error)});document.body.dataset.testPassed='false';}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks},null,2);
+})();
+</script>

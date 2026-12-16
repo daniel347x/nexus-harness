@@ -25,7 +25,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
     const contextService = await read('context-service.js');
     const [html, conversationReader, app, defaults, refineCore, refineSettings, refineView, ocJournal, drafts, historyHTML, model, viewer, css, order]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'refine-view.js', 'opencode-manager.js', 'drafts.js', 'sessions.html', 'conversation.js', 'sessions.js', 'sessions.css', 'manager-order.js'].map(read));
     const historyJS=model+'\n'+viewer;
-    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const sharedBase=new URL('../static/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),scripts=parts=>parts.map(s=>'<script>'+safe(s)+'<\/script>').join('');
     const env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32),U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000',now=Date.now()/1000;

@@ -215,7 +215,7 @@ function menuStore(doc, journal = {star: 0}) {
   return store;
 }
 
-// A store with notes but no menu: the note text owns the paint key's last slot.
+// A store with notes but no menu: the note text keeps its place in the paint key after the aloud slot.
 function noteStore(doc) {
   return {
     available: true, gone: () => false,
@@ -370,18 +370,19 @@ test('U27 P8 aloud dispatches the exact item without jump hold or mark', async t
 });
 
 test('U27 P8 aloud changes its key slot and an unchanged key touches no row', async t => {
-  await t.test('aloud is one slot right after width, and the note text stays last', () => {
+  await t.test('aloud is one slot right after width, and the note text and later slots keep their places', () => {
     const f = fixture(doc => noteStore(doc));
     f.paint({aloud: () => {}});
     const row = f.row('you:u-a');
     assert.ok(row, 'the fixture lists the noted user row');
     assert.ok(Array.isArray(row.paintKey), 'the painter records each row’s paint key');
-    assert.equal(row.paintKey.length, 43,
-      'U27 P8 interface absent: the paint key carries exactly one new slot');
+    assert.equal(row.paintKey.length, 45,
+      'the paint key carries the aloud slot plus the later tag and Desk decision slots');
     assert.equal(row.paintKey[38], 'You', 'the you slot still precedes width');
     assert.equal(row.paintKey[39], WIDTH, 'width stays at its old index');
     assert.equal(row.paintKey[40], true, 'the new slot sits immediately after width');
-    assert.equal(row.paintKey.at(-1), 'the note text', 'the note text stays last');
+    assert.equal(row.paintKey[42], 'the note text', 'the note text keeps its fixed slot');
+    assert.equal(row.paintKey.at(-1), false, 'the tag offered slot stays last');
     f.resetOps();
     f.paint({aloud: null});
     const off = f.row('you:u-a');
@@ -389,7 +390,7 @@ test('U27 P8 aloud changes its key slot and an unchanged key touches no row', as
     assert.ok(subtreeOps(row) > 0, 'the changed slot repaints the row');
     assert.equal(off.paintKey[39], WIDTH, 'width keeps its index after the toggle');
     assert.equal(off.paintKey[40], false, 'the slot follows the callback');
-    assert.equal(off.paintKey.at(-1), 'the note text', 'the note text stays last after the toggle');
+    assert.equal(off.paintKey[42], 'the note text', 'the note text keeps its place after the toggle');
     assert.equal(off.querySelector('.round-aloud'), null, 'no callback: no icon');
   });
 

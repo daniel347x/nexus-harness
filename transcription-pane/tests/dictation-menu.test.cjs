@@ -11,9 +11,9 @@ const vm = require('node:vm');
 const { pane } = require('./pane-fixture.cjs');
 
 function fixture({ modules = true } = {}) {
-  const f = pane({ response: { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned whole.' }] } });
-  f.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
-  vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', f.ctx);
+  const f = pane({ response: { schemaVersion: 1, text: 'Cleaned whole.' } });
+  f.api.state.ocManagerTarget = { backend: 'opencode', sessionId: 'ses_offline', witness: 'w-offline', title: 'Offline Manager', agent: 'manager' };
+  f.plainContext('ses_offline', '[USER]\nEarlier.');
   // The page's modules, as stand-ins that record what the page asks of them.
   f.pasted = []; f.teams = [];
   if (modules) {
@@ -33,7 +33,7 @@ function fixture({ modules = true } = {}) {
 }
 const key = (f, k, mods = {}) => f.fire('keydown', { key: k, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, ...mods });
 const sends = f => f.requests.filter(([url]) => url === '/api/send').map(([, body]) => body);
-const calls = f => f.requests.filter(([url]) => url.startsWith('https://'));
+const calls = f => f.requests.filter(([url]) => url === '/api/note-writer' || url.startsWith('https://'));
 const moreOpen = f => f.el('more-menu').hidden === false;
 const rasOpen = f => f.el('ras-menu').hidden === false;
 const settle = () => new Promise(setImmediate);
@@ -103,7 +103,7 @@ test('Ctrl+Alt+Shift+R is Refine, then Send: one Refine, then the refined box se
     assert.equal(e.defaultPrevented, true);
     for (let i = 0; i < 20 && !sends(f).length; i++) await settle();
     assert.equal(calls(f).length, 1);
-    assert.deepEqual(sends(f).map(body => body.text), ['Cleaned whole.']);
+    assert.deepEqual(sends(f).map(body => body.submitted), ['Cleaned whole.']);
   }
 });
 

@@ -1,4 +1,5 @@
-// Memory-only selected-call reader. Deliberate Inspect clicks, not Send's target, own this state.
+// On-demand tool reading: the Tool Inspector holds one call the reader clicked, and reads it from the V2 native
+// route when it is clicked. Deliberate Inspect clicks, not Send's target, own this pane.
 (function () {
   'use strict';
   const $ = id => document.getElementById(id);
@@ -10,21 +11,19 @@
   const wrap = { input: true, output: true };
   // Block ordinals the reader switched to Source; cleared by each new deliberate Inspect.
   const sourceChoice = { input: new Set(), output: new Set() };
-  const { rawMembers, toolSnapshotText, bytes, size, SIZE_NOTE, emphasizeToolSize } = opcToolText;
+  const { bytes, size, SIZE_NOTE, emphasizeToolSize } = opcToolText;
   // Pretty JSON, Readable text, Markdown and the painter, shared with the phone page.
   const { snapshotViews, regionView, paint, forget, callTimeText, elapsedText, isRunningStatus } = opcToolReading;
   const sizeLabels = new WeakMap();
-  let cursor = null, selected = null, snapshot = null, generation = 0;
-  let polling = false, nextRead = 0, failures = 0, terminal = false, disconnected = false;
-  let recordController = null, artifactController = null, artifactSnapshot = null;
+  let selected = null, snapshot = null, generation = 0;
+  let artifactController = null, artifactSnapshot = null;
   // The held call's ONE shared recorded-diff reader (diff-view.js) and the snapshot diff it was last given.
   let diffReader = null, diffValue = null;
   // The conversation frame's item-stars client the head row's ☆ listens to (paintStar), and how to stop listening.
   let starClient = null, starUnsubscribe = null;
 
   async function json(url, options = {}) {
-    const response = await fetch(url, { cache: 'no-store', ...options,
-      signal: options.signal || AbortSignal.timeout(12000) });
+    const response = await fetch(url, { cache: 'no-store', ...options });
     // The server already bounds upstream reads; also bound retained browser response bytes.
     const reader = response.body.getReader();
     const decoder = new TextDecoder(); let text = '', bytes = 0;
@@ -44,13 +43,6 @@
       const error = new Error(data.error || `HTTP ${response.status}`);
       error.status = response.status; throw error;
     }
-    if (url.startsWith('/api/tool-record') && data.backend !== 'claude') {
-      // JSON.parse is for envelope/provenance only. Never stringify its rounded
-      // numeric tool values: retain the validated wire lexemes for presentation.
-      const part = rawMembers(text).get('part');
-      const state = part && rawMembers(part).get('state');
-      data.rawState = state ? rawMembers(state) : new Map();
-    }
     return data;
   }
 
@@ -58,15 +50,16 @@
     $('inspector-note').textContent = text;
     $('inspector-note').classList.toggle('error', error);
   }
-  // The call's own time (the time the conversation shows) in Eastern time, then how long it took when
-  // the stored records carry its result's time. An unsettled record gets elapsed-since-call, explicitly
-  // not a process-liveness claim: a crash can leave a stored running part without its terminal event.
+  // The call's own time (the time the conversation shows) in Eastern time, then how long it took when the
+  // stored records carry its result's time. A record whose own status is open and whose result time is absent is
+  // shown as unsettled with its time since the call: a stored record says what the engine stored, never that a
+  // process is alive now.
   function paintTime(now = Date.now()) {
     if (!snapshot) return;
     const stamp = callTimeText(snapshot.time, NaN);
-    const running = !terminal && !disconnected && !failures && now-snapshot.observedAt<=15000 && isRunningStatus(snapshot.status);
-    const elapsed = running ? elapsedText(snapshot.time, now) : '';
-    const line = stamp ? (running ? stamp + (elapsed ? ' · ' + elapsed + ' since call · no result recorded' : '') :
+    const unsettled = isRunningStatus(snapshot.status) && snapshot.endTime == null;
+    const elapsed = unsettled ? elapsedText(snapshot.time, now) : '';
+    const line = stamp ? (unsettled ? stamp + (elapsed ? ' · ' + elapsed + ' since call · no result recorded' : ' · no result recorded') :
       callTimeText(snapshot.time, snapshot.endTime)) : '';
     const shown = line && '· ' + line;
     if ($('inspector-time').textContent !== shown) $('inspector-time').textContent = shown;
@@ -90,7 +83,7 @@
         }
       }
       if (sizeLabels.has(caption)) emphasizeToolSize(sizeLabels.get(caption), snapshot[kind + 'Bytes']);
-      $('inspector-copy-' + kind).disabled = snapshot.backend === 'claude' && !snapshot[kind + 'Available'];
+      $('inspector-copy-' + kind).disabled = false;
       caption.title = SIZE_NOTE;
       $('inspector-pretty-' + kind).title = pretty[kind] ? `Showing ${reason}; copy always uses original text` : 'Showing original text; copy always uses original text';
     }
@@ -122,47 +115,6 @@
     $('inspector-diff').hidden = true; $('inspector-diff').textContent = '';
   }
 
-  function sameNativeIdentity(a, b) {
-    const keys = ['storeRef', 'sessionRef', 'scopeRef', 'leafRef', 'recordRef', 'sessionUuid', 'scope',
-      'leafUuid', 'recordUuid', 'recordHash', 'blockIndex', 'callId', 'callRef', 'fileEpoch'];
-    return !!a && !!b && Object.keys(a).length === keys.length && Object.keys(b).length === keys.length &&
-      keys.every(key => Object.hasOwn(a, key) && Object.hasOwn(b, key) && a[key] === b[key]);
-  }
-
-  function nativeSnapshot(data, held) {
-    const raw = data.snapshot;
-    const host = held.source === 'host', agy = host && held.provenance === 'host-agy-stored';
-    const provenance = agy ? 'host-agy-stored' : host ? 'host-durable-feed' : 'recorded-jsonl';
-    const rawBackend = agy ? 'antigravity' : 'claude';
-    if (data.schemaVersion !== 1 || data.backend !== 'claude' || data.selection?.backend !== 'claude' ||
-        !sameNativeIdentity(data.identity, held.identity) || !sameNativeIdentity(data.selection.identity, held.identity) ||
-        !raw || raw.schemaVersion !== 1 || raw.backend !== rawBackend || raw.callRef !== held.callRef ||
-        raw.fileEpoch !== held.fileEpoch || data.provenance !== provenance || raw.provenance !== provenance ||
-        (host && (typeof raw.live !== 'boolean' || typeof raw.terminal !== 'boolean' || typeof raw.inputFinal !== 'boolean'))) {
-      throw Object.assign(new Error('Selected native source/identity changed'), { status: 409 });
-    }
-    const result = { backend: 'claude', status: raw.status, artifactRef: raw.artifactRef,
-      live:host && raw.live, terminal:!host || raw.terminal,
-      time: typeof raw.time === 'number' ? raw.time * 1000 : null,
-      endTime: typeof raw.resultTime === 'number' ? raw.resultTime * 1000 : null };
-    for (const kind of ['input', 'output']) {
-      const available = raw[kind + 'Availability'] === 'stored', count = raw[kind + 'Bytes'];
-      if (available ? typeof raw[kind] !== 'string' || !Number.isSafeInteger(count) || count < 0 || bytes(raw[kind]) !== count :
-          raw[kind] !== null || count !== null) {
-        throw Object.assign(new Error('Invalid native raw snapshot availability/count'), { status: 409 });
-      }
-      result[kind] = available ? raw[kind] : '';
-      result[kind + 'Available'] = available;
-      result[kind + 'Bytes'] = count;
-      result[kind + 'Label'] = available ? `${kind === 'input' ? 'Input' : 'Output'} stored (${size(count)})` :
-        `${kind === 'input' ? 'Input' : 'Output'} · ${raw[kind + 'Availability'] || 'unavailable'} · —`;
-      if (host && kind === 'input' && available && !raw.inputFinal) result.inputLabel += ' · not-final fragment';
-    }
-    // Only after identity and counts validate: the server's normalized diff, carried as is (never derived here).
-    result.diff = raw.diff ?? null;
-    return result;
-  }
-
   function resetArtifact() {
     artifactController?.abort(); artifactSnapshot = null;
     $('inspector-artifact').hidden = true; $('inspector-artifact-read').hidden = true;
@@ -173,13 +125,12 @@
   //   id=opc-pane@readArtifact,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Explicit contained saved-artifact view with held call/epoch/generation guards; separate raw Copy/count never replaces the recorded result.,
+  //   comment=Explicit contained saved-artifact view with held call/generation guards; separate raw Copy/count never replaces the recorded result.,
   // ]
   async function readArtifact() {
     if (!selected || snapshot?.backend !== 'claude' || !snapshot.artifactRef || artifactController) return;
     const held = selected, version = generation, ref = snapshot.artifactRef;
     const controller = new AbortController(); artifactController = controller;
-    const timeout = setTimeout(() => controller.abort(), 12000);
     try {
       const query = new URLSearchParams({ artifactRef: ref, callRef: held.callRef, fileEpoch: held.fileEpoch });
       const data = await json('/api/claude/artifact?' + query, { signal: controller.signal });
@@ -196,14 +147,14 @@
     } catch (error) {
       if (version === generation && selected === held) note(`Saved artifact unavailable: ${error.message} · recorded result retained`, true);
     } finally {
-      clearTimeout(timeout); if (artifactController === controller) artifactController = null;
+      if (artifactController === controller) artifactController = null;
     }
   }
 
-  // Drops the held call's reads, diff reader, artifact and text: the common start of a new held call and of the empty pane.
+  // Drops the held call's diff reader, artifact and text: the common start of a new held call and of the empty pane.
   function blank(title) {
-    generation++; recordController?.abort(); resetArtifact(); clearDiff();
-    snapshot = null; terminal = false; disconnected = false; failures = 0; nextRead = 0;
+    generation++; resetArtifact(); clearDiff();
+    snapshot = null;
     forget(input); forget(output);
     sourceChoice.input.clear(); sourceChoice.output.clear();
     $('inspector-title').textContent = title;
@@ -237,7 +188,7 @@
   //   id=opc-pane@inspectorStar,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The head row's ☆ for the held call, left of ✕ clear: its star {key, ref} is the one the conversation frame stamped on that call's bar (sessions.js opcDesktopView.starOf, by the held callRef), set and painted through that frame's own item-stars client, so this ☆ and the bar's are one state. Repainted on every selection poll and on the client's changes; a call held from CodeNomad or another tab that the frame does not show has no ☆.,
+  //   comment=The head row's ☆ for the held call, left of ✕ clear: its star {key, ref} is the one the conversation frame stamped on that call's bar (sessions.js opcDesktopView.starOf, by the held callRef), set and painted through that frame's own item-stars client, so this ☆ and the bar's are one state. Repainted on every held call and on the client's changes; a call the frame does not show has no ☆.,
   // ]
   function paintStar() {
     const button = $('inspector-star'), held = heldStar();
@@ -251,112 +202,6 @@
     held.stars.paint(button, held.star);
   }
 
-  // @beacon[
-  //   id=opc-pane@selectInspection,
-  //   slice_labels=opc-pane,opc-codenomad-tools,
-  //   kind=ast,
-  //   comment=Independent epoch/revision cursor: only deliberate Inspect selections replace the held call (and drop the old call's diff reader); stale reads cannot resurrect an old one. A same-epoch empty mailbox (✕ clear, the conversation-switch auto-clear, another tab) empties the pane; a new epoch (pane-server restart) keeps the last snapshot, labeled.,
-  // ]
-  function selectInspection(mail) {
-    const key = `${mail.epoch}:${mail.revision}`;
-    if (cursor === key) return;
-    cursor = key;
-    if (!mail.selection) {
-      if (selected?.v2) return;
-      if (selected?.epoch === mail.epoch) unhold();
-      else if (selected) {
-        generation++; recordController?.abort(); disconnected = true;
-        note('Selection relay restarted. Last snapshot retained; click Inspect again to reconnect.', true);
-      }
-      return;
-    }
-    const held = { epoch: mail.epoch, revision: mail.revision, ...mail.selection };
-    blank(held.toolName || held.association?.toolName || 'Tool inspector');
-    selected = held;
-    panel.classList.toggle('held', true);
-    $('inspector-outer-divider').hidden = false;
-    $('inspector-clear').disabled = false;
-    const nativeWho = selected.provenance === 'host-agy-stored' ? 'Neon' : 'Claude';
-    $('inspector-origin').textContent = selected.backend === 'claude' ?
-      `${nativeWho} · ${selected.sessionTitle || 'Session'} · ${selected.identity?.sessionUuid}\n${selected.workspaceName} · ${selected.source} · read-only\n${selected.identity?.scope} · record ${selected.identity?.recordUuid} · block ${selected.identity?.blockIndex} · call ${selected.identity?.callId}` :
-      `OpenCode · ${selected.sessionTitle || 'Session'} · ${selected.sessionId}\n${selected.workspaceName || 'Workspace'} · ${selected.origin} · ${selected.instanceId}\nmessage ${selected.messageId} · part ${selected.partId}`;
-    note('Reading selected stored call…'); // Incoming selections never focus an element.
-  }
-
-  // @beacon[
-  //   id=opc-pane@clearInspection,
-  //   slice_labels=opc-pane,opc-codenomad-tools,
-  //   kind=ast,
-  //   comment=The head row's ✕ clear: empties the pane at once and compare-and-clears the held call on the server, so every tab empties too; a newer click already in the mailbox is never cleared (it shows on the next poll).,
-  // ]
-  async function clearInspection() {
-    if (!selected) return;
-    if (selected.v2) { unhold(); return; }
-    const { epoch, revision } = selected;
-    unhold();
-    try {
-      await json('/api/tool-selection/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ epoch, revision }) });
-    } catch { /* a newer click or a restart replaced it: the next poll shows that */ }
-  }
-
-  // @beacon[
-  //   id=opc-pane@readInspection,
-  //   slice_labels=opc-pane,opc-codenomad-tools,opc-host-callers,
-  //   kind=ast,
-  //   comment=Refresh one held live nonterminal tool snapshot after 2 s on the 700 ms inspection tick with exponential failure waits from 3 to 15 s; terminal history disconnected or hidden views stop. Preserve cached UTF-8 views normalized diffs and observation clocks; unsettled data is not proof of live process execution.,
-  // ]
-  async function readInspection() {
-    if (!selected || selected.v2 || disconnected || terminal || Date.now() < nextRead || recordController) return;
-    const held = selected, version = generation;
-    const controller = new AbortController(); recordController = controller;
-    const timeout = setTimeout(() => controller.abort(), 12000);
-    try {
-      const data = await json(`/api/tool-record?epoch=${encodeURIComponent(held.epoch)}&revision=${held.revision}`, { signal: controller.signal });
-      if (version !== generation || selected !== held) return;
-      if (data.epoch !== held.epoch || data.revision !== held.revision) throw Object.assign(new Error('Selected tool epoch/revision changed'), {status:409});
-      const native = held.backend === 'claude';
-      if (!native && (data.backend === 'claude' || data.part?.id !== held.partId || data.part?.type !== 'tool'))
-        throw Object.assign(new Error('Selected tool association changed'), {status:409});
-      // OpenCode: the server normalizes the diff beside the raw part (data.diff); raw text and counts stay toolSnapshotText's.
-      const rawSnapshot = native ? nativeSnapshot(data, held) : { ...toolSnapshotText(data.part.state || {}, data.rawState),
-        time: data.part.state?.time?.start ?? null, endTime: data.part.state?.time?.end ?? null, diff: data.diff ?? null }, status = rawSnapshot.status;
-      const inputText = rawSnapshot.input, outputText = rawSnapshot.output;
-      if (new TextEncoder().encode(inputText + outputText).length > SNAPSHOT_LIMIT) throw new Error('Selected input/output exceeds the 8 MiB snapshot limit; nothing cropped');
-      // Views budgeted for every pretty/readable/raw combination, computed once per snapshot.
-      snapshot = { ...rawSnapshot, observedAt:Date.now(), views: snapshotViews(inputText, outputText) };
-      // Only explicit host projection permits polling a selected live call.
-      // Missing transcript output never implies native activity; history stops.
-      terminal = native ? (!rawSnapshot.live || rawSnapshot.terminal) :
-        ['completed', 'error', 'cancelled', 'aborted'].includes(status) || !!data.messageCompleted;
-      failures = 0; nextRead = Date.now() + 2000;
-      render();
-      note(`${status}${data.messageCompleted && !['completed', 'error'].includes(status) ? ' · message ended' : ''} · stored snapshot ${new Date(data.fetchedAt || Date.now()).toLocaleTimeString()}${terminal ? ' · automatic refresh stopped' : ''}`);
-    } catch (error) {
-      if (version !== generation || selected !== held) return;
-      failures++; nextRead = Date.now() + Math.min(15000, 3000 * 2 ** Math.min(failures - 1, 3));
-      terminal = [400, 403, 404, 409, 413].includes(error.status);
-      note(`${error.message || 'Read timed out'}${snapshot ? ' · last successful snapshot retained' : ''} · ${held.sourceError ? 'click Inspect again to recheck the source' : 'refresh to retry'}${terminal ? ' · automatic refresh stopped' : ''}`, true);
-    } finally {
-      clearTimeout(timeout);
-      if (recordController === controller) recordController = null;
-    }
-  }
-
-  async function pollInspection() {
-    if (polling || document.hidden) return;
-    polling = true;
-    try {
-      const mail = await json('/api/tool-selection');
-      if (typeof mail.epoch !== 'string' || !Number.isInteger(mail.revision)) throw new Error('Invalid selection relay');
-      selectInspection(mail);
-      render();
-      paintStar(); // the held call's ☆ follows its bar in the conversation (a star gained, a fresh ref, another call)
-      await readInspection();
-    } catch (error) {
-      if (selected) note(`Selection relay unavailable: ${error.message} · held call retained`, true);
-    } finally { polling = false; }
-  }
   function resize(divider, container, property, initial, minimum, maximum) {
     let percentage = initial, dragging = null;
     const apply = value => {
@@ -401,14 +246,14 @@
   //   id=opc-v2@showV2Tool,
   //   slice_labels=opc-pane,opc-v2,opc-v2-conversation,
   //   kind=ast,
-  //   comment=Direct-mount V2 tool inspection entry point on desktop Tool Inspector: fetches full input/output on demand via GET /api/v2/sessions/<id>/tools/<call_id>, paints through the existing Pretty/Readable/Wrap/Copy/Clear views, and displays calm 503/unavailable notices without touching V1 selection relay state.,
+  //   comment=Direct-mount V2 tool inspection entry point on desktop Tool Inspector: on the click, fetches the full input/output on demand via GET /api/v2/sessions/<id>/tools/<call_id>, paints through the existing Pretty/Readable/Wrap/Copy/Clear views, and surfaces a 503 or an unavailable body as its own visible notice. No relay, no poll and no state of its own.,
   // ]
   function showV2Tool({ sessionId, sessionTitle, runtime, turn, tool, fetchDetail } = {}) {
     if (!panel || !sessionId || !tool?.id || typeof fetchDetail !== 'function') return false;
     blank(tool.name || 'Tool inspector');
     const version = generation;
-    const who = runtime === 'antigravity' ? 'Neon' : runtime === 'opencode' ? 'OpenCode' : 'Claude';
-    const held = { v2: true, backend: runtime || 'claude', sessionId, callId: tool.id, reload: null };
+    const who = runtime === 'antigravity' ? 'Neon' : runtime === 'opencode' ? 'OpenCode' : runtime === 'claude' ? 'Claude' : 'engine not recorded';
+    const held = { v2: true, backend: runtime || null, sessionId, callId: tool.id, reload: null };
     selected = held;
     panel.classList.toggle('held', true);
     $('inspector-outer-divider').hidden = false;
@@ -423,7 +268,6 @@
         if (version !== generation || selected !== held) return;
         const t = (data && data.tool) || {};
         if (!t.available) {
-          terminal = true;
           note(t.reason || 'Native tool body unavailable.', true);
           return;
         }
@@ -435,8 +279,6 @@
           backend: 'v2',
           status: t.status || tool.status || 'ok',
           artifactRef: null,
-          live: false,
-          terminal: true,
           time: typeof turn?.ts === 'number' ? turn.ts : null,
           endTime: null,
           input: inText,
@@ -448,15 +290,12 @@
           outputBytes: outBytes,
           outputLabel: `Output (${size(outBytes)}${t.output_truncated ? ' · truncated at 2 MB' : ''})`,
           diff: null,
-          observedAt: Date.now(),
           views: snapshotViews(inText, outText),
         };
-        terminal = true;
         render();
         note(`${snapshot.status} · loaded on demand from V2`);
       } catch (err) {
         if (version !== generation || selected !== held) return;
-        terminal = true;
         const msg = err?.unavailable ? 'Manager App V2 unavailable (restarting?) — click refresh to retry.' : (err?.message || 'Tool fetch failed');
         note(msg, true);
       }
@@ -468,9 +307,9 @@
 
   $('inspector-retry').onclick = () => {
     if (selected?.v2 && typeof selected.reload === 'function') { void selected.reload(); return; }
-    terminal = false; nextRead = 0; failures = 0; void pollInspection();
+    note('Nothing to re-read: click a tool in the conversation to inspect it.', false);
   };
-  $('inspector-clear').onclick = () => { void clearInspection(); };
+  $('inspector-clear').onclick = () => unhold();
   // One tap stars or unstars the held call, with no confirmation; the frame's client is optimistic and rolls back itself.
   if ($('inspector-star')) $('inspector-star').onclick = () => {
     const held = heldStar(); if (held) void held.stars.set(held.star, !held.stars.isStarred(held.star.key));
@@ -495,7 +334,7 @@
     toggle.checked = true; // Page-local defaults, not persistent settings.
     toggle.onchange = () => { pretty[kind] = toggle.checked; readingToggle.disabled = !toggle.checked; render(); };
     $('inspector-copy-' + kind).onclick = async () => {
-      if (!snapshot || snapshot.backend === 'claude' && !snapshot[kind + 'Available']) return;
+      if (!snapshot) return;
       const version = generation;
       // Always the held raw snapshot, even when presentation is pretty or repaint
       // is deferred by a text selection. Manual browser selection copies the view.
@@ -507,12 +346,9 @@
   // held(): which call the pane holds, read by the sessions frame to clear a call that belongs to another conversation.
   globalThis.opcToolInspector = Object.freeze({ heldCallRef: () => selected?.callRef || null,
     showV2Tool,
-    held: () => selected && Object.freeze({ epoch: selected.epoch ?? null, revision: selected.revision ?? null, backend: selected.backend || 'opencode',
-      sessionId: selected.sessionId || null, sessionUuid: selected.identity?.sessionUuid || null, v2: !!selected.v2 }) });
+    held: () => selected && Object.freeze({ backend: selected.backend || null,
+      sessionId: selected.sessionId || null, v2: !!selected.v2 }) });
   document.addEventListener('selectionchange', render);
-  document.addEventListener('visibilitychange', () => { void pollInspection(); });
-  setInterval(() => { void pollInspection(); }, 700);
-  // The head row's live elapsed time ticks once a second in place, independent of reads.
+  // The head row's elapsed time ticks once a second in place, from the held record alone: no read, no claim.
   setInterval(() => { if (!document.hidden) paintTime(); }, 1000);
-  void pollInspection();
 })();

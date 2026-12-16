@@ -1,4 +1,4 @@
-/* Manager App v2 thin standalone shell (:9912).
+/* Manager App v2 direct shell (in-process under /v2/ on the Manager App).
  * Programs, Conversation, and Rounds mount the exact shared direct-mount modules
  * (v2-marks-client.js, v2-programs-pane.js, v2-conversation-core.js, v2-rounds-pane.js)
  * with zero duplicated pane code and zero embed iframes.
@@ -49,8 +49,7 @@
 
   function wire() {
     const notifyNewSession = kind => {
-      const target = location.port === '9911' ? '/' : 'http://127.0.0.1:9911/';
-      setStatus(`New ${kind === 'sub' ? 'sub-session' : 'Manager session'} creation runs through the Manager App (${target}).`);
+      setStatus(`New ${kind === 'sub' ? 'sub-session' : 'Manager session'} creation runs through the Manager App (/).`);
     };
 
     if (globalThis.opcV2Programs && $('v2-programs-host')) {

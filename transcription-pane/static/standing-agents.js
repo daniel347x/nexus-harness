@@ -13,7 +13,7 @@
   // status_words, history), read at call time; this file keeps no copy of them.
   const meta = () => (typeof globalThis.opcAppMetadata?.get === 'function' ? globalThis.opcAppMetadata.get() : globalThis.opcAppMetadata);
   const agents = () => meta().standing_agents || [];
-  const POLL_MS = 20000, SLOW_MS = 60000, OPEN_KEY = 'pane_standing_agents_open_v1';
+  const REFRESH_MS = 20000, SLOW_MS = 60000, OPEN_KEY = 'pane_standing_agents_open_v1';
   const WINDOWS = [['24h', '24 h'], ['7d', '7 days'], ['all', 'All']];
   // One page-local diagnostics id, never stored, shared with sessions.js and m.js when they load first.
   const paneTabId = () => globalThis.opcPaneTabId ??= (globalThis.crypto?.randomUUID?.() || 'pane-' + Date.now() + '-' + Math.random().toString(36).slice(2));
@@ -51,7 +51,7 @@
   //   id=opc-pane@standingAgentsDetail,
   //   slice_labels=opc-app-surface,opc-pane,
   //   kind=ast,
-  //   comment=Format one standing agent status row against the agent's own opcAppMetadata standing_agents entry and its declared status_words (in_wake included), with the allocator's and the inbox's own count lines.,
+  //   comment=Format one standing agent status row against its own opcAppMetadata standing_agents entry and its declared status_words (in_wake included), with the allocator's and the inbox's own count lines, and carry the holder's recorded engine (the Room's backend) so its conversation opens by that fact and never by the id's shape.,
   // ]
   function detailOf(id, reading, now) {
     if (!reading) return {word: 'unknown', who: '', detail: 'not read yet', reason: '', page: null, session: null};
@@ -71,7 +71,9 @@
     }
     const detail = (bits.length ? bits.join(' · ') + ' ET' : word === 'stopped' ? 'not running' : '') ;
     return {word, who: s.title || '', detail, reason: word === 'covering' ? '' : s.reason || '', page: s.page || null,
-      session: typeof s.session === 'string' && s.session ? s.session : null, host: s.host || ''};
+      session: typeof s.session === 'string' && s.session ? s.session : null, host: s.host || '',
+      // The engine the reading itself records for its holder (the Room's own `backend`), never guessed from the id.
+      engine: typeof s.backend === 'string' && s.backend ? s.backend : null};
   }
   // The inbox's log as item threads and batches (oc_inbox_agent's events: in · held · urgent · done · replied · batched ·
   // answered · relayed · noted · asked-again · unanswered · unsent · start · stop), oldest first within each.
@@ -139,7 +141,7 @@
   //   id=opc-pane@standingAgentsMount,
   //   slice_labels=opc-pane,opc-allocator-agent,opc-app-surface,
   //   kind=ast,
-  //   comment=Programs' Standing agents group (desktop sidebar and phone Programs): builds its rows once into the page's own section and only repaints text, reads GET /api/standing-agents every 20 s while Programs shows (both agents' own status --json), opens a conversation through opcSidebar.openRunning on the desktop or /m's open-session message on the phone (a Claude session through the live host listing's handles), opens the allocator's Dock in View read as a Dock, and the inbox's GET /api/standing-agents/inbox-log as an Items / Batches / Log sheet. A pane server without the routes is named as needing its restart; nothing is stored.,
+  //   comment=Programs' Standing agents group (desktop sidebar and phone Programs): builds its rows once into the page's own section and only repaints text, reads GET /api/standing-agents every 20 s while Programs shows (both agents' own status --json), opens a conversation through opcSidebar.openRunning on the desktop or /m's open-session message on the phone (a Claude session through the live host listing's handles, an OpenCode one by its ses_ id), opens the allocator's Dock in View read as a Dock, and the inbox's GET /api/standing-agents/inbox-log as an Items / Batches / Log sheet. Every read is gated on the page and its frame being shown; a failed or unreadable read is said on the group's own 'checked' line and on the row it concerns, never kept silent. A pane server without the routes is named as needing its restart; nothing is stored.,
   // ]
   function mount(root, deps = {}) {
     const doc = root.ownerDocument, view = doc.defaultView;
@@ -194,7 +196,7 @@
       body.hidden = !state.open;
       const parts = [];
       for (const agent of agents()) {
-        const r = rows[agent.id], d = state.missing ? {word: 'unknown', who: '', detail: '', reason: '', page: null, session: null}
+        const r = rows[agent.id], d = state.missing ? {word: 'unknown', who: '', detail: '', reason: '', page: null, session: null, engine: null}
           : detailOf(agent.id, state.readings?.[agent.id], t);
         parts.push(agent.icon + ' ' + (state.missing ? '?' : d.word));
         r.row.dataset.status = d.word;
@@ -218,7 +220,11 @@
 
     async function readJson(url, options = undefined) {
       const response = await get(url, options);
-      let data = null; try { data = await response.json(); } catch (_) { data = null; }
+      const text = await response.text();
+      let data = null;
+      // An unreadable reply is its own failure, named with its status: never a null that reads as "no agents".
+      try { data = text ? JSON.parse(text) : null; }
+      catch (error) { throw new Error('the pane server answered HTTP ' + response.status + ' without readable JSON'); }
       return {status: response.status, data};
     }
     async function poll(refresh) {
@@ -240,9 +246,9 @@
     }
     function schedule() {
       view.clearTimeout(state.timer);
-      state.timer = view.setTimeout(() => { if (shown()) void poll(false); else schedule(); }, state.missing ? SLOW_MS : POLL_MS);
+      state.timer = view.setTimeout(() => { if (shown()) void poll(false); else schedule(); }, state.missing ? SLOW_MS : REFRESH_MS);
     }
-    doc.addEventListener('visibilitychange', () => { if (!doc.hidden && now() - state.readAt > POLL_MS) void poll(false); });
+    doc.addEventListener('visibilitychange', () => { if (!doc.hidden && shown()) void poll(false); });
     view.setInterval(() => { if (!doc.hidden) paint(); }, 30000);  // the relative times ("in 12 min") move on their own
 
     // ---- its conversation: the same openers its Programs row uses
@@ -250,16 +256,23 @@
       const d = detailOf(agent.id, state.readings?.[agent.id], now()), sid = d.session;
       if (!sid) return say(agent.id, 'No session to open: it is not running.');
       const name = d.who || agent.name;
+      // Which engine owns the session is the reading's own recorded backend, never a guess from the id's shape.
+      if (!d.engine)
+        return say(agent.id, name + '\'s reading records no engine for its session ' + sid + ', so its conversation cannot be opened from here.');
+      if (d.engine !== 'opencode' && d.engine !== 'claude' && d.engine !== 'antigravity')
+        return say(agent.id, name + '\'s reading records an engine this page does not know (' + d.engine + '), so its conversation cannot be opened from here.');
       if (!phone) {
         let opened = null;
-        try { opened = sidebar()?.openRunning?.('s:' + sid) || null; } catch (_) { opened = null; }
+        try { opened = sidebar()?.openRunning?.('s:' + sid) || null; }
+        catch (error) { return say(agent.id, name + '\'s conversation could not be opened: ' + (error?.message || String(error))); }
         return say(agent.id, opened ? '' : name + ' is not in Programs\' live list right now (still loading, 📦 History, or outside the window): find it under Quick workers and helpers.');
       }
       let session = null;
-      if (sid.startsWith('ses_')) session = {backend: 'opencode', id: sid, title: name, label: 'Quick worker'};
+      if (d.engine === 'opencode') session = {backend: 'opencode', id: sid, title: name, label: 'Quick worker'};
       else {
         say(agent.id, 'Finding its conversation…');
-        try { session = await claudeSession(sid, name); } catch (_) { session = null; }
+        try { session = await claudeSession(sid, name); }
+        catch (error) { return say(agent.id, name + '\'s conversation could not be looked up: ' + (error?.message || String(error))); }
         if (!session) return say(agent.id, name + ' is not live on the host right now: Programs → Quick workers and helpers → its ⋯ → Read › opens its record.');
       }
       say(agent.id, '');
@@ -270,7 +283,7 @@
     async function claudeSession(sid, title) {
       const {status, data} = await readJson('/api/claude/sessions?' + new URLSearchParams({details: '0', executionId: sid}),
         {headers: {'X-Pane-Tab': paneTabId()}});
-      if (status !== 200 || !data) return null;
+      if (status !== 200) throw new Error((data && data.error) || 'the host listing answered HTTP ' + status);
       const row = (data.sessions || []).find(r => r && r.source === 'host' && r.executionId === sid && r.role !== 'subagent' &&
         typeof r.sessionRef === 'string' && Array.isArray(r.scopes) && r.scopes.length);
       if (!row) return null;

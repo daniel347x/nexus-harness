@@ -5,7 +5,7 @@
 // without a parked copy; a deleted pill keeps its stamped chunk in the one bin.
 const test = require('node:test'), assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
-const { messageEvents, streamResponse } = require('./pane-fixture.cjs');
+const { getMetadata, metadataApi } = require('./_app_metadata_fixture.cjs');
 const read = name => fs.readFileSync(path.join(__dirname, '../static', name), 'utf8');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 async function until(check) {
@@ -32,7 +32,7 @@ function fixture() {
     executionId: 'cc-11111111-1111-4111-8111-111111111111', generation: 1, targetRef: 'offline-target', backend: 'claude' };
   const pin = { leafRef: 'leaf-ref-frozen', fileEpoch: 'file-epoch-frozen', contextIdentity: 'context-identity-frozen' };
   const answers = [], held = [], calls = [], packets = [];
-  const json = data => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+  const json = (data, status = 200) => ({ ok: status < 400, status, text: async () => JSON.stringify(data), json: async () => data });
   const ctx = { TextEncoder, TextDecoder, AbortController, DOMException, URLSearchParams,
     crypto: require('node:crypto').webcrypto, localStorage: storage, navigator: {},
     document: { getElementById: el, addEventListener() {}, removeEventListener() {}, hidden: false,
@@ -41,26 +41,29 @@ function fixture() {
     setInterval: () => 0, clearInterval() {},
     fetch: async (url, options) => {
       url = String(url);
+      if (url === '/api/app/metadata') return json(getMetadata());
       if (url.startsWith('/api/claude/context?')) {
-        const q = new URL(url, 'http://fixture').searchParams, text = '[USER]\nQuestion\n\n[ASSISTANT]\nAnswer';
+        const q = new URL(url, 'http://fixture').searchParams, history = '[USER]\nQuestion\n\n[ASSISTANT]\nAnswer';
         return json({ ...target, ...pin, schemaVersion: 1, backend: 'claude', status: 'stored', targetRevision: 0,
-          historyMode: q.get('historyMode'), text, bytes: new TextEncoder().encode(text).length, historyBoundaries: [], leafUuid: null });
+          historyMode: q.get('historyMode'), history, historyTurns: 2, users: 1,
+          historyBytes: new TextEncoder().encode(history).length, historyBoundaries: [], leafUuid: null });
       }
-      if (url.startsWith('/api/claude/events?')) {
-        const info = { ...target, ...pin, leafUuid: null, schemaVersion: 1, backend: 'claude' };
-        return json({ ...info, status: 'complete', events: [], targetInfo: info });
-      }
-      assert.equal(url, 'https://api.anthropic.com/v1/messages');
-      calls.push(JSON.parse(options.body));
+      assert.equal(url, '/api/note-writer');
+      const sent = JSON.parse(options.body);
+      // A background structure pass between chunks answers an empty edit list; this suite is about chunk landings.
+      if (String(sent.user || '').includes('STRUCTURE MODE')) return json({ schemaVersion: 1, text: '[]' });
+      calls.push(sent);
       const next = answers.shift() || { text: 'Refined.' };
-      const respond = () => streamResponse(messageEvents({ stop_reason: 'end_turn', content: [{ type: 'text', text: next.text }] }));
+      const respond = () => json({ schemaVersion: 1, text: next.text });
       return next.hold ? new Promise(resolve => held.push(() => resolve(respond()))) : respond();
     } };
   vm.createContext(ctx);
+  Object.defineProperty(ctx, 'opcAppMetadata', { enumerable: true, configurable: true, get: () => metadataApi() });
   vm.runInContext('globalThis.window=globalThis;window.matchMedia=()=>({matches:true,addEventListener(){}});', ctx);
   for (const name of ['conversation-reader.js', 'refine-defaults.js', 'refine-core.js',
     'refine-settings.js', 'context-service.js', 'structure-pass.js', 'dictation.js', 'composer-core.js', 'composer.js',
     'composer-view.js', 'phone-composer.js', 'composer-delivery.js']) vm.runInContext(read(name), ctx);
+  ctx.opcModelDescriptors.hydrate(getMetadata());
   // Only audio/transcription is replaced. All text ownership, ordering, provider
   // assembly and apply behavior below are the actual production modules.
   const c = ctx.opcComposer.get({ storage, confirm: () => true, recorder: {
@@ -86,7 +89,7 @@ function fixture() {
     },
   };
 }
-const userText = call => call.messages.map(m => (Array.isArray(m.content) ? m.content.map(c => c.text || '').join('') : String(m.content))).join('\n');
+const userText = call => call.messages ? call.messages.map(m => (Array.isArray(m.content) ? m.content.map(c => c.text || '').join('') : String(m.content))).join('\n') : String(call.user ?? '');
 
 test('typed and Wispr words stay in place while each next chunk appends and refines at the end', async () => {
   const f = fixture();

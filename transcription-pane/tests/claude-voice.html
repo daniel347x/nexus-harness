@@ -12,7 +12,7 @@
     const contextService = await read('context-service.js');
     const [html, conversationReader, app, defaults, refineCore, refineSettings, inspector]=await Promise.all(['index.html', 'conversation-reader.js', 'app.js', 'refine-defaults.js', 'refine-core.js', 'refine-settings.js', 'tool-inspector.js'].map(read));
     const reading=await read('tool-reading.js');const refineView=await read('refine-view.js');
-    const shared=await(await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-record-text.js',base))).text();
+    const shared=await(await fetch(new URL('../static/tool-record-text.js',base))).text();
     const mock=`
       window.fixture={providers:[],contextReads:0,targetReads:0,copied:[],errors:[],failContext:false,replaceSource:false,defer:false,release:null};
       addEventListener('error',e=>fixture.errors.push(e.message));

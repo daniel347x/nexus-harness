@@ -3,7 +3,7 @@
 // tags (new, rename, recolour, delete, tag or untag the picked entries or everything the list shows). State, order, optimistic paint and the
 // refresh cadence are opcMarks.kind('item-tags') — the one marks client over /api/marks/item-tags (marks.py
 // ItemTagsKind, one Library document). Nothing is kept here but that kind's last answer and a catalogue display preference
-// (positive and NOT chips, per device); picked entry keys and an interacted hover card are transient. A tag is tag:<id> → {name, color}; an item's tags are item:<item key> → {tags:
+// (OR, AND and NOT chips, per device); picked entry keys and an interacted hover card are transient. A tag is tag:<id> → {name, color}; an item's tags are item:<item key> → {tags:
 // [ids]}; saved views use the existing view:<root key> with that same value. No entity is copied. Each list consults this module where
 // the page loads it (opcItemTags); without it, or on a pane server from before the kind (404: gone for good), the list
 // is exactly as it was. Interface for the list: bar(doc, hooks), admits(key), signature(), chips(key, box, doc),
@@ -12,6 +12,8 @@
   'use strict';
   const KIND = 'item-tags', SELECT_KEY = 'pane_stars_tags_v1', STYLE_ID = 'opc-item-tags-style';
   const UNTAGGED = '-';  // the Untagged chip's place in the selection: never a tag id (ids are [a-z0-9]{4,24})
+  const filterReady = import(new URL('tag-filter.js', document.currentScript?.src || new URL('/item-tags.js', document.baseURI)));
+  let filter = null;
   // The palette, as marks.py ItemTagsKind.COLORS names it; the hues are this page's (one dark theme, glare included).
   const COLORS = [['red', '#ff6b61'], ['orange', '#ff9f43'], ['amber', '#ffd75e'], ['green', '#3fcf7a'], ['teal', '#2ec4b6'],
     ['cyan', '#4cc9f0'], ['blue', '#5b9dff'], ['purple', '#b48cff'], ['pink', '#ff7eb6'], ['gray', '#9aa5b5']];
@@ -49,7 +51,7 @@
     return kind;
   }
   const offered = () => !!kind && !kind.gone();
-  const usable = () => offered() && kind.listKnown();
+  const usable = () => !!filter && offered() && kind.listKnown();
   const fold = text => String(text ?? '').split(/\s+/).filter(Boolean).join(' ').slice(0, NAME_MAX);
   const same = (a, b) => a.localeCompare(b, undefined, {sensitivity: 'base'}) === 0;
   const tagsOf = key => ordered.filter(tag => (tagged.get(key) || []).includes(tag.id));
@@ -59,7 +61,7 @@
   //   id=opc-pane@opcItemTags.adopt,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Projects the one mixed item/view tags document and notifies existing catalogue and rounds painters by changed entity key. A definition change reaches every assignment carrying it. Catalogue counts and positive/NOT choices are local to that mount; rounds keep chronological membership. Deleted definitions prune both filter states. A 404 removes optional tagging presentation; transient failure keeps last-good tags.,
+  //   comment=Projects the one mixed item/view tags document and notifies existing catalogue and rounds painters by changed entity key. A definition change reaches every assignment carrying it. Catalogue counts and OR/AND/NOT choices are local to that mount; the shared filter prunes deleted definitions. A 404 removes optional tagging presentation; transient failure keeps last-good tags.,
   // ]
   function adopt() {
     if (!kind) return;
@@ -85,8 +87,7 @@
     const now = usable(), turned = now !== wasUsable, open = offered(), swung = open !== wasOffered;
     wasUsable = now; wasOffered = open;
     if (now) {
-      let pruned = false;
-      for (const id of [...selection]) if (id !== UNTAGGED && !defs.has(id.startsWith('!') ? id.slice(1) : id)) { selection.delete(id); pruned = true; }
+      const pruned = filter.prune(defs);
       if (pruned || !recorded()) remember();  // the first usable answer puts this device's choice on record (marks, above)
     }
     if (!changed.size && !changedTags.size && !turned && !swung) return;
@@ -102,19 +103,11 @@
   }
 
   // ---- the list's side: its filter, its bar and each row's chips
-  // Any NOT tag wins, even over an open editor. With no positive chip, everything else is admitted. Untagged is
-  // another positive alternative; undefined tag ids count as no tag, as they do everywhere in this module.
+  // The core owns the predicate. The existing open-editor exception bypasses OR only; AND and NOT still apply.
+  // Undefined tag ids count as no tag, as they do everywhere in this module.
   function admits(key) {
     if (!filtering()) return true;
-    let any = false, positive = false;
-    for (const id of tagged.get(key) || []) if (defs.has(id)) {
-      if (selection.has('!' + id)) return false;
-      if (selection.has(id)) positive = true;
-      any = true;
-    }
-    if (key === editing || positive || (!any && selection.has(UNTAGGED))) return true;
-    for (const id of selection) if (!id.startsWith('!')) return false;
-    return true;
+    return filter.matches((tagged.get(key) || []).filter(id => defs.has(id)), {keepOr: key === editing});
   }
   // Changes exactly when the lit chips do (and '' while nothing filters), so the list knows to reconcile its membership.
   function signature() { return filtering() ? [...selection].sort().join(' ') : ''; }
@@ -174,14 +167,18 @@
   //   id=opc-pane@opcItemTags.bar,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=Mounts the shared catalogue bar and transient picker for Starred or saved views. Optional row/key/title getters adapt existing cards; a preference key isolates each catalogue's device choices. Positive chips OR and NOT wins; zero-count definitions stay visible in name order. Picked or shown keys feed the same partial bulk command and inverse Undo. The caller owns painting and membership. Disposal releases only this mount's listeners picks menus and card.,
+  //   comment=Mounts the shared catalogue bar and transient picker for Starred or saved views. Optional row/key/title getters adapt existing cards; a preference key isolates each catalogue's device choices. The dynamically loaded core owns OR/AND/NOT filtering and chip gestures; zero-count definitions stay visible in name order. Picked or shown keys feed the same partial bulk command and inverse Undo. Disposal releases this mount's listeners picks menus and card.,
   // ]
   function bar(doc, hooks) {
     style(doc);
     const choice = hooks.preferenceKey || SELECT_KEY;
-    if (preferenceKey !== choice) { preferenceKey = choice; selection = new Set(remembered()); }
+    if (preferenceKey !== choice) {
+      preferenceKey = choice;
+      selection.clear();
+      for (const id of remembered()) selection.add(id);
+    }
     if (usable()) {
-      for (const id of [...selection]) if (id !== UNTAGGED && !defs.has(id.startsWith('!') ? id.slice(1) : id)) selection.delete(id);
+      filter.prune(defs);
       remember();
     }
     const node = make(doc, 'div', 'opc-tags-bar'), manage = make(doc, 'button', 'opc-tags-manage', '🏷 Tags'), chips = make(doc, 'div', 'opc-tags-chips');
@@ -204,7 +201,7 @@
     recount(); paintBar();
     const mine = mount;
     const unbind = bindEntries(mine);
-    return {node, counted, dispose() { if (mount === mine) { cancelHover(mine); unbind(); if (panel?.owner === mine) closePanel(); if (entryMenu?.owner === mine) { entryMenu.node.remove(); entryMenu = null; } mine.notMenu?.node.remove(); mount = null; pool = []; } }};
+    return {node, counted, dispose() { if (mount === mine) { cancelHover(mine); unbind(); if (panel?.owner === mine) closePanel(); if (entryMenu?.owner === mine) { entryMenu.node.remove(); entryMenu = null; } filter?.dispose(); mount = null; pool = []; } }};
   }
   function counted(keys) { pool = keys; recount(); paintBar(); paintPanel(); }
   function recount() {
@@ -215,57 +212,9 @@
       if (!any) untagged++;
     }
   }
-  function choose(id) {
-    if (id === '') selection.clear();
-    else { selection.delete('!' + id); if (!selection.delete(id)) selection.add(id); }
+  function filterChanged() {
     remember(); paintBar();
     mount?.hooks.refilter();
-  }
-  // A chip's second gesture offers NOT; its hold opens on lift and consumes only that hold's click.
-  function wireFilter(button, id) {
-    let hold = null, swallow = false;
-    const cancel = () => { if (hold) button.ownerDocument.defaultView.clearTimeout(hold.timer); hold = null; };
-    button.addEventListener('click', event => {
-      if (swallow) { swallow = false; event.preventDefault(); event.stopPropagation(); return; }
-      choose(id);
-    });
-    if (!id || id === UNTAGGED) return;
-    button.addEventListener('contextmenu', event => { event.preventDefault(); if (!hold) openNot(id, button); });
-    button.addEventListener('pointerdown', event => {
-      swallow = false;
-      if (event.pointerType === 'mouse' || event.button > 0) return;
-      cancel();
-      hold = {x: event.clientX, y: event.clientY, ready: false};
-      hold.timer = button.ownerDocument.defaultView.setTimeout(() => { if (hold) hold.ready = true; }, 500);
-    });
-    button.addEventListener('pointermove', event => { if (hold && Math.hypot(event.clientX - hold.x, event.clientY - hold.y) > 10) cancel(); });
-    button.addEventListener('pointercancel', cancel);
-    button.addEventListener('pointerup', event => {
-      const ready = hold?.ready; cancel();
-      if (ready) { swallow = true; event.preventDefault(); openNot(id, button); }
-    });
-  }
-  function openNot(id, anchor) {
-    if (!mount || !defs.has(id)) return;
-    const doc = anchor.ownerDocument;
-    if (!mount.notMenu) {
-      const node = make(doc, 'div', 'opc-tags-not-menu'), toggle = make(doc, 'button', 'opc-tags-not-toggle');
-      node.setAttribute('popover', 'auto'); node.setAttribute('role', 'dialog'); node.setAttribute('aria-label', 'Exclude a tag');
-      node.append(toggle); doc.body.append(node);
-      mount.notMenu = {node, toggle, id: null, anchor: null};
-      toggle.addEventListener('click', () => {
-        const menu = mount.notMenu, token = '!' + menu.id;
-        selection.delete(menu.id);
-        if (!selection.delete(token)) selection.add(token);
-        menu.node.hidePopover(); remember(); paintBar(); mount.hooks.refilter();
-      });
-    }
-    const menu = mount.notMenu;
-    Object.assign(menu, {id, anchor});
-    textOf(menu.toggle, (selection.has('!' + id) ? 'Stop excluding “' : '− NOT “') + defs.get(id).name + '”');
-    menu.toggle.title = 'Hide every item carrying this tag, whatever other tags it has; no tag assignment changes';
-    if (!menu.node.matches(':popover-open')) menu.node.showPopover({source: anchor});
-    place(menu);
   }
   function paintBar() {
     if (!mount) return;
@@ -277,16 +226,18 @@
       let button = chipOf.get(id);
       if (!button) {
         button = pill(doc, 'opc-tag-chip', 'button'); button.dataset.tag = id;
-        wireFilter(button, id);
+        filter.wire(button, id, {name: () => defs.get(id)?.name || name, changed: filterChanged});
         chipOf.set(id, button);
       }
       paintPill(button, name, color, n);
-      const excluded = !!id && selection.has('!' + id);
-      attrOf(button, 'aria-pressed', excluded ? 'mixed' : String(id === '' ? !selection.size : selection.has(id)));
+      const mode = filter.modeOf(id), excluded = mode === 'not', required = mode === 'and';
+      attrOf(button, 'aria-pressed', excluded ? 'mixed' : String(id === '' ? !selection.size : !!mode));
       attrOf(button, 'data-excluded', String(excluded));
-      attrOf(button, 'aria-label', (excluded ? 'NOT ' : '') + name + (n === '' ? '' : ' · ' + n));
-      attrOf(button, 'title', (excluded ? 'NOT: hide every item tagged “' + name + '”. Click to make it positive. ' : title + '. ') +
-        (id && id !== UNTAGGED ? 'Right-click or press and hold for NOT.' : ''));
+      attrOf(button, 'data-required', String(required));
+      attrOf(button, 'aria-label', (excluded ? 'NOT ' : required ? 'AND ' : '') + name + (n === '' ? '' : ' · ' + n));
+      attrOf(button, 'title', (excluded ? 'NOT: hide every item tagged “' + name + '”. Click to make it OR. '
+        : required ? 'AND: require “' + name + '” as well as every other AND tag. Click to make it OR. ' : title + '. ') +
+        (id && id !== UNTAGGED ? 'Right-click or press and hold for + AND or − NOT; choose the active mode again to clear.' : ''));
       wanted.push(button);
     };
     if (ordered.length || mount.hooks.emptyChips) {
@@ -548,8 +499,7 @@
     if (!tag || !globalThis.confirm('Delete the tag “' + tag.name + '”?\n\nIt comes off ' + items + (items === 1 ? ' item' : ' items') +
       ' (chat messages or calls) and ' + views + (views === 1 ? ' saved view. ' : ' saved views. ') +
       'The items, stars, saved views, notes and versions stay as they are.')) return;
-    const positive = selection.delete(id), negative = selection.delete('!' + id);
-    if (positive || negative) { remember(); mount?.hooks.refilter(); }
+    if (filter.remove(id)) { remember(); mount?.hooks.refilter(); }
     if (panel?.current === id) panel.current = null;
     void marks().remove('tag:' + id);
   }
@@ -776,6 +726,8 @@
 :is(#item-stars,#stars-pane,#m-stars,#m-starred,.opc-tags-bar,.opc-tags-panel) button.opc-tag[aria-pressed="true"]{background:color-mix(in srgb,var(--tag) 48%,transparent);border-color:var(--tag);color:#fff;font-weight:650}
 :is(#item-stars,#stars-pane,#m-stars,#m-starred,.opc-tags-bar) button.opc-tag[data-excluded="true"]{border:2px dashed #ff938c;background:#5c242c;color:#fff}
 button.opc-tag[data-excluded="true"]::before{content:"− NOT";color:#ffb5af;font-weight:750;font-size:.9em}
+button.opc-tag[data-required="true"]{border:2px solid #78dfb3!important;background:#163e32!important;color:#fff!important}
+button.opc-tag[data-required="true"]::before{content:"+ AND";color:#a5f1d0;font-weight:750;font-size:.9em}
 button.opc-tag:focus-visible,.opc-stars-tags:focus-visible,.opc-tags-swatch:focus-visible{outline:2px solid #9ac3ff;outline-offset:1px}
 .opc-tags-bar{flex:none;display:flex;flex-wrap:wrap;align-items:flex-start;gap:6px;min-width:0}
 .opc-tags-bar[hidden],.opc-tags-panel [hidden]{display:none}
@@ -860,5 +812,10 @@ html[data-view-embed="desktop"] .opc-tags-entry-more{min-height:26px;font-size:1
 
   globalThis.opcItemTags = Object.freeze({bar, admits, signature, appearance, attach, chips, decorate, edit, row, button:tagButton, clearFilter, offered, usable,
     tagsOf: key => (usable() ? tagsOf(key) : []).map(tag => ({...tag})), all: () => ordered.map(tag => ({...tag})), COLORS: COLORS.map(([name]) => name)});
+  filterReady.then(({createTagFilter}) => {
+    filter = createTagFilter(selection, {untagged: UNTAGGED});
+    selection = filter.selection;
+    adopt();
+  });
   if (recorded()) marks();
 })();

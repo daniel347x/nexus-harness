@@ -6,28 +6,31 @@ const { pane, contentText } = require('./pane-fixture.cjs');
 
 function fixture(provider = 'anthropic') {
   return pane({ provider, response: provider === 'anthropic'
-    ? { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned selection.' }] }
+    ? { schemaVersion: 1, text: 'Cleaned selection.' }
     : { choices: [{ finish_reason: 'stop', message: { content: 'Cleaned selection.' } }] } });
 }
 function select(f, before, target, after) {
   f.box.value = before + target + after;
   f.box.setSelectionRange(before.length, before.length + target.length);
 }
-function withHistory(f, text) {
-  f.api.state.target = { id: 'ses_offline' };
-  f.ctx.offlineHistory = text;
-  vm.runInContext('refreshContext = async () => ({text:offlineHistory, bytes:utf8len(offlineHistory), turns:2});', f.ctx);
+function withHistory(f, text = '') {
+  f.api.state.ocManagerTarget = { backend: 'opencode', sessionId: 'ses_offline', witness: 'w-offline', title: 'Offline Manager', agent: 'manager' };
+  f.plainContext('ses_offline', text);
 }
+const providerCalls = f => f.requests.filter(([url]) => url === '/api/note-writer' || url.startsWith('https://'));
 function request(f) {
-  const calls = f.requests.filter(([url]) => url.startsWith('https://'));
+  const calls = providerCalls(f);
   assert.equal(calls.length, 1, f.el('status').textContent);
-  return contentText(calls[0][1].messages.at(-1).content); // Anthropic sends text blocks; routed providers send a string
+  const body = calls[0][1];
+  return body.messages ? contentText(body.messages.at(-1).content) : body.user; // the subscription route sends the exact user string
 }
 function systemPrompt(f) {
-  const calls = f.requests.filter(([url]) => url.startsWith('https://'));
+  const calls = providerCalls(f);
   assert.equal(calls.length, 1, f.el('status').textContent);
-  return contentText(calls[0][1].system);
+  const body = calls[0][1];
+  return body.messages ? contentText(body.messages[0].content) : body.system;
 }
+const managerOriginals = f => [...f.storage].filter(([key]) => key.startsWith('pane_manager_original_v1:')).map(([, value]) => JSON.parse(value));
 function block(user, tag) {
   return user.match(new RegExp(`<${tag}>\n([\\s\\S]*?)\n</${tag}>`))?.[1] ?? null;
 }
@@ -52,7 +55,7 @@ test('all providers send chat history, draft before, selection and draft after a
     assert.ok(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1])), JSON.stringify(order));
     assert.doesNotMatch(user, /PROTECTED TERMS/, 'the deprecated protected-terms block is gone from every request');
     assert.equal(f.box.value, prefix + 'Cleaned selection.' + suffix);
-    assert.equal(f.api.readOriginals()[0].text, full);
+    assert.equal(managerOriginals(f)[0].text, full);
     assert.equal(f.storage.get('pane_draft'), f.box.value);
     assert.deepEqual(f.copies, [target, 'Cleaned selection.']);
   }
@@ -68,7 +71,7 @@ test('start/end/full selections and whitespace-only surroundings omit only the e
     ['Prior draft only.', 'Later draft only.', ' \n '],
   ]) {
     const f = fixture();
-    if (history) withHistory(f, history);
+    withHistory(f, history);
     select(f, prefix, 'Selected raw words', suffix);
     await f.api.refine();
     const user = request(f);
@@ -137,12 +140,12 @@ test('a draft side past the 256 KiB ceiling keeps the end nearest the selection,
 });
 
 test('exact ASCII byte bounds at the draft ceiling include the crop marker', async () => {
-  const f = fixture();
+  const f = fixture(); withHistory(f, '');
   select(f, 'p'.repeat(300 * KIB), 'selected', 'a'.repeat(300 * KIB));
   await f.api.refine();
   assert.equal(block(request(f), 'draft-before'), '…' + 'p'.repeat(LIMIT - 3));
   assert.equal(block(request(f), 'draft-after'), 'a'.repeat(LIMIT - 3) + '…');
-  const g = fixture();
+  const g = fixture(); withHistory(g, '');
   select(g, 'p'.repeat(LIMIT), 'selected', 'a'.repeat(LIMIT));
   await g.api.refine();
   assert.equal(block(request(g), 'draft-before'), 'p'.repeat(LIMIT), 'exactly at the ceiling: whole');
@@ -150,14 +153,10 @@ test('exact ASCII byte bounds at the draft ceiling include the crop marker', asy
 });
 
 test('real OpenCode history reader keeps tools out of chat history; the draft stays out of the cached conversation', async () => {
-  const f = fixture(); f.api.state.target = { id: 'ses_offline' };
-  // The retired client message route and U31's plain-session context route answer the same conversation, so this fixture is green at either revision.
+  const f = fixture();
+  // The server context route serves the prose only; tool calls never enter the Refine history.
   const history = '[USER]\nReal user prose.\n\n---\n\n[ASSISTANT]\nReal assistant prose.';
-  vm.runInContext(`oc = async () => ({data:[
-    {type:'assistant',content:[{type:'text',text:'Real assistant prose.'},{type:'tool',input:'EXCLUDED_TOOL_INPUT'}]},
-    {type:'user',text:'Real user prose.'}
-  ]});`, f.ctx);
-  f.plainContext('ses_offline', history);
+  withHistory(f, history);
   select(f, 'Widget before.', 'selected', 'Widget after.');
   await f.api.refine();
   assert.equal(block(request(f), 'chat-history'), '[USER]\nReal user prose.\n\n---\n\n[ASSISTANT]\nReal assistant prose.');
@@ -176,7 +175,7 @@ test('Claude main-path context still validates its frozen identity; the draft bl
   const context = {...t, status:'stored', targetRevision:0, contextIdentity:ref('C'), text, bytes:Buffer.byteLength(text), turns:1, users:1, readAt:10};
   const originalFetch = f.ctx.fetch, reads = [];
   f.ctx.fetch = async (url, options) => {
-    if (url.startsWith('https://')) return originalFetch(url, options);
+    if (url === '/api/note-writer' || url.startsWith('https://')) return originalFetch(url, options);
     reads.push(url);
     const data = url.startsWith('/api/claude/context?') ? context :
       {...t, contextIdentity:ref('C'), status:'complete', targetInfo:{...t, contextIdentity:ref('C')}};
@@ -196,7 +195,7 @@ test('Claude main-path context still validates its frozen identity; the draft bl
 });
 
 test('explicit no-conversation-context Refine suppresses chat history only, never the draft, without target reads', async () => {
-  const f = fixture(); f.api.state.backend = 'claude'; f.storage.set('pane_claude_no_context_v1', 'true');
+  const f = fixture(); withHistory(f, ''); f.api.state.backend = 'claude'; f.storage.set('pane_claude_no_context_v1', 'true');
   select(f, 'Prior draft.', 'selected', 'Following draft.');
   await f.api.refine();
   assert.equal(block(request(f), 'chat-history'), null);
@@ -206,7 +205,7 @@ test('explicit no-conversation-context Refine suppresses chat history only, neve
 });
 
 test('actual button, restored button and Alt+R / Alt+Shift+R use the same selection path', async () => {
-  const f = fixture(); let keydown;
+  const f = fixture(); withHistory(f, ''); let keydown;
   f.ctx.document.addEventListener = (name, fn) => { if (name === 'keydown') keydown = fn; };
   f.api.wire();
   for (const entry of ['button', 'restored-button', 'r', 'R']) {
@@ -217,7 +216,7 @@ test('actual button, restored button and Alt+R / Alt+Shift+R use the same select
       let prevented = false;
       keydown({key:entry, altKey:true, shiftKey:entry === 'R', ctrlKey:false, target:f.box, preventDefault(){prevented=true;}});
       // The click first awaits descriptor readiness, before the existing Refine controller is installed.
-      for (let i = 0; i < 100 && (!f.requests.some(([url]) => url.startsWith('https://')) || f.api.state.refineAbort); i++)
+      for (let i = 0; i < 100 && (!providerCalls(f).length || f.api.state.refineAbort); i++)
         await new Promise(resolve => setImmediate(resolve));
       assert.equal(prevented, true); assert.equal(f.api.state.refineAbort, null);
     }
@@ -228,15 +227,18 @@ test('actual button, restored button and Alt+R / Alt+Shift+R use the same select
 });
 
 test('surroundings are frozen from the original draft; a short selection still parks after an edit elsewhere', async () => {
-  const f = fixture(); select(f, 'Original prefix.', 'selected', 'Original suffix.');
+  const f = fixture(); withHistory(f, ''); select(f, 'Original prefix.', 'selected', 'Original suffix.');
   const original = f.box.value;
   const fetch = f.ctx.fetch;
-  f.ctx.fetch = async (url, options) => { f.box.value = 'Changed prefix.selectedOriginal suffix.'; return fetch(url, options); };
+  f.ctx.fetch = async (url, options) => {
+    if (url === '/api/note-writer' || url.startsWith('https://')) f.box.value = 'Changed prefix.selectedOriginal suffix.';
+    return fetch(url, options);
+  };
   await f.api.refine();
   assert.equal(block(request(f), 'draft-before'), 'Original prefix.');
   assert.equal(block(request(f), 'draft-after'), 'Original suffix.');
   assert.equal(f.box.value, 'Changed prefix.selectedOriginal suffix.');
-  assert.equal(f.api.readOriginals()[0].text, original);
+  assert.equal(managerOriginals(f)[0].text, original);
   assert.match(f.el('status').textContent, /input changed/);
 });
 

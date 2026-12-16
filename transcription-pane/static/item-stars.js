@@ -960,7 +960,7 @@
     if (!list) return;
     if (holdsList(list)) { list.dirty = true; return; }
     let unavailable = false;
-    try { unavailable = !marksKind().gone() && marksKind().status() === 'unavailable'; } catch (_) { unavailable = true; }
+    try { const st = marksKind().status(); unavailable = !marksKind().gone() && (st === 'unavailable' || st === 'error'); } catch (_) { unavailable = true; }
     list.unavailable.hidden = !unavailable;
     list.empty.hidden = unavailable || !!list.rows.size;
   }
@@ -1819,7 +1819,7 @@
       let kind;
       try { kind = marksKind(); } catch (_) { resolve(false); return true; }
       if (kind.gone()) { adopt(); resolve(false); return true; }
-      if (kind.listKnown() || kind.status() === 'unavailable') { adopt(); resolve(true); return true; }
+      if (kind.listKnown() || kind.status() === 'unavailable' || kind.status() === 'error') { adopt(); resolve(true); return true; }
       return false;
     };
     if (!finish()) {

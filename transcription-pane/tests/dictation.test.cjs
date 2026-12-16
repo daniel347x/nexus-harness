@@ -60,7 +60,8 @@ function rig({ deny = null, replies = [], deliverMs = 100, outcome = 'applied', 
   }
   class Node {
     constructor(ctx, name, options) { this.name = name; this.options = options; this.sent = []; log.nodes.push(this);
-      this.port = { postMessage: msg => { this.sent.push(msg); if (msg === 'flush') queueMicrotask(() => this.port.onmessage?.({ data: 'done' })); }, onmessage: null }; }
+      this.port = { postMessage: msg => { this.sent.push(msg);
+        if (msg && typeof msg === 'object' && msg.type === 'flush') queueMicrotask(() => this.port.onmessage?.({ data: { type: 'done', id: msg.id } })); }, onmessage: null }; }
     connect() {} disconnect() {}
     say(data) { this.port.onmessage?.({ data }); }
   }
@@ -467,22 +468,22 @@ test('the big button has no press and hold (a long press is a tap: pause, resume
   assert.deepEqual(t.log.finished, ['d1']);
 });
 
-test('a chunk that does not come back after its retries is kept in its place: the next waits, ↻ sends it again, then both land in order', async () => {
+test('a chunk that does not come back is kept in its place: the next waits, ↻ sends it again, then both land in order', async () => {
   const fail = { status: 502, body: { error: 'ElevenLabs answered 500' } };
-  const r = rig({ replies: [fail, { status: 200, body: { text: 'second' } }, fail, fail, fail] });
+  const r = rig({ replies: [fail, { status: 200, body: { text: 'second' } }, { status: 200, body: { text: 'first again' } }] });
   await r.tap(); r.node().say({ rate: 16000 });
   r.talk(16000); await r.side();
   r.talk(16000); await r.side();
   await r.advance(30000);
-  assert.equal(r.log.fetches.length, 5, 'the first chunk: one call and three retries; the second: one call');
+  assert.equal(r.log.fetches.length, 2, 'one call per chunk: a failed chunk is never automatically sent again');
   assert.equal(r.log.delivers.length, 0, 'the second waits behind the failed first');
   assert.match(r.log.notes.at(-1).text, /Chunk 1's words did not come back: ElevenLabs answered 500.*kept/);
   await r.stop(); await r.advance(1000);
   assert.equal(r.recorder.state(), 'failed');
   assert.equal(r.b.textContent, '↻');
   await r.tap(); await r.advance(1000);
-  assert.deepEqual(r.log.delivers.map(d => d.text), ['words 6', 'second']);
-  assert.equal(r.log.fetches[5].init.body, r.log.fetches[0].init.body, 'the very same chunk is sent again');
+  assert.deepEqual(r.log.delivers.map(d => d.text), ['first again', 'second']);
+  assert.equal(r.log.fetches[2].init.body, r.log.fetches[0].init.body, 'the very same chunk is sent again');
   assert.equal(r.recorder.state(), 'idle');
   const d = rig({ replies: [{ status: 400, body: { error: 'bad' } }] });
   await d.tap(); d.node().say({ rate: 16000 });
@@ -714,8 +715,8 @@ test('the worklet: 48 kHz stereo to 16 kHz mono PCM in quarter-second chunks, on
   assert.equal(posted.length, 0, 'paused until resumed: nothing is kept between recordings');
   p.port.onmessage({ data: 'resume' });
   for (let b = 0; b < 120; b++) assert.equal(block(), true);
-  p.port.onmessage({ data: 'flush' });
-  assert.equal(posted.at(-1), 'done');
+  p.port.onmessage({ data: { type: 'flush', id: 1 } });
+  assert.equal(posted.at(-1).type, 'done'); assert.equal(posted.at(-1).id, 1);
   const all = posted.slice(0, -1).flatMap(c => Array.from(c));
   assert.equal(posted[0].length, 4000);
   assert.equal(all.length, 5120);
@@ -723,8 +724,8 @@ test('the worklet: 48 kHz stereo to 16 kHz mono PCM in quarter-second chunks, on
   posted.length = 0;
   p.port.onmessage({ data: 'pause' });
   for (let b = 0; b < 60; b++) block();
-  p.port.onmessage({ data: 'flush' });
-  assert.deepEqual(posted, ['done'], 'nothing after a pause');
+  p.port.onmessage({ data: { type: 'flush', id: 2 } });
+  assert.equal(posted.length, 1); assert.equal(posted[0].type, 'done'); assert.equal(posted[0].id, 2); assert.equal(posted[0].length, undefined, 'nothing after a pause');
 });
 
 test('Leg 18 · a new recording starts while an older finish drains: the old turn completes on its own — sends once on its own draft — and the new one is never disturbed', async () => {

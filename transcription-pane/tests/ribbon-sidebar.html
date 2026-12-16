@@ -20,7 +20,7 @@ globalThis.fetch=(async(input,init)=>{const url=typeof input==='string'?input:(i
       (p==='conversation.js'||p==='sessions.css'?await fetch(new URL(p==='conversation.js'?'conversation-presenter.js':'conversation-presenter.css',base)).then(async r=>r.ok?'\n'+await r.text():''):'');
     const [desktop, phone, css, phoneCss, glareCss, conversationReader, model, viewer, order]=await Promise.all(['sessions.html', 'm-programs.html', 'sessions.css', 'm-programs.css', 'glare.css', 'conversation-reader.js', 'conversation.js', 'sessions.js', 'manager-order.js'].map(read));
     const js=model+'\n'+viewer;
-    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const sharedBase=new URL('../static/',base);
     const core=await (await fetch(new URL('tool-preview-core.js',sharedBase))).text();
      const errors=[],calls=[],copies=[];window.ribbonFixture={errors,calls,copies};
     const mock=`

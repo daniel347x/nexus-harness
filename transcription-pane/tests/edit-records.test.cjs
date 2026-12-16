@@ -25,6 +25,21 @@ test('U06 §7 two tabs same note Save/Cancel: both owners survive the other owne
   assert.deepEqual(B.read({ key: 'session:fixture' }).map(e => e.record.text), ['B words']);
 });
 
+test('Leg 2: released clear ends the current own memory-only tuple, not a durable version without its witness', () => {
+  const f = fixture(), A = f.owner('A'), old = A.begin(fields('Old words'));
+  assert.equal(A.clear(old.record.id, null, { released: true }), false, 'A durable version still requires its exact witness.');
+  f.storage.fail();
+  const pending = A.transition(old.record.id, { text: 'New words', original: 'Complete original words.' });
+  assert.equal(pending.outcome, 'memoryOnly');
+  f.storage.recover();
+  assert.equal(A.clear(old.record.id, null), false, 'Unreleased protected words still belong to the owner.');
+  assert.equal(A.clear(old.record.id, old.witness, { released: true }), true);
+  assert.equal(A.clear(old.record.id, null, { released: true }), true);
+  assert.equal(A.read(old.record.id), null);
+  A.begin(fields('Unrelated next draft.'));
+  assert.ok(!A.read().some(entry => entry.record.id === old.record.id));
+});
+
 test('U06 exact clear schedule: a newer owning write occurs precisely between witness getItem and removeItem', () => {
   const f = fixture(), adapter = f.storage.connect('A', () => {}), remove = adapter.removeItem;
   let newer, armed = false, watched, A;

@@ -7,13 +7,12 @@ import mimetypes
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import threading
-import time
 from urllib.parse import urlsplit, unquote
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-SCRATCH = Path('/mnt/c/tmp/companion-readme-shots')
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
@@ -27,7 +26,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         elif path.startswith('/nexus-md/'):
             file = self.server.nexus / path.removeprefix('/nexus-md/')
         elif path in ('/tool-record-text.js', '/tool-preview-core.js'):
-            file = REPO / 'chrome-extension/codenomad-session-watcher' / path[1:]
+            file = REPO / 'transcription-pane/static' / path[1:]
         else:
             name = {'/': 'index.html', '/sessions': 'sessions.html', '/m': 'm.html'}.get(path, path[1:])
             file = REPO / 'transcription-pane/static' / name
@@ -50,28 +49,27 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
-def windows(path):
-    return str(path).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--shots', nargs='+', default=['desktop-hero', 'program-view', 'phone-programs', 'phone-chat'])
     parser.add_argument('--nexus', type=Path, default=REPO.parent.parent / 'workflowy-nexus-mcp-tools/workflowy-glimpse-cache')
     args = parser.parse_args()
-    SCRATCH.mkdir(parents=True, exist_ok=True)
+    scratch = Path(tempfile.mkdtemp(prefix='companion-readme-shots-'))
+    headless_chrome = REPO / 'scripts/headless_chrome.sh'
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Fixture)
     server.nexus = args.nexus.resolve()
     server.sources = {}
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    time.sleep(2)
+    serving = threading.Thread(target=server.serve_forever, daemon=True)
+    serving.start()
     try:
-        subprocess.run(['/mnt/c/Program Files/nodejs/node.exe', windows(HERE / 'capture.cjs'),
-                        f'http://127.0.0.1:{server.server_port}', windows(HERE), windows(SCRATCH), *args.shots],
-                       check=True, timeout=240)
+        subprocess.run(
+            ['node', str(HERE / 'capture.cjs'),
+             f'http://127.0.0.1:{server.server_port}', str(HERE), str(scratch), str(headless_chrome), *args.shots],
+            check=True,
+        )
         manifest_path = HERE / 'capture-manifest.json'
         previous = json.loads(manifest_path.read_text()) if manifest_path.is_file() else {'shots': {}}
-        reports = {shot: json.loads((SCRATCH / (shot + '-receipt.json')).read_text()) for shot in args.shots}
+        reports = {shot: json.loads((scratch / (shot + '-receipt.json')).read_text()) for shot in args.shots}
         for shot, report in reports.items():
             report['sha256'] = hashlib.sha256((HERE / (shot + '.png')).read_bytes()).hexdigest()
         manifest = {'content': 'Invented system-development records; not live execution evidence.',
@@ -83,15 +81,9 @@ def main():
     finally:
         server.shutdown()
         server.server_close()
-        # Chrome is closed by CDP before this cleanup. Retry briefly for Windows locks.
-        for _ in range(10):
-            try:
-                shutil.rmtree(SCRATCH)
-                break
-            except FileNotFoundError:
-                break
-            except OSError:
-                time.sleep(.5)
+        serving.join()
+        if scratch.exists():
+            shutil.rmtree(scratch)
 
 
 if __name__ == '__main__':

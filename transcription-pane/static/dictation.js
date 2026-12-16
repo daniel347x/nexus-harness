@@ -62,8 +62,8 @@
 // say so — ＋ opens a fresh pill to record — and a live recording never follows the box onto it.
 //
 // The big button is the recording's sign: red (⏸) while it records, a small count of chunks still on their way, amber
-// (…) while a finish waits for them, ↻ when a chunk's words did not come back after three tries (the chunk is kept and
-// the ones after it wait: a tap sends it again; a long press offers to discard it). ⏎ beside it shows the time since the
+// (…) while a finish waits for them, ↻ when a chunk's words did not come back (the chunk is kept and the ones after it
+// wait: a tap sends it again; a long press offers to discard it). ⏎ beside it shows the time since the
 // last chunk.
 (function () {
   'use strict';
@@ -75,7 +75,6 @@
   const LONG_PRESS_MS = 650;        // ↻ held this long offers to discard
   const MIN_CHUNK = 0.5;            // seconds: a shorter chunk (a tap with nothing said) is dropped
   const IDLE_MS = 60 * 60 * 1000;   // the held microphone is released after an hour without a recording (Dan, Leg 11)
-  const RETRIES = [2000, 5000, 12000];
   const AUDIO = { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } };
   // Why a stream is dead, in Dan's words on screen.
   const DEAD_WHY = { silent: 'only exact digital silence came in for ' + DEAD_MS / 1000 + ' s',
@@ -158,7 +157,7 @@
   //   id=opc-pane@dictationEngine,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=The shared microphone engine only: held stream worklet PCM boundaries WAV dead-stream replacement transcription retries and server trace headers. Owns no words pills destinations work list or Send. The composer drives it directly; the deferred desktop recorder delegates to the same engine.,
+  //   comment=The shared microphone engine only: held stream keyed worklet PCM flush boundaries WAV dead-stream replacement single-attempt transcription and server trace headers. Owns no words pills destinations work list or Send. The composer drives it directly; the deferred desktop recorder delegates to the same engine.,
   // ]
   function engine(options = {}) {
     const doc = options.document || globalThis.document, timers = options.timers || globalThis;
@@ -167,23 +166,39 @@
     const Context = options.AudioContext || globalThis.AudioContext || globalThis.webkitAudioContext;
     const Worklet = options.AudioWorkletNode || globalThis.AudioWorkletNode;
     const post = options.fetch || ((...args) => fetch(...args)), listeners = [];
-    let mic = null, openingMic = null, closingMic = null, recording = null, playbackHandoff = null;
+    let mic = null, openingMic = null, closingMic = null, recording = null, playbackHandoff = null, flushId = 0;
     const boundaries = [];
     const listenOn = (node, type, fn) => {
       node?.addEventListener?.(type, fn); listeners.push(() => node?.removeEventListener?.(type, fn));
     };
     const stopAll = stream => { for (const track of stream?.getTracks?.() || []) { try { track.stop(); } catch (_) {} } };
+    // The capture is gone. Called only by the audio owner's own events (a processor error, a closed context, a
+    // postMessage that threw, the microphone being closed): its port stops listening at once, so no late sample or
+    // 'done' can ever reach a later chunk, and every boundary still waiting on it settles with one explicit error
+    // that the boundary's own consumer says on screen.
+    function captureEnded(m, cause) {
+      if (!m) return;
+      m.dead = m.dead || 'closed';
+      try { if (m.node) { m.node.port.onmessage = null; m.node.onprocessorerror = null; } } catch (_) {}
+      const waiting = boundaries.filter(b => b.mic === m);
+      if (!waiting.length) return;
+      const error = Object.assign(new Error('audio capture ended before flush completed'), cause ? { cause } : {});
+      for (const boundary of waiting) {
+        const at = boundaries.indexOf(boundary); if (at >= 0) boundaries.splice(at, 1);
+        boundary.reject(error);
+      }
+    }
     function closeMic(m) {
       if (!m) return;
       timers.clearTimeout(m.idle);
-      try { m.node && (m.node.port.onmessage = null); } catch (_) {}
+      captureEnded(m);  // its port detaches and any flush still in flight is answered
       stopAll(m.stream);
       try { m.source?.disconnect(); m.node?.disconnect(); m.mute?.disconnect(); } catch (_) {}
       try { closingMic = Promise.resolve(m.ctx?.close?.()).catch(() => {}); } catch (_) {}
     }
     function release() {
       if (recording || !mic) return;
-      if (boundaries.length) return Promise.all(boundaries.map(b => b.done)).then(release);
+      if (boundaries.length) return Promise.allSettled(boundaries.map(b => b.done)).then(release);
       const m = mic; mic = null; closeMic(m);
     }
     function idleLater() {
@@ -253,15 +268,22 @@
       if (samples / rate < MIN_CHUNK) return null;
       return { body: wav(chunks, rate), seconds: samples / rate, silent: live < samples / 1000 };
     }
-    function completeBoundary(boundary) {
+    function settleBoundary(boundary, value) {
       const at = boundaries.indexOf(boundary); if (at < 0) return;
-      boundaries.splice(at, 1); timers.clearTimeout(boundary.timer);
-      boundary.resolve(packet(boundary.recording, boundary.rate));
+      boundaries.splice(at, 1);
+      boundary.resolve(value);
     }
+    // PCM lands on the flush boundary now open for THIS microphone, else on the recording capturing now; a 'done'
+    // completes the head boundary only when it names that same flush, so a newer chunk is never settled out of order.
     function heard(m, data) {
       if (data && typeof data === 'object' && !(data instanceof Int16Array) && 'rate' in data) { m.rate = data.rate; return; }
-      if (data === 'done') { if (boundaries[0]) completeBoundary(boundaries[0]); return; }
-      const r = boundaries[0]?.recording || recording;
+      if (data && typeof data === 'object' && data.type === 'done') {
+        const head = boundaries[0];
+        if (head && head.mic === m && head.id === data.id) settleBoundary(head, packet(head.recording, head.rate));
+        return;
+      }
+      const head = boundaries[0];
+      const r = head && head.mic === m ? head.recording : recording;
       if (!r || mic !== m || !(data instanceof Int16Array) || !data.length) return;
       r.chunks.push(data); r.samples += data.length; r.heard = true;
       let live = 0, last = -1;
@@ -296,10 +318,13 @@
           m.node = new Worklet(m.ctx, 'opc-dictation-capture', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1], processorOptions: { rate: RATE } });
           m.mute = m.ctx.createGain(); m.mute.gain.value = 0;
           m.node.port.onmessage = event => heard(m, event.data);
+          m.node.onprocessorerror = () => captureEnded(m);
           m.source.connect(m.node); m.node.connect(m.mute); m.mute.connect(m.ctx.destination);
           watchTracks(m);
           m.ctx.onstatechange = () => {
-            if (mic === m && recording && !recording.paused && m.ctx.state !== 'running' && m.ctx.state !== 'suspended') options.onStop?.('interrupted');
+            if (mic !== m) return;
+            if (m.ctx.state === 'closed') captureEnded(m);
+            if (recording && !recording.paused && m.ctx.state !== 'running' && m.ctx.state !== 'suspended') options.onStop?.('interrupted');
           };
           if (recording !== r) { closeMic(m); return; }
           mic = m;
@@ -316,11 +341,11 @@
     function cut() {
       const r = recording, m = mic;
       if (!r || !m) return Promise.resolve(null);
-      const boundary = { recording: r, rate: m.rate };
-      boundary.done = new Promise(resolve => { boundary.resolve = resolve; });
+      const boundary = { id: ++flushId, mic: m, recording: r, rate: m.rate };
+      boundary.done = new Promise((resolve, reject) => { boundary.resolve = resolve; boundary.reject = reject; });
       boundaries.push(boundary);
-      try { m.node.port.postMessage('flush'); } catch (_) { completeBoundary(boundary); }
-      if (boundaries.includes(boundary)) boundary.timer = timers.setTimeout(() => completeBoundary(boundary), 400);
+      try { m.node.port.postMessage({ type: 'flush', id: boundary.id }); }
+      catch (error) { captureEnded(m, error); }
       return boundary.done;
     }
     function pause() {
@@ -341,22 +366,16 @@
       try { mic?.node.port.postMessage('pause'); } catch (_) {}
       idleLater();
     }
-    async function transcribe(body, { trace, attempts = 3 } = {}) {
-      for (let attempt = 0; ; attempt++) {
-        try {
-          let response;
-          try { response = await post('/api/dictation', { method: 'POST', headers: { 'Content-Type': 'audio/wav',
-            ...(trace ? { 'X-Dictation-Trace': trace } : {}) }, body: body.body }); }
-          catch (error) { throw Object.assign(new Error('could not reach the pane server (' + (error?.message || 'network') + ')'), { retry: true }); }
-          const reply = await response.json().catch(() => null);
-          if (!response.ok) throw Object.assign(new Error(response.status === 404 ? 'the pane server needs restarting once for 🎙 (its route is new)'
-            : reply?.error || 'the pane server answered ' + response.status), { retry: response.status === 429 || response.status >= 500 });
-          return { ...reply, text: String(reply?.text || '').trim(), doubted: Array.isArray(reply?.doubted) ? reply.doubted : null };
-        } catch (error) {
-          if (!error.retry || attempt + 1 >= attempts) throw error;
-          await new Promise(resolve => timers.setTimeout(resolve, RETRIES[attempt]));
-        }
-      }
+    // One attempt per chunk: a fault is the chunk's own, said on screen, and Dan sends it again with ↻.
+    async function transcribe(body, { trace } = {}) {
+      let response;
+      try { response = await post('/api/dictation', { method: 'POST', headers: { 'Content-Type': 'audio/wav',
+        ...(trace ? { 'X-Dictation-Trace': trace } : {}) }, body: body.body }); }
+      catch (error) { throw new Error('could not reach the pane server (' + (error?.message || 'network') + ')'); }
+      const reply = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(response.status === 404 ? 'the pane server needs restarting once for 🎙 (its route is new)'
+        : reply?.error || 'the pane server answered ' + response.status);
+      return { ...reply, text: String(reply?.text || '').trim(), doubted: Array.isArray(reply?.doubted) ? reply.doubted : null };
     }
     function preparePlayback() {
       if (playbackHandoff) return playbackHandoff;
@@ -557,7 +576,9 @@
       if (r.cutting) return r.cutting;
       r.started = now(); paint();
       r.cutting = (async () => {
-        const packet = await capture.cut();
+        let packet;
+        try { packet = await capture.cut(); }
+        catch (error) { say('🎙 ' + (error?.message || error) + '.', true); return; }
         if (!packet) return;
         const item = { seq: ++seq, id: r.id, recording: r, ...packet, state: 'sending', tries: 0 };
         queue.push(item); paint();
@@ -570,7 +591,7 @@
       item.state = 'sending'; item.sentAt = now(); paint();
       try {
         const traced = traceHeader(item);
-        const reply = await capture.transcribe(item, { trace: traced, attempts: 1 });
+        const reply = await capture.transcribe(item, { trace: traced });
         item.text = String(reply?.text || '').trim(); item.state = 'ready'; item.saved = reply?.saved || null;
         trace(item.recording, 'chunk transcribed', { chunk: item.seq, words: words(item.text) });
         item.doubted = Array.isArray(reply?.doubted) ? reply.doubted : null;  // the words ElevenLabs doubted, for Refine
@@ -578,10 +599,6 @@
         paint(); void pump();
       } catch (error) {
         item.tries++;
-        if (error.retry && item.tries <= RETRIES.length) {
-          timers.setTimeout(() => { if (queue.includes(item) && item.state === 'sending') void transcribe(item); }, RETRIES[item.tries - 1]);
-          return;
-        }
         item.state = 'failed'; item.error = error.message; paint();
         say('🎙 Chunk ' + item.seq + '\'s words did not come back: ' + error.message + '. It is kept, and the chunks after it wait: ' +
           (rec ? 'finish, then ' : '') + 'tap ↻ to send it again.', true);

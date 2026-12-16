@@ -104,7 +104,7 @@
   //   id=opc-pane@createEditRecords,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=One injected C8 edit-record owner: immutable owner/revision keys in the existing prefix, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. An optional legacy codec replaces note-shaped discovery for another family; omitted, notes convert as before and optional meta, keep, clear's released flag and restore's claim flag stay unused. claim installs that exact stored own version into this owner's live map without writing or removing, so a reload can edit it and an exact receipt still names it; omitted, restore is unchanged. A legacy draft's editId becomes the record id when that id is free, so a restored save keeps the same identity. A copy, restore or switch stores that edit's take-over set on its own tuple as identities only: each version's id, owner, revision and a digest of its exact stored bytes, plus the sets those versions already carried. It does not store another record's bytes. A deliberate finish ends exactly that set after the adopter's durable tuple with the recovered base is verified, or, when the captured source's exact text is the base this copy now stands on, after a durable tuple standing on that note or a resolved copy with no protected words. A captured source whose key is positively absent, on that same resolved copy with no protected words, is already done and is not reported as not kept locally; an unreadable store is not that absence, and a key that still exists is not removed. It writes text-equals-base evidence under the settling tab before any removal, never another tab's next physical key. A version whose stored bytes no longer match the digest is not removed. A base moved to any other note, or unsaved words that storage did not keep, does not finish the source. Records without the field settle as before. A newer or untaken version keeps its own key. Failed persistence keeps the complete memory record and the source. A never-durable original or parked string is retained until a verified recovery owner holds those exact words. Clear never treats an unavailable read as verified removal and never deletes an arbitrary foreign version. Only owning opportunities retry. Superseded bookkeeping retires across the prefix while unique originals, parked results and other owners remain protected.,
+  //   comment=One injected C8 edit-record owner: immutable owner/revision keys, verified full tuples, prefix discovery and legacy conversion, durable-copy-first restore and exact-witness clear. claim installs an exact stored own version without republishing; a legacy editId stays its identity when free. Copy restore and switch carry take-over identities and exact-byte digests, never another record's bytes. Finish settles only that captured set after verified recovery or resolved-base evidence; moved bases, changed bytes and newer untaken versions stay. Failed persistence keeps complete memory words until their recovery owner verifies them. A released clear may end the current own unverified tuple by record identity, removing any exact physical copy left by a failed readback before forgetting memory; durable tuples still require their witness. Unknown reads, changed physical bytes and foreign versions are not verified removals. Notes omit released and keep their existing protected-word rules. Only owning opportunities retry; retirement preserves unique originals parked results and other owners.,
   // ]
   function create({ prefix = 'opc_note_draft_v1:', storage = () => root.localStorage, now = () => Date.now(), tabId = uuid(), random = uuid,
     referenced = () => false, legacy = null } = {}) {
@@ -638,8 +638,8 @@
       delete state.record.takenOver;
       return outcome(state);
     }
-    // Explicit settlement/discard removes only the captured version. A unique full original or parked result cannot
-    // disappear with it: the editor settles that tuple against the saved/base text and keeps its recovery controls.
+    // Explicit settlement/discard removes only the captured version. A released unverified own tuple can end in
+    // memory too, including exact bytes stored before a failed readback. Its protected words already reached recovery.
     function clear(id, witness, options) {
       const state = live.get(id);
       let record;
@@ -651,11 +651,15 @@
       // Notes never pass it: a unique original or parked result still refuses, as before.
       if ((record.original !== null || record.parked != null) && !successor && !(options && options.released)) return false;
       let removed = !witness && !recoverable(record);
+      if (!witness && options?.released && state && !state.kept && !state.witness) {
+        const exact = { key: physical(record), value: JSON.stringify(record) };
+        try { removed = store().getItem(exact.key) === null || remove(exact); } catch (_) { removed = false; }
+      }
       if (witness) {
         try { removed = store().getItem(witness.key) === null || remove(witness); } catch (_) { removed = false; }
       }
-      if (removed && state && (!witness || sameWitness(state.witness, witness) ||
-        (physical(state.record) === witness.key && JSON.stringify(state.record) === witness.value))) live.delete(id);
+      if (removed && state && ((!witness && state.record === record) || sameWitness(state.witness, witness) ||
+        (witness && physical(state.record) === witness.key && JSON.stringify(state.record) === witness.value))) live.delete(id);
       retire();
       return removed;
     }

@@ -58,42 +58,25 @@ const glimpseView = (() => {
   //   id=opc-view@watch-pending-refresh,
   //   slice_labels=opc-pane,opc-view,
   //   kind=ast,
-  //   comment=The sole pending-render observer owns one status GET visibility epochs sequence and incarnation fences original clocks and the per-sample conservative maximum; stale results and expiry cannot affect another request. It updates only shared inline status and can abort only status traffic never rendering.,
+  //   comment=The sole pending-render observer owns one status GET visibility epochs sequence and incarnation fences original clocks and the broker's latest sample shown with its own observedAt; no locally computed age ever reclassifies it, and stale results cannot affect another request. It updates only shared inline status and can abort only status traffic never rendering.,
   // ]
   function watchPendingRefresh(seq) {
-    let epoch = 0, serial = 0, revision = 0, timer = null, expiry = null, controller = null;
+    let epoch = 0, serial = 0, timer = null, controller = null;
     let sample = null, lastPositive = null, available = false, needsRead = true, active = false;
     let broker = null, producer = null;
     const retiredBrokers = new Set(), retiredProducers = new Set();
     const current = () => pendingRefresh === owner && state.seq === seq && state.busy;
     const owns = (e, s = serial) => current() && active && refreshVisible() && epoch === e && serial === s;
-    const ageNow = record => {
-      if (!record) return null;
-      const elapsed = refreshElapsed(record.point);
-      if (elapsed === null) return null;
-      record.maximum = Math.max(record.maximum, record.age + elapsed);
-      return record.maximum;
-    };
     const historic = () => lastPositive
-      ? 'NEXUS last reported refresh activity at ' + lastPositive.data.source.observedAt + '; current refresh status is unavailable. View is still waiting.'
+      ? 'NEXUS last reported refresh activity at ' + lastPositive.source.observedAt + '; current refresh status is unavailable. View is still waiting.'
       : 'Refresh status is unavailable while View waits.';
-    const clearTimers = () => { clearTimeout(timer); clearTimeout(expiry); timer = expiry = null; };
+    const clearTimers = () => { clearTimeout(timer); timer = null; };
     function pauseRead() {
-      epoch++; serial++; revision++; active = false; needsRead = true; available = false;
+      epoch++; serial++; active = false; needsRead = true; available = false;
       clearTimers();
       controller?.abort(); controller = null;
     }
-    function armExpiry(e) {
-      clearTimeout(expiry); expiry = null;
-      const age = ageNow(sample), r = revision;
-      if (age === null || age > 5000) return;
-      expiry = setTimeout(() => {
-        if (!owns(e) || revision !== r) return;
-        // Recompute in showStatus, even if this callback was heavily delayed.
-        showStatus();
-      }, Math.max(1, 5001 - age));
-    }
-    function adopt(data, start) {
+    function adopt(data) {
       if (!refreshPayload(data)) { available = false; return; }
       if (data.brokerInstance) {
         if (retiredBrokers.has(data.brokerInstance)) return;
@@ -109,20 +92,15 @@ const glimpseView = (() => {
         retiredProducers.add(broker + '\0' + producer); sample = lastPositive = null;
       }
       producer = data.source.producerInstance;
-      if (sample && data.source.sequence < sample.data.source.sequence) return;
-      const elapsed = refreshElapsed(start);
-      if (elapsed === null) { available = false; return; }
-      let age = data.ageMsUpperBound + elapsed;
-      if (sample && data.source.sequence === sample.data.source.sequence) {
-        const prior = ageNow(sample);
-        if (prior === null || data.source.observedAt !== sample.data.source.observedAt ||
-            data.receivedAt !== sample.data.receivedAt) { available = false; return; }
-        age = Math.max(age, prior);
+      if (sample && data.source.sequence < sample.source.sequence) return;
+      // One sequence reporting two different samples is the broker contradicting itself: nothing is shown from it.
+      if (sample && data.source.sequence === sample.source.sequence &&
+          (data.source.observedAt !== sample.source.observedAt || data.receivedAt !== sample.receivedAt)) {
+        available = false; return;
       }
-      if (!Number.isFinite(age)) { available = false; return; }
-      sample = {data, age, maximum: age, point: refreshPoint()};
+      sample = data;
       if (positiveRefresh(data.facts)) lastPositive = sample;
-      available = true; needsRead = false; revision++;
+      available = true; needsRead = false;
     }
     async function poll() {
       const e = epoch, s = ++serial, start = refreshPoint();
@@ -133,14 +111,14 @@ const glimpseView = (() => {
         const response = await fetch('/api/glimpse/refresh-activity', {signal});
         const data = await response.json();
         if (!owns(e, s)) return;
-        if (!response.ok) available = false; else adopt(data, start);
+        if (!response.ok) available = false; else adopt(data);
       } catch (_) {
         if (!owns(e, s)) return;
         available = false;
       } finally {
         if (owns(e, s)) {
           controller = null;
-          showStatus(); armExpiry(e);
+          showStatus();
           const elapsed = refreshElapsed(start);
           timer = setTimeout(() => { if (owns(e, s)) void poll(); }, elapsed === null ? 1000 : Math.max(0, 1000 - elapsed));
         }
@@ -150,13 +128,12 @@ const glimpseView = (() => {
       text() {
         if (!current()) return '';
         if (!available || needsRead || !refreshVisible()) return historic();
-        const age = ageNow(sample);
-        if (age === null || age > 5000) return historic();
-        const f = sample.data.facts;
-        if (f.mapJobs > 0) return 'NEXUS reports a map refresh in progress; View is still waiting.';
-        if (f.cache !== 'idle') return 'NEXUS reports cache refresh work ' + (f.cache === 'queued' ? 'queued' : 'running') + '; View is still waiting.';
-        if (f.finalCachePending) return 'NEXUS reports final cache work pending; View is still waiting.';
-        return '';
+        const f = sample.facts;
+        const state = f.mapJobs > 0 ? 'a map refresh in progress'
+          : f.cache !== 'idle' ? 'cache refresh work ' + (f.cache === 'queued' ? 'queued' : 'running')
+          : f.finalCachePending ? 'final cache work pending' : '';
+        if (!state) return '';
+        return 'NEXUS reports ' + state + '; View is still waiting. Status observed ' + sample.source.observedAt + '.';
       },
       visibility(force = false) {
         if (!current()) return;
@@ -541,13 +518,12 @@ const glimpseView = (() => {
     return changed;
   }
   // A new document that is nothing but images (a gallery) opens straight into the lightbox, once its live folders are
-  // listed and its sizes are in (or after a moment without them); Back then lands on its contact sheet. Not while this
-  // page is out of sight.
+  // listed and its sizes are in; Back then lands on its contact sheet. Not while this page is out of sight.
   async function autoOpen(seq, sized) {
     if (state.view !== 'rendered') return false;
     await sized.listed;  // a live folder's images are part of what the gallery holds
     if (seq !== state.seq || !state.imageOnly) return false;
-    await Promise.race([sized, new Promise(resolve => setTimeout(resolve, 1500))]);
+    await sized;  // every image's size is in; nothing opens on a guess after a fixed wait
     const visible = !document.hidden && (document.documentElement?.clientHeight || 0) > 0;
     if (seq !== state.seq || !state.imageOnly || state.lightbox?.isOpen() || !visible) return false;
     return openLightbox(0);
@@ -775,7 +751,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStatus,
   //   slice_labels=opc-pane,opc-view,
   //   kind=ast,
-  //   comment=Shared held-document and pending-refresh presenter: preserve size dates errors notices and last-successful semantics; one dedicated refresh line paints the current watcher's aged evidence in normal and Maximized modes without reparsing content changing focus or settling a render.,
+  //   comment=Shared held-document and pending-refresh presenter: preserve size dates errors notices and last-successful semantics; one dedicated refresh line paints the current watcher's latest broker sample with its own observedAt in normal and Maximized modes without reparsing content changing focus or settling a render.,
   // ]
   function showStatus() {
     const refresh = $('refresh-status'), refreshText = pendingRefresh?.text() || '';

@@ -145,6 +145,7 @@ function browserPeer(storage = new Map()) {
     return reply(200, {schemaVersion: 1, kind, revision: String(revision), entries: plain(entries)});
   }
   const ctx = {document, localStorage, fetch, URL, URLSearchParams, TextEncoder, crypto: require('node:crypto').webcrypto,
+    opcAppMetadata: require('./_app_metadata_fixture.cjs').metadataApi(),
     console, ...timers, addEventListener() {}, removeEventListener() {}};
   ctx.globalThis = ctx;
   vm.createContext(ctx);
@@ -171,16 +172,13 @@ function history(peer, key = 'w5a-local-view', extra = {}) {
     saved: peer.ctx.opcMarks.kind('view-saved')});
 }
 
-test('view-saved and recent-roots body builders forward capture.parts exactly', () => {
-  const sessionBody = loadFunction(read('sessions.js'), 'sessionBody');
+test('the item-note body builder forwards capture.parts exactly', () => {
   const noteBody = loadFunction(read('item-stars.js'), 'noteBody');
-  for (const build of [sessionBody, noteBody]) {
-    const forwarded = build({text: 'The exact words.', base: 'a base', operationId: 'op-1', retry: true, parts: PARTS});
-    assert.deepEqual(plain(forwarded), {text: 'The exact words.', base: 'a base', operationId: 'op-1', retry: true, parts: PARTS});
-    for (const absent of [undefined, [], 'not-a-list', null]) {
-      const body = build({text: 'The exact words.', parts: absent});
-      assert.equal(Object.hasOwn(body, 'parts'), false);
-    }
+  const forwarded = noteBody({text: 'The exact words.', base: 'a base', operationId: 'op-1', retry: true, parts: PARTS});
+  assert.deepEqual(plain(forwarded), {text: 'The exact words.', base: 'a base', operationId: 'op-1', retry: true, parts: PARTS});
+  for (const absent of [undefined, [], 'not-a-list', null]) {
+    const body = noteBody({text: 'The exact words.', parts: absent});
+    assert.equal(Object.hasOwn(body, 'parts'), false);
   }
 });
 
@@ -260,7 +258,7 @@ test('View note saves forward capture.parts through the real writers', async () 
   assert.deepEqual(plain(savedPost.body.set['view:' + key].parts), PARTS);
 });
 
-test('an ordinary strictly-labelled writer reply emits typed parts over its sealed text', async () => {
+test('an ordinary strict-label reply stays a plain note: no server note_parts means no typed parts and no checksum envelope', async () => {
   const f = page(), requests = [], baseFetch = f.ctx.fetch;
   const prose = "**Dan's words:**\nHis actual words.\n---\n**Topic summary:**\nAn agent summary.\n";
   f.ctx.fetch = async (url, init = {}) => {
@@ -279,18 +277,16 @@ test('an ordinary strictly-labelled writer reply emits typed parts over its seal
   await settle(8);
   const E = f.ctx.opcNoteEditor, composer = f.ctx.opcComposer.get();
   try {
-    E.open({title: 'A strict note', key: SESSION, text: '', context: {item: ITEM},
+    E.open({title: 'A plain note', key: SESSION, text: '', context: {item: ITEM},
       save: (value, capture) => notes.set(SESSION, {text: value, ...(capture.parts ? {parts: plain(capture.parts)} : {})})});
     const id = composer.state().shown['note:' + SESSION];
     assert.equal(composer.write(id, {mode: 'full', through: true}).refused, null);
     await composer.settled(); await settle(8);
     const body = requests.find(request => request.set && request.set[SESSION]).set[SESSION];
-    assert.match(body.text, /^<!-- app-note-parts:v1 sha256=[0-9a-f]{64} -->\n/,
-      'an ordinary strict-label reply is sealed with its checksum envelope');
-    assert.ok(Array.isArray(body.parts) && body.parts.length >= 3, 'typed parts reach the real Save');
-    assert.equal(body.parts.map(part => part.text).join(''), body.text);
-    assert.deepEqual([...new Set(body.parts.map(part => part.authorship_source))], ['writer_structured']);
-    assert.ok(body.parts.some(part => part.kind === 'dan') && body.parts.some(part => part.kind === 'summary'));
+    assert.match(body.text, /His actual words\./);
+    assert.match(body.text, /An agent summary\./);
+    assert.equal(body.text.includes('<!-- app-note-parts:'), false, 'no client checksum envelope exists');
+    assert.equal(Object.hasOwn(body, 'parts'), false, 'untyped reply saves as a plain note');
   } finally {
     E.close();
     await composer.destroy();

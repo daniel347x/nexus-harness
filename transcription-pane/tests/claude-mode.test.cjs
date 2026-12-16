@@ -10,17 +10,15 @@ function hostTarget() {
 }
 const envelope = t => ({...t,status:'complete',targetInfo:t,events:[],diagnostics:[],branches:[]});
 
-test('same-page Claude embed is lazy and retained; switches do not touch editor, settings or inspection',async()=>{
+test('same-page Claude embed loads lazily once and repeated renders keep editor, settings and inspection',async()=>{
   const f=pane(), classes=new Set(), attrs=new Map(), loads=[];
   f.ctx.document.body={classList:{toggle(name,on){on?classes.add(name):classes.delete(name);}}};
   Object.assign(f.el('claude-sessions-frame'),{getAttribute:name=>attrs.get(name),setAttribute(name,value){attrs.set(name,value);loads.push(value);}});
   f.box.value='unsaved dictation 😀'; f.el('inspector-input').textContent='held exact record';
   f.storage.set('refine_think_level','high');f.storage.set('pane_target_mode','follow');
-  f.api.renderTarget();assert.equal(loads.length,0);assert.equal(f.el('claude-viewer').hidden,true);
-  f.api.setBackend('claude');assert.equal(classes.has('claude-mode'),true);assert.deepEqual(loads,['/sessions?embedded=1']);
-  assert.equal(f.el('send-btn').disabled,true);
-  f.api.setBackend('opencode');assert.equal(classes.has('claude-mode'),false);assert.equal(f.el('claude-viewer').hidden,true);
-  f.api.setBackend('claude');assert.equal(loads.length,1);
+  f.api.renderTarget();assert.deepEqual(loads,['/sessions?embedded=1']);assert.equal(classes.has('claude-mode'),true);assert.equal(f.el('claude-viewer').hidden,false);
+  f.api.renderTarget();assert.equal(loads.length,1);
+  f.api.setBackend('opencode');assert.match(f.el('status').textContent,/Only the Managers surface is available/);assert.equal(classes.has('claude-mode'),true);assert.equal(loads.length,1);
   assert.equal(f.box.value,'unsaved dictation 😀');assert.equal(f.el('inspector-input').textContent,'held exact record');
   assert.equal(f.storage.get('refine_think_level'),'high');assert.equal(f.storage.get('pane_target_mode'),'follow');
 });
@@ -35,26 +33,6 @@ test('host read-only target requires exact native execution and generation/capab
   for(const role of ['Manager','conductor','worker','helper','base']) {
     const actual={...t,role};assert.equal(f.api.validatedClaudeTarget(envelope(actual),t.targetRef).role,role);
   }
-});
-
-test('all Claude roles refuse Send and watcher updates cannot retarget; return to OpenCode still sends',async()=>{
-  const f=pane(); f.box.value='original'; f.ctx.fetch=async url=>{
-    f.requests.push([url]);
-    if(url==='/api/active-session')return {ok:true,json:async()=>({sessionId:'ses_open',title:'OpenCode',revision:1,age_s:0})};
-    if(url==='/oc/api/session/ses_open')return {ok:true,json:async()=>({data:{title:'OpenCode',agent:'manager'}})};
-    if(url==='/oc/api/session/active')return {ok:true,json:async()=>({data:{}})};
-    if(url==='/api/send')return {ok:true,json:async()=>({data:{id:'sent'},thinking:'unchanged'})};
-    throw new Error('Unexpected '+url);
-  };
-  f.api.state.backend='claude';
-  for(const role of ['Manager','conductor','worker','helper','base','history']){
-    f.api.state.claudeTarget={...hostTarget(),role};await f.api.send();assert.equal(f.box.value,'original');
-  }
-  const t=f.api.state.claudeTarget;await f.api.pollWatcher();assert.equal(f.api.state.claudeTarget,t);
-  assert.equal(f.api.state.target,null);assert.equal(f.requests.length,0);
-  f.api.state.watcher={sessionId:'ses_open',title:'OpenCode',revision:1,age_s:0}; // retained OpenCode observation from before mode switch
-  f.api.setBackend('opencode');for(let i=0;i<30&&!f.api.state.target?.agent;i++)await Promise.resolve();
-  await f.api.send();assert.equal(f.box.value,'');assert.equal(f.requests.filter(([url])=>url==='/api/send').length,1);
 });
 
 test('host context echoes source/execution/generation and frozen targets reject an away/back generation change',async()=>{

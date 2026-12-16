@@ -15,7 +15,7 @@ ctx.globalThis = ctx;
 vm.createContext(ctx);
 // The page's boot loader seam: the server's own note_parts descriptors, never a mirror in this test.
 inject(ctx);
-vm.runInContext(read('refine-defaults.js') + '\n' + read('note-editor.js'), ctx);
+vm.runInContext(read('refine-defaults.js') + '\n' + read('refine-settings.js') + '\n' + read('note-editor.js'), ctx);
 const E = ctx.opcNoteEditor.engine, P = ctx.opcNoteEditor.noteParts;
 const REAL = getMetadata().note_parts;
 const plain = value => JSON.parse(JSON.stringify(value));

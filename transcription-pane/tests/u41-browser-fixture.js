@@ -57,7 +57,7 @@
       if (!reply.ok) throw Error('Fixture asset is unavailable: ' + name);
       return [name, await reply.text()];
     })));
-    const sharedBase = new URL('../../chrome-extension/codenomad-session-watcher/', base);
+    const sharedBase = new URL('../static/', base);
     for (const name of ['tool-record-text.js', 'tool-preview-core.js']) {
       const reply = await fetch(new URL(name, sharedBase));
       if (!reply.ok) throw Error('Fixture shared asset is unavailable: ' + name);

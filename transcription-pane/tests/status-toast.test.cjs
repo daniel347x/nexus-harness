@@ -13,13 +13,16 @@ function fixture(phone=true) {
       this.classList={contains:name=>this.className.split(/\s+/).includes(name),add:name=>{this.className+=' '+name;}}; }
     set textContent(text){this._text=String(text);this.childNodes=[];if(text)this.append(new Node('#text',String(text)));}
     get textContent(){return this.childNodes.length?this.childNodes.map(n=>n.textContent).join(''):this._text;}
-    append(...children){for(const child of children){if(child.parentNode)child.parentNode.childNodes=child.parentNode.childNodes.filter(n=>n!==child);this.childNodes.push(child);child.parentNode=this;}}
+    append(...children){for(const child of children){const node=typeof child==='object'?child:new Node('#text',String(child));if(node.parentNode)node.parentNode.childNodes=node.parentNode.childNodes.filter(n=>n!==node);this.childNodes.push(node);node.parentNode=this;}}
     setAttribute(k,v){this.attrs[k]=v;}
     addEventListener(k,fn){(this.events[k] ||= []).push(fn);}
     fire(k,event={}){for(const fn of this.events[k] || [])fn(event);}
     getBoundingClientRect(){return this.rect;}
      focus(){doc.activeElement=this;}
      contains(node){return node===this||this.childNodes.some(child=>child.contains(node));}
+     querySelector(selector){const cls=selector.startsWith('.')?selector.slice(1):selector;
+       const walk=node=>{for(const child of node.childNodes||[]){if(String(child.className).split(/\s+/).includes(cls))return child;const found=walk(child);if(found)return found;}return null;};return walk(this);}
+     remove(){if(this.parentNode)this.parentNode.childNodes=this.parentNode.childNodes.filter(n=>n!==this);}
   }
   const make=id=>{const node=new Node();node.id=id;ids.set(id,node);return node;};
   const status=make(phone?'m-status':'status'),recall=make(phone?'m-status-history':'status-history'),originalParent=new Node(),body=new Node();
@@ -101,7 +104,7 @@ test('a late clipboard completion cannot overwrite the newer attempt’s feedbac
 });
 test('the phone notice writer leaves identical text mounted while still updating its error and quiet marks',()=>{
   const m=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8'),start=m.indexOf('  function notice('),
-    body=m.slice(start,m.indexOf('\n  }',start)+4),node={dataset:{}};
+    body=m.slice(start,m.indexOf('\n  }',start)+4),node={dataset:{},querySelector:()=>null};
   let text='',writes=0;
   Object.defineProperty(node,'textContent',{get:()=>text,set:value=>{text=value;writes++;}});
   const ctx={$:()=>node};vm.runInNewContext(body,ctx);
@@ -187,7 +190,11 @@ test('the costly-thinking reminder is logged with its line on either page, and p
     assert.equal(f.status.dataset.toast,'quiet');assert.match(f.status.textContent,/Sending….*Reminder: you are currently set to max$/);
     assert.match(entries().at(-1).textContent,/Refined\.[^]*Reminder: you are currently set to max/,page+': both in Status messages');
     f.status.dataset.toast='quiet';f.set('Durably accepted; awaiting exact replay ACK.');remind('xhigh');assert.match(entries().at(-1).textContent,/extra high/);
-    const count=entries().length;remind('high');assert.equal(entries().length,count,'high or lower adds nothing');
+    const count=entries().length;remind('high');
+    if(page==='phone') {
+      assert.doesNotMatch(f.status.textContent,/Reminder:/,'a lower level removes the phone reminder');
+      assert.equal(entries().length,count+1,'the cleared reminder is logged as the status line changed');
+    } else assert.equal(entries().length,count,'high or lower adds nothing');
     delete f.status.dataset.toast;f.set('Host refused: busy · draft kept',true);remind('max');
     assert.match(f.status.textContent,/^Host refused.*Reminder: you are currently set to max$/);assert.match(entries().at(-1).textContent,/^.*Error · Host refused[^]*Reminder/);
     f.set('✨ refined ✓ · original kept with the draft · clipboard unavailable');remind('max');assert.match(entries().at(-1).textContent,/clipboard unavailable[^]*Reminder/);
@@ -208,9 +215,11 @@ test('the box’s Send cue: sending while held, delivered on the receipt for a m
 
 test('fitDraft: phone ignores scrollHeight, tablet preserves autosizing, maximize owns height and follow remains intact',()=>{
   const m=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8');
-  const fn=m.slice(m.indexOf('  function fitDraft() {'),m.indexOf('  function retainOriginal('));
+  const start=m.indexOf('  function fitDraft() {'), end=m.indexOf('\n  function haltLine(',start);
+  assert.ok(start>0&&end>start,'fitDraft source is present and bounded');
+  const fn=m.slice(start,end);
   const box={style:{height:'900px'},scrollHeight:2000},scroll={scrollTop:12,scrollHeight:3000};let fits=0;
-  const ctx={state:{follow:true,maximized:null},compactDraft:{matches:true},$:id=>id==='draft'?box:scroll,thumbStrip:{fit(){fits++;}}};
+  const ctx={state:{follow:true,maximized:null},v2ConvCtrl:null,compactDraft:{matches:true},$:id=>id==='draft'?box:scroll,thumbStrip:{fit(){fits++;}}};
   vm.runInNewContext(__u13Reader+'\n'+fn+'\nfitDraft();',ctx);assert.equal(box.style.height,'');assert.equal(scroll.scrollTop,3000);assert.equal(fits,1);
   ctx.compactDraft.matches=false;ctx.state.follow=false;scroll.scrollTop=123;ctx.fitDraft();assert.equal(box.style.height,'2002px');assert.equal(scroll.scrollTop,123);
   ctx.state.maximized='draft';ctx.fitDraft();assert.equal(box.style.height,'');assert.equal(fits,2);

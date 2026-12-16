@@ -5,7 +5,7 @@
 // and its two frames (Programs, View) load: no other script references getUserMedia or MediaRecorder, and dictation.js
 // stops its tracks. (Its behaviour, from the tap to each release, is tests/dictation.test.cjs.)
 const {test}=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
-const statics=path.join(__dirname,'../static'),extension=path.join(__dirname,'../../chrome-extension/codenomad-session-watcher');
+const statics=path.join(__dirname,'../static'),extension=path.join(__dirname,'../static');
 // conversation-selection.js: not executed here (source-text assertions only)
 const MICROPHONE=new Set(['dictation.js']);  // the one script allowed to open it, and only on 🎙's tap
 test('only 🎙 (dictation.js) in /m or /glimpse.html references getUserMedia or MediaRecorder',()=>{
