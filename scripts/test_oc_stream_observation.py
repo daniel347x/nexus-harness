@@ -38,7 +38,7 @@ def test_missing_or_invalid_metadata_does_not_guess_primary(headers, status):
     assert all(result[field] is None for field in ('kind', 'call_id', 'agent', 'model'))
 
 
-@pytest.mark.parametrize('kind', ['primary', 'auxiliary'])
+@pytest.mark.parametrize('kind', ['primary', 'title', 'generate', 'compaction'])
 def test_complete_metadata_preserves_the_actual_kind(kind):
     headers = metadata(kind)
     result = request_metadata(headers)
