@@ -99,3 +99,42 @@ def test_ingest_default_levels_do_not_require_unbuilt_levels(ingest_env, monkeyp
     record = last_log(cfg)
     assert record["exit_code"] == oc_mem.INGEST_SUCCESS
     assert record["missing_levels"] == [2, 3, 4, 5]
+
+
+def test_ingest_unit_lock_skip_neither_publishes_nor_clears_a_fault(tmp_path):
+    """WO-4: systemd accepts only the lock skip; ExecStopPost leaves fault history untouched."""
+    import oc_engine
+    from engine import identity
+    from engine.state import schema as state_schema
+    from engine.store import Store
+    from engine.supervision import schema as supervision_schema
+
+    unit = Path(__file__).parent / "systemd/oc-mem-ingest.service"
+    success_codes = next(line.split("=", 1)[1] for line in unit.read_text().splitlines()
+                         if line.startswith("SuccessExitStatus="))
+    assert success_codes.split() == [str(oc_mem.INGEST_LOCK_HELD)]
+    assert str(oc_mem.INGEST_FAILED) not in success_codes.split()
+    cgroup = tmp_path / "cgroup"
+    cgroup.write_text("0::/system.slice/oc-mem-ingest.service\n")
+    namespace = tmp_path / "cgroup-namespace"
+    namespace.symlink_to(identity.INIT_CGROUP_NS)
+
+    with Store.memory() as private:
+        state_schema.ensure(private)
+        supervision_schema.ensure(private)
+
+        def stopped(result, code):
+            return oc_engine.stopped(private, env={
+                "SERVICE_RESULT": result, "EXIT_CODE": "exited", "EXIT_STATUS": str(code),
+                "INVOCATION_ID": f"private-ingest-{result}-{code}",
+            }, cgroup_file=cgroup, ns_link=namespace)
+
+        before = list(private.db.iterdump())
+        assert stopped("success", oc_mem.INGEST_LOCK_HELD)["action"] == "noop"
+        assert list(private.db.iterdump()) == before
+        # A real failure still opens a fault; a later lock skip must not clear it.
+        assert stopped("exit-code", oc_mem.INGEST_FAILED)["action"] == "fault"
+        fault_state = list(private.db.iterdump())
+        assert fault_state != before
+        assert stopped("success", oc_mem.INGEST_LOCK_HELD)["action"] == "noop"
+        assert list(private.db.iterdump()) == fault_state

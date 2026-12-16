@@ -423,10 +423,12 @@ def settle_sessions(
 #   id=usage-db-sources@classify_sessions,
 #   slice_labels=opc-basic,opc-usage-store,
 #   kind=ast,
-#   comment=Populates ledger sessions and programs tables directly from Room.session and Room.program with zero heuristics or side-channel metadata stores.,
+#   comment=Populates ledger sessions and programs directly from Room; a program-less session gets a standing lane only from its exact first-class seat in the recoverable standing-role registry, never its title or ID.,
 # ]
 def classify_sessions(db, room) -> dict:
-    """Populate sessions and programs metadata strictly from Room; absent fields stay NULL or 'not recorded'."""
+    """Copy Room metadata and declared standing seats into the ledger; unknown ownership stays unattributed."""
+    roles = standing_roles()
+    standing_lanes = {f"role:{name}": f"lane:{name}" for name in roles}
     sids = [
         r[0]
         for r in db.execute(
@@ -451,6 +453,9 @@ def classify_sessions(db, room) -> dict:
         engine = data.get("engine")
         role_val = data.get("role")
         program = data.get("program")
+        seat_lane = standing_lanes.get(data.get("seat")) if program is None else None
+        if seat_lane is not None:
+            program = seat_lane
         provider, model_name, level = model_parts(data.get("model") or data.get("requested_model"))
         if provider is None and engine == "claude":
             provider = "anthropic"
@@ -476,7 +481,8 @@ def classify_sessions(db, room) -> dict:
             "close_requested_at": data.get("close_requested_at"),
             "attribution_kind": attribution_kind_of(program),
             "attribution_source": "room" if program else "unattributed",
-            "attribution": "Room session record" if program else "not recorded",
+            "attribution": "Room session.seat" if seat_lane is not None else (
+                "Room session record" if program else "not recorded"),
             "role_evidence": "Room session.role" if role_val else "not recorded",
             "title": data.get("label") or sid,
         }
@@ -488,6 +494,8 @@ def classify_sessions(db, room) -> dict:
     for pid in sorted(programs_seen):
         unit_kind, owner_ref = program_unit_fields(pid)
         prog_name = pid
+        if unit_kind == "lane":
+            prog_name = lane_display_name(pid, roles=roles)
         if hasattr(room, "program") and pid.startswith("[ap:"):
             presp = room.program(pid, live=False)
             if isinstance(presp, dict) and presp.get("ok"):

@@ -468,7 +468,7 @@ is the host execution ID (distinct from `native_session_id` and `cc-<uuid>`).
 - **Library adapter (`scripts/oc_agy.py`):** library-only (`info`, `context_of`,
   `sessions_on_socket` strictly via `Room`; `close` via I-8; internal `_host_resume_frontend` for
   Unit 2 U2-P5 only). Conversation bodies are read from `transcript_full.jsonl` via
-  `scripts/adapters/agy_transcript.py`.
+  `scripts/agy_records.py`.
 
 ---
 
@@ -548,7 +548,7 @@ two-transaction dispatch (`dispatch_two_tx`) on `engine.sqlite3`:
 **Targeted offline tests (WSL, through the project launcher — never bare `python`):**
 
 ```sh
-bash scripts/run_tests.sh scripts/test_claude_headless_host.py scripts/test_claude_headless_launch.py
+bash scripts/run_tests.sh scripts/test_claude_host_verbs.py scripts/test_claude_headless_launch.py
 ```
 
 **Seams pending final changed-dependency check (active running lines not yet merged onto

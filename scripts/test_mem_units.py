@@ -341,3 +341,54 @@ def test_x12_registry_derives_user_manager_and_refuses_missing_or_mismatched(tmp
     with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
         units.on(Namespace(), {}, unit_dir=bad_user_dir, registry_path=sys_reg)
     assert calls == []
+
+
+@pytest.mark.parametrize("manager", ["user", "system"])
+@pytest.mark.parametrize("copy_fails", [False, True], ids=["complete", "failed-copy"])
+def test_compaction_routes_stop_and_restart_through_registry(tmp_path, monkeypatch, manager, copy_fails):
+    """WO-5: real private compaction uses the unit owner's manager, including its restart on error."""
+    from memory import compact, store
+
+    registry = _write_mem_registry(tmp_path / "units.toml", manager=manager)
+    index = tmp_path / "index.sqlite3"
+    cfg = {"index_path": str(index), "state_dir": str(tmp_path / "state")}
+    db = store.open_index(index, cfg=cfg)
+    db.upsert_doc({"key": "h:private-dan-turn", "level": 1, "author": "dan", "kind": "turn",
+                   "event_ts": 1_796_803_200_000},
+                  [{"class": "said", "text": "Keep my memory."}])
+    db.commit()
+    db.close()
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        assert kwargs == {"capture_output": True, "text": True}
+        calls.append(tuple(argv))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(units.subprocess, "run", fake_run)
+    if copy_fails:
+        def fail_copy(*args, **kwargs):
+            raise ValueError("Private copy failure")
+        monkeypatch.setattr(compact, "build_copy", fail_copy)
+        with pytest.raises(ValueError, match="Private copy failure"):
+            compact.run(Namespace(copy=None), cfg, registry_path=registry)
+    else:
+        result = compact.run(Namespace(copy=None), cfg, registry_path=registry)
+        assert result["post_swap_integrity_check"] == ["ok"]
+        assert result["counts"]["docs"] == 1
+    prefix = ("systemctl", "--user") if manager == "user" else ("sudo", "-n", "systemctl")
+    assert calls == [(*prefix, "stop", *units.TIMERS), (*prefix, "start", *units.TIMERS)]
+
+
+def test_compaction_copy_proof_never_resolves_or_controls_timers(tmp_path, monkeypatch):
+    from memory import compact
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("A copy proof must not resolve or control timers")
+    monkeypatch.setattr(units, "_resolve_managers", unexpected)
+    monkeypatch.setattr(units, "_run_systemctl", unexpected)
+    seen = []
+    monkeypatch.setattr(compact, "build_copy", lambda *args: seen.append(args) or {"copy": True})
+    source, target = tmp_path / "source", tmp_path / "target"
+    assert compact.run(Namespace(copy=str(source), output=str(target)), {}) == {"copy": True}
+    assert seen == [(source, target, {})]
