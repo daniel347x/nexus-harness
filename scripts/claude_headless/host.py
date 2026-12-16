@@ -1340,7 +1340,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-basic,opc-claude-host-sessions,
     #   kind=ast,
-    #   comment=D-3/B2/U1 Claude generation-1 launch: mints or validates native_uuid, requires canonical anthropic/<native> model (translated once via oc_backend.native_model_arg for launch.build_launch), required canonical effort and absolute cwd, writes immutable birth snapshot directly under session_dir (sessions.run_dir), commits sessions.start under start_write_modules(), spawns g000001 FIFO with pre-exec vs post-spawn close_failed_start distinction, and runs host-owned _initialize_session (awaited when await_confirmation=True).,
+    #   comment=D-3/B2/U1/O1 Claude generation-1 launch: mints or validates native_uuid, requires canonical anthropic/<native> model (translated once via oc_backend.native_model_arg for launch.build_launch), required canonical effort and absolute cwd, enforces kernel-attested job peer when attested_job_start=True (forwarding attested_peer into sessions.start instead of attested_job_start), writes immutable birth snapshot directly under session_dir (sessions.run_dir), commits sessions.start under start_write_modules(), spawns g000001 FIFO with pre-exec vs post-spawn close_failed_start distinction, and runs host-owned _initialize_session (awaited when await_confirmation=True).,
     # ]
     async def launch(
         self,
@@ -1372,8 +1372,10 @@ class Host:
         catalog: Mapping[str, Any] | None = None,
         account: dict[str, Any] | None = None,
         auto_initialize: bool = True,
+        attested_job_start: bool = False,
+        attested_peer: str | None = None,
     ) -> dict[str, Any]:
-        """Start Claude generation 1 strictly on engine.sqlite3 with root birth snapshot and B2/D-3/U1 rules."""
+        """Start Claude generation 1 strictly on engine.sqlite3 with root birth snapshot and B2/D-3/U1/O1 rules."""
         import model_catalog
         import oc_backend
         from engine import state as engine_state
@@ -1382,6 +1384,17 @@ class Host:
             raise SendBusy("host_exiting", "host is exiting; launch refused")
         if resume:
             raise SendBusy("invalid_argument", "use method 'resume' instead of launch(resume=True)")
+        if attested_job_start:
+            if (
+                not isinstance(attested_peer, str)
+                or not attested_peer.startswith("job:")
+                or len(attested_peer) <= 4
+                or attested_peer != attested_peer.strip()
+            ):
+                raise SendBusy(
+                    "not_attested",
+                    "attested_job_start=True requires kernel-attested job peer via SO_PEERPIDFD",
+                )
 
         sid = str(uuid.uuid4()) if native_uuid is None else native_id(native_uuid)
         execution_id = _execution_id_for(sid)
@@ -1448,6 +1461,7 @@ class Host:
                     preflight=preflight,
                     start_args=start_args,
                     catalog=eff_catalog,
+                    attested_peer=attested_peer if attested_job_start else None,
                 )
 
             spawn_attempted = False
@@ -2628,7 +2642,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,opc-host-core,opc-neon-host,
     #   kind=ast,
-    #   comment=Dispatch strictly surviving host verbs (health, launch, fork, resume, send, close_session, in-the-act controls excluding set_model, interrupt_all, antigravity, drain, use_account, account_status): enforces D-3/B2/CH-R IPC boundaries (forbidding IPC auto_initialize/auto_setup/attested_peer and resume caller cwd/system_prompt, forwarding socket-attested attested_peer to antigravity/resume and peer_sock to use_account/interrupt_all), serves health and I-8 close_session/antigravity close during host exit while refusing all other verbs host_exiting, and answers every cut verb unknown_method.,
+    #   comment=Dispatch strictly surviving host verbs (health, launch, fork, resume, send, close_session, in-the-act controls excluding set_model, interrupt_all, antigravity, drain, use_account, account_status): enforces D-3/B2/CH-R/O1 IPC boundaries (forbidding IPC auto_initialize/auto_setup/attested_peer and resume caller cwd/system_prompt, forwarding socket-attested attested_peer to launch/antigravity/resume and peer_sock to use_account/interrupt_all), serves health and I-8 close_session/antigravity close during host exit while refusing all other verbs host_exiting, and answers every cut verb unknown_method.,
     # ]
     async def dispatch(
         self,
@@ -2671,7 +2685,7 @@ class Host:
         if method == "launch":
             if "auto_initialize" in params or "attested_peer" in params:
                 raise SendBusy("invalid_argument", "auto_initialize and attested_peer cannot be supplied over IPC")
-            return await self.launch(**params)
+            return await self.launch(**params, attested_peer=attested_peer)
         if method == "fork":
             if "auto_initialize" in params or "attested_peer" in params:
                 raise SendBusy("invalid_argument", "auto_initialize and attested_peer cannot be supplied over IPC")
@@ -2704,7 +2718,7 @@ class Host:
     #   id=opc@Host.connection,
     #   slice_labels=opc-host-core,
     #   kind=ast,
-    #   comment=Authenticate same-UID Unix socket connections via SO_PEERCRED uid only, attest CH-R recovery=True resumes exclusively via engine.identity.attested_peer_unit (SO_PEERPIDFD option 77, requiring job:oc-session-recover before any store or spawn touch), preserve semantic codes on StateRefused/IdentityRefused/SeatError, frame IPC packets via wire.read_packet/write_packet, record metrics timings, and return structured failure envelopes.,
+    #   comment=Authenticate same-UID Unix socket connections via SO_PEERCRED uid only, attest CH-R recovery=True resumes (job:oc-session-recover, session_recover) and O1 attested_job_start=True launches (launch or antigravity launch; kind=='job' listing scheduled_start or standing_recover) exclusively via engine.identity.attested_peer_unit (SO_PEERPIDFD option 77, refusing not_attested/act_not_listed before any store or spawn touch), preserve semantic codes on StateRefused/IdentityRefused/SeatError, frame IPC packets via wire.read_packet/write_packet, record metrics timings, and return structured failure envelopes.,
     # ]
     async def connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         from engine import identity as engine_identity
@@ -2747,12 +2761,42 @@ class Host:
                             or (method == "antigravity" and params.get("operation") == "resume")
                         )
                     )
+                    is_attested_job_launch = (
+                        isinstance(params, dict)
+                        and bool(params.get("attested_job_start"))
+                        and (
+                            method == "launch"
+                            or (method == "antigravity" and params.get("operation") == "launch")
+                        )
+                    )
                     if is_recovery:
                         kind, unit = engine_identity.attested_peer_unit(peer, required_act="session_recover")
                         if (kind, unit) != ("job", "oc-session-recover"):
                             raise SendBusy(
                                 "not_attested",
                                 f"recovery resume requires job:oc-session-recover, got {kind}:{unit}",
+                            )
+                        attested_peer = f"{kind}:{unit}"
+                    elif is_attested_job_launch:
+                        kind, unit = engine_identity.attested_peer_unit(peer)
+                        if kind != "job":
+                            raise SendBusy(
+                                "not_attested",
+                                f"attested job launch requires a job unit, got {kind}:{unit}",
+                            )
+                        actor_row = engine_identity.load_non_session_actors().get(f"{unit}.service")
+                        if actor_row is None or actor_row["kind"] != "job":
+                            raise SendBusy(
+                                "not_attested",
+                                f"attested job launch requires a listed job unit, got {kind}:{unit}",
+                            )
+                        if not (
+                            "scheduled_start" in actor_row["acts"]
+                            or "standing_recover" in actor_row["acts"]
+                        ):
+                            raise SendBusy(
+                                "act_not_listed",
+                                f"{kind}:{unit} does not list 'scheduled_start' or 'standing_recover'",
                             )
                         attested_peer = f"{kind}:{unit}"
                     result = await self.dispatch(packet, peer_sock=peer, attested_peer=attested_peer)
