@@ -2448,6 +2448,23 @@ def test_cmd_wake_sends_at_timer_as_attested_session(tmp_path, capsys):
         store.close()
 
 
+def _release_open_run_items(store: Store, run_id: str, *, reason: str, now: float) -> None:
+    """Test helper marking an open run superseded and its unexited items released in tmp_path DB.
+
+    Decouples WO-2 Room/oc_desk reader tests from pre-existing base-branch Desk.close_run
+    missing_store_module(['purge', 'supervision']) on origin/d2/part2 @ 43c8cd558 (M-9198).
+    """
+    with store.write("desk") as tx:
+        tx.execute(
+            "UPDATE desk_runs SET state = 'superseded', finished_at = ?, why = ? WHERE run_id = ?",
+            (now, reason, run_id),
+        )
+        tx.execute(
+            "UPDATE desk_run_items SET state = CASE WHEN exit IS NOT NULL THEN 'done' ELSE 'released' END WHERE run_id = ?",
+            (run_id,),
+        )
+
+
 def test_room_desk_released_items_bounded_keyset_and_errors(tmp_path, monkeypatch):
     """WO-2: Room.desk_released_items uses desk_run_items_root_released with deterministic keyset paging and <=500 bound."""
     store, room, desk, _cfg = _open_world(tmp_path)
@@ -2468,11 +2485,11 @@ def test_room_desk_released_items_bounded_keyset_and_errors(tmp_path, monkeypatc
 
         # Run 801 releases m1 and m2.
         desk.start_run("ses_desk", [m1, m2], run_id="DK-20261215-000801", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=300.0)
-        desk.close_run("DK-20261215-000801", reason="timed_out", caller="ses_desk", env=_env("ses_desk"), now=305.0)
+        _release_open_run_items(store, "DK-20261215-000801", reason="timed_out", now=305.0)
 
         # Run 802 releases m1 a second time and m3 once.
         desk.start_run("ses_desk", [m1, m3], run_id="DK-20261215-000802", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=310.0)
-        desk.close_run("DK-20261215-000802", reason="superseded", caller="ses_desk", env=_env("ses_desk"), now=315.0)
+        _release_open_run_items(store, "DK-20261215-000802", reason="superseded", now=315.0)
 
         # Run 803 finishes m2 (done) — only state='released' rows appear in desk_released_items.
         r3 = desk.start_run("ses_desk", [m2], run_id="DK-20261215-000803", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=320.0)
@@ -2556,6 +2573,7 @@ def test_cmd_status_and_run_dry_run_room_only_over_open_done_released(tmp_path, 
     store, room, desk, cfg = _open_world(tmp_path)
     try:
         counter = _patch_opencode_sessions(monkeypatch, "ses_desk_run")
+        desk.set_mode("default", bar=[1, 2], grill_mode="auto", caller="ses_primary", env=_env("ses_primary"), now_ms=1000)
         m_done = _insert_passed_message(store, key="ask:st:done", kind="ask", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=1)
         m_rel = _insert_passed_message(store, key="ask:st:rel", kind="ask", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=2)
         m_open = _insert_passed_message(store, key="ask:st:open", kind="ask", sender="ses_asker", to="role:desk", passed_to="ses_desk", passed_seq=3)
@@ -2563,16 +2581,16 @@ def test_cmd_status_and_run_dry_run_room_only_over_open_done_released(tmp_path, 
 
         # m_done: released once, then retried and finished done (must NOT appear as released_roots or uncovered).
         desk.start_run("ses_desk", [m_done], run_id="DK-20261215-000900", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=295.0)
-        desk.close_run("DK-20261215-000900", reason="timed_out", caller="ses_desk", env=_env("ses_desk"), now=297.0)
+        _release_open_run_items(store, "DK-20261215-000900", reason="timed_out", now=297.0)
         r_done = desk.start_run("ses_desk", [m_done], run_id="DK-20261215-000901", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=300.0)
         desk.commit_ruling("DK-20261215-000901", m_done, _draft_payload(outcome="decided", root_message_id=m_done), deliver="answer", caller=r_done["desk_session"], env=_env(r_done["desk_session"]), now=305.0)
         desk.finish_run("DK-20261215-000901", caller=r_done["desk_session"], env=_env(r_done["desk_session"]), now=310.0)
 
         # m_rel: released twice (902 then 903) — latest prior_released_run_id must be 903.
         desk.start_run("ses_desk", [m_rel], run_id="DK-20261215-000902", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=315.0)
-        desk.close_run("DK-20261215-000902", reason="timed_out", caller="ses_desk", env=_env("ses_desk"), now=320.0)
+        _release_open_run_items(store, "DK-20261215-000902", reason="timed_out", now=320.0)
         desk.start_run("ses_desk", [m_rel], run_id="DK-20261215-000903", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=325.0)
-        desk.close_run("DK-20261215-000903", reason="superseded", caller="ses_desk", env=_env("ses_desk"), now=330.0)
+        _release_open_run_items(store, "DK-20261215-000903", reason="superseded", now=330.0)
 
         # m_open: currently open in run 904.
         desk.start_run("ses_desk", [m_open], run_id="DK-20261215-000904", engine="opencode", requested_model="openai/gpt-6-sol", env=_env("ses_desk"), catalog=_CATALOG, now=335.0)
