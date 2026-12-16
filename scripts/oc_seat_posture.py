@@ -776,7 +776,7 @@ def _read_pool_meter(pool: str, catalog: Mapping[str, Any]) -> tuple[dict[str, A
         if adapter is not None:
             __import__(adapter)
     try:
-        reading = oc_usage_api.read_provider(meter_id, force=True, wake=False)
+        reading = oc_usage_api.read_provider(meter_id)
     except Exception as exc:  # noqa: BLE001 - refused/unreadable read becomes not known by name
         return None, f"{type(exc).__name__}: {exc}"
     if not isinstance(reading, Mapping):

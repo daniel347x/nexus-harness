@@ -569,7 +569,7 @@ def read_provider_meters(*, providers: list[str] | None = None, now: float | Non
             continue
         family = meters.get(name)
         try:
-            raw = oc_usage_api.read_provider(name, now=now, wake=False)
+            raw = oc_usage_api.read_provider(name, now=now)
         except Exception as exc:
             readings.append({
                 "provider": name,
