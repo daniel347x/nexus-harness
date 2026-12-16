@@ -69,7 +69,13 @@ class _FixedClock:
 
 
 def _ports(dt: datetime) -> BackupPorts:
-    return BackupPorts(_FakeSystemd(), vault.DefaultLibrarySettingsPort(), vault.DefaultSudoReadPort(), _FixedClock(dt))
+    return BackupPorts(
+        _FakeSystemd(),
+        vault.DefaultLibrarySettingsPort(),
+        vault.DefaultSudoReadPort(),
+        _FixedClock(dt),
+        due_ring_port=lambda *_a, **_kw: [],
+    )
 
 
 def _create_sqlite(db_path: Path, rows: list[tuple[int, str]]) -> None:
@@ -132,8 +138,7 @@ def _make_group_c_config(
             "library-weekly": {"keep": {"weekly": 4}, "max_removals_per_run": 4},
         },
         "shrink": {"percent_drop": 50, "tree_min_bytes": 100, "db_min_bytes": 100},
-        "stale_minutes": {"15m": 60, "1h": 120, "6h": 720, "daily": 2160, "library": 2160, "verify": 14400},
-        "busy_fail_minutes": {"15m": 60, "1h": 60, "6h": 60, "daily": 60, "library": 60, "verify": 60},
+        "backup_due_s": dict(real["backup_due_s"]),
         "daily_lock_wait_seconds": 5,
         "six_hour_lock_wait_seconds": 5,
         "library_lock_wait_seconds": 5,
@@ -1072,3 +1077,353 @@ def test_walk_tree_and_library_projection_share_one_scope_predicate(tmp_path, mo
     assert walk3_files == {"globdir/.deep_hidden"}
     assert asset_admits_member(asset3, "globdir/.deep_hidden") is True
     assert asset_admits_member(asset3, "globdir/sub/deep.txt") is False
+
+
+# ------------------------------------------------------------------ Unit 8 O8: clock-free health & AST suppress checks
+
+
+def _walk_keys(obj: Any) -> set[str]:
+    found: set[str] = set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            found.add(str(k))
+            found.update(_walk_keys(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            found.update(_walk_keys(item))
+    return found
+
+
+def test_state_never_red_by_age(tmp_path):
+    """U8-P9: backup health never turns red by elapsed clock age and emits zero stale/age/in_progress/recovered_at fields."""
+    from backup import health
+
+    home, local_root, lib_root, dec_dir, cfg_path = _make_group_c_config(tmp_path, with_library=True)
+    assert lib_root is not None
+    (home / ".claude" / "projects" / "p.jsonl").write_text('{"x":1}\n', encoding="utf-8")
+    (home / ".local" / "state" / "opencode-companion" / "claude-headless" / "r.txt").write_text("ok\n", encoding="utf-8")
+    cat = load_catalog(cfg_path, decisions_dir=dec_dir)
+    init_vaults(cat)
+
+    t0 = datetime(2026, 11, 1, 10, 0, tzinfo=timezone.utc)
+    assert run_tier(cat, "daily", _ports(t0))[0] == 0
+    assert run_library(cat, _ports(t0 + timedelta(minutes=5)))[0] == 0
+    assert run_verify(cat, _ports(t0 + timedelta(minutes=10)))[0] == 0
+
+    # Evaluate 45 days later — with zero failures, state MUST stay 'ok' (never red by age).
+    far_future = t0 + timedelta(days=45)
+    verdict = health.evaluate_health(cat, local_root, _FakeSystemd(), far_future, decisions_dir=dec_dir)
+    assert verdict.state == "ok", verdict.problems
+    assert verdict.problems == []
+
+    all_keys = _walk_keys(verdict.to_dict())
+    forbidden = {
+        "stale",
+        "age_minutes",
+        "stale_minutes",
+        "stale_limit_minutes",
+        "last_success_age_minutes",
+        "in_progress",
+        "in_progress_explains_15m",
+        "recovered_at",
+    }
+    assert all_keys.isdisjoint(forbidden), all_keys & forbidden
+
+
+def test_no_current_run_written(tmp_path):
+    """U8-P9: run_tier, run_library, and run_verify write zero current-run.json side files and deleted helpers stay gone."""
+    from backup import health
+
+    assert not hasattr(health, "write_current_run")
+    assert not hasattr(health, "_busy_limit")
+    assert not hasattr(health, "_age_minutes")
+    assert not hasattr(vault, "LONG_TIERS")
+
+    home, local_root, lib_root, dec_dir, cfg_path = _make_group_c_config(tmp_path, with_library=True)
+    assert lib_root is not None
+    (home / ".claude" / "projects" / "p.jsonl").write_text('{"x":1}\n', encoding="utf-8")
+    (home / ".local" / "state" / "opencode-companion" / "claude-headless" / "r.txt").write_text("ok\n", encoding="utf-8")
+    cat = load_catalog(cfg_path, decisions_dir=dec_dir)
+    init_vaults(cat)
+
+    t0 = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+    assert run_tier(cat, "15m", _ports(t0))[0] == 0
+    assert run_tier(cat, "daily", _ports(t0 + timedelta(minutes=2)))[0] == 0
+    assert run_library(cat, _ports(t0 + timedelta(minutes=5)))[0] == 0
+    assert run_verify(cat, _ports(t0 + timedelta(minutes=10)))[0] == 0
+
+    assert list(tmp_path.rglob("current-run.json")) == []
+
+
+def test_unit_result_and_newest_run_shown_apart(tmp_path):
+    """U8-P9: systemd unit Result and runs.jsonl newest run are reported separately and never reconciled via recovered_at."""
+    from backup import health
+
+    home, local_root, _lib_root, dec_dir, cfg_path = _make_group_c_config(tmp_path, with_library=False)
+    cat = load_catalog(cfg_path, decisions_dir=dec_dir)
+    init_vaults(cat)
+
+    # Record a newer successful manual run in runs.jsonl AFTER the failed systemd unit exit.
+    runs_path = local_root / "receipts" / "runs.jsonl"
+    runs_path.parent.mkdir(parents=True, exist_ok=True)
+    runs_path.write_text(
+        json.dumps(
+            {
+                "tier": "15m",
+                "outcome": "ok",
+                "started_at": "2026-12-15T10:30:00Z",
+                "finished_at": "2026-12-15T10:30:10Z",
+                "snapshot": "20261215T1030Z-15m",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    class _FailedUnitSystemd:
+        last_error = None
+
+        def unit_states(self, units):
+            return {
+                "wsl-backup-15m.service": health.UnitState(
+                    "wsl-backup-15m.service",
+                    "loaded",
+                    "exit-code",
+                    "failed",
+                    "2026-12-15T10:15:00Z",
+                    "2026-12-15T10:15:40Z",
+                    40.0,
+                    4096,
+                )
+            }
+
+    verdict = health.evaluate_health(
+        cat, local_root, _FailedUnitSystemd(), datetime(2026, 12, 15, 11, 0, tzinfo=timezone.utc), decisions_dir=dec_dir
+    )
+    assert verdict.state == "red"
+    u15 = verdict.units["wsl-backup-15m.service"]
+    assert u15["result"] == "exit-code"
+    assert "recovered_at" not in u15
+    assert verdict.tiers["15m"]["newest_run"]["outcome"] == "ok"
+    assert verdict.tiers["15m"]["unit"]["result"] == "exit-code"
+    assert any("wsl-backup-15m.service" in p and "exit-code" in p for p in verdict.problems), verdict.problems
+
+
+def test_unit_record_serializes_exited_at_from_exec_main_exit_timestamp(tmp_path, monkeypatch):
+    """U9K-2 (15-s15:121): units[u].exited_at serializes ExecMainExitTimestamp verbatim or None (never started_at)."""
+    import subprocess
+    from backup import health
+
+    raw_systemctl = "\n\n".join(
+        [
+            "\n".join(
+                [
+                    "Id=wsl-backup-15m.service",
+                    "LoadState=loaded",
+                    "Result=exit-code",
+                    "ActiveState=failed",
+                    "ExecMainStartTimestamp=Tue 2026-12-15 10:15:00 UTC",
+                    "ExecMainExitTimestamp=Tue 2026-12-15 10:15:42 UTC",
+                    "ExecMainStartTimestampMonotonic=100000000",
+                    "ExecMainExitTimestampMonotonic=142000000",
+                    "MemoryPeak=8192",
+                ]
+            ),
+            "\n".join(
+                [
+                    "Id=wsl-backup-daily.service",
+                    "LoadState=loaded",
+                    "Result=success",
+                    "ActiveState=active",
+                    "ExecMainStartTimestamp=Tue 2026-12-15 10:30:00 UTC",
+                    "ExecMainExitTimestamp=",
+                    "ExecMainStartTimestampMonotonic=200000000",
+                    "ExecMainExitTimestampMonotonic=0",
+                    "MemoryPeak=4096",
+                ]
+            ),
+        ]
+    ).encode("utf-8")
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(args=[], returncode=0, stdout=raw_systemctl, stderr=b""),
+    )
+    port = health.DefaultSystemdPort()
+    parsed = port.unit_states(["wsl-backup-15m.service", "wsl-backup-daily.service"])
+    us_done = parsed["wsl-backup-15m.service"]
+    assert us_done.started_at == "2026-12-15T10:15:00Z"
+    assert us_done.exited_at == "2026-12-15T10:15:42Z"
+    assert us_done.duration_s == 42.0
+
+    us_running = parsed["wsl-backup-daily.service"]
+    assert us_running.started_at == "2026-12-15T10:30:00Z"
+    assert us_running.exited_at is None
+    monkeypatch.undo()
+
+    home, local_root, _lib_root, dec_dir, cfg_path = _make_group_c_config(tmp_path, with_library=False)
+    cat = load_catalog(cfg_path, decisions_dir=dec_dir)
+    init_vaults(cat)
+
+    class _TwoUnits:
+        last_error = None
+
+        def unit_states(self, units):
+            return {
+                "wsl-backup-15m.service": us_done,
+                "wsl-backup-daily.service": us_running,
+            }
+
+    payload = health.evaluate_health(
+        cat, local_root, _TwoUnits(), datetime(2026, 12, 15, 11, 0, tzinfo=timezone.utc), decisions_dir=dec_dir
+    ).to_dict()
+    assert payload["units"]["wsl-backup-15m.service"]["started_at"] == "2026-12-15T10:15:00Z"
+    assert payload["units"]["wsl-backup-15m.service"]["exited_at"] == "2026-12-15T10:15:42Z"
+    assert payload["units"]["wsl-backup-daily.service"]["started_at"] == "2026-12-15T10:30:00Z"
+    assert payload["units"]["wsl-backup-daily.service"]["exited_at"] is None
+
+
+def test_last_good_from_vault_records_not_previous_health(tmp_path):
+    """U8-P9 (15-s15:122): display-only last_good_at is read freshly from vault records and never carried from prior health.json."""
+    from backup import health
+
+    home, local_root, _lib_root, dec_dir, cfg_path = _make_group_c_config(tmp_path, with_library=False)
+    cat = load_catalog(cfg_path, decisions_dir=dec_dir)
+    init_vaults(cat)
+
+    # Plant a stale/forged previous health.json with no vault snapshots or runs.jsonl.
+    prev_health = local_root / "receipts" / "health.json"
+    prev_health.parent.mkdir(parents=True, exist_ok=True)
+    prev_health.write_text(
+        json.dumps(
+            {
+                "schema": "backup-health/2",
+                "state": "ok",
+                "last_success": "2026-12-15T09:00:00Z",
+                "tiers": {"15m": {"last_good_at": "2026-12-15T09:00:00Z"}},
+                "groups": {"A": {"last_good_at": "2026-12-15T09:00:00Z"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    t1 = datetime(2026, 12, 15, 11, 0, tzinfo=timezone.utc)
+    v_empty = health.evaluate_health(cat, local_root, _FakeSystemd(), t1, decisions_dir=dec_dir)
+    assert v_empty.last_success is None
+    assert v_empty.tiers["15m"]["last_good_at"] is None
+    assert v_empty.groups.get("A") is None
+
+    # Now seed a real clean snapshot receipt — evaluate_health reads last_good_at from that receipt directly.
+    _seed_pre_change_full_c_snapshot(
+        local_root,
+        "20261215T1000Z-daily",
+        "2026-12-15T10:00:00Z",
+        fingerprint_value=catalog_fingerprint(cat.groups["C"]),
+    )
+    v_seeded = health.evaluate_health(cat, local_root, _FakeSystemd(), t1, decisions_dir=dec_dir)
+    assert v_seeded.groups["A"]["last_good_at"] == "2026-12-15T10:00:00Z"
+    assert v_seeded.tiers["daily"]["last_good_at"] == "2026-12-15T10:00:00Z"
+    assert v_seeded.tiers["15m"]["last_good_at"] == "2026-12-15T10:00:00Z"
+
+
+def test_unreadable_figure_not_known_and_red(tmp_path, monkeypatch):
+    """U8-P9 (15-s15:124): statvfs, snapshot bytes, and Library bytes read failures report 'not known (...)' and turn health red."""
+    from backup import health
+
+    home, local_root, lib_root, dec_dir, cfg_path = _make_group_c_config(tmp_path, with_library=True)
+    assert lib_root is not None
+    (home / ".claude" / "projects" / "p.jsonl").write_text('{"x":1}\n', encoding="utf-8")
+    (home / ".local" / "state" / "opencode-companion" / "claude-headless" / "r.txt").write_text("ok\n", encoding="utf-8")
+    cat = load_catalog(cfg_path, decisions_dir=dec_dir)
+    init_vaults(cat)
+
+    t0 = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)
+    assert run_tier(cat, "daily", _ports(t0))[0] == 0
+    assert run_library(cat, _ports(t0 + timedelta(minutes=5)))[0] == 0
+
+    # 1. statvfs OSError -> disk_free_bytes == 'not known (...)' & red.
+    def _fail_statvfs(_p):
+        raise OSError("statvfs I/O error")
+
+    monkeypatch.setattr(os, "statvfs", _fail_statvfs)
+    v_statvfs = health.evaluate_health(cat, local_root, _FakeSystemd(), t0, decisions_dir=dec_dir)
+    assert isinstance(v_statvfs.disk_free_bytes, str) and v_statvfs.disk_free_bytes.startswith("not known (")
+    assert v_statvfs.state == "red"
+    monkeypatch.undo()
+
+    # 2. Snapshot bytes scandir OSError -> snapshots['bytes'] == 'not known (...)' & red.
+    snap_dir = list_snapshots(local_root)[0]["path"]
+    real_scandir = os.scandir
+
+    def _fail_snap_scandir(p):
+        if Path(p) == snap_dir:
+            raise OSError("snapshot dir unreadable")
+        return real_scandir(p)
+
+    monkeypatch.setattr(os, "scandir", _fail_snap_scandir)
+    v_snap = health.evaluate_health(cat, local_root, _FakeSystemd(), t0, decisions_dir=dec_dir)
+    assert isinstance(v_snap.snapshots["bytes"], str) and v_snap.snapshots["bytes"].startswith("not known (")
+    assert v_snap.state == "red"
+    monkeypatch.undo()
+
+    # 3. Library bytes walk OSError -> library['bytes'] == 'not known (...)' & red.
+    lib_daily_set = next((lib_root / "daily").iterdir())
+
+    def _fail_lib_scandir(p):
+        if Path(p) == lib_daily_set:
+            raise OSError("library set unreadable")
+        return real_scandir(p)
+
+    monkeypatch.setattr(os, "scandir", _fail_lib_scandir)
+    v_lib = health.evaluate_health(cat, local_root, _FakeSystemd(), t0, decisions_dir=dec_dir)
+    assert v_lib.library is not None
+    assert isinstance(v_lib.library["bytes"], str) and v_lib.library["bytes"].startswith("not known (")
+    assert v_lib.state == "red"
+
+
+def test_no_suppress_of_oserror_guarderror_exception_in_backup():
+    """U8-P9 (15-s15:124): zero contextlib.suppress of OSError/GuardError/Exception/ValueError across scripts/backup/*.py and adapters/os_probes.py; only FileNotFoundError on unlinks allowed."""
+    import ast
+
+    targets = sorted((SCRIPTS_DIR / "backup").glob("*.py")) + [SCRIPTS_DIR / "adapters" / "os_probes.py"]
+    assert len(targets) >= 6
+
+    violations: list[str] = []
+    for path in targets:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.With):
+                continue
+            for item in node.items:
+                call = item.context_expr
+                if not isinstance(call, ast.Call):
+                    continue
+                func = call.func
+                is_suppress = (
+                    (isinstance(func, ast.Name) and func.id == "suppress")
+                    or (isinstance(func, ast.Attribute) and func.attr == "suppress")
+                )
+                if not is_suppress:
+                    continue
+                arg_names = [
+                    a.id if isinstance(a, ast.Name) else ast.unparse(a)
+                    for a in call.args
+                ]
+                if arg_names != ["FileNotFoundError"]:
+                    violations.append(f"{path.name}:{node.lineno}: suppress({', '.join(arg_names)})")
+                    continue
+                # Confirm the with-body performs strictly an unlink/delete action.
+                body_calls = [
+                    n for n in ast.walk(ast.Module(body=node.body, type_ignores=[])) if isinstance(n, ast.Call)
+                ]
+                call_names = {
+                    (c.func.id if isinstance(c.func, ast.Name) else c.func.attr)
+                    for c in body_calls
+                    if isinstance(c.func, (ast.Name, ast.Attribute))
+                }
+                if not (call_names & {"unlink", "guarded_delete"}):
+                    violations.append(
+                        f"{path.name}:{node.lineno}: suppress(FileNotFoundError) outside unlink/delete ({sorted(call_names)})"
+                    )
+    assert violations == [], violations

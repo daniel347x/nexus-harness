@@ -127,12 +127,14 @@ def test_decisions_module_uses_pure_python_stdlib_only():
 
 def test_absent_decisions_dir_and_env_override(tmp_path, monkeypatch):
     missing = tmp_path / "does-not-exist"
-    monkeypatch.setenv(bd.DECISIONS_DIR_ENV, str(missing))
-    assert bd.resolve_decisions_dir() == missing
-    active = bd.load_active()
+    assert not hasattr(bd, "DECISIONS_DIR_ENV")
+    monkeypatch.setenv("OC_BACKUP_DECISIONS_DIR", str(missing))
+    assert bd.resolve_decisions_dir() != missing
+    assert bd.resolve_decisions_dir(missing) == missing
+    active = bd.load_active(missing)
     assert active.decisions == ()
     assert active.delete_paths == frozenset()
-    assert bd.list_delete_receipts() == []
+    assert bd.list_delete_receipts(missing) == []
 
 
 # ---------------------------------------------------------------- guards, bidirectional containment, expires_at

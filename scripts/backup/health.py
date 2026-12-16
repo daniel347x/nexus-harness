@@ -431,13 +431,15 @@ def _list_snapshots_checked(root: Path, problems: list[str]) -> list[dict[str, A
     return out
 
 
-def _library_sets(folder: Path, regex: Any, problems: list[str]) -> list[dict[str, Any]]:
+def _library_sets(folder: Path, regex: Any, problems: list[str] | None = None) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     try:
         entries = list(os.scandir(folder))
     except FileNotFoundError:
         return out
     except OSError as err:
+        if problems is None:
+            raise
         problems.append(f"Library folder ({folder}) unreadable: not known ({err})")
         return out
 
@@ -446,13 +448,18 @@ def _library_sets(folder: Path, regex: Any, problems: list[str]) -> list[dict[st
         if not match or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
             continue
         receipt_path = Path(entry.path) / "receipt.json"
-        try:
-            receipt = read_json(receipt_path)
-            if not isinstance(receipt, dict):
-                raise ValueError(f"expected JSON object, got {type(receipt).__name__}")
-        except (OSError, ValueError) as err:
-            problems.append(f"Library set {entry.name} receipt unreadable: not known ({err})")
+        if problems is None and not receipt_path.exists():
             receipt = None
+        else:
+            try:
+                receipt = read_json(receipt_path)
+                if not isinstance(receipt, dict):
+                    raise ValueError(f"expected JSON object, got {type(receipt).__name__}")
+            except (OSError, ValueError) as err:
+                if problems is None:
+                    raise
+                problems.append(f"Library set {entry.name} receipt unreadable: not known ({err})")
+                receipt = None
         out.append(
             {
                 "name": entry.name,
