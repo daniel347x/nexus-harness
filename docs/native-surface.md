@@ -48,9 +48,12 @@ To review an item is to commit an entry to `config/native_surface.toml` on `main
 `ignored`. There is no separate acknowledgement record, and no model edits the inventory. Reviewed additions require no
 test edits (`scripts/test_native_surface.py` checks invariants and consumed/set floors, not frozen lists).
 
-- `oc.sh native status [--json]` — every open item, each judged from its own source at every look: a service holding a
-  name its declaration does not account for (`service`), an inventory that does not load (`inventory`), and, from
-  their legs, unknown names, consumed names a binary lost, a full register and binaries without a conclusive verdict.
+- `oc.sh native status [--json]` — every open item, each judged from authoritative sources at the act: live service PIDs
+  (`systemctl show -p MainPID --value` for `oc-payload-proxy`, `oc-manager-app`, `oc-engine`, `oc-base-warm`,
+  `oc-upgrade-watch`, `oc-tripwire`; `health.host_pid` verified by I-9 witness for `claude-host`; `GET /api/info` `pid`
+  for `opencode`), `/proc/‹pid›/environ` for undeclared names (unreadable PID or environ reported in `unread`, never
+  clean), an inventory that does not load (`inventory`), and advisory binary verdicts keyed by SHA-256 (unknown names,
+  consumed names a binary lost, or binaries without a conclusive verdict).
 - `oc.sh native probe [--json]` — what the calling shell holds that nothing accounts for, by name only. It is how a
   new marker with no known prefix is found.
 - `oc.sh native review RUNTIME` — writes one evidence packet beside the verdict and prints the fixed prompt below
@@ -68,13 +71,11 @@ one file, never a session, a model or a refusal — and a run is bound to one re
 only that path is read, and it is stat'ed again at the end, so bytes that changed during the run write nothing for
 the old hash.
 
-No separate native-surface timer exists: the Claude host records unknown items as sessions meet them,
-`claude_version.sh update` checks Claude candidates (or the newly installed binary), and `oc-upgrade-watch.timer`
-(Sundays) runs read-only `oc_upgrade.sh --check` on newer OpenCode releases. Every minute `oc-engine-check.timer`
-reads `oc_native.reading()`, launches one detached `oc-native-check-‹runtime›-‹sha12›` static check per unchecked
-Claude Code or Antigravity binary hash (catching Antigravity self-updates automatically), tells the primary Manager at
-once on any new open item, and retells once every 24 hours until resolved (the Manager App also polls
-`GET /api/native/status` every 60 s).
+No separate native-surface timer, transient check unit, row-memory file, host surface register, artifact cache, mtime
+scan or env override exists: `claude_version.sh update` checks Claude candidates (or the newly installed binary),
+`agy_version.sh check` checks Antigravity binaries, and `oc-upgrade-watch.timer` (Sundays) runs read-only
+`oc_upgrade.sh --check` on newer OpenCode releases. `oc.sh native status` evaluates `oc_native.reading()` directly at
+the act from authoritative PIDs and static binary verdicts (the Manager App also serves `GET /api/native/status`).
 
 The verdict is `~/.local/state/opencode-companion/native-surface/check-‹runtime›-‹sha12›.json`: `schema`, `runtime`,
 `version`, `binary` (path and SHA-256), `at`, `companion_commit`, `inventory` revision, `mode`, `checks`, `items`,
