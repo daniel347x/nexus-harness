@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 
 ARGV = sys.argv[1:]
 
@@ -238,28 +239,54 @@ def validate_manifest(manifest_path: Path) -> dict:
         die("manifest root must be a JSON object")
     if data.get("schema_version") != SCHEMA_VERSION:
         die(f"unsupported manifest schema_version: {data.get('schema_version')!r}")
+    if data.get("manifest_complete") is not True:
+        die(
+            f"manifest {manifest_path} is not a complete runnable manifest "
+            f"(manifest_complete={data.get('manifest_complete')!r}; finalize after step 4 first)"
+        )
 
     required_keys = (
         "activation_id",
+        "manifest_complete",
         "stated_loss",
         "paths",
         "staged_rollback_script",
+        "unit_enablement",
         "repositories",
         "sqlite_stores",
+        "memory_vectors",
         "oc_config",
         "packages_dir",
         "sudoers_mail_workers",
+        "sentinel_config",
         "opencode_files",
         "state_dirs",
         "pre_c7_system_units",
         "pre_c7_user_units",
         "new_d2_system_units",
         "root_installs",
+        "windows_tasks",
         "workflowy_10c_manifest_path",
     )
     for key in required_keys:
         if key not in data:
             die(f"manifest missing required top-level key: {key}")
+
+    paths = data["paths"]
+    if not isinstance(paths, dict):
+        die("manifest.paths must be an object")
+    for pkey in (
+        "out_dir",
+        "home_dir",
+        "runtime_root",
+        "systemd_system_dir",
+        "systemd_user_dir",
+        "journald_dir",
+        "tripwire_dir",
+        "memory_cap_dir",
+    ):
+        if not isinstance(paths.get(pkey), str) or not paths[pkey]:
+            die(f"manifest.paths.{pkey} missing")
 
     # Validate repositories
     repos = data["repositories"]
@@ -298,29 +325,62 @@ def validate_manifest(manifest_path: Path) -> dict:
         die("manifest.staged_rollback_script must be an object")
     verify_recorded_file(staged.get("path"), staged.get("sha256"), "staged_rollback_script")
 
-    # Verify all 4 SQLite store backups/archives
+    # Verify all 8 SQLite store backups/archives (core 4 required present + G5 4 present or explicitly absent)
     stores = data["sqlite_stores"]
     if not isinstance(stores, dict):
         die("manifest.sqlite_stores must be an object")
-    for store_key, expected_fmt in (
-        ("engine_sqlite", "sqlite"),
-        ("host_sqlite", "sqlite"),
-        ("v2_sqlite", "sqlite_gz"),
-        ("chatgpt_switch_sqlite", "sqlite_gz"),
+    for store_key, expected_fmt, must_be_present in (
+        ("engine_sqlite", "sqlite", True),
+        ("host_sqlite", "sqlite", True),
+        ("v2_sqlite", "sqlite_gz", True),
+        ("chatgpt_switch_sqlite", "sqlite_gz", True),
+        ("usage_sqlite", "sqlite", False),
+        ("memory_index_sqlite", "sqlite", False),
+        ("memory_claims_sqlite", "sqlite", False),
+        ("history_archive_sqlite", "sqlite", False),
     ):
         entry = stores.get(store_key)
         if not isinstance(entry, dict) or entry.get("format") != expected_fmt:
             die(f"manifest.sqlite_stores.{store_key} malformed")
         if not isinstance(entry.get("target_path"), str) or not entry["target_path"]:
             die(f"manifest.sqlite_stores.{store_key} missing target_path")
-        verify_recorded_file(entry.get("source_path"), entry.get("sha256"), f"sqlite_stores.{store_key}")
+        present = entry.get("present")
+        if not isinstance(present, bool):
+            die(f"manifest.sqlite_stores.{store_key} missing boolean present")
+        if must_be_present and not present:
+            die(f"manifest.sqlite_stores.{store_key} must be present")
+        if present:
+            if entry.get("integrity_check") != "ok":
+                die(
+                    f"manifest.sqlite_stores.{store_key} missing integrity_check=='ok': "
+                    f"{entry.get('integrity_check')!r}"
+                )
+            verify_recorded_file(entry.get("source_path"), entry.get("sha256"), f"sqlite_stores.{store_key}")
+        else:
+            if entry.get("source_path") is not None or entry.get("sha256") is not None:
+                die(f"manifest.sqlite_stores.{store_key} marked absent but carries source_path/sha256")
 
-    # Verify oc_config, packages_dir, sudoers_mail_workers
-    for key in ("oc_config", "packages_dir"):
+    # Verify memory_vectors tarball record (packet-c7tail G5)
+    mv = data["memory_vectors"]
+    if not isinstance(mv, dict) or mv.get("format") != "tar_gz":
+        die("manifest.memory_vectors malformed")
+    if not isinstance(mv.get("target_path"), str) or not mv["target_path"]:
+        die("manifest.memory_vectors missing target_path")
+    if not isinstance(mv.get("present"), bool):
+        die("manifest.memory_vectors missing boolean present")
+    if mv["present"]:
+        verify_recorded_file(mv.get("source_path"), mv.get("sha256"), "memory_vectors")
+    elif mv.get("source_path") is not None or mv.get("sha256") is not None:
+        die("manifest.memory_vectors marked absent but carries source_path/sha256")
+
+    # Verify oc_config, packages_dir, sudoers_mail_workers, sentinel_config
+    for key in ("oc_config", "packages_dir", "sentinel_config"):
         entry = data[key]
-        if not isinstance(entry, dict) or not isinstance(entry.get("target_path"), str):
+        if not isinstance(entry, dict) or not isinstance(entry.get("target_path"), str) or not entry["target_path"]:
             die(f"manifest.{key} malformed")
-        if entry.get("present") is True:
+        if not isinstance(entry.get("present"), bool):
+            die(f"manifest.{key} missing boolean present")
+        if entry["present"]:
             verify_recorded_file(entry.get("backup_path"), entry.get("sha256"), key)
 
     sudoers = data["sudoers_mail_workers"]
@@ -329,6 +389,23 @@ def validate_manifest(manifest_path: Path) -> dict:
     if not isinstance(sudoers.get("target_path"), str) or not sudoers["target_path"]:
         die("manifest.sudoers_mail_workers missing target_path")
     verify_recorded_file(sudoers.get("backup_path"), sudoers.get("sha256"), "sudoers_mail_workers")
+
+    # Verify windows_tasks section (packet-c7tail G4)
+    wtasks = data["windows_tasks"]
+    if not isinstance(wtasks, dict):
+        die("manifest.windows_tasks must be an object")
+    wd = wtasks.get("wsl_backup_watchdog")
+    tw = wtasks.get("oc_tripwire_e")
+    if not isinstance(wd, dict) or not isinstance(tw, dict):
+        die("manifest.windows_tasks missing wsl_backup_watchdog or oc_tripwire_e")
+    for field in ("task_name", "script_rel_path", "backup_root", "distro", "expected_execution_time_limit", "powershell_bin"):
+        if not isinstance(wd.get(field), str) or not wd[field]:
+            die(f"manifest.windows_tasks.wsl_backup_watchdog.{field} missing")
+    if wd.get("wsl_user") is not None and (not isinstance(wd["wsl_user"], str) or not wd["wsl_user"]):
+        die("manifest.windows_tasks.wsl_backup_watchdog.wsl_user must be null or non-empty string")
+    for field in ("task_name", "deployed_script_windows_path", "expected_execution_time_limit"):
+        if not isinstance(tw.get(field), str) or not tw[field]:
+            die(f"manifest.windows_tasks.oc_tripwire_e.{field} missing")
 
     # Verify opencode_files, state_dirs, pre-C7 units
     for list_key in ("opencode_files", "state_dirs", "pre_c7_system_units", "pre_c7_user_units"):
@@ -341,6 +418,31 @@ def validate_manifest(manifest_path: Path) -> dict:
             if entry.get("present") is True:
                 label = entry.get("unit") or entry.get("name") or f"{list_key}[{idx}]"
                 verify_recorded_file(entry.get("backup_path"), entry.get("sha256"), f"{list_key}.{label}")
+
+    # Validate unit_enablement matches pre-C7 unit entries (packet-c7tail G3)
+    ue = data["unit_enablement"]
+    if not isinstance(ue, dict) or not isinstance(ue.get("system"), list) or not isinstance(ue.get("user"), list):
+        die("manifest.unit_enablement malformed")
+    ue_by_mgr = {}
+    for mgr in ("system", "user"):
+        mgr_map = {}
+        for idx, row in enumerate(ue[mgr]):
+            if not isinstance(row, dict) or not isinstance(row.get("unit"), str):
+                die(f"manifest.unit_enablement.{mgr}[{idx}] malformed")
+            mgr_map[row["unit"]] = row
+        ue_by_mgr[mgr] = mgr_map
+
+    for list_key, mgr in (("pre_c7_system_units", "system"), ("pre_c7_user_units", "user")):
+        for entry in data[list_key]:
+            unit = entry.get("unit")
+            orig = ue_by_mgr[mgr].get(unit)
+            if orig is None:
+                die(f"manifest.{list_key}.{unit} missing from unit_enablement.{mgr}")
+            if entry.get("enabled_state") != orig.get("enabled_state"):
+                die(
+                    f"manifest.{list_key}.{unit} enabled_state ({entry.get('enabled_state')!r}) "
+                    f"disagrees with unit_enablement.{mgr} ({orig.get('enabled_state')!r})"
+                )
 
     if not isinstance(data["new_d2_system_units"], list):
         die("manifest.new_d2_system_units must be a list")
@@ -994,22 +1096,45 @@ def _remove_sqlite_sidecars(target: Path) -> None:
 
 
 def step_c_restore_stores_and_files(manifest: dict, tracer: Tracer) -> None:
-    log("Step (c): restoring SQLite stores, config, sudoers, OpenCode files, state dirs, and pre-C7 units")
+    log("Step (c): restoring SQLite stores, vectors, sentinel config, config, sudoers, OpenCode files, state dirs, and pre-C7 units")
 
-    # 1. SQLite stores
+    # 1. All 8 SQLite stores (core 4 + G5 auxiliary 4); strip stale WAL/SHM, restore originals or recorded absence.
     stores = manifest["sqlite_stores"]
-    for key in ("engine_sqlite", "host_sqlite", "v2_sqlite", "chatgpt_switch_sqlite"):
+    for key in (
+        "engine_sqlite",
+        "host_sqlite",
+        "v2_sqlite",
+        "chatgpt_switch_sqlite",
+        "usage_sqlite",
+        "memory_index_sqlite",
+        "memory_claims_sqlite",
+        "history_archive_sqlite",
+    ):
         entry = stores[key]
-        src = Path(entry["source_path"])
         target = Path(entry["target_path"])
         _remove_sqlite_sidecars(target)
-        if entry["format"] == "sqlite":
-            digest = copy_file_atomic(src, target)
-            if digest != entry["sha256"]:
-                die(f"restored {key} SHA-256 mismatch: {digest} != {entry['sha256']}")
+        if entry["present"] is True:
+            src = Path(entry["source_path"])
+            if entry["format"] == "sqlite":
+                digest = copy_file_atomic(src, target)
+                if digest != entry["sha256"]:
+                    die(f"restored {key} SHA-256 mismatch: {digest} != {entry['sha256']}")
+            else:
+                gunzip_file_atomic(src, target)
+            verify_sqlite_integrity(target, key)
+        elif os.path.lexists(target):
+            target.unlink()
+
+    # 1b. Matching memory vector directory tarball or recorded absence (before any pre-C7 memory reader starts).
+    mv = manifest["memory_vectors"]
+    mv_target = Path(mv["target_path"])
+    if mv["present"] is True:
+        restore_tar_dir(Path(mv["source_path"]), mv_target)
+    elif os.path.lexists(mv_target):
+        if mv_target.is_symlink() or mv_target.is_file():
+            mv_target.unlink()
         else:
-            gunzip_file_atomic(src, target)
-        verify_sqlite_integrity(target, key)
+            shutil.rmtree(mv_target)
 
     # 2. Untracked scripts/.oc_config.json and packages/
     oc_cfg = manifest["oc_config"]
@@ -1054,6 +1179,35 @@ def step_c_restore_stores_and_files(manifest: dict, tracer: Tracer) -> None:
         if sha256_bytes(restored_bytes) != sudoers_sha:
             die(f"restored {sudoers_target} SHA-256 mismatch")
         run_cmd(["sudo", "-n", "visudo", "-cf", str(sudoers_target)])
+
+    # 3b. Pre-C7 /etc/oc-tripwire/sentinels.toml restored BEFORE step (d) runs pre-C7 tripwire install (G4).
+    sentinel = manifest["sentinel_config"]
+    sentinel_target = Path(sentinel["target_path"])
+    if sentinel["present"] is True:
+        sentinel_src = Path(sentinel["backup_path"])
+        sentinel_sha = sentinel["sha256"]
+        if tracer.active:
+            digest = copy_file_atomic(sentinel_src, sentinel_target, mode=0o644)
+            if digest != sentinel_sha:
+                die(f"restored sentinel_config SHA-256 mismatch: {digest} != {sentinel_sha}")
+            tracer.record("c", ["sudo", "-n", "install", "-d", "-m", "0755", str(sentinel_target.parent)])
+            tracer.record(
+                "c",
+                ["sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "0644", str(sentinel_src), str(sentinel_target)],
+            )
+        else:
+            run_cmd(["sudo", "-n", "install", "-d", "-m", "0755", str(sentinel_target.parent)])
+            run_cmd(
+                ["sudo", "-n", "install", "-o", "root", "-g", "root", "-m", "0644", str(sentinel_src), str(sentinel_target)]
+            )
+            if sha256_file(sentinel_target) != sentinel_sha:
+                die(f"restored {sentinel_target} SHA-256 mismatch")
+    elif os.path.lexists(sentinel_target):
+        if tracer.active:
+            sentinel_target.unlink()
+            tracer.record("c", ["sudo", "-n", "rm", "-f", str(sentinel_target)])
+        else:
+            run_cmd(["sudo", "-n", "rm", "-f", str(sentinel_target)])
 
     # 4. Pre-C7 OpenCode files (where present: true)
     for entry in manifest["opencode_files"]:
@@ -1109,9 +1263,236 @@ def step_c_restore_stores_and_files(manifest: dict, tracer: Tracer) -> None:
             run_cmd(cmd)
 
 
-def step_d_reinstall_and_restart(manifest: dict, offline: bool, tracer: Tracer) -> None:
+def _query_unit_enabled_state(manager: str, unit: str) -> str:
+    cmd = ["systemctl"]
+    if manager == "user":
+        cmd.append("--user")
+    cmd.extend(["is-enabled", unit])
+    proc = run_cmd(cmd, check=False)
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        detail = (proc.stderr or proc.stdout).strip()
+        die(f"{' '.join(cmd)} returned empty enabled state (exit {proc.returncode}): {detail}")
+    return lines[0]
+
+
+def _to_windows_path(path: str) -> str:
+    match = re.match(r"^/mnt/([a-zA-Z])(/.*)?$", path)
+    if not match:
+        return path
+    return match.group(1).upper() + ":" + (match.group(2) or "/").replace("/", "\\")
+
+
+def _build_scheduled_task_query_ps(task_name: str) -> str:
+    safe = task_name.replace("'", "''")
+    return (
+        f"$t = Get-ScheduledTask -TaskName '{safe}' -ErrorAction Stop; "
+        "$a = $t.Actions | Select-Object -First 1; "
+        "$s = $t.Settings; "
+        "[ordered]@{"
+        "task_name=$t.TaskName;"
+        "state=\"$($t.State)\";"
+        "execute=\"$($a.Execute)\";"
+        "arguments=\"$($a.Arguments)\";"
+        "hidden=[bool]$s.Hidden;"
+        "start_when_available=[bool]$s.StartWhenAvailable;"
+        "disallow_start_if_on_batteries=[bool]$s.DisallowStartIfOnBatteries;"
+        "stop_if_going_on_batteries=[bool]$s.StopIfGoingOnBatteries;"
+        "execution_time_limit=\"$($s.ExecutionTimeLimit)\";"
+        "multiple_instances=\"$($s.MultipleInstances)\""
+        "} | ConvertTo-Json -Compress"
+    )
+
+
+def _verify_windows_task_readback(
+    powershell_bin: str,
+    *,
+    task_name: str,
+    expected_script_path: str,
+    expected_time_limit: str,
+    tracer: Tracer,
+) -> None:
+    cmd = [
+        powershell_bin,
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        _build_scheduled_task_query_ps(task_name),
+    ]
+    if tracer.active:
+        tracer.record(
+            "d",
+            cmd,
+            note=f"verify Windows Task Scheduler {task_name} script={expected_script_path} limit={expected_time_limit}",
+        )
+        return
+    out = run_cmd(cmd).stdout.strip()
+    try:
+        data = json.loads(out)
+    except ValueError as exc:
+        die(f"Windows Task Scheduler readback for {task_name} returned invalid JSON: {exc}: {out[:300]!r}")
+    if not isinstance(data, dict):
+        die(f"Windows Task Scheduler readback for {task_name} was not a JSON object")
+    if data.get("task_name") != task_name:
+        die(f"Windows task readback name mismatch: expected {task_name!r}, got {data.get('task_name')!r}")
+    execute = str(data.get("execute") or "")
+    if not execute.lower().endswith("conhost.exe"):
+        die(f"Windows task {task_name} Execute mismatch: expected conhost.exe, got {execute!r}")
+    arguments = str(data.get("arguments") or "")
+    arg_lower = arguments.lower()
+    if (
+        "--headless" not in arg_lower
+        or "-file" not in arg_lower
+        or expected_script_path.lower() not in arg_lower
+        or "-run" not in arg_lower
+    ):
+        die(
+            f"Windows task {task_name} Arguments mismatch: expected --headless, -File {expected_script_path!r}, "
+            f"-Run; got {arguments!r}"
+        )
+    expected_settings = {
+        "hidden": True,
+        "start_when_available": True,
+        "disallow_start_if_on_batteries": False,
+        "stop_if_going_on_batteries": False,
+        "multiple_instances": "IgnoreNew",
+        "execution_time_limit": expected_time_limit,
+    }
+    for key, expected_val in expected_settings.items():
+        if data.get(key) != expected_val:
+            die(
+                f"Windows task {task_name} setting {key} mismatch: "
+                f"expected {expected_val!r}, got {data.get(key)!r}"
+            )
+    log(f"Verified Windows task {task_name} action and settings via native Task Scheduler")
+
+
+def _read_text_or_sudo_cat(path: Path, label: str) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except PermissionError:
+        proc = subprocess.run(["sudo", "-n", "cat", str(path)], capture_output=True, check=False)
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            die(f"cannot read {label} ({path}) directly or via sudo -n cat: {err}")
+        return proc.stdout.decode("utf-8")
+    except OSError as exc:
+        die(f"cannot read {label} ({path}): {exc}")
+
+
+def _verify_linux_root_installs_readback(manifest: dict, repo: Path, pre_c7_sha: str, tracer: Tracer) -> None:
+    # 1. oc-memory-cap closure & alias symlinks against restored published commit (not historical root_installs)
+    memory_cap_dir = Path(manifest["paths"]["memory_cap_dir"])
+    expected_link_target = f"commits/{pre_c7_sha}/memory_cap_exec.py"
+    expected_shim = memory_cap_dir / expected_link_target
+    cap_cfg_path = repo / "config/command_memory_cap.json"
+    alias_names: list[str] = []
+    if cap_cfg_path.is_file():
+        try:
+            cap_cfg = json.loads(cap_cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            die(f"cannot parse restored {cap_cfg_path}: {exc}")
+        raw_names = cap_cfg.get("native_names") if isinstance(cap_cfg, dict) else None
+        if not isinstance(raw_names, list) or not all(isinstance(x, str) and x for x in raw_names):
+            die(f"restored {cap_cfg_path} missing valid native_names list")
+        alias_names = list(raw_names)
+    link_names = list(dict.fromkeys([*alias_names, "memory_cap_exec.py"]))
+
+    if tracer.active:
+        tracer.record(
+            "d",
+            ["readback-linux-closure", "oc-memory-cap", str(memory_cap_dir), pre_c7_sha],
+            note=f"expect {link_names} -> {expected_link_target}",
+        )
+    else:
+        if not expected_shim.is_file():
+            die(f"oc-memory-cap restored commit shim missing after install: {expected_shim}")
+        for name in link_names:
+            link = memory_cap_dir / name
+            if not link.is_symlink():
+                die(f"oc-memory-cap alias is not a symlink after install: {link}")
+            actual_target = os.readlink(link)
+            if actual_target != expected_link_target:
+                die(
+                    f"oc-memory-cap alias {link} points to {actual_target!r}, "
+                    f"expected {expected_link_target!r}"
+                )
+        log(f"Verified oc-memory-cap closure and {len(link_names)} symlink(s) at restored commit {pre_c7_sha}")
+
+    # 2. oc-tripwire commit script, unit ExecStart=, and sentinels.toml trip_script against restored commit
+    tripwire_dir = Path(manifest["paths"]["tripwire_dir"])
+    systemd_system_dir = Path(manifest["paths"]["systemd_system_dir"])
+    expected_trip_script = str(tripwire_dir / "commits" / pre_c7_sha / "oc_tripwire.py")
+    if tracer.active:
+        tracer.record(
+            "d",
+            ["readback-linux-closure", "oc-tripwire", str(tripwire_dir), pre_c7_sha],
+            note=f"expect trip_script={expected_trip_script}",
+        )
+    else:
+        if not Path(expected_trip_script).is_file():
+            die(f"oc-tripwire restored commit script missing after install: {expected_trip_script}")
+        unit_path = systemd_system_dir / "oc-tripwire.service"
+        unit_text = _read_text_or_sudo_cat(unit_path, "oc-tripwire.service")
+        exec_lines = [line.strip() for line in unit_text.splitlines() if line.strip().startswith("ExecStart=")]
+        if len(exec_lines) != 1 or expected_trip_script not in exec_lines[0]:
+            die(
+                f"{unit_path} ExecStart= does not reference restored commit script {expected_trip_script!r}: "
+                f"{exec_lines!r}"
+            )
+        sentinel = manifest["sentinel_config"]
+        if sentinel.get("present") is True:
+            sentinel_path = Path(sentinel["target_path"])
+            sentinel_text = _read_text_or_sudo_cat(sentinel_path, "sentinel_config")
+            try:
+                parsed_toml = tomllib.loads(sentinel_text)
+            except ValueError as exc:
+                die(f"restored {sentinel_path} invalid TOML after tripwire install: {exc}")
+            actual_trip = parsed_toml.get("trip_script")
+            if actual_trip != expected_trip_script:
+                die(
+                    f"{sentinel_path} trip_script={actual_trip!r} after tripwire install, "
+                    f"expected {expected_trip_script!r}"
+                )
+        log(f"Verified oc-tripwire closure, unit ExecStart=, and sentinel config at restored commit {pre_c7_sha}")
+
+
+def _verify_opencode_service_readback(tracer: Tracer) -> None:
+    if tracer.active:
+        tracer.record(
+            "d",
+            ["opencode", "service", "get"],
+            note="verify native hostname and port without logging credentials or env",
+        )
+        return
+    if shutil.which("opencode") is None:
+        return
+    proc = run_cmd(["opencode", "service", "get"])
+    try:
+        data = json.loads(proc.stdout)
+    except ValueError:
+        # Never print raw stdout: service settings may carry sensitive env values.
+        die("opencode service get returned invalid JSON")
+    if not isinstance(data, dict):
+        die("opencode service get did not return a JSON object")
+    hostname = data.get("hostname")
+    port = data.get("port")
+    if not isinstance(hostname, str) or not hostname.strip():
+        die("opencode service get missing valid hostname")
+    if isinstance(port, bool) or not isinstance(port, int) or port <= 0:
+        die("opencode service get missing valid port")
+    log(f"Verified OpenCode native service binding: hostname={hostname} port={port}")
+
+
+def step_d_reinstall_and_restart(
+    manifest: dict,
+    offline: bool,
+    powershell_bin_override: str | None,
+    tracer: Tracer,
+) -> None:
     log("Step (d): reinstalling and restarting today's pre-C7 services from restored snapshot")
     repo = Path(manifest["repositories"]["opencode_companion"]["path"])
+    pre_c7_sha = manifest["repositories"]["opencode_companion"]["commit"]
 
     def _exec_or_trace(cmd: list[str]) -> None:
         if tracer.active:
@@ -1123,26 +1504,105 @@ def step_d_reinstall_and_restart(manifest: dict, offline: bool, tracer: Tracer) 
     _exec_or_trace(["bash", str(repo / "scripts/oc.sh"), "memory_cap", "--install"])
     _exec_or_trace(["bash", str(repo / "scripts/oc.sh"), "engine", "install"])
 
-    # Re-enable and start pre-C7 system units whose manifest enabled_state == "enabled"
-    # (oc-engine.service is enabled by `engine install` above and started explicitly next).
+    # Packet-c7tail G4: reinstall Windows backup watchdog from restored source with explicit arguments.
+    wd = manifest["windows_tasks"]["wsl_backup_watchdog"]
+    tw = manifest["windows_tasks"]["oc_tripwire_e"]
+    powershell_bin = powershell_bin_override or wd["powershell_bin"]
+    watchdog_script = repo / wd["script_rel_path"]
+    if not tracer.active and not watchdog_script.is_file():
+        die(f"restored Windows backup watchdog script missing: {watchdog_script}")
+    win_watchdog_script = _to_windows_path(str(watchdog_script))
+    watchdog_cmd = [
+        powershell_bin,
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        win_watchdog_script,
+        "-Install",
+        "-Root",
+        wd["backup_root"],
+        "-Distro",
+        wd["distro"],
+    ]
+    if wd.get("wsl_user"):
+        watchdog_cmd.extend(["-WslUser", wd["wsl_user"]])
+    _exec_or_trace(watchdog_cmd)
+
+    # Restore captured enabled/disabled conditions under each unit's declared manager (packet-c7tail G3).
+    # Never convert static or other native non-enabled states into enabled; keep disabled timers disabled
+    # even if C7 enabled a replacement before rollback.
+    oc_engine_should_start = False
     for entry in manifest["pre_c7_system_units"]:
-        if (
-            entry.get("present") is True
-            and entry.get("kind") == "unit"
-            and entry.get("enabled_state") == "enabled"
-            and entry.get("unit") != "oc-engine.service"
-        ):
-            _exec_or_trace(["sudo", "-n", "systemctl", "enable", "--now", entry["unit"]])
+        if entry.get("present") is not True or entry.get("kind") != "unit":
+            continue
+        unit = entry["unit"]
+        expected = entry.get("enabled_state")
+        if unit == "oc-engine.service":
+            if expected == "enabled":
+                oc_engine_should_start = True
+            elif expected == "disabled":
+                _exec_or_trace(["sudo", "-n", "systemctl", "disable", "--now", unit])
+            continue
+        if expected == "enabled":
+            _exec_or_trace(["sudo", "-n", "systemctl", "enable", "--now", unit])
+        elif expected == "disabled":
+            _exec_or_trace(["sudo", "-n", "systemctl", "disable", "--now", unit])
 
     for entry in manifest["pre_c7_user_units"]:
-        if (
-            entry.get("present") is True
-            and entry.get("kind") == "unit"
-            and entry.get("enabled_state") == "enabled"
-        ):
-            _exec_or_trace(["systemctl", "--user", "enable", "--now", entry["unit"]])
+        if entry.get("present") is not True or entry.get("kind") != "unit":
+            continue
+        unit = entry["unit"]
+        expected = entry.get("enabled_state")
+        if expected == "enabled":
+            _exec_or_trace(["systemctl", "--user", "enable", "--now", unit])
+        elif expected == "disabled":
+            _exec_or_trace(["systemctl", "--user", "disable", "--now", unit])
 
-    _exec_or_trace(["sudo", "-n", "systemctl", "start", "oc-engine.service"])
+    if oc_engine_should_start:
+        _exec_or_trace(["sudo", "-n", "systemctl", "start", "oc-engine.service"])
+
+    # Native systemd readback of restored enablement states under each unit's declared manager.
+    for list_key, manager in (("pre_c7_system_units", "system"), ("pre_c7_user_units", "user")):
+        for entry in manifest[list_key]:
+            if entry.get("present") is not True or entry.get("kind") != "unit":
+                continue
+            unit = entry["unit"]
+            expected = entry.get("enabled_state")
+            readback_cmd = ["systemctl", *(["--user"] if manager == "user" else []), "is-enabled", unit]
+            if tracer.active:
+                tracer.record("d", readback_cmd, note=f"expect enabled_state={expected}")
+            else:
+                observed = _query_unit_enabled_state(manager, unit)
+                if expected in ("enabled", "disabled"):
+                    if observed != expected:
+                        die(
+                            f"{manager} unit {unit} native is-enabled mismatch after rollback: "
+                            f"expected {expected!r}, observed {observed!r}"
+                        )
+                elif observed == "enabled" or observed != expected:
+                    die(
+                        f"{manager} unit {unit} non-enabled state changed after rollback: "
+                        f"expected {expected!r}, observed {observed!r}"
+                    )
+
+    # Native Linux closure/alias readback & Windows Task Scheduler readback (packet-c7tail G4).
+    _verify_linux_root_installs_readback(manifest, repo, pre_c7_sha, tracer)
+    _verify_windows_task_readback(
+        powershell_bin,
+        task_name=wd["task_name"],
+        expected_script_path=win_watchdog_script,
+        expected_time_limit=wd["expected_execution_time_limit"],
+        tracer=tracer,
+    )
+    _verify_windows_task_readback(
+        powershell_bin,
+        task_name=tw["task_name"],
+        expected_script_path=tw["deployed_script_windows_path"],
+        expected_time_limit=tw["expected_execution_time_limit"],
+        tracer=tracer,
+    )
 
     # In --offline mode (Conductor -044 ruling D3), enter restart_oc_server.sh through source_entry.sh
     # without --refresh so pre-C7 restart_oc_server.sh:36's default _roc_refresh=1 does not fetch.
@@ -1150,6 +1610,9 @@ def step_d_reinstall_and_restart(manifest: dict, offline: bool, tracer: Tracer) 
         _exec_or_trace(["bash", str(repo / "scripts/source_entry.sh"), "scripts/restart_oc_server.sh"])
     else:
         _exec_or_trace(["bash", str(repo / "scripts/restart_oc_server.sh")])
+
+    # Packet-c7tail G6: native OpenCode hostname/port binding readback without printing credentials/env.
+    _verify_opencode_service_readback(tracer)
 
     _exec_or_trace(["bash", str(repo / "scripts/claude_host.sh"), "start"])
     _exec_or_trace(["bash", str(repo / "transcription-pane/start.sh"), "start"])
@@ -1281,6 +1744,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="http://127.0.0.1:9911/api/pane-quiet",
         help="Manager App /api/pane-quiet URL",
     )
+    p.add_argument(
+        "--powershell-bin",
+        default=None,
+        help="Override PowerShell binary path for Windows watchdog install and Task Scheduler readback",
+    )
     return p
 
 
@@ -1300,7 +1768,7 @@ def main() -> int:
     step_a_stop_services(manifest, host_socket, tracer)
     step_b_restore_repos(manifest, args.offline, tracer)
     step_c_restore_stores_and_files(manifest, tracer)
-    step_d_reinstall_and_restart(manifest, args.offline, tracer)
+    step_d_reinstall_and_restart(manifest, args.offline, args.powershell_bin, tracer)
     exec_id = step_e_readback(manifest, args.pane_url, tracer)
 
     tracer.flush()

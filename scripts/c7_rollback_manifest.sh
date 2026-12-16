@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # c7_rollback_manifest.sh — Standalone pre-merge C7 rollback manifest writer (Unit 10 checkpoint 10d).
 #
-# Runs after C7 §5.6 step 4's verified SQLite backups and before step 6's merge.
-# Builds manifest.json strictly from C7's explicit static lists (zero scans, zero inference,
-# zero timeouts, zero polling loops, zero runtime imports, zero Workflowy/NEXUS calls)
-# and stages a verbatim executable copy of c7_rollback.sh beside manifest.json.
+# Two-phase capture into ONE manifest.json (packet-c7tail G3):
+#   1. --record-enablement at the start of C7 §5.6 step 3 (before first stop/disable):
+#      records each statically listed pre-C7 system/user unit's presence and native
+#      `systemctl is-enabled` value into `unit_enablement` and stages c7_rollback.sh.
+#      Requires no SQLite backup arguments and produces a partial (non-runnable) manifest.
+#   2. Normal step-4 finalization (after step 4's verified SQLite backups and before step 6's merge):
+#      completes that SAME manifest.json while preserving step 3's `unit_enablement` verbatim
+#      (never synthesizing originals from post-stop enablement) and recording every item C7 changes
+#      from explicit static lists (zero scans, zero inference, zero timeouts, zero polling loops,
+#      zero runtime imports, zero Workflowy/NEXUS calls).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -319,6 +325,75 @@ def verify_sqlite_gz_file(path: Path, label: str) -> str:
     return digest
 
 
+def verify_tar_gz_file(path: Path, label: str) -> str:
+    if not path.is_file():
+        die(f"{label} tarball missing or not a file: {path}")
+    try:
+        with tarfile.open(path, mode="r:gz") as tf:
+            for member in tf.getmembers():
+                if member.name.startswith("/") or ".." in Path(member.name).parts:
+                    die(f"unsafe path in {label} tarball {path}: {member.name!r}")
+    except (OSError, tarfile.TarError, EOFError) as exc:
+        die(f"{label} tarball invalid ({path}): {exc}")
+    return sha256_file(path)
+
+
+def expand_home(raw: str, home_dir: Path) -> Path:
+    if raw == "~":
+        return home_dir
+    if raw.startswith("~/"):
+        return home_dir / raw[2:]
+    return Path(raw)
+
+
+def read_config_path_field(config_file: Path, field: str, home_dir: Path, label: str) -> Path:
+    if not config_file.is_file():
+        die(f"cannot read {label} target path: config file missing: {config_file}")
+    try:
+        data = json.loads(config_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        die(f"cannot parse {config_file} for {label}: {exc}")
+    if not isinstance(data, dict):
+        die(f"{config_file} root must be a JSON object")
+    raw = data.get(field)
+    if not isinstance(raw, str) or not raw.strip():
+        die(f"{config_file} missing non-empty string field {field!r} for {label}")
+    return expand_home(raw.strip(), home_dir)
+
+
+def resolve_aux_sqlite_input(
+    label: str,
+    backup_arg: str | None,
+    absent_flag: bool,
+) -> tuple[bool, Path | None, str | None]:
+    if backup_arg and absent_flag:
+        die(f"{label}: cannot specify both a backup path and its --*-absent flag")
+    if not backup_arg and not absent_flag:
+        die(f"{label}: must specify either an explicit online SQLite backup path or its --*-absent flag")
+    if absent_flag:
+        return False, None, None
+    src = Path(backup_arg).resolve()
+    digest = verify_sqlite_file(src, label)
+    return True, src, digest
+
+
+def read_file_or_sudo_cat(path: Path, label: str) -> bytes:
+    try:
+        return path.read_bytes()
+    except PermissionError:
+        proc = subprocess.run(
+            ["sudo", "-n", "cat", str(path)],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            die(f"cannot read {label} ({path}) directly or via sudo -n cat: {err}")
+        return proc.stdout
+    except OSError as exc:
+        die(f"cannot read {label} ({path}): {exc}")
+
+
 def read_sudoers_bytes(path: Path) -> bytes:
     try:
         data = path.read_bytes()
@@ -355,6 +430,153 @@ def query_unit_enabled_state(systemctl_bin: str, manager: str, unit: str) -> str
         err = proc.stderr.strip()
         die(f"{' '.join(cmd)} returned empty enabled state (exit {proc.returncode}): {err}")
     return lines[0]
+
+
+def _expected_enablement_specs(
+    systemd_system_dir: Path,
+    journald_dir: Path,
+    systemd_user_dir: Path,
+) -> tuple[list[tuple[str, str, Path]], list[tuple[str, str, Path]]]:
+    system_specs = [
+        (rel_unit, kind, systemd_system_dir / rel_unit)
+        for rel_unit, kind in PRE_C7_SYSTEM_UNITS
+    ]
+    system_specs.append(("journald-oc-oom.conf", "dropin", journald_dir / "journald-oc-oom.conf"))
+    user_specs = [
+        (unit_name, "unit", systemd_user_dir / unit_name)
+        for unit_name in PRE_C7_USER_UNITS
+    ]
+    return system_specs, user_specs
+
+
+def capture_unit_enablement(
+    systemctl_bin: str,
+    systemd_system_dir: Path,
+    journald_dir: Path,
+    systemd_user_dir: Path,
+) -> dict:
+    system_specs, user_specs = _expected_enablement_specs(
+        systemd_system_dir, journald_dir, systemd_user_dir
+    )
+    sys_entries = []
+    for rel_unit, kind, target_path in system_specs:
+        present = target_path.is_file()
+        enabled_state = (
+            query_unit_enabled_state(systemctl_bin, "system", rel_unit)
+            if (present and kind == "unit")
+            else None
+        )
+        sys_entries.append(
+            {
+                "unit": rel_unit,
+                "target_path": str(target_path),
+                "manager": "system",
+                "kind": kind,
+                "present": present,
+                "enabled_state": enabled_state,
+            }
+        )
+    user_entries = []
+    for unit_name, kind, target_path in user_specs:
+        present = target_path.is_file()
+        enabled_state = (
+            query_unit_enabled_state(systemctl_bin, "user", unit_name)
+            if present
+            else None
+        )
+        user_entries.append(
+            {
+                "unit": unit_name,
+                "target_path": str(target_path),
+                "manager": "user",
+                "kind": kind,
+                "present": present,
+                "enabled_state": enabled_state,
+            }
+        )
+    return {
+        "recorded_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "system": sys_entries,
+        "user": user_entries,
+    }
+
+
+def validate_unit_enablement_section(
+    section: object,
+    systemd_system_dir: Path,
+    journald_dir: Path,
+    systemd_user_dir: Path,
+) -> tuple[dict[str, dict], dict[str, dict]]:
+    if not isinstance(section, dict):
+        die("existing manifest.unit_enablement must be an object")
+    rec_at = section.get("recorded_at_utc")
+    if not isinstance(rec_at, str) or not rec_at.strip():
+        die("existing manifest.unit_enablement missing recorded_at_utc")
+
+    system_specs, user_specs = _expected_enablement_specs(
+        systemd_system_dir, journald_dir, systemd_user_dir
+    )
+    expected_sys = {unit: (kind, str(path)) for unit, kind, path in system_specs}
+    expected_usr = {unit: (kind, str(path)) for unit, kind, path in user_specs}
+
+    def _validate_mgr(key: str, expected: dict[str, tuple[str, str]]) -> dict[str, dict]:
+        rows = section.get(key)
+        if not isinstance(rows, list):
+            die(f"existing manifest.unit_enablement.{key} must be a list")
+        by_unit: dict[str, dict] = {}
+        for idx, row in enumerate(rows):
+            if not isinstance(row, dict):
+                die(f"existing manifest.unit_enablement.{key}[{idx}] must be an object")
+            unit = row.get("unit")
+            if not isinstance(unit, str) or unit not in expected:
+                die(f"existing manifest.unit_enablement.{key}[{idx}] has unexpected unit {unit!r}")
+            if unit in by_unit:
+                die(f"existing manifest.unit_enablement.{key} has duplicate unit {unit!r}")
+            exp_kind, exp_target = expected[unit]
+            if row.get("manager") != key:
+                die(f"existing manifest.unit_enablement.{key}.{unit} has invalid manager {row.get('manager')!r}")
+            if row.get("kind") != exp_kind:
+                die(f"existing manifest.unit_enablement.{key}.{unit} has invalid kind {row.get('kind')!r}")
+            if not isinstance(row.get("present"), bool):
+                die(f"existing manifest.unit_enablement.{key}.{unit} missing boolean present")
+            if row.get("target_path") != exp_target:
+                die(
+                    f"existing manifest.unit_enablement.{key}.{unit} target_path {row.get('target_path')!r} "
+                    f"does not match {exp_target!r}"
+                )
+            estate = row.get("enabled_state")
+            if row["present"] and row["kind"] == "unit":
+                if not isinstance(estate, str) or not estate.strip():
+                    die(f"existing manifest.unit_enablement.{key}.{unit} missing enabled_state for present unit")
+            elif estate is not None:
+                die(f"existing manifest.unit_enablement.{key}.{unit} must have null enabled_state, got {estate!r}")
+            by_unit[unit] = row
+        missing = sorted(set(expected) - set(by_unit))
+        if missing:
+            die(f"existing manifest.unit_enablement.{key} missing static units: {missing}")
+        return by_unit
+
+    return _validate_mgr("system", expected_sys), _validate_mgr("user", expected_usr)
+
+
+def load_existing_manifest(manifest_path: Path, expected_act_id: str) -> dict | None:
+    if not os.path.lexists(manifest_path):
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        die(f"cannot read existing manifest {manifest_path}: {exc}")
+    if not isinstance(data, dict):
+        die(f"existing manifest {manifest_path} root must be a JSON object")
+    if data.get("schema_version") != SCHEMA_VERSION:
+        die(f"existing manifest {manifest_path} has unsupported schema_version: {data.get('schema_version')!r}")
+    existing_id = data.get("activation_id")
+    if existing_id != expected_act_id:
+        die(
+            f"existing manifest {manifest_path} belongs to activation_id {existing_id!r}, "
+            f"not {expected_act_id!r} (use a fresh output directory for a new activation id)"
+        )
+    return data
 
 
 def read_memory_cap_install(memory_cap_dir: Path) -> dict:
@@ -412,13 +634,123 @@ def build_parser() -> argparse.ArgumentParser:
         description="Write pre-merge C7 rollback manifest.json and stage c7_rollback.sh.",
     )
     p.add_argument("--activation-id", required=True, help="C7 activation id (safe filename token)")
-    p.add_argument("--engine-backup", required=True, help="Step 4 verified engine.sqlite3 backup path")
-    p.add_argument("--host-backup", required=True, help="Step 4 verified host.sqlite3 backup path")
-    p.add_argument("--v2-archive", required=True, help="Step 3 v2.sqlite3.<date>.gz archive path")
+    p.add_argument(
+        "--record-enablement",
+        action="store_true",
+        help="Step-3 pre-stop mode: record original unit enablement into manifest.json and stage c7_rollback.sh",
+    )
+    p.add_argument("--engine-backup", default=None, help="Step 4 verified engine.sqlite3 backup path")
+    p.add_argument("--host-backup", default=None, help="Step 4 verified host.sqlite3 backup path")
+    p.add_argument("--v2-archive", default=None, help="Step 3 v2.sqlite3.<date>.gz archive path")
     p.add_argument(
         "--chatgpt-switch-archive",
-        required=True,
+        default=None,
         help="Step 3 chatgpt-switch.sqlite3.<date>.gz archive path",
+    )
+    # Packet-c7tail G5: explicit auxiliary SQLite backups/absence and matching memory vectors snapshot
+    p.add_argument("--usage-backup", default=None, help="Step 4 verified online SQLite backup of usage.sqlite")
+    p.add_argument("--usage-absent", action="store_true", help="Record usage.sqlite explicitly absent before C7")
+    p.add_argument("--usage-target", default=None, help="Override live target path for usage.sqlite")
+    p.add_argument(
+        "--memory-index-backup",
+        default=None,
+        help="Step 4 verified online SQLite backup of configured memory index",
+    )
+    p.add_argument(
+        "--memory-index-absent",
+        action="store_true",
+        help="Record configured memory index explicitly absent before C7",
+    )
+    p.add_argument(
+        "--memory-index-target",
+        default=None,
+        help="Override live target path for memory index (default config/memory.json index_path)",
+    )
+    p.add_argument(
+        "--memory-claims-backup",
+        default=None,
+        help="Step 4 verified online SQLite backup of memory claims.sqlite3",
+    )
+    p.add_argument(
+        "--memory-claims-absent",
+        action="store_true",
+        help="Record memory claims.sqlite3 explicitly absent before C7",
+    )
+    p.add_argument(
+        "--memory-claims-target",
+        default=None,
+        help="Override live target path for memory claims (default config/memory.json claims_db_path)",
+    )
+    p.add_argument(
+        "--history-archive-backup",
+        default=None,
+        help="Step 4 verified online SQLite backup of History archive_path",
+    )
+    p.add_argument(
+        "--history-archive-absent",
+        action="store_true",
+        help="Record History archive explicitly absent before C7",
+    )
+    p.add_argument(
+        "--history-archive-target",
+        default=None,
+        help="Override live target path for History archive (default config/session-history.json archive_path)",
+    )
+    p.add_argument(
+        "--memory-vectors-target",
+        default=None,
+        help="Explicit live target directory for memory vectors (e.g. ~/.cache/opencode-companion/memory/vectors)",
+    )
+    p.add_argument(
+        "--memory-vectors-tarball",
+        default=None,
+        help="Step 4 stopped-writer .tar.gz snapshot of memory vectors",
+    )
+    p.add_argument(
+        "--memory-vectors-dir",
+        default=None,
+        help="Step 4 stopped-writer memory vectors directory to archive into out_dir",
+    )
+    p.add_argument(
+        "--memory-vectors-absent",
+        action="store_true",
+        help="Record memory vectors directory explicitly absent before C7",
+    )
+    # Packet-c7tail G4: sentinel config preimage and explicit Windows task arguments
+    p.add_argument(
+        "--sentinel-config",
+        default="/etc/oc-tripwire/sentinels.toml",
+        help="Pre-C7 tripwire sentinel configuration file",
+    )
+    p.add_argument(
+        "--windows-backup-root",
+        default=r"E:\WSL-Backup",
+        help="Explicit backup root passed to wsl_backup_watchdog.ps1 -Install -Root",
+    )
+    p.add_argument(
+        "--windows-distro",
+        default="Ubuntu",
+        help="Explicit WSL distro passed to wsl_backup_watchdog.ps1 -Install -Distro",
+    )
+    p.add_argument(
+        "--windows-wsl-user",
+        default=None,
+        help="Optional explicit WSL user passed to wsl_backup_watchdog.ps1 -Install -WslUser where applicable",
+    )
+    p.add_argument(
+        "--windows-tripwire-script",
+        default=r"C:\ProgramData\oc-tripwire\oc_tripwire_watch.ps1",
+        help="Windows path of deployed oc_tripwire_watch.ps1 for oc-tripwire-e task readback",
+    )
+    p.add_argument(
+        "--windows-watchdog-timeout",
+        default="PT5M",
+        help="Expected ExecutionTimeLimit ISO-8601 duration of restored pre-C7 wsl-backup-watchdog task",
+    )
+    p.add_argument(
+        "--powershell-bin",
+        default="powershell.exe",
+        help="PowerShell binary path for Windows watchdog install and Task Scheduler readback",
     )
     p.add_argument("--out-dir", default=None, help="Output rollback folder (default persistent E: backups dir)")
     p.add_argument(
@@ -494,7 +826,96 @@ def main() -> int:
     if not rollback_script_src.is_file():
         die(f"rollback script missing: {rollback_script_src}")
 
-    # Phase 1: upfront read-only validations before creating/writing out_dir.
+    manifest_path = out_dir / "manifest.json"
+    staged_rollback_path = out_dir / "c7_rollback.sh"
+
+    if args.record_enablement:
+        existing = load_existing_manifest(manifest_path, act_id)
+        if existing is not None:
+            if "unit_enablement" not in existing:
+                die(f"existing manifest {manifest_path} missing unit_enablement section")
+            validate_unit_enablement_section(
+                existing["unit_enablement"], systemd_system_dir, journald_dir, systemd_user_dir
+            )
+            if existing.get("manifest_complete") is True:
+                print(
+                    f"Preserved existing unit_enablement in completed manifest: {manifest_path} "
+                    f"(activation_id={act_id})"
+                )
+                return 0
+            out_dir.mkdir(parents=True, exist_ok=True)
+            staged_rollback_sha = copy_file_atomic(rollback_script_src, staged_rollback_path, mode=0o755)
+            existing["staged_rollback_script"] = {
+                "source_path": str(rollback_script_src),
+                "path": str(staged_rollback_path),
+                "sha256": staged_rollback_sha,
+            }
+            manifest_bytes = (json.dumps(existing, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            manifest_sha = write_bytes_atomic(manifest_path, manifest_bytes, mode=0o644)
+            print(f"Preserved existing pre-C7 unit enablement: {manifest_path} (sha256={manifest_sha})")
+            print(f"Staged rollback script:                    {staged_rollback_path} (sha256={staged_rollback_sha})")
+            return 0
+
+        unit_enablement = capture_unit_enablement(
+            args.systemctl_bin, systemd_system_dir, journald_dir, systemd_user_dir
+        )
+        out_dir.mkdir(parents=True, exist_ok=True)
+        staged_rollback_sha = copy_file_atomic(rollback_script_src, staged_rollback_path, mode=0o755)
+        partial_manifest = {
+            "schema_version": SCHEMA_VERSION,
+            "activation_id": act_id,
+            "manifest_complete": False,
+            "recorded_enablement_at_utc": unit_enablement["recorded_at_utc"],
+            "stated_loss": STATED_LOSS,
+            "paths": {
+                "out_dir": str(out_dir),
+                "home_dir": str(home_dir),
+                "runtime_root": str(runtime_root),
+                "systemd_system_dir": str(systemd_system_dir),
+                "systemd_user_dir": str(systemd_user_dir),
+                "journald_dir": str(journald_dir),
+                "tripwire_dir": str(tripwire_dir),
+                "memory_cap_dir": str(memory_cap_dir),
+            },
+            "staged_rollback_script": {
+                "source_path": str(rollback_script_src),
+                "path": str(staged_rollback_path),
+                "sha256": staged_rollback_sha,
+            },
+            "unit_enablement": unit_enablement,
+        }
+        manifest_bytes = (json.dumps(partial_manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        manifest_sha = write_bytes_atomic(manifest_path, manifest_bytes, mode=0o644)
+        print(f"Recorded pre-C7 unit enablement (partial manifest): {manifest_path} (sha256={manifest_sha})")
+        print(f"Staged rollback script:                             {staged_rollback_path} (sha256={staged_rollback_sha})")
+        return 0
+
+    # Phase 1: upfront read-only validations before mutating out_dir.
+    missing_req = [
+        flag
+        for flag, val in (
+            ("--engine-backup", args.engine_backup),
+            ("--host-backup", args.host_backup),
+            ("--v2-archive", args.v2_archive),
+            ("--chatgpt-switch-archive", args.chatgpt_switch_archive),
+        )
+        if not val
+    ]
+    if missing_req:
+        die(f"missing required step-4 finalization argument(s): {', '.join(missing_req)}")
+
+    existing = load_existing_manifest(manifest_path, act_id)
+    if existing is None or "unit_enablement" not in existing:
+        die(
+            f"missing required step-3 unit_enablement section in {manifest_path}; "
+            "run --record-enablement at the start of C7 step 3 before finalizing "
+            "(will not synthesize original enablement from post-stop state)"
+        )
+    unit_enablement = existing["unit_enablement"]
+    orig_sys_enablement, orig_user_enablement = validate_unit_enablement_section(
+        unit_enablement, systemd_system_dir, journald_dir, systemd_user_dir
+    )
+
     companion_sha = verify_repo(
         companion_repo,
         name="opencode-companion",
@@ -529,13 +950,129 @@ def main() -> int:
     tripwire_info = read_tripwire_install(systemd_system_dir, tripwire_dir)
     memory_cap_info = read_memory_cap_install(memory_cap_dir)
 
+    # G4: read sentinel config preimage upfront (exact path/presence/bytes)
+    sentinel_config_path = Path(args.sentinel_config)
+    if os.path.lexists(sentinel_config_path):
+        sentinel_config_bytes = read_file_or_sudo_cat(sentinel_config_path, "sentinel_config")
+    else:
+        sentinel_config_bytes = None
+
+    # G5: validate explicit auxiliary SQLite stores and matching memory vectors upfront
+    state_root = home_dir / ".local/state/opencode-companion"
+    usage_target = (
+        expand_home(args.usage_target, home_dir)
+        if args.usage_target
+        else (state_root / "usage.sqlite")
+    )
+    mem_index_target = (
+        expand_home(args.memory_index_target, home_dir)
+        if args.memory_index_target
+        else read_config_path_field(companion_repo / "config/memory.json", "index_path", home_dir, "memory index")
+    )
+    mem_claims_target = (
+        expand_home(args.memory_claims_target, home_dir)
+        if args.memory_claims_target
+        else read_config_path_field(
+            companion_repo / "config/memory.json", "claims_db_path", home_dir, "memory claims"
+        )
+    )
+    history_target = (
+        expand_home(args.history_archive_target, home_dir)
+        if args.history_archive_target
+        else read_config_path_field(
+            companion_repo / "config/session-history.json", "archive_path", home_dir, "history archive"
+        )
+    )
+
+    usage_present, usage_src, usage_sha = resolve_aux_sqlite_input(
+        "usage.sqlite", args.usage_backup, args.usage_absent
+    )
+    mem_index_present, mem_index_src, mem_index_sha = resolve_aux_sqlite_input(
+        "memory index", args.memory_index_backup, args.memory_index_absent
+    )
+    mem_claims_present, mem_claims_src, mem_claims_sha = resolve_aux_sqlite_input(
+        "memory claims", args.memory_claims_backup, args.memory_claims_absent
+    )
+    history_present, history_src, history_sha = resolve_aux_sqlite_input(
+        "history archive", args.history_archive_backup, args.history_archive_absent
+    )
+
+    if not args.memory_vectors_target or not args.memory_vectors_target.strip():
+        die("missing required step-4 finalization argument: --memory-vectors-target")
+    vectors_target = expand_home(args.memory_vectors_target.strip(), home_dir)
+    vec_modes = sum(
+        bool(x)
+        for x in (args.memory_vectors_tarball, args.memory_vectors_dir, args.memory_vectors_absent)
+    )
+    if vec_modes != 1:
+        die(
+            "memory vectors: specify exactly one of --memory-vectors-tarball, "
+            "--memory-vectors-dir, or --memory-vectors-absent"
+        )
+    vectors_tarball_src: Path | None = None
+    vectors_dir_src: Path | None = None
+    vectors_sha: str | None = None
+    if args.memory_vectors_tarball:
+        vectors_tarball_src = Path(args.memory_vectors_tarball).resolve()
+        vectors_sha = verify_tar_gz_file(vectors_tarball_src, "memory vectors")
+    elif args.memory_vectors_dir:
+        vectors_dir_src = Path(args.memory_vectors_dir).resolve()
+        if not vectors_dir_src.is_dir():
+            die(f"memory vectors directory missing or not a directory: {vectors_dir_src}")
+
     # Phase 2: stage files and archives into out_dir.
     out_dir.mkdir(parents=True, exist_ok=True)
-    staged_rollback_path = out_dir / "c7_rollback.sh"
     staged_rollback_sha = copy_file_atomic(rollback_script_src, staged_rollback_path, mode=0o755)
 
     sudoers_backup_path = out_dir / "files/92-oc-mail-workers"
     sudoers_sha = write_bytes_atomic(sudoers_backup_path, sudoers_bytes, mode=0o640)
+
+    if sentinel_config_bytes is not None:
+        sentinel_backup_path = out_dir / "files/sentinels.toml"
+        sentinel_config_entry = {
+            "target_path": str(sentinel_config_path),
+            "present": True,
+            "backup_path": str(sentinel_backup_path),
+            "sha256": write_bytes_atomic(sentinel_backup_path, sentinel_config_bytes, mode=0o644),
+            "mode": "0644",
+            "owner": "root:root",
+        }
+    else:
+        sentinel_config_entry = {
+            "target_path": str(sentinel_config_path),
+            "present": False,
+            "backup_path": None,
+            "sha256": None,
+            "mode": "0644",
+            "owner": "root:root",
+        }
+
+    if vectors_tarball_src is not None:
+        memory_vectors_entry = {
+            "source_path": str(vectors_tarball_src),
+            "target_path": str(vectors_target),
+            "present": True,
+            "sha256": vectors_sha,
+            "format": "tar_gz",
+        }
+    elif vectors_dir_src is not None:
+        staged_vectors_tgz = out_dir / "state/memory-vectors.tar.gz"
+        staged_vectors_sha = archive_dir_atomic(vectors_dir_src, staged_vectors_tgz)
+        memory_vectors_entry = {
+            "source_path": str(staged_vectors_tgz),
+            "target_path": str(vectors_target),
+            "present": True,
+            "sha256": staged_vectors_sha,
+            "format": "tar_gz",
+        }
+    else:
+        memory_vectors_entry = {
+            "source_path": None,
+            "target_path": str(vectors_target),
+            "present": False,
+            "sha256": None,
+            "format": "tar_gz",
+        }
 
     oc_config_target = companion_repo / "scripts/.oc_config.json"
     if oc_config_target.is_file():
@@ -603,7 +1140,6 @@ def main() -> int:
                 }
             )
 
-    state_root = home_dir / ".local/state/opencode-companion"
     state_dirs = []
     for name in PRE_C7_STATE_DIRS:
         target_dir = state_root / name
@@ -632,14 +1168,15 @@ def main() -> int:
     pre_c7_system_units = []
     for rel_unit, kind in PRE_C7_SYSTEM_UNITS:
         target_path = systemd_system_dir / rel_unit
+        orig = orig_sys_enablement[rel_unit]
+        if orig["present"] and not target_path.is_file():
+            die(
+                f"pre-C7 system unit {rel_unit} was recorded present at step 3 but is missing at step 4: "
+                f"{target_path}"
+            )
         if target_path.is_file():
             backup_path = out_dir / "units/system" / rel_unit
             digest = copy_file_atomic(target_path, backup_path)
-            enabled_state = (
-                query_unit_enabled_state(args.systemctl_bin, "system", rel_unit)
-                if kind == "unit"
-                else None
-            )
             pre_c7_system_units.append(
                 {
                     "unit": rel_unit,
@@ -649,7 +1186,7 @@ def main() -> int:
                     "kind": kind,
                     "present": True,
                     "sha256": digest,
-                    "enabled_state": enabled_state,
+                    "enabled_state": orig["enabled_state"],
                 }
             )
         else:
@@ -667,6 +1204,12 @@ def main() -> int:
             )
 
     journald_target = journald_dir / "journald-oc-oom.conf"
+    orig_journald = orig_sys_enablement["journald-oc-oom.conf"]
+    if orig_journald["present"] and not journald_target.is_file():
+        die(
+            f"pre-C7 journald drop-in was recorded present at step 3 but is missing at step 4: "
+            f"{journald_target}"
+        )
     if journald_target.is_file():
         journald_backup = out_dir / "units/journald/journald-oc-oom.conf"
         pre_c7_system_units.append(
@@ -698,10 +1241,15 @@ def main() -> int:
     pre_c7_user_units = []
     for unit_name in PRE_C7_USER_UNITS:
         target_path = systemd_user_dir / unit_name
+        orig = orig_user_enablement[unit_name]
+        if orig["present"] and not target_path.is_file():
+            die(
+                f"pre-C7 user unit {unit_name} was recorded present at step 3 but is missing at step 4: "
+                f"{target_path}"
+            )
         if target_path.is_file():
             backup_path = out_dir / "units/user" / unit_name
             digest = copy_file_atomic(target_path, backup_path)
-            enabled_state = query_unit_enabled_state(args.systemctl_bin, "user", unit_name)
             pre_c7_user_units.append(
                 {
                     "unit": unit_name,
@@ -711,7 +1259,7 @@ def main() -> int:
                     "kind": "unit",
                     "present": True,
                     "sha256": digest,
-                    "enabled_state": enabled_state,
+                    "enabled_state": orig["enabled_state"],
                 }
             )
         else:
@@ -740,6 +1288,8 @@ def main() -> int:
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "activation_id": act_id,
+        "manifest_complete": True,
+        "recorded_enablement_at_utc": unit_enablement["recorded_at_utc"],
         "created_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "stated_loss": STATED_LOSS,
         "paths": {
@@ -749,12 +1299,15 @@ def main() -> int:
             "systemd_system_dir": str(systemd_system_dir),
             "systemd_user_dir": str(systemd_user_dir),
             "journald_dir": str(journald_dir),
+            "tripwire_dir": str(tripwire_dir),
+            "memory_cap_dir": str(memory_cap_dir),
         },
         "staged_rollback_script": {
             "source_path": str(rollback_script_src),
             "path": str(staged_rollback_path),
             "sha256": staged_rollback_sha,
         },
+        "unit_enablement": unit_enablement,
         "repositories": {
             "opencode_companion": {
                 "path": str(companion_repo),
@@ -783,26 +1336,67 @@ def main() -> int:
                 "sha256": engine_sha,
                 "target_path": str(state_root / "engine/engine.sqlite3"),
                 "format": "sqlite",
+                "present": True,
+                "integrity_check": "ok",
             },
             "host_sqlite": {
                 "source_path": str(host_backup),
                 "sha256": host_sha,
                 "target_path": str(state_root / "claude-headless/host.sqlite3"),
                 "format": "sqlite",
+                "present": True,
+                "integrity_check": "ok",
             },
             "v2_sqlite": {
                 "source_path": str(v2_archive),
                 "sha256": v2_sha,
                 "target_path": str(state_root / "manager-v2/v2.sqlite3"),
                 "format": "sqlite_gz",
+                "present": True,
+                "integrity_check": "ok",
             },
             "chatgpt_switch_sqlite": {
                 "source_path": str(chatgpt_archive),
                 "sha256": chatgpt_sha,
                 "target_path": str(state_root / "transcription-pane/chatgpt-switch.sqlite3"),
                 "format": "sqlite_gz",
+                "present": True,
+                "integrity_check": "ok",
+            },
+            "usage_sqlite": {
+                "source_path": str(usage_src) if usage_present else None,
+                "sha256": usage_sha if usage_present else None,
+                "target_path": str(usage_target),
+                "format": "sqlite",
+                "present": usage_present,
+                "integrity_check": "ok" if usage_present else None,
+            },
+            "memory_index_sqlite": {
+                "source_path": str(mem_index_src) if mem_index_present else None,
+                "sha256": mem_index_sha if mem_index_present else None,
+                "target_path": str(mem_index_target),
+                "format": "sqlite",
+                "present": mem_index_present,
+                "integrity_check": "ok" if mem_index_present else None,
+            },
+            "memory_claims_sqlite": {
+                "source_path": str(mem_claims_src) if mem_claims_present else None,
+                "sha256": mem_claims_sha if mem_claims_present else None,
+                "target_path": str(mem_claims_target),
+                "format": "sqlite",
+                "present": mem_claims_present,
+                "integrity_check": "ok" if mem_claims_present else None,
+            },
+            "history_archive_sqlite": {
+                "source_path": str(history_src) if history_present else None,
+                "sha256": history_sha if history_present else None,
+                "target_path": str(history_target),
+                "format": "sqlite",
+                "present": history_present,
+                "integrity_check": "ok" if history_present else None,
             },
         },
+        "memory_vectors": memory_vectors_entry,
         "oc_config": oc_config_entry,
         "packages_dir": packages_entry,
         "sudoers_mail_workers": {
@@ -813,6 +1407,7 @@ def main() -> int:
             "present": True,
             "sha256": sudoers_sha,
         },
+        "sentinel_config": sentinel_config_entry,
         "opencode_files": opencode_files,
         "state_dirs": state_dirs,
         "display_cache_only_not_archived": list(DISPLAY_CACHE_ONLY_NOT_ARCHIVED),
@@ -823,10 +1418,25 @@ def main() -> int:
             "oc_memory_cap": memory_cap_info,
             "oc_tripwire": tripwire_info,
         },
+        "windows_tasks": {
+            "wsl_backup_watchdog": {
+                "task_name": "wsl-backup-watchdog",
+                "script_rel_path": "scripts/windows/wsl_backup_watchdog.ps1",
+                "backup_root": args.windows_backup_root,
+                "distro": args.windows_distro,
+                "wsl_user": args.windows_wsl_user,
+                "expected_execution_time_limit": args.windows_watchdog_timeout,
+                "powershell_bin": args.powershell_bin,
+            },
+            "oc_tripwire_e": {
+                "task_name": "oc-tripwire-e",
+                "deployed_script_windows_path": args.windows_tripwire_script,
+                "expected_execution_time_limit": "PT0S",
+            },
+        },
         "workflowy_10c_manifest_path": manifest_10c,
     }
 
-    manifest_path = out_dir / "manifest.json"
     manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     manifest_sha = write_bytes_atomic(manifest_path, manifest_bytes, mode=0o644)
 
