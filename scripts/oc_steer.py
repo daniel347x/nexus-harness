@@ -88,7 +88,8 @@ EXIT_CLI_REFUSED = 2
 EXIT_ATTENTION = 4
 EXIT_FREEZE_FAILED = 6
 
-_LOGICAL_MANAGER_RE = re.compile(r"^\d+(?:-[a-z])?$", re.I)
+_MANAGER_NUMBER_RE = re.compile(r"^\d+$")
+_MANAGER_SUB_RE = re.compile(r"^\d+-[a-z]$", re.I)
 
 
 def unquoted_rules_warning(text: str) -> str | None:
@@ -230,8 +231,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--allocator", action="store_true", help="speak as Seat allocator")
     ap.add_argument("--tripwire", action="store_true", help="speak as attested Sentinel tripwire unit")
 
+    ap.add_argument("--about", metavar="REF", default=None, help="structured message reference written to messages.ref (D4-12)")
     # Accepted so pending-design flags refuse visibly by pending ID rather than looking cut or being dropped.
-    ap.add_argument("--about", metavar="REF", default=None, help="PENDING D4-12: structured message reference")
     ap.add_argument("--resend", metavar="M-N", default=None, help="PENDING 2q: resend via oc.sh room mail resolve")
     return ap
 
@@ -342,8 +343,6 @@ def _read_only_tx(store: Store) -> Any:
 
 
 def _check_pending_flags(args: argparse.Namespace) -> str | None:
-    if getattr(args, "about", None) is not None:
-        return "pending_d4_12: --about requires messages.ref (PENDING D4-12)"
     if getattr(args, "resend", None) is not None:
         return "pending_2q: --resend routes through oc.sh room mail resolve (PENDING 2q)"
     return None
@@ -574,12 +573,31 @@ def _resolve_target(
             return "role:desk", None, None
         if low == "primary":
             return "role:primary", None, None
-        if _LOGICAL_MANAGER_RE.fullmatch(low):
+        if _MANAGER_NUMBER_RE.fullmatch(low):
+            num = int(low)
+            if num < 1:
+                return (
+                    None,
+                    None,
+                    f"invalid_argument: --manager number must be a positive integer, got {raw!r}",
+                )
+            by_num = room.seat_by_number("role:primary", num)
+            if not by_num["ok"]:
+                if by_num.get("code") == "not_found":
+                    return (
+                        None,
+                        None,
+                        f"not_found: no primary Manager session found for seat 'role:primary' number {num}",
+                    )
+                return None, None, f"{by_num.get('code')}: {by_num.get('message')}"
+            row = by_num["data"]
+            return row["id"], row, None
+        if _MANAGER_SUB_RE.fullmatch(low):
             return (
                 None,
                 None,
-                "pending_d4_24: --manager NNN / NNN-x indexed open/page-closed lookup lands in 4h (D4-24 (a)-(b)); "
-                "pass --manager inbox|desk|primary or --sid <session_id>",
+                "pending_d4_24: --manager NNN-x sub-session lookup requires D4-24 (b) distinct sub-session birth role; "
+                "pass --manager inbox|desk|primary|NNN or --sid <session_id>",
             )
         try:
             sid = vocab.parse_recipient(raw)
@@ -811,6 +829,14 @@ def _run_impl(
     if raw_key is not None and (not isinstance(raw_key, str) or not raw_key.strip()):
         _err("REFUSED: invalid_argument: --key must not be empty")
         return EXIT_CLI_REFUSED
+
+    about_ref: str | None = None
+    raw_about = getattr(args, "about", None)
+    if raw_about is not None:
+        if not isinstance(raw_about, str) or not raw_about.strip():
+            _err("REFUSED: invalid_argument: --about must not be empty")
+            return EXIT_CLI_REFUSED
+        about_ref = raw_about.strip()
 
     explicit_socket_ap: str | None = None
     raw_socket = getattr(args, "socket", None)
@@ -1073,6 +1099,7 @@ def _run_impl(
                 record=record_ap,
                 supersedes=supersedes_id,
                 wake=None,
+                ref=about_ref,
                 env=env,
                 attested_actor=attested_actor,
                 act=act,
@@ -1106,7 +1133,7 @@ def _run_impl(
 #   id=oc_steer@run,
 #   slice_labels=opc-basic,opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Single 4a+U4-P9+M2 oc.sh steer execution path: rejects cut and pending flags visibly, resolves caller by I-3, enforces --tripwire unconditionally (strictly job:oc-tripwire, --asks only, current role:primary only, <=8000 chars), supports kept --follow-up [ap:X] with --rules (composing follow-up [ap:X]:), pre-checks Room.message_by_key before capture, resolves target strictly by argument, validates --desk NNN and --allocator speaker flags against held I-3 seats and seat_number, enforces read-only manager_admission for Manager targets (S1 self-send admitted; core-closed Manager rows refused target_closed), runs G7 context guard via oc_ask.context_reading/context_guard on direct session targets, files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
+#   comment=Single 4a+U4-P9+M2+M4 oc.sh steer execution path: rejects cut and remaining pending flags (--resend pending_2q, --manager NNN-x pending D4-24(b)) visibly, wires --about REF into messages.ref (D4-12) and --manager NNN via Room.seat_by_number('role:primary', int(NNN)), resolves caller by I-3, enforces --tripwire unconditionally (strictly job:oc-tripwire, --asks only, current role:primary only, <=8000 chars), supports kept --follow-up [ap:X] with --rules (composing follow-up [ap:X]:), pre-checks Room.message_by_key before capture, resolves target strictly by argument, validates --desk NNN and --allocator speaker flags against held I-3 seats and seat_number, enforces read-only manager_admission for Manager targets (S1 self-send admitted; core-closed Manager rows refused target_closed), runs G7 context guard via oc_ask.context_reading/context_guard on direct session targets, files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
 # ]
 def run(
     args: argparse.Namespace,

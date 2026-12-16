@@ -963,9 +963,7 @@ def test_pending_flags_refuse_loudly_without_silent_drop(
         caller_env = _seed_session(store, "ses_pend_1")
         f = _write_text(tmp_path, "p.md", "Pending check.")
         cases = [
-            (["--manager", "--writes", "--about", "DR-1", "--file", str(f)], "pending_d4_12"),
             (["--manager", "--writes", "--resend", "M-1", "--file", str(f)], "pending_2q"),
-            (["--manager", "420", "--writes", "--file", str(f)], "pending_d4_24"),
             (["--manager", "420-a", "--writes", "--file", str(f)], "pending_d4_24"),
         ]
         for cli, expected_code in cases:
@@ -2735,5 +2733,191 @@ def test_steer_g7_calls_the_one_guard_body_in_oc_ask(
         assert len(guard_calls) == 1
         assert guard_calls[0][0] == "cc-steer-g7-spy"
         assert guard_calls[0][1] is not None and guard_calls[0][1]["state"] == "ok"
+    finally:
+        store.close()
+
+
+def test_steer_about_writes_ref(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """M4 / D4-12: --about REF persists into messages.ref and queries newest-first via Room.messages(ref=...)."""
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_about_caller")
+        f1 = _write_text(tmp_path, "a1.md", "First steer with about.")
+        f2 = _write_text(tmp_path, "a2.md", "Second steer with same about.")
+
+        rc1 = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "--writes", "--about", "DR-20261216-1", "--key", "ab-1", "--file", str(f1)]
+            ),
+            store=store,
+            env=caller_env,
+        )
+        assert rc1 == 0
+        rc2 = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "--writes", "--about", "DR-20261216-1", "--key", "ab-2", "--file", str(f2)]
+            ),
+            store=store,
+            env=caller_env,
+        )
+        assert rc2 == 0
+
+        room = Room.over(store)
+        by_ref = room.messages(ref="DR-20261216-1")
+        assert by_ref["ok"] is True
+        assert [row["key"] for row in by_ref["items"]] == [
+            "steer:ses_about_caller:ab-2",
+            "steer:ses_about_caller:ab-1",
+        ]
+        assert all(row["ref"] == "DR-20261216-1" for row in by_ref["items"])
+
+        # Blank --about is refused loudly with zero row written.
+        capsys.readouterr()
+        rc_bad = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "--writes", "--about", "   ", "--key", "ab-bad", "--file", str(f1)]
+            ),
+            store=store,
+            env=caller_env,
+        )
+        assert rc_bad == oc_steer.EXIT_CLI_REFUSED
+        assert "invalid_argument" in capsys.readouterr().err
+        assert room.message_by_key("steer:ses_about_caller:ab-bad")["ok"] is False
+    finally:
+        store.close()
+
+
+def test_manager_nnn_resolves_primary_by_seat_number_refusing_none(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """M4 / CQ-5: --manager NNN resolves via Room.seat_by_number('role:primary', NNN); NNN-x stays pending D4-24(b)."""
+    store = _open_store(tmp_path)
+    try:
+        # Seed current primary 420, open former primary 419, core-closed former primary 418, and a worker.
+        cur_env = _seed_session(
+            store,
+            "ses_mgr_420",
+            role="manager",
+            seat="role:primary",
+            seat_number=420,
+            holds_seat=1,
+        )
+        _seed_session(
+            store,
+            "ses_mgr_419",
+            role="manager",
+            seat="role:primary",
+            seat_number=419,
+            holds_seat=0,
+        )
+        _seed_session(
+            store,
+            "ses_mgr_418_closed",
+            role="manager",
+            seat="role:primary",
+            seat_number=418,
+            holds_seat=0,
+            close_requested_at=1700000000.0,
+        )
+        worker_env = _seed_session(store, "ses_worker_m4", role="worker")
+        f = _write_text(tmp_path, "m4.md", "Manager target check.")
+        room = Room.over(store)
+
+        # 1. Worker -> --manager 420 (current primary) with --asks succeeds and targets ses_mgr_420.
+        rc_cur = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "420", "--asks", "--key", "m4-cur", "--file", str(f)]
+            ),
+            store=store,
+            env=worker_env,
+        )
+        assert rc_cur == 0
+        m_cur = room.message_by_key("steer:ses_worker_m4:m4-cur")["data"]
+        assert m_cur["to"] == "ses_mgr_420"
+
+        # 2. Current primary -> --manager 419 (open former primary) admitted; worker -> --manager 419 refused no_longer_current.
+        rc_former_mgr = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "419", "--writes", "--key", "m4-former-ok", "--file", str(f)]
+            ),
+            store=store,
+            env=cur_env,
+        )
+        assert rc_former_mgr == 0
+        assert room.message_by_key("steer:ses_mgr_420:m4-former-ok")["data"]["to"] == "ses_mgr_419"
+
+        capsys.readouterr()
+        rc_former_worker = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "419", "--asks", "--key", "m4-former-no", "--file", str(f)]
+            ),
+            store=store,
+            env=worker_env,
+        )
+        assert rc_former_worker == oc_steer.EXIT_CLI_REFUSED
+        assert "no_longer_current" in capsys.readouterr().err
+
+        # 3. Core-closed former primary --manager 418 refuses target_closed (zero core-closed continuation per [ap:CDRNX9]).
+        capsys.readouterr()
+        rc_closed = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "418", "--writes", "--key", "m4-closed", "--file", str(f)]
+            ),
+            store=store,
+            env=cur_env,
+        )
+        assert rc_closed == oc_steer.EXIT_CLI_REFUSED
+        assert "target_closed" in capsys.readouterr().err
+
+        # 4. Absent number --manager 999 refuses not_found; --manager 0 refuses invalid_argument.
+        capsys.readouterr()
+        rc_missing = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "999", "--writes", "--key", "m4-missing", "--file", str(f)]
+            ),
+            store=store,
+            env=cur_env,
+        )
+        assert rc_missing == oc_steer.EXIT_CLI_REFUSED
+        assert "not_found" in capsys.readouterr().err
+
+        capsys.readouterr()
+        rc_zero = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "0", "--writes", "--key", "m4-zero", "--file", str(f)]
+            ),
+            store=store,
+            env=cur_env,
+        )
+        assert rc_zero == oc_steer.EXIT_CLI_REFUSED
+        assert "invalid_argument" in capsys.readouterr().err
+
+        # 5. --manager NNN-x keeps exact pending refusal naming D4-24 (b); --resend stays pending_2q.
+        capsys.readouterr()
+        rc_sub = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "420-a", "--writes", "--file", str(f)]
+            ),
+            store=store,
+            env=cur_env,
+        )
+        assert rc_sub == oc_steer.EXIT_CLI_REFUSED
+        err_sub = capsys.readouterr().err
+        assert "pending_d4_24" in err_sub and "D4-24 (b)" in err_sub
+
+        capsys.readouterr()
+        rc_resend = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "--writes", "--resend", "M-1", "--file", str(f)]
+            ),
+            store=store,
+            env=cur_env,
+        )
+        assert rc_resend == oc_steer.EXIT_CLI_REFUSED
+        assert "pending_2q" in capsys.readouterr().err
     finally:
         store.close()
