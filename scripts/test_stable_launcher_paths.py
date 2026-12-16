@@ -265,9 +265,17 @@ def test_bound_snapshot_shlex_quote_and_join_writers_emit_canonical_paths(tmp_pa
     assert str(expected_oc) in now_wait and str(snap) not in now_wait
 
     # oc_html.open_report (seat line, structured receipt start_argv, land line)
+    from engine.state import schema as state_schema
     from engine.store import Store
 
     html_store = Store.memory()
+    state_schema.ensure(html_store)
+    with html_store.write("state") as tx:
+        tx.execute(
+            """INSERT INTO sessions (
+                id, engine, role, program_kind, close_on_done, holds_seat, covered_seq, started_at
+            ) VALUES ('ses_1', 'opencode', 'manager', 'freestanding', 0, 0, 0, 1700000000.0)"""
+        )
     try:
         async def fake_capture(_wf, _parent, _name, _body):
             return "[ap:RPT001]", ""
@@ -287,7 +295,7 @@ def test_bound_snapshot_shlex_quote_and_join_writers_emit_canonical_paths(tmp_pa
                 name="Demo",
                 trigger="stop",
                 brief="Brief",
-                by="cc-1",
+                by="ses_1",
                 clock=lambda: 1700000000.0,
                 receipt_out=receipt,
                 store=html_store,

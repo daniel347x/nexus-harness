@@ -157,7 +157,7 @@ def test_missing_companion_venv_fails_with_repair_line_and_never_falls_back_to_e
     scripts.mkdir(parents=True)
     write_bound_snapshot_manifest(snap)
 
-    for fname in ("oc.sh", "_oc_wsl_env.sh", "oc_map_refresh.sh", "oc_venv.py"):
+    for fname in ("oc.sh", "_oc_cli_run.py", "_oc_wsl_env.sh", "oc_map_refresh.sh", "oc_venv.py"):
         (scripts / fname).write_bytes((SCRIPTS_DIR / fname).read_bytes())
 
     # Synthetic command that imports mcp (must fail on system python3, never reach /mnt/e).

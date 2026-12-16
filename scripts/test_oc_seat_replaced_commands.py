@@ -528,7 +528,7 @@ def test_c5_second_chooser_deleted_and_dispatch_pins_ladder_rung(tmp_path, capsy
         method, params = host.calls[0]
         assert method == "launch"
         assert params["model"] == "anthropic/claude-haiku-5-5"
-        assert params["requested_model"] == "anthropic/claude-haiku-5-5"
+        assert "requested_model" not in params
         assert params["requested_ladder"] == "global-workers-c5"
         assert params["requested_rung"] == "acceptable:0"
     finally:
