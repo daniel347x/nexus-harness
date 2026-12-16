@@ -34,6 +34,7 @@ import oc_tripwire as tw
 from engine import identity as engine_identity
 from engine.state import schema as state_schema
 from engine.store import Store
+from engine.supervision import schema as supervision_schema
 
 RETAINED_ONESHOT_UNITS: dict[str, int] = {
     "wsl-backup-15m": 3600,
@@ -290,6 +291,7 @@ def test_daemon_quiet_wake_sends_watchdog(tmp_path: Path, monkeypatch: pytest.Mo
     main_tid = threading.get_ident()
     try:
         state_schema.ensure(store)
+        supervision_schema.ensure(store)
         r_fd, w_fd = os.pipe()
         with os.fdopen(r_fd, "rb", buffering=0) as r_stream, os.fdopen(w_fd, "wb", buffering=0) as _w_stream:
             reader = SimpleNamespace(stdout=r_stream, poll=lambda: None, terminate=lambda: None, wait=lambda: None)
@@ -352,6 +354,7 @@ def test_daemon_quiet_wake_sends_watchdog(tmp_path: Path, monkeypatch: pytest.Mo
         proc_root=fake_proc,
         boot_id_path=boot_id_path,
         run_systemctl=_fake_systemctl,
+        completed_pass_cmd_fn=lambda _c: {"ok": True, "published": False, "action": "noop"},
         sd_notify_fn=lambda payload: tw_notifies.append(payload),
     )
 

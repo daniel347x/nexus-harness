@@ -2116,6 +2116,77 @@ def notify_incident(
             target_store.close()
 
 
+# @beacon[
+#   id=oc-tripwire@completed_pass_notice,
+#   slice_labels=opc-tripwire,opc-stores,
+#   kind=ast,
+#   comment=User-context completed-pass all-clear verb (`oc.sh tripwire _completed-pass`, Design §3.15.4): lazy-imports I-3/Store/Room/UnitNotices (zero top-level imports), attests job:oc-tripwire with act 'notice' via attested_unit + load_non_session_actors, checks Room.over(store).unit_notice('system', 'oc-tripwire.service'), commits UnitNotices.completed_pass inside store.write(('state', 'supervision')) strictly when meaning == 'fault', returns clean noop on not_found or non-fault, and propagates attestation/read/write errors loudly.,
+# ]
+def completed_pass_notice(
+    cfg: Config,
+    *,
+    store: Any = None,
+    store_path: str | Path | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Commit UnitNotices.completed_pass for oc-tripwire.service in user context when a fault head is open."""
+    _ensure_repo_scripts_on_path(cfg)
+    from engine.identity import IdentityRefused, attested_unit, load_non_session_actors
+    from engine.room import Room
+    from engine.store import Store
+    from engine.supervision import UnitNotices
+
+    eff_env = os.environ if env is None else env
+    kind, bare_unit = attested_unit(environ=eff_env)
+    actor_id = f'{kind}:{bare_unit}'
+    unit_name = f'{bare_unit}.service'
+    if actor_id != 'job:oc-tripwire' or unit_name != 'oc-tripwire.service':
+        raise IdentityRefused(
+            'not_attested',
+            f'completed_pass requires job:oc-tripwire (oc-tripwire.service), got {actor_id!r}',
+        )
+    actors = load_non_session_actors()
+    row = actors.get(unit_name)
+    if row is None or 'notice' not in row.get('acts', ()):
+        raise IdentityRefused(
+            'act_not_listed',
+            f"{actor_id} does not list act 'notice' in config/field_ownership.toml",
+        )
+
+    owned = store is None
+    target_store = Store.open(store_path) if owned else store
+    try:
+        notice_ans = Room.over(target_store).unit_notice('system', 'oc-tripwire.service')
+        if not notice_ans.get('ok'):
+            if notice_ans.get('code') == 'not_found':
+                return {'ok': True, 'published': False, 'action': 'noop', 'unit': 'oc-tripwire.service'}
+            raise RuntimeError(
+                f"supervision unit_notice read failed: {notice_ans.get('code')}: {notice_ans.get('message')}"
+            )
+        if (notice_ans.get('data') or {}).get('meaning') != 'fault':
+            return {'ok': True, 'published': False, 'action': 'noop', 'unit': 'oc-tripwire.service'}
+        raw_inv = eff_env.get('INVOCATION_ID')
+        invocation_id = raw_inv.strip() if isinstance(raw_inv, str) and raw_inv.strip() else None
+        with target_store.write(('state', 'supervision')) as tx:
+            res = UnitNotices.completed_pass(
+                tx,
+                {
+                    'manager': 'system',
+                    'unit': 'oc-tripwire.service',
+                    'meaning': 'all_clear',
+                    'reason': 'completed_pass',
+                    'source': 'completed_pass',
+                    'sender': 'job:oc-tripwire',
+                    'invocation_id': invocation_id,
+                    'observed_at': time.time(),
+                },
+            )
+        return {'ok': True, **res}
+    finally:
+        if owned:
+            target_store.close()
+
+
 # ----------------------------------------------------------------------------------------------- sd_notify & flock
 
 def sd_notify(state: str, *, notify_socket: str | None = None) -> bool:
@@ -2269,6 +2340,7 @@ class Watcher:
         opencode_pid_fn: Callable[[Config], tuple[int | None, str | None]] | None = None,
         notify_cmd_fn: Callable[[Config, str, str], dict[str, Any]] | None = None,
         peers_cmd_fn: Callable[[Config], list[dict[str, Any]]] | None = None,
+        completed_pass_cmd_fn: Callable[[Config], dict[str, Any]] | None = None,
         sd_notify_fn: Callable[[str], Any] = sd_notify,
         pidfd_open_fn: Callable[[int], int] = os.pidfd_open,
         pidfd_send_signal_fn: Callable[[int, int], None] = pidfd_send_signal,
@@ -2303,6 +2375,7 @@ class Watcher:
         self.opencode_pid_fn = opencode_pid_fn
         self.notify_cmd_fn = notify_cmd_fn
         self.peers_cmd_fn = peers_cmd_fn
+        self.completed_pass_cmd_fn = completed_pass_cmd_fn
         self.sd_notify_fn = sd_notify_fn
         self.pidfd_open_fn = pidfd_open_fn
         self.pidfd_send_signal_fn = pidfd_send_signal_fn
@@ -2417,6 +2490,35 @@ class Watcher:
         except (OSError, subprocess.SubprocessError, ValueError) as err:
             return {'status': 'not known', 'error': crop(str(err), 300), 'sessions': []}
 
+    def _run_completed_pass(self) -> dict[str, Any]:
+        if self.completed_pass_cmd_fn is not None:
+            return self.completed_pass_cmd_fn(self.cfg)
+        runner = run_as_user if self.run_user_fn is None else self.run_user_fn
+        raw_inv = os.environ.get('INVOCATION_ID')
+        forwarded = {'INVOCATION_ID': raw_inv} if isinstance(raw_inv, str) and raw_inv.strip() else None
+        argv = [
+            '/bin/bash',
+            os.path.join(self.cfg.repo, 'scripts', 'oc.sh'),
+            'tripwire',
+            '--config',
+            self.cfg.path,
+            '_completed-pass',
+        ]
+        try:
+            r = runner(self.cfg, argv, extra_env=forwarded)
+        except (OSError, subprocess.SubprocessError) as err:
+            return {'ok': False, 'exit': -1, 'error': crop(str(err), 300)}
+        if r.returncode != 0:
+            err = crop((r.stderr or r.stdout).strip(), 300) or f'exit {r.returncode}'
+            return {'ok': False, 'exit': r.returncode, 'error': err}
+        try:
+            data = json.loads(r.stdout.strip())
+            if not isinstance(data, dict):
+                return {'ok': False, 'exit': r.returncode, 'error': f'unexpected _completed-pass output: {crop(r.stdout, 200)}'}
+            return {'ok': True, 'exit': 0, **data}
+        except ValueError as err:
+            return {'ok': False, 'exit': r.returncode, 'error': f'invalid JSON from _completed-pass: {err}'}
+
     # -- startup completion & main loop
     def complete_startup(self) -> None:
         """Complete unfinished halt phases on startup (stopping NOTHING if resume_started exists) and drain resume/."""
@@ -2455,7 +2557,7 @@ class Watcher:
     #   id=oc-tripwire@Watcher.run,
     #   slice_labels=opc-tripwire,
     #   kind=ast,
-    #   comment=Type=notify main loop: arms inotify (fail-loud on OSError), completes crash-left halt phases under tripwire.lock (stopping nothing if resume_started), drains resume/, emits READY=1, and wakes every 60 s quiet pass to emit WATCHDOG=1 from main thread.,
+    #   comment=Type=notify main loop: arms inotify (fail-loud on OSError), completes crash-left halt phases under tripwire.lock (stopping nothing if resume_started), drains resume/, emits READY=1, invokes user-context _completed-pass once after the first clean pass post-READY=1 (skipping in drill; logging loudly and withholding WATCHDOG=1 on failure without marking checked), and wakes every 60 s quiet pass to emit WATCHDOG=1 from main thread.,
     # ]
     def run(self, *, max_passes: int | None = None) -> None:
         self.rearm()
@@ -2466,12 +2568,22 @@ class Watcher:
             f'{len(self.wds)} watches · pid {os.getpid()}'
         )
         self.sd_notify_fn('READY=1')
+        all_clear_checked = False
         passes = 0
         while max_passes is None or passes < max_passes:
             events = self.ino.read(QUIET_WAKE_S)
             if events:
                 self.handle(events, time.time())
-            self.sd_notify_fn('WATCHDOG=1')
+            watchdog_ok = True
+            if not all_clear_checked and not self.cfg.drill:
+                res = self._run_completed_pass()
+                if res.get('ok'):
+                    all_clear_checked = True
+                else:
+                    self.log(f'completed-pass all-clear check failed: {res.get("error") or res}')
+                    watchdog_ok = False
+            if watchdog_ok:
+                self.sd_notify_fn('WATCHDOG=1')
             passes += 1
 
     def handle(self, events: list[tuple[int, int, str]], at: float) -> None:
@@ -4344,7 +4456,7 @@ def _prose_reason(parser: argparse.ArgumentParser) -> None:
 #   id=oc-tripwire@main,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=CLI entrypoint for `oc.sh tripwire` (status, mode, resume [--kill-pid P ...] [--force], place, trip, peers, notify, watch, install, drill, and internal helpers _stop-report, _claude-interrupt, _host-peer-pid, _enqueue-resume, _linux-watches); zero ambient env overrides.,
+#   comment=CLI entrypoint for `oc.sh tripwire` (status, mode, resume [--kill-pid P ...] [--force], place, trip, peers, notify, watch, install, drill, and internal helpers _stop-report, _completed-pass, _claude-interrupt, _host-peer-pid, _enqueue-resume, _linux-watches); zero ambient env overrides.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
@@ -4380,6 +4492,8 @@ def main(argv: list[str] | None = None) -> int:
     i.add_argument('--distro', default='Ubuntu')
     sub.add_parser('watch')
     sub.add_parser('_stop-report')
+    cp = sub.add_parser('_completed-pass')
+    cp.add_argument('--store', default=None)
     c = sub.add_parser('_claude-interrupt')
     c.add_argument('--socket', required=True)
     c.add_argument('--reason', required=True)
@@ -4428,6 +4542,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.verb == '_stop-report':
         return _stop_report(cfg)
+    if args.verb == '_completed-pass':
+        print(json.dumps(completed_pass_notice(cfg, store_path=args.store)))
+        return 0
     if args.verb == '_enqueue-resume':
         print(
             enqueue_resume_request(

@@ -16,6 +16,7 @@ from engine import identity as engine_identity
 from engine.room import Room
 from engine.state import schema as state_schema
 from engine.store import Store
+from engine.supervision import schema as supervision_schema
 import memory_cap_exec as cap
 import memory_cap_host as hosts
 import oc_memory_cap as watcher
@@ -307,6 +308,7 @@ def test_disposable_small_oom_and_independent_watch(tmp_path: Path, monkeypatch:
 
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
+    supervision_schema.ensure(store)
     try:
         with watcher.lab(root) as (config, _):
             code = "import os, time; print(os.getpid(), flush=True); time.sleep(0.6)\n" + watcher.ALLOCATOR

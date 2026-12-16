@@ -21,6 +21,7 @@ from engine import identity as engine_identity
 from engine.room import Room
 from engine.state import StateRefused, schema as state_schema
 from engine.store import Store
+from engine.supervision import UnitNotices, schema as supervision_schema
 import memory_cap_exec as cap
 import memory_cap_host as hosts
 import oc_memory_cap as watcher
@@ -120,6 +121,7 @@ def _pid1_oom_event(scope: str, *, ts_us: str = "1700000000000000"):
 def _open_test_store(path: Path) -> Store:
     store = Store.open(path, create=True)
     state_schema.ensure(store)
+    supervision_schema.ensure(store)
     return store
 
 
@@ -1110,3 +1112,139 @@ def test_prune_holds_on_unreadable_cgroup_and_deletes_only_confirmed_absent(
     with closing(cap.connection(config)) as db:
         remaining = [r[0] for r in db.execute("SELECT id FROM commands").fetchall()]
     assert remaining == [k_live]
+
+
+def test_watch_completed_pass_clears_open_fault_and_noops_without_fault(tmp_path: Path, attested_watch_unit):
+    """WO-1 (Design §3.15.4 / D4-22 (iv)): clean watch pass clears open fault head via UnitNotices.completed_pass, no-ops cleanly without fault, and fails loud on supervision read errors."""
+    config = cap.Profile(tmp_path / "cap-state")
+    cap.initialize(config)
+
+    # 1. Seed an open fault head via real UnitNotices.stopped; watch(max_wakes=1) clears it BEFORE WATCHDOG=1.
+    store = _open_test_store(tmp_path / "engine_fault.sqlite3")
+    try:
+        with store.write(("state", "supervision")) as tx:
+            fault = UnitNotices.stopped(
+                tx,
+                {
+                    "manager": "system",
+                    "unit": "oc-memory-cap-watch.service",
+                    "meaning": "fault",
+                    "reason": "execution_failed",
+                    "source": "stop",
+                    "sender": "job:oc-memory-cap-watch",
+                    "invocation_id": "inv-mem-fail-1",
+                    "service_result": "watchdog",
+                    "exit_code": "killed",
+                    "exit_status": 6,
+                    "observed_at": 1000.0,
+                },
+            )
+        fault_msg_id = fault["message_id"]
+        assert Room.over(store).unit_notice("system", "oc-memory-cap-watch.service")["data"]["meaning"] == "fault"
+
+        seen_notifies: list[tuple[str, str]] = []
+        r_fd, w_fd = os.pipe()
+        with os.fdopen(r_fd, "rb", buffering=0) as r_stream, os.fdopen(w_fd, "wb", buffering=0) as _w_stream:
+            reader = SimpleNamespace(stdout=r_stream, poll=lambda: None, terminate=lambda: None, wait=lambda: None)
+
+            def _notify(payload: str) -> None:
+                head_now = Room.over(store).unit_notice("system", "oc-memory-cap-watch.service")["data"]["meaning"]
+                seen_notifies.append((payload, head_now))
+
+            rc = watcher.watch(
+                config,
+                store=store,
+                env={**attested_watch_unit, "INVOCATION_ID": "inv-mem-ok-2"},
+                notify=_notify,
+                list_boots=lambda: ["boot-cur"],
+                open_live=lambda _b: reader,
+                quiet_wake_s=0.02,
+                max_wakes=1,
+            )
+            assert rc == 0
+
+        assert seen_notifies == [("READY=1", "fault"), ("WATCHDOG=1", "all_clear")]
+        head_ans = Room.over(store).unit_notice("system", "oc-memory-cap-watch.service")
+        assert head_ans["ok"] is True
+        head = head_ans["data"]
+        assert head["meaning"] == "all_clear"
+        assert head["reason"] == "completed_pass"
+        assert head["source"] == "completed_pass"
+        assert head["invocation_id"] == "inv-mem-ok-2"
+
+        msg_ans = Room.over(store).message_by_key(f"unit-notice:system:oc-memory-cap-watch.service:clear:{fault_msg_id}")
+        assert msg_ans["ok"] is True
+        msg = msg_ans["data"]
+        assert msg["id"] == head["message_id"]
+        assert msg["sender"] == "job:oc-memory-cap-watch"
+        assert msg["to"] == "role:primary"
+        assert msg["kind"] == "notice"
+        assert msg["delivery"] == "steer"
+        assert msg["wake"] == "now"
+        assert msg["supersedes"] == fault_msg_id
+
+        # Second clean pass after all_clear is a no-op (still exactly 2 messages: fault + all_clear).
+        r_fd2, w_fd2 = os.pipe()
+        with os.fdopen(r_fd2, "rb", buffering=0) as r_stream2, os.fdopen(w_fd2, "wb", buffering=0) as _w_stream2:
+            reader2 = SimpleNamespace(stdout=r_stream2, poll=lambda: None, terminate=lambda: None, wait=lambda: None)
+            rc2 = watcher.watch(
+                config,
+                store=store,
+                env={**attested_watch_unit, "INVOCATION_ID": "inv-mem-ok-2"},
+                notify=lambda _p: None,
+                list_boots=lambda: ["boot-cur"],
+                open_live=lambda _b: reader2,
+                quiet_wake_s=0.02,
+                max_wakes=1,
+            )
+            assert rc2 == 0
+        with store.read_snapshot() as snap:
+            assert snap.read("SELECT count(*) AS c FROM messages")[0]["c"] == 2
+    finally:
+        store.close()
+
+    # 2. Clean no-op (zero Mail message) when no fault head exists.
+    clean_store = _open_test_store(tmp_path / "engine_clean.sqlite3")
+    try:
+        r_fd3, w_fd3 = os.pipe()
+        with os.fdopen(r_fd3, "rb", buffering=0) as r_stream3, os.fdopen(w_fd3, "wb", buffering=0) as _w_stream3:
+            reader3 = SimpleNamespace(stdout=r_stream3, poll=lambda: None, terminate=lambda: None, wait=lambda: None)
+            rc3 = watcher.watch(
+                config,
+                store=clean_store,
+                env=attested_watch_unit,
+                notify=lambda _p: None,
+                list_boots=lambda: ["boot-cur"],
+                open_live=lambda _b: reader3,
+                quiet_wake_s=0.02,
+                max_wakes=1,
+            )
+            assert rc3 == 0
+        assert Room.over(clean_store).unit_notice("system", "oc-memory-cap-watch.service")["code"] == "not_found"
+        with clean_store.read_snapshot() as snap:
+            assert snap.read("SELECT count(*) AS c FROM messages")[0]["c"] == 0
+    finally:
+        clean_store.close()
+
+    # 3. Read error (missing supervision schema -> unknown_coverage) propagates loudly and suppresses WATCHDOG=1.
+    broken_store = Store.open(tmp_path / "engine_no_supervision.sqlite3", create=True)
+    state_schema.ensure(broken_store)
+    broken_notifies: list[str] = []
+    try:
+        r_fd4, w_fd4 = os.pipe()
+        with os.fdopen(r_fd4, "rb", buffering=0) as r_stream4, os.fdopen(w_fd4, "wb", buffering=0) as _w_stream4:
+            reader4 = SimpleNamespace(stdout=r_stream4, poll=lambda: None, terminate=lambda: None, wait=lambda: None)
+            with pytest.raises(RuntimeError, match="supervision unit_notice read failed: unknown_coverage"):
+                watcher.watch(
+                    config,
+                    store=broken_store,
+                    env=attested_watch_unit,
+                    notify=broken_notifies.append,
+                    list_boots=lambda: ["boot-cur"],
+                    open_live=lambda _b: reader4,
+                    quiet_wake_s=0.02,
+                    max_wakes=1,
+                )
+        assert broken_notifies == ["READY=1"]
+    finally:
+        broken_store.close()
