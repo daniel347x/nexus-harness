@@ -1,20 +1,15 @@
-"""The series relay's one writer and its read surface (Tail Packet 3 §4.3): ``RelayStore`` over the ``relay_*`` tables.
+"""The series relay's sole writer and read surface (v2): ``RelayStore`` over the sixteen ``relay_*`` tables.
 
 What a caller learns:
 
-- ``RelayStore(store, *, clock=time.time)``: the sole owner of ``relay_meta`` and the sixteen physical ``relay_*``
-  tables. Every mutation runs inside ONE ``store.write("relay")`` transaction, emits its ``RELAY_KINDS`` fact in that
-  same transaction and returns the written row as a plain ``dict``; a compare-and-set ``expected_version`` that does
-  not match raises ``RelayConflict`` and the enclosing transaction rolls back wholly.
-- The cutover gate: ``is_migrated(store)`` / ``require_migrated(store)`` over ``relay_meta['migrated_at']``. Every
-  mutating method calls ``require_migrated`` first, so a pre-migration write fails closed with ``RelayNotMigrated``
-  (``code='relay_migration_pending'``, exit 75) and zero rows.
-- The read helpers (``get_series``, ``list_series``, ``list_legs``, ``list_audits``, ``owner_is_alive``,
-  ``current_owner_witness``) are static and work on a writable ``Store`` or a ``Store.reader()`` alike, with zero
-  SQL ``json_extract``: every JSON column is either written and read whole, or never read here at all.
-- Owner liveness is ``scripts/proc_witness.py``'s witness (pid, kernel start ticks, boot id), never a raw
-  ``/proc/<pid>/stat`` read: a migrated legacy row carries ``owner_boot_id = NULL`` and therefore never claims a
-  live owner, and a new owner writes the full triple from ``current_owner_witness()``.
+- ``RelayStore(store, *, clock=time.time)``: sole CAS writer of the sixteen ``relay_*`` tables. Every mutation runs
+  inside ONE ``store.write("relay")`` transaction using ``tx.execute(...)`` exclusively (zero ``self.store.read()``
+  inside a write transaction, zero event emissions, zero ``relay_meta`` cutover gate, zero legacy ``owner_*`` fields).
+- ``create_series`` writes ``record_format = 3`` only (refusing formats 1/2 with ``RelayLegacyFormat``).
+  ``resume_series`` and ``apply_resume`` refuse format-1/2 series with ``RelayLegacyFormat`` while terminal format-1/2
+  rows remain readable in ``get_series`` / ``list_series`` / ``load_series_snapshot``.
+- Stage CAS mutators (``attach_stage_session``, ``record_stage_back``, ``mark_stage_failed``, ``bump_stage_attempt``)
+  own crash-traced ``m1_message_id`` / ``back_message_id`` attachment for ``oc.sh relay step`` (U8-P6).
 - The two renderers (``render_series_report_markdown``, ``render_leg_markdown``) are pure one-way: text from rows,
   never a Workflowy call and never a write.
 """
@@ -22,12 +17,11 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import sqlite3
 import time
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
-from ..store import StoreError, Store
+from ..store import Store, StoreError
 from .schema import (
     AUDIT_ROLES,
     CHECK_PHASES,
@@ -43,7 +37,6 @@ from .schema import (
     OUTCOME_CODES,
     OUTCOME_LANDING_STOPS,
     PIECE_STATES,
-    RECORD_FORMATS,
     REF_KINDS,
     ROLES,
     SERIES_STATES,
@@ -59,20 +52,17 @@ from .schema import (
     validate_piece_risk_route,
 )
 
-MIGRATED_KEY = "migrated_at"
 _UNSET = object()
+
+_STAGE_TABLES: dict[str, tuple[str, str]] = {
+    "leg": ("relay_legs", "leg_num"),
+    "piece_check": ("relay_piece_checks", "check_id"),
+    "audit": ("relay_audits", "audit_id"),
+}
 
 
 class RelayError(StoreError):
     """The base of every ``engine.relay`` failure: the series relay's domain error, said plainly."""
-
-
-class RelayNotMigrated(RelayError):
-    """The relay records are not migrated yet (``relay_meta['migrated_at']`` unset): every writer refuses with zero
-    side effects (CLI exit 75, ``code='relay_migration_pending'``), never an empty answer."""
-
-    code = "relay_migration_pending"
-    exit_code = 75
 
 
 class RelayConflict(RelayError):
@@ -93,10 +83,10 @@ class RelayInvalidRecord(RelayError, ValueError):
     code = "invalid_record"
 
 
-class RelayOwnerAlive(RelayError):
-    """A live relay owner (a held legacy ``.lock`` or a live recorded boot witness): nothing was written."""
+class RelayLegacyFormat(RelayInvalidRecord):
+    """A format-1 or format-2 series is read-only history and refused for creation, step, or resume."""
 
-    code = "relay_owner_alive"
+    code = "legacy_format"
 
 
 def _dump(value: Any) -> str:
@@ -145,7 +135,7 @@ def _strings(value: Any, what: str) -> list[str]:
 
 
 def _session_set(session_id: Any, own_sessions: Any) -> list[str]:
-    """The leg's every session, deduplicated in order: the current one first, then the legacy list."""
+    """The leg's every session, deduplicated in order: the current one first, then the prior list."""
     ordered: list[str] = []
     for candidate in ([session_id] if session_id else []) + _strings(own_sessions, "own_sessions"):
         if candidate and candidate not in ordered:
@@ -160,7 +150,7 @@ def _integer(value: Any, what: str, minimum: int = 0) -> int:
 
 
 def _done_when(value: Any) -> list:
-    """Validate both legacy string items and the live typed acceptance item grammar."""
+    """Validate both string items and the live typed acceptance item grammar."""
     if value is None:
         return []
     if not isinstance(value, (list, tuple)):
@@ -198,7 +188,7 @@ def _done_when(value: Any) -> list:
 
 
 def _decoded(row: Mapping[str, Any]) -> dict:
-    """Keep stored columns backward compatible while exposing whole-value typed JSON fields."""
+    """Keep stored columns intact while exposing whole-value typed JSON fields."""
     result = dict(row)
     for key, value in row.items():
         if key.endswith("_json"):
@@ -206,8 +196,6 @@ def _decoded(row: Mapping[str, Any]) -> dict:
     return result
 
 
-# Only private SQL construction helpers use table/column identifiers. Public methods below accept typed values,
-# never SQL, table names, a caller-supplied transaction, or arbitrary column names.
 def _insert(tx, table: str, row: Mapping[str, Any], *, keys: Sequence[str] = ()) -> None:
     columns = tuple(row)
     sql = f"INSERT INTO {table}({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})"
@@ -222,8 +210,19 @@ def _update(tx, table: str, keys: Mapping[str, Any], values: Mapping[str, Any], 
     if version:
         sets.append("version = version + 1")
     if sets:
-        tx.execute(f"UPDATE {table} SET {', '.join(sets)} WHERE "
-                   + " AND ".join(f"{key} = ?" for key in keys), (*values.values(), *keys.values()))
+        tx.execute(
+            f"UPDATE {table} SET {', '.join(sets)} WHERE "
+            + " AND ".join(f"{key} = ?" for key in keys),
+            (*values.values(), *keys.values()),
+        )
+
+
+def _require_format_3(row: Mapping[str, Any], series: str) -> None:
+    fmt = row.get("record_format")
+    if fmt != 3:
+        raise RelayLegacyFormat(
+            f"legacy_format: series {series} has record_format={fmt}; format-1/2 series are read-only history"
+        )
 
 
 _HANDLE_COLUMNS = frozenset({
@@ -235,11 +234,13 @@ _HANDLE_COLUMNS = frozenset({
 _BOOL_COLUMNS = frozenset({
     "cancel_requested", "clean", "overlap_enabled", "round_mode", "piece_check_armed", "audit_deferred_flag",
     "audit_finder_slot_done", "audit_adjudicator_slot_done", "audit_slots_filled", "audit_complete", "interim_consumed",
-    "first_input_retained", "credited", "has_series_result", "result_complete", "summary_written", "abandoned",
+    "credited", "has_series_result", "result_complete", "summary_written", "abandoned",
     "active", "transitioned", "restarted", "followup_sent", "observation_published", "slot_filled", "step_up_pending",
 })
-_COUNTS = frozenset({"agent_index", "facts_calls", "evidence_bytes", "audit_work_order_count", "spills",
-                     "reopen_count", "size_calls", "size_land_by"})
+_COUNTS = frozenset({
+    "agent_index", "facts_calls", "evidence_bytes", "audit_work_order_count", "spills",
+    "reopen_count", "size_calls", "size_land_by",
+})
 _ENUM_COLUMNS = {
     ("relay_series", "state"): SERIES_STATES,
     ("relay_series", "plan_push"): ("required", "none"),
@@ -284,27 +285,24 @@ def _fields(table: str, fields: Mapping[str, Any]) -> dict:
                 value = int(value)
             elif key in _COUNTS:
                 value = _integer(value, key)
-            elif key in ("series_num", "leg_cap", "check_num", "evaluation_num", "leg_num", "owner_pid"):
+            elif key in ("series_num", "leg_cap", "check_num", "evaluation_num", "leg_num",
+                         "attempt_num", "m1_message_id", "back_message_id"):
                 value = _integer(value, key, 1)
-            elif key in ("last_wait_code", "exit_code", "code"):
+            elif key in ("exit_code", "code"):
                 if isinstance(value, bool) or not isinstance(value, int):
                     raise RelayInvalidRecord(f"{key} must be an integer")
             elif key.endswith("_json"):
                 value = _dump(value)
-            elif (key.endswith("_at") and key != "facts_refreshed_at") or key == "unknown_since":
+            elif key.endswith("_at") and key != "facts_refreshed_at":
                 value = _epoch(value, key)
-            elif key in ("stall_minutes", "unknown_minutes"):
-                value = _epoch(value, key)
-                if value <= 0:
-                    raise RelayInvalidRecord(f"{key} must be positive")
             elif key in ("landing_stop", "stop_landing_stop"):
                 value = _enum(value, key, OUTCOME_LANDING_STOPS)
-            elif key in ("ledger_status", "git_status", "receipts_status", "stall_status",
+            elif key in ("ledger_status", "git_status", "receipts_status",
                          "initial_git_status", "acceptance_baseline_status"):
                 value = _enum(value, key, ("available", "unknown", "n/a"))
             elif key in ("branch", "base_sha", "head_sha"):
                 value = _text(value, key)
-            elif key in ("owner_start", "facts_refreshed_at") and not isinstance(value, str):
+            elif key == "facts_refreshed_at" and not isinstance(value, str):
                 if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
                     raise RelayInvalidRecord(f"{key} must be text or a finite number")
                 value = str(value)
@@ -318,45 +316,16 @@ def _fields(table: str, fields: Mapping[str, Any]) -> dict:
 #   id=engine-relay@RelayStore,
 #   slice_labels=opc-relay-series,opc-engine,
 #   kind=ast,
-#   comment=Sole typed CAS writer for 16 relay tables with authored hand-ups, atomic landing and resume re-entry with retired pieces, and O(1) 1-CTE snapshots; owner_is_alive/current_owner_witness still lazily import removed proc_witness and 16 mutators still call removed tx.event.,
+#   comment=Sole v2 typed CAS writer for the 16 relay_* tables with zero relay_meta/owner/tx.event/out-of-tx reads, enforcing record_format=3 on create/resume and providing crash-traced stage M1/BACK CAS mutators for oc.sh relay step.,
 # ]
 class RelayStore:
-    """Sole typed writer for authored hand-ups and atomic recovery, with batched relay domain readers."""
-
-    MIGRATED_KEY = MIGRATED_KEY
+    """Sole v2 typed CAS writer for the 16 relay_* tables, with batched relay domain readers."""
 
     def __init__(self, store: Store, *, clock: Callable[[], float] = time.time):
         self.store = store
         self.clock = clock
         if not getattr(store, "read_only", False):
             ensure(store)
-
-    # ------------------------------------------------------------------ the cutover gate
-
-    @staticmethod
-    def is_migrated(store: Store) -> bool:
-        try:
-            rows = store.read("SELECT value FROM relay_meta WHERE key = ?", (MIGRATED_KEY,))
-        except sqlite3.OperationalError:   # the relay schema is not admitted yet: never migrated
-            return False
-        if not rows:
-            return False
-        try:
-            value = float(rows[0][0])
-        except (TypeError, ValueError):
-            return False
-        return math.isfinite(value)
-
-    @staticmethod
-    def require_migrated(store: Store) -> str:
-        """``relay_meta['migrated_at']`` as recorded, or ``RelayNotMigrated`` with zero side effects."""
-        try:
-            rows = store.read("SELECT value FROM relay_meta WHERE key = ?", (MIGRATED_KEY,))
-        except sqlite3.OperationalError:
-            rows = []
-        if rows and str(rows[0][0] or "").strip():
-            return str(rows[0][0])
-        raise RelayNotMigrated("relay records are not migrated yet (relay_meta['migrated_at'] unset)")
 
     # ------------------------------------------------------------------ readers (static, zero writes)
 
@@ -482,7 +451,7 @@ class RelayStore:
     #   id=engine-relay@RelayStore.load_series_snapshot,
     #   slice_labels=opc-relay-series,opc-engine,
     #   kind=ast,
-    #   comment=Read all 16 typed relay tables in one consistent snapshot with one depth-bounded recursive lump walk and one batched SELECT per table; statement count never scales with rows or chain length.,
+    #   comment=Read all 16 v2 typed relay tables in one consistent snapshot with one depth-bounded recursive lump walk and one batched SELECT per table; statement count never scales with rows or chain length.,
     # ]
     @staticmethod
     def load_series_snapshot(store, series_ap, *, include_lumped=False) -> dict:
@@ -514,7 +483,6 @@ class RelayStore:
                 "ON s.series_ap = chain.lump_with_ap WHERE ? AND chain.depth < 32) "
                 "SELECT series_ap FROM chain ORDER BY depth DESC", (series, int(bool(include_lumped))))
             aps = list(dict.fromkeys(row["series_ap"] for row in ancestors))
-            # Keep the same fixed query count even for an absent series.
             placeholders = ", ".join("?" for _ in aps) or "NULL"
             result = {"series_aps": aps}
             for key, (table, order) in tables.items():
@@ -532,32 +500,6 @@ class RelayStore:
                                             if row["series_ap"] == series), None)
         return result
 
-    @staticmethod
-    def owner_is_alive(row: Mapping[str, Any] | None, *, current_boot_id: str | None = None) -> bool:
-        """Whether a series row's recorded owner is that same live process now (a migrated row with no boot id: no)."""
-        if row is None:
-            return False
-        data = dict(row) if not isinstance(row, Mapping) else row
-        pid, start, boot = data.get("owner_pid"), data.get("owner_start"), data.get("owner_boot_id")
-        if pid is None or boot is None:
-            return False
-        try:
-            pid = int(pid)
-        except (TypeError, ValueError):
-            return False
-        from proc_witness import witness_matches
-        witness = {"pid": pid, "start_ticks": start, "boot_id": boot}
-        return witness_matches(witness, current_boot_id=current_boot_id) is True
-
-    @staticmethod
-    def current_owner_witness() -> tuple[int, str, str]:
-        """This process's own witness as the three owner columns: ``(pid, start_ticks, boot_id)``."""
-        from proc_witness import proc_witness
-        witness = proc_witness(os.getpid())
-        if witness is None or witness.get("boot_id") is None:
-            raise RelayError("this process has no /proc witness (not a live Linux process): no owner can be recorded")
-        return (int(witness["pid"]), str(witness["start_ticks"]), str(witness["boot_id"]))
-
     # ------------------------------------------------------------------ the series root
 
     def create_series(self, series_ap: str, *, program_ap: str, standing_prompt_ap: str,
@@ -565,25 +507,28 @@ class RelayStore:
                       branch: str | None = None, base_sha: str | None = None, head_sha: str | None = None,
                       unit_ap: str | None = None,
                       lump_with_ap: str | None = None, record_format: int = 3, state: str = "running",
-                      owner_pid: int | None = None, owner_start: str | None = None,
-                      owner_boot_id: str | None = None, evidence_home_ap: str | None = None,
+                      evidence_home_ap: str | None = None,
                       config: Mapping[str, Any] | None = None, standing_lines: Sequence[Mapping[str, Any]] = (),
                       pieces: Sequence[Mapping[str, Any]] = (), started_at: float | None = None,
                       series_num: int = 1, clause_ap: str | None = None, first_header=None,
                       credited_head_sha: str | None = None, plan_series=None, options=None, cast=None,
                       audit_sockets=None, piece_check=None, initial_git=None, acceptance_baseline=None,
                       acceptance_recordings=(), initial_leg=None) -> dict:
-        """Commit a root, its typed configuration, plan, acceptance recordings and initial leg in one transaction."""
-        self.require_migrated(self.store)
+        """Commit a format-3 series root, its typed plan, acceptance recordings, and initial leg in one tx."""
         series = canon_ap(series_ap)
         program = canon_ap(program_ap)
         prompt_ap = canon_ap(standing_prompt_ap)
         unit = _text(unit_ap, "unit_ap").strip() if unit_ap is not None else None
         lump = canon_ap(lump_with_ap) if lump_with_ap is not None else None
         home = _handle(evidence_home_ap) if evidence_home_ap is not None else None
-        if isinstance(record_format, bool) or record_format not in RECORD_FORMATS:
-            raise RelayInvalidRecord(f"record_format is one of {', '.join(map(str, RECORD_FORMATS))}, "
-                                     f"not {record_format!r}")
+        if isinstance(record_format, bool) or not isinstance(record_format, int):
+            raise RelayInvalidRecord(f"record_format must be 3, not {record_format!r}")
+        if record_format in (1, 2):
+            raise RelayLegacyFormat(
+                f"legacy_format: record_format={record_format} is retired; only format 3 may be created"
+            )
+        if record_format != 3:
+            raise RelayInvalidRecord(f"record_format must be 3, not {record_format!r}")
         state = _enum(state, "state", SERIES_STATES)
         digest = _text(standing_prompt_sha256, "standing_prompt_sha256")
         worktree = _text(worktree_path, "worktree_path")
@@ -593,9 +538,6 @@ class RelayStore:
         branch = _text(branch, "branch", optional=True)
         base = _text(base_sha, "base_sha", optional=True)
         head = _text(head_sha, "head_sha", optional=True)
-        if owner_start is not None:
-            owner_start = str(owner_start)
-        owner_pid = None if owner_pid is None else int(owner_pid)
         start = self.clock() if started_at is None else _epoch(started_at, "started_at")
         try:
             config_json = _dump(dict(config or {}))
@@ -612,16 +554,17 @@ class RelayStore:
         recordings = [self._acceptance_row(item, start) for item in acceptance_recordings]
         leg = self._initial_leg_row(initial_leg, start) if initial_leg is not None else None
         with self.store.write("relay") as tx:
-            if self.store.read("SELECT 1 FROM relay_series WHERE series_ap = ?", (series,)):
+            if tx.execute("SELECT 1 FROM relay_series WHERE series_ap = ?", (series,)).fetchone():
                 raise RelayConflict(f"series {series} already exists")
-            if lump is not None and not self.get_series(self.store, lump):
+            if lump is not None and not tx.execute(
+                "SELECT 1 FROM relay_series WHERE series_ap = ?", (lump,)
+            ).fetchone():
                 raise RelayInvalidRecord(f"lumped prior series {lump} does not exist")
             _insert(tx, "relay_series", {
                 "series_ap": series, "program_ap": program, "unit_ap": unit, "standing_prompt_ap": prompt_ap,
                 "standing_prompt_sha256": digest, "worktree_path": worktree, "scratch_path": scratch,
                 "branch": branch, "base_sha": base, "head_sha": head, "lump_with_ap": lump,
-                "record_format": record_format, "state": state, "owner_pid": owner_pid, "owner_start": owner_start,
-                "owner_boot_id": owner_boot_id, "evidence_home_ap": home, "config_json": config_json,
+                "record_format": 3, "state": state, "evidence_home_ap": home, "config_json": config_json,
                 "started_at": start, "updated_at": start, **extra})
             for line in lines:
                 tx.execute(
@@ -634,15 +577,13 @@ class RelayStore:
                 _insert(tx, "relay_acceptance_recordings", {"series_ap": series, "seq": seq, **recording})
             if leg is not None:
                 _insert(tx, "relay_legs", {"series_ap": series, **leg})
-            tx.event("relay.series_changed", at=start, program=program, subject=series, state=state)
-            return self._series_row(series)
+            return self._tx_series_row(tx, series)
 
     def finish_series(self, series_ap: str, *, state: str = "series_done", outcome_code: int, outcome_reason: str,
                       outcome_detail: str | None = "", outcome_landing_stop: str | None = None,
                       stop_reason: str | None = None, report_ap: str | None = None, report_error: str | None = None,
                       finished_at: float | None = None, expected_version: int | None = None) -> dict:
-        """The terminal outcome: state, ``outcome_*``, report and the cleared owner, in ONE transaction."""
-        self.require_migrated(self.store)
+        """The terminal outcome: state, ``outcome_*``, and report in ONE transaction."""
         series = canon_ap(series_ap)
         state = _enum(state, "state", SERIES_STATES)
         if isinstance(outcome_code, bool) or outcome_code not in OUTCOME_CODES:
@@ -655,105 +596,304 @@ class RelayStore:
         report = _handle(report_ap) if report_ap is not None else None
         now = _epoch(finished_at, "finished_at") if finished_at is not None else self.clock()
         with self.store.write("relay") as tx:
-            row = self._series_row(series)
+            row = self._tx_series_row(tx, series)
             self._check_version(row, expected_version, f"series {series}")
             tx.execute(
                 "UPDATE relay_series SET state = ?, outcome_code = ?, outcome_reason = ?, outcome_detail = ?, "
                 "outcome_landing_stop = ?, stop_reason = ?, report_ap = ?, report_error = ?, finished_at = ?, "
-                "owner_pid = NULL, owner_start = NULL, owner_boot_id = NULL, updated_at = ?, version = version + 1 "
-                "WHERE series_ap = ?",
+                "updated_at = ?, version = version + 1 WHERE series_ap = ?",
                 (state, int(outcome_code), reason, detail, landing, stop_reason, report, report_error, now, now,
                  series))
-            tx.event("relay.series_changed", at=now, program=row["program_ap"], subject=series, state=state,
-                     outcome_code=int(outcome_code))
-            return self._series_row(series)
+            return self._tx_series_row(tx, series)
 
-    def resume_series(self, series_ap: str, *, state: str = "running", owner_pid: int | None = None,
-                      owner_start: str | None = None, owner_boot_id: str | None = None,
+    def resume_series(self, series_ap: str, *, state: str = "running",
                       head_sha: str | None = None, now: float | None = None,
                       expected_version: int | None = None, ruling_ap=_UNSET) -> dict:
-        """Clear the terminal fields, keep ``finished_at`` as the prior stop, and install the new owner."""
-        self.require_migrated(self.store)
+        """Clear terminal fields and keep ``finished_at`` as the prior stop; refuses legacy format-1/2 series."""
         series = canon_ap(series_ap)
         state = _enum(state, "state", SERIES_STATES)
-        if owner_start is not None:
-            owner_start = str(owner_start)
-        pid = None if owner_pid is None else int(owner_pid)
         head = None if head_sha is None else _text(head_sha, "head_sha")
         stamp = self.clock() if now is None else _epoch(now, "now")
         with self.store.write("relay") as tx:
-            row = self._series_row(series)
+            row = self._tx_series_row(tx, series)
+            _require_format_3(row, series)
             self._check_version(row, expected_version, f"series {series}")
             tx.execute(
                 "UPDATE relay_series SET state = ?, outcome_code = NULL, outcome_reason = NULL, "
                 "outcome_detail = NULL, outcome_landing_stop = NULL, report_ap = NULL, report_error = NULL, "
                 "step_up_unavailable_detail = NULL, step_up_unavailable_agents_json = NULL, cancel_requested = 0, "
-                "stop_reason = NULL, owner_pid = ?, owner_start = ?, owner_boot_id = ?, "
-                "head_sha = COALESCE(?, head_sha), updated_at = ?, version = version + 1 WHERE series_ap = ?",
-                (state, pid, owner_start, owner_boot_id, head, stamp, series))
+                "stop_reason = NULL, head_sha = COALESCE(?, head_sha), updated_at = ?, version = version + 1 "
+                "WHERE series_ap = ?",
+                (state, head, stamp, series))
             if ruling_ap is not _UNSET:
                 _update(tx, "relay_series", {"series_ap": series},
                         {"ruling_ap": canon_ap(ruling_ap) if ruling_ap is not None else None})
-            tx.event("relay.series_changed", at=stamp, program=row["program_ap"], subject=series, state=state,
-                     resumed=True)
-            return self._series_row(series)
+            return self._tx_series_row(tx, series)
 
     def set_interim_return(self, series_ap: str, *, reason: str = "audit_running", report_ap: str | None = None,
                            consumed: bool = False, now: float | None = None,
                            expected_version: int | None = None) -> dict:
-        """The interim return a ``wait`` reads: its reason, its report and whether it was consumed."""
-        self.require_migrated(self.store)
+        """The interim return: its reason, its report, and whether it was consumed."""
         series = canon_ap(series_ap)
         why = _text(reason, "reason")
         report = _handle(report_ap) if report_ap is not None else None
         stamp = self.clock() if now is None else _epoch(now, "now")
         with self.store.write("relay") as tx:
-            row = self._series_row(series)
+            row = self._tx_series_row(tx, series)
             self._check_version(row, expected_version, f"series {series}")
             tx.execute(
                 "UPDATE relay_series SET interim_outcome_reason = ?, interim_report_ap = ?, interim_consumed = ?, "
                 "updated_at = ?, version = version + 1 WHERE series_ap = ?",
                 (why, report, _flag(consumed), stamp, series))
-            tx.event("relay.series_changed", at=stamp, program=row["program_ap"], subject=series,
-                     interim_reason=why)
-            return self._series_row(series)
+            return self._tx_series_row(tx, series)
 
     def consume_interim_return(self, series_ap: str, *, now: float | None = None,
                                expected_version: int | None = None) -> dict:
-        """Flip ``interim_consumed`` to 1 (atomically with the series' own CAS)."""
-        self.require_migrated(self.store)
+        """Flip ``interim_consumed`` to 1 atomically under series CAS."""
         series = canon_ap(series_ap)
         stamp = self.clock() if now is None else _epoch(now, "now")
         with self.store.write("relay") as tx:
-            row = self._series_row(series)
+            row = self._tx_series_row(tx, series)
             self._check_version(row, expected_version, f"series {series}")
             tx.execute(
                 "UPDATE relay_series SET interim_consumed = 1, updated_at = ?, version = version + 1 "
                 "WHERE series_ap = ?", (stamp, series))
-            tx.event("relay.series_changed", at=stamp, program=row["program_ap"], subject=series,
-                     interim_consumed=True)
-            return self._series_row(series)
+            return self._tx_series_row(tx, series)
 
-    # ------------------------------------------------------------------ typed series ownership and recovery
+    # ------------------------------------------------------------------ crash-traced stage CAS mutators (U8-P6)
 
-    def claim_owner(self, series_ap, *, owner_pid, owner_start, owner_boot_id, expected_version=None) -> dict:
-        self.require_migrated(self.store)
+    # @beacon[
+    #   id=engine-relay@RelayStore.attach_stage_session,
+    #   slice_labels=opc-relay-series,opc-engine,
+    #   kind=ast,
+    #   comment=Compare-and-set attach of M1's stored target session and M1 message id onto a leg, piece check, or audit stage row (WHERE session_id IS NULL OR session_id = M1.to) inside one write tx.,
+    # ]
+    def attach_stage_session(
+        self,
+        series_ap: str,
+        *,
+        stage_kind: str,
+        stage_key: int | str,
+        attempt_num: int,
+        session_id: str,
+        m1_message_id: int,
+        agent: str | None = None,
+        now: float | None = None,
+    ) -> tuple[dict, bool]:
+        """CAS-attach M1's stored target session onto a stage row; returns ``(row, attached)``."""
+        if stage_kind not in _STAGE_TABLES:
+            raise RelayInvalidRecord(f"stage_kind must be one of {', '.join(_STAGE_TABLES)}, not {stage_kind!r}")
         series = canon_ap(series_ap)
-        values = _fields("relay_series", {"owner_pid": owner_pid, "owner_start": str(owner_start),
-                                          "owner_boot_id": _text(owner_boot_id, "owner_boot_id")})
-        with self.store.write("relay") as tx:
-            row = self._series_row(series)
-            self._check_version(row, expected_version, "series")
-            same = all(str(row[key]) == str(values[key]) for key in values)
-            if not same and self.owner_is_alive(row):
-                raise RelayOwnerAlive(f"series {series} is owned by another live process")
-            stamp = self.clock()
-            self._change(tx, "relay_series", series, {}, {**values, "updated_at": stamp}, stamp)
-            return self._series_row(series)
+        attempt = _integer(attempt_num, "attempt_num", 1)
+        sid = _text(session_id, "session_id")
+        mid = _integer(m1_message_id, "m1_message_id", 1)
+        agent_val = _text(agent, "agent", optional=True)
+        stamp = self.clock() if now is None else _epoch(now, "now")
+        table, key_col = _STAGE_TABLES[stage_kind]
+        key_val = _integer(stage_key, "leg_num", 1) if stage_kind == "leg" else _text(stage_key, key_col)
 
-    def release_owner(self, series_ap, *, expected_version=None) -> dict:
-        return self._mutate("relay_series", series_ap, {
-            "owner_pid": None, "owner_start": None, "owner_boot_id": None}, expected_version=expected_version)
+        with self.store.write("relay") as tx:
+            root = self._tx_series_row(tx, series)
+            _require_format_3(root, series)
+            current = self._tx_domain_row(tx, table, series, {key_col: key_val})
+            if stage_kind == "leg":
+                sessions = _session_set(sid, json.loads(current["own_sessions_json"]))
+                cur = tx.execute(
+                    "UPDATE relay_legs "
+                    "SET session_id = ?, m1_message_id = ?, "
+                    "status = CASE WHEN status IN ('prepared', 'starting') THEN 'running' ELSE status END, "
+                    "agent = CASE WHEN ? IS NOT NULL THEN ? ELSE agent END, "
+                    "own_sessions_json = ?, version = version + 1 "
+                    "WHERE series_ap = ? AND leg_num = ? AND attempt_num = ? "
+                    "AND (session_id IS NULL OR session_id = ?)",
+                    (sid, mid, agent_val, agent_val, _dump(sessions), series, key_val, attempt, sid),
+                )
+            elif stage_kind == "piece_check":
+                cur = tx.execute(
+                    "UPDATE relay_piece_checks "
+                    "SET session_id = ?, m1_message_id = ?, "
+                    "phase = CASE WHEN phase IN ('open', 'prepared', 'captured') THEN 'running' ELSE phase END, "
+                    "agent = CASE WHEN ? IS NOT NULL THEN ? ELSE agent END, "
+                    "version = version + 1 "
+                    "WHERE series_ap = ? AND check_id = ? AND attempt_num = ? "
+                    "AND (session_id IS NULL OR session_id = ?)",
+                    (sid, mid, agent_val, agent_val, series, key_val, attempt, sid),
+                )
+            else:
+                cur = tx.execute(
+                    "UPDATE relay_audits "
+                    "SET session_id = ?, m1_message_id = ?, "
+                    "slot_phase = CASE WHEN slot_phase IN ('prepared', 'starting') THEN 'running' ELSE slot_phase END, "
+                    "agent = CASE WHEN ? IS NOT NULL THEN ? ELSE agent END, "
+                    "version = version + 1 "
+                    "WHERE series_ap = ? AND audit_id = ? AND attempt_num = ? "
+                    "AND (session_id IS NULL OR session_id = ?)",
+                    (sid, mid, agent_val, agent_val, series, key_val, attempt, sid),
+                )
+            attached = cur.rowcount == 1
+            if attached:
+                tx.execute("UPDATE relay_series SET updated_at = ? WHERE series_ap = ?", (stamp, series))
+            return self._tx_domain_row(tx, table, series, {key_col: key_val}), attached
+
+    # @beacon[
+    #   id=engine-relay@RelayStore.record_stage_back,
+    #   slice_labels=opc-relay-series,opc-engine,
+    #   kind=ast,
+    #   comment=Compare-and-set recording of the single BACK steer message id onto a stage row (WHERE back_message_id IS NULL) inside one write tx.,
+    # ]
+    def record_stage_back(
+        self,
+        series_ap: str,
+        *,
+        stage_kind: str,
+        stage_key: int | str,
+        attempt_num: int,
+        back_message_id: int,
+        reason: str | None = None,
+        now: float | None = None,
+    ) -> tuple[dict, bool]:
+        """CAS-record ``back_message_id`` on a stage row where ``back_message_id IS NULL``."""
+        if stage_kind not in _STAGE_TABLES:
+            raise RelayInvalidRecord(f"stage_kind must be one of {', '.join(_STAGE_TABLES)}, not {stage_kind!r}")
+        series = canon_ap(series_ap)
+        attempt = _integer(attempt_num, "attempt_num", 1)
+        bmid = _integer(back_message_id, "back_message_id", 1)
+        reason_val = None if reason is None else str(reason)
+        stamp = self.clock() if now is None else _epoch(now, "now")
+        table, key_col = _STAGE_TABLES[stage_kind]
+        key_val = _integer(stage_key, "leg_num", 1) if stage_kind == "leg" else _text(stage_key, key_col)
+
+        with self.store.write("relay") as tx:
+            root = self._tx_series_row(tx, series)
+            _require_format_3(root, series)
+            self._tx_domain_row(tx, table, series, {key_col: key_val})
+            if stage_kind == "leg":
+                cur = tx.execute(
+                    "UPDATE relay_legs "
+                    "SET back_message_id = ?, status = 'back', back_phase = 'waiting', "
+                    "back_reason = COALESCE(?, back_reason), version = version + 1 "
+                    "WHERE series_ap = ? AND leg_num = ? AND attempt_num = ? AND back_message_id IS NULL",
+                    (bmid, reason_val, series, key_val, attempt),
+                )
+            elif stage_kind == "piece_check":
+                cur = tx.execute(
+                    "UPDATE relay_piece_checks "
+                    "SET back_message_id = ?, phase = 'followup', followup_sent = 1, version = version + 1 "
+                    "WHERE series_ap = ? AND check_id = ? AND attempt_num = ? AND back_message_id IS NULL",
+                    (bmid, series, key_val, attempt),
+                )
+            else:
+                cur = tx.execute(
+                    "UPDATE relay_audits "
+                    "SET back_message_id = ?, detail = COALESCE(?, detail), version = version + 1 "
+                    "WHERE series_ap = ? AND audit_id = ? AND attempt_num = ? AND back_message_id IS NULL",
+                    (bmid, reason_val, series, key_val, attempt),
+                )
+            recorded = cur.rowcount == 1
+            if recorded:
+                tx.execute("UPDATE relay_series SET updated_at = ? WHERE series_ap = ?", (stamp, series))
+            return self._tx_domain_row(tx, table, series, {key_col: key_val}), recorded
+
+    def mark_stage_failed(
+        self,
+        series_ap: str,
+        *,
+        stage_kind: str,
+        stage_key: int | str,
+        attempt_num: int,
+        detail: str,
+        now: float | None = None,
+    ) -> dict:
+        """Mark an active stage failed under attempt CAS and return control to the Conductor."""
+        if stage_kind not in _STAGE_TABLES:
+            raise RelayInvalidRecord(f"stage_kind must be one of {', '.join(_STAGE_TABLES)}, not {stage_kind!r}")
+        series = canon_ap(series_ap)
+        attempt = _integer(attempt_num, "attempt_num", 1)
+        reason_text = _text(detail, "detail")
+        stamp = self.clock() if now is None else _epoch(now, "now")
+        table, key_col = _STAGE_TABLES[stage_kind]
+        key_val = _integer(stage_key, "leg_num", 1) if stage_kind == "leg" else _text(stage_key, key_col)
+
+        with self.store.write("relay") as tx:
+            root = self._tx_series_row(tx, series)
+            _require_format_3(root, series)
+            current = self._tx_domain_row(tx, table, series, {key_col: key_val})
+            if int(current["attempt_num"]) != attempt:
+                raise RelayConflict(
+                    f"{stage_kind} {key_val} attempt changed ({current['attempt_num']} != {attempt})"
+                )
+            if stage_kind == "leg":
+                tx.execute(
+                    "UPDATE relay_legs SET status = 'failed', start_error = ?, ended_at = ?, version = version + 1 "
+                    "WHERE series_ap = ? AND leg_num = ?",
+                    (reason_text, stamp, series, key_val),
+                )
+            elif stage_kind == "piece_check":
+                tx.execute(
+                    "UPDATE relay_piece_checks SET phase = 'failed', problem = ?, version = version + 1 "
+                    "WHERE series_ap = ? AND check_id = ?",
+                    (reason_text, series, key_val),
+                )
+            else:
+                tx.execute(
+                    "UPDATE relay_audits SET slot_phase = 'done', "
+                    "finder_state = CASE WHEN role = 'finder' AND finder_state IS NULL THEN 'failed' ELSE finder_state END, "
+                    "detail = ?, finished_at = ?, version = version + 1 "
+                    "WHERE series_ap = ? AND audit_id = ?",
+                    (reason_text, stamp, series, key_val),
+                )
+            tx.execute("UPDATE relay_series SET updated_at = ? WHERE series_ap = ?", (stamp, series))
+            return self._tx_domain_row(tx, table, series, {key_col: key_val})
+
+    def bump_stage_attempt(
+        self,
+        series_ap: str,
+        *,
+        stage_kind: str,
+        stage_key: int | str,
+        expected_attempt_num: int,
+        now: float | None = None,
+    ) -> dict:
+        """Advance a stage to ``attempt_num + 1``, clearing ``session_id``/``m1_message_id``/``back_message_id``."""
+        if stage_kind not in _STAGE_TABLES:
+            raise RelayInvalidRecord(f"stage_kind must be one of {', '.join(_STAGE_TABLES)}, not {stage_kind!r}")
+        series = canon_ap(series_ap)
+        attempt = _integer(expected_attempt_num, "expected_attempt_num", 1)
+        stamp = self.clock() if now is None else _epoch(now, "now")
+        table, key_col = _STAGE_TABLES[stage_kind]
+        key_val = _integer(stage_key, "leg_num", 1) if stage_kind == "leg" else _text(stage_key, key_col)
+
+        with self.store.write("relay") as tx:
+            root = self._tx_series_row(tx, series)
+            _require_format_3(root, series)
+            self._tx_domain_row(tx, table, series, {key_col: key_val})
+            if stage_kind == "leg":
+                cur = tx.execute(
+                    "UPDATE relay_legs SET attempt_num = attempt_num + 1, session_id = NULL, m1_message_id = NULL, "
+                    "back_message_id = NULL, status = 'prepared', version = version + 1 "
+                    "WHERE series_ap = ? AND leg_num = ? AND attempt_num = ?",
+                    (series, key_val, attempt),
+                )
+            elif stage_kind == "piece_check":
+                cur = tx.execute(
+                    "UPDATE relay_piece_checks SET attempt_num = attempt_num + 1, session_id = NULL, "
+                    "m1_message_id = NULL, back_message_id = NULL, phase = 'captured', version = version + 1 "
+                    "WHERE series_ap = ? AND check_id = ? AND attempt_num = ?",
+                    (series, key_val, attempt),
+                )
+            else:
+                cur = tx.execute(
+                    "UPDATE relay_audits SET attempt_num = attempt_num + 1, session_id = NULL, "
+                    "m1_message_id = NULL, back_message_id = NULL, slot_phase = 'prepared', version = version + 1 "
+                    "WHERE series_ap = ? AND audit_id = ? AND attempt_num = ?",
+                    (series, key_val, attempt),
+                )
+            if cur.rowcount != 1:
+                raise RelayConflict(f"{stage_kind} {key_val} attempt changed under expected attempt {attempt}")
+            tx.execute("UPDATE relay_series SET updated_at = ? WHERE series_ap = ?", (stamp, series))
+            return self._tx_domain_row(tx, table, series, {key_col: key_val})
+
+    # ------------------------------------------------------------------ typed series updates
 
     def request_cancel(self, series_ap, *, now=None, expected_version=None) -> dict:
         return self._mutate("relay_series", series_ap, {"cancel_requested": True},
@@ -764,7 +904,6 @@ class RelayStore:
         cast = {name: value for name, value in (
             ("step_down", step_down), ("step_up", step_up), ("piece_check", piece_check), ("implementer", implementer),
             ("finder", finder), ("adjudicator", adjudicator)) if value is not _UNSET}
-        # _cast_fields has already encoded its whole-value JSON columns.
         return self._series_prepared(series_ap, self._cast_fields(cast), now=now, expected_version=expected_version)
 
     def update_series(self, series_ap, *, state=_UNSET, stop_reason=_UNSET, head_sha=_UNSET,
@@ -813,7 +952,6 @@ class RelayStore:
                           ruling_ap=None, after_leg_num=None, after_evaluation_num=None,
                           baseline_status="available", baseline_detail="", recorded_at=None,
                           expected_version=None) -> dict:
-        self.require_migrated(self.store)
         series = canon_ap(series_ap)
         stamp = self.clock() if recorded_at is None else _epoch(recorded_at, "recorded_at")
         recording = self._acceptance_row({
@@ -823,15 +961,14 @@ class RelayStore:
                                             "acceptance_baseline_detail": baseline_detail,
                                             "acceptance_baseline_json": json.loads(recording["after_json"])})
         with self.store.write("relay") as tx:
-            self._check_version(self._series_row(series), expected_version, "series")
+            self._check_version(self._tx_series_row(tx, series), expected_version, "series")
             seq = self._append_recording(tx, series, recording)
             self._change(tx, "relay_series", series, {}, {**baseline, "updated_at": stamp}, stamp)
-            return self._domain_row("relay_acceptance_recordings", series, {"seq": seq})
+            return self._tx_domain_row(tx, "relay_acceptance_recordings", series, {"seq": seq})
 
     def append_series_order(self, series_ap, *, order_kind, piece_id=None, leg_num=None, ruling_ap=None,
                             check_ap=None, code=None, reason=None, status=None, flag_id=None,
                             landing_stop=None, data=None, step_up=None, detail="", recorded_at=None) -> dict:
-        self.require_migrated(self.store)
         series = canon_ap(series_ap)
         stamp = self.clock() if recorded_at is None else _epoch(recorded_at, "recorded_at")
         order = self._order_row({
@@ -839,21 +976,25 @@ class RelayStore:
             "check_ap": check_ap, "code": code, "reason": reason, "status": status, "flag_id": flag_id,
             "landing_stop": landing_stop, "data": data, "step_up": step_up, "detail": detail}, stamp)
         with self.store.write("relay") as tx:
-            self._series_row(series)
+            self._tx_series_row(tx, series)
             seq = self._append_order(tx, series, order)
             self._change(tx, "relay_series", series, {}, {"updated_at": stamp}, stamp)
-            return self._domain_row("relay_series_orders", series, {"seq": seq})
+            return self._tx_domain_row(tx, "relay_series_orders", series, {"seq": seq})
 
     def replace_leg_flags(self, series_ap, leg_num, flags, *, now=None) -> list[dict]:
-        self.require_migrated(self.store)
         series = canon_ap(series_ap)
         stamp = self.clock() if now is None else _epoch(now, "now")
         orders = [self._order_row({**flag, "order_kind": "flag", "leg_num": leg_num}, stamp) for flag in flags]
         with self.store.write("relay") as tx:
-            self._leg_row(series, leg_num)
+            self._tx_leg_row(tx, series, leg_num)
             self._replace_flags(tx, series, leg_num, orders)
             self._change(tx, "relay_series", series, {}, {"updated_at": stamp}, stamp)
-            return self.list_series_orders(self.store, series, order_kind="flag", leg_num=leg_num)
+            rows = tx.execute(
+                "SELECT * FROM relay_series_orders WHERE series_ap = ? AND order_kind = 'flag' AND leg_num = ? "
+                "ORDER BY seq",
+                (series, leg_num),
+            ).fetchall()
+            return [_decoded(dict(row)) for row in rows]
 
     # ------------------------------------------------------------------ pieces
 
@@ -861,23 +1002,19 @@ class RelayStore:
                      step_up_pending: bool | None = None, step_up_reason: str | None = None,
                      reopen_count: int | None = None, now: float | None = None,
                      expected_version: int | None = None) -> dict:
-        """One piece's state, its spill count and its step-up flag, compare-and-set on the piece's version."""
-        self.require_migrated(self.store)
+        """One piece's state, its spill count, and its step-up flag, compare-and-set on the piece's version."""
         series = canon_ap(series_ap)
         piece = _text(piece_id, "piece_id")
         new_state = None if state is None else _enum(state, "state", PIECE_STATES)
         if spills is not None and (isinstance(spills, bool) or not isinstance(spills, int) or spills < 0):
             raise RelayInvalidRecord(f"spills is a whole number >= 0, not {spills!r}")
         if reopen_count is not None and (isinstance(reopen_count, bool) or not isinstance(reopen_count, int)
-                                        or reopen_count < 0):
+                                         or reopen_count < 0):
             raise RelayInvalidRecord(f"reopen_count is a whole number >= 0, not {reopen_count!r}")
         stamp = self.clock() if now is None else _epoch(now, "now")
         with self.store.write("relay") as tx:
-            row = self._series_row(series)
-            rows = self.store.read("SELECT * FROM relay_pieces WHERE series_ap = ? AND piece_id = ?", (series, piece))
-            if not rows:
-                raise RelayNotFound(f"piece {piece} of series {series} does not exist")
-            current = dict(rows[0])
+            self._tx_series_row(tx, series)
+            current = self._tx_domain_row(tx, "relay_pieces", series, {"piece_id": piece})
             self._check_version(current, expected_version, f"piece {piece} of series {series}")
             tx.execute(
                 "UPDATE relay_pieces SET state = COALESCE(?, state), spills = COALESCE(?, spills), "
@@ -887,10 +1024,7 @@ class RelayStore:
                 (new_state, spills, None if step_up_pending is None else _flag(step_up_pending), step_up_reason,
                  reopen_count, series, piece))
             tx.execute("UPDATE relay_series SET updated_at = ? WHERE series_ap = ?", (stamp, series))
-            tx.event("relay.series_changed", at=stamp, program=row["program_ap"], subject=series, piece_id=piece,
-                     state=new_state)
-            return dict(self.store.read("SELECT * FROM relay_pieces WHERE series_ap = ? AND piece_id = ?",
-                                        (series, piece))[0])
+            return self._tx_domain_row(tx, "relay_pieces", series, {"piece_id": piece})
 
     # ------------------------------------------------------------------ legs and hand-ups
 
@@ -898,9 +1032,9 @@ class RelayStore:
                  session_id: str | None = None, own_sessions: Sequence[str] = (), agent: str = "",
                  assigned_pieces: Sequence[str] = (), status: str = "running", base_sha: str = "",
                  head_sha: str | None = None, started_at: float | None = None,
-                 header=None, agent_list: Sequence[str] = ()) -> dict:
-        """One leg, with every session it opened or adopted recorded in its own value-set column."""
-        self.require_migrated(self.store)
+                 header=None, agent_list: Sequence[str] = (), attempt_num: int = 1,
+                 m1_message_id: int | None = None, back_message_id: int | None = None) -> dict:
+        """One leg, with every session it opened recorded in its own value-set column."""
         series = canon_ap(series_ap)
         if isinstance(leg_num, bool) or not isinstance(leg_num, int) or leg_num < 1:
             raise RelayInvalidRecord(f"leg_num is a whole number >= 1, not {leg_num!r}")
@@ -916,30 +1050,32 @@ class RelayStore:
         base = base_sha if base_sha == "" else _text(base_sha, "base_sha")
         head = None if head_sha is None else _text(head_sha, "head_sha")
         start = self.clock() if started_at is None else _epoch(started_at, "started_at")
+        attempt = _integer(attempt_num, "attempt_num", 1)
+        m1_id = None if m1_message_id is None else _integer(m1_message_id, "m1_message_id", 1)
+        back_id = None if back_message_id is None else _integer(back_message_id, "back_message_id", 1)
         with self.store.write("relay") as tx:
-            row = self._series_row(series)
-            if self.store.read("SELECT 1 FROM relay_legs WHERE series_ap = ? AND leg_num = ?", (series, leg_num)):
+            self._tx_series_row(tx, series)
+            if tx.execute(
+                "SELECT 1 FROM relay_legs WHERE series_ap = ? AND leg_num = ?", (series, leg_num)
+            ).fetchone():
                 raise RelayConflict(f"leg {leg_num} of series {series} already exists")
             tx.execute(
                 "INSERT INTO relay_legs(series_ap, leg_num, phase, role, socket_ap, session_id, own_sessions_json, "
-                "agent, assigned_pieces_json, status, base_sha, head_sha, started_at, header_json, agent_list_json) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "agent, assigned_pieces_json, status, base_sha, head_sha, started_at, header_json, agent_list_json, "
+                "attempt_num, m1_message_id, back_message_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (series, leg_num, phase, normalized_role, socket, session_id, _dump(sessions), who,
                  _dump(pieces), status, base, head, start, _dump(header) if header is not None else None,
-                 _dump(_strings(agent_list, "agent_list"))))
+                 _dump(_strings(agent_list, "agent_list")), attempt, m1_id, back_id))
             tx.execute("UPDATE relay_series SET updated_at = ? WHERE series_ap = ?", (start, series))
-            tx.event("relay.leg_changed", at=start, program=row["program_ap"], subject=series, leg_num=leg_num,
-                     status=status)
-            return self._leg_row(series, leg_num)
+            return self._tx_leg_row(tx, series, leg_num)
 
     def update_leg(self, series_ap: str, leg_num: int, *, status: str | None = None, session_id: str | None = None,
                    own_sessions: Sequence[str] | None = None, head_sha: str | None = None,
                    ended_at: float | None = None, expected_version: int | None = None,
                    phase=_UNSET, role=_UNSET, agent=_UNSET, assigned_pieces=_UNSET, header=_UNSET,
-                   agent_list=_UNSET, agent_index=_UNSET, start_error=_UNSET, unknown_since=_UNSET,
-                   last_wait_code=_UNSET, last_wait_text=_UNSET, stall_status=_UNSET, stall_detail=_UNSET,
-                   stall_value=_UNSET, first_input_session=_UNSET, first_input_answer=_UNSET,
-                   first_input_witness=_UNSET, first_input_retained=_UNSET, first_input_at=_UNSET,
+                   agent_list=_UNSET, agent_index=_UNSET, start_error=_UNSET,
+                   attempt_num=_UNSET, m1_message_id=_UNSET, back_message_id=_UNSET,
                    back_check=_UNSET, back_reason=_UNSET, back_message=_UNSET, back_phase=_UNSET, back_scope=_UNSET,
                    back_counts=_UNSET, credited=_UNSET, landing_override=_UNSET, landing_stop=_UNSET,
                    has_series_result=_UNSET, series_result=_UNSET, destructive_ruling=_UNSET,
@@ -947,9 +1083,9 @@ class RelayStore:
                    switches=_UNSET, git_diff_stat=_UNSET, git_files=_UNSET, git_acceptance=_UNSET,
                    facts_refreshed_at=_UNSET, facts_sessions=_UNSET, facts_calls=_UNSET, facts_tokens=_UNSET,
                    facts_tests=_UNSET, facts_last_errors=_UNSET, started_at=_UNSET, now=None) -> dict:
-        """CAS runtime and recovery fields; legacy None arguments stay no-ops and new fields support explicit NULL."""
+        """CAS runtime and recovery fields; None on core 4 args stays no-op and _UNSET fields support explicit NULL."""
         values = self._arguments(locals(), json_fields=(
-            "assigned_pieces", "header", "agent_list", "stall_value", "first_input_witness", "back_scope",
+            "assigned_pieces", "header", "agent_list", "back_scope",
             "back_counts", "resumed_after", "checks", "observation_flags", "switches", "git_files", "git_acceptance",
             "facts_sessions", "facts_tokens", "facts_tests", "facts_last_errors"),
             exclude=("own_sessions", "destructive_ruling"))
@@ -958,11 +1094,10 @@ class RelayStore:
                 values.pop(key, None)
         values.update(self._destructive_fields(destructive_ruling))
         values = _fields("relay_legs", values)
-        self.require_migrated(self.store)
         series = canon_ap(series_ap)
         stamp = self.clock() if now is None else _epoch(now, "now")
         with self.store.write("relay") as tx:
-            row = self._leg_row(series, leg_num)
+            row = self._tx_leg_row(tx, series, leg_num)
             self._check_version(row, expected_version, "leg")
             sessions = json.loads(row["own_sessions_json"])
             sessions = _session_set(None, sessions + (
@@ -971,13 +1106,13 @@ class RelayStore:
                 sessions = _session_set(_text(session_id, "session_id"), sessions)
             values["own_sessions_json"] = _dump(sessions)
             self._change(tx, "relay_legs", series, {"leg_num": leg_num}, values, stamp)
-            return self._leg_row(series, leg_num)
+            return self._tx_leg_row(tx, series, leg_num)
 
     # @beacon[
     #   id=engine-relay@RelayStore.record_handup,
     #   slice_labels=opc-relay-series,opc-engine,
     #   kind=ast,
-    #   comment=Commits each authored landing with its stronger-seat request, doubts, flag detail and references in one transaction; only credited submissions advance the credited head.,
+    #   comment=Commits each authored landing into relay_leg_handups and relay_leg_refs inside one write tx with zero out-of-tx reads; only credited submissions advance the credited head.,
     # ]
     def record_handup(self, series_ap: str, leg_num: int, *, attempt: int | None = None, landing: str,
                       confidence: str, flag: str = "none", head_sha: str | None = None, base_sha: str | None = None,
@@ -987,7 +1122,6 @@ class RelayStore:
                       evidence_sha256: str | None = None, refs: Sequence[Mapping[str, Any]] = (),
                       recorded_at: float | None = None) -> dict:
         """Atomically retain the full authored hand-up and refs; only credited hand-ups advance credit."""
-        self.require_migrated(self.store)
         series = canon_ap(series_ap)
         landing = _enum(landing, "landing", LANDINGS)
         confidence = normalize_confidence(confidence)
@@ -1005,12 +1139,12 @@ class RelayStore:
         refs_rows = [self._ref_row(index, ref) for index, ref in enumerate(refs, 1)]
         stamp = self.clock() if recorded_at is None else _epoch(recorded_at, "recorded_at")
         with self.store.write("relay") as tx:
-            program = self._series_row(series)["program_ap"]
-            row = self._leg_row(series, leg_num)
+            self._tx_series_row(tx, series)
+            self._tx_leg_row(tx, series, leg_num)
             if attempt is None:
-                attempt = int(self.store.read(
+                attempt = int(tx.execute(
                     "SELECT COALESCE(MAX(attempt), 0) + 1 FROM relay_leg_handups WHERE series_ap = ? AND leg_num = ?",
-                    (series, leg_num))[0][0])
+                    (series, leg_num)).fetchone()[0])
             tx.execute(
                 "INSERT INTO relay_leg_handups(series_ap, leg_num, attempt, landing, confidence, flag, head_sha, "
                 "base_sha, leg_status, pieces_done_json, piece_open, next_step, step_up, doubts, flag_detail, "
@@ -1030,16 +1164,11 @@ class RelayStore:
             tx.execute("UPDATE relay_legs SET head_sha = COALESCE(?, head_sha), version = version + 1 "
                        "WHERE series_ap = ? AND leg_num = ?",
                        (head, series, leg_num))
-            tx.event("relay.leg_changed", at=stamp, program=program, subject=series,
-                     leg_num=leg_num, landing=landing, leg_status=status)
-            return dict(self.store.read(
-                "SELECT * FROM relay_leg_handups WHERE series_ap = ? AND leg_num = ? AND attempt = ?",
-                (series, leg_num, attempt))[0])
+            return self._tx_domain_row(tx, "relay_leg_handups", series, {"leg_num": leg_num, "attempt": attempt})
 
     def record_leg_attempt(self, series_ap, leg_num, *, attempt_num=None, agent, session_id=None, status,
                            exit_code=None, detail=None, started_at=None, ended_at=None) -> dict:
-        """Record a live start attempt and merge its session atomically; imported attempts are importer-only."""
-        self.require_migrated(self.store)
+        """Record a live start attempt and merge its session atomically."""
         series = canon_ap(series_ap)
         fields = {
             "agent": _text(agent, "agent"), "session_id": _text(session_id, "session_id", optional=True),
@@ -1052,16 +1181,17 @@ class RelayStore:
         if attempt_num is not None:
             _integer(attempt_num, "attempt_num", 1)
         with self.store.write("relay") as tx:
-            leg = self._leg_row(series, leg_num)
+            leg = self._tx_leg_row(tx, series, leg_num)
             if attempt_num is None:
-                attempt_num = self._next_seq("relay_leg_attempts", series, "attempt_num", {"leg_num": leg_num})
+                attempt_num = self._tx_next_seq(tx, "relay_leg_attempts", series, "attempt_num", {"leg_num": leg_num})
             _insert(tx, "relay_leg_attempts", {"series_ap": series, "leg_num": leg_num,
-                                              "attempt_num": attempt_num, **fields},
+                                               "attempt_num": attempt_num, **fields},
                     keys=("series_ap", "leg_num", "attempt_num"))
             sessions = _session_set(session_id, json.loads(leg["own_sessions_json"]))
             self._change(tx, "relay_legs", series, {"leg_num": leg_num}, {"own_sessions_json": _dump(sessions)},
                          self.clock())
-            return self._domain_row("relay_leg_attempts", series, {"leg_num": leg_num, "attempt_num": attempt_num})
+            return self._tx_domain_row(tx, "relay_leg_attempts", series,
+                                       {"leg_num": leg_num, "attempt_num": attempt_num})
 
     def upsert_evaluation(self, series_ap, leg_num, evaluation_num, *, status=_UNSET, running_command=_UNSET,
                           checks=_UNSET, ledger_status=_UNSET, ledger_detail=_UNSET, ledger_path=_UNSET,
@@ -1079,20 +1209,22 @@ class RelayStore:
             "checks", "git_summary", "git_integrity", "facts_sessions", "facts_tokens", "facts_tests",
             "facts_last_errors", "facts_claims", "facts_done_when_items", "result_causes", "result_flags",
             "addendum", "evidence_json_path")))
-        self.require_migrated(self.store)
         series = canon_ap(series_ap)
         _integer(evaluation_num, "evaluation_num", 1)
         stamp = self.clock() if now is None else _epoch(now, "now")
         with self.store.write("relay") as tx:
-            self._leg_row(series, leg_num)
-            exists = self.store.read("SELECT created_at FROM relay_evaluations WHERE series_ap = ? AND leg_num = ? "
-                                     "AND evaluation_num = ?", (series, leg_num, evaluation_num))
+            self._tx_leg_row(tx, series, leg_num)
+            exists = tx.execute(
+                "SELECT created_at FROM relay_evaluations WHERE series_ap = ? AND leg_num = ? AND evaluation_num = ?",
+                (series, leg_num, evaluation_num),
+            ).fetchone()
             _insert(tx, "relay_evaluations", {
                 "series_ap": series, "leg_num": leg_num, "evaluation_num": evaluation_num,
-                "created_at": exists[0]["created_at"] if exists else stamp, "updated_at": stamp, **values},
+                "created_at": exists["created_at"] if exists else stamp, "updated_at": stamp, **values},
                 keys=("series_ap", "leg_num", "evaluation_num"))
             self._change(tx, "relay_legs", series, {"leg_num": leg_num}, {}, stamp, version=False)
-            return self._domain_row("relay_evaluations", series, {"leg_num": leg_num, "evaluation_num": evaluation_num})
+            return self._tx_domain_row(tx, "relay_evaluations", series,
+                                       {"leg_num": leg_num, "evaluation_num": evaluation_num})
 
     # ------------------------------------------------------------------ delegated piece checks
 
@@ -1105,12 +1237,14 @@ class RelayStore:
             "reasons_json": reasons or {}, "current_check_id": current_check_id, "resolved_json": list(resolved),
             "cause_detail": cause_detail, "stop_reason": stop_reason, "stop_detail": stop_detail,
             "stop_landing_stop": stop_landing_stop, "stop_note": stop_note, "transitioned": transitioned, "note": note})
-        self.require_migrated(self.store)
         series = canon_ap(series_ap)
         stamp = self.clock() if now is None else _epoch(now, "now")
         with self.store.write("relay") as tx:
-            self._series_row(series)
-            current = self.get_piece_check_phase(self.store, series)
+            self._tx_series_row(tx, series)
+            existing = tx.execute(
+                "SELECT * FROM relay_piece_check_phases WHERE series_ap = ?", (series,)
+            ).fetchone()
+            current = _decoded(dict(existing)) if existing is not None else None
             self._check_version(current or {"version": 0}, expected_version, "piece check phase")
             if current is None:
                 _insert(tx, "relay_piece_check_phases", {"series_ap": series, "updated_at": stamp, **values})
@@ -1118,7 +1252,7 @@ class RelayStore:
                 _update(tx, "relay_piece_check_phases", {"series_ap": series},
                         {"updated_at": stamp, **values}, version=True)
             self._change(tx, "relay_piece_check_phases", series, {}, {}, stamp, version=False)
-            return self._domain_row("relay_piece_check_phases", series)
+            return self._tx_domain_row(tx, "relay_piece_check_phases", series)
 
     def update_piece_check_phase(self, series_ap, *, active=_UNSET, leg_num=_UNSET, evaluation_num=_UNSET,
                                  queue=_UNSET, reasons=_UNSET, current_check_id=_UNSET, resolved=_UNSET,
@@ -1134,9 +1268,9 @@ class RelayStore:
     def open_piece_check(self, series_ap: str, *, check_id: str, piece_id: str, leg_num: int, phase: str = "open",
                          socket_ap: str | None = None, session_id: str | None = None, agent: str | None = None,
                          note: str | None = None, opened_at: float | None = None, check_num: int = 1,
-                         evaluation_num=None, kind="build", reason=None, pins=None) -> dict:
+                         evaluation_num=None, kind="build", reason=None, pins=None, attempt_num: int = 1,
+                         m1_message_id: int | None = None, back_message_id: int | None = None) -> dict:
         """One delegated piece check, opened by its implementation leg."""
-        self.require_migrated(self.store)
         series = canon_ap(series_ap)
         check = _text(check_id, "check_id")
         piece = _text(piece_id, "piece_id")
@@ -1145,8 +1279,11 @@ class RelayStore:
         phase = _enum(phase, "phase", CHECK_PHASES)
         socket = _handle(socket_ap) if socket_ap is not None else None
         start = self.clock() if opened_at is None else _epoch(opened_at, "opened_at")
-        extra = _fields("relay_piece_checks", {"check_num": check_num, "evaluation_num": evaluation_num,
-                                               "kind": kind, "reason": reason})
+        extra = _fields("relay_piece_checks", {
+            "check_num": check_num, "evaluation_num": evaluation_num,
+            "kind": kind, "reason": reason, "attempt_num": attempt_num,
+            "m1_message_id": m1_message_id, "back_message_id": back_message_id,
+        })
         if pins is not None:
             if not isinstance(pins, Mapping):
                 raise RelayInvalidRecord("piece check pins must be an object")
@@ -1154,25 +1291,24 @@ class RelayStore:
                          pin_to_sha=pins.get("to_sha", pins.get("to")),
                          pin_prompt_sha256=pins.get("prompt_sha256", pins.get("prompt")))
         with self.store.write("relay") as tx:
-            row = self._series_row(series)
-            if self.store.read("SELECT 1 FROM relay_piece_checks WHERE series_ap = ? AND check_id = ?",
-                               (series, check)):
+            self._tx_series_row(tx, series)
+            if tx.execute(
+                "SELECT 1 FROM relay_piece_checks WHERE series_ap = ? AND check_id = ?",
+                (series, check),
+            ).fetchone():
                 raise RelayConflict(f"piece check {check} of series {series} already exists")
             _insert(tx, "relay_piece_checks", {"series_ap": series, "check_id": check, "piece_id": piece,
-                                              "leg_num": leg_num, "phase": phase, "socket_ap": socket,
-                                              "session_id": session_id, "agent": agent, "note": note,
-                                              "opened_at": start, **extra})
+                                               "leg_num": leg_num, "phase": phase, "socket_ap": socket,
+                                               "session_id": session_id, "agent": agent, "note": note,
+                                               "opened_at": start, **extra})
             tx.execute("UPDATE relay_series SET updated_at = ? WHERE series_ap = ?", (start, series))
-            tx.event("relay.piece_check_changed", at=start, program=row["program_ap"], subject=series,
-                     check_id=check, phase=phase)
-            return self._piece_check_row(series, check)
+            return self._tx_piece_check_row(tx, series, check)
 
     def submit_piece_check(self, series_ap: str, check_id: str, *, verdict: str, phase: str = "applied",
                            note: str | None = None, applied_at: float | None = None,
                            expected_version: int | None = None, verdict_reason=_UNSET, verdict_line=_UNSET,
                            findings_text=_UNSET, socket_ap=_UNSET, session_id=_UNSET, agent=_UNSET) -> dict:
         """One check's typed verdict and its applied phase, compare-and-set on the check's version."""
-        self.require_migrated(self.store)
         series = canon_ap(series_ap)
         check = _text(check_id, "check_id")
         if isinstance(verdict, Mapping):
@@ -1183,8 +1319,8 @@ class RelayStore:
         phase = _enum(phase, "phase", CHECK_PHASES)
         stamp = self.clock() if applied_at is None else _epoch(applied_at, "applied_at")
         with self.store.write("relay") as tx:
-            program = self._series_row(series)["program_ap"]
-            row = self._piece_check_row(series, check)
+            self._tx_series_row(tx, series)
+            row = self._tx_piece_check_row(tx, series, check)
             self._check_version(row, expected_version, f"piece check {check} of series {series}")
             tx.execute(
                 "UPDATE relay_piece_checks SET verdict = ?, phase = ?, note = COALESCE(?, note), applied_at = ?, "
@@ -1195,13 +1331,11 @@ class RelayStore:
                                        "findings_text": findings_text, "socket_ap": socket_ap,
                                        "session_id": session_id, "agent": agent}))
             tx.execute("UPDATE relay_series SET updated_at = ? WHERE series_ap = ?", (stamp, series))
-            tx.event("relay.piece_check_changed", at=stamp, program=program, subject=series,
-                     check_id=check, verdict=verdict)
-            return self._piece_check_row(series, check)
+            return self._tx_piece_check_row(tx, series, check)
 
     def update_piece_check(self, series_ap, check_id, *, phase=_UNSET, socket_ap=_UNSET, session_id=_UNSET,
                            agent=_UNSET, agent_index=_UNSET, restarted=_UNSET, followup_sent=_UNSET,
-                           unknown_since=_UNSET, last_wait_code=_UNSET, last_wait_text=_UNSET,
+                           attempt_num=_UNSET, m1_message_id=_UNSET, back_message_id=_UNSET,
                            landed_session_id=_UNSET, landed_at=_UNSET, verdict=_UNSET, verdict_reason=_UNSET,
                            verdict_line=_UNSET, findings_text=_UNSET, application_ap=_UNSET, action=_UNSET,
                            problem=_UNSET, not_applied_reason=_UNSET, observed_at=_UNSET,
@@ -1219,62 +1353,60 @@ class RelayStore:
 
     def open_audit(self, series_ap: str, *, audit_id: str, role: str, socket_ap: str,
                    session_id: str | None = None, prescreen_run_id: str | None = None,
-                   finder_state: str | None = None, started_at: float | None = None) -> dict:
+                   finder_state: str | None = None, started_at: float | None = None,
+                   attempt_num: int = 1, m1_message_id: int | None = None,
+                   back_message_id: int | None = None) -> dict:
         """One audit seat (the finder or the adjudicator), opened with its socket and its optional state."""
-        self.require_migrated(self.store)
         series = canon_ap(series_ap)
         audit = _text(audit_id, "audit_id")
         role = _enum(role, "role", AUDIT_ROLES)
         socket = _handle(socket_ap)
         state = None if finder_state is None else _enum(finder_state, "finder_state", FINDER_STATES)
         start = self.clock() if started_at is None else _epoch(started_at, "started_at")
+        attempt = _integer(attempt_num, "attempt_num", 1)
+        m1_id = None if m1_message_id is None else _integer(m1_message_id, "m1_message_id", 1)
+        back_id = None if back_message_id is None else _integer(back_message_id, "back_message_id", 1)
         with self.store.write("relay") as tx:
-            row = self._series_row(series)
-            if self.store.read("SELECT 1 FROM relay_audits WHERE series_ap = ? AND audit_id = ?", (series, audit)):
+            self._tx_series_row(tx, series)
+            if tx.execute(
+                "SELECT 1 FROM relay_audits WHERE series_ap = ? AND audit_id = ?", (series, audit)
+            ).fetchone():
                 raise RelayConflict(f"audit {audit} of series {series} already exists")
             tx.execute(
                 "INSERT INTO relay_audits(series_ap, audit_id, role, socket_ap, session_id, prescreen_run_id, "
-                "finder_state, started_at) VALUES (?,?,?,?,?,?,?,?)",
-                (series, audit, role, socket, session_id, prescreen_run_id, state, start))
+                "finder_state, started_at, attempt_num, m1_message_id, back_message_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (series, audit, role, socket, session_id, prescreen_run_id, state, start, attempt, m1_id, back_id))
             tx.execute("UPDATE relay_series SET updated_at = ? WHERE series_ap = ?", (start, series))
-            tx.event("relay.audit_changed", at=start, program=row["program_ap"], subject=series, audit_id=audit,
-                     role=role)
-            return self._audit_row(series, audit)
+            return self._tx_audit_row(tx, series, audit)
 
     def update_audit_slot(self, series_ap, audit_id, *, slot_phase=_UNSET, slot_filled=_UNSET,
-                          session_id=_UNSET, agent=_UNSET, unknown_since=_UNSET, last_wait_code=_UNSET,
-                          last_wait_text=_UNSET, first_input_session=_UNSET, first_input_answer=_UNSET,
-                          first_input_witness=_UNSET, first_input_retained=_UNSET, first_input_at=_UNSET,
-                          detail=_UNSET, finished_at=_UNSET, expected_version=None) -> dict:
-        return self._mutate("relay_audits", series_ap, self._arguments(
-            locals(), json_fields=("first_input_witness",)), keys={"audit_id": _text(audit_id, "audit_id")},
-            expected_version=expected_version)
+                          session_id=_UNSET, agent=_UNSET, attempt_num=_UNSET, m1_message_id=_UNSET,
+                          back_message_id=_UNSET, detail=_UNSET, finished_at=_UNSET, expected_version=None) -> dict:
+        return self._mutate("relay_audits", series_ap, self._arguments(locals()),
+                            keys={"audit_id": _text(audit_id, "audit_id")}, expected_version=expected_version)
 
     def complete_finder(self, series_ap: str, audit_id: str, *, finder_state: str = "complete",
                         finished_at: float | None = None, expected_version: int | None = None) -> dict:
         """The finder's own state change (complete, partial or failed), compare-and-set on the audit's version."""
-        self.require_migrated(self.store)
         series = canon_ap(series_ap)
         audit = _text(audit_id, "audit_id")
         state = _enum(finder_state, "finder_state", FINDER_STATES)
         stamp = self.clock() if finished_at is None else _epoch(finished_at, "finished_at")
         with self.store.write("relay") as tx:
-            program = self._series_row(series)["program_ap"]
-            row = self._audit_row(series, audit)
+            self._tx_series_row(tx, series)
+            row = self._tx_audit_row(tx, series, audit)
             self._check_version(row, expected_version, f"audit {audit} of series {series}")
             tx.execute(
                 "UPDATE relay_audits SET finder_state = ?, finished_at = ?, version = version + 1 "
                 "WHERE series_ap = ? AND audit_id = ?", (state, stamp, series, audit))
             tx.execute("UPDATE relay_series SET updated_at = ? WHERE series_ap = ?", (stamp, series))
-            tx.event("relay.audit_changed", at=stamp, program=program, subject=series,
-                     audit_id=audit, finder_state=state)
-            return self._audit_row(series, audit)
+            return self._tx_audit_row(tx, series, audit)
 
     def record_audit_verdict(self, series_ap: str, audit_id: str, *, verdict: str, confidence: str,
                              verdict_ap: str | None = None, work_order_items: Sequence[Mapping[str, Any]] = (),
                              finished_at: float | None = None, expected_version: int | None = None) -> dict:
         """The adjudicator's verdict, its confidence and the Work Order it raised, in ONE transaction."""
-        self.require_migrated(self.store)
         series = canon_ap(series_ap)
         audit = _text(audit_id, "audit_id")
         verdict = normalize_verdict(verdict)
@@ -1283,8 +1415,8 @@ class RelayStore:
         items = [self._work_order_row(index, item) for index, item in enumerate(work_order_items, 1)]
         stamp = self.clock() if finished_at is None else _epoch(finished_at, "finished_at")
         with self.store.write("relay") as tx:
-            program = self._series_row(series)["program_ap"]
-            row = self._audit_row(series, audit)
+            self._tx_series_row(tx, series)
+            row = self._tx_audit_row(tx, series, audit)
             self._check_version(row, expected_version, f"audit {audit} of series {series}")
             tx.execute(
                 "UPDATE relay_audits SET verdict = ?, confidence = ?, verdict_ap = ?, finished_at = ?, "
@@ -1298,9 +1430,7 @@ class RelayStore:
                     (series, audit, item["item_id"], item["piece_id"], item["severity"], item["status"],
                      item["summary"]))
             tx.execute("UPDATE relay_series SET updated_at = ? WHERE series_ap = ?", (stamp, series))
-            tx.event("relay.audit_changed", at=stamp, program=program, subject=series,
-                     audit_id=audit, verdict=verdict)
-            return self._audit_row(series, audit)
+            return self._tx_audit_row(tx, series, audit)
 
     # ------------------------------------------------------------------ atomic cross-table transitions
 
@@ -1308,14 +1438,13 @@ class RelayStore:
     #   id=engine-relay@RelayStore.credit_landing,
     #   slice_labels=opc-relay-series,opc-engine,
     #   kind=ast,
-    #   comment=Atomically credit an evaluation and leg, update piece state and leg flags, append acceptance hashes and advance evaluated versus credited heads under series CAS.,
+    #   comment=Atomically credit an evaluation and leg, update piece state and leg flags, append acceptance hashes and advance evaluated versus credited heads under series CAS with zero out-of-tx reads or tx.event.,
     # ]
     def credit_landing(self, series_ap, leg_num, evaluation_num, *, head_sha=None, credited_head_sha=None,
                        leg_status=None, raw_addendum=_UNSET, checks=_UNSET, has_series_result=_UNSET,
                        series_result=_UNSET, pieces_done=(), piece_updates=(), leg_flags=(),
                        acceptance_recording=None, now=None, expected_version=None) -> dict:
-        """Credit an evaluation, its leg, piece changes, flags and optional acceptance hashes in one CAS transaction."""
-        self.require_migrated(self.store)
+        """Credit an evaluation, its leg, piece changes, flags and optional acceptance hashes in one CAS tx."""
         series = canon_ap(series_ap)
         stamp = self.clock() if now is None else _epoch(now, "now")
         root_values = _fields("relay_series", {
@@ -1346,53 +1475,43 @@ class RelayStore:
         orders = [self._order_row({**flag, "order_kind": "flag", "leg_num": leg_num}, stamp) for flag in leg_flags]
         acceptance = self._acceptance_row(acceptance_recording, stamp) if acceptance_recording is not None else None
         with self.store.write("relay") as tx:
-            root = self._series_row(series)
+            root = self._tx_series_row(tx, series)
             self._check_version(root, expected_version, "series")
-            self._leg_row(series, leg_num)
-            self._domain_row("relay_evaluations", series, {"leg_num": leg_num, "evaluation_num": evaluation_num})
+            self._tx_leg_row(tx, series, leg_num)
+            self._tx_domain_row(tx, "relay_evaluations", series, {"leg_num": leg_num, "evaluation_num": evaluation_num})
             for piece, values in changes:
-                self._domain_row("relay_pieces", series, {"piece_id": piece})
+                self._tx_domain_row(tx, "relay_pieces", series, {"piece_id": piece})
                 _update(tx, "relay_pieces", {"series_ap": series, "piece_id": piece}, values, version=True)
             _update(tx, "relay_evaluations", {"series_ap": series, "leg_num": leg_num,
-                                             "evaluation_num": evaluation_num},
+                                              "evaluation_num": evaluation_num},
                     {"credited": 1, "status": "completed", "updated_at": stamp})
             _update(tx, "relay_legs", {"series_ap": series, "leg_num": leg_num}, leg_values, version=True)
             self._replace_flags(tx, series, leg_num, orders)
             if acceptance is not None:
                 self._append_recording(tx, series, acceptance)
             self._change(tx, "relay_series", series, {}, {**root_values, "updated_at": stamp}, stamp)
-            tx.event("relay.leg_changed", at=stamp, program=root["program_ap"], subject=series, leg_num=leg_num)
-            return self._series_row(series)
+            return self._tx_series_row(tx, series)
 
     # @beacon[
     #   id=engine-relay@RelayStore.apply_resume,
     #   slice_labels=opc-relay-series,opc-engine,
     #   kind=ast,
-    #   comment=Resume under one CAS with typed plan and cast refresh, leg re-entry and evaluation abandonment, explicit reopen-marker clearing, retired piece history, ruled orders, unstarted-leg archival and delegated phase completion.,
+    #   comment=Resume a format-3 series under one CAS with typed plan and cast refresh, leg re-entry and evaluation abandonment, explicit reopen-marker clearing, retired piece history, ruled orders, unstarted-leg archival and delegated phase completion (refusing legacy format-1/2 series with legacy_format).,
     # ]
-    def apply_resume(self, series_ap, *, expected_version, require_owner_pid=None, state="running",
+    def apply_resume(self, series_ap, *, expected_version, state="running",
                      standing_prompt_sha256=_UNSET, ruling_ap=_UNSET, head_sha=_UNSET, cast_updates=None,
                      plan_series=None, standing_lines=None, pieces=None, reopen_orders=(), hand_up_orders=(),
                      acceptance_recording=None, archive_unstarted_leg_num=None, clear_audit_partial=False,
                      reopen_audit_partial_role=None, audit_deferred=False, deferred_report_ap=None,
-                     finish_piece_check_phase=False, phase_outcome=None, owner_pid=_UNSET,
-                     owner_start=_UNSET, owner_boot_id=_UNSET, leg_reentries=(), cleared_reopens=(),
+                     finish_piece_check_phase=False, phase_outcome=None, leg_reentries=(), cleared_reopens=(),
                      clear_piece_check_phase=False, now=None) -> dict:
-        """Atomically resume the plan, legs, evaluations and reopen markers under the series CAS.
-
-        Each leg_reentries item names leg_num and optional status, agent_index, resumed_after,
-        destructive_ruling and abandoned_evaluation_num. No arbitrary leg columns are accepted.
-        cleared_reopens removes active ruling/check markers only, retaining piece state and history.
-        """
-        self.require_migrated(self.store)
+        """Atomically resume the plan, legs, evaluations and reopen markers under series CAS (format 3 only)."""
         series = canon_ap(series_ap)
         _integer(expected_version, "expected_version", 1)
-        if require_owner_pid is not None:
-            _integer(require_owner_pid, "require_owner_pid", 1)
         stamp = self.clock() if now is None else _epoch(now, "now")
         values = _fields("relay_series", {
             "state": state, "standing_prompt_sha256": standing_prompt_sha256, "ruling_ap": ruling_ap,
-            "head_sha": head_sha, "owner_pid": owner_pid, "owner_start": owner_start, "owner_boot_id": owner_boot_id,
+            "head_sha": head_sha,
             "outcome_code": None, "outcome_reason": None, "outcome_detail": None, "outcome_landing_stop": None,
             "report_ap": None, "report_error": None, "stop_reason": None, "cancel_requested": 0,
             "step_up_unavailable_detail": None, "step_up_unavailable_agents_json": None,
@@ -1431,16 +1550,17 @@ class RelayStore:
             values.update(audit_status="deferred", audit_deferred_flag=1,
                           audit_deferred_report_ap=_handle(deferred_report_ap) if deferred_report_ap is not None else None)
         with self.store.write("relay") as tx:
-            current = self._series_row(series)
+            current = self._tx_series_row(tx, series)
+            _require_format_3(current, series)
             self._check_version(current, expected_version, "series")
-            if require_owner_pid is not None and (
-                current["owner_pid"] != require_owner_pid or not self.owner_is_alive(current)
-            ):
-                raise RelayConflict("the required relay owner changed before resume")
-            # Preflight the preservation rule before any domain write in this transaction.
             if plan is not None:
                 ids = {piece["piece_id"] for piece in plan}
-                old = self.list_pieces(self.store, series)
+                old = [
+                    _decoded(dict(r)) for r in tx.execute(
+                        "SELECT * FROM relay_pieces WHERE series_ap = ? ORDER BY ordinal, piece_id",
+                        (series,),
+                    ).fetchall()
+                ]
                 missing = [piece["piece_id"] for piece in old
                            if piece["state"] in ("done", "reopened") and piece["piece_id"] not in ids]
                 if missing:
@@ -1465,18 +1585,18 @@ class RelayStore:
                 for line in lines:
                     _insert(tx, "relay_standing_lines", {"series_ap": series, **line})
             for piece_id in cleared:
-                self._domain_row("relay_pieces", series, {"piece_id": piece_id})
+                self._tx_domain_row(tx, "relay_pieces", series, {"piece_id": piece_id})
                 _update(tx, "relay_pieces", {"series_ap": series, "piece_id": piece_id},
                         {"reopened_ruling_ap": None, "reopened_check_ap": None}, version=True)
             for order in reopen:
-                piece = self._domain_row("relay_pieces", series, {"piece_id": order["piece_id"]})
+                piece = self._tx_domain_row(tx, "relay_pieces", series, {"piece_id": order["piece_id"]})
                 _update(tx, "relay_pieces", {"series_ap": series, "piece_id": order["piece_id"]},
                         {"state": "reopened", "reopen_count": piece["reopen_count"] + 1, "spills": 0,
                          "step_up_pending": 0, "step_up_reason": None, "reopened_ruling_ap": order.get("ruling_ap"),
                          "reopened_check_ap": order.get("check_ap")}, version=True)
                 self._append_order(tx, series, order)
             for order in hand_up:
-                self._domain_row("relay_pieces", series, {"piece_id": order["piece_id"]})
+                self._tx_domain_row(tx, "relay_pieces", series, {"piece_id": order["piece_id"]})
                 _update(tx, "relay_pieces", {"series_ap": series, "piece_id": order["piece_id"]},
                         {"state": "handed_up", "step_up_pending": 1, "step_up_reason": order.get("reason"),
                          "spills": 0}, version=True)
@@ -1486,17 +1606,17 @@ class RelayStore:
             if archive_unstarted_leg_num is not None:
                 self._archive_leg(tx, series, archive_unstarted_leg_num, "unstarted", stamp)
             for number, leg_values, abandoned in reentries:
-                self._leg_row(series, number)
+                self._tx_leg_row(tx, series, number)
                 if leg_values:
                     self._change(tx, "relay_legs", series, {"leg_num": number}, leg_values, stamp)
                 if abandoned is not None:
                     keys = {"leg_num": number, "evaluation_num": abandoned}
-                    self._domain_row("relay_evaluations", series, keys)
+                    self._tx_domain_row(tx, "relay_evaluations", series, keys)
                     self._change(tx, "relay_evaluations", series, keys,
                                  {"status": "abandoned", "abandoned": 1, "updated_at": stamp}, stamp,
                                  version=False)
             if finish_piece_check_phase:
-                self._domain_row("relay_piece_check_phases", series)
+                self._tx_domain_row(tx, "relay_piece_check_phases", series)
                 phase = {"active": 0, "transitioned": 1, "updated_at": stamp}
                 if phase_outcome is not None:
                     if not isinstance(phase_outcome, Mapping):
@@ -1505,18 +1625,16 @@ class RelayStore:
                         "stop_reason": phase_outcome.get("reason"), "stop_detail": phase_outcome.get("detail"),
                         "stop_landing_stop": phase_outcome.get("landing_stop"), "stop_note": phase_outcome.get("note")}))
                 _update(tx, "relay_piece_check_phases", {"series_ap": series}, phase, version=True)
-                tx.event("relay.piece_check_changed", at=stamp, program=current["program_ap"], subject=series)
             elif clear_piece_check_phase:
-                self._domain_row("relay_piece_check_phases", series)
+                self._tx_domain_row(tx, "relay_piece_check_phases", series)
                 self._change(tx, "relay_piece_check_phases", series, {},
                              {"active": 0, "stop_reason": None, "stop_detail": None,
                               "stop_landing_stop": None, "stop_note": None, "updated_at": stamp}, stamp)
             self._change(tx, "relay_series", series, {}, values, stamp)
-            return self._series_row(series)
+            return self._tx_series_row(tx, series)
 
     def defer_or_archive_leg(self, series_ap, leg_num, *, disposition="step_up_deferred",
                              step_up_unavailable=None, now=None, expected_version=None) -> dict:
-        self.require_migrated(self.store)
         series = canon_ap(series_ap)
         stamp = self.clock() if now is None else _epoch(now, "now")
         values = {}
@@ -1527,7 +1645,7 @@ class RelayStore:
                 "step_up_unavailable_detail": step_up_unavailable.get("detail"),
                 "step_up_unavailable_agents_json": _strings(step_up_unavailable.get("agents"), "unavailable agents")})
         with self.store.write("relay") as tx:
-            self._check_version(self._series_row(series), expected_version, "series")
+            self._check_version(self._tx_series_row(tx, series), expected_version, "series")
             archive = self._archive_leg(tx, series, leg_num, disposition, stamp)
             self._change(tx, "relay_series", series, {}, {**values, "updated_at": stamp}, stamp)
             return archive
@@ -1538,8 +1656,7 @@ class RelayStore:
                         test_selector: str, exit_code: int, passed: int = 0, failed: int = 0, errors: int = 0,
                         duration_s: float = 0.0, artifact_path: str | None = None,
                         artifact_sha256: str | None = None, recorded_at: float | None = None) -> dict:
-        """One recorded test run: its selector, its counts and its artifact's hash (no event: a measurement)."""
-        self.require_migrated(self.store)
+        """One recorded test run: its selector, its counts, and its artifact's hash."""
         series = canon_ap(series_ap)
         run = _text(run_id, "run_id")
         scope = _enum(scope_kind, "scope_kind", TEST_SCOPES)
@@ -1556,8 +1673,8 @@ class RelayStore:
             raise RelayInvalidRecord(f"leg_num is a whole number >= 1, not {leg_num!r}")
         stamp = self.clock() if recorded_at is None else _epoch(recorded_at, "recorded_at")
         with self.store.write("relay") as tx:
-            self._series_row(series)
-            if self.store.read("SELECT 1 FROM relay_test_runs WHERE run_id = ?", (run,)):
+            self._tx_series_row(tx, series)
+            if tx.execute("SELECT 1 FROM relay_test_runs WHERE run_id = ?", (run,)).fetchone():
                 raise RelayConflict(f"test run {run} is already recorded")
             tx.execute(
                 "INSERT INTO relay_test_runs(run_id, series_ap, leg_num, scope_kind, test_selector, exit_code, "
@@ -1565,7 +1682,8 @@ class RelayStore:
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run, series, leg_num, scope, selector, int(exit_code), int(passed), int(failed), int(errors),
                  duration, artifact_path, artifact_sha256, stamp))
-            return dict(self.store.read("SELECT * FROM relay_test_runs WHERE run_id = ?", (run,))[0])
+            row = tx.execute("SELECT * FROM relay_test_runs WHERE run_id = ?", (run,)).fetchone()
+            return dict(row)
 
     # ------------------------------------------------------------------ pure one-way renderers
 
@@ -1573,7 +1691,7 @@ class RelayStore:
     def render_series_report_markdown(row: Mapping[str, Any], *, pieces: Sequence[Mapping[str, Any]] = (),
                                       legs: Sequence[Mapping[str, Any]] = (),
                                       audits: Sequence[Mapping[str, Any]] = ()) -> str:
-        """One series as its report's Markdown, from rows alone: state, roots, outcome and the three child tables."""
+        """One series as its report's Markdown, from rows alone: state, roots, outcome, and child tables."""
         data = dict(row)
         lines = [f"## Series {data.get('series_ap', '')}", "",
                  f"- **State:** {data.get('state', '')}",
@@ -1625,25 +1743,28 @@ class RelayStore:
         lines.append(f"- **Base → head:** {data.get('base_sha', '')} → {data.get('head_sha') or 'unlanded'}")
         return "\n".join(lines) + "\n"
 
-    # ------------------------------------------------------------------ internals
+    # ------------------------------------------------------------------ internals (tx-only reads)
 
     def _series_prepared(self, series_ap, values, *, now=None, expected_version=None) -> dict:
         """Commit already encoded plan/cast fields without serializing their JSON a second time."""
-        self.require_migrated(self.store)
         series = canon_ap(series_ap)
         stamp = self.clock() if now is None else _epoch(now, "now")
         with self.store.write("relay") as tx:
-            self._check_version(self._series_row(series), expected_version, "series")
+            self._check_version(self._tx_series_row(tx, series), expected_version, "series")
             self._change(tx, "relay_series", series, {}, {**values, "updated_at": stamp}, stamp)
-            return self._series_row(series)
+            return self._tx_series_row(tx, series)
 
-    def _next_seq(self, table, series, column="seq", keys=None) -> int:
+    def _tx_next_seq(self, tx, table, series, column="seq", keys=None) -> int:
         where = {"series_ap": series, **(keys or {})}
-        return int(self.store.read(f"SELECT COALESCE(MAX({column}), 0) + 1 FROM {table} WHERE "
-                                    + " AND ".join(f"{key} = ?" for key in where), tuple(where.values()))[0][0])
+        row = tx.execute(
+            f"SELECT COALESCE(MAX({column}), 0) + 1 FROM {table} WHERE "
+            + " AND ".join(f"{key} = ?" for key in where),
+            tuple(where.values()),
+        ).fetchone()
+        return int(row[0])
 
     def _append_recording(self, tx, series, recording) -> int:
-        seq = self._next_seq("relay_acceptance_recordings", series)
+        seq = self._tx_next_seq(tx, "relay_acceptance_recordings", series)
         _insert(tx, "relay_acceptance_recordings", {"series_ap": series, "seq": seq, **recording})
         _update(tx, "relay_series", {"series_ap": series},
                 {"acceptance_baseline_json": recording["after_json"]})
@@ -1664,7 +1785,7 @@ class RelayStore:
             "recorded_at": item.get("recorded_at", stamp)})
 
     def _append_order(self, tx, series, order) -> int:
-        seq = self._next_seq("relay_series_orders", series)
+        seq = self._tx_next_seq(tx, "relay_series_orders", series)
         _insert(tx, "relay_series_orders", {"series_ap": series, "seq": seq, **order})
         return seq
 
@@ -1676,9 +1797,14 @@ class RelayStore:
 
     def _archive_leg(self, tx, series, leg_num, disposition, stamp) -> dict:
         disposition = _enum(disposition, "disposition", ("unstarted", "step_up_deferred"))
-        leg = self._leg_row(series, leg_num)
-        attempts = self.list_leg_attempts(self.store, series, leg_num=leg_num)
-        seq = self._next_seq("relay_unstarted_legs", series)
+        leg = self._tx_leg_row(tx, series, leg_num)
+        attempts = [
+            _decoded(dict(r)) for r in tx.execute(
+                "SELECT * FROM relay_leg_attempts WHERE series_ap = ? AND leg_num = ? ORDER BY leg_num, attempt_num",
+                (series, leg_num),
+            ).fetchall()
+        ]
+        seq = self._tx_next_seq(tx, "relay_unstarted_legs", series)
         archived = {
             "series_ap": series, "seq": seq, "leg_num": leg_num, "disposition": disposition,
             "role": leg["role"], "socket_ap": leg["socket_ap"], "header_json": leg["header_json"],
@@ -1697,20 +1823,15 @@ class RelayStore:
 
     def _change(self, tx, table: str, series: str, keys: dict, values: dict, stamp: float,
                 *, version: bool = True) -> None:
-        """Change one already CAS-checked domain row and publish its fact in the caller's transaction."""
-        root = self._series_row(series)
+        """Change one already CAS-checked domain row inside the caller's transaction."""
+        self._tx_series_row(tx, series)
         _update(tx, table, {"series_ap": series, **keys}, values, version=version)
         if table != "relay_series":
             _update(tx, "relay_series", {"series_ap": series}, {"updated_at": stamp})
-        event = ("relay.leg_changed" if table in ("relay_legs", "relay_evaluations", "relay_leg_attempts")
-                 else "relay.piece_check_changed" if table in ("relay_piece_checks", "relay_piece_check_phases")
-                 else "relay.audit_changed" if table == "relay_audits" else "relay.series_changed")
-        tx.event(event, at=stamp, program=root["program_ap"], subject=series, **keys)
 
     def _mutate(self, table: str, series_ap: str, values: dict, *, keys=None, expected_version=None,
                 now=None) -> dict:
-        """Private implementation for the named single-row CAS operations; never exposed to a consumer."""
-        self.require_migrated(self.store)
+        """Private implementation for named single-row CAS operations; never exposed to a consumer."""
         series = canon_ap(series_ap)
         keys = keys or {}
         values = _fields(table, values)
@@ -1719,20 +1840,22 @@ class RelayStore:
             values["updated_at"] = stamp
         try:
             with self.store.write("relay") as tx:
-                current = self._domain_row(table, series, keys)
+                current = self._tx_domain_row(tx, table, series, keys)
                 self._check_version(current, expected_version, table)
                 self._change(tx, table, series, keys, values, stamp)
-                return self._domain_row(table, series, keys)
+                return self._tx_domain_row(tx, table, series, keys)
         except sqlite3.IntegrityError as error:
             raise RelayInvalidRecord(f"invalid relay transition: {error}") from None
 
-    def _domain_row(self, table: str, series: str, keys=None) -> dict:
+    def _tx_domain_row(self, tx, table: str, series: str, keys=None) -> dict:
         arguments = {"series_ap": series, **(keys or {})}
-        rows = self.store.read(f"SELECT * FROM {table} WHERE "
-                               + " AND ".join(f"{key} = ?" for key in arguments), tuple(arguments.values()))
-        if not rows:
+        row = tx.execute(
+            f"SELECT * FROM {table} WHERE " + " AND ".join(f"{key} = ?" for key in arguments),
+            tuple(arguments.values()),
+        ).fetchone()
+        if row is None:
             raise RelayNotFound(f"{table} row of {series} does not exist")
-        return dict(rows[0])
+        return dict(row)
 
     @staticmethod
     def _plan_fields(plan_series) -> dict:
@@ -1770,16 +1893,15 @@ class RelayStore:
     def _creation_fields(cls, *, series_num, clause_ap, first_header, credited_head_sha, plan_series,
                          options, cast, audit_sockets, piece_check, initial_git, acceptance_baseline) -> dict:
         values = _fields("relay_series", {"series_num": series_num, "clause_ap": clause_ap,
-                                         "first_header_json": first_header, "credited_head_sha": credited_head_sha})
+                                          "first_header_json": first_header, "credited_head_sha": credited_head_sha})
         values.update(cls._plan_fields(plan_series))
         values.update(cls._cast_fields(cast))
         if options is not None:
             if not isinstance(options, Mapping):
                 raise RelayInvalidRecord("options must be an object")
-            columns = {"legs": "leg_cap", "stall_minutes": "stall_minutes", "unknown_minutes": "unknown_minutes",
-                       "lump": "lump_mode", "overlap": "overlap_enabled", "round": "round_mode",
-                       "then": "then_instruction", "scratch": "scratch_path", "audit": "audit_dock_ap",
-                       "audit_deferred": "audit_deferred_flag"}
+            columns = {"legs": "leg_cap", "lump": "lump_mode", "overlap": "overlap_enabled",
+                       "round": "round_mode", "then": "then_instruction", "scratch": "scratch_path",
+                       "audit": "audit_dock_ap", "audit_deferred": "audit_deferred_flag"}
             values.update(_fields("relay_series", {target: options[key] for key, target in columns.items()
                                                    if key in options}))
         if audit_sockets is not None:
@@ -1833,6 +1955,15 @@ class RelayStore:
             "assigned_pieces_json": _dump(_strings(leg.get("assigned_pieces"), "assigned_pieces")),
             "header_json": _dump(leg["header"]) if leg.get("header") is not None else None,
             "agent_list_json": _dump(_strings(leg.get("agent_list"), "agent_list")),
+            "attempt_num": _integer(leg.get("attempt_num", 1), "attempt_num", 1),
+            "m1_message_id": (
+                None if leg.get("m1_message_id") is None
+                else _integer(leg.get("m1_message_id"), "m1_message_id", 1)
+            ),
+            "back_message_id": (
+                None if leg.get("back_message_id") is None
+                else _integer(leg.get("back_message_id"), "back_message_id", 1)
+            ),
             "started_at": _epoch(leg.get("started_at", stamp), "started_at")}
 
     @staticmethod
@@ -1882,30 +2013,33 @@ class RelayStore:
         if int(row.get("version", 0)) != expected_version:
             raise RelayConflict(f"{what} changed under expected version {expected_version}: nothing written")
 
-    def _series_row(self, series: str) -> dict:
-        rows = self.store.read("SELECT * FROM relay_series WHERE series_ap = ?", (series,))
-        if not rows:
+    def _tx_series_row(self, tx, series: str) -> dict:
+        row = tx.execute("SELECT * FROM relay_series WHERE series_ap = ?", (series,)).fetchone()
+        if row is None:
             raise RelayNotFound(f"series {series} does not exist")
-        return dict(rows[0])
+        return dict(row)
 
-    def _leg_row(self, series: str, leg_num: int) -> dict:
-        rows = self.store.read("SELECT * FROM relay_legs WHERE series_ap = ? AND leg_num = ?", (series, leg_num))
-        if not rows:
+    def _tx_leg_row(self, tx, series: str, leg_num: int) -> dict:
+        row = tx.execute("SELECT * FROM relay_legs WHERE series_ap = ? AND leg_num = ?", (series, leg_num)).fetchone()
+        if row is None:
             raise RelayNotFound(f"leg {leg_num} of series {series} does not exist")
-        return dict(rows[0])
+        return dict(row)
 
-    def _piece_check_row(self, series: str, check_id: str) -> dict:
-        rows = self.store.read("SELECT * FROM relay_piece_checks WHERE series_ap = ? AND check_id = ?",
-                               (series, check_id))
-        if not rows:
+    def _tx_piece_check_row(self, tx, series: str, check_id: str) -> dict:
+        row = tx.execute(
+            "SELECT * FROM relay_piece_checks WHERE series_ap = ? AND check_id = ?", (series, check_id)
+        ).fetchone()
+        if row is None:
             raise RelayNotFound(f"piece check {check_id} of series {series} does not exist")
-        return dict(rows[0])
+        return dict(row)
 
-    def _audit_row(self, series: str, audit_id: str) -> dict:
-        rows = self.store.read("SELECT * FROM relay_audits WHERE series_ap = ? AND audit_id = ?", (series, audit_id))
-        if not rows:
+    def _tx_audit_row(self, tx, series: str, audit_id: str) -> dict:
+        row = tx.execute(
+            "SELECT * FROM relay_audits WHERE series_ap = ? AND audit_id = ?", (series, audit_id)
+        ).fetchone()
+        if row is None:
             raise RelayNotFound(f"audit {audit_id} of series {series} does not exist")
-        return dict(rows[0])
+        return dict(row)
 
     @staticmethod
     def _standing_line_row(index: int, line: Mapping[str, Any]) -> dict:
@@ -1974,6 +2108,10 @@ class RelayStore:
 
 
 __all__ = [
-    "MIGRATED_KEY", "RelayConflict", "RelayError", "RelayInvalidRecord", "RelayNotFound", "RelayNotMigrated",
-    "RelayOwnerAlive", "RelayStore",
+    "RelayConflict",
+    "RelayError",
+    "RelayInvalidRecord",
+    "RelayLegacyFormat",
+    "RelayNotFound",
+    "RelayStore",
 ]

@@ -5043,11 +5043,11 @@ class Room:
     #   id=engine-room@Room.relay_status,
     #   slice_labels=opc-room-api,opc-engine,opc-relay-series,
     #   kind=ast,
-    #   comment=Project relay outcomes, cancel and ruling state, audit status, credited head, UTC stop identity, and three-value owner_process from engine.state.process.read_process (no boolean) directly from relay_series without migration probes.,
+    #   comment=Project relay outcomes, cancel and ruling state, audit status, credited head, and UTC stop identity directly from v2 relay_series without legacy owner_* columns or migration probes.,
     # ]
     @_query
     def relay_status(self, series_ap: str) -> dict[str, Any]:
-        """Relay return-lane projection directly from relay_series and three-value read_process."""
+        """Relay return-lane projection directly from v2 relay_series."""
         row = RelayStore.get_series(self.store, series_ap)
         if row is None:
             return self._answer(error=("not_found", f"relay series not found: {canon_ap(series_ap)}"))
@@ -5079,7 +5079,6 @@ class Room:
             if row["interim_outcome_reason"] is not None or row["interim_report_ap"] is not None
             else None
         )
-        owner_process = read_process(row["owner_pid"], row["owner_start"], row["owner_boot_id"])
         data: dict[str, Any] = {
             key: row[key]
             for key in (
@@ -5100,9 +5099,6 @@ class Room:
                 "ruling_ap",
                 "audit_status",
                 "credited_head_sha",
-                "owner_pid",
-                "owner_start",
-                "owner_boot_id",
                 "version",
             )
         }
@@ -5112,7 +5108,6 @@ class Room:
             stop_generation=ended if ended is not None else f"v{row['version']}",
             outcome=outcome,
             interim_return=interim,
-            owner_process=owner_process,
             cancel_requested=bool(row["cancel_requested"]),
         )
         return self._answer(data=data)
