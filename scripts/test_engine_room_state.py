@@ -1479,6 +1479,16 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
         _insert_session(
             store, "n-1", engine="antigravity", role="worker", generation=1, started_at=70.0,
         )
+        _insert_session(
+            store, "mf-open", engine="claude", role="manager_fork", parent="mgr-1", started_at=72.0,
+        )
+        _insert_session(
+            store, "mf-closed", engine="claude", role="manager_fork", parent="mgr-1",
+            started_at=73.0, close_requested_at=79.0, close_requested_by="mgr-1",
+        )
+        _insert_message(
+            store, key="idx-win-1", kind="steer", to="role:inbox", wake="at:1797370200", state="waiting",
+        )
         with store.write("state") as tx:
             tx.execute("INSERT INTO cutover(id, boot_id, recorded_at) VALUES (1, 'boot-i', 1.0)")
         from engine.neon_gate import schema as neon_gate_schema
@@ -1569,6 +1579,8 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
             room.open_sessions(prompt_source="dispatch", live=False)
             room.sessions(program="[ap:IDX001]", close_requested=True, live=False)
             room.sessions(program="[ap:IDX001]", close_requested=False, live=False)
+            room.sessions_by_parent("mgr-1", limit=10, live=False)
+            room.sessions_by_parent("mgr-1", role="manager_fork", limit=10, live=False)
             room.session_by_prefix("c-")
             room.session_by_label("lbl-idx")
             sb1 = room.sessions_born(0.0, 100.0, limit=1)
@@ -1585,6 +1597,8 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
             room.messages(to="c-1", state="waiting")
             room.messages(to="c-1", state="passed", limit=5)
             room.messages(to="c-1", newest=True)
+            room.messages(to="role:inbox", wake="at:1797370200", newest=True, limit=10)
+            room.messages(to="role:inbox", wake="at:1797370200", state="waiting", newest=False, limit=10)
             room.messages(passed_to="c-1", state="passing")
             room.messages(passed_to="c-1", state="passed", generation=1, after_seq=0, limit=5)
             room.messages(carry_of=m1)
@@ -1635,6 +1649,8 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
                 assert "SCAN app_pairings" not in plan, f"table scan on app_pairings for: {sql} -> {plans}"
                 assert "SCAN refusals_events" not in plan, f"table scan on refusals_events for: {sql} -> {plans}"
                 assert "SCAN neon_gate" not in plan, f"table scan on neon_gate for: {sql} -> {plans}"
+                if "idx_messages_to_wake_id" in sql or "idx_sessions_parent_id" in sql:
+                    assert "TEMP B-TREE" not in plan, f"temp B-tree on Step 6 index query: {sql} -> {plans}"
     finally:
         store.close()
 
@@ -1742,7 +1758,7 @@ def test_deleted_room_methods_close_mail_health_turns_and_dropped_alloc_gone():
 
 def test_room_open_read_only_never_writes_or_migrates(tmp_path: Path):
     db_path = tmp_path / "room_ro.sqlite3"
-    with Store.open(db_path) as writer:
+    with Store.open(db_path, create=True) as writer:
         ensure_state(writer)
         with writer.write("state") as tx:
             tx.execute("INSERT INTO programs(id, kind, lifecycle) VALUES ('[ap:RO0001]', 'full', 'open')")
@@ -1782,7 +1798,7 @@ def test_room_open_read_only_never_writes_or_migrates(tmp_path: Path):
 
     # Store without STATE_SCHEMA stays byte-identical on disk when queried via Room.open().
     old_path = tmp_path / "old_empty.sqlite3"
-    with Store.open(old_path):
+    with Store.open(old_path, create=True):
         pass
     before_bytes = old_path.read_bytes()
     old_room = Room.open(old_path)
@@ -1796,7 +1812,7 @@ def test_room_open_read_only_never_writes_or_migrates(tmp_path: Path):
 
     # B1 distinction ([ap:2ESIGD]): StaleBuildError -> unknown_coverage; unlisted schema -> propagates StoreError.
     b1_path = tmp_path / "b1_floors.sqlite3"
-    with Store.open(b1_path) as st:
+    with Store.open(b1_path, create=True) as st:
         ensure_state(st)
     b1_room = Room.open(b1_path)
     try:
