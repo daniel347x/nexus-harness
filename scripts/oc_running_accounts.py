@@ -4,12 +4,15 @@ Every session fact comes strictly from Room (`Room.open_sessions()` / `Room.sess
 - `engine` from the Room row (never inferred from a session id prefix);
 - Claude and Neon login from `Room.session(S).login` (`not recorded` when null; never a host selector fallback);
 - ChatGPT (`openai` provider) follows OpenCode's live active ChatGPT account label (no deadline);
-- Single-account coding plans read static `oc_subscriptions.load()` and `config/allocator-providers.json`.
+- Single-account coding plans read static `oc_subscriptions.load()` and `config/allocator-providers.json`;
+- Neon active-account label in `plan_labels` resolves strictly from Antigravity's native login file matched
+  against enabled Neon accounts in `oc_subscriptions.load()` (omitted when not known or unmatched; zero inference).
 
 Every unreadable catalog/registry/account source is reported visibly by name; zero swallows.
 """
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Mapping
 
@@ -41,13 +44,18 @@ def provider_of(session: Any) -> str | None:
     return None
 
 
-def plan_labels(path: str | None = None) -> dict[str, str]:
-    """{registry provider: account label} from static `oc_subscriptions.load()` and `allocator_providers`.
+def plan_labels(
+    path: str | None = None,
+    *,
+    login_path: str | os.PathLike[str] | None = None,
+) -> dict[str, str]:
+    """{registry provider: account label} from static `oc_subscriptions.load()`, `allocator_providers`,
+    and Antigravity's native active login for Neon (omitted when not known or unmatched).
 
     Raises visibly on unreadable registry or provider catalog (zero swallows).
     """
     from allocator_providers import load_provider_data
-    from oc_subscriptions import load
+    from oc_subscriptions import _neon_identity_hash, load
 
     registry = load(path)
     families = {
@@ -66,14 +74,17 @@ def plan_labels(path: str | None = None) -> dict[str, str]:
         if a.provider == "neon" and a.enabled and a.label not in ("host", "unattributed")
     ]
     if neon_accounts:
-        declared = [a for a in neon_accounts if (getattr(a, "settings", None) or {}).get("selected_at")]
-        chosen = (
-            max(declared, key=lambda a: a.settings["selected_at"])
-            if declared
-            else (neon_accounts[0] if len(neon_accounts) == 1 else None)
-        )
-        if chosen is not None:
-            labels["neon"] = chosen.label
+        from claude_headless.antigravity import login_account
+
+        login_info = login_account(login_path=login_path)
+        current_id = login_info.get("identity") if login_info.get("status") == "known" else None
+        if isinstance(current_id, str) and current_id:
+            for account in neon_accounts:
+                cred_id = (account.credentials[0] or {}).get("id") if account.credentials else None
+                acct_id = _neon_identity_hash(cred_id) if cred_id else None
+                if acct_id is not None and acct_id == current_id:
+                    labels["neon"] = account.label
+                    break
     return labels
 
 
@@ -152,11 +163,20 @@ def pool_map(
     }
 
 
-def resolve_pool_context(get: Any = None, *, subscriptions_path: str | None = None) -> dict[str, Any]:
+def resolve_pool_context(
+    get: Any = None,
+    *,
+    subscriptions_path: str | None = None,
+    login_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
     """Read active ChatGPT label and static subscriptions plan labels; surface any failure by name."""
     active, chatgpt_error = chatgpt_active_label(get)
     try:
-        labels = plan_labels(subscriptions_path)
+        labels = (
+            plan_labels(subscriptions_path)
+            if login_path is None
+            else plan_labels(subscriptions_path, login_path=login_path)
+        )
         labels_error = None
     except Exception as error:
         labels = {}
