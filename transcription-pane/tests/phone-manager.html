@@ -5,7 +5,7 @@
 // Retired V1 conversation, Running, six-tab and delivery/control-journal scenarios are deleted.
 // The historical storage/journal URL aliases reach this same finite current-shell fixture, never the old protocols.
 (async()=>{
-  const checks=[],check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);};
+  const checks=[],check=(name,passed,detail)=>{checks.push({name,passed:!!passed,...(!passed?{detail}: {})});if(!passed)throw Error(name);};
   const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const until=async(fn,name='fixture wait')=>{for(let i=0;i<900;i++){if(fn())return;await sleep(10);}throw Error(name+' did not settle');};
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
@@ -201,7 +201,8 @@
       phoneFixture.requests.some(([url])=>url.startsWith('/api/claude/context?session='+sid))&&el('original').value==='Before raw after');
     const mainDraft=box.value;
     el('messages').querySelector('.v2-reply-btn').click();await until(()=>d.querySelector('.opc-reply'),'Reply opens');
-    check('Reply opens the clicked V2 turn in the real shared editor without changing the main draft',d.querySelector('.opc-reply .opc-msg-text').textContent==='The current plan is ready.'&&box.value===mainDraft);
+    check('Reply opens the clicked V2 turn in the real shared editor without changing the main draft',d.querySelector('.opc-reply .opc-msg-text').textContent.trim()==='The current plan is ready.'&&box.value===mainDraft,
+      {message:d.querySelector('.opc-reply .opc-msg-text').textContent,draft:box.value,mainDraft});
     d.querySelector('.opc-reply-close').click();
     const speak=[...el('messages').querySelectorAll('button')].find(n=>n.textContent==='🔊');
     speak.click();await until(()=>d.querySelector('.ra-overlay .ra-chunk')&&phoneFixture.ra.audios.some(a=>!a.paused),'Read Aloud plays');
