@@ -1,6 +1,6 @@
 # Manager memory and the Desk
 
-> Destination 2 draft against locked Unit 9 memory, F6, Unit 8 and sw1-b contracts at `d2/part2 @ 51fe65433`; pending 10d source-edge reconciliation and C7 activation.
+> Destination 2 draft reconciled against joined Unit 9 memory, `8a` (`F6`/`[ap:95BZJ7]`/`common-base-r19`), Unit 8 and `sw1-b` code at `d2/part2 @ 271adb461`; pending 10d source-edge reconciliation and C7 activation.
 
 The memory searches Dan's dated words and their evidence. It does not decide current program, session or message state; `oc.sh room` is that read path. The Manager has no memory-maintenance duty.
 
@@ -56,11 +56,11 @@ The `role:desk` holder dispatches; it does not rule the batch itself. `oc.sh des
 The run uses:
 
 - `oc.sh desk rule --deliver answer` for the ask's answer, or `--deliver to-manager` to transfer it upward; `to-program` and `recorded` remain the contract's other explicit routes.
-- `oc.sh desk finish` to finish ruled/escalated items and record the cards notice and owed explanations.
+- `oc.sh desk finish` to finish ruled/escalated items, send the cards notice when applicable, and run foreground `desk explain --write-report` for rulings still missing `report_ap` (`oc.sh desk run-close` handles superseded/timed-out runs the same way).
 - `oc.sh desk relay` and `Desk.record_fate` for explicit later custody/fate changes; finished runs are not reopened by a guessed reply.
 - `oc.sh desk ask-proxy` for Grill Me, described below.
 
-The ruling and its message commit together in `("desk", "state")`. CH-F6-1/X18 is the single answer-custody gate; `desk_relays` records the transfer. `Room.answers_for` reads the current answer chain, while its delivery remains the message row's state.
+The ruling and its message commit together in `("desk", "state")`. `CH-F6-1` (`X18`) is the single four-case answer-custody gate (minus its retired revision branch under `[ap:95BZJ7]`), and `desk_relays` records custody transfers across its six `transfer_kind` values (`inbox_relay`, `escalate`, `ruling_to_manager`, `ruling_to_program`, `primary_relay`, `primary_revision`). `Room.answers_for` reads the single `answer:‹root_id›` row (zero answer-revision chain or 100-hop cap; revised rulings travel as superseding `steer` messages per `8a` CQ-2), while delivery remains the message row's state.
 
 Every managed write uses I-3's caller identity and in-transaction authority. The Desk may perform the Manager work its live permission grants, including `oc.sh backup decide` for a blocked delete. A ruling closing a session performs `oc.sh seat close ‹S›` and records its outcome before committing that ruling.
 
@@ -68,7 +68,7 @@ Every managed write uses I-3's caller identity and in-transaction authority. The
 
 `oc.sh desk ask-proxy` starts the stand-in on `agents/memory/proxy.md`, role `desk-grill`, through the dispatch act. Each round is a keyed ask, `grill:‹run›:‹round›`. The stand-in writes `oc.sh room answer M-‹n› --file F`; the Desk uses `oc.sh ring --on M-‹n›` and `Room.answers_for`, then keeps `grill: {used, proxy_session, rounds}` on the ruling. The `auto`, `required` and `off` program modes remain stored Desk facts.
 
-`oc.sh desk explain DR-…` is read-only ruling lookup. `oc.sh desk explain DR-… --write-report` explicitly starts a report; `--again` alone starts nothing. `desk finish` runs `desk explain --write-report` for the owed backlog in its foreground after its transaction. The ruling's own explanation state, worker and `report_ap` are the progress facts; a page's Result text or file presence is not completion. Existing pre-C7 report links remain historical and are not reused by new attempts.
+`oc.sh desk explain DR-…` is read-only ruling lookup by default (`--again` alone starts nothing). `oc.sh desk explain DR-… --write-report` (or `--owed`, exhausting `Room.desk_explanations_active`) opts in to capture one page (`point.capture`, zero birth-kind metadata), record `report_ap` via `Desk.record_report_ap`, and start a `desk-explain` worker; `desk finish` and `desk run-close` run foreground `desk explain --write-report` for rulings still lacking `report_ap`, and the five-minute tick re-finds any ruling still without one. There is no separate explanation-lifecycle state or worker-claim table (`[ap:95BZJ7]`): `report_ap` (`NULL` vs set) is the sole progress fact. Existing pre-C7 report links stay read-only in `pre_c7_report` and are never reused.
 
 ## Claims, deadlines and closing
 
