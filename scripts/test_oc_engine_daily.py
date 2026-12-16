@@ -93,14 +93,18 @@ def test_default_start_daily_seat_calls_posture_chooser_and_unpacks_seat_choice(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """WO 7 (F6): _default_start_daily_seat calls oc_seat_posture.choose_seat(neon_allowed=False) and unpacks SeatChoice."""
+    """WO 7 (F6) + [ap:L4KASY]/[ap:BFXY9D] WO-2 Option A: _default_start_daily_seat calls
+    oc_seat_posture.choose_seat(neon_allowed=False) and dispatches OpenCode DAILY_SEAT offline."""
     import oc_backend
+    import oc_client
     import oc_seat
     import oc_seat_posture
+    from engine.alloc import schema as alloc_schema
     from engine.desk import schema as desk_schema
     from engine.operations import schema as ops_schema
 
     store = _open_store(tmp_path)
+    alloc_schema.ensure(store)
     desk_schema.ensure(store)
     ops_schema.ensure(store)
     try:
@@ -126,17 +130,18 @@ def test_default_start_daily_seat_calls_posture_chooser_and_unpacks_seat_choice(
 
         monkeypatch.setattr(oc_seat, "dispatch_two_tx", _spy_dispatch)
 
-        host_calls: list[tuple[str, dict[str, Any]]] = []
+        create_calls: list[dict[str, Any]] = []
 
-        class _FakeHost:
-            def call(self, verb: str, **params: Any) -> dict[str, Any]:
-                host_calls.append((verb, dict(params)))
-                sid = f"cc-daily-real-{len(host_calls)}"
-                with store.write("state") as tx:
-                    _seed_daily_session(tx, sid, engine="claude", started_at=2000.0, close_requested_at=None)
-                return {"session": sid}
+        def _fake_create_session(**kwargs: Any) -> dict[str, Any]:
+            create_calls.append(dict(kwargs))
+            return {"id": f"ses_daily_real_{len(create_calls)}"}
 
-        monkeypatch.setattr(oc_backend, "connect", lambda **_kw: _FakeHost())
+        monkeypatch.setattr(oc_client, "oc_create_session", _fake_create_session)
+        monkeypatch.setattr(
+            oc_backend,
+            "connect",
+            lambda **_kw: (_ for _ in ()).throw(AssertionError("OpenCode DAILY_SEAT must not connect to Claude host")),
+        )
 
         # 1. Direct call to _default_start_daily_seat (not bypassed via start_seat).
         folder = tmp_path / "daily" / "DP-direct"
@@ -149,45 +154,70 @@ def test_default_start_daily_seat_calls_posture_chooser_and_unpacks_seat_choice(
             env={},
             catalog=None,
         )
-        assert direct_res["session"] == "cc-daily-real-1"
+        assert direct_res["session"] == "ses_daily_real_1"
         assert isinstance(direct_res["message_id"], int)
         assert len(choose_calls) == 1
         assert choose_calls[0]["kwargs"]["neon_allowed"] is False
+        assert choose_calls[0]["kwargs"]["agent"] == oc_engine.DAILY_SEAT["agent"]
         assert choose_calls[0]["kwargs"]["model"] == oc_engine.DAILY_SEAT["model"]
         assert choose_calls[0]["kwargs"]["variant"] == oc_engine.DAILY_SEAT["effort"]
         assert choose_calls[0]["kwargs"]["catalog"] is not None
         assert len(dispatch_calls) == 1
-        assert dispatch_calls[0]["engine"] == "claude"
+        assert dispatch_calls[0]["engine"] == "opencode"
+        assert dispatch_calls[0]["agent"] == oc_engine.DAILY_SEAT["agent"]
         assert dispatch_calls[0]["model"] == oc_engine.DAILY_SEAT["model"]
         assert dispatch_calls[0]["requested_model"] == oc_engine.DAILY_SEAT["model"]
         assert dispatch_calls[0]["requested_ladder"] is None
         assert dispatch_calls[0]["requested_rung"] is None
         assert dispatch_calls[0]["variant"] == oc_engine.DAILY_SEAT["effort"]
+        assert dispatch_calls[0]["cwd"] is None
+        assert dispatch_calls[0]["system_prompt"] is None
         assert dispatch_calls[0]["attested_job_start"] is True
-        assert dispatch_calls[0]["cwd"] == str(folder)
-        assert isinstance(dispatch_calls[0]["system_prompt"], str) and dispatch_calls[0]["system_prompt"]
-        assert host_calls[0][0] == "launch"
-        assert host_calls[0][1]["attested_job_start"] is True
+        assert len(create_calls) == 1
 
-        # 2. Production daily(direct=True) with default start_seat=None runs _default_start_daily_seat end-to-end.
-        res = oc_engine.daily(
-            now=2000.0,
-            direct=True,
-            store=store,
-            run_root=tmp_path / "daily",
-            env={},
-        )
-        assert res["state"] == "started"
-        assert res["code"] == 0
-        assert res["session"] == "cc-daily-real-2"
-        assert len(choose_calls) == 2
-        assert len(host_calls) == 2
+        row1 = store.read(
+            "SELECT engine, started_by_job, close_on_done FROM sessions WHERE id = 'ses_daily_real_1'"
+        )[0]
+        assert row1["engine"] == "opencode"
+        assert row1["started_by_job"] == "job:oc-engine-daily"
+        assert row1["close_on_done"] == 1
 
-        # M1 message committed as job:oc-engine-daily.
-        msgs = store.read("SELECT sender, \"to\", kind, key FROM messages WHERE \"to\" = 'cc-daily-real-2'")
-        assert len(msgs) == 1
-        assert msgs[0]["sender"] == "job:oc-engine-daily"
-        assert msgs[0]["key"] == f"engine-daily:{res['run']}"
+        # 2. Production daily(direct=True) with default start_seat=None runs _default_start_daily_seat end-to-end
+        # on a fresh store so Part 1's open daily row does not collide once Unit 2 lands I-16 daily_session_counted.
+        e2e_dir = tmp_path / "e2e"
+        e2e_dir.mkdir()
+        store2 = _open_store(e2e_dir)
+        alloc_schema.ensure(store2)
+        desk_schema.ensure(store2)
+        ops_schema.ensure(store2)
+        try:
+            res = oc_engine.daily(
+                now=2000.0,
+                direct=True,
+                store=store2,
+                run_root=tmp_path / "daily",
+                env={},
+            )
+            assert res["state"] == "started"
+            assert res["code"] == 0
+            assert res["session"] == "ses_daily_real_2"
+            assert len(choose_calls) == 2
+            assert len(create_calls) == 2
+
+            row2 = store2.read(
+                "SELECT engine, started_by_job, close_on_done FROM sessions WHERE id = 'ses_daily_real_2'"
+            )[0]
+            assert row2["engine"] == "opencode"
+            assert row2["started_by_job"] == "job:oc-engine-daily"
+            assert row2["close_on_done"] == 1
+
+            # M1 message committed as job:oc-engine-daily.
+            msgs = store2.read("SELECT sender, \"to\", kind, key FROM messages WHERE \"to\" = 'ses_daily_real_2'")
+            assert len(msgs) == 1
+            assert msgs[0]["sender"] == "job:oc-engine-daily"
+            assert msgs[0]["key"] == f"engine-daily:{res['run']}"
+        finally:
+            store2.close()
     finally:
         store.close()
 
@@ -343,23 +373,22 @@ def test_daily_start_refused_while_daily_row_counted_including_close_requested_a
 ) -> None:
     """Unit 2 expected-red (I-16 daily-count seam in scripts/engine/state/sessions.py::start not yet landed on base 53d0a3f11):
     daily concurrency admission for open and close-requested-but-alive rows belongs solely to core I-16 sessions.start (WO 6 / F3)."""
-    from engine.state import CoreExtensions, StateRefused, process as state_process, sessions as state_sessions
+    from engine.alloc import schema as alloc_schema
+    from engine.operations import schema as ops_schema
+    from engine.state import process as state_process, sessions as state_sessions, start_write_modules
 
     store = _open_store(tmp_path)
+    alloc_schema.ensure(store)
+    ops_schema.ensure(store)
     try:
         with store.write("state") as tx:
             _seed_daily_session(tx, "cc-daily-alive", started_at=1900.0, close_requested_at=1950.0)
 
         monkeypatch.setattr(identity, "attested_unit", lambda **_kw: ("job", "oc-engine-daily"))
-        monkeypatch.setattr(
-            identity,
-            "load_extension_fillers",
-            lambda *_a, **_kw: CoreExtensions(hooks={}, store_modules={}, contexts={}, pieces=()),
-        )
         monkeypatch.setattr(state_process, "read_process", lambda *_a, **_kw: "alive")
 
         def _start_via_core_i16(**kw: Any) -> dict[str, Any]:
-            with kw["store"].write("state") as tx:
+            with kw["store"].write(start_write_modules()) as tx:
                 state_sessions.start(
                     tx,
                     core_row={
@@ -371,7 +400,7 @@ def test_daily_start_refused_while_daily_row_counted_including_close_requested_a
                         "parent": None,
                         "role": "worker",
                         "model": None,
-                        "requested_model": "openai/gpt-6-sol",
+                        "requested_model": oc_engine.DAILY_SEAT["model"],
                         "requested_ladder": None,
                         "requested_rung": None,
                         "generation": None,

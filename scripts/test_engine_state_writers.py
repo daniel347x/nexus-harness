@@ -21,11 +21,14 @@ from engine.state import (
     CoreExtensions,
     FillerLoadError,
     StateRefused,
+    close_write_modules,
     messages,
     process,
     programs,
+    resume_write_modules,
     schema,
     seal_write_modules,
+    seat_write_modules,
     sessions,
 )
 from engine.store import Store
@@ -51,10 +54,12 @@ _CATALOG: dict[str, Any] = {
 def _open_store(path: Path | None = None) -> Store:
     store = Store.memory() if path is None else Store.open(path, create=True)
     schema.ensure(store)
+    from engine.alloc import schema as alloc_schema
     from engine.login import schema as login_schema
     from engine.operations import schema as operations_schema
     from engine.purge import schema as purge_schema
     from engine.supervision import schema as supervision_schema
+    alloc_schema.ensure(store)
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
     login_schema.ensure(store)
@@ -74,6 +79,7 @@ def _write_ownership_toml(
     families_toml: str = "message_key_families = []\n",
     extra_actors_toml: str = "",
     include_f4: bool = True,
+    include_f8: bool = True,
 ) -> Path:
     path = tmp_path / name
     f4_block = (
@@ -83,6 +89,13 @@ def _write_ownership_toml(
         'interfaces = ["X14"]\n'
         'store_modules = []\n'
     )
+    f8_block = (
+        '[[extension_fillers]]\n'
+        'piece = "F8"\n'
+        'factory = "engine.operations.fillers:build_f8_fillers"\n'
+        'interfaces = ["X1", "X5", "X7", "X21"]\n'
+        'store_modules = ["operations"]\n'
+    )
     if include_f4 and 'piece = "F4"' not in fillers_toml:
         if fillers_toml.strip() == "extension_fillers = []":
             fillers_toml = f4_block
@@ -90,6 +103,13 @@ def _write_ownership_toml(
             fillers_toml = fillers_toml.rstrip() + "\n\n" + f4_block
         else:
             fillers_toml = f4_block
+    if include_f8 and 'piece = "F8"' not in fillers_toml:
+        if fillers_toml.strip() == "extension_fillers = []":
+            fillers_toml = f8_block
+        elif fillers_toml.lstrip().startswith("[["):
+            fillers_toml = fillers_toml.rstrip() + "\n\n" + f8_block
+        else:
+            fillers_toml = f8_block
     actors = (
         '[[non_session_actors]]\n'
         'id = "job:oc-engine-daily"\n'
@@ -301,7 +321,7 @@ def _first_input(key: str, sender: str = "ses_mgr", delivery: str = "steer") -> 
 def test_every_seating_writes_seat_input():
     store = _open_store()
     try:
-        with store.write("state") as tx:
+        with store.write(seat_write_modules()) as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
             programs.birth(tx, id="[ap:P10001]", kind="full", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
             _seed_session(tx, "ses_c1", role="conductor", program="[ap:P10001]")
@@ -349,7 +369,7 @@ def test_every_seating_writes_seat_input():
 def test_insert_returns_sealed_instead_of_waiting():
     store = _open_store()
     try:
-        with store.write("state") as tx:
+        with store.write(seal_write_modules()) as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
             programs.birth(tx, id="[ap:P10002]", kind="full", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
             _seed_session(tx, "ses_w1", role="worker", program="[ap:P10002]")
@@ -389,7 +409,7 @@ def test_insert_returns_sealed_instead_of_waiting():
 def test_carry_into_sealed_program_returned():
     store = _open_store()
     try:
-        with store.write("state") as tx:
+        with store.write(seal_write_modules()) as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
             programs.birth(tx, id="[ap:P10003]", kind="full", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
             _seed_session(tx, "ses_c1", role="conductor", program="[ap:P10003]", seat="program:[ap:P10003]", seat_number=1, holds_seat=1)
@@ -422,7 +442,7 @@ def test_carry_into_sealed_program_returned():
 def test_seat_is_one_cas_with_carries():
     store = _open_store()
     try:
-        with store.write("state") as tx:
+        with store.write(seat_write_modules()) as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
             programs.birth(tx, id="[ap:P10004]", kind="full", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
             _seed_session(tx, "ses_c1", role="conductor", program="[ap:P10004]", seat="program:[ap:P10004]", seat_number=1, holds_seat=1, covered_seq=1)
@@ -675,7 +695,7 @@ def test_seat_authority_four_cases(tmp_path, monkeypatch):
 def test_birth_seat_number_is_one():
     store = _open_store()
     try:
-        with store.write("state") as tx:
+        with store.write(seat_write_modules()) as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
             programs.birth(tx, id="[ap:P10006]", kind="quick", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
             _seed_session(tx, "ses_lead", role="conductor", program="[ap:P10006]")
@@ -700,7 +720,7 @@ def test_birth_seat_number_is_one():
 def test_first_bind_needs_number():
     store = _open_store()
     try:
-        with store.write("state") as tx:
+        with store.write(seat_write_modules()) as tx:
             _seed_session(tx, "ses_mgr", role="manager")
             with pytest.raises(StateRefused) as exc:
                 sessions.seat(
@@ -721,7 +741,7 @@ def test_first_bind_needs_number():
 def test_number_refused_when_seat_has_one():
     store = _open_store()
     try:
-        with store.write("state") as tx:
+        with store.write(seat_write_modules()) as tx:
             _seed_session(tx, "ses_m1", role="manager", seat="role:primary", seat_number=408, holds_seat=1)
             _seed_session(tx, "ses_m2", role="manager")
 
@@ -928,7 +948,7 @@ def test_carry_skips_a_superseded_root():
 def test_seal_returns_waiting_messages():
     store = _open_store()
     try:
-        with store.write("state") as tx:
+        with store.write(seal_write_modules()) as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
             programs.birth(tx, id="[ap:P10015]", kind="full", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
             _seed_session(tx, "ses_w1", role="worker", program="[ap:P10015]")
@@ -1425,7 +1445,7 @@ def test_seal_and_stop_bind_alloc_state_pair_from_single_registry(tmp_path, monk
             ),
         )
         monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg_f3)
-        assert seal_write_modules() == ("alloc", "state")
+        assert seal_write_modules() == ("alloc", "operations", "state")
 
         with store.write("state") as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
@@ -1448,25 +1468,25 @@ def test_seal_and_stop_bind_alloc_state_pair_from_single_registry(tmp_path, monk
             assert res["sealed"] is True
         assert [r["program"] for r in store.read("SELECT program FROM alloc_seal_log")] == ["[ap:P10023]"]
 
-        # sessions.stop opens ("alloc", "state") on kind='done' and plain "state" on kind='partial'.
+        # sessions.stop opens ("alloc", "operations", "state") on kind='done' and ("operations", "state") on kind='partial'.
         sessions.stop(store, caller="ses_w1", covers=m1["id"], kind="partial", env={}, now=130.0)
         sessions.stop(store, caller="ses_w1", covers=m2["id"], kind="done", env={}, now=140.0)
-        assert stop_seen_modules == [frozenset({"state"}), frozenset({"alloc", "state"})]
+        assert stop_seen_modules == [frozenset({"operations", "state"}), frozenset({"alloc", "operations", "state"})]
 
-        # 2. Without F3 declared (only F5), seal_write_modules() returns "state" and stop(kind='done') uses "state".
+        # 2. Without F3 declared (only F5 + required F8), seal_write_modules() returns ("operations", "state") and stop(kind='done') uses ("operations", "state").
         cfg_no_f3 = _write_ownership_toml(
             tmp_path,
             name="no_f3.toml",
             fillers_toml=f'[[extension_fillers]]\npiece = "F5"\nfactory = "{mod_name}:make_f5"\ninterfaces = ["X5"]\n',
         )
         monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg_no_f3)
-        assert seal_write_modules() == "state"
+        assert seal_write_modules() == ("operations", "state")
         with store.write("state") as tx:
             m3, _ = messages.insert_message(tx, key="k-stop-m3", kind="steer", sender="ses_mgr", to="ses_w1", body="c", delivery="steer")
             _mark_passed(tx, m3["id"], passed_to="ses_w1", passed_seq=3)
         stop_seen_modules.clear()
         sessions.stop(store, caller="ses_w1", covers=m3["id"], kind="done", env={}, now=150.0)
-        assert stop_seen_modules == [frozenset({"state"})]
+        assert stop_seen_modules == [frozenset({"operations", "state"})]
     finally:
         store.close()
 
@@ -1494,7 +1514,7 @@ def test_seal_ends_tenures_closes_open_sessions_calls_x6_x7_and_leaves_passing_r
 
     store = _open_store()
     try:
-        with store.write("state") as tx:
+        with store.write(seal_write_modules()) as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
             programs.birth(tx, id="[ap:P10024]", kind="full", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
             _seed_session(tx, "agy_lead", engine="antigravity", role="conductor", program="[ap:P10024]")
@@ -1584,7 +1604,7 @@ def test_reopen_calls_x12_purge_fence(tmp_path, monkeypatch):
 
     store = _open_store()
     try:
-        with store.write("state") as tx:
+        with store.write(seal_write_modules()) as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
             programs.birth(tx, id="[ap:P10025]", kind="full", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
             programs.seal(tx, id="[ap:P10025]", caller="ses_mgr", env={}, now=110.0)
@@ -1758,7 +1778,7 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
 
     def make_f3(ctx: Any) -> dict[str, Any]:
         def x7_hook(tx: Any, **kw: Any) -> None:
-            assert tx.modules == frozenset({"alloc", "state"})
+            assert tx.modules == frozenset({"alloc", "operations", "state"})
             tx.execute("INSERT INTO alloc_quick_seal_log(program) VALUES (?)", (kw["program"],))
             x7_calls.append(kw)
 
@@ -1786,10 +1806,8 @@ def test_stop_close_on_done_and_quick_lead_done_seals_unless_keep_mark(tmp_path,
     store = _open_store()
     try:
         mark_schema.ensure(store)
-        store.schema(
-            "alloc",
-            (("CREATE TABLE IF NOT EXISTS alloc_quick_seal_log (program TEXT NOT NULL)",),),
-        )
+        with store.write("alloc") as atx:
+            atx.execute("CREATE TABLE IF NOT EXISTS alloc_quick_seal_log (program TEXT NOT NULL)")
 
         with store.write("state") as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
@@ -2262,7 +2280,7 @@ def test_seat_refuses_closed_holder_and_program_mismatch_and_calls_x12_x2(tmp_pa
 def test_seat_program_writes_gone_ring_supersedes_prev_and_returns_superseded_on_opencode_successor():
     store = _open_store()
     try:
-        with store.write("state") as tx:
+        with store.write(seat_write_modules()) as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
             programs.birth(tx, id="[ap:P10031]", kind="full", started_by="ses_mgr", excluded_families=[], env={}, now=100.0)
             _seed_session(tx, "cc_c1", engine="claude", role="conductor", program="[ap:P10031]")
@@ -2457,7 +2475,7 @@ def test_withdraw_waiting_and_resolve_not_known_with_x15_and_rule7_claude_gate(t
 
     store = _open_store()
     try:
-        with store.write("state") as tx:
+        with store.write(seal_write_modules()) as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
             _seed_session(tx, "ses_sender", role="worker")
             _seed_session(tx, "ses_rando", role="worker")
@@ -2583,7 +2601,7 @@ def test_program_pointers_and_notes_ap_cas(tmp_path, monkeypatch):
 
     store = _open_store()
     try:
-        with store.write("state") as tx:
+        with store.write(seal_write_modules()) as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
             programs.birth(
                 tx, id="[ap:P10037]", kind="full", started_by="ses_mgr", excluded_families=[],
@@ -2619,7 +2637,7 @@ def test_program_pointers_and_notes_ap_cas(tmp_path, monkeypatch):
 def test_opencode_two_tx_model_switch_clears_before_and_writes_on_2xx_without_witness():
     store = _open_store()
     try:
-        with store.write("state") as tx:
+        with store.write(close_write_modules()) as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
             programs.birth(tx, id="[ap:P10038]", kind="full", started_by="ses_mgr", excluded_families=["rule:no_chinese"], env={}, now=100.0)
             _seed_session(
@@ -2712,7 +2730,7 @@ def test_x11_per_engine_proofs_and_neon_immutable_setup_receipt():
         )["code"] == "not_recorded"
 
         # 2. Neon immutable setup receipt + Claude clear_model + OpenCode confirm_model guard + protected seating CAS.
-        with store.write("state") as tx:
+        with store.write(seat_write_modules()) as tx:
             _seed_session(tx, "ses_mgr", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
             programs.birth(tx, id="[ap:P10039]", kind="full", started_by="ses_mgr", excluded_families=["rule:no_chinese"], env={}, now=100.0)
             _seed_session(tx, "cc_p", engine="claude", role="conductor", program="[ap:P10039]", requested_model="anthropic/claude-opus-4-6")
@@ -2787,7 +2805,7 @@ def test_host_output_commit_two_case_fence_and_post_drain_run_scope_clear(tmp_pa
 
     store = _open_store(tmp_path / "engine.sqlite3")
     try:
-        with store.write("state") as tx:
+        with store.write(resume_write_modules()) as tx:
             _seed_session(tx, "ses_sender", role="worker")
             _seed_session(tx, "agy_h1", engine="antigravity", role="worker", boot_id="boot-A")
             _seed_session(tx, "agy_h2", engine="antigravity", role="worker", boot_id="boot-A")
