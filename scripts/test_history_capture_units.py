@@ -298,3 +298,94 @@ def test_systemctl_and_sudo_have_no_subprocess_timeout_and_fail_loudly(tmp_path,
     )
     with pytest.raises(RuntimeError, match='empty UnitFileState'):
         units.timer_status()
+
+
+def _write_history_registry(path, *, manager='system', omit=()):
+    rows = []
+    for service, timer in units.UNIT_PAIRS:
+        if timer in omit:
+            continue
+        rows.append(
+            f'[[units]]\nunit = "{service}"\nowner_unit = "unit7"\n'
+            f'manager = "{manager}"\nclass = "timer_job"\n'
+            f'timer = "{timer}"\nhalt_class = "pause"\n'
+        )
+    path.write_text('\n'.join(rows), encoding='utf-8')
+    return path
+
+
+def test_x12_registry_derives_user_manager_and_refuses_missing_or_mismatched(tmp_path, monkeypatch):
+    fake_home = tmp_path / 'home'
+    fake_home.mkdir()
+    monkeypatch.setattr(units.Path, 'home', classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(units.os, 'geteuid', lambda: 1001)
+    monkeypatch.setattr(
+        units.pwd,
+        'getpwuid',
+        lambda uid: SimpleNamespace(pw_name='dev', pw_gid=2222, pw_dir=str(fake_home)),
+    )
+    monkeypatch.setattr(units.grp, 'getgrgid', lambda gid: SimpleNamespace(gr_name='staff'))
+
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        assert 'timeout' not in kwargs
+        calls.append(tuple(argv))
+        if argv[:3] == ['systemctl', '--user', 'show']:
+            out = (
+                f'Id={units.TIMER}\nLoadState=loaded\nActiveState=active\n'
+                'UnitFileState=enabled\nNeedDaemonReload=no\n'
+            )
+            return subprocess.CompletedProcess(argv, 0, out, '')
+        return subprocess.CompletedProcess(argv, 0, '', '')
+
+    monkeypatch.setattr(units.subprocess, 'run', fake_run)
+
+    # Synthetic user-manager registry installs to ~/.config/systemd/user with zero sudo and uses systemctl --user.
+    user_reg = _write_history_registry(tmp_path / 'user.toml', manager='user')
+    user_dir = fake_home / '.config' / 'systemd' / 'user'
+    user_dir.mkdir(parents=True)
+    referent = tmp_path / 'mask-target'
+    referent.write_bytes(b'untouched')
+    (user_dir / units.TIMER).symlink_to(referent)
+
+    assert units.install_capture_units(registry_path=user_reg) == 0
+    assert not (user_dir / units.TIMER).is_symlink()
+    assert referent.read_bytes() == b'untouched'
+    assert all((user_dir / name).is_file() for name in units.UNITS)
+    assert all(cmd[0] != 'sudo' for cmd in calls)
+    assert calls == [
+        ('systemctl', '--user', 'daemon-reload'),
+        *(('systemctl', '--user', 'enable', '--now', timer) for _, timer in units.UNIT_PAIRS),
+    ]
+    calls.clear()
+    assert units.timer_status(registry_path=user_reg) == 'enabled'
+    assert calls[0][:3] == ('systemctl', '--user', 'show')
+
+    # Missing timer row refuses fail-closed before any write or systemctl call.
+    calls.clear()
+    missing_dir = tmp_path / 'missing-out'
+    missing_reg = _write_history_registry(tmp_path / 'missing.toml', omit=('oc-census.timer',))
+    with pytest.raises(ValueError, match='timer_not_in_registry'):
+        units.install_capture_units(unit_dir=missing_dir, registry_path=missing_reg)
+    assert not missing_dir.exists() and calls == []
+
+    # Unreadable registry refuses fail-closed before any side effect.
+    with pytest.raises(OSError):
+        units.install_capture_units(unit_dir=missing_dir, registry_path=tmp_path / 'no-such.toml')
+    assert not missing_dir.exists() and calls == []
+
+    # Template manager mismatch (WantedBy=default.target vs system registry) refuses before any write or reload.
+    bad_here = tmp_path / 'bad-scripts'
+    (bad_here / 'systemd').mkdir(parents=True)
+    for name in units.UNITS:
+        (bad_here / 'systemd' / name).write_bytes((units.HERE / 'systemd' / name).read_bytes())
+    (bad_here / 'systemd' / 'oc-census.timer').write_text(
+        '[Unit]\n[Timer]\nOnCalendar=daily\n[Install]\nWantedBy=default.target\n',
+        encoding='utf-8',
+    )
+    sys_reg = _write_history_registry(tmp_path / 'sys.toml', manager='system')
+    monkeypatch.setattr(units, 'HERE', bad_here)
+    with pytest.raises(ValueError, match='timer_path_manager_mismatch'):
+        units.install_capture_units(unit_dir=missing_dir, registry_path=sys_reg)
+    assert not missing_dir.exists() and calls == []
