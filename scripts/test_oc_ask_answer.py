@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 import pytest
@@ -14,8 +16,7 @@ import oc_ask
 from engine import identity
 from engine.msg.store import Mail
 from engine.room import Room
-from engine.state import StateRefused
-from engine.state import schema as state_schema
+from engine.state import StateRefused, VALID_EXTENSION_INTERFACES, cutover
 from engine.store import Store
 
 
@@ -25,7 +26,14 @@ def _sha256(secret: str) -> str:
 
 def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "u4_4a_ask.sqlite3", create=True)
-    state_schema.ensure(store)
+    exts = identity.load_extension_fillers()
+    required_schemas = {"state"}
+    for iface in VALID_EXTENSION_INTERFACES:
+        for piece, _hook in exts.hooks_for(iface):
+            required_schemas.update(exts.store_modules_for(piece, iface))
+    for schema_name, ensure_fn in cutover.KEPT_SCHEMA_ENSURERS:
+        if schema_name in required_schemas:
+            ensure_fn(store)
     return store
 
 
@@ -50,6 +58,12 @@ def _seed_session(
     seat_number: int | None = None,
     holds_seat: int = 0,
     close_requested_at: float | None = None,
+    model: str | None = None,
+    requested_model: str | None = None,
+    context_tokens: int | None = None,
+    context_window: int | None = None,
+    context_at: float | None = None,
+    context_target: float | None = None,
 ) -> dict[str, str]:
     gen = 1 if engine in ("claude", "antigravity") else None
     secret = f"sec-{sid}" if engine in ("claude", "antigravity") else None
@@ -61,16 +75,20 @@ def _seed_session(
         tx.execute(
             """INSERT INTO sessions (
                 id, engine, program, socket, parent, role,
+                model, requested_model,
                 generation, boot_id, binding_sha256, run_dir,
                 seat, seat_number, holds_seat, covered_seq,
+                context_tokens, context_window, context_at, context_target,
                 started_at, close_requested_at, program_kind, close_on_done
-            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1000.0, ?, ?, 0)""",
+            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1000.0, ?, ?, 0)""",
             (
                 sid,
                 engine,
                 program,
                 socket,
                 role,
+                model,
+                requested_model,
                 gen,
                 boot_id,
                 bhash,
@@ -78,6 +96,10 @@ def _seed_session(
                 seat,
                 seat_number,
                 holds_seat,
+                context_tokens,
+                context_window,
+                context_at,
+                context_target,
                 close_requested_at,
                 "program" if program else "freestanding",
             ),
@@ -342,10 +364,22 @@ def test_g7_has_no_code_default_window_or_fraction() -> None:
     assert oc_ask.context_reading() is None
     assert oc_ask.context_reading(report={"occupancy_tokens": 450000, "window_tokens": 500000}) is None
     assert oc_ask.context_reading(report={"used": 450000, "window": 500000}) is None
-    assert oc_ask.context_reading(session={"context_tokens": 450000, "context_window": 500000}) is None
 
-    # Unknown reading never refuses
-    oc_ask.context_guard("cc-unknown-1", None)
+    # Session with fill but no exact profile / target returns structured not_known (zero guessed defaults)
+    sess_unknown = oc_ask.context_reading(session={"context_tokens": 450000, "context_window": 500000})
+    assert sess_unknown is not None
+    assert sess_unknown["state"] == "not_known"
+    assert sess_unknown["handoff"] is None
+    assert sess_unknown["land_by"] is None
+
+    # Unknown reading never refuses and explicitly states what was not known
+    unknown_out: list[str] = []
+    oc_ask.context_guard("cc-unknown-1", None, out=unknown_out.append)
+    assert any("not known" in line for line in unknown_out)
+
+    sess_unknown_out: list[str] = []
+    oc_ask.context_guard("cc-unknown-2", sess_unknown, out=sess_unknown_out.append)
+    assert any("not known" in line and "context_profiles.json" in line for line in sess_unknown_out)
 
     # Complete explicit reading warns at handoff and refuses at land-by unless force=True
     warnings: list[str] = []
@@ -360,6 +394,288 @@ def test_g7_has_no_code_default_window_or_fraction() -> None:
     forced_warnings: list[str] = []
     oc_ask.context_guard("cc-full-1", past, force=True, out=forced_warnings.append)
     assert len(forced_warnings) == 1
+
+
+def test_g7_reads_only_an_exact_ids_row_never_match_or_fallback() -> None:
+    """WO 17 / F15 (D4-23 b): strict exact case-insensitive row['ids'] only; never match regex or fallback:true."""
+    # Exact case-insensitive match succeeds
+    exact = oc_ask.context_reading(
+        session={
+            "context_tokens": 620_000,
+            "context_window": 1_000_000,
+            "context_at": 1797354000.0,
+            "model": "CLAUDE-OPUS-5-5",
+            "role": "worker",
+        }
+    )
+    assert exact is not None
+    assert exact["state"] == "warn"
+    assert exact["handoff"] == 0.6
+    assert exact["land_by"] == 0.65
+    assert exact["window"] == 1_000_000
+
+    # Matches regex `claude-opus-5[-.]5` and fallback `.*`, NOT in row['ids'] -> MUST be not_known
+    regex_only = oc_ask.context_reading(
+        session={
+            "context_tokens": 900_000,
+            "context_window": 1_000_000,
+            "context_at": 1797354000.0,
+            "model": "claude-opus-5-5-custom",
+            "role": "worker",
+        }
+    )
+    assert regex_only is not None
+    assert regex_only["state"] == "not_known"
+    assert regex_only["handoff"] is None
+    assert regex_only["land_by"] is None
+    assert "ids" in (regex_only["reason"] or "")
+
+    # Effective window takes min(reported window, profile window) for exact ids row
+    capped = oc_ask.context_reading(
+        session={
+            "context_tokens": 610_400,  # 70% of 872,000 (not 70% of 922,000)
+            "context_window": 922_000,
+            "context_at": 1797354000.0,
+            "model": "openai/gpt-6.2-sol",
+            "role": "worker",
+        }
+    )
+    assert capped is not None
+    assert capped["window"] == 872_000
+    assert capped["state"] == "refuse"
+    assert capped["land_by"] == 0.7
+
+
+def test_g7_launch_target_precedence_conductor_both_lines_worker_land_by_other_handoff() -> None:
+    """WO 17 / F15 (11-s11:35 D4-23 e): role-aware launch-target precedence over exact profile row."""
+    # Conductor: no launch target -> both lines are profile conductor (0.70), so 66% is ok (not worker's 0.65)
+    cond_prof = oc_ask.context_reading(
+        session={
+            "context_tokens": 660_000,
+            "context_window": 1_000_000,
+            "model": "claude-opus-5-5",
+            "role": "conductor",
+        }
+    )
+    assert cond_prof is not None
+    assert cond_prof["handoff"] == 0.7
+    assert cond_prof["land_by"] == 0.7
+    assert cond_prof["state"] == "ok"
+
+    # Conductor with launch target -> both lines equal launch target
+    cond_tgt = oc_ask.context_reading(
+        session={
+            "context_tokens": 750_000,
+            "context_window": 1_000_000,
+            "model": "claude-opus-5-5",
+            "role": "conductor",
+            "context_target": 0.80,
+        }
+    )
+    assert cond_tgt is not None
+    assert cond_tgt["handoff"] == 0.80
+    assert cond_tgt["land_by"] == 0.80
+    assert cond_tgt["state"] == "ok"
+
+    # Worker with launch target -> handoff stays profile's (0.60), land_by becomes launch target (0.80)
+    worker_tgt = oc_ask.context_reading(
+        session={
+            "context_tokens": 700_000,
+            "context_window": 1_000_000,
+            "model": "claude-opus-5-5",
+            "role": "worker",
+            "context_target": 0.80,
+        }
+    )
+    assert worker_tgt is not None
+    assert worker_tgt["handoff"] == 0.6
+    assert worker_tgt["land_by"] == 0.80
+    assert worker_tgt["state"] == "warn"
+
+    # Other role (manager) with launch target -> handoff=target, land_by=max(target, profile land_by)
+    mgr_lo = oc_ask.context_reading(
+        session={
+            "context_tokens": 580_000,
+            "context_window": 1_000_000,
+            "model": "claude-opus-5-5",
+            "role": "manager",
+            "context_target": 0.55,
+        }
+    )
+    assert mgr_lo is not None
+    assert mgr_lo["handoff"] == 0.55
+    assert mgr_lo["land_by"] == 0.65
+    assert mgr_lo["state"] == "warn"
+
+    mgr_hi = oc_ask.context_reading(
+        session={
+            "context_tokens": 720_000,
+            "context_window": 1_000_000,
+            "model": "claude-opus-5-5",
+            "role": "manager",
+            "context_target": 0.75,
+        }
+    )
+    assert mgr_hi is not None
+    assert mgr_hi["handoff"] == 0.75
+    assert mgr_hi["land_by"] == 0.75
+    assert mgr_hi["state"] == "ok"
+
+
+def test_ask_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(tmp_path: Path) -> None:
+    """WO 17 / F15: real Room.session G7 enforcement on oc_ask (exact sid and socket targets)."""
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_g7_asker", socket="[ap:ASKG70]")
+        _seed_session(
+            store,
+            "cc-g7-full",
+            engine="claude",
+            role="worker",
+            socket="[ap:SOCKG7]",
+            model="claude-opus-5-5",
+            context_tokens=660_000,
+            context_window=1_000_000,
+            context_at=1797354000.0,  # 2026-12-15T17:00:00Z
+        )
+        _seed_session(
+            store,
+            "cc-g7-warn",
+            engine="claude",
+            role="worker",
+            model="claude-opus-5-5",
+            context_tokens=620_000,
+            context_window=1_000_000,
+            context_at=1797354000.0,
+        )
+        _seed_session(
+            store,
+            "cc-g7-ok",
+            engine="claude",
+            role="worker",
+            model="claude-opus-5-5",
+            context_tokens=400_000,
+            context_window=1_000_000,
+            context_at=1797354000.0,
+        )
+        qf = _write_q(tmp_path, "qg7.md", "Context guard test.")
+        captures: list[str] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append(parent)
+            raise AssertionError("must not capture when G7 refuses")
+
+        # 1. Past land-by refuses without --force-context (both direct sid and socket target)
+        for target_arg in ("cc-g7-full", "[ap:SOCKG7]"):
+            with pytest.raises(oc_ask.Refused) as exc_info:
+                oc_ask.ask(
+                    oc_ask.build_parser().parse_args([target_arg, "--file", str(qf)]),
+                    store=store,
+                    env=asker_env,
+                    capture=forbid_capture,
+                )
+            msg = str(exc_info.value)
+            assert "context_past_land_by" in msg
+            assert "66%" in msg
+            assert "660,000 / 1,000,000" in msg
+            assert "2026-12-15T17:00:00Z" in msg
+            assert "65%" in msg
+            assert any("--force-context" in line for line in exc_info.value.after)
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+
+        # 2. --force-context sends anyway and warns once with fill and context_at
+        forced_lines: list[str] = []
+        rc_forced = oc_ask.ask(
+            oc_ask.build_parser().parse_args(
+                ["cc-g7-full", "--force-context", "--no-record", "--key", "g7-forced", "--file", str(qf)]
+            ),
+            store=store,
+            env=asker_env,
+            out=forced_lines.append,
+        )
+        assert rc_forced == 0
+        warn_forced = [line for line in forced_lines if "⚠️" in line]
+        assert len(warn_forced) == 1
+        assert "66%" in warn_forced[0] and "2026-12-15T17:00:00Z" in warn_forced[0] and "--force-context" in warn_forced[0]
+        assert Room.over(store).message_by_key("ask:ses_g7_asker:g7-forced")["ok"] is True
+
+        # 3. At/past handoff (62%) sends and warns once
+        warn_lines: list[str] = []
+        rc_warn = oc_ask.ask(
+            oc_ask.build_parser().parse_args(
+                ["cc-g7-warn", "--no-record", "--key", "g7-warn", "--file", str(qf)]
+            ),
+            store=store,
+            env=asker_env,
+            out=warn_lines.append,
+        )
+        assert rc_warn == 0
+        warns = [line for line in warn_lines if "⚠️" in line]
+        assert len(warns) == 1
+        assert "62%" in warns[0] and "2026-12-15T17:00:00Z" in warns[0] and "60%" in warns[0]
+
+        # 4. Below handoff (40%) sends cleanly with zero warnings or not_known messages
+        ok_lines: list[str] = []
+        rc_ok = oc_ask.ask(
+            oc_ask.build_parser().parse_args(
+                ["cc-g7-ok", "--no-record", "--key", "g7-ok", "--file", str(qf)]
+            ),
+            store=store,
+            env=asker_env,
+            out=ok_lines.append,
+        )
+        assert rc_ok == 0
+        assert not any("⚠️" in line or "not known" in line for line in ok_lines)
+    finally:
+        store.close()
+
+
+def test_ask_g7_not_known_fill_or_profile_sends_and_says_so(tmp_path: Path) -> None:
+    """WO 17 / F15: when fill or exact profile is not known, oc_ask sends anyway and prints what was not known."""
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_g7_nk_asker")
+        _seed_session(store, "ses_g7_no_fill", engine="opencode", model="openai/gpt-6.1-sol")
+        _seed_session(
+            store,
+            "agy-g7-no-profile",
+            engine="antigravity",
+            role="worker",
+            model="claude-opus-5-5-unlisted-regex-only",
+            context_tokens=900_000,
+            context_window=1_000_000,
+            context_at=1797354000.0,
+        )
+        qf = _write_q(tmp_path, "qnk.md", "Unknown reading send check.")
+
+        lines_fill: list[str] = []
+        rc1 = oc_ask.ask(
+            oc_ask.build_parser().parse_args(
+                ["ses_g7_no_fill", "--no-record", "--key", "nk-fill", "--file", str(qf)]
+            ),
+            store=store,
+            env=asker_env,
+            out=lines_fill.append,
+        )
+        assert rc1 == 0
+        assert any("not known" in line and "context_tokens" in line for line in lines_fill)
+        assert Room.over(store).message_by_key("ask:ses_g7_nk_asker:nk-fill")["ok"] is True
+
+        lines_prof: list[str] = []
+        rc2 = oc_ask.ask(
+            oc_ask.build_parser().parse_args(
+                ["agy-g7-no-profile", "--no-record", "--key", "nk-prof", "--file", str(qf)]
+            ),
+            store=store,
+            env=asker_env,
+            out=lines_prof.append,
+        )
+        assert rc2 == 0
+        assert any("not known" in line and "context_profiles.json" in line for line in lines_prof)
+        assert Room.over(store).message_by_key("ask:ses_g7_nk_asker:nk-prof")["ok"] is True
+    finally:
+        store.close()
 
 
 def test_ask_wait_observer_reads_message_by_key_only_and_exits_2_on_max(tmp_path: Path) -> None:
@@ -535,27 +851,24 @@ def test_wait_on_refuses_no_message_and_not_an_ask(tmp_path: Path) -> None:
         store.close()
 
 
-def test_cut_flags_rejected(tmp_path: Path) -> None:
+def test_cut_flags_rejected() -> None:
     ap = oc_ask.build_parser()
     for argv in (
         ["cc-1", "--when", "idle"],
         ["cc-1", "--when-idle", "300"],
+        ["--wait-on", "M-1", "--check-answer"],
+        ["cc-1", "--check-model", "claude-haiku-5-5:high"],
+        ["--wait-on", "M-1", "--check-model", "claude-haiku-5-5:high"],
     ):
         with pytest.raises(SystemExit) as exc:
             ap.parse_args(argv)
         assert exc.value.code == 2
 
-    # Pending D4-15 --check-answer refuses visibly without running
-    store = _open_store(tmp_path)
-    try:
-        with pytest.raises(oc_ask.Refused, match="pending_d4_15"):
-            oc_ask.ask(
-                ap.parse_args(["--wait-on", "M-1", "--check-answer"]),
-                store=store,
-                env={},
-            )
-    finally:
-        store.close()
+    # Dan's seven cuts [ap:CDRNX9]: CHECK_MODEL / --check-answer / --check-model removed from oc_ask.py
+    assert not hasattr(oc_ask, "CHECK_MODEL")
+    src = Path(oc_ask.__file__).read_text(encoding="utf-8")
+    for token in ("CHECK_MODEL", "--check-answer", "--check-model", "check_answer", "check_model"):
+        assert token not in src
 
 
 def test_answer_refused_when_non_session_sender(
@@ -569,10 +882,11 @@ def test_answer_refused_when_non_session_sender(
         mail = Mail(store)
 
         # Non-session sender (attested listed job) -> no_reply_address
+        real_cfg = (Path(__file__).resolve().parent.parent / "config" / "field_ownership.toml").read_text(encoding="utf-8")
+        fillers_prefix = real_cfg.split("[[non_session_actors]]", 1)[0].rstrip()
         cfg = tmp_path / "field_ownership.toml"
         cfg.write_text(
-            "extension_fillers = []\n"
-            "message_key_families = []\n\n"
+            f"{fillers_prefix}\n\n"
             "[[non_session_actors]]\n"
             'id = "job:oc-tripwire"\n'
             'kind = "job"\n'
@@ -680,49 +994,6 @@ def test_observe_answer_prints_recorded_returned_why_or_not_recorded(tmp_path: P
         joined_none = "\n".join(lines_none)
         assert "returned_why: not recorded" in joined_none
         assert "undelivered" not in joined_none
-    finally:
-        store.close()
-
-
-def test_standalone_check_model_refused_loudly(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    store = _open_store(tmp_path)
-    try:
-        asker_env = _seed_session(store, "ses_cm_asker", socket="[ap:ASKCM1]")
-        _seed_session(store, "cc-cm-target", engine="claude")
-        qf = _write_q(tmp_path, "qcm.md", "Standalone check-model test.")
-        captures: list[tuple[str, str]] = []
-
-        def forbid_capture(parent: str, title: str, body: str) -> str:
-            captures.append((parent, title))
-            raise AssertionError("must not capture on pending_4h refusal")
-
-        ap = oc_ask.build_parser()
-        for argv in (
-            ["cc-cm-target", "--check-model", "claude-haiku-5-5:high", "--file", str(qf)],
-            ["cc-cm-target", "--check-model", "", "--file", str(qf), "--no-record"],
-            ["--wait-on", "M-1", "--check-model", "claude-haiku-5-5:high"],
-        ):
-            with pytest.raises(oc_ask.Refused) as exc_info:
-                oc_ask.ask(ap.parse_args(argv), store=store, env=asker_env, capture=forbid_capture)
-            msg = str(exc_info.value)
-            assert "pending_4h" in msg
-            assert "--check-model" in msg
-            assert "D4-15" in msg
-            assert "11-s11-BVE3OL.md:27, :104, :154" in msg
-
-        # Verify CLI main() exits non-zero (4) before opening any store and prints refusal to stderr
-        capsys.readouterr()
-        rc = oc_ask.main(["cc-cm-target", "--check-model", "claude-haiku-5-5:high", "--file", str(qf), "--no-record"])
-        err = capsys.readouterr().err
-        assert rc == 4
-        assert "pending_4h" in err
-        assert "--check-model" in err
-
-        assert captures == []
-        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
     finally:
         store.close()
 
@@ -880,8 +1151,6 @@ def test_ask_explicit_empty_arguments_refused_before_opening_store(
         force_context=False,
         no_record=True,
         socket=None,
-        check_answer=False,
-        check_model=None,
     )
     with pytest.raises(oc_ask.Refused, match="invalid_argument.*--manager"):
         oc_ask.ask(ns_empty_mgr, store=None, env={}, capture=forbid_capture)
@@ -921,5 +1190,47 @@ def test_observe_answer_reports_dropped_or_null_answer_body_honestly(tmp_path: P
         assert rc2 == 4
         assert got2 is None
         assert any("not recorded" in line for line in lines2)
+    finally:
+        store.close()
+
+
+def test_ask_passes_wake_none_so_f6_x14_schedules_inbox_and_desk(tmp_path: Path) -> None:
+    """WO 13 / F11: oc_ask passes wake=None so F6 X14 schedules role:inbox/role:desk on 5m ticks and others get 'now'."""
+    src = Path(oc_ask.__file__).read_text(encoding="utf-8")
+    assert 'wake="now"' not in src
+    assert "wake='now'" not in src
+
+    store = _open_store(tmp_path)
+    try:
+        asker_env = _seed_session(store, "ses_x14_asker")
+        _seed_session(store, "cc-x14-target", engine="claude")
+        _seed_program(store, "[ap:PRGX14]")
+        qf = _write_q(tmp_path, "qx14.md", "Scheduled wake check.")
+
+        for key, cli in (
+            ("x14-inb", ["--manager", "inbox", "--file", str(qf), "--no-record", "--key", "x14-inb"]),
+            ("x14-dsk", ["--manager", "desk", "--file", str(qf), "--no-record", "--key", "x14-dsk"]),
+        ):
+            before = time.time()
+            rc = oc_ask.ask(oc_ask.build_parser().parse_args(cli), store=store, env=asker_env, out=lambda _s: None)
+            after = time.time()
+            assert rc == 0
+            row = Room.over(store).message_by_key(f"ask:ses_x14_asker:{key}")["data"]
+            assert row["wake"].startswith("at:"), row
+            tick = int(row["wake"][3:])
+            assert tick % 300 == 0
+            lo = (int(math.floor(before)) // 300 + 1) * 300
+            hi = (int(math.floor(after)) // 300 + 1) * 300
+            assert lo <= tick <= hi
+
+        for key, cli in (
+            ("x14-pri", ["--manager", "primary", "--file", str(qf), "--no-record", "--key", "x14-pri"]),
+            ("x14-prg", ["[ap:PRGX14]", "--file", str(qf), "--no-record", "--key", "x14-prg"]),
+            ("x14-sid", ["cc-x14-target", "--file", str(qf), "--no-record", "--key", "x14-sid"]),
+        ):
+            rc = oc_ask.ask(oc_ask.build_parser().parse_args(cli), store=store, env=asker_env, out=lambda _s: None)
+            assert rc == 0
+            row = Room.over(store).message_by_key(f"ask:ses_x14_asker:{key}")["data"]
+            assert row["wake"] == "now", row
     finally:
         store.close()
