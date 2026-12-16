@@ -21,7 +21,7 @@ GO_BODY = {
 
 
 def _cred_get(route, timeout):
-    assert route in {"/api/integration", "/api/credential"} and timeout == api.API_TIMEOUT
+    assert route in {"/api/integration", "/api/credential"} and timeout is None
     if route == "/api/integration":
         return [{"id": "opencode-go", "connections": [
             {"id": "cred_go_1", "type": "credential", "label": "Go Sub", "method": "key"},
@@ -100,3 +100,27 @@ def test_go_usage_direct_every_call_no_cache_or_secret_leak():
     assert first["ok"] is True
     assert second["ok"] is False and second["status"] == "not_known" and second["stale"] is False
     assert GO_KEY not in json.dumps(first) and GO_KEY not in json.dumps(second)
+
+
+def test_go_usage_default_fetch_passes_no_hardcoded_timeout(monkeypatch):
+    seen_timeouts: list[object] = []
+
+    class _Resp:
+        def read(self, _n: int = -1) -> bytes:
+            return json.dumps(GO_BODY).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    class _Opener:
+        def open(self, _req, timeout=None):
+            seen_timeouts.append(timeout)
+            return _Resp()
+
+    monkeypatch.setattr(api.urllib.request, "build_opener", lambda *a: _Opener())
+    reading = go.go_usage(credential_get=_cred_get, now=NOW)
+    assert reading["ok"] is True
+    assert seen_timeouts == [None]

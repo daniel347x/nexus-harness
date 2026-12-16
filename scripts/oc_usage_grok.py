@@ -119,7 +119,7 @@ def parse_grok(body: Any) -> dict:
 
 def _credential_data(route: str, get: Callable[..., Any] | None) -> Any:
     try:
-        return (get or api._credential_get)(route, timeout=api.API_TIMEOUT)
+        return api._call_credential_get(get, route)
     except Exception as error:
         kind = "integration" if route == "/api/integration" else "credential"
         raise api.ProviderError(f"OpenCode {kind} read failed ({api._error_name(error)})") from None
@@ -175,7 +175,7 @@ def _decorate(reading: dict, expires: float | None) -> dict:
 #   id=oc-usage-grok@grok_usage,
 #   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=Direct stateless read of the Grok CLI billing endpoint using the active or explicitly named xAI subscription OAuth token in memory; zero cache, flock, backoff, or read-time wake; expired or rejected tokens return auth_needed naming oc.sh usage --provider grok --renew.,
+#   comment=Direct stateless read of the Grok CLI billing endpoint using the active or explicitly named xAI subscription OAuth token in memory; zero cache, flock, backoff, read-time wake, or hardcoded local read deadline; expired or rejected tokens return auth_needed naming oc.sh usage --provider grok --renew.,
 # ]
 def grok_usage(*, credential_id: str | None = None, fetch: Callable[[str, dict], Any] | None = None,
                now: float | None = None, credential_get: Callable[..., Any] | None = None,
@@ -192,7 +192,7 @@ def grok_usage(*, credential_id: str | None = None, fetch: Callable[[str, dict],
         if expires is not None and expires <= current:
             raise api.AuthNeededError(f"Grok subscription access token expired; {RENEW_HINT}")
         if fetch is None:
-            fetch = lambda url, headers: api.http_json(url, headers, timeout=api.API_TIMEOUT)
+            fetch = api.http_json
         try:
             body = fetch(spec["url"], spec["headers"](token))
         except api.UsageHTTPError as error:
@@ -235,7 +235,7 @@ def _refresh_check_in_s(seat_roles_path: Path | None = None) -> int:
 #   id=oc-usage-grok@refresh,
 #   slice_labels=opc-basic,opc-provider-billing,
 #   kind=ast,
-#   comment=R19 explicit Grok refresh act (oc.sh usage --provider grok --renew): reads check_in_s strictly for oc_usage_grok.refresh from config/seat_roles.toml (fail-closed, zero default), dispatches ONE rowed OpenCode worker session via oc_seat.dispatch_two_tx (close_on_done=0, no_wait=True) without polling or scraping outcome, then reads grok_usage directly at the act.,
+#   comment=R19 explicit Grok refresh act (oc.sh usage --provider grok --renew): reads check_in_s strictly for oc_usage_grok.refresh from config/seat_roles.toml (fail-closed, zero default), dispatches ONE rowed OpenCode worker session via oc_seat.dispatch_two_tx threading check_in_s into Tx 1 start_args["until"] (close_on_done=0, no_wait=True) without polling or scraping outcome, then reads grok_usage directly at the act.,
 # ]
 def refresh(
     *,
@@ -286,6 +286,7 @@ def refresh(
             m1_key=f"grok-refresh:{uuid4().hex}",
             close_on_done=0,
             no_wait=True,
+            check_in_s=check_in_s,
             dispatch_args={"launcher": REFRESH_LAUNCHER, "check_in_s": check_in_s},
             env=env,
             now=now,

@@ -81,7 +81,7 @@ def route_data(rows, route):
 
 
 def credential_get(route, timeout):
-    assert route in {"/api/integration", "/api/credential"} and timeout == api.API_TIMEOUT
+    assert route in {"/api/integration", "/api/credential"} and timeout is None
     return route_data(credentials(), route)
 
 
@@ -245,3 +245,66 @@ def test_account_suffix_uses_label_or_identity_or_not_recorded_never_main():
     assert api.account_suffix({"account": {"label": None, "identity": None, "active": None}}) == " · not recorded"
     assert api.account_suffix({"account": {"label": "work", "identity": "cred_abc", "active": False}}) == " · work · not active"
     assert "main" not in api.account_suffix({"account": {}})
+
+
+def test_no_hardcoded_local_http_deadlines_across_usage_api_and_oc_usage(monkeypatch):
+    import oc_client
+    import oc_usage
+
+    assert not hasattr(api, "API_TIMEOUT")
+    assert not hasattr(api, "HTTP_TIMEOUT")
+    assert not hasattr(oc_usage, "TIMEOUT")
+
+    seen_open: list[dict] = []
+
+    class _Resp:
+        def __init__(self, payload: bytes):
+            self._payload = payload
+
+        def read(self, _n: int = -1) -> bytes:
+            return self._payload
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    class _Opener:
+        def open(self, req, timeout=None):
+            seen_open.append({"url": req.full_url, "timeout": timeout})
+            return _Resp(json.dumps(KIMI_BODY).encode("utf-8"))
+
+    monkeypatch.setattr(api.urllib.request, "build_opener", lambda *a: _Opener())
+
+    # _request_json and http_json pass timeout=None by default (zero 8s/20s deadline).
+    assert api._request_json("https://example.invalid/a", {}) == KIMI_BODY
+    assert api.http_json("https://example.invalid/b", {}) == KIMI_BODY
+    assert [row["timeout"] for row in seen_open] == [None, None]
+
+    # active_api_key with default get calls oc_client.oc_get with NO timeout= kwarg.
+    oc_calls: list[tuple[tuple, dict]] = []
+
+    def fake_oc_get(path, *args, **kwargs):
+        oc_calls.append(((path, *args), dict(kwargs)))
+        assert "timeout" not in kwargs and args == ()
+        return route_data(credentials(), path)
+
+    monkeypatch.setattr(oc_client, "oc_get", fake_oc_get)
+    key, acct = api.active_api_key("kimi-code-plan-global")
+    assert key == KIMI_KEY and acct["identity"] == "cred_fixture"
+    assert [c[0] for c in oc_calls] == [("/api/integration",), ("/api/credential",)]
+
+    # active_api_key also supports a 1-arg get(route) callback cleanly.
+    seen_one_arg: list[str] = []
+    key2, _ = api.active_api_key(
+        "kimi-code-plan-global",
+        get=lambda route: (seen_one_arg.append(route) or route_data(credentials(), route)),
+    )
+    assert key2 == KIMI_KEY and seen_one_arg == ["/api/integration", "/api/credential"]
+
+    # read_provider default fetch passes timeout=None (never a hardcoded 8s/20s deadline).
+    seen_open.clear()
+    reading = api.read_provider("kimi", now=NOW)
+    assert reading["ok"] is True
+    assert len(seen_open) == 1 and seen_open[0]["timeout"] is None

@@ -77,7 +77,6 @@ CLAUDE_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
 CLAUDE_SOURCE = "api/oauth/usage · bound F1 Claude profile+usage"
 CHATGPT_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CHATGPT_SOURCE = "wham/usage · direct Codex login"
-TIMEOUT = oc_usage_api.HTTP_TIMEOUT
 
 Fetch = Callable[[str, dict], Any]
 

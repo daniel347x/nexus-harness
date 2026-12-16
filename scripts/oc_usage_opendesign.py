@@ -36,10 +36,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _get_json(url: str, headers: dict) -> Any:
-    """One bounded GET without redirects; neither response bodies nor request details become errors."""
+    """One direct GET without redirects; neither response bodies nor request details become errors."""
     try:
         request = urllib.request.Request(url, headers=headers, method="GET")
-        with urllib.request.build_opener(_NoRedirect()).open(request, timeout=api.API_TIMEOUT) as response:
+        with urllib.request.build_opener(_NoRedirect()).open(request) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as error:
         status, retry = error.code, api._retry_after((error.headers or {}).get("Retry-After"))
