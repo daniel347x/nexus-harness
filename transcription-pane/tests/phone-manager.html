@@ -209,7 +209,7 @@
     check('Read Aloud uses the actual V2 row callback and shared player for its saved inert reading',d.querySelector('.ra-overlay').textContent.includes('A saved reading of the current plan.')&&phoneFixture.ra.fetches.length>0);
     d.querySelector('.ra-close').click();
     edit('');phoneFixture.refineText='Dictated words.';el('mic').click();
-    await until(()=>w.opcComposer.get().state().recorder.mode==='recording','recording');
+    await until(()=>phoneFixture.audioWorklet&&w.opcComposer.get().state().recorder.mode==='recording','microphone capture');
     const samples=new w.Int16Array(16000);samples.fill(7);phoneFixture.audioWorklet.port.onmessage({data:samples});el('mic').click();
     await until(()=>box.value==='Dictated words.','dictated chunk');
     check('Dictation places one transcribed and refined chunk in the shown core pill through the actual microphone control',phoneFixture.dictationReads===1&&
