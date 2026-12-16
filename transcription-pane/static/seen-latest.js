@@ -604,7 +604,7 @@
     function rounds(key, items, {epoch = null, tasks = [], end = true, outline = null, history = null, reads = null,
       seam = null, membership = items} = {}) {
       tally();  // the round under way: whatever of it is on screen now is no longer new
-      const ledger = ledgerOf(key), on = shown(), store = reads && !reads.gone?.() && (reads.available || reads.status?.() === 'unavailable') ? reads : null;
+      const ledger = ledgerOf(key), on = shown(), store = reads && !reads.gone?.() && (reads.available || reads.status?.() === 'error' || reads.status?.() === 'unavailable') ? reads : null;
       // An exact repeat (the same window array and element references, outline object, epoch, end, History mode and
       // task facts) regroups nothing: callers replace their items array when the conversation grows, so the window,
       // its grouping and the task labels are the same. Only the read marks are judged again, over the memoized list.
@@ -1045,7 +1045,7 @@
   async function markAllRead(doc, rounds, reads, tracker, button = null) {
     const keys = (rounds?.rounds || []).filter(entry => entry.read === false && entry.info.readKey).map(entry => entry.info.readKey);
     tracker?.quiet?.();
-    if (!reads || reads.gone?.() || !(reads.available || reads.status?.() === 'unavailable') || !keys.length) return 0;
+    if (!reads || reads.gone?.() || !(reads.available || reads.status?.() === 'error' || reads.status?.() === 'unavailable') || !keys.length) return 0;
     const receipt = await reads.setMany(Object.fromEntries(keys.map(key => [key, true])));
     if (!receipt) return 0;
     const confirmed = receipt.chunks.filter(chunk => chunk.state === 'confirmed').reduce((n, chunk) => n + chunk.keys.length, 0);
@@ -1268,9 +1268,10 @@
   function samePaint(a, b) { return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((value, i) => value === b[i]); }
   // Everything one Rounds-list entry is drawn from: the row and its round, the message or reply text and place, the wake
   // label, the tools and times, the opened round, its ☆, and the store, marks, menus, hold, width and note the body reads.
-  // ROW_PAINT_WIDTH is where the list's width sits in the result (the note text stays last: step 7 compares it there;
-  // the painter's aloud slot sits right after the width).
+  // ROW_PAINT_WIDTH is where the list's width sits in the result (the painter's aloud slot sits right after the width,
+  // and ROW_PAINT_NOTE is the note-text slot compared by step 7's noteChanged check).
   const ROW_PAINT_WIDTH = 39;
+  const ROW_PAINT_NOTE = ROW_PAINT_WIDTH + 3;
   function rowPaintKey(row, ctx) {
     const {round: {id, info, state, read}, message, key, item, whole} = row;
     return [key, id, state, read,
@@ -1297,7 +1298,7 @@
   // ]
   function paintRounds(list, rounds, {shown, jump, stars = null, desk = false, notedOnly = false, reads = null, opened = null, you = 'You', hold = null, onNoteLayout = null, rowSource = null, aloud = null}) {
     const s = rounds || none, doc = list.ownerDocument, had = [...list.children], keep = new Map(had.map(li => [li.dataset.key, li]));
-    const usable = kind => kind && !kind.gone?.() && (kind.available || kind.status?.() === 'unavailable');
+    const usable = kind => kind && !kind.gone?.() && (kind.available || kind.status?.() === 'error' || kind.status?.() === 'unavailable');
     const store = usable(stars?.store) ? stars.store : null, only = !!(store && stars.only), marks = usable(reads) ? reads : null;
     const notes = !!store && typeof store.noteLine === 'function' && typeof store.noteButton === 'function', menus = !!store && typeof store.itemMenu === 'function';
     const tags = globalThis.opcItemTags || null;
@@ -1517,7 +1518,7 @@
         const at = li.more || null;
         if (at ? li.aloud.nextSibling !== at : li.lastChild !== li.aloud) li.insertBefore(li.aloud, at);
       } else if (li.aloud) { li.aloud.remove(); li.aloud = null; li.aloudFn = null; }
-      if (li.paintKey && li.paintKey[li.paintKey.length - 1] !== sig[sig.length - 1]) noteChanged = true;
+      if (li.paintKey && li.paintKey[ROW_PAINT_NOTE] !== sig[ROW_PAINT_NOTE]) noteChanged = true;
       li.paintKey = sig;
       rewritten.push({li, before: before || null});
       return li;

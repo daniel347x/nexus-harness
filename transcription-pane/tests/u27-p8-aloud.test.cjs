@@ -410,4 +410,51 @@ test('U27 P8 aloud changes its key slot and an unchanged key touches no row', as
     assert.equal(f.rowOps(), 0, 'no DOM method runs on any row for an unchanged key');
     assert.equal(f.list.ops, 0, 'the list itself is untouched');
   });
+
+  await t.test('noteChanged compares the note-text slot (index 42), not the trailing tags.offered slot', () => {
+    const doc = makeDoc();
+    const list = new Element('ul', doc);
+    list.id = 'd-rounds-list';
+    list.clientWidth = WIDTH;
+    list._connected = true;
+    let noteText = 'initial note', offered = false;
+    const context = {
+      setTimeout, clearTimeout, performance: {now: () => 0}, queueMicrotask: fn => fn(),
+      opcItemTags: {attach() {}, appearance: () => '', chips: () => null, offered: () => offered},
+    };
+    context.globalThis = context;
+    vm.createContext(context);
+    vm.runInContext(source, context, {filename: 'seen-latest.js'});
+    const data = rounds();
+    const store = {
+      available: true, gone: () => false, isStarred: () => false,
+      noteOf: key => key === 'msg-a' ? noteText : '',
+      noteLine(g, h, cls) { const n = doc.createElement('div'); n.className = cls; return n; },
+      noteButton(g, h, cls) { const n = doc.createElement('button'); n.className = cls; return n; },
+    };
+    const paint = () => context.opcSeenLatest.paintRounds(list, data, {
+      shown: new Set(), jump: () => {}, hold: null, opened: null, you: 'You',
+      stars: {store, only: false}, reads: null,
+    });
+    paint();
+    list._roundSpansStale = false;
+    offered = true;
+    paint();
+    assert.equal(list._roundSpansStale, false, 'toggling tags.offered alone must not flip noteChanged');
+    noteText = 'updated note text';
+    paint();
+    assert.equal(list._roundSpansStale, true, 'changing a row note must mark round spans stale');
+  });
+
+  await t.test('rebuilt marks status error keeps stars store usable until gone', () => {
+    const f = fixture(doc => {
+      const s = noteStore(doc);
+      s.available = false;
+      s.status = () => 'error';
+      return s;
+    });
+    f.paint();
+    const row = f.row('you:u-a');
+    assert.ok(row.querySelector('.round-star'), 'stars stay usable on cold read error when not gone');
+  });
 });
