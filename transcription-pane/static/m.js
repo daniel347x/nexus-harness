@@ -261,14 +261,14 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@registerPhoneComposers,
   //   slice_labels=opc-pane,opc-composer,
   //   kind=ast,
-  //   comment=Bind the real phone context provider delivery and launch adapters once independently of DOM mounts. Main Sends carry the explicit chosen target; the New Manager box captures its runtime, model, thinking and opening text at the tap and launches through POST /api/launch-manager. Only the main box opts into the core's background structure pass between chunks. Views never own an adapter queue or another word store.,
+  //   comment=Bind the real phone context provider delivery and launch adapters once independently of DOM mounts. Main Sends carry the explicit chosen target; the New Manager and ↳ New sub-session boxes capture their runtime, model, thinking and opening text at the tap and launch through POST /api/launch-manager. Only the main box opts into the core's background structure pass between chunks. Views never own an adapter queue or another word store.,
   // ]
   function registerPhoneComposers() {
     const ports=phoneComposerPorts();
     // Dan, 2026-12-13: structure while no chunk is en route; later chunks follow its completion.
     composer.register('main',{...ports,capture:capturedSendTarget,backgroundStructure:true,
       refine:ports.refine,structure:ports.structure,send:phoneSendDelivery});
-    composer.register('new',{...ports,capture:()=>captureLaunch('new'),
+    for (const which of Object.keys(ADDED)) composer.register(which,{...ports,capture:()=>captureLaunch(which),
       refine:ports.refine,structure:ports.structure,
       send:async context=>phoneLaunchManager({...context.to,sendId:context.sendId,added:context.text})});
   }
@@ -1494,7 +1494,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
             },
             onNewSession:kind=>{
               showPhoneView('chat');
-              if (kind === 'sub') { notice('New sub-session launch is not offered on the Destination 2 routes; use New Manager.', true); return; }
+              if (kind === 'sub') { void phoneOpenNewSub(); return; }
               void phoneOpenNewManager();
             },
             onOpenProgram:handle=>phoneOpenInView(handle,{from:'programs',where:'Programs'}),
@@ -1789,7 +1789,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@setChatMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The chat row's ⋯ (between ⤒ First and maximize): a drop-down holding ＋ New Manager; it closes as the form opens, and on an outside tap, Escape, a view change or the model sheet.,
+  //   comment=The chat row's ⋯ (between ⤒ First and maximize): a drop-down holding ＋ New Manager and ↳ New sub-session; it closes as either form opens, and on an outside tap, Escape, a view change or the model sheet.,
   // ]
   function setChatMenu(open) {
     $('chat-menu').hidden=!open; $('chat-more').setAttribute('aria-expanded',String(open));
@@ -1805,12 +1805,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     $('refine-choices').hidden=!open; $('refine-menu').setAttribute('aria-expanded',String(open));
   }
 
-  // New Manager on the locked Destination 2 route: POST /api/launch-manager with the composer's retained send id as
-  // operationId and the explicit engine/model/effort, then one keyed POST /api/send of the opening message to the
-  // returned sid directly through Mail.send, then live Room state reads. No launch journal, watch timer or retry.
-  const ADDED={new:{what:'your paragraphs',start:'Start',send:'new-start',status:'new-status'}};
+  // New Manager and ↳ New sub-session on the locked Destination 2 route: POST /api/launch-manager with the composer's
+  // retained send id as operationId and the explicit engine/model/effort (plus subSessionOf/name/opening for ↳), then
+  // live Room state reads. No launch journal, watch timer or retry.
+  const ADDED={sub:{what:'the reason',start:'Send',send:'sub-send',status:'sub-status'},new:{what:'your paragraphs',start:'Start',send:'new-start',status:'new-status'}};
   // The choices stay in the launch's box after it closes; its status lives outside the box.
-  function newStatus(value, error=false) { notice(value,error,'new-status'); }
+  function newStatus(value, error=false) { notice(value,error,$('new-choices')?.parentNode === $('sub-choices-slot') ? 'sub-status' : 'new-status'); }
+  function subStatus(value, error=false) { notice(value,error,'sub-status'); }
   function placeChoices(slot) {
     const choices=$('new-choices'), home=$(slot);
     if (choices && home && choices.parentNode !== home) home.append(choices);
@@ -1900,15 +1901,24 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     if (open) composer.openBox('new','new',null);
     else if (composer.state().stack.includes('new')) composer.closeBox('new');
   }
+  function setSubForm(open) {
+    if (!$('sub-form')) return;
+    $('sub-form').hidden=!open; $('new-sub')?.setAttribute('aria-expanded',String(open));
+    if (open) composer.openBox('sub','sub',null);
+    else if (composer.state().stack.includes('sub')) composer.closeBox('sub');
+  }
   function renderNewManager() {
     const launching=state.launch?.phase === 'launching';
     // Refine and Start share the core's list; a running Refine does not block the Start tap.
     $('new-start').disabled=launching || !composer.state().owner; text($('new-start'),launching ? 'Starting…' : 'Start');
-    $('new').dataset.busy=String(!!state.launch); $('chat-more').dataset.busy=String(!!state.launch);  // ＋ pulses inside ⋯, so ⋯ does too
+    if ($('sub-send')) { $('sub-send').disabled=launching || !composer.state().owner; text($('sub-send'),launching ? 'Starting…' : 'Send'); }
+    $('new').dataset.busy=String(!!state.launch);
+    if ($('new-sub')) $('new-sub').dataset.busy=String(!!state.launch);
+    $('chat-more').dataset.busy=String(!!state.launch);  // ＋ and ↳ pulse inside ⋯, so ⋯ does too
     for (const which of Object.keys(ADDED)) paintAdded(which);
   }
   async function phoneOpenNewManager() {
-    setMoreMenu(false); setChatMenu(false); placeChoices('new-choices-slot'); setNewForm(true); showRuntimePanels();
+    setMoreMenu(false); setChatMenu(false); setSubForm(false); placeChoices('new-choices-slot'); setNewForm(true); showRuntimePanels();
     void loadFirstMessages(true).catch(e=>newStatus('Default first messages unavailable ('+e.message+'); a launch now sends none.',true));
     if (state.launch) return; // its own status line is already saying how the launch goes
     newStatus('A fresh conversation with today’s Manager prompt; its first message goes out when it is ready.'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
@@ -1922,24 +1932,71 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     newChoice();
   }
   // @beacon[
+  //   id=opc-pane@phoneOpenNewSub,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Phone ↳ New sub-session opening names the newest primary's next letter from Room's state.managers (manager-order.js nextSub), fills its saved default opening from /api/claude/first-messages, shares ＋ New Manager's runtime/model/thinking controls, and mounts the reason box on the shared composer.,
+  // ]
+  async function phoneOpenNewSub() {
+    setMoreMenu(false); setChatMenu(false); setNewForm(false); placeChoices('sub-choices-slot'); setSubForm(true); subStatus(''); showRuntimePanels();
+    notice('',false,'new-status');
+    const order=globalThis.opcManagerOrder, names=state.managers.map(managerNames), next=order?.nextSub?.(names), form=$('sub-form');
+    if (!next) {
+      text($('sub-title'),'New sub-session'); form.dataset.name=''; form.dataset.managerSession='';
+      return subStatus(names.some(n=>order?.parse?.(...n)) ? 'The newest Manager-Session has no letter left after z.' :
+        'No numbered Manager-Session in the list yet: nothing to start a sub-session of.',true);
+    }
+    text($('sub-title'),'Sub-session '+next.id+' of '+next.parent);
+    const box=$('sub-text');
+    if (form.dataset.name !== next.name || !box.value.trim()) {
+      try { box.value=order.opening((await loadFirstMessages()).subSession,next.name); }
+      catch (e) { return subStatus('Sub-session first message unavailable: '+e.message,true); }
+    }
+    form.dataset.name=next.name; form.dataset.managerSession=next.id || '';
+    if ($('sub-status').dataset.error !== 'true')
+      subStatus('Say the reason in its own box (Refine, After --- and RA&S work there as in the text box), choose the runtime, model and thinking, then Send: it starts '+next.name+' with the first message and your reason after it.');
+    const words=$('sub-added') || box;
+    words.focus(); try { words.setSelectionRange(words.value.length,words.value.length); } catch (_) { /* focus is enough */ }
+  }
+  // @beacon[
+  //   id=opc-pane@phoneLaunchNewSub,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Phone ↳ New sub-session Send captures the named sub-session, editable opening, runtime, model and effort at the tap and submits through the shared composer onto phoneLaunchManager (POST /api/launch-manager with subSessionOf and opening).,
+  // ]
+  async function phoneLaunchNewSub() {
+    return submitLaunch('sub');
+  }
+  // @beacon[
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=New Manager on the locked Destination 2 route: one POST /api/launch-manager with the composer's retained send id as operationId and the explicit engine/model/effort from the form or the app metadata catalog, then one keyed POST /api/send of the opening message to the returned sid directly through Mail.send, then live Room reads (GET /api/v2/managers and GET /api/v2/sessions/<sid>). Any refusal, missing sid or unreadable reply throws with the server's own words so the core keeps the form's words. No launch journal, watch timer, second launch or automatic retry.,
+  //   comment=New Manager and ↳ New sub-session on the locked Destination 2 route: one POST /api/launch-manager with the composer's retained send id as operationId and the explicit engine/model/effort from the form or app metadata catalog; for ↳ (subSessionOf N from NNN-x), includes subSessionOf, name and opening so the server births role='manager_sub' with opening as M1 and skips a duplicate /api/send; for ＋ New Manager, sends the opening via one keyed POST /api/send to session:<sid>; then live Room reads (GET /api/v2/managers and GET /api/v2/sessions/<sid>). No launch journal, watch timer, second launch or automatic retry.,
   // ]
   async function phoneLaunchManager(given={}) {
+    const isSub=!!given.sub;
+    const setForm=isSub ? setSubForm : setNewForm;
+    const sayStatus=isSub ? subStatus : newStatus;
+    const label=isSub ? 'New sub-session' : 'New Manager';
     const runtime=given.runtime || newRuntime();
-    const name=String(given.name ?? $('new-name').value ?? '').trim();
+    const name=String(given.name ?? (isSub ? $('sub-form')?.dataset?.name : $('new-name').value) ?? '').trim();
+    const managerSession=String(('managerSession' in given ? given.managerSession : (isSub ? $('sub-form') : $('new-form'))?.dataset?.managerSession) || '').trim();
+    const subMatch=managerSession ? /^(\d+)-[a-z]$/i.exec(managerSession) : null;
+    const subSessionOf=subMatch ? Number(subMatch[1]) : null;
     const defaults=runtime === 'opencode' ? {model:null,effort:null} : phoneLaunchDefaults(runtime);
     const model=String(given.model ?? $('new-model').value ?? '').trim() || defaults.model || '';
     const effort=String(given.effort ?? $('new-effort').value ?? '').trim() || defaults.effort || '';
-    if (!globalThis.crypto?.randomUUID) { newStatus('This browser cannot allocate an operation id; nothing was launched.',true); throw new Error('operation id unavailable'); }
-    if (runtime !== 'opencode' && !model) { newStatus('Nothing started: no model is typed and the model catalog (/api/app/metadata) gave no launch default · type the model and thinking, or Retry the catalog in Refine setup.',true); throw new Error('no model'); }
-    if (runtime !== 'opencode' && !effort) { newStatus('Nothing started: no thinking level is chosen and the model catalog gave no default.',true); throw new Error('no effort'); }
+    if (!globalThis.crypto?.randomUUID) { sayStatus('This browser cannot allocate an operation id; nothing was launched.',true); throw new Error('operation id unavailable'); }
+    if (isSub && (!name || subSessionOf === null)) { sayStatus('Open ↳ New sub-session again: no sub-session is named yet.',true); throw new Error('no sub-session named'); }
+    if (runtime !== 'opencode' && !model) { sayStatus('Nothing started: no model is typed and the model catalog (/api/app/metadata) gave no launch default · type the model and thinking, or Retry the catalog in Refine setup.',true); throw new Error('no model'); }
+    if (runtime !== 'opencode' && !effort) { sayStatus('Nothing started: no thinking level is chosen and the model catalog gave no default.',true); throw new Error('no effort'); }
     const operationId=typeof given.sendId === 'string' && given.sendId ? given.sendId : crypto.randomUUID();
     const added=typeof given.added === 'string' ? given.added : '';
     let opening=null;
-    if (given.defaultOpening === false) {
+    if (isSub) {
+      opening=firstOpening(typeof given.opening === 'string' ? given.opening : ($('sub-text')?.value || ''), added, true);
+      if (!opening.trim()) { sayStatus('The first message is empty; nothing was started.',true); throw new Error('empty opening'); }
+    } else if (given.defaultOpening === false) {
       opening=firstOpening('', added);
     } else {
       try {
@@ -1952,29 +2009,38 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       }
     }
     if (opening && !opening.trim()) opening=null;
-    setNewForm(false);
-    $('new-name').blur();
+    setForm(false);
+    if (!isSub) $('new-name').blur();
     state.launch={phase:'launching',runtime,engine:runtime,name,operationId,started:Date.now()};
     renderNewManager();
-    newStatus('Starting '+(name || 'the new Manager')+' · '+engineLabel(runtime)+(runtime === 'opencode' ? '…' : ' · '+model+' · thinking '+effort+'…')+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
+    sayStatus('Starting '+(name || label)+' · '+engineLabel(runtime)+(runtime === 'opencode' ? '…' : ' · '+model+' · thinking '+effort+'…')+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
     let data;
     try {
-      const body={operationId,engine:runtime,...(runtime === 'opencode' ? {} : {model,effort})};
+      const body={
+        operationId,
+        engine:runtime,
+        ...(runtime === 'opencode' ? {} : {model,effort}),
+        ...(subSessionOf !== null ? {subSessionOf,...(name ? {name} : {}),...(opening ? {opening} : {})} : {}),
+      };
       data=await apiJson('/api/launch-manager', body);
     } catch (e) {
-      state.launch=null; setNewForm(true); renderNewManager();
-      newStatus('New Manager not started: '+e.message+' · nothing changed; your draft and current Manager are kept.',true);
-      throw new Error('New Manager not started: '+e.message);
+      state.launch=null; setForm(true); renderNewManager();
+      sayStatus(label+' not started: '+e.message+' · nothing changed; your draft and current Manager are kept.',true);
+      throw new Error(label+' not started: '+e.message);
     }
     const sid=typeof data.sid === 'string' && data.sid ? data.sid : null;
     if (!sid) {
       state.launch=null; renderNewManager();
-      newStatus('New Manager reply named no sid; check Manager Sessions before sending.',true);
+      sayStatus(label+' reply named no sid; check Manager Sessions before sending.',true);
       throw new Error('launch-manager replied without sid');
+    }
+    if (isSub && $('sub-form')) {
+      if ($('sub-text')) $('sub-text').value='';
+      $('sub-form').dataset.name=''; $('sub-form').dataset.managerSession='';
     }
     state.launch={...state.launch,sid,phase:'waiting'}; renderNewManager();
     let openingError=null;
-    if (opening) {
+    if (opening && subSessionOf === null) {
       const openingKey=typeof given.openingSendId === 'string' && given.openingSendId ? given.openingSendId : crypto.randomUUID();
       try {
         await apiJson('/api/send', {target:'session:'+sid, messageUuid:openingKey, original:opening, submitted:opening.trim(), reply_segments:null, delivery:'queue'});
@@ -1991,11 +2057,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     await refreshRoomState(sid);
     state.launch=null; renderNewManager();
     if (openingError) {
-      newStatus('New Manager started ('+sid+') but its opening message was not acknowledged: '+openingError.message+' · the words stay in the form.',true);
+      sayStatus(label+' started ('+sid+') but its opening message was not acknowledged: '+openingError.message+' · the words stay in the form.',true);
       throw new Error('Opening message failed: '+openingError.message);
     }
-    newStatus((name || 'New Manager')+' started · '+sid+(opening ? ' · first message sent' : ' · no opening message')+'.');
-    notice((name || 'New Manager')+' is selected'+(opening ? ' · its first message was sent.' : '.'),false,'status');
+    sayStatus((name || label)+' started · '+sid+(opening ? ' · first message sent' : ' · no opening message')+'.');
+    notice((name || label)+' is selected'+(opening ? ' · its first message was sent.' : '.'),false,'status');
     return {acknowledged:true, sid};
   }
   function firstOpening(text, added, sub=false) {
@@ -2004,9 +2070,11 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     return added.trim() ? (text.trim() ? text.replace(/\s+$/,'')+'\n\n' : '')+added.trim() : text;
   }
   function captureLaunch(which) {
-    const form=$('new-form'), name=String($('new-name').value || '').trim(), runtime=newRuntime();
-    const defaults=runtime === 'opencode' ? null : phoneLaunchDefaults(runtime);
-    return {launch:true,title:name,name,sub:false,runtime,opening:null,defaultOpening:$('new-opening')?.checked !== false,
+    const sub=which === 'sub', form=$(sub ? 'sub-form' : 'new-form'), name=String((sub ? form?.dataset?.name : $('new-name').value) || '').trim(), runtime=newRuntime();
+    const managerSession=String(form?.dataset?.managerSession || '').trim() || undefined;
+    const template=sub ? ($('sub-text')?.value || '') : null, defaults=runtime === 'opencode' ? null : phoneLaunchDefaults(runtime);
+    return {launch:true,title:name,name,sub,runtime,opening:template,defaultOpening:!sub && $('new-opening')?.checked !== false,
+      ...(managerSession ? {managerSession} : {}),
       openingSendId:crypto.randomUUID(),manager:capturedManager(),
       ...(runtime === 'opencode' ? {} : {model:$('new-model').value.trim() || defaults?.model || '',effort:$('new-effort').value || defaults?.effort || ''})};
   }
@@ -2027,7 +2095,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const pill=composer.state().shown[which], box=$(which+'-added'), to=captureLaunch(which);
     const out=composer.send(pill,{to,refineFirst,afterBreak,selectionStart:box.selectionStart,selectionEnd:box.selectionEnd});
     if (out.refused) { addedSay(which,out.refused,true);return Promise.resolve({reason:out.refused}); }
-    if (!out.state.stack.includes(which)) setNewForm(false);
+    if (!out.state.stack.includes(which)) (which === 'sub' ? setSubForm : setNewForm)(false);
     const release=refineFirst ? holdScreenAwake() : ()=>{};
     return waitCorePill(pill).then(result=>{
       const s=composer.state(), failed=s.pills[pill], current=s.pills[s.shown[which]];
@@ -3732,10 +3800,13 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     // ⋯ in the chat row (setChatMenu): its launch items close it as they open (or close) their forms.
     $('chat-more').addEventListener('click',()=>setChatMenu($('chat-menu').hidden));
     $('new').addEventListener('click',()=>{ setChatMenu(false); return $('new-form').hidden ? void phoneOpenNewManager() : setNewForm(false); });
+    $('new-sub')?.addEventListener('click',()=>{ setChatMenu(false); return $('sub-form').hidden ? void phoneOpenNewSub() : setSubForm(false); });
     $('new-close').addEventListener('click',()=>setNewForm(false));
+    $('sub-close')?.addEventListener('click',()=>setSubForm(false));
     $('first-save').addEventListener('click',()=>void saveFirstMessages(false));
     $('first-restore').addEventListener('click',()=>void saveFirstMessages(true));
     $('new-form').addEventListener('submit',event=>{event.preventDefault(); void phoneLaunchNewBox();});
+    $('sub-form')?.addEventListener('submit',event=>{event.preventDefault(); void phoneLaunchNewSub();});
     mountLaunchComposers();
     $('new-runtime').addEventListener('change',()=>{showRuntimePanels();});
     for (const id of ['new-model','new-effort']) for (const kind of ['input','change'])
@@ -3747,7 +3818,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     document.addEventListener('keydown',event=>{
       if (event.key !== 'Escape') return;
       const addedMenu=Object.keys(ADDED).find(which=>$(which+'-more-menu')?.hidden === false || $(which+'-ras-menu')?.hidden === false);
-      if (addedMenu) setAddedMenu(addedMenu); else if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('refine-choices').hidden) setRefineMenu(false); else if (!$('chat-menu').hidden) setChatMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
+      if (addedMenu) setAddedMenu(addedMenu); else if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('refine-choices').hidden) setRefineMenu(false); else if (!$('chat-menu').hidden) setChatMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false); else if ($('sub-form') && !$('sub-form').hidden) setSubForm(false);
     });
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});
     $('key').addEventListener('change',()=>saveSetting('refine_'+provider()+'_api_key',$('key').value.trim()));
@@ -3788,7 +3859,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   composer.subscribe(()=>composerProblem(null,mainPill(),'paint'));
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,bindManager,readChat:()=>v2ConvCtrl?.refresh?.(true),observeState:()=>refreshRoomState(state.selected),refreshRoomState,
     paste:phonePaste,refine:()=>phoneRefine(),refineBreak:()=>phoneRefine('break'),send:()=>phoneSend(),refineSend:phoneRefineAndSend,interrupt:phoneInterrupt,reconnect:phoneReconnect,closeSession:phoneCloseSession,recheck:phoneRecheck,refineView:phoneRefineView,closeRefineView,poll,showView:showPhoneView,
-    readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchNewBox,first:phoneFirst,latest:phoneLatest,
+    readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:phoneLaunchNewBox,openNewSub:phoneOpenNewSub,launchNewSub:phoneLaunchNewSub,first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,rounds:setRounds,
     leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:phoneApplyTune,readTune,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,state,
     starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,

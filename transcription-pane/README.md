@@ -2250,11 +2250,12 @@ current behavior only.
   moves into whichever box is open, desktop and phone alike, so the two never differ; Native Claude
   and Opus 5.5 / xhigh by default). Dan says the reason, picks the runtime if Claude is
   not the one that works (OpenCode → persona, catalog model such as `openai/gpt-6.1-sol-fast`,
-  thinking such as `xhigh`), and presses **Send**, which launches `Manager-Session-219-b` through
-  New Manager's own path and sends that text as its first message (an OpenCode sub-session gets
-  the same journaled first-message intent an OpenCode New Manager gets). The OpenCode route never
+  thinking such as `xhigh`), and presses **Send**, which posts `subSessionOf` (and `opening`) to
+  `POST /api/launch-manager`, births a `manager_sub` row under primary `N` with that opening as its
+  first message (M1), and never sends the opening a second time. The OpenCode route never
   touches the Claude host, so it is the crisis route while that host is down. The pane never runs
-  `oc.sh session sub` itself: the new sub-session does, per [ap:M8T0EO], and stamps
+  `oc.sh session sub` itself: the new sub-session runs it per [ap:M8T0EO], creating its sub-Dock and
+  page, recording its `NNN-x` label and page on its own `manager_sub` row, and stamping
   `--session 219-b` from then on.
 * **＋ and ↳ in the conversation's top row** (desktop): the same two buttons as glyphs, the words in
   their tooltips, at the very right of `#history-topbar`, siblings of the ribbon and never inside it
