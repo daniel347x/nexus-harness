@@ -1,4 +1,4 @@
-"""Dan's temporary hard-coded exclusion: standing and background work never uses Neon.
+"""Dan's temporary Neon background exclusion, with the December 16 memory Desk exception.
 
 This is a launch policy, not the future standing-agent registry. It neither stops
 existing sessions nor changes boom gatherers/answerers, wall-clock optimizers,
@@ -64,12 +64,12 @@ def background_role(*, standing_role=None, row=None, launcher=None, role=None) -
 #   id=background-seat-policy@check_launch,
 #   slice_labels=opc-basic,opc-allocator,opc-agents-prompts,
 #   kind=ast,
-#   comment=Refuse Neon aliases and actual Antigravity models for standing and background role row or launcher stamps using agent_catalog routing facts, before any launch effects and independent of posture closures and editable ladders. Boom gatherers and boom answerers (MGR_TOOL.boom, oc_view.research, oc_view.answer), wall-clock optimizers and Towers (ANALYST.wallclock, ANALYST.tower), ordinary program workers, Conductors and human Managers remain allowed on Neon.,
+#   comment=Refuse Neon aliases and actual Antigravity models for standing and background role row or launcher stamps before effects and independent of posture or ladders, except the exact memory.desk launcher authorized on December 16. Existing boom gatherer and answerer optimizer Tower ordinary worker Conductor and human Manager allowances remain unchanged; other memory and standing launchers remain excluded.,
 # ]
 def check_launch(*, agent=None, model=None, standing_role=None, row=None, launcher=None, role=None) -> None:
-    """Raise before starting Neon background work; no override or posture bypass."""
+    """Raise before Neon background work except the exact authorized memory Desk launcher."""
     background = background_role(standing_role=standing_role, row=row, launcher=launcher, role=role)
-    if background and is_neon(agent=agent, model=model):
+    if background and str(launcher or "").strip() != "memory.desk" and is_neon(agent=agent, model=model):
         raise ValueError(
             f"Neon is forbidden for standing or background role {background}: "
             "Dan's explicit instruction, December 7, 2026. Choose any non-Neon seat. Nothing started."

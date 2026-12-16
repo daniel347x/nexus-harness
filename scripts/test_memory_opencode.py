@@ -69,7 +69,7 @@ def test_opencode_memory_kinds_keep_registry_birth_owner(runtime, monkeypatch, t
     assert written["run"] == "DK-registry"
 
 
-@pytest.mark.parametrize("kind", ["desk", "proxy"])
+@pytest.mark.parametrize("kind", ["proxy"])
 def test_memory_desk_named_model_exclusions_precede_effects(tmp_path, kind):
     with pytest.raises(oc_backend.SeatError, match="Neon"):
         seats.start_seat(kind, tmp_path, "Do nothing.", agent="quick-neon-xhigh", repo_root=tmp_path)

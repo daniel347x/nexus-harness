@@ -71,11 +71,27 @@ def test_shared_native_start_refuses_before_any_host_or_first_input(start, monke
         start(agent="quick-neon-xhigh", socket="[ap:BG0001]", row="MGR_TOOL.finder")
 
 
-def test_memory_launcher_refuses_neon_before_any_effect(tmp_path):
+@pytest.mark.parametrize("kind", ["proxy", "claim-writer", "engine-daily"])
+def test_other_memory_launchers_refuse_neon_before_any_effect(tmp_path, kind):
     from memory.seats import start_seat
     with pytest.raises(oc_backend.SeatError, match="Neon is forbidden"):
-        start_seat("desk", tmp_path, "A test prompt", model="antigravity/gemini-4-neon",
-                   effort="xhigh", context_target=0.3)
+        start_seat(kind, tmp_path, "A test prompt", model="antigravity/gemini-4-neon",
+                    effort="xhigh", context_target=0.3)
+
+
+@pytest.mark.parametrize("agent", ["quick-neon-xhigh", "quick-neon-high"])
+def test_only_the_exact_memory_desk_launcher_is_exempt(agent):
+    import oc_stamp
+    from engine.meta import vocab
+    policy.check_launch(agent=agent, launcher="memory.desk", row="MGR_TOOL", role="desk")
+    stamp, _ = oc_stamp.launch_stamp(launcher="memory.desk", row="MGR_TOOL", row_by="default")
+    labels, _ = vocab.antigravity(vocab.Start("desk", stamp), memory_role="desk")
+    policy.check_record({"agent": agent, "labels": labels})
+    for launcher in ("memory.proxy", "memory.claim-writer", "memory.engine-daily", "memory.desk.extra"):
+        with pytest.raises(ValueError, match="Neon is forbidden"):
+            policy.check_launch(agent=agent, launcher=launcher, row="MGR_TOOL", role="desk")
+    with pytest.raises(ValueError, match="Neon is forbidden"):
+        policy.check_launch(agent=agent, role="desk", row="MGR_TOOL")
 
 
 def test_standing_adoption_and_explicit_override_refuse_before_page_or_commit():
