@@ -438,11 +438,12 @@ def test_engine_stopped_hook_offers_non_success_through_d4_22_and_launches_its_o
 
 
 def test_timer_job_all_clear_written_by_its_own_exit_zero_stop_report_never_state_reads(tmp_path: Path) -> None:
-    """Live UnitNotices persistence check — named expected-red owned by next checkpoint 4c-f5 (scripts/engine/supervision/)."""
+    """WO 11 (F17): timer-job exit-0 returns noop when no fault is open, and all_clear when clearing an open fault."""
     store = _open_store(tmp_path)
     cg, ns = _make_cgroup_files(tmp_path, "oc-engine-daily.service")
     try:
-        res = oc_engine.stopped(
+        # 1. No open fault -> completed_run publishes nothing -> stopped() reports action="noop" (never "all_clear").
+        r_noop = oc_engine.stopped(
             store,
             env={
                 "SERVICE_RESULT": "success",
@@ -453,8 +454,131 @@ def test_timer_job_all_clear_written_by_its_own_exit_zero_stop_report_never_stat
             cgroup_file=cg,
             ns_link=ns,
         )
-        assert res["ok"] is True
-        assert res["action"] == "all_clear"
+        assert r_noop["ok"] is True
+        assert r_noop["action"] == "noop"
+        assert r_noop["result"]["published"] is False
+
+        # 2. Open a fault via non-success stop, then clean exit-0 publishes all_clear.
+        r_fault = oc_engine.stopped(
+            store,
+            env={
+                "SERVICE_RESULT": "exit-code",
+                "EXIT_CODE": "1",
+                "EXIT_STATUS": "1",
+                "INVOCATION_ID": "inv-daily-fail-1",
+            },
+            cgroup_file=cg,
+            ns_link=ns,
+        )
+        assert r_fault["ok"] is True and r_fault["action"] == "fault"
+
+        r_clear = oc_engine.stopped(
+            store,
+            env={
+                "SERVICE_RESULT": "success",
+                "EXIT_CODE": "exited",
+                "EXIT_STATUS": "0",
+                "INVOCATION_ID": "inv-daily-ok-2",
+            },
+            cgroup_file=cg,
+            ns_link=ns,
+        )
+        assert r_clear["ok"] is True
+        assert r_clear["action"] == "all_clear"
+        assert r_clear["result"]["published"] is True
+        assert r_clear["result"]["meaning"] == "all_clear"
+    finally:
+        store.close()
+
+
+def test_stopped_continuous_service_exit_zero_never_clears_fault_and_cli_prints_noop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WO 11 (F17): continuous_service (oc-phone-links.service) clean exit-0 returns noop leaving open faults intact;
+    timer_job including oc-infra-watch.service clears open faults; CLI prints noop when completed_run does not publish."""
+    from engine.room import Room
+
+    store = _open_store(tmp_path)
+    cg_pl, ns = _make_cgroup_files(tmp_path, "oc-phone-links.service")
+    cg_iw = tmp_path / "cgroup_iw"
+    cg_iw.write_text("0::/system.slice/oc-infra-watch.service\n", encoding="utf-8")
+    cg_daily = tmp_path / "cgroup_daily"
+    cg_daily.write_text("0::/system.slice/oc-engine-daily.service\n", encoding="utf-8")
+    try:
+        # 1. Open fault on continuous_service oc-phone-links.service.
+        r_pl_fault = oc_engine.stopped(
+            store,
+            env={"SERVICE_RESULT": "exit-code", "EXIT_CODE": "1", "EXIT_STATUS": "1", "INVOCATION_ID": "inv-pl-f1"},
+            cgroup_file=cg_pl,
+            ns_link=ns,
+        )
+        assert r_pl_fault["ok"] is True and r_pl_fault["action"] == "fault"
+        assert Room.over(store).unit_notice("system", "oc-phone-links.service")["data"]["meaning"] == "fault"
+
+        # 2. Clean exit-0 on continuous_service MUST return noop and MUST NOT clear the open fault!
+        notices = _RecordingNotices()
+        r_pl_stop0_spy = oc_engine.stopped(
+            store,
+            env={"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0", "INVOCATION_ID": "inv-pl-s0"},
+            cgroup_file=cg_pl,
+            ns_link=ns,
+            unit_notices=notices,
+        )
+        assert r_pl_stop0_spy["action"] == "noop"
+        assert notices.completed_calls == []
+
+        r_pl_stop0_real = oc_engine.stopped(
+            store,
+            env={"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0", "INVOCATION_ID": "inv-pl-s1"},
+            cgroup_file=cg_pl,
+            ns_link=ns,
+        )
+        assert r_pl_stop0_real["action"] == "noop"
+        assert Room.over(store).unit_notice("system", "oc-phone-links.service")["data"]["meaning"] == "fault"
+
+        # 3. oc-infra-watch.service (class="timer_job" in config/field_ownership.toml, excluded from load_watched_units)
+        #    DOES clear its own open fault on clean exit-0 and returns noop when no fault is open.
+        assert oc_engine.stopped(
+            store,
+            env={"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0", "INVOCATION_ID": "inv-iw-0"},
+            cgroup_file=cg_iw,
+            ns_link=ns,
+        )["action"] == "noop"
+        assert oc_engine.stopped(
+            store,
+            env={"SERVICE_RESULT": "exit-code", "EXIT_CODE": "1", "EXIT_STATUS": "1", "INVOCATION_ID": "inv-iw-f"},
+            cgroup_file=cg_iw,
+            ns_link=ns,
+        )["action"] == "fault"
+        r_iw_clear = oc_engine.stopped(
+            store,
+            env={"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0", "INVOCATION_ID": "inv-iw-ok"},
+            cgroup_file=cg_iw,
+            ns_link=ns,
+        )
+        assert r_iw_clear["action"] == "all_clear"
+        assert r_iw_clear["result"]["published"] is True
+        assert Room.over(store).unit_notice("system", "oc-infra-watch.service")["data"]["meaning"] == "all_clear"
+
+        # 4. Production CLI `oc_engine.main(["stopped"])` prints `noop` (never `all_clear`) when no fault is open.
+        monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", cg_daily)
+        monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns)
+        monkeypatch.setenv("SERVICE_RESULT", "success")
+        monkeypatch.setenv("EXIT_CODE", "exited")
+        monkeypatch.setenv("EXIT_STATUS", "0")
+        monkeypatch.setenv("INVOCATION_ID", "inv-cli-noop")
+        for var in identity.SESSION_ENV_VARS:
+            monkeypatch.delenv(var, raising=False)
+        orig_store_open = Store.open
+        monkeypatch.setattr(Store, "open", classmethod(lambda cls, *a, **k: orig_store_open(tmp_path / "engine.sqlite3")))
+
+        rc = oc_engine.main(["stopped"])
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "stopped oc-engine-daily.service: noop (ok=True)" in out
+        assert "all_clear" not in out
     finally:
         store.close()
 
@@ -1153,32 +1277,193 @@ def test_stop_pass_prints_unit_state_and_i9_reading_deciding_nothing_from_the_un
         store.close()
 
 
+def test_stop_pass_releases_sqlite_writer_before_finish_on_all_refusal_paths(tmp_path: Path) -> None:
+    """WO 9 (F4): stop_pass never calls _finish, unit_reader, unit_state, or subprocess inside with store.write(...)."""
+    import ast
+    import inspect
+    import textwrap
+
+    # 1. Static AST proof: zero _finish/unit_reader/unit_state/subprocess references inside any store.write with-block.
+    src = textwrap.dedent(inspect.getsource(oc_engine.stop_pass))
+    tree = ast.parse(src)
+    write_withs = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.With)
+        and any(
+            isinstance(item.context_expr, ast.Call)
+            and isinstance(item.context_expr.func, ast.Attribute)
+            and item.context_expr.func.attr == "write"
+            for item in node.items
+        )
+    ]
+    assert len(write_withs) == 1
+    forbidden_in_tx = {"_finish", "unit_reader", "unit_state", "subprocess", "_display_pass_unit_state"}
+    for sub in ast.walk(write_withs[0]):
+        if isinstance(sub, ast.Name):
+            assert sub.id not in forbidden_in_tx, f"forbidden name {sub.id!r} inside store.write"
+        elif isinstance(sub, ast.Attribute):
+            assert sub.attr not in forbidden_in_tx, f"forbidden attr {sub.attr!r} inside store.write"
+
+    # 2. Runtime proofs across every refusal path inside store.write("state"):
+    #    check_caller StateRefused, non-primary not_admitted, claim_changed, ESRCH_at_signal, signal_refused.
+    store = _open_store(tmp_path)
+    proc_root, boot_path = _make_proc(tmp_path, 4444, 88888, boot_id="boot-test-1")
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1, binding="b-prim")
+            _seed_session(tx, "cc-worker", role="worker", binding="b-work")
+            _seed_session(tx, "cc-worker-2", role="worker", binding="b-work-2")
+            mid = _seed_passing_msg(tx, key="k-f4-lock", to="cc-worker", claim_pid=4444, claim_start=88888)
+            mid_chg = _seed_passing_msg(tx, key="k-f4-chg", to="cc-worker-2", claim_pid=4444, claim_start=88888)
+
+        prim_env = {"CC_CONTEXT_EXECUTION_ID": "cc-primary", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "b-prim"}
+        work_env = {"CC_CONTEXT_EXECUTION_ID": "cc-worker", "CC_CONTEXT_GENERATION": "1", "CC_CONTEXT_BINDING": "b-work"}
+
+        def _mutate_claim_open(_p: int) -> int:
+            with store.write("state") as tx:
+                tx.execute("UPDATE messages SET claim_pid = 9999 WHERE id = ?", (mid_chg,))
+            return 43
+
+        cases: list[tuple[str, int, dict[str, str], Any, Any, str]] = [
+            ("check_caller_refused", mid, {}, lambda _p: 41, lambda _fd, _sig: None, "not_admitted"),
+            ("non_primary_refused", mid, work_env, lambda _p: 42, lambda _fd, _sig: None, "not_admitted"),
+            ("claim_changed", mid_chg, prim_env, _mutate_claim_open, lambda _fd, _sig: None, "claim_changed"),
+            (
+                "esrch_at_signal",
+                mid,
+                prim_env,
+                lambda _p: 44,
+                lambda _fd, _sig: (_ for _ in ()).throw(OSError(errno.ESRCH, "gone")),
+                "witness_gone",
+            ),
+            (
+                "signal_refused",
+                mid,
+                prim_env,
+                lambda _p: 45,
+                lambda _fd, _sig: (_ for _ in ()).throw(OSError(errno.EPERM, "perm")),
+                "signal_refused",
+            ),
+        ]
+
+        for label, target_mid, call_env, open_fn, send_fn, expected_outcome in cases:
+            events: list[str] = []
+
+            def _close_fd(_fd: int, _ev: list[str] = events) -> None:
+                _ev.append("close_fd")
+
+            def _read_unit(u: str, _ev: list[str] = events, _lbl: str = label) -> dict[str, Any]:
+                assert store._tx is None, f"{_lbl}: SQLite write tx still open during read_unit_state"
+                with store.write("state") as check_tx:
+                    assert check_tx.execute("SELECT 1").fetchone()[0] == 1
+                _ev.append("read_unit_state")
+                return {"unit": u, "active_state": "active", "sub_state": "running"}
+
+            def _read_proc(*_a: Any, _ev: list[str] = events, _lbl: str = label, **_kw: Any) -> str:
+                assert store._tx is None, f"{_lbl}: SQLite write tx still open during read_proc"
+                _ev.append("read_proc")
+                return "alive"
+
+            res = oc_engine.stop_pass(
+                store,
+                target_mid,
+                env=call_env,
+                proc=proc_root,
+                boot_id_path=boot_path,
+                pidfd_open=open_fn,
+                pidfd_send_signal=send_fn,
+                close_fd=_close_fd,
+                read_unit_state=_read_unit,
+                read_proc=_read_proc,
+            )
+            assert res["outcome"] == expected_outcome, f"{label}: got {res['outcome']}"
+            assert events == ["close_fd", "read_unit_state", "read_proc"], f"{label}: unexpected order {events}"
+    finally:
+        store.close()
+
+
 # ---------------------------------------------------------------------------------------------- restart, status, pass/settle
 
-def test_restart_no_block_prints_systemds_reading_and_keeps_no_clock(tmp_path: Path) -> None:
-    seen_cmds: list[tuple[list[str], dict[str, Any]]] = []
+def test_restart_synchronous_prints_systemds_reading_and_keeps_no_clock(tmp_path: Path) -> None:
+    """WO 12 (F18): synchronous `sudo -n systemctl restart oc-engine.service` (no `--no-block`),
+    captures OS job result, reads the five unit facts once with zero poll or timeout."""
+    import inspect
 
-    def _run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    assert "--no-block" not in inspect.getsource(oc_engine.restart)
+
+    seen_cmds: list[tuple[list[str], dict[str, Any]]] = []
+    read_calls: list[tuple[str, bool]] = []
+
+    def _run_ok(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         seen_cmds.append((list(cmd), dict(kwargs)))
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
+    def _read_ok(name: str, is_user: bool) -> dict[str, Any]:
+        read_calls.append((name, is_user))
+        return {
+            "ok": True,
+            "unit": name,
+            "active_state": "active",
+            "sub_state": "running",
+            "result": "success",
+            "main_pid": 456,
+            "invocation_id": "inv-r1",
+        }
+
     res = oc_engine.restart(
-        run=_run,
+        run=_run_ok,
         take_capture=lambda _why: {"outcome": "captured", "pid": 123, "path": str(tmp_path), "python": {}},
-        read_unit=lambda _n, _u: {
-            "ok": True, "unit": "oc-engine.service", "active_state": "activating",
-            "sub_state": "start", "result": "success", "main_pid": 456, "invocation_id": "inv-r1",
-        },
+        read_unit=_read_ok,
     )
     assert len(seen_cmds) == 1
-    assert seen_cmds[0][0] == ["sudo", "-n", "systemctl", "restart", "--no-block", "oc-engine.service"]
+    assert seen_cmds[0][0] == ["sudo", "-n", "systemctl", "restart", "oc-engine.service"]
+    assert "--no-block" not in seen_cmds[0][0]
     assert "timeout" not in seen_cmds[0][1]
+    assert read_calls == [("oc-engine.service", False)]
     assert res["restart"]["ok"] is True
-    assert res["restart"]["unit"]["active_state"] == "activating"
-    assert res["restart"]["ready_note"] == "activating (not yet ready)"
+    assert res["restart"]["returncode"] == 0
+    assert res["restart"]["unit"]["active_state"] == "active"
+    assert res["restart"]["unit"]["sub_state"] == "running"
+    assert res["restart"]["unit"]["result"] == "success"
+    assert res["restart"]["unit"]["main_pid"] == 456
+    assert res["restart"]["unit"]["invocation_id"] == "inv-r1"
+    assert res["restart"]["ready_note"] is None
     words = oc_engine.restart_words(res)
-    assert "activating" in words
-    assert "inv-r1" in words
+    assert "Restarted (sudo -n systemctl restart oc-engine.service [exit 0])." in words
+    assert "active=active" in words
+    assert "sub=running" in words
+    assert "result=success" in words
+    assert "main_pid=456" in words
+    assert "invocation=inv-r1" in words
+
+    # Nonzero synchronous OS job failure is captured directly and followed by ONE unit read.
+    fail_reads: list[tuple[str, bool]] = []
+    res_fail = oc_engine.restart(
+        run=lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, "", "Job for oc-engine.service failed."),
+        take_capture=lambda _why: {"outcome": "captured", "pid": 123, "path": str(tmp_path), "python": {}},
+        read_unit=lambda name, is_user: (
+            fail_reads.append((name, is_user))
+            or {
+                "ok": True,
+                "unit": name,
+                "active_state": "failed",
+                "sub_state": "failed",
+                "result": "exit-code",
+                "main_pid": None,
+                "invocation_id": "inv-r2",
+            }
+        ),
+    )
+    assert fail_reads == [("oc-engine.service", False)]
+    assert res_fail["restart"]["ok"] is False
+    assert res_fail["restart"]["returncode"] == 1
+    assert "Job for oc-engine.service failed." in (res_fail["restart"]["detail"] or "")
+    words_fail = oc_engine.restart_words(res_fail)
+    assert "NOT restarted" in words_fail
+    assert "[exit 1]" in words_fail
+    assert "active=failed" in words_fail
+    assert "invocation=inv-r2" in words_fail
 
 
 def test_status_shows_active_sub_result_nrestarts_invocation_and_probe_timeout_not_known(
@@ -1243,6 +1528,223 @@ def test_pass_one_writes_only_as_engine(tmp_path: Path) -> None:
         assert notices[0]["sender"] == "engine"
     finally:
         store.close()
+
+
+def _seed_protected_program_session(
+    tx: Any,
+    sid: str,
+    *,
+    engine: str,
+    program: str,
+    model: str | None,
+    requested_model: str,
+) -> None:
+    generation = None if engine == "opencode" else 1
+    pid = None if engine == "opencode" else 5101
+    pid_start = None if engine == "opencode" else 7101
+    boot_id = None if engine == "opencode" else "boot-test-1"
+    tx.execute(
+        """INSERT INTO sessions (
+            id, engine, program, socket, parent, role,
+            model, requested_model, requested_ladder, requested_rung,
+            generation, pid, pid_start, boot_id, binding_sha256, spool, read_offset,
+            seat, seat_number, holds_seat, seat_input,
+            covered_seq, stop_kind, stopped_at,
+            context_tokens, context_window, context_at,
+            started_at, started_by_job, close_requested_at, close_requested_by,
+            engine_session_id, program_kind, transcript_path, run_dir, run_scope,
+            drained_generation, close_on_done, label, excluded_families, prompt_source
+        ) VALUES (
+            ?, ?, ?, NULL, NULL, 'worker',
+            ?, ?, NULL, NULL,
+            ?, ?, ?, ?, NULL, NULL, NULL,
+            NULL, NULL, 0, NULL,
+            0, NULL, NULL,
+            NULL, NULL, NULL,
+            1000.0, NULL, NULL, NULL,
+            NULL, 'program', NULL, NULL, NULL,
+            NULL, 0, NULL, NULL, NULL
+        )""",
+        (sid, engine, program, model, requested_model, generation, pid, pid_start, boot_id),
+    )
+
+
+def test_engine_cli_run_pass_and_pass_one_load_declared_catalog_for_protected_program(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO 2 upper half (F5): production oc_engine run/pass/pass-one load declared catalog without caller injection."""
+    from engine import capture
+    from engine import keeper as keeper_mod
+    from engine.msg import store as msg_store_mod
+    from engine.msg import worker as worker_mod
+    from engine.purge import schema as purge_schema
+    from engine.state import process as state_process
+
+    db_path = tmp_path / "engine.sqlite3"
+    seed_store = Store.open(db_path, create=True)
+    try:
+        state_schema.ensure(seed_store)
+        supervision_schema.ensure(seed_store)
+        purge_schema.ensure(seed_store)
+        with seed_store.write("state") as tx:
+            tx.execute(
+                """INSERT INTO programs (
+                    id, kind, title, started_at, started_by, excluded_families, lifecycle
+                ) VALUES ('[ap:PR9001]', 'full', 'Protected Program', 1000.0, 'cc-primary', '["rule:no_chinese"]', 'open')"""
+            )
+            _seed_session(tx, "cc-primary", role="manager", seat="role:primary", holds_seat=1)
+            _seed_protected_program_session(
+                tx, "cc-allowed", engine="claude", program="[ap:PR9001]",
+                model="anthropic/claude-opus-5-5", requested_model="anthropic/claude-opus-5-5",
+            )
+            _seed_protected_program_session(
+                tx, "ses_oc_allowed", engine="opencode", program="[ap:PR9001]",
+                model=None, requested_model="openai/gpt-6-sol",
+            )
+            _seed_protected_program_session(
+                tx, "agy-allowed", engine="antigravity", program="[ap:PR9001]",
+                model="antigravity/gemini-4-neon", requested_model="antigravity/gemini-4-neon",
+            )
+            _seed_protected_program_session(
+                tx, "ses_oc_excluded", engine="opencode", program="[ap:PR9001]",
+                model=None, requested_model="ollama-cloud/deepseek-v4.1-flash",
+            )
+            m_claude, _ = state_messages.insert_message(
+                tx, key="k-f5-cc", kind="steer", sender="cc-primary", to="cc-allowed",
+                body="hello claude", delivery="steer", wake="now", now=1000.0,
+            )
+            m_oc, _ = state_messages.insert_message(
+                tx, key="k-f5-oc", kind="steer", sender="cc-primary", to="ses_oc_allowed",
+                body="hello opencode", delivery="steer", wake="now", now=1001.0,
+            )
+            m_neon, _ = state_messages.insert_message(
+                tx, key="k-f5-agy", kind="steer", sender="cc-primary", to="agy-allowed",
+                body="hello neon", delivery="steer", wake="now", now=1002.0,
+            )
+            m_excl, _ = state_messages.insert_message(
+                tx, key="k-f5-excl", kind="steer", sender="cc-primary", to="ses_oc_excluded",
+                body="blocked deepseek", delivery="steer", wake="now", now=1003.0,
+            )
+            ids = {
+                "claude": int(m_claude["id"]),
+                "opencode": int(m_oc["id"]),
+                "neon": int(m_neon["id"]),
+                "excluded": int(m_excl["id"]),
+            }
+    finally:
+        seed_store.close()
+
+    orig_open = Store.open
+    monkeypatch.setattr(Store, "open", classmethod(lambda cls, *_a, **_kw: orig_open(db_path)))
+    monkeypatch.setattr(identity, "load_extension_fillers", lambda *_a, **_kw: CoreExtensions(hooks={}, store_modules={}, contexts={}, pieces=()))
+    monkeypatch.setattr(state_process, "read_process", lambda *_a, **_kw: "alive")
+    monkeypatch.setattr(state_process, "capture_witness", lambda _pid: {"pid": 3001, "pid_start": 4001, "boot_id": "boot-test-1"})
+    monkeypatch.setattr(worker_mod, "DEFAULT_HALT_LOCK", tmp_path / "no-halt.lock")
+    monkeypatch.setattr(keeper_mod, "DEFAULT_HALT_LOCK", tmp_path / "no-halt.lock")
+    monkeypatch.setattr(keeper_mod, "sd_notify", lambda _msg: None)
+    monkeypatch.setattr(capture, "arm", lambda **_kw: {"armed": True, "signal": "SIGUSR2", "spool": str(tmp_path / "s.spool")})
+
+    launched_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        msg_store_mod,
+        "_default_launch_unit",
+        lambda cmd: launched_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+
+    # 1. Production `oc.sh engine pass` loads declared catalog and picks all 3 allowed holders (never the excluded one).
+    orig_keeper_init = keeper_mod.Keeper.__init__
+    seen_catalogs: list[Any] = []
+
+    def _spy_keeper_init(self: Any, store: Any, *a: Any, **kw: Any) -> None:
+        seen_catalogs.append(kw.get("catalog"))
+        kw.setdefault("halt_lock_path", tmp_path / "no-halt.lock")
+        kw.setdefault("read_proc", lambda *_a, **_kw: "alive")
+        kw.setdefault("launch_unit", lambda cmd: launched_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""))
+        kw.setdefault("notify", lambda _m: None)
+        orig_keeper_init(self, store, *a, **kw)
+
+    monkeypatch.setattr(keeper_mod.Keeper, "__init__", _spy_keeper_init)
+
+    rc_pass = oc_engine._main(["pass"])
+    assert rc_pass == 0
+    assert seen_catalogs[-1] is not None and "models" in seen_catalogs[-1]
+    launched_mids = {int(cmd[-1]) for cmd in launched_cmds}
+    assert {ids["claude"], ids["opencode"], ids["neon"]}.issubset(launched_mids)
+    assert ids["excluded"] not in launched_mids
+
+    # 2. Production `oc.sh engine run --passes 1` loads declared catalog and passes it to Keeper.
+    launched_cmds.clear()
+    rc_run = oc_engine._main(["run", "--passes", "1"])
+    assert rc_run == 0
+    assert seen_catalogs[-1] is not None and "models" in seen_catalogs[-1]
+    launched_mids_run = {int(cmd[-1]) for cmd in launched_cmds}
+    assert {ids["claude"], ids["opencode"], ids["neon"]}.issubset(launched_mids_run)
+    assert ids["excluded"] not in launched_mids_run
+
+    # 3. Production `oc.sh engine pass-one <id>` loads declared catalog and claims/delivers Claude, OpenCode, and Neon.
+    sent_hosts: list[tuple[str, dict[str, Any]]] = []
+    sent_oc: list[tuple[str, str]] = []
+    orig_pass_one = worker_mod.pass_one
+    seen_po_catalogs: list[Any] = []
+
+    def _spy_pass_one(store: Any, mid: Any, *a: Any, **kw: Any) -> dict[str, Any]:
+        seen_po_catalogs.append(kw.get("catalog"))
+        kw.setdefault("halt_lock_path", tmp_path / "no-halt.lock")
+        kw.setdefault("read_proc", lambda *_a, **_kw: "alive")
+        kw.setdefault("capture_self_witness", lambda _p: {"pid": 3001, "pid_start": 4001, "boot_id": "boot-test-1"})
+        kw.setdefault("host_send", lambda eng, payload: sent_hosts.append((eng, dict(payload))) or {"status": "written"})
+        kw.setdefault("opencode_prompt", lambda sid, text, **_k: sent_oc.append((sid, text)) or (200, {"ok": True}))
+        return orig_pass_one(store, mid, *a, **kw)
+
+    monkeypatch.setattr(worker_mod, "pass_one", _spy_pass_one)
+
+    for key in ("claude", "opencode", "neon"):
+        rc_po = oc_engine._main(["pass-one", str(ids[key])])
+        assert rc_po == 0
+        assert seen_po_catalogs[-1] is not None and "models" in seen_po_catalogs[-1]
+
+    check_store = orig_open(db_path)
+    try:
+        states = {
+            int(r["id"]): r["state"]
+            for r in check_store.read("SELECT id, state FROM messages")
+        }
+        assert states[ids["claude"]] == "passed"
+        assert states[ids["opencode"]] == "passed"
+        assert states[ids["neon"]] == "passed"
+        assert states[ids["excluded"]] == "waiting"
+    finally:
+        check_store.close()
+
+
+def test_engine_cli_run_pass_and_pass_one_fail_loudly_on_corrupt_or_missing_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO 2 upper half (F5): corrupt or missing provider catalog raises ProviderDataError loudly on run/pass/pass-one."""
+    import allocator_providers
+
+    db_path = tmp_path / "engine.sqlite3"
+    seed_store = Store.open(db_path, create=True)
+    try:
+        state_schema.ensure(seed_store)
+        supervision_schema.ensure(seed_store)
+    finally:
+        seed_store.close()
+
+    orig_open = Store.open
+    monkeypatch.setattr(Store, "open", classmethod(lambda cls, *_a, **_kw: orig_open(db_path)))
+
+    corrupt_path = tmp_path / "corrupt-providers.json"
+    corrupt_path.write_text("{not valid json", encoding="utf-8")
+    missing_path = tmp_path / "missing-providers.json"
+
+    for bad_path in (corrupt_path, missing_path):
+        monkeypatch.setattr(allocator_providers, "DATA_PATH", bad_path)
+        for argv in (["run", "--passes", "1"], ["pass"], ["pass-one", "1"]):
+            with pytest.raises(allocator_providers.ProviderDataError):
+                oc_engine._main(argv)
 
 
 def test_settle_one_records_once(tmp_path: Path) -> None:

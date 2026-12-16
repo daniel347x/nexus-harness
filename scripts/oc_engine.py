@@ -11,7 +11,7 @@
     oc.sh engine infra-watch [--json]         declared-unit watch over owner managers, never self (U4-P10 duty 2)
     oc.sh engine status [--json]              live systemctl show + loopback probes (display only; zero heartbeat)
     oc.sh engine capture [--json]             save keeper stacks via engine.capture (diagnostic only)
-    oc.sh engine restart [--json]             capture first, then systemctl restart --no-block + single live reading
+    oc.sh engine restart [--json]             capture first, then synchronous systemctl restart + single live reading
     oc.sh engine daily [--dry-run] [--direct] act-5 daily pass through oc-engine-daily.service (--direct for unit/tests)
     oc.sh engine seat-cutoff [--json]         candidate-only SW-1 one-hour cutoff client (job:oc-seat-cutoff, CH-CUT/X19)
     oc.sh engine access-heal [--json]         D4-9 Windows Tailscale service & Serve single-attempt self-heal
@@ -217,6 +217,14 @@ def _at(ts: float | None) -> str:
     return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") if ts else "never"
 
 
+def _load_provider_catalog(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """Load the one declared provider catalog (`config/allocator-providers.json`), failing loudly if corrupt/unreadable."""
+    import allocator_providers
+
+    target = allocator_providers.DATA_PATH if path is None else Path(os.fspath(path))
+    return allocator_providers.load_provider_data(target)
+
+
 # ---------------------------------------------------------------------------------------------- units & install
 
 def unit_text(
@@ -400,7 +408,7 @@ def _display_pass_unit_state(unit_name: str, *, run: Callable[..., Any] | None =
 #   id=oc-engine@stop_pass,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=U4-P17 pidfd-bound stop-pass: reads Room.message (refuses not_passing), binds claim witness outside SQLite (boot_id, pidfd_open, /proc/<pid>/stat field 22 under open fd -> witness_gone only on positive OS answers, witness_not_known on unreadable/refused), admits role:primary caller + unchanged claim inside BEGIN IMMEDIATE and sends SIGKILL via pidfd_send_signal writing nothing to SQLite, then prints display-only unit state and I-9 reading.,
+#   comment=U4-P17 pidfd-bound stop-pass: reads Room.message (refuses not_passing), binds claim witness outside SQLite (boot_id, pidfd_open, /proc/<pid>/stat field 22 under open fd -> witness_gone only on positive OS answers, witness_not_known on unreadable/refused), admits role:primary caller + unchanged claim and sends SIGKILL via pidfd_send_signal inside BEGIN IMMEDIATE writing nothing to SQLite, then exits the write transaction and closes the pidfd on EVERY outcome before display-only unit state and I-9 readings.,
 # ]
 def stop_pass(
     store: Any,
@@ -490,63 +498,100 @@ def stop_pass(
         code_name = errno.errorcode.get(err.errno, str(err.errno)) if err.errno else type(err).__name__
         return _finish("witness_not_known", ok=False, signalled=False, error=f"pidfd_open {code_name}: {err}")
 
+    outcome = "signalled"
+    ok = True
+    signalled = True
+    error: str | None = None
     try:
+        stat_text: str | None = None
         try:
             stat_text = (proc_root / str(claim_pid) / "stat").read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
-            return _finish("witness_gone", ok=False, signalled=False, error="ENOENT")
+            outcome, ok, signalled, error = "witness_gone", False, False, "ENOENT"
         except OSError as err:
             if err.errno == errno.ENOENT:
-                return _finish("witness_gone", ok=False, signalled=False, error="ENOENT")
-            code_name = errno.errorcode.get(err.errno, str(err.errno)) if err.errno else type(err).__name__
-            return _finish("witness_not_known", ok=False, signalled=False, error=f"stat {code_name}: {err}")
-
-        parsed = state_process._parse_stat(stat_text)
-        if parsed is None:
-            return _finish("witness_not_known", ok=False, signalled=False, error="unparseable_stat")
-        pstate_char, actual_start = parsed
-        if actual_start != expected_start or pstate_char in ("Z", "X"):
-            return _finish("witness_gone", ok=False, signalled=False, error="pid_start_or_state_mismatch")
-
-        # Admit role:primary and signal inside ONE BEGIN IMMEDIATE write transaction, writing NOTHING to SQLite.
-        with store.write("state") as tx:
-            try:
-                caller_row = state_sessions.check_caller(tx, env=env)
-            except StateRefused as err:
-                return _finish("not_admitted", ok=False, signalled=False, error=f"{err.code}: {err.message}")
-            if not state_sessions.holds(tx, caller_row["id"], "role:primary"):
-                return _finish(
-                    "not_admitted",
-                    ok=False,
-                    signalled=False,
-                    error=f"caller {caller_row['id']!r} does not hold role:primary",
-                )
-            cur = tx.execute(
-                "SELECT state, claim_pid, claim_start, claim_boot FROM messages WHERE id = ?",
-                (mid,),
-            ).fetchone()
-            if (
-                cur is None
-                or cur["state"] != "passing"
-                or cur["claim_pid"] != claim_pid
-                or state_process._parse_pid_start(cur["claim_start"]) != expected_start
-                or cur["claim_boot"] != claim_boot
-            ):
-                return _finish("claim_changed", ok=False, signalled=False, error="claim_changed_before_signal")
-            try:
-                sender(fd, signal.SIGKILL)
-            except OSError as err:
-                if err.errno == errno.ESRCH:
-                    return _finish("witness_gone", ok=False, signalled=False, error="ESRCH_at_signal")
+                outcome, ok, signalled, error = "witness_gone", False, False, "ENOENT"
+            else:
                 code_name = errno.errorcode.get(err.errno, str(err.errno)) if err.errno else type(err).__name__
-                return _finish("signal_refused", ok=False, signalled=False, error=f"{code_name}: {err}")
+                outcome, ok, signalled, error = "witness_not_known", False, False, f"stat {code_name}: {err}"
+
+        if stat_text is not None:
+            parsed = state_process._parse_stat(stat_text)
+            if parsed is None:
+                outcome, ok, signalled, error = "witness_not_known", False, False, "unparseable_stat"
+            else:
+                pstate_char, actual_start = parsed
+                if actual_start != expected_start or pstate_char in ("Z", "X"):
+                    outcome, ok, signalled, error = "witness_gone", False, False, "pid_start_or_state_mismatch"
+                else:
+                    # Admit role:primary and signal inside ONE BEGIN IMMEDIATE write transaction, writing NOTHING to SQLite.
+                    # Record outcome locally and exit the write transaction BEFORE calling _finish(...) display reads.
+                    with store.write("state") as tx:
+                        try:
+                            caller_row = state_sessions.check_caller(tx, env=env)
+                        except StateRefused as err:
+                            outcome, ok, signalled, error = (
+                                "not_admitted",
+                                False,
+                                False,
+                                f"{err.code}: {err.message}",
+                            )
+                        else:
+                            if not state_sessions.holds(tx, caller_row["id"], "role:primary"):
+                                outcome, ok, signalled, error = (
+                                    "not_admitted",
+                                    False,
+                                    False,
+                                    f"caller {caller_row['id']!r} does not hold role:primary",
+                                )
+                            else:
+                                cur = tx.execute(
+                                    "SELECT state, claim_pid, claim_start, claim_boot FROM messages WHERE id = ?",
+                                    (mid,),
+                                ).fetchone()
+                                if (
+                                    cur is None
+                                    or cur["state"] != "passing"
+                                    or cur["claim_pid"] != claim_pid
+                                    or state_process._parse_pid_start(cur["claim_start"]) != expected_start
+                                    or cur["claim_boot"] != claim_boot
+                                ):
+                                    outcome, ok, signalled, error = (
+                                        "claim_changed",
+                                        False,
+                                        False,
+                                        "claim_changed_before_signal",
+                                    )
+                                else:
+                                    try:
+                                        sender(fd, signal.SIGKILL)
+                                    except OSError as err:
+                                        if err.errno == errno.ESRCH:
+                                            outcome, ok, signalled, error = (
+                                                "witness_gone",
+                                                False,
+                                                False,
+                                                "ESRCH_at_signal",
+                                            )
+                                        else:
+                                            code_name = (
+                                                errno.errorcode.get(err.errno, str(err.errno))
+                                                if err.errno
+                                                else type(err).__name__
+                                            )
+                                            outcome, ok, signalled, error = (
+                                                "signal_refused",
+                                                False,
+                                                False,
+                                                f"{code_name}: {err}",
+                                            )
     finally:
         try:
             close_fd(fd)
         except OSError:
             pass
 
-    return _finish("signalled", ok=True, signalled=True)
+    return _finish(outcome, ok=ok, signalled=signalled, error=error)
 
 
 # ---------------------------------------------------------------------------------------------- stopped (ExecStopPost)
@@ -624,7 +669,7 @@ def _attest_stopped_unit(
 #   id=oc-engine@stopped,
 #   slice_labels=opc-mail,opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=ExecStopPost= stop report hook (Design §3.15.3/§3.15.4 r18): reads SERVICE_RESULT, EXIT_CODE, EXIT_STATUS, INVOCATION_ID from env and cgroup-attested unit only (zero systemctl show, zero boot id), publishes non-success stops unconditionally and timer-job clean exit-0 all-clears directly through locked engine.supervision.UnitNotices (zero refusing seam), and launches oc-engine.service notice pass unit explicitly.,
+#   comment=ExecStopPost= stop report hook (Design §3.15.3/§3.15.4 r18): reads SERVICE_RESULT, EXIT_CODE, EXIT_STATUS, INVOCATION_ID from env and cgroup-attested unit only (zero systemctl show, zero boot id), publishes non-success stops unconditionally, publishes clean exit-0 completed_run all-clears strictly for units declared class='timer_job' in config/field_ownership.toml (never watchdog_daemon or continuous_service), returns action='noop' when completed_run does not publish, and launches oc-engine.service notice pass unit explicitly.,
 # ]
 def stopped(
     store: Any,
@@ -660,12 +705,13 @@ def stopped(
         notices = UnitNotices
 
     if svc_result == "success":
-        # Watchdog-supervised continuous daemons NEVER clear from stop hooks (only own first completed pass).
-        # Signal kills (EXIT_CODE killed/dumped) or no main process started (EXIT_CODE/EXIT_STATUS absent) NEVER clear.
-        watchdog_names = frozenset(
-            u.name for u in load_watched_units(config_path=config_path) if u.kind == "continuous_watchdog"
+        # Only units declared class = "timer_job" in config/field_ownership.toml [[units]] may clear
+        # an open fault from ExecStopPost= clean exit-0. Both watchdog_daemon and continuous_service
+        # (including oc-phone-links.service) NEVER clear on stop; signal kills or absent exit facts NEVER clear.
+        timer_job_names = frozenset(
+            row["unit"] for row in _load_unit_registry_rows(config_path=config_path) if row["class"] == "timer_job"
         )
-        if unit_name in watchdog_names or exit_code != "exited" or exit_status != 0:
+        if unit_name not in timer_job_names or exit_code != "exited" or exit_status != 0:
             return {
                 "ok": True,
                 "code": 0,
@@ -677,7 +723,7 @@ def stopped(
                 "exit_status": exit_status,
                 "invocation_id": invocation_id,
             }
-        # Timer-driven job clean exit 0 writes all-clear if a fault is open (r18 D4-21 (s);
+        # Timer-driven job clean exit 0 writes all-clear strictly if a fault is open (r18 D4-21 (s);
         # Tolerated: a script that traps SIGTERM and exits 0 records an all-clear · accepted under [ap:95BZJ7]).
         fact: dict[str, Any] = {
             "manager": "system",
@@ -698,12 +744,13 @@ def stopped(
         }
         with store.write(("state", "supervision")) as tx:
             res = notices.completed_run(tx, fact)
+        published = bool(res.get("published")) if isinstance(res, Mapping) else False
         return {
             "ok": True,
             "code": 0,
             "unit": unit_name,
             "sender": sender,
-            "action": "all_clear",
+            "action": "all_clear" if published else "noop",
             "result": res,
         }
 
@@ -1158,7 +1205,7 @@ def capture_keeper(
 #   id=oc-engine@restart,
 #   slice_labels=opc-engine,opc-engine-check,
 #   kind=ast,
-#   comment=oc.sh engine restart (U4-P17, Desk D-476): captures keeper stacks first, invokes sudo -n systemctl restart --no-block oc-engine.service with zero timeout or wait clock, then reads live systemd ActiveState/SubState/Result/MainPID/InvocationID once and records it in capture.json.,
+#   comment=oc.sh engine restart (U4-P17, F5 §3.15.3:50): captures keeper stacks first, invokes synchronous sudo -n systemctl restart oc-engine.service capturing systemd's exit/job result with zero timeout or poll loop, then reads live systemd ActiveState/SubState/Result/MainPID/InvocationID once and records it in capture.json.,
 # ]
 def restart(
     *,
@@ -1166,18 +1213,28 @@ def restart(
     read_unit: Callable[[str, bool], dict[str, Any]] | None = None,
     take_capture: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Capture first, then `sudo -n systemctl restart --no-block oc-engine.service` with zero wait clock."""
+    """Capture first, then synchronous `sudo -n systemctl restart oc-engine.service` with zero poll or wait clock."""
     from engine import capture
 
     captured = capture_keeper("restart", read_unit=read_unit) if take_capture is None else take_capture("restart")
-    command = ["sudo", "-n", "systemctl", "restart", "--no-block", f"{UNIT}.service"]
+    command = ["sudo", "-n", "systemctl", "restart", f"{UNIT}.service"]
     runner = subprocess.run if run is None else run
     try:
         done = runner(command, capture_output=True, text=True)
         detail = " ".join(((done.stderr or "") + " " + (done.stdout or "")).split())[:300] or None
-        restarted: dict[str, Any] = {"ok": done.returncode == 0, "command": " ".join(command), "detail": detail}
+        restarted: dict[str, Any] = {
+            "ok": done.returncode == 0,
+            "returncode": int(done.returncode),
+            "command": " ".join(command),
+            "detail": detail,
+        }
     except (OSError, subprocess.SubprocessError) as error:
-        restarted = {"ok": False, "command": " ".join(command), "detail": f"{type(error).__name__}: {error}"[:300]}
+        restarted = {
+            "ok": False,
+            "returncode": None,
+            "command": " ".join(command),
+            "detail": f"{type(error).__name__}: {error}"[:300],
+        }
 
     reader = (lambda name, is_user: unit_state(name, user=is_user)) if read_unit is None else read_unit
     after = reader(f"{UNIT}.service", False)
@@ -1188,16 +1245,18 @@ def restart(
 
 
 def restart_words(result: Mapping[str, Any]) -> str:
-    """Concise operator summary of capture + `--no-block` restart + live systemd reading."""
+    """Concise operator summary of capture + synchronous restart result + live systemd reading."""
     from engine import capture
 
     lines = [capture.summary(result["capture"])]
     done = result.get("restart")
     if done is not None:
+        rc = done.get("returncode")
+        rc_tag = f" [exit {rc}]" if rc is not None else ""
         lines.append(
-            f"Restart requested ({done['command']})."
+            f"Restarted ({done['command']}{rc_tag})."
             if done.get("ok")
-            else f"⚠️ {UNIT} NOT restarted: {done['command']}: {done.get('detail') or 'failed'}"
+            else f"⚠️ {UNIT} NOT restarted ({done['command']}{rc_tag}): {done.get('detail') or 'failed'}"
         )
         u = done.get("unit") or {}
         if u.get("ok"):
@@ -1267,30 +1326,6 @@ def daily_brief(run: str, folder: Path, now: float, booted: float | None) -> str
     )
 
 
-def _stop_session_engine(row: Mapping[str, Any]) -> dict[str, Any]:
-    """Stop the underlying engine for a session after `sessions.request_close` committed (outside SQLite tx)."""
-    engine = row.get("engine")
-    sid = str(row["id"])
-    if engine == "opencode":
-        import oc_client
-
-        oc_client.oc_interrupt(sid)
-        return {"ok": True, "engine": "opencode", "action": "interrupt"}
-    from claude_headless.client import Client
-
-    client = Client()
-    if engine == "claude":
-        return client.call("stop", execution_id=sid)
-    if engine == "antigravity":
-        return client.call("antigravity", operation="stop", execution_id=sid)
-    return {"ok": False, "engine": engine, "error": "unknown_engine"}
-
-
-def _stop_daily_session_engine(row: Mapping[str, Any]) -> dict[str, Any]:
-    """Stop the underlying engine for a daily session after `sessions.request_close` committed."""
-    return _stop_session_engine(row)
-
-
 def _default_start_daily_seat(
     *,
     store: Any,
@@ -1302,21 +1337,35 @@ def _default_start_daily_seat(
 ) -> dict[str, Any]:
     """Start one daily session through Unit 2's act-5 `oc_seat.dispatch_two_tx` (`started_by_job='job:oc-engine-daily'`)."""
     import oc_seat
+    import oc_seat_posture
     from engine.room import Room
 
     room = Room.over(store)
-    eff_catalog = oc_seat.load_provider_catalog() if catalog is None else catalog
-    choice = oc_seat.choose_seat(
+    eff_catalog = _load_provider_catalog() if catalog is None else catalog
+    choice = oc_seat_posture.choose_seat(
         role="worker",
         program=None,
         agent=None,
         model=DAILY_SEAT["model"],
         variant=DAILY_SEAT["effort"],
+        neon_allowed=False,
         ladder=None,
         room=room,
         catalog=eff_catalog,
     )
-    engine = oc_seat._route_once(choice["agent"], choice["model"])
+    engine = oc_seat._route_once(choice.agent, choice.model)
+    validated = oc_seat._validate_engine_launch_choice(
+        engine,
+        agent=choice.agent,
+        model=choice.model,
+        variant=choice.variant,
+    )
+    eff_model = validated["canonical_model"] if engine in ("claude", "antigravity") else choice.model
+    eff_req_model = validated["canonical_model"]
+    eff_effort = validated["effort"] if engine in ("claude", "antigravity") else choice.variant
+    eff_agent = validated.get("agent") or choice.agent
+    eff_cwd = str(folder) if engine in ("claude", "antigravity") else None
+    eff_prompt = oc_seat._compose_system_prompt(engine, mode="quick", agent=eff_agent)
     return oc_seat.dispatch_two_tx(
         store=store,
         room=room,
@@ -1328,13 +1377,13 @@ def _default_start_daily_seat(
         m1_key=f"engine-daily:{run_id}",
         delivery="steer",
         parent=None,
-        model=choice["model"],
-        requested_model=choice["requested_model"],
-        requested_ladder=choice["requested_ladder"],
-        requested_rung=choice["requested_rung"],
-        variant=choice["variant"],
+        model=eff_model,
+        requested_model=eff_req_model,
+        requested_ladder=choice.ladder,
+        requested_rung=choice.rung,
+        variant=eff_effort,
         title=f"Daily pass {run_id}",
-        agent=choice["agent"],
+        agent=eff_agent,
         target=DAILY_SEAT["context_target"],
         no_auto_resume=True,
         close_on_done=1,
@@ -1342,6 +1391,8 @@ def _default_start_daily_seat(
         env=env,
         attested_job_start=True,
         catalog=eff_catalog,
+        cwd=eff_cwd,
+        system_prompt=eff_prompt,
     )
 
 
@@ -1349,7 +1400,7 @@ def _default_start_daily_seat(
 #   id=oc-engine@daily,
 #   slice_labels=opc-engine,opc-addressing,opc-engine-check,
 #   kind=ast,
-#   comment=oc.sh engine daily (U4-P10 duty 4, Design §5.1 act 5): without --direct delegates to systemctl start oc-engine-daily.service so the unit attests job:oc-engine-daily; --direct enforces I-16 counted-session check and Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW]) via sessions.request_close on started_by_job='job:oc-engine-daily' + primary notice, then starts one session with parent=NULL and brief ending in stop --close (zero folder scan, lock file, or tripwire read).,
+#   comment=oc.sh engine daily (U4-P10 duty 4, Design §5.1 act 5): without --direct delegates to systemctl start oc-engine-daily.service so the unit attests job:oc-engine-daily; --direct reads open daily sessions solely via Room.open_sessions(live=False) for Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW]) via sessions.request_close (reading generation in-tx via Room.session, guarding changed, delegating engine stop outside SQLite tx to shared oc_seat._stop_session_engine, and sending committed-fact primary notice), delegates daily concurrency admission strictly to core I-16 sessions.start (zero private sessions SQL scan), and starts one session with parent=NULL and brief ending in stop --close.,
 # ]
 def daily(
     now: float | None = None,
@@ -1360,7 +1411,6 @@ def daily(
     run_systemctl: Callable[..., Any] | None = None,
     start_seat: Callable[..., dict[str, Any]] | None = None,
     close_engine: Callable[[Mapping[str, Any]], Any] | None = None,
-    read_proc: Callable[..., str] | None = None,
     env: Mapping[str, Any] | None = None,
     catalog: Mapping[str, Any] | None = None,
     run_root: Path | None = None,
@@ -1394,98 +1444,135 @@ def daily(
             return {"state": "failed", "code": done.returncode, "command": cmd, "reason": detail}
         return {"state": "delegated", "code": 0, "command": cmd, "reason": f"started {DAILY}.service"}
 
+    import oc_backend
     from engine.msg.store import Mail
-    from engine.state import close_write_modules, process as state_process, sessions as state_sessions
+    from engine.room import Room
+    from engine.state import StateRefused, close_write_modules, sessions as state_sessions
     from engine.store import Store
 
-    proc_oracle = state_process.read_process if read_proc is None else read_proc
-    engine_closer = _stop_daily_session_engine if close_engine is None else close_engine
     eff_env = os.environ if env is None else env
 
     owned = store is None
     target_store = Store.open() if owned else store
     cutoffs: list[dict[str, Any]] = []
     try:
-        # Inspect counted daily rows strictly from core `sessions` (zero folder scan, zero lock file).
-        rows = [
-            dict(r)
-            for r in target_store.read(
-                "SELECT * FROM sessions WHERE started_by_job = 'job:oc-engine-daily' ORDER BY started_at ASC, id ASC"
-            )
-        ]
-        for row in rows:
+        # Read open daily rows strictly via Room.open_sessions(live=False) for the 1-hour cutoff only;
+        # concurrency admission (open and close-requested-but-alive rows) is owned solely by core I-16 sessions.start.
+        room = Room.over(target_store)
+        open_ans = room.open_sessions(live=False)
+        if not isinstance(open_ans, Mapping) or open_ans.get("ok") is not True:
+            err_info = open_ans.get("error") if isinstance(open_ans, Mapping) else {}
+            return {
+                "state": "failed",
+                "code": 1,
+                "reason": str((err_info or {}).get("code") or "room_read_failed"),
+                "detail": str((err_info or {}).get("message") or "Room.open_sessions failed"),
+                "cutoffs": cutoffs,
+            }
+        open_daily = sorted(
+            (
+                dict(item)
+                for item in (open_ans.get("items") or ())
+                if item.get("started_by_job") == "job:oc-engine-daily"
+            ),
+            key=lambda r: (float(r["started_at"]) if r.get("started_at") is not None else 0.0, str(r.get("id") or "")),
+        )
+        for row in open_daily:
             sid = str(row["id"])
-            if row["close_requested_at"] is None:
-                started_at = float(row["started_at"])
-                age_s = ts - started_at
-                if age_s >= DAILY_CUTOFF_S:
-                    # Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW], D4-6): close via attested job:oc-engine-daily.
-                    with target_store.write(close_write_modules()) as tx:
-                        state_sessions.request_close(
-                            tx,
-                            session=sid,
-                            attested_actor=True,
-                            env=eff_env,
-                            now=ts,
-                        )
-                    stop_res = engine_closer(row)
-                    notice_row, _created = Mail(target_store, clock=lambda: ts).send(
-                        kind="notice",
-                        to="role:primary",
-                        key=f"daily-cutoff:{sid}",
-                        body=(
-                            f"oc-engine-daily one-hour cutoff ([ap:MGS0KW]): closed daily session {sid} "
-                            f"after {int(age_s)}s (started_by_job='job:oc-engine-daily'); "
-                            "run marked timed out and will be redone cleanly with no data loss."
-                        ),
-                        delivery="steer",
-                        wake="now",
-                        attested_actor=True,
-                        act="own_failure",
-                        env=eff_env,
-                        now=ts,
-                    )
-                    cutoffs.append(
-                        {
-                            "session": sid,
-                            "age_s": age_s,
-                            "notice_id": int(notice_row["id"]),
-                            "stop_result": stop_res,
-                        }
-                    )
-                    # If Claude/Neon process is still alive/not known after stop, it stays counted until gone.
-                    if row["engine"] in ("claude", "antigravity"):
-                        after_state = proc_oracle(row["pid"], row["pid_start"], row["boot_id"])
-                        if after_state in ("alive", "not known"):
-                            return {
-                                "state": "refused",
-                                "code": 1,
-                                "reason": "daily_session_counted",
-                                "session": sid,
-                                "process": after_state,
-                                "cutoffs": cutoffs,
-                            }
-                    continue
+            if row.get("started_at") is None:
                 return {
-                    "state": "refused",
+                    "state": "failed",
                     "code": 1,
-                    "reason": "daily_session_counted",
+                    "reason": "started_at_not_recorded",
                     "session": sid,
                     "cutoffs": cutoffs,
                 }
+            started_at = float(row["started_at"])
+            age_s = ts - started_at
+            if age_s >= DAILY_CUTOFF_S:
+                # Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW], D4-6): close via attested job:oc-engine-daily.
+                close_engine_name = row.get("engine")
+                close_generation: int | None = None
+                with target_store.write(close_write_modules()) as tx:
+                    res = state_sessions.request_close(
+                        tx,
+                        session=sid,
+                        attested_actor=True,
+                        env=eff_env,
+                        now=ts,
+                    )
+                    if res.get("changed"):
+                        sess_ans = room.session(sid, tx=tx, live=False)
+                        if (
+                            not isinstance(sess_ans, Mapping)
+                            or sess_ans.get("ok") is not True
+                            or not isinstance(sess_ans.get("data"), Mapping)
+                        ):
+                            err_info = sess_ans.get("error") if isinstance(sess_ans, Mapping) else {}
+                            raise RuntimeError(
+                                f"Room.session({sid!r}, live=False) failed after request_close: "
+                                f"{(err_info or {}).get('code')}: {(err_info or {}).get('message')}"
+                            )
+                        sess_data = sess_ans["data"]
+                        close_engine_name = sess_data.get("engine")
+                        close_generation = sess_data.get("generation")
+                if not res.get("changed"):
+                    continue
 
-            # Close already requested: still counted while Claude/Neon process reads alive or not known (D4-6).
-            if row["engine"] in ("claude", "antigravity"):
-                pstate = proc_oracle(row["pid"], row["pid_start"], row["boot_id"])
-                if pstate in ("alive", "not known"):
-                    return {
-                        "state": "refused",
-                        "code": 1,
-                        "reason": "daily_session_counted",
+                close_ts = res.get("close_requested_at")
+                stop_ok = False
+                stop_result: Any = None
+                stop_error: str | None = None
+                try:
+                    if close_engine is None:
+                        import oc_seat
+
+                        oc_seat._stop_session_engine(close_engine_name, sid, close_generation)
+                        stop_ok = True
+                        stop_result = {"ok": True, "engine": close_engine_name, "generation": close_generation}
+                    else:
+                        stop_row = {**row, "engine": close_engine_name, "generation": close_generation}
+                        stop_result = close_engine(stop_row)
+                        if isinstance(stop_result, Mapping):
+                            stop_ok = bool(stop_result.get("ok", True))
+                            if not stop_ok:
+                                stop_error = str(
+                                    stop_result.get("error") or stop_result.get("detail") or "engine_stop_failed"
+                                )
+                        else:
+                            stop_ok = True
+                except Exception as err:  # noqa: BLE001 — close already committed; report exact stop error in primary notice
+                    stop_ok = False
+                    stop_error = f"{type(err).__name__}: {err}"
+
+                stop_summary = "stopped" if stop_ok else f"stop_failed ({stop_error})"
+                notice_row, _created = Mail(target_store, clock=lambda: ts).send(
+                    kind="notice",
+                    to="role:primary",
+                    key=f"daily-cutoff:{sid}",
+                    body=(
+                        f"oc-engine-daily one-hour cutoff ([ap:MGS0KW]): committed close for daily session {sid} "
+                        f"after {int(age_s)}s (started_by_job='job:oc-engine-daily', close_requested_at={close_ts}); "
+                        f"engine_stop={stop_summary}."
+                    ),
+                    delivery="steer",
+                    wake="now",
+                    attested_actor=True,
+                    act="own_failure",
+                    env=eff_env,
+                    now=ts,
+                )
+                cutoffs.append(
+                    {
                         "session": sid,
-                        "process": pstate,
-                        "cutoffs": cutoffs,
+                        "age_s": age_s,
+                        "close_requested_at": close_ts,
+                        "notice_id": int(notice_row["id"]),
+                        "stop_ok": stop_ok,
+                        "stop_result": stop_result,
+                        "stop_error": stop_error,
                     }
+                )
 
         run_id = datetime.fromtimestamp(ts, timezone.utc).strftime("DP-%Y%m%d-%H%M%S")
         folder = root / run_id
@@ -1494,14 +1581,25 @@ def daily(
         (folder / "brief.md").write_text(brief_text + "\n", encoding="utf-8")
 
         starter = _default_start_daily_seat if start_seat is None else start_seat
-        receipt = starter(
-            store=target_store,
-            run_id=run_id,
-            folder=folder,
-            brief_text=brief_text,
-            env=eff_env,
-            catalog=catalog,
-        )
+        try:
+            receipt = starter(
+                store=target_store,
+                run_id=run_id,
+                folder=folder,
+                brief_text=brief_text,
+                env=eff_env,
+                catalog=catalog,
+            )
+        except (StateRefused, oc_backend.SeatError) as exc:
+            code = getattr(exc, "code", None) or "start_refused"
+            detail = getattr(exc, "message", None) or str(exc)
+            return {
+                "state": "refused",
+                "code": 1,
+                "reason": str(code),
+                "detail": str(detail),
+                "cutoffs": cutoffs,
+            }
         return {
             "state": "started",
             "code": 0,
@@ -1523,7 +1621,7 @@ def daily(
 #   id=oc-engine@seat_cutoff,
 #   slice_labels=opc-engine,opc-mail,
 #   kind=ast,
-#   comment=Strictly candidate-only SW-1 cutoff client (job:oc-seat-cutoff, packet-sw1-b [ap:WM6J6C], Design §5.1 act 6b): enumerates Cohort A standing seats via Room.seat and Cohort B desk-run rows via Room.open_sessions(role='desk-run', live=False), delegates sole cutoff evaluation to core sessions.request_close(..., attested_actor=True, seat_cutoff=True) over close_write_modules(), stops the engine outside SQLite tx on commit, and sends ONE keyed seat-cutoff:<S> notice to role:primary.,
+#   comment=Strictly candidate-only SW-1 cutoff client (job:oc-seat-cutoff, packet-sw1-b [ap:WM6J6C], Design §5.1 act 6b): enumerates Cohort A standing seats via Room.seat and Cohort B desk-run rows via Room.open_sessions(role='desk-run', live=False), delegates sole cutoff evaluation to core sessions.request_close(..., attested_actor=True, seat_cutoff=True) over close_write_modules() while reading generation in-tx via Room.session, stops the engine outside SQLite tx via shared oc_seat._stop_session_engine, and sends ONE keyed seat-cutoff:<S> notice to role:primary.,
 # ]
 def seat_cutoff(
     store: Any,
@@ -1539,7 +1637,6 @@ def seat_cutoff(
     from engine.store import StoreError
 
     eff_env = os.environ if env is None else env
-    engine_stopper = _stop_session_engine if stop_engine is None else stop_engine
     ts = float(clock())
     room = Room.over(store)
 
@@ -1610,6 +1707,8 @@ def seat_cutoff(
     # Step (1)-(3): delegate evaluation strictly to core sessions.request_close (sole evaluator).
     for cand in candidates:
         sid = cand["id"]
+        close_engine_name = cand.get("engine")
+        close_generation: int | None = None
         try:
             write_mods = close_write_modules()
             with store.write(write_mods) as tx:
@@ -1621,6 +1720,21 @@ def seat_cutoff(
                     env=eff_env,
                     now=ts,
                 )
+                if res.get("changed"):
+                    sess_ans = room.session(sid, tx=tx, live=False)
+                    if (
+                        not isinstance(sess_ans, Mapping)
+                        or sess_ans.get("ok") is not True
+                        or not isinstance(sess_ans.get("data"), Mapping)
+                    ):
+                        err_info = sess_ans.get("error") if isinstance(sess_ans, Mapping) else {}
+                        raise RuntimeError(
+                            f"Room.session({sid!r}, live=False) failed after request_close: "
+                            f"{(err_info or {}).get('code')}: {(err_info or {}).get('message')}"
+                        )
+                    sess_data = sess_ans["data"]
+                    close_engine_name = sess_data.get("engine")
+                    close_generation = sess_data.get("generation")
         except StateRefused as err:
             if err.code in SEAT_CUTOFF_SKIPPABLE_CODES:
                 skipped.append(
@@ -1672,13 +1786,21 @@ def seat_cutoff(
         stop_result: Any = None
         stop_error: str | None = None
         try:
-            stop_result = engine_stopper(cand)
-            if isinstance(stop_result, Mapping):
-                stop_ok = bool(stop_result.get("ok", True))
-                if not stop_ok:
-                    stop_error = str(stop_result.get("error") or stop_result.get("detail") or "engine_stop_failed")
-            else:
+            if stop_engine is None:
+                import oc_seat
+
+                oc_seat._stop_session_engine(close_engine_name, sid, close_generation)
                 stop_ok = True
+                stop_result = {"ok": True, "engine": close_engine_name, "generation": close_generation}
+            else:
+                stop_row = {**cand, "engine": close_engine_name, "generation": close_generation}
+                stop_result = stop_engine(stop_row)
+                if isinstance(stop_result, Mapping):
+                    stop_ok = bool(stop_result.get("ok", True))
+                    if not stop_ok:
+                        stop_error = str(stop_result.get("error") or stop_result.get("detail") or "engine_stop_failed")
+                else:
+                    stop_ok = True
         except Exception as err:  # noqa: BLE001 — close already committed; report exact stop error in primary notice
             stop_ok = False
             stop_error = f"{type(err).__name__}: {err}"
@@ -1831,7 +1953,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 #   id=oc-engine@_main,
 #   slice_labels=opc-engine,opc-engine-check,opc-runtime-code,
 #   kind=ast,
-#   comment=Destination 2 engine CLI dispatcher covering run, pass, pass-one, settle-one, stop-pass, stopped, alert, infra-watch, status, capture, restart, daily, seat-cutoff, access-heal, workflowy-tab, windows-watch, and install.,
+#   comment=Destination 2 engine CLI dispatcher covering run, pass, pass-one (each loading the declared provider catalog loudly via allocator_providers.load_provider_data for X11 proofs), settle-one, stop-pass, stopped, alert, infra-watch, status, capture, restart, daily, seat-cutoff, access-heal, workflowy-tab, windows-watch, and install.,
 # ]
 def _main(argv: Sequence[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
@@ -1876,7 +1998,7 @@ def _main(argv: Sequence[str] | None = None) -> int:
     capture_p = verbs.add_parser("capture", help="capture live keeper stacks via engine.capture")
     capture_p.add_argument("--json", action="store_true")
 
-    restart_p = verbs.add_parser("restart", help="capture first, then systemctl restart --no-block")
+    restart_p = verbs.add_parser("restart", help="capture first, then synchronous systemctl restart")
     restart_p.add_argument("--json", action="store_true")
 
     daily_p = verbs.add_parser("daily", help="act-5 daily pass through oc-engine-daily.service")
@@ -1961,7 +2083,8 @@ def _main(argv: Sequence[str] | None = None) -> int:
             from engine import capture
             from engine.keeper import Keeper
 
-            keeper = Keeper(store)
+            catalog = _load_provider_catalog()
+            keeper = Keeper(store, catalog=catalog)
             keeper.run(
                 passes=args.passes,
                 out=lambda text: print(text, flush=True),
@@ -1972,14 +2095,16 @@ def _main(argv: Sequence[str] | None = None) -> int:
         if args.verb == "pass":
             from engine.keeper import Keeper, line
 
-            report = Keeper(store).run_pass()
+            catalog = _load_provider_catalog()
+            report = Keeper(store, catalog=catalog).run_pass()
             print(line(report))
             return 2 if report["errors"] else 0
 
         if args.verb == "pass-one":
             from engine.msg.worker import pass_one
 
-            res = pass_one(store, args.message_id, halt_incident=args.halt_incident)
+            catalog = _load_provider_catalog()
+            res = pass_one(store, args.message_id, halt_incident=args.halt_incident, catalog=catalog)
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=1, default=str))
             else:

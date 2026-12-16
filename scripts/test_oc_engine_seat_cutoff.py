@@ -56,8 +56,9 @@ def _seed_session(
     stopped_at: float | None = None,
     covered_seq: int = 0,
     close_requested_at: float | None = None,
+    generation: int | None = None,
 ) -> None:
-    generation = None if engine == "opencode" else 1
+    eff_generation = (None if engine == "opencode" else 1) if generation is None else generation
     tx.execute(
         """INSERT INTO sessions (
             id, engine, program, socket, parent, role,
@@ -84,7 +85,7 @@ def _seed_session(
             sid,
             engine,
             role,
-            generation,
+            eff_generation,
             seat,
             seat_number,
             holds_seat,
@@ -387,3 +388,95 @@ def test_seat_cutoff_systemd_unit_invariants() -> None:
     assert "OnUnitActiveSec=5min" in timer_raw
     assert "Unit=oc-seat-cutoff.service" in timer_raw
     assert "WantedBy=timers.target" in timer_raw
+
+
+def test_seat_cutoff_default_stop_delegates_to_shared_oc_seat_stop_with_tx_generation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO 8 (F7): default seat_cutoff reads generation in-tx via Room.session and delegates to oc_seat._stop_session_engine."""
+    import oc_backend
+    import oc_client
+    from engine.room import Room
+
+    # Negative postcondition: zero duplicate stop helpers or bogus stop verbs in oc_engine.py.
+    engine_src = Path(oc_engine.__file__).read_text(encoding="utf-8")
+    assert not hasattr(oc_engine, "_stop_session_engine")
+    assert not hasattr(oc_engine, "_stop_daily_session_engine")
+    assert 'client.call("stop"' not in engine_src
+    assert 'operation="stop"' not in engine_src
+
+    _attest_unit(tmp_path, monkeypatch, "oc-seat-cutoff.service")
+    store = _memory_store()
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-primary", engine="claude", role="manager", seat="role:primary", seat_number=1, holds_seat=1)
+            _seed_session(tx, "cc-desk-g3", engine="claude", role="desk-run", started_at=1000.0, generation=3)
+            _seed_session(tx, "agy-desk-g2", engine="antigravity", role="desk-run", started_at=1000.0, generation=2)
+            _seed_session(tx, "ses_desk_ok", engine="opencode", role="desk-run", started_at=1000.0)
+            _seed_session(tx, "ses_desk_500", engine="opencode", role="desk-run", started_at=1000.0)
+
+        room_session_calls: list[tuple[str, bool, bool]] = []
+        orig_room_session = Room.session
+
+        def _spy_room_session(self: Any, session_id: str, *, tx: Any = None, live: bool = True) -> dict[str, Any]:
+            room_session_calls.append((session_id, tx is not None, live))
+            return orig_room_session(self, session_id, tx=tx, live=live)
+
+        monkeypatch.setattr(Room, "session", _spy_room_session)
+
+        host_calls: list[tuple[str, dict[str, Any], bool]] = []
+
+        class _FakeHost:
+            def call(self, verb: str, **params: Any) -> dict[str, Any]:
+                host_calls.append((verb, dict(params), store._tx is None))
+                return {"ok": True}
+
+        monkeypatch.setattr(oc_backend, "connect", lambda **_kw: _FakeHost())
+
+        oc_calls: list[tuple[str, bool]] = []
+
+        def _fake_interrupt(sid: str) -> tuple[int, str]:
+            oc_calls.append((sid, store._tx is None))
+            if sid == "ses_desk_500":
+                return (500, "server error")
+            return (200, "{}")
+
+        monkeypatch.setattr(oc_client, "oc_interrupt", _fake_interrupt)
+
+        # Default production seam: stop_engine=None!
+        res = oc_engine.seat_cutoff(store, env={}, clock=lambda: 5000.0)
+        assert res["ok"] is True and res["code"] == 0
+        by_sid = {c["session"]: c for c in res["closed"]}
+        assert set(by_sid) == {"cc-desk-g3", "agy-desk-g2", "ses_desk_ok", "ses_desk_500"}
+
+        # Every candidate read generation inside the request_close write tx with live=False.
+        assert {(sid, in_tx, live) for sid, in_tx, live in room_session_calls} == {
+            ("cc-desk-g3", True, False),
+            ("agy-desk-g2", True, False),
+            ("ses_desk_ok", True, False),
+            ("ses_desk_500", True, False),
+        }
+
+        # Claude used close_session with generation=3; Neon used antigravity(operation="close") with generation=2; outside SQLite tx.
+        assert ("close_session", {"session_id": "cc-desk-g3", "generation": 3}, True) in host_calls
+        assert (
+            "antigravity",
+            {"operation": "close", "session_id": "agy-desk-g2", "generation": 2},
+            True,
+        ) in host_calls
+        assert by_sid["cc-desk-g3"]["stop_ok"] is True
+        assert by_sid["agy-desk-g2"]["stop_ok"] is True
+
+        # OpenCode checked HTTP status loudly: 200 -> stop_ok=True, 500 -> stop_ok=False with close preserved + notice.
+        assert ("ses_desk_ok", True) in oc_calls
+        assert ("ses_desk_500", True) in oc_calls
+        assert by_sid["ses_desk_ok"]["stop_ok"] is True
+        assert by_sid["ses_desk_500"]["stop_ok"] is False
+        assert "HTTP 500" in (by_sid["ses_desk_500"]["stop_error"] or "")
+        srow = store.read("SELECT close_requested_by FROM sessions WHERE id = 'ses_desk_500'")[0]
+        assert srow["close_requested_by"] == "job:oc-seat-cutoff"
+        notice_500 = store.read("SELECT body FROM messages WHERE key = 'seat-cutoff:ses_desk_500'")[0]
+        assert "stop_failed" in notice_500["body"] and "HTTP 500" in notice_500["body"]
+    finally:
+        store.close()

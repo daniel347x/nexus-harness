@@ -293,14 +293,14 @@ def test_engine_capture_keeper_and_restart_wire_rebuilt_take(tmp_path: Path, mon
     assert receipt["pid"] == target_pid
     assert receipt["facts"]["unit"]["main_pid"] == target_pid
 
-    # Restart calls capture_keeper before systemctl restart --no-block.
+    # Restart calls capture_keeper before synchronous systemctl restart (WO 12 / F18).
     called_cmds: list[list[str]] = []
     res = oc_engine.restart(
         run=lambda cmd, **_kw: called_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""),
-        read_unit=lambda _n, _u: {"ok": True, "active_state": "activating", "sub_state": "start", "main_pid": 999},
+        read_unit=lambda _n, _u: {"ok": True, "active_state": "active", "sub_state": "running", "main_pid": 999},
         take_capture=lambda _why: receipt,
     )
-    assert called_cmds == [["sudo", "-n", "systemctl", "restart", "--no-block", "oc-engine.service"]]
+    assert called_cmds == [["sudo", "-n", "systemctl", "restart", "oc-engine.service"]]
     assert res["restart"]["ok"] is True
     saved = json.loads((Path(receipt["path"]) / "capture.json").read_text(encoding="utf-8"))
     assert saved["restart"]["ok"] is True
