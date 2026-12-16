@@ -296,6 +296,134 @@ def test_dev_roots_and_snapshots_room_readers():
         store.close()
 
 
+def test_dev_roots_and_snapshots_keyset_pagination_and_cursor_validation():
+    from engine.room import _cursor
+
+    store = _make_full_f2_store()
+    try:
+        room = Room.over(store)
+        with store.write("dev_roots") as tx:
+            for idx in range(5):
+                tx.execute(
+                    "INSERT INTO dev_roots(root_path, program, kind, repo_path, state, created_by, created_at) "
+                    "VALUES (?, '[ap:P90001]', 'scratch', NULL, 'active', 'cc-1', '2026-12-15T00:00:00Z')",
+                    (f"/tmp/act-{idx:02d}",),
+                )
+            for idx in range(3):
+                tx.execute(
+                    "INSERT INTO dev_roots("
+                    "root_path, program, kind, repo_path, state, created_by, created_at, removed_at, removed_by"
+                    ") VALUES (?, '[ap:P90001]', 'scratch', NULL, 'removed', 'cc-1', '2026-12-15T00:00:00Z', '2026-12-15T01:00:00Z', 'cc-1')",
+                    (f"/tmp/rem-{idx:02d}",),
+                )
+            # In-tx pagination visibility before commit.
+            p1_tx = room.dev_roots(program="[ap:P90001]", state="active", limit=2, tx=tx)
+            assert p1_tx["ok"] is True and p1_tx["has_more"] is True and p1_tx["next_cursor"] is not None
+            p2_tx = room.dev_roots(
+                program="[ap:P90001]", state="active", limit=2, cursor=p1_tx["next_cursor"], tx=tx
+            )
+            assert p2_tx["ok"] is True and [r["root_path"] for r in p2_tx["items"]] == ["/tmp/act-02", "/tmp/act-03"]
+
+        # Active-only pagination (5 rows, limit=2 -> 3 pages).
+        seen_active: list[str] = []
+        cursor = None
+        pages = 0
+        while True:
+            page = room.dev_roots(program="[ap:P90001]", state="active", limit=2, cursor=cursor)
+            assert page["ok"] is True
+            pages += 1
+            seen_active.extend(r["root_path"] for r in page["items"])
+            if not page["has_more"]:
+                assert page["next_cursor"] is None
+                break
+            assert page["next_cursor"] is not None and page["next_cursor"] != cursor
+            cursor = page["next_cursor"]
+        assert pages == 3
+        assert seen_active == [f"/tmp/act-{i:02d}" for i in range(5)]
+
+        # All-state pagination (5 active + 3 removed = 8 rows, limit=3 -> 3 pages in (state ASC, root_path ASC)).
+        seen_all: list[tuple[str, str]] = []
+        cursor = None
+        pages = 0
+        while True:
+            page = room.dev_roots(program="[ap:P90001]", limit=3, cursor=cursor)
+            assert page["ok"] is True
+            pages += 1
+            seen_all.extend((r["state"], r["root_path"]) for r in page["items"])
+            if not page["has_more"]:
+                assert page["next_cursor"] is None
+                break
+            assert page["next_cursor"] is not None and page["next_cursor"] != cursor
+            cursor = page["next_cursor"]
+        assert pages == 3
+        assert seen_all == [
+            *[("active", f"/tmp/act-{i:02d}") for i in range(5)],
+            *[("removed", f"/tmp/rem-{i:02d}") for i in range(3)],
+        ]
+
+        # Invalid cursors refused cleanly on dev_roots.
+        first_active = room.dev_roots(program="[ap:P90001]", state="active", limit=2)["next_cursor"]
+        assert first_active is not None
+        assert room.dev_roots(program="[ap:P90001]", state="active", cursor="bad-cursor")["code"] == "invalid_argument"
+        assert room.dev_roots(program="[ap:P90001]", state="active", cursor="")["code"] == "invalid_argument"
+        assert room.dev_roots(program="[ap:P90001]", state="removed", cursor=first_active)["code"] == "invalid_argument"
+        assert room.dev_roots(root_path="/tmp/act-00", cursor=first_active)["code"] == "invalid_argument"
+        assert room.dev_roots(
+            program="[ap:P90001]", cursor=_cursor("purges_active", ["pending", "cc-1"])
+        )["code"] == "invalid_argument"
+        assert room.dev_roots(
+            program="[ap:P90001]", cursor=_cursor("dev_roots", ["bogus", "/tmp/x"])
+        )["code"] == "invalid_argument"
+        assert room.dev_roots(
+            program="[ap:P90001]", cursor=_cursor("dev_roots", ["active", ""])
+        )["code"] == "invalid_argument"
+
+        # Snapshots pagination across tied created_at values (ORDER BY created_at DESC, handle ASC).
+        snap_rows = [
+            ("[ap:SN0001]", "2026-12-15T02:00:00Z"),
+            ("[ap:SN0002]", "2026-12-15T02:00:00Z"),
+            ("[ap:SN0003]", "2026-12-15T02:00:00Z"),
+            ("[ap:SN0004]", "2026-12-15T01:00:00Z"),
+            ("[ap:SN0005]", "2026-12-15T00:00:00Z"),
+        ]
+        with store.write("snapshots") as tx:
+            for handle, ts in snap_rows:
+                tx.execute(
+                    "INSERT INTO snapshots(handle, dock, mode, scope_key, root_uuid, created_at, created_by, etched_at) "
+                    "VALUES (?, 'dock9999', 'program', '', NULL, ?, 'cc-1', NULL)",
+                    (handle, ts),
+                )
+
+        seen_snaps: list[str] = []
+        cursor = None
+        pages = 0
+        while True:
+            page = room.snapshots("dock9999", "program", "", limit=2, cursor=cursor)
+            assert page["ok"] is True
+            pages += 1
+            seen_snaps.extend(s["handle"] for s in page["items"])
+            if not page["has_more"]:
+                assert page["next_cursor"] is None
+                break
+            assert page["next_cursor"] is not None and page["next_cursor"] != cursor
+            cursor = page["next_cursor"]
+        assert pages == 3
+        assert seen_snaps == ["[ap:SN0001]", "[ap:SN0002]", "[ap:SN0003]", "[ap:SN0004]", "[ap:SN0005]"]
+
+        # Invalid cursors refused cleanly on snapshots.
+        assert room.snapshots("dock9999", "program", cursor="bad-cursor")["code"] == "invalid_argument"
+        assert room.snapshots("dock9999", "program", cursor="")["code"] == "invalid_argument"
+        assert room.snapshots("dock9999", "program", cursor=first_active)["code"] == "invalid_argument"
+        assert room.snapshots(
+            "dock9999", "program", cursor=_cursor("snapshots", ["", "[ap:SN0001]"])
+        )["code"] == "invalid_argument"
+        assert room.snapshots(
+            "dock9999", "program", cursor=_cursor("snapshots", ["2026-12-15T02:00:00Z", ""])
+        )["code"] == "invalid_argument"
+    finally:
+        store.close()
+
+
 def test_f2_readers_use_all_6_secondary_indexes_via_explain_query_plan():
     store = _make_full_f2_store()
     try:
@@ -328,14 +456,22 @@ def test_f2_readers_use_all_6_secondary_indexes_via_explain_query_plan():
             (
                 "dev_roots_program_state_idx",
                 "SELECT * FROM dev_roots INDEXED BY dev_roots_program_state_idx "
-                "WHERE program = ? AND state = ? ORDER BY root_path ASC LIMIT ?",
-                ("[ap:P10001]", "active", 10),
+                "WHERE program = ? AND state = ? AND root_path > ? ORDER BY root_path ASC LIMIT ?",
+                ("[ap:P10001]", "active", "/tmp/a", 10),
+            ),
+            (
+                "dev_roots_program_state_idx",
+                "SELECT * FROM dev_roots INDEXED BY dev_roots_program_state_idx "
+                "WHERE program = ? AND (state, root_path) > (?, ?) ORDER BY state ASC, root_path ASC LIMIT ?",
+                ("[ap:P10001]", "active", "/tmp/a", 10),
             ),
             (
                 "snapshots_scope_idx",
                 "SELECT * FROM snapshots INDEXED BY snapshots_scope_idx "
-                "WHERE dock = ? AND mode = ? AND scope_key = ? ORDER BY created_at DESC, handle ASC LIMIT ?",
-                ("f5e26e71", "program", "", 10),
+                "WHERE dock = ? AND mode = ? AND scope_key = ? "
+                "AND (created_at < ? OR (created_at = ? AND handle > ?)) "
+                "ORDER BY created_at DESC, handle ASC LIMIT ?",
+                ("f5e26e71", "program", "", "2026-12-15T02:00:00Z", "2026-12-15T02:00:00Z", "[ap:S10001]", 10),
             ),
         ]
         for expected_idx, sql, args in checks:

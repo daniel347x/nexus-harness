@@ -644,10 +644,8 @@ def load_programs_from_room(
                 member_ids.append(osid)
 
         rep_ans = room.reports(home_program=handle, include_also=True, limit=100)
-        if isinstance(rep_ans, dict) and rep_ans.get("ok") is True:
+        if isinstance(rep_ans, dict) and rep_ans.get("ok") is True and not rep_ans.get("error"):
             p.reports = [r for r in (rep_ans.get("items") or ()) if isinstance(r, dict)]
-        elif isinstance(rep_ans, dict) and rep_ans.get("code") == "unknown_coverage":
-            p.reports = []
         else:
             code = rep_ans.get("code") if isinstance(rep_ans, dict) else "unreadable"
             err = rep_ans.get("error") if isinstance(rep_ans, dict) else repr(rep_ans)

@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from engine.dev_roots import schema as dev_roots_schema
+from engine.prog import reports as reports_schema
 from engine.room import Room
 from engine.snapshots import schema as snapshots_schema
 from engine.state import schema as state_schema
@@ -26,6 +27,7 @@ def run(coro):
 def _open_store(tmp_path: Path) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
+    reports_schema.ensure(store)
     dev_roots_schema.ensure(store)
     snapshots_schema.ensure(store)
     return store
@@ -631,6 +633,33 @@ def test_program_listing_groups_by_pk_room_session_and_open_sessions_no_sessions
         assert "room.sessions(" not in source
     finally:
         store.close()
+
+
+def test_load_programs_from_room_refuses_reports_unknown_coverage(tmp_path: Path) -> None:
+    # Real Room over a store lacking prog.reports tables returns code='unknown_coverage'.
+    store = Store.open(tmp_path / "no-reports.sqlite3")
+    try:
+        state_schema.ensure(store)
+        _seed_program(store, "[ap:OPEN01]", title="Open Demo", lifecycle="open")
+        _seed_session(
+            store,
+            "ses_cond_open",
+            engine="opencode",
+            program="[ap:OPEN01]",
+            role="conductor",
+            seat="program:[ap:OPEN01]",
+            seat_number=1,
+            holds_seat=1,
+        )
+        room = Room.over(store)
+        assert room.reports(home_program="[ap:OPEN01]", include_also=True, limit=100)["code"] == "unknown_coverage"
+        with pytest.raises(S.SessionsReadError, match="Room\\.reports\\('\\[ap:OPEN01\\]'\\) failed \\(unknown_coverage\\)"):
+            S.load_programs_from_room(room, [], live=False)
+    finally:
+        store.close()
+
+    source = Path(S.__file__).read_text(encoding="utf-8")
+    assert "unknown_coverage" not in source
 
 
 def test_git_worktree_helper_has_no_timeout_and_never_swallows_errors(tmp_path: Path) -> None:
