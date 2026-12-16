@@ -88,7 +88,7 @@ def _raise_mark_page(page):
 #   id=opc-memory@app_notes.read_sources,
 #   slice_labels=opc-memory,
 #   kind=ast,
-#   comment=Reads every live nonempty App note only through Room.notes(state="live", include_parts=True), paged to the last page, with zero JSON or MarkStore read: turn, session, saved-view, recent-root and program notes keep their existing sources, targets and native sessions, structured mark_note_parts ride along on Note.parts, and each saved/recent view resolves its root_handle from Room.view once per view. An unmigrated store raises MarkMigrationPendingError instead of an empty note list.,
+#   comment=Reads every live nonempty App note only through Room.notes(state="live", include_parts=True), paged to the last page, with zero JSON or MarkStore read: turn and session notes resolve engine strictly from Room.session(sid, live=False) once per session id (never guessing from ID prefix; not_found emits honest engine-free keys with target=None/session=None on turns), structured mark_note_parts ride along on Note.parts, and each saved/recent view resolves its root_handle from Room.view once per view. An unmigrated store raises MarkMigrationPendingError instead of an empty note list.,
 # ]
 def read_sources(settings=None, *, room=None) -> list[Note]:
     owned = room is None
@@ -106,7 +106,32 @@ def read_sources(settings=None, *, room=None) -> list[Note]:
                 break
             cursor = _page_cursor(page)
         from engine.mark import addresses
-        result, view_roots = [], {}
+        result, view_roots, session_engines = [], {}, {}
+
+        def _session_engine(sid: str) -> str | None:
+            if sid not in session_engines:
+                ans = room.session(sid, live=False)
+                if not isinstance(ans, dict):
+                    raise RuntimeError(f"Room.session({sid!r}) returned malformed reply")
+                if ans.get("ok") is True:
+                    data = ans.get("data")
+                    engine = data.get("engine") if isinstance(data, dict) else None
+                    if engine is None:
+                        session_engines[sid] = None
+                    elif isinstance(engine, str) and engine in addresses.ENGINES:
+                        session_engines[sid] = engine
+                    else:
+                        raise RuntimeError(f"Room.session({sid!r}) returned unknown engine: {engine!r}")
+                else:
+                    err = ans.get("error")
+                    code = ans.get("code") or (err.get("code") if isinstance(err, dict) else None)
+                    if code == "not_found":
+                        session_engines[sid] = None
+                    else:
+                        msg = ans.get("message") or (err.get("message") if isinstance(err, dict) else str(err))
+                        raise RuntimeError(f"Room.session({sid!r}) failed ({code}): {msg}")
+            return session_engines[sid]
+
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -116,12 +141,19 @@ def read_sources(settings=None, *, room=None) -> list[Note]:
             kind, subject, ident = row.get("subject_kind"), row.get("subject"), row.get("subject_id") or ""
             target = session = handle = None
             if kind == "turn":
-                source = addresses.to_wire(subject)
-                identity = refs.item_target(source)
-                target = identity["ref"]
-                session = identity["history_key"]
+                sid = addresses.parse_mark_address(subject).session_id
+                engine = _session_engine(sid)
+                if engine is not None:
+                    source = addresses.to_wire(subject, engine=engine)
+                    identity = refs.item_target(source)
+                    target = identity["ref"]
+                    session = identity["history_key"]
+                else:
+                    source = addresses.to_wire(subject)
             elif kind == "session":
-                source = addresses.to_wire(subject)
+                sid = addresses.parse_mark_address(subject).session_id
+                engine = _session_engine(sid)
+                source = addresses.to_wire(subject, engine=engine)
                 target = source
                 session = source.removeprefix("session:")
             elif kind in ("view_saved", "view_recent"):
@@ -391,14 +423,16 @@ def _structured_partition(note):
         kind, source, text = part.get("kind"), part.get("authorship_source"), part.get("text")
         if kind not in ("dan", "summary", "overview"):
             return None
-        if source not in ("human_typed", "writer_structured"):
+        if source not in ("human_typed", "writer_structured", "model_verified"):
             return None
         if not isinstance(text, str) or not text:
             return None
-        spans.append({"kind": kind, "start": cursor, "end": cursor + len(text), "text": text,
+        # Model-verified parts are never promoted to L1; keep them strictly at L3.
+        admitted_kind = "summary" if (kind == "dan" and source == "model_verified") else kind
+        spans.append({"kind": admitted_kind, "start": cursor, "end": cursor + len(text), "text": text,
                       "typed_kind": kind,
                       "authorship": {"version": note_verification.VERSION,
-                                     "decision": "confirmed" if kind == "dan" else "not nominated",
+                                     "decision": "confirmed" if admitted_kind == "dan" else "not nominated",
                                      "reason": f"Structured mark_note_parts ({source})."}})
         cursor += len(text)
     if cursor != len(note.text) or "".join(p["text"] for p in parts) != note.text:
