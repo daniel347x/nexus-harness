@@ -91,3 +91,5 @@ Ingest/prune retain L1, L4 and L6 indefinitely, L2 and L5 for 730 days, L3 for 1
 `MemoryWriter` commits exact paths under the exporter's shared writer lock. Claims, `horizon.md` and one-way ruling exports in `nexus-data/memory/` are not an alternate Desk-mode or ruling database; `Room.desk_modes` and the Desk facade answer those questions. See [nexus-data](nexus-data.md).
 
 For the veto, Tower, refusal and remediation doctrine, read its live owners: [ap:QBVKQP], [ap:3OYGGK], [ap:6EKDRI] §4.0 and [ap:3XGMY1] §6.
+
+- **Pre-C7 retention keys (`config/memory.json`, `§16:207–208, :220`):** `retention_days` (`L2=730`, `L3=180`, `L5=730`; `L1/L4/L6=null`) is configured; `claims_run_retention_days` and `note_record_retention_days` stay explicitly `null` (zero code default; `oc.sh mem prune` drops nothing from `mem_claim_runs` or note classification records) until Dan or the Manager sets chosen integer days before C7.

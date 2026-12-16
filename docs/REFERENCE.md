@@ -1455,12 +1455,12 @@ every day, at a wave boundary, and when it is finished*.
 
 ## Archive daily
 
-`bash scripts/oc.sh archive_daily` previews cuts, quick seals and sealed program archives without writing a page. It is not write-free: like the cut's preview it calls `freeze.verify` on every candidate, so a changed root is contested, and it writes its own `daily-‹UTC›Z.json` report, which `--status` then reads as the newest whole run. Bare `oc.sh archive_schedule` runs this same preview.
+`bash scripts/oc.sh archive_daily` previews cuts, quick seals and sealed program archives without writing a page. It is not write-free: like the cut's preview it calls `freeze.verify` on every candidate, so a changed root is contested, and it writes its own `daily-‹UTC›Z.json` report, which `--status` then reads as the newest whole run (`oc.sh archive_daily` is the sole archiving CLI).
 The batch shares the seal command's stdlib HTTP client. Seal child notes use the existing out-of-band scry reader
 and its owned-file cleanup, so a large live program does not send its subtree as one MCP response. The daemon
 forbids file output from archives, which retain the existing in-band read through the stdlib client; quiescence
 checks and archive eligibility stay unchanged.
-Its timer is on: enabled by Dan's go in safe Workflowy archiving [ap:EYKTCP] (the commissioning checks: MasterSpec [ap:NMAS6N] §11, in the schedule paragraph below), it runs daily at 19:00 UTC; `oc.sh archive_schedule --status` shows the live state. With `--apply`, it seals done quick programs after two
+Its timer is on: enabled by Dan's go in safe Workflowy archiving [ap:EYKTCP] (the commissioning checks: MasterSpec [ap:NMAS6N] §11, in the schedule paragraph below), it runs daily at 19:00 UTC; `oc.sh archive_daily --status` shows the live state (sealed-program age horizons live in `config/archive.toml` `[archive_sealed_after_days]`, Desk D-922 `full = 1`, `quick = 2`, with no code default). With `--apply`, it seals done quick programs after two
 quiet days with no pending follow-up or active seat, and cuts each unsealed full program whose plan is not held and at
 least `--min-mib` (default 1) has ripened. A `carry_forward` move is not activity: Workflowy stamps the moved root's
 clock, so the root keeps the clock its carry receipt recorded before the move. An explicit Keep mark skips automatic
@@ -1475,7 +1475,7 @@ Selection, live admission and the daily seal use `oc_seal_status.parse_root`'s o
 its specific missing or malformed block before any seal is attempted. A later seal refusal retains its class and
 exact message in the batch receipt, rather than an empty `seal_reply.message`.
 
-For each full program it plans and cuts ripe frozen roots (writers freeze finished pages explicitly at the act; `G1` archival fact publication reconciles in `10d`). Nothing frozen today can ripen today. Each
+For each full program it plans and cuts ripe frozen roots (writers freeze finished pages explicitly at the act; `G1` archival fact publication commits directly via `operations.program_archives`). Nothing frozen today can ripen today. Each
 line names what moved or would move and the frozen roots still waiting and why. A plan with nothing
 ripe leaves no cut or pending export.
 
@@ -1500,13 +1500,11 @@ files' states; a file is `dormant` until the cache sees the root gone, then `act
 but a seal archived with its program cannot be undone.
 
 `oc-archive-daily.timer` is the only scheduled owner. At **19:00 UTC** (2 PM Eastern standard time, 3 PM daylight time),
-once a day with no catch-up runs, its service runs `oc.sh archive_schedule --apply`, which claims the day's slot and runs
-`oc.sh archive_daily --apply --sweep-apply`: the scheduled run applies each program's freeze sweep as well as the cut and
-the archive step. Bare `oc.sh archive_schedule` stays a preview, and `oc.sh archive_daily --apply` typed by hand still
-never applies the sweep. It is a **system** unit in
+once a day with no catch-up runs, its service (`job:oc-archive-daily`, `Type=exec`, `RuntimeMaxSec=72000`) runs
+`oc.sh archive_daily --apply`, executing cuts, quick seals, sealed-program archives, and dev-root cleanup (writers freeze finished pages at the act; `oc.sh archive_daily` without `--apply` stays a preview). It is a **system** unit in
 `/etc/systemd/system` running as the installing user (User, Group, HOME), like the backup and History-capture
-timers, so a lost home cannot take it. `--install` is the switch: it installs or refreshes the units and then runs `systemctl enable --now`, so no form of it only installs. It is run only on Dan's word (MasterSpec [ap:NMAS6N] §11), from the primary checkout
-with `bash scripts/oc.sh archive_schedule --install` (as the user, not root: it calls `sudo -n` itself; rewrites a
+timers, so a lost home cannot take it. Its unit files are installed through `oc.sh history install-capture` and enabled
+only on Dan's word (MasterSpec [ap:NMAS6N] §11), from the primary checkout (rewrites a
 unit only when its text changed; keeps the slot clock; disables, never deletes, an old user-unit copy). Stop
 future runs with `sudo systemctl disable --now oc-archive-daily.timer`. Before it is installed §11 must hold, each point checked at that time: the daemon's freeze verbs and journal live, and the refusal doctrine installed; the nexus-data checkpoint on `main` as the first step of the archive's delete, and the export's settings on the machine inspected (`docs/nexus-data.md`: a local repository with no remote, so never an off-machine backup; a failed checkpoint deletes nothing; its own timer is separate and is not switched here); `window_work_days` 2, `release_grace_days` 2 and `idle_release_after_days` 0 in effect; and one attended run: the sweep applied, the cut's plan read, then the cut and the archive step applied, with what ran and what stayed held recorded. The historic backfill, its certification and its pinned scope are not prerequisites: unclear historic material stays live, an unanswered release is no release, and no seal is inferred. The earlier question of pages beneath a live or unclear session's socket is settled in the code: such a socket holds its whole subtree, in the sweep and in the cut. The service needs the Windows Workflowy
 daemon and may need a connected tab; a run longer than 20 hours is stopped. It writes the usual
@@ -1536,7 +1534,7 @@ might not be correct."* unless certain (a parse repair from `records_check` is r
 fixes under Dan's standing ruling [ap:G5MLJR] (any record, live or dead Conductor, or a forklifted Opus 5.5
 program; halt only when a fix is dangerous or ambiguous), for Needs a fix only. `daily/schedule/holds.json`
 keeps exactly the programs held now, with the day each was first held (a large one held a day or more gets a
-"held since" line). `oc.sh archive_schedule --repair "[ap:X]"` prints one program's reasons and hints. The next
+"held since" line). `oc.sh archive_daily --program "[ap:X]"` previews one program's reasons and holds. The next
 daily run reads the same facts again.
 
 **Do a program's records parse?** `oc.sh records_check "[ap:PROG]"` (read-only; `--note HANDLE` adds a note,
@@ -1547,9 +1545,7 @@ memory (an invalid `\` escape in double quotes, an apostrophe in single quotes) 
 line the same round must fix. A missing `program_interface` says **missing**, not "Records parse".
 Exit 0 parses with an identity block, 1 missing or invalid records, 2 unreadable. The daily's parse holds use it.
 
-If delivery cannot be confirmed, the notice waits in `daily/schedule/notices/`: the next Manager runs
-`oc.sh archive_schedule --pending` at startup and uses `--ack YYYY-MM-DD` after reading it. Do not reintroduce a
-check-in run.
+Notices route directly through `engine.sqlite3` `Mail.send` (`job:oc-archive-daily`), so Room holds delivery truth with no `daily/schedule/notices/` side queue or `--ack` command. Do not reintroduce a check-in run.
 
 **Workflowy text size.** The same 19:00 UTC slot starts `oc.sh wfsize --scheduled` as an independent child
 before starting the archive command, without waiting for its cache parse or delivery. No new unit or installation
@@ -1580,8 +1576,7 @@ Size notices are stored separately as `daily/schedule/notices/YYYY-MM-DD-wfsize.
 Manager-on-duty route and archive message allowance (200,000 characters), with an explicit local report pointer
 if all rows cannot be inlined. This variant uses the already adopted primary tenure and current runtime/inbox
 directory, not Workflowy, and captures no steer in Workflowy. A confirmed native receipt clears it; an uncertain
-dispatch is not blindly resent. If no Manager received it, the existing `archive_schedule --pending` displays it
-once and marks it read automatically: **no acknowledgement is required**. It is a size report, not a halt or a
+dispatch is not blindly resent. Nightly Workflowy size runs under its own system timer `oc-wfsize.timer` (`job:oc-wfsize`) and delivers notices directly through `Mail.send`. It is a size report, not a halt or a
 repair order. Its errors are logged and retained without changing the archive command or its exit result.
 
 After taking the text measurement, the scheduled child also calls `oc.sh relay artifacts --json` once per night.
@@ -1592,10 +1587,8 @@ Exit 1 with findings is normal; an unavailable or malformed report adds one fail
 Neither check deletes a relay root, arms a series or changes its lifetime, and no relay-file threshold is applied.
 The silent baseline still suppresses existing node-size alerts; independent relay findings can be reported that night.
 
-**Is archiving working?** `oc.sh archive_schedule --status` (read-only; exit 1 on a problem) says whether the
-system timer is installed and enabled, its next run, the last run's result, whether the newest due 19:00 UTC slot
-ran (3 hours' grace), any notice that never reached a Manager, and what is held in the newest whole run (apply or dry run), with real sizes or, when that receipt carries none, "size not recorded" (never 0.0 MiB); every program that needs a fix is named beneath it with its size and cause class. A dry run's would-cut is judged by what it would move. `oc.sh managers` prints the same
-verdict as its `Archive:` line, so a dead or failed timer shows wherever a Manager looks. While it is switched off on purpose, a disabled timer is the expected reading: the line `⚠️ the archive timer is disabled: oc.sh archive_schedule --install` and the missed-slot line are not faults, and the hint is not permission to install. The `held since` lines come from `daily/schedule/holds.json`, written by the last scheduled run: lines that speak of a keep list or a state that does not parse date from the cut before the frozen state, which the current cut never reads, and are not to be repaired.
+**Is archiving working?** `oc.sh archive_daily --status` (read-only; exit 1 on a problem) reports native systemd state for `oc-archive-daily.{timer,service}`, its next run, the last run's result, and what is held in the newest whole run (`daily-‹UTC›Z.json`), with real sizes or, when that receipt carries none, "size not recorded" (never 0.0 MiB); every program that needs a fix is named beneath it with its size and cause class. A dry run's would-cut is judged by what it would move. `oc.sh managers` prints the same
+verdict as its `Archive:` line, so a dead or failed timer shows wherever a Manager looks. While it is switched off on purpose, a disabled timer is the expected reading and never permission to enable it. Pre-C7 config checks: `config/archive.toml` `[archive_sealed_after_days]` (`full = 1`, `quick = 2`, Desk D-922), `config/seat_roles.toml` `[check_in_s]."oc_usage_grok.refresh"` (`300`, Desk D-922), and `config/memory.json` (`claims_run_retention_days`, `note_record_retention_days` — null until Dan or the Manager sets chosen days). The `held since` lines come from `daily/schedule/holds.json`, written by the last scheduled run: lines that speak of a keep list or a state that does not parse date from the cut before the frozen state, which the current cut never reads, and are not to be repaired.
 
 Hand runs still work. `--apply` takes the same cut lock; a competing apply exits 2 without changing anything.
 `--export-only` processes pending cuts only. `--sealed-only` skips cuts and pending pieces; repeat `--program "[ap:X]"`
