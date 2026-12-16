@@ -8,7 +8,13 @@ import oc_history_settings
 
 class EmptyRoom:
     def marks(self, **kwargs):
-        return {'ok': True, 'error': None, 'items': [], 'more': False, 'cursor': None}
+        return {'ok': True, 'error': None, 'items': [], 'has_more': False, 'next_cursor': None}
+
+    def open_sessions(self, **kwargs):
+        return {'ok': True, 'error': None, 'items': [], 'has_more': False, 'next_cursor': None}
+
+    def purges_active(self, **kwargs):
+        return {'ok': True, 'error': None, 'items': [], 'has_more': False, 'next_cursor': None}
 
 
 class EmptyOpenCode:
@@ -25,9 +31,9 @@ def test_capture_publishes_only_its_receipt_not_images_or_sweep_state(tmp_path):
         source = history.Sources(projects, room=EmptyRoom(), opencode=EmptyOpenCode())
         result = history.capture(con, settings, sources=source)
         assert result['archived'] == 0 and result['failed'] == 0
-        assert result['unresolved']  # Complete Neon enumeration is checkpoint 7i's source.
+        assert result['unresolved'] == []
         receipt = json.loads(history.meta_get(con, 'last_capture'))
-        assert receipt['state'] == 'partial'
+        assert receipt['state'] == 'ok'
         assert history.meta_get(con, 'last_capture_at') is not None
         assert history.meta_get(con, 'last_sweep_at') is None
         assert history.meta_get(con, 'last_export_at') is None

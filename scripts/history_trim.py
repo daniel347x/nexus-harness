@@ -18,7 +18,7 @@ Tolerated: warm prompts are not owed work (Room.owes_work's exact answer).
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -172,12 +172,14 @@ def _attested_session_caller(store, caller=None, env=None):
 
 def is_attested_sweep_unit(env=None):
     """Return True strictly when kernel cgroup-v2 attests job:oc-history-sweep (blocking=True)."""
-    from engine.identity import IdentityRefused, attested_unit
+    from engine.identity import IdentityRefused, attested_unit, load_non_session_actors
     try:
         kind, bare = attested_unit(environ=env)
+        actors = load_non_session_actors()
     except IdentityRefused:
         return False
-    return kind == 'job' and bare == 'oc-history-sweep'
+    row = actors.get(f'{bare}.service') or {}
+    return kind == 'job' and bare == 'oc-history-sweep' and 'purge_sweep' in (row.get('acts') or ())
 
 
 def _program_handle(value):
@@ -213,12 +215,21 @@ def _room_error_code(answer):
     return None
 
 
+def _writable_store(candidate):
+    """Return True strictly when candidate is a writable Store (never read_only=True)."""
+    return (
+        candidate is not None
+        and hasattr(candidate, 'write')
+        and not getattr(candidate, 'read_only', False)
+    )
+
+
 def _open_store_and_room(stack, *, room=None, store=None):
     """Resolve (engine_store, reading_room), closing anything opened here via ExitStack."""
-    engine_store = store
+    engine_store = store if _writable_store(store) else None
     if engine_store is None and room is not None:
         candidate = getattr(room, 'store', None)
-        if candidate is not None and hasattr(candidate, 'write'):
+        if _writable_store(candidate):
             engine_store = candidate
     reading = room
     if reading is None:
@@ -227,18 +238,21 @@ def _open_store_and_room(stack, *, room=None, store=None):
             reading = Room.over(engine_store)
         else:
             from engine.store import Store
-            owned_store = Store.open()
+            store_path = getattr(store, 'path', None) if store is not None else None
+            owned_store = Store.open(store_path) if store_path is not None else Store.open()
             stack.callback(owned_store.close)
             engine_store = owned_store
             reading = Room.over(owned_store)
     return engine_store, reading
 
 
-def _ensure_store(stack, engine_store):
-    if engine_store is not None:
+def _ensure_store(stack, engine_store, *, room=None):
+    if _writable_store(engine_store):
         return engine_store
     from engine.store import Store
-    owned = Store.open()
+    source_store = engine_store if engine_store is not None else getattr(room, 'store', None)
+    store_path = getattr(source_store, 'path', None)
+    owned = Store.open(store_path) if store_path is not None else Store.open()
     stack.callback(owned.close)
     return owned
 
@@ -1209,6 +1223,74 @@ def _claude_carried_archive_path(con, key, sources):
     return None
 
 
+def _resolve_claude_rowed_paths(target, facts, explicit_paths, *, con, sources):
+    """Validate every caller-supplied --path for a rowed Claude purge (F19 / WO-13).
+
+    Returns (transcript_path, run_dir). Refuses loudly on any missing, symlink, conflicting,
+    or unrecognized path; never silently ignores extra paths even when transcript_path is recorded.
+    """
+    native = target.removeprefix('cc-')
+    recorded_tpath = facts.get('transcript_path')
+    recorded_run_dir = facts.get('run_dir')
+    tpath = recorded_tpath
+    run_dir = recorded_run_dir
+
+    explicit_dirs = []
+    if explicit_paths:
+        norm_recorded_tpath = os.path.abspath(str(recorded_tpath)) if recorded_tpath else None
+        explicit_tpath = None
+        for raw in explicit_paths:
+            if not isinstance(raw, (str, Path)) or not str(raw).strip():
+                raise PurgeHold(f'claude_explicit_path_invalid:{raw!r}')
+            p = Path(raw)
+            if not os.path.lexists(p):
+                raise PurgeHold(f'claude_explicit_path_missing:{p}')
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                raise PurgeHold(f'claude_explicit_path_symlink:{p}')
+            if stat.S_ISREG(st.st_mode):
+                if p.name != native + '.jsonl':
+                    raise PurgeHold(f'claude_explicit_path_unrecognized:{p}')
+                norm_p = os.path.abspath(str(p))
+                if norm_recorded_tpath is not None and norm_p != norm_recorded_tpath:
+                    raise PurgeHold(f'claude_explicit_path_conflicts_recorded_transcript:{p}')
+                if explicit_tpath is not None and norm_p != os.path.abspath(explicit_tpath):
+                    raise PurgeHold(f'claude_explicit_path_conflict_transcript:{p}')
+                explicit_tpath = str(p)
+            elif stat.S_ISDIR(st.st_mode):
+                explicit_dirs.append(p)
+            else:
+                raise PurgeHold(f'claude_explicit_path_not_regular_or_dir:{p}')
+        if not tpath and explicit_tpath is not None:
+            tpath = explicit_tpath
+
+    if not tpath:
+        tpath = _claude_carried_archive_path(con, 'claude:' + target, sources)
+    if not tpath:
+        raise PurgeHold('transcript_path_not_recorded')
+
+    norm_sib = os.path.abspath(str(Path(tpath).with_suffix('')))
+    norm_recorded_run_dir = os.path.abspath(str(recorded_run_dir)) if recorded_run_dir else None
+    explicit_run_dir = None
+    for p in explicit_dirs:
+        norm_p = os.path.abspath(str(p))
+        if norm_p == norm_sib:
+            continue
+        if norm_recorded_run_dir is not None:
+            if norm_p == norm_recorded_run_dir:
+                continue
+            raise PurgeHold(f'claude_explicit_path_conflicts_recorded_run_dir:{p}')
+        if p.name != native:
+            raise PurgeHold(f'claude_explicit_path_unrecognized:{p}')
+        if explicit_run_dir is not None and norm_p != os.path.abspath(explicit_run_dir):
+            raise PurgeHold(f'claude_explicit_path_conflict_run_dir:{p}')
+        explicit_run_dir = str(p)
+    if run_dir is None and explicit_run_dir is not None:
+        run_dir = explicit_run_dir
+
+    return tpath, run_dir
+
+
 def _collect_claude_files(transcript_path, run_dir, *, native_uuid, sources=None):
     """Build exact Claude archive members and disk manifest entries (non-symlink files only)."""
     file_specs = []  # (tar_name, disk_path, is_transcript, witness_key)
@@ -1266,9 +1348,9 @@ def _build_claude_original(target, facts, file_specs, *, con, settings):
     if con is not None:
         row = con.execute('SELECT created_at FROM sessions WHERE key=?', (key,)).fetchone()
         if row is not None:
-            created_at = row['created_at']
-    if created_at is None:
-        created_at = history.now_ms()
+            raw_created = row['created_at']
+            if type(raw_created) is int and raw_created > 0:
+                created_at = raw_created
 
     now_sec = int(datetime.now(timezone.utc).timestamp())
     tar_members = []
@@ -1311,11 +1393,13 @@ def _build_claude_original(target, facts, file_specs, *, con, settings):
     if key not in witnesses:
         witnesses[key] = {'kind': 'claude-no-transcript'}
 
+    raw_cwd = facts.get('cwd')
+    cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else None
     record = {
         'native_uuid': native,
         'execution_id': target,
         'generation': facts.get('generation') or 1,
-        'cwd': facts.get('cwd') or '/',
+        'cwd': cwd,
     }
     rec_bytes = _original_json(record)
     tar_members.append(('host-record.json', rec_bytes, now_sec))
@@ -1385,6 +1469,18 @@ def _opencode_client(opencode=None, sources=None):
     return oc_client
 
 
+def _validate_opencode_children(sid, kids):
+    """Fail-closed validation of OpenCode GET /api/session?parentID=... child list."""
+    if not isinstance(kids, list):
+        raise PurgeHold(f'opencode_children_malformed:{sid}')
+    kid_ids = []
+    for item in kids:
+        if not isinstance(item, dict) or not isinstance(item.get('id'), str) or not item['id'].strip():
+            raise PurgeHold(f'opencode_children_malformed:{sid}')
+        kid_ids.append(item['id'])
+    return sorted(kid_ids)
+
+
 def _opencode_collect_tree(root_id, client):
     """Recursive descendant closure via GET /api/session?parentID=... (parent-first and leaves-first)."""
     parent_first = []
@@ -1400,9 +1496,7 @@ def _opencode_collect_tree(root_id, client):
             kids = client.oc_children(sid)
         except Exception as error:
             raise PurgeHold(f'opencode_children_unreadable:{sid}:{error}') from None
-        if not isinstance(kids, list):
-            raise PurgeHold(f'opencode_children_malformed:{sid}')
-        kid_ids = sorted(k['id'] for k in kids if isinstance(k, dict) and isinstance(k.get('id'), str))
+        kid_ids = _validate_opencode_children(sid, kids)
         children_by_id[sid] = kid_ids
         for kid in kid_ids:
             visit(kid)
@@ -1506,12 +1600,10 @@ def _opencode_live_in_use_and_snapshot(
     # 4. Verify children tree unchanged since collection
     for sid in parent_first:
         try:
-            kids_now = sorted(
-                k['id'] for k in client.oc_children(sid)
-                if isinstance(k, dict) and isinstance(k.get('id'), str)
-            )
+            kids_raw = client.oc_children(sid)
         except Exception as error:
             raise PurgeHold(f'opencode_children_unreadable:{sid}:{error}') from None
+        kids_now = _validate_opencode_children(sid, kids_raw)
         if kids_now != children_by_id[sid]:
             raise PurgeHold(f'opencode_children_changed:{sid}')
 
@@ -1525,10 +1617,14 @@ def _build_opencode_original(sid, info, messages, *, con, settings):
     if con is not None:
         row = con.execute('SELECT created_at FROM sessions WHERE key=?', (key,)).fetchone()
         if row is not None:
-            created_at = row['created_at']
+            raw_created = row['created_at']
+            if type(raw_created) is int and raw_created > 0:
+                created_at = raw_created
     if created_at is None:
         times = info.get('time') or {}
-        created_at = times.get('created') if isinstance(times.get('created'), int) else history.now_ms()
+        native_created = times.get('created')
+        if type(native_created) is int and native_created > 0:
+            created_at = native_created
     now_sec = int(datetime.now(timezone.utc).timestamp())
     info_bytes = _original_json(info)
     msgs_bytes = _original_json(messages)
@@ -1574,17 +1670,55 @@ def _opencode_recheck_before_delete(parent_first, updated_by_id, *, client):
     return None
 
 
-def _opencode_delete_leaves_first(leaves_first, *, client, retry=False):
-    """DELETE /api/session/:id leaves-first, root last; 404 accepted ONLY on deleting retry."""
-    already_absent = []
+def _opencode_member_bindings(leaves_first, archives):
+    """Build leaves-first durable per-member (id, archive_path, archive_sha256) bindings for purges.members_json."""
+    return [
+        {
+            'id': sid,
+            'archive_path': str(archives[sid][0]),
+            'archive_sha256': archives[sid][1],
+        }
+        for sid in leaves_first
+    ]
+
+
+def _parse_opencode_member_bindings(members_json):
+    """Parse and validate durable OpenCode per-member archive bindings from purges.members_json."""
+    try:
+        raw = json.loads(members_json or '[]')
+    except (ValueError, TypeError) as error:
+        raise PurgeHold(f'opencode_members_binding_invalid:{error}') from None
+    if not isinstance(raw, list) or not raw:
+        raise PurgeHold('opencode_members_binding_invalid:empty')
+    bindings = []
+    seen = set()
+    for entry in raw:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get('id'), str) or not entry['id'].strip()
+            or not isinstance(entry.get('archive_path'), str) or not entry['archive_path'].strip()
+            or not isinstance(entry.get('archive_sha256'), str) or not entry['archive_sha256'].strip()
+        ):
+            raise PurgeHold('opencode_members_binding_invalid:malformed_entry')
+        mid = entry['id']
+        if mid in seen:
+            raise PurgeHold(f'opencode_members_binding_invalid:duplicate:{mid}')
+        seen.add(mid)
+        bindings.append({
+            'id': mid,
+            'archive_path': entry['archive_path'],
+            'archive_sha256': entry['archive_sha256'],
+        })
+    return bindings
+
+
+def _opencode_delete_leaves_first(leaves_first, *, client):
+    """DELETE /api/session/:id leaves-first, root last; positive 404 verification on every member."""
     for sid in leaves_first:
         try:
             status, body = client.oc_delete(sid)
         except Exception as error:
             raise PurgeHold(f'opencode_delete_failed:{sid}:{error}') from None
-        if status == 404 and retry:
-            already_absent.append(sid)
-            continue
         if status < 200 or status >= 300:
             raise PurgeHold(f'opencode_delete_http_{status}:{sid}:{body}')
     # Positive end-state check: every member must now return 404.
@@ -1598,7 +1732,146 @@ def _opencode_delete_leaves_first(leaves_first, *, client, retry=False):
         except Exception as error:
             raise PurgeHold(f'opencode_verify_gone_failed:{sid}:{error}') from None
         raise PurgeHold(f'opencode_still_present:{sid}')
-    return already_absent
+    return []
+
+
+def _opencode_recover_deleting(root_id, root_archive_path, root_archive_sha256, members_json, *, client):
+    """Full crash-in-deleting recovery for OpenCode (§3.9.6): verify every member archive and live state
+    against its verified saved original BEFORE issuing any DELETE; any change or live use holds with zero DELETE."""
+    if not root_archive_path:
+        raise PurgeHold('deleting_missing_archive_path')
+    bindings = _parse_opencode_member_bindings(members_json)
+    _verify_archive_file(root_archive_path, root_archive_sha256)
+    verified_originals = {}
+    for entry in bindings:
+        mid = entry['id']
+        orig, _ = _verify_archive_file(entry['archive_path'], entry['archive_sha256'])
+        if orig['info'].get('id') != mid:
+            raise PurgeHold(f'opencode_archive_id_mismatch:{mid}')
+        if mid == root_id and (
+            entry['archive_path'] != root_archive_path
+            or (root_archive_sha256 is not None and entry['archive_sha256'] != root_archive_sha256)
+        ):
+            raise PurgeHold(f'opencode_root_binding_mismatch:{mid}')
+        verified_originals[mid] = orig
+
+    recorded_ids = {entry['id'] for entry in bindings}
+
+    # 1. Active check across all recorded members before any DELETE.
+    try:
+        ok, active = client.oc_status()
+    except Exception as error:
+        raise PurgeHold(f'opencode_active_unreadable:{error}') from None
+    if not ok or not isinstance(active, dict):
+        raise PurgeHold('opencode_active_malformed')
+    for entry in bindings:
+        mid = entry['id']
+        if mid in active:
+            raise PurgeHold(f'opencode_active:{mid}')
+
+    # 2. Active jobs check for root and descendants before any DELETE.
+    try:
+        root_jobs = client.oc_get(f'/api/experimental/job?sessionID={root_id}&descendants=true')
+    except Exception as error:
+        raise PurgeHold(f'opencode_jobs_unreadable:{root_id}:{error}') from None
+    if not isinstance(root_jobs, list):
+        raise PurgeHold(f'opencode_jobs_malformed:{root_id}')
+    if root_jobs:
+        raise PurgeHold(f'opencode_job_active:{root_id}')
+
+    # 3. Per-member live read & comparison against verified saved original BEFORE issuing any DELETE.
+    already_absent = []
+    present_leaves_first = []
+    for entry in bindings:
+        mid = entry['id']
+        try:
+            info = client.oc_session(mid)
+        except oc_client.OpenCodeError as error:
+            if error.status == 404:
+                already_absent.append(mid)
+                continue
+            raise PurgeHold(f'opencode_session_unreadable:{mid}:HTTP_{error.status}') from None
+        except Exception as error:
+            raise PurgeHold(f'opencode_session_unreadable:{mid}:{error}') from None
+
+        if mid != root_id:
+            try:
+                m_jobs = client.oc_get(f'/api/experimental/job?sessionID={mid}&descendants=true')
+            except Exception as error:
+                raise PurgeHold(f'opencode_jobs_unreadable:{mid}:{error}') from None
+            if not isinstance(m_jobs, list):
+                raise PurgeHold(f'opencode_jobs_malformed:{mid}')
+            if m_jobs:
+                raise PurgeHold(f'opencode_job_active:{mid}')
+
+        try:
+            inbox = client.oc_inbox(mid)
+        except Exception as error:
+            raise PurgeHold(f'opencode_inbox_unreadable:{mid}:{error}') from None
+        if not isinstance(inbox, list):
+            raise PurgeHold(f'opencode_inbox_malformed:{mid}')
+        if inbox:
+            raise PurgeHold(f'opencode_inbox_nonempty:{mid}')
+
+        try:
+            msgs = client.oc_messages(mid)
+        except Exception as error:
+            raise PurgeHold(f'opencode_messages_unreadable:{mid}:{error}') from None
+        if not isinstance(info, dict) or info.get('id') != mid or not isinstance(msgs, list):
+            raise PurgeHold(f'opencode_session_malformed:{mid}')
+        times = info.get('time') or {}
+        if times.get('suspended') is not None:
+            raise PurgeHold(f'opencode_suspended:{mid}')
+        for msg in msgs:
+            if not isinstance(msg, dict) or not _original_message_settled(msg):
+                raise PurgeHold(f'opencode_unsettled_message:{mid}')
+
+        try:
+            kids_raw = client.oc_children(mid)
+        except Exception as error:
+            raise PurgeHold(f'opencode_children_unreadable:{mid}:{error}') from None
+        kid_ids = _validate_opencode_children(mid, kids_raw)
+        for kid in kid_ids:
+            if kid not in recorded_ids:
+                raise PurgeHold(f'opencode_unrecorded_child:{mid}:{kid}')
+
+        orig = verified_originals[mid]
+        if (
+            history.opencode_witness(info, msgs) != history.opencode_witness(orig['info'], orig['messages'])
+            or info != orig['info']
+            or msgs != orig['messages']
+        ):
+            raise PurgeHold(f'opencode_live_changed_since_archive:{mid}')
+
+        present_leaves_first.append(mid)
+
+    # 4. Delete ONLY verified-equal present members leaves-first, then positively verify 404 for every member.
+    for mid in present_leaves_first:
+        try:
+            status, body = client.oc_delete(mid)
+        except Exception as error:
+            raise PurgeHold(f'opencode_delete_failed:{mid}:{error}') from None
+        if status == 404:
+            already_absent.append(mid)
+            continue
+        if status < 200 or status >= 300:
+            raise PurgeHold(f'opencode_delete_http_{status}:{mid}:{body}')
+
+    for entry in bindings:
+        mid = entry['id']
+        try:
+            client.oc_session(mid)
+        except oc_client.OpenCodeError as error:
+            if error.status == 404:
+                continue
+            raise PurgeHold(f'opencode_verify_gone_failed:{mid}:HTTP_{error.status}') from None
+        except Exception as error:
+            raise PurgeHold(f'opencode_verify_gone_failed:{mid}:{error}') from None
+        raise PurgeHold(f'opencode_still_present:{mid}')
+
+    for entry in bindings:
+        _verify_archive_file(entry['archive_path'], entry['archive_sha256'])
+    return already_absent, [entry['id'] for entry in bindings]
 
 
 # ------------------------------------------------------------------ Antigravity (Neon) purge-only helpers
@@ -1612,7 +1885,10 @@ def _neon_discover_closure(c0, *, antigravity_root, room, tx=None):
     visited = {c0}
     if not index_db.is_file():
         return closure
-    con = sqlite3.connect(index_db.resolve().as_uri() + '?mode=ro', uri=True)
+    try:
+        con = sqlite3.connect(index_db.resolve().as_uri() + '?mode=ro', uri=True)
+    except sqlite3.Error as error:
+        raise PurgeHold(f'neon_index_unreadable:{error}') from None
     con.row_factory = sqlite3.Row
     try:
         queue = [c0]
@@ -1624,8 +1900,8 @@ def _neon_discover_closure(c0, *, antigravity_root, room, tx=None):
                     'WHERE parent_conversation_id = ? ORDER BY conversation_id ASC',
                     (parent,),
                 ).fetchall()
-            except sqlite3.OperationalError:
-                break
+            except sqlite3.Error as error:
+                raise PurgeHold(f'neon_index_unreadable:{error}') from None
             for row in rows:
                 cid = row['conversation_id']
                 if not isinstance(cid, str) or not cid or cid in visited:
@@ -1933,6 +2209,26 @@ def _neon_unlink_ordered(ordered_paths):
 # ------------------------------------------------------------------ Rowed purge execution & recovery
 
 
+def _sync_neon_purge_native_id(tx, prow, engine, esid):
+    """Once-from-NULL copy of late Neon sessions.engine_session_id into purges (§3.9.1)."""
+    if engine != 'antigravity':
+        return
+    existing = prow.get('engine_session_id')
+    if existing is not None:
+        if existing != esid:
+            raise PurgeHold(f"purge_engine_session_id_mismatch:{prow['target']}:{existing}!={esid}")
+        return
+    if not esid:
+        return
+    cur = tx.execute(
+        "UPDATE purges SET engine_session_id=? "
+        "WHERE target=? AND engine='antigravity' AND engine_session_id IS NULL",
+        (esid, prow['target']),
+    )
+    if cur.rowcount != 1:
+        raise PurgeHold(f"purge_engine_session_id_cas_lost:{prow['target']}")
+
+
 def _verify_all_9_facts_in_tx(
     room,
     target,
@@ -1947,6 +2243,7 @@ def _verify_all_9_facts_in_tx(
     require_history_capture=False,
     con=None,
     opencode_descendants=(),
+    verified_descendants=None,
 ):
     """Re-read ALL §3.9.2 facts 1-9 inside BEGIN IMMEDIATE before CAS into 'deleting'."""
     purge_ans = room.purge(target, tx=tx)
@@ -1975,8 +2272,12 @@ def _verify_all_9_facts_in_tx(
 
     engine = facts['engine']
     esid = facts.get('engine_session_id')
-    if engine == 'antigravity' and not esid and automatic:
-        raise PurgeHold('engine_session_id_not_recorded')
+    if engine == 'antigravity':
+        prow_esid = prow.get('engine_session_id')
+        if prow_esid is not None and prow_esid != esid:
+            raise PurgeHold(f'purge_engine_session_id_mismatch:{target}:{prow_esid}!={esid}')
+        if not esid and automatic:
+            raise PurgeHold('engine_session_id_not_recorded')
     native_id = esid if engine == 'antigravity' else target
     cutover_boot = _cutover_boot_id(room, tx=tx)
 
@@ -2014,7 +2315,7 @@ def _verify_all_9_facts_in_tx(
         if uses_ans.get('items'):
             raise PurgeHold(f"active_purge_use:{uses_ans['items'][0]['use_id']}")
 
-    # OpenCode rowed descendants must pass §3.9.2 themselves.
+    # OpenCode rowed descendants must pass ALL §3.9.2 facts themselves.
     for desc_id in opencode_descendants:
         if desc_id == target:
             continue
@@ -2029,6 +2330,42 @@ def _verify_all_9_facts_in_tx(
                 raise PurgeHold(f'room_unreadable:purge_uses_active:{desc_id}')
             if du_ans.get('items'):
                 raise PurgeHold(f"descendant_active_purge_use:{desc_id}:{du_ans['items'][0]['use_id']}")
+            dpn_ans = room.purges_by_native('opencode', desc_id, tx=tx)
+            if not isinstance(dpn_ans, dict) or dpn_ans.get('ok') is not True:
+                raise PurgeHold(f'room_unreadable:purges_by_native:{desc_id}')
+            for sib_p in dpn_ans.get('items', ()):
+                if sib_p['target'] != target and sib_p['state'] == 'deleting':
+                    raise PurgeHold(f"descendant_deleting:{sib_p['target']}")
+            dp_ans = room.purge(desc_id, tx=tx)
+            if not isinstance(dp_ans, dict) or dp_ans.get('ok') is not True:
+                if _room_error_code(dp_ans) == 'not_found':
+                    raise PurgeHold(f'descendant_purge_row_missing:{desc_id}')
+                raise PurgeHold(f'room_unreadable:purge:{desc_id}')
+            dprow = dp_ans['data']
+            dstate = dprow['state']
+            if dstate == 'deleting':
+                raise PurgeHold(f'descendant_deleting:{desc_id}')
+            if automatic:
+                if dstate != 'planned':
+                    raise PurgeHold(f'descendant_state:{desc_id}:{dstate}')
+                dpkey = dprow.get('plan_notice_key')
+                if not dpkey:
+                    raise PurgeHold(f'descendant_plan_notice_key_missing:{desc_id}')
+                dmsg_ans = room.message_by_key(dpkey, tx=tx)
+                if not isinstance(dmsg_ans, dict) or dmsg_ans.get('ok') is not True:
+                    raise PurgeHold(f'descendant_plan_notice_not_yet_delivered:{desc_id}')
+                dmstate = dmsg_ans['data']['state']
+                if dmstate != 'passed':
+                    raise PurgeHold(f'descendant_plan_notice_state:{desc_id}:{dmstate}')
+            else:
+                if dstate == 'purged':
+                    raise PurgeHold(f'descendant_already_purged:{desc_id}')
+                if dstate not in ('pending', 'planned', 'withdrawn', 'plan_returned', 'restored'):
+                    raise PurgeHold(f'descendant_state:{desc_id}:{dstate}')
+            if verified_descendants is not None:
+                verified_descendants[desc_id] = dstate
+        elif _room_error_code(desc_sess) != 'not_found':
+            raise PurgeHold(f'room_unreadable:session:{desc_id}')
 
     # Fact 9 (Antigravity reduced-History recorded fact)
     if engine == 'antigravity' and require_history_capture and not native_already_purged:
@@ -2056,11 +2393,12 @@ def _verify_all_9_facts_in_tx(
 def _commit_withdrawn(store, target, expected_states, why, now_iso):
     placeholders = ','.join('?' for _ in expected_states)
     with store.write('purge') as tx:
-        tx.execute(
+        cur = tx.execute(
             f"UPDATE purges SET state='withdrawn', plan_notice_key=NULL, ended_at=?, why=? "
             f"WHERE target=? AND state IN ({placeholders})",
             (now_iso, str(why), target, *expected_states),
         )
+        return cur.rowcount == 1
 
 
 def _commit_purged(store, target, *, why=None, now_iso=None):
@@ -2070,6 +2408,32 @@ def _commit_purged(store, target, *, why=None, now_iso=None):
             "WHERE target=? AND state='deleting'",
             (now_iso or _utc_iso(), why, target),
         )
+
+
+def _is_neon_run_dir_only_members(members, *, run_dir, antigravity_root=None):
+    """True iff members has zero native .db/brain/annotations/conversations paths (only run_dir or empty)."""
+    if not isinstance(members, list):
+        return False
+    root = Path(antigravity_root) if antigravity_root is not None else ANTIGRAVITY_ROOT
+    native_roots = (root / 'brain', root / 'annotations', root / 'conversations')
+    expected_run_dir = os.path.normpath(str(run_dir)) if isinstance(run_dir, str) and run_dir else None
+    for item in members:
+        if not isinstance(item, str) or not item:
+            return False
+        if item.endswith(('.db', '.db-wal', '.db-shm', '.pbtxt')):
+            return False
+        p = Path(item)
+        if any(part in ('brain', 'annotations') for part in p.parts):
+            return False
+        for nr in native_roots:
+            try:
+                p.relative_to(nr)
+                return False
+            except ValueError:
+                pass
+        if expected_run_dir is None or os.path.normpath(item) != expected_run_dir:
+            return False
+    return True
 
 
 def _recover_deleting_rowed(
@@ -2128,12 +2492,14 @@ def _recover_deleting_rowed(
         return {'target': target, 'engine': engine, 'outcome': 'purged', 'already_absent': already_absent}
 
     if engine == 'opencode':
-        if not prow.get('archive_path'):
-            raise PurgeHold('deleting_missing_archive_path')
-        _verify_archive_file(prow['archive_path'], prow.get('archive_sha256'))
         client = _opencode_client(opencode, sources)
-        already_absent = _opencode_delete_leaves_first(members, client=client, retry=True)
-        _verify_archive_file(prow['archive_path'], prow.get('archive_sha256'))
+        already_absent, _ = _opencode_recover_deleting(
+            target,
+            prow.get('archive_path'),
+            prow.get('archive_sha256'),
+            prow.get('members_json'),
+            client=client,
+        )
         why = ('already_absent:' + ','.join(already_absent)) if already_absent else None
         _commit_purged(store, target, why=why, now_iso=now_iso)
         return {'target': target, 'engine': engine, 'outcome': 'purged', 'already_absent': already_absent}
@@ -2150,6 +2516,28 @@ def _recover_deleting_rowed(
         )
         if qhold:
             raise PurgeHold(qhold)
+        prow_esid = prow.get('engine_session_id')
+        sess_esid = facts.get('engine_session_id')
+        if prow_esid is not None and sess_esid is not None and prow_esid != sess_esid:
+            raise PurgeHold(f'purge_engine_session_id_mismatch:{target}:{prow_esid}!={sess_esid}')
+        esid = prow_esid or sess_esid
+        if esid and _is_neon_run_dir_only_members(
+            members, run_dir=facts.get('run_dir'), antigravity_root=antigravity_root,
+        ):
+            pn_ans = room.purges_by_native('antigravity', esid)
+            if not isinstance(pn_ans, dict) or pn_ans.get('ok') is not True:
+                raise PurgeHold('room_unreadable:purges_by_native')
+            prior_purged = next(
+                (p['target'] for p in pn_ans.get('items', ()) if p['target'] != target and p['state'] == 'purged'),
+                None,
+            )
+            if prior_purged is not None:
+                already_absent = _neon_unlink_ordered(members)
+                why_parts = [f'native_already_purged_by:{prior_purged}']
+                if already_absent:
+                    why_parts.append('already_absent:' + str(len(already_absent)))
+                _commit_purged(store, target, why=';'.join(why_parts), now_iso=now_iso)
+                return {'target': target, 'engine': engine, 'outcome': 'purged', 'already_absent': already_absent}
         db_paths = [p for p in members if isinstance(p, str) and p.endswith('.db')]
         with _neon_ofd_locks(db_paths):
             # Re-verify history_captures + archive.sqlite3 readback on rowed Neon target (§3.9.6:7)
@@ -2220,8 +2608,12 @@ def _execute_rowed_purge(
         )
         if qhold:
             raise PurgeHold(qhold)
+
+        tpath, run_dir = _resolve_claude_rowed_paths(
+            target, facts, explicit_paths, con=con, sources=sources,
+        )
         live_hold = _claude_live_in_use(
-            [target], [facts.get('run_dir')],
+            [target], [run_dir],
             current_boot_id=current_boot,
             proc_root=proc_root,
             claude_sessions_dir=claude_sessions_dir,
@@ -2230,17 +2622,8 @@ def _execute_rowed_purge(
         if live_hold:
             raise PurgeHold(live_hold)
 
-        tpath = facts.get('transcript_path')
-        if not tpath:
-            if explicit_paths:
-                tpath = explicit_paths[0]
-            else:
-                tpath = _claude_carried_archive_path(con, 'claude:' + target, sources)
-        if not tpath:
-            raise PurgeHold('transcript_path_not_recorded')
-
         native = target.removeprefix('cc-')
-        file_specs, dirs = _collect_claude_files(tpath, facts.get('run_dir'), native_uuid=native, sources=sources)
+        file_specs, dirs = _collect_claude_files(tpath, run_dir, native_uuid=native, sources=sources)
         archive_path, archive_sha256, disk_entries = _build_claude_original(
             target, facts, file_specs, con=con, settings=settings,
         )
@@ -2302,46 +2685,43 @@ def _execute_rowed_purge(
             raise
 
         root_apath, root_asha = archives[target]
-        won_cas = False
+        root_bindings = _opencode_member_bindings(leaves_first, archives)
         descendant_purges = []
+        descendant_states = {}
         try:
             with store.write('purge') as tx:
                 prow, _ = _verify_all_9_facts_in_tx(
                     room, target, tx=tx, automatic=automatic, expected_states=expected_states,
                     current_boot_id=current_boot, boot_id_path=boot_id_path, cgroup_root=cgroup_root,
                     opencode_descendants=parent_first,
+                    verified_descendants=descendant_states,
                 )
                 cur = tx.execute(
                     "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, "
                     "members_json=?, started_at=?, started_by=?, ended_at=NULL, why=NULL "
                     "WHERE target=? AND state=?",
-                    (str(root_apath), root_asha, _canonical_json(leaves_first),
+                    (str(root_apath), root_asha, _canonical_json(root_bindings),
                      now_iso, caller, target, prow['state']),
                 )
-                won_cas = cur.rowcount == 1
-                if won_cas:
-                    for desc_id in parent_first:
-                        if desc_id == target:
-                            continue
-                        dp_ans = room.purge(desc_id, tx=tx)
-                        if isinstance(dp_ans, dict) and dp_ans.get('ok') is True:
-                            d_apath, d_asha = archives[desc_id]
-                            dcur = tx.execute(
-                                "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, "
-                                "members_json=?, started_at=?, started_by=?, ended_at=NULL, why=NULL "
-                                "WHERE target=? AND state IN ('pending','planned','withdrawn','plan_returned','restored')",
-                                (str(d_apath), d_asha, _canonical_json([desc_id]), now_iso, caller, desc_id),
-                            )
-                            if dcur.rowcount == 1:
-                                descendant_purges.append(desc_id)
+                if cur.rowcount != 1:
+                    raise PurgeHold('cas_lost')
+                for desc_id, desc_expected_state in descendant_states.items():
+                    d_apath, d_asha = archives[desc_id]
+                    d_bindings = _opencode_member_bindings([desc_id], archives)
+                    dcur = tx.execute(
+                        "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, "
+                        "members_json=?, started_at=?, started_by=?, ended_at=NULL, why=NULL "
+                        "WHERE target=? AND state=?",
+                        (str(d_apath), d_asha, _canonical_json(d_bindings),
+                         now_iso, caller, desc_id, desc_expected_state),
+                    )
+                    if dcur.rowcount != 1:
+                        raise PurgeHold('cas_lost')
+                    descendant_purges.append(desc_id)
         except BaseException:
             for apath, _ in archives.values():
                 _remove_unreferenced_archive(apath)
             raise
-        if not won_cas:
-            for apath, _ in archives.values():
-                _remove_unreferenced_archive(apath)
-            raise PurgeHold('cas_lost')
 
         # Last read before first OpenCode DELETE (§3.9.3:13)
         changed_reason = _opencode_recheck_before_delete(parent_first, updated_by_id, client=client)
@@ -2351,7 +2731,7 @@ def _execute_rowed_purge(
                 _commit_withdrawn(store, desc_id, ('deleting',), changed_reason, now_iso)
             raise PurgeHold(changed_reason)
 
-        _opencode_delete_leaves_first(leaves_first, client=client, retry=False)
+        _opencode_delete_leaves_first(leaves_first, client=client)
         _verify_archive_file(root_apath, root_asha)
         _commit_purged(store, target, why=None, now_iso=now_iso)
         for desc_id in descendant_purges:
@@ -2401,11 +2781,14 @@ def _execute_rowed_purge(
 
             ordered = [str(facts['run_dir'])] if facts.get('run_dir') and os.path.lexists(facts['run_dir']) else []
             with store.write('purge') as tx:
-                prow, _ = _verify_all_9_facts_in_tx(
+                prow, tx_facts = _verify_all_9_facts_in_tx(
                     room, target, tx=tx, automatic=False, expected_states=expected_states,
                     current_boot_id=current_boot, boot_id_path=boot_id_path, cgroup_root=cgroup_root,
                     require_history_capture=True, con=con,
                 )
+                if tx_facts.get('engine_session_id') is not None:
+                    raise PurgeHold('engine_session_id_changed')
+                _sync_neon_purge_native_id(tx, prow, 'antigravity', tx_facts.get('engine_session_id'))
                 cur = tx.execute(
                     "UPDATE purges SET state='deleting', archive_path=NULL, archive_sha256=NULL, "
                     "members_json=?, started_at=?, started_by=?, ended_at=NULL, why=NULL "
@@ -2440,11 +2823,15 @@ def _execute_rowed_purge(
         if prior_purged is not None:
             ordered = [str(facts['run_dir'])] if facts.get('run_dir') and os.path.lexists(facts['run_dir']) else []
             with store.write('purge') as tx:
-                prow, _ = _verify_all_9_facts_in_tx(
+                prow, tx_facts = _verify_all_9_facts_in_tx(
                     room, target, tx=tx, automatic=automatic, expected_states=expected_states,
                     current_boot_id=current_boot, boot_id_path=boot_id_path, cgroup_root=cgroup_root,
                     native_already_purged=True,
                 )
+                tx_esid = tx_facts.get('engine_session_id')
+                if tx_esid != esid:
+                    raise PurgeHold('engine_session_id_changed')
+                _sync_neon_purge_native_id(tx, prow, 'antigravity', tx_esid)
                 cur = tx.execute(
                     "UPDATE purges SET state='deleting', archive_path=NULL, archive_sha256=NULL, "
                     "members_json=?, started_at=?, started_by=?, ended_at=NULL, why=NULL "
@@ -2480,11 +2867,15 @@ def _execute_rowed_purge(
                 now_iso=now_iso,
             )
             with store.write('purge') as tx:
-                prow, _ = _verify_all_9_facts_in_tx(
+                prow, tx_facts = _verify_all_9_facts_in_tx(
                     room, target, tx=tx, automatic=automatic, expected_states=expected_states,
                     current_boot_id=current_boot, boot_id_path=boot_id_path, cgroup_root=cgroup_root,
                     require_history_capture=True, con=con,
                 )
+                tx_esid = tx_facts.get('engine_session_id')
+                if tx_esid != esid:
+                    raise PurgeHold('engine_session_id_changed')
+                _sync_neon_purge_native_id(tx, prow, 'antigravity', tx_esid)
                 cur = tx.execute(
                     "UPDATE purges SET state='deleting', archive_path=NULL, archive_sha256=NULL, "
                     "members_json=?, started_at=?, started_by=?, ended_at=NULL, why=NULL "
@@ -2559,7 +2950,10 @@ def _neon_is_descendant_of_owned(cid, *, antigravity_root, room):
     index_db = root / 'conversation_summaries.db'
     if not index_db.is_file():
         return False
-    con = sqlite3.connect(index_db.resolve().as_uri() + '?mode=ro', uri=True)
+    try:
+        con = sqlite3.connect(index_db.resolve().as_uri() + '?mode=ro', uri=True)
+    except sqlite3.Error as error:
+        raise PurgeHold(f'neon_index_unreadable:{error}') from None
     con.row_factory = sqlite3.Row
     try:
         cur = cid
@@ -2570,8 +2964,8 @@ def _neon_is_descendant_of_owned(cid, *, antigravity_root, room):
                     'SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?',
                     (cur,),
                 ).fetchone()
-            except sqlite3.OperationalError:
-                return False
+            except sqlite3.Error as error:
+                raise PurgeHold(f'neon_index_unreadable:{error}') from None
             if row is None or not row['parent_conversation_id']:
                 return False
             parent = row['parent_conversation_id']
@@ -2765,14 +3159,15 @@ def _execute_foreign_purge(
     if engine == 'opencode':
         client = _opencode_client(opencode, sources)
         if existing is not None and existing['state'] == 'deleting':
-            if not existing.get('archive_path'):
-                raise PurgeHold('deleting_missing_archive_path')
-            _verify_archive_file(existing['archive_path'], existing.get('archive_sha256'))
-            members = json.loads(existing['members_json'] or '[]')
-            already_absent = _opencode_delete_leaves_first(members, client=client, retry=True)
-            _verify_archive_file(existing['archive_path'], existing.get('archive_sha256'))
+            already_absent, member_ids = _opencode_recover_deleting(
+                native_id,
+                existing.get('archive_path'),
+                existing.get('archive_sha256'),
+                existing.get('members_json'),
+                client=client,
+            )
             _commit_purged(store, target, why=('already_absent:' + ','.join(already_absent)) if already_absent else None, now_iso=now_iso)
-            return {'target': target, 'engine': engine, 'outcome': 'purged', 'members': members}
+            return {'target': target, 'engine': engine, 'outcome': 'purged', 'members': member_ids}
 
         # Verify not a descendant of an owned OpenCode session
         try:
@@ -2786,17 +3181,23 @@ def _execute_foreign_purge(
             p_ans = room.session(cur_parent, live=False)
             if isinstance(p_ans, dict) and p_ans.get('ok') is True:
                 raise PurgeHold(f'target_is_descendant_of_owned:{cur_parent}')
+            if _room_error_code(p_ans) != 'not_found':
+                raise PurgeHold(f'room_unreadable:session:{cur_parent}')
             try:
                 pinfo = client.oc_session(cur_parent)
-                cur_parent = pinfo.get('parentID') if isinstance(pinfo, dict) else None
-            except Exception:
-                break
+            except Exception as error:
+                raise PurgeHold(f'opencode_ancestor_unreadable:{cur_parent}:{error}') from None
+            if not isinstance(pinfo, dict):
+                raise PurgeHold(f'opencode_ancestor_malformed:{cur_parent}')
+            cur_parent = pinfo.get('parentID')
 
         parent_first, leaves_first, children_by_id = _opencode_collect_tree(native_id, client)
         for desc_id in parent_first:
             s_ans = room.session(desc_id, live=False)
             if isinstance(s_ans, dict) and s_ans.get('ok') is True:
                 raise PurgeHold(f'descendant_is_owned:{desc_id}')
+            if _room_error_code(s_ans) != 'not_found':
+                raise PurgeHold(f'room_unreadable:session:{desc_id}')
 
         infos, msgs_by_id, updated_by_id = _opencode_live_in_use_and_snapshot(
             native_id, parent_first, children_by_id,
@@ -2814,6 +3215,7 @@ def _execute_foreign_purge(
             raise
 
         root_apath, root_asha = archives[native_id]
+        foreign_bindings = _opencode_member_bindings(leaves_first, archives)
         try:
             with store.write('purge') as tx:
                 _check_foreign_unowned_and_unmarked(room, engine, native_id, target, tx=tx)
@@ -2827,7 +3229,7 @@ def _execute_foreign_purge(
                     'archive_sha256=excluded.archive_sha256, members_json=excluded.members_json, '
                     'started_at=excluded.started_at, started_by=excluded.started_by, ended_at=NULL, why=NULL '
                     "WHERE purges.state IN ('withdrawn', 'purged', 'restored')",
-                    (target, native_id, str(root_apath), root_asha, _canonical_json(leaves_first), now_iso, caller),
+                    (target, native_id, str(root_apath), root_asha, _canonical_json(foreign_bindings), now_iso, caller),
                 )
                 row_after = tx.execute('SELECT state FROM purges WHERE target=?', (target,)).fetchone()
                 if row_after is None or row_after['state'] != 'deleting':
@@ -2842,7 +3244,7 @@ def _execute_foreign_purge(
             _commit_withdrawn(store, target, ('deleting',), changed_reason, now_iso)
             raise PurgeHold(changed_reason)
 
-        _opencode_delete_leaves_first(leaves_first, client=client, retry=False)
+        _opencode_delete_leaves_first(leaves_first, client=client)
         _verify_archive_file(root_apath, root_asha)
         _commit_purged(store, target, why=None, now_iso=now_iso)
         return {
@@ -2882,8 +3284,8 @@ def _page_active_rowed_purges(room, *, tx=None):
     return items
 
 
-def _format_plan_notice_body(planned_entries, held_entries):
-    lines = ['History sweep purge plan (job:oc-history-sweep):', '']
+def _format_plan_notice_body(planned_entries, held_entries, *, actor='job:oc-history-sweep'):
+    lines = [f'History sweep purge plan ({actor}):', '']
     lines.append(f'Planned for purge on next sweep ({len(planned_entries)}):')
     for target, program, engine, plan_count in planned_entries:
         prog_label = program or 'freestanding'
@@ -2900,7 +3302,7 @@ def _format_plan_notice_body(planned_entries, held_entries):
 #   id=history-trim@sweep_purges,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Simplified F2 3-step automatic purge sweep (§3.9.4, skipping foreign:*): (1) finish rowed deleting crash recovery, (2) act on prior-planned rows checking plan_notice_key ('passed'/'returned'/'waiting') with W_this_run tracking, and (3) evaluate ONLY the planning predicate over pending/withdrawn rows and commit planned + content-keyed Mail.send notice to role:inbox in ONE ('purge','state') BEGIN IMMEDIATE transaction.,
+#   comment=Simplified F2 3-step automatic purge sweep (§3.9.4, skipping foreign:*): attests I-13 job:oc-history-sweep (purge_sweep) or aligned I-3 session caller BEFORE Step 1 recovery and Step 2 deletions (never fabricating a job actor), (1) finishes rowed deleting crash recovery, (2) acts on prior-planned rows checking plan_notice_key ('passed'/'returned'/'waiting') with W_this_run tracking, and (3) evaluates ONLY the planning predicate over pending/withdrawn rows and commits planned + content-keyed Mail.send notice to role:inbox in ONE ('purge','state') BEGIN IMMEDIATE transaction.,
 # ]
 def sweep_purges(
     *,
@@ -2917,7 +3319,9 @@ def sweep_purges(
     tmp_root=None,
     boot_id_path=None,
     cgroup_root=None,
+    caller=None,
     env=None,
+    require_caller=False,
     now=None,
     _lock_held=False,
     blocking=None,
@@ -2939,8 +3343,26 @@ def sweep_purges(
     }
 
     with ExitStack() as stack:
+        caller_id = caller
+        if require_caller:
+            caller_id = history.attest_history_caller(
+                'oc-history-sweep',
+                'purge_sweep',
+                store=store,
+                room=room,
+                env=env,
+                caller=caller_id,
+            )
+
         if not _lock_held:
-            eff_blocking = is_attested_sweep_unit(env=env) if blocking is None else bool(blocking)
+            if blocking is None:
+                eff_blocking = (
+                    caller_id == 'job:oc-history-sweep'
+                    if caller_id is not None
+                    else is_attested_sweep_unit(env=env)
+                )
+            else:
+                eff_blocking = bool(blocking)
             stack.enter_context(history.history_lock(settings, 'sweep', blocking=eff_blocking))
 
         engine_store, reading = _open_store_and_room(stack, room=room, store=store)
@@ -2948,7 +3370,15 @@ def sweep_purges(
         if not initial_active:
             return result
 
-        engine_store = _ensure_store(stack, engine_store)
+        engine_store = _ensure_store(stack, engine_store, room=reading)
+        if caller_id is None:
+            caller_id = history.attest_history_caller(
+                'oc-history-sweep',
+                'purge_sweep',
+                store=engine_store,
+                room=reading,
+                env=env,
+            )
         if con is None:
             history.seed_missing(settings)
             con = history.open_archive(settings.archive_path)
@@ -3031,7 +3461,7 @@ def sweep_purges(
                         target,
                         expected_states=('planned',),
                         automatic=True,
-                        caller='job:oc-history-sweep',
+                        caller=caller_id,
                         con=con,
                         settings=settings,
                         sources=sources,
@@ -3049,9 +3479,22 @@ def sweep_purges(
                     )
                     result['purged'].append(purged)
                 except PurgeHold as hold:
-                    _commit_withdrawn(engine_store, target, ('planned', 'deleting'), hold.reason, now_iso)
-                    w_this_run.add(target)
-                    result['withdrawn'].append({'target': target, 'why': hold.reason})
+                    withdrew = _commit_withdrawn(engine_store, target, ('planned',), hold.reason, now_iso)
+                    if withdrew:
+                        w_this_run.add(target)
+                        result['withdrawn'].append({'target': target, 'why': hold.reason})
+                    else:
+                        post_ans = reading.purge(target)
+                        post_state = (
+                            post_ans['data']['state']
+                            if (isinstance(post_ans, dict) and post_ans.get('ok') is True)
+                            else None
+                        )
+                        if post_state == 'withdrawn':
+                            w_this_run.add(target)
+                            result['withdrawn'].append({'target': target, 'why': hold.reason})
+                        else:
+                            result['held'].append((target, hold.reason))
                 except Exception as error:
                     result['failures'].append({'target': target, 'step': 'planned', 'reason': str(error)})
 
@@ -3065,6 +3508,12 @@ def sweep_purges(
             if state in ('pending', 'withdrawn') and target not in w_this_run:
                 hold_reason, facts = _eval_planning_predicate(reading, target)
                 if hold_reason is None:
+                    if row['engine'] == 'antigravity':
+                        existing_esid = row.get('engine_session_id')
+                        sess_esid = facts.get('engine_session_id') if isinstance(facts, dict) else None
+                        if existing_esid is not None and existing_esid != sess_esid:
+                            held_map[target] = f'purge_engine_session_id_mismatch:{target}:{existing_esid}!={sess_esid}'
+                            continue
                     candidates.append(target)
                 else:
                     held_map[target] = hold_reason
@@ -3096,39 +3545,59 @@ def sweep_purges(
                     if hold_reason is not None:
                         held_map[target] = hold_reason
                         continue
+                    sess_esid = facts.get('engine_session_id') if isinstance(facts, dict) else None
+                    if prow['engine'] == 'antigravity':
+                        existing_esid = prow.get('engine_session_id')
+                        if existing_esid is not None and existing_esid != sess_esid:
+                            held_map[target] = f'purge_engine_session_id_mismatch:{target}:{existing_esid}!={sess_esid}'
+                            continue
                     scope = facts.get('program_scope') if isinstance(facts, dict) else None
                     prog = scope[1] if (isinstance(scope, (tuple, list)) and len(scope) == 2 and scope[0] == 'program') else None
-                    committed.append((target, int(prow['plan_count']), prog, prow['engine']))
+                    committed.append((target, int(prow['plan_count']), prog, prow['engine'], prow, sess_esid))
 
                 if committed:
                     committed.sort(key=lambda item: item[0])
-                    notice_key = _plan_notice_key([(t, pc) for t, pc, _, _ in committed])
-                    planned_entries = [(t, prog, eng, pc + 1) for t, pc, prog, eng in committed]
+                    notice_key = _plan_notice_key([(t, pc) for t, pc, _, _, _, _ in committed])
+                    planned_entries = [(t, prog, eng, pc + 1) for t, pc, prog, eng, _, _ in committed]
                     held_sorted = sorted(held_map.items())
-                    for t, pc, _, _ in committed:
+                    for t, pc, _, eng, prow_snap, sess_esid in committed:
+                        _sync_neon_purge_native_id(tx, prow_snap, eng, sess_esid)
                         tx.execute(
                             "UPDATE purges SET state='planned', planned_at=?, "
                             "plan_count=plan_count+1, plan_notice_key=?, ended_at=NULL, why=NULL "
                             "WHERE target=? AND state IN ('pending', 'withdrawn')",
                             (now_iso, notice_key, t),
                         )
-                    body = _format_plan_notice_body(planned_entries, held_sorted)
-                    mail.send(
-                        kind='notice',
-                        to='role:inbox',
-                        key=notice_key,
-                        body=body,
-                        delivery='steer',
-                        wake='now',
-                        attested_actor=True,
-                        act='notice',
-                        env=env,
-                        tx=tx,
-                    )
+                    body = _format_plan_notice_body(planned_entries, held_sorted, actor=caller_id)
+                    if caller_id == 'job:oc-history-sweep':
+                        mail.send(
+                            kind='notice',
+                            to='role:inbox',
+                            key=notice_key,
+                            body=body,
+                            delivery='steer',
+                            wake='now',
+                            attested_actor=True,
+                            act='notice',
+                            env=env,
+                            tx=tx,
+                        )
+                    else:
+                        mail.send(
+                            kind='notice',
+                            to='role:inbox',
+                            key=notice_key,
+                            body=body,
+                            delivery='steer',
+                            wake='now',
+                            attested_actor=False,
+                            env=env,
+                            tx=tx,
+                        )
                     result['notice_key'] = notice_key
                     result['planned'] = [
                         {'target': t, 'program': prog, 'engine': eng, 'plan_count': pc + 1}
-                        for t, pc, prog, eng in committed
+                        for t, pc, prog, eng, _, _ in committed
                     ]
 
         result['held'] = sorted(held_map.items())
@@ -3167,6 +3636,7 @@ def purge_one(
     env=None,
     require_caller=False,
     now=None,
+    _lock_held=False,
 ):
     """Explicitly purge one rowed or foreign:* target under non-blocking history_lock."""
     settings = oc_history_settings.load() if settings is None else settings
@@ -3178,13 +3648,14 @@ def purge_one(
 
     with ExitStack() as stack:
         engine_store, reading = _open_store_and_room(stack, room=room, store=store)
-        engine_store = _ensure_store(stack, engine_store)
+        engine_store = _ensure_store(stack, engine_store, room=reading)
         if require_caller:
             caller_id = _attested_session_caller(engine_store, caller=caller, env=env)
         else:
             caller_id = caller or 'operator'
 
-        stack.enter_context(history.history_lock(settings, 'purge', blocking=False))
+        if not _lock_held:
+            stack.enter_context(history.history_lock(settings, 'purge', blocking=False))
         if con is None:
             history.seed_missing(settings)
             con = history.open_archive(settings.archive_path)
@@ -3276,21 +3747,25 @@ def purge_one(
 
 
 def purge_batch(targets_or_file, **kwargs):
-    """Run explicit purge_one on each target independently; held targets hold alone (§3.9.4)."""
+    """Run explicit purge_one on each target independently under the unified history_lock (§3.9.4)."""
+    settings = oc_history_settings.load() if kwargs.get('settings') is None else kwargs['settings']
     if isinstance(targets_or_file, (str, Path)):
         raw_lines = Path(targets_or_file).read_text(encoding='utf-8').splitlines()
         targets = [line.strip() for line in raw_lines if line.strip() and not line.strip().startswith('#')]
     else:
         targets = [str(item).strip() for item in targets_or_file if str(item).strip()]
     results = []
-    for item in targets:
-        # Support optional "<target> <path>" or plain "<target>" lines in batch files.
-        parts = item.split(None, 1)
-        tgt = parts[0]
-        call_kwargs = dict(kwargs)
-        if len(parts) == 2 and not call_kwargs.get('paths'):
-            call_kwargs['paths'] = [parts[1].strip()]
-        results.append(purge_one(tgt, **call_kwargs))
+    with history.history_lock(settings, 'purge', blocking=False):
+        for item in targets:
+            # Support optional "<target> <path>" or plain "<target>" lines in batch files.
+            parts = item.split(None, 1)
+            tgt = parts[0]
+            call_kwargs = dict(kwargs)
+            call_kwargs['settings'] = settings
+            call_kwargs['_lock_held'] = True
+            if len(parts) == 2 and not call_kwargs.get('paths'):
+                call_kwargs['paths'] = [parts[1].strip()]
+            results.append(purge_one(tgt, **call_kwargs))
     return {
         'ok': all(r.get('ok') for r in results),
         'results': results,
@@ -3299,14 +3774,18 @@ def purge_batch(targets_or_file, **kwargs):
     }
 
 
-def replan_purge(target, *, room=None, store=None, caller=None, env=None, require_caller=False):
-    """Reset one sticky plan_returned row back to pending so the next sweep re-plans it (§3.9.4)."""
+def replan_purge(target, *, settings=None, room=None, store=None, caller=None, env=None,
+                 require_caller=False, _lock_held=False):
+    """Reset one sticky plan_returned row back to pending under history_lock (§3.9.4)."""
+    settings = oc_history_settings.load() if settings is None else settings
     norm_target = _normalize_target(target)
     with ExitStack() as stack:
         engine_store, reading = _open_store_and_room(stack, room=room, store=store)
-        engine_store = _ensure_store(stack, engine_store)
+        engine_store = _ensure_store(stack, engine_store, room=reading)
         if require_caller:
             _attested_session_caller(engine_store, caller=caller, env=env)
+        if not _lock_held:
+            stack.enter_context(history.history_lock(settings, 'replan', blocking=False))
         with engine_store.write('purge') as tx:
             p_ans = reading.purge(norm_target, tx=tx)
             if not isinstance(p_ans, dict) or p_ans.get('ok') is not True:
@@ -3486,7 +3965,8 @@ def run(con=None, settings=None, *, sources=None, host=None, dry_run=False, prin
             con=con, settings=settings, sources=sources, exports=exports,
             room=room, store=store, opencode=opencode, antigravity_root=antigravity_root,
             proc_root=proc_root, claude_sessions_dir=claude_sessions_dir, tmp_root=tmp_root,
-            boot_id_path=boot_id_path, cgroup_root=cgroup_root, env=env,
+            boot_id_path=boot_id_path, cgroup_root=cgroup_root,
+            caller=caller, env=env, require_caller=require_caller,
         )
         return {
             'plan': None, 'dry_run': False,
@@ -3702,7 +4182,7 @@ def _lookup_purge_row_for_restore(room, target_id):
 #   id=history-trim@restore_purged,
 #   slice_labels=opc-history,opc-stores,opc-trim,
 #   kind=ast,
-#   comment=Post-C7 F2 and pre-cutover restore entry point (§3.9.6): attests I-3 caller when required, takes non-blocking history_lock, requires purges.state=='purged' and non-null archive_path for post-C7 Claude/OpenCode rows and commits purges(state='restored', restored_at, restored_by), refuses antigravity_not_archived on post-C7 Neon, and preserves files-only pre-cutover _restore_antigravity_original.,
+#   comment=Post-C7 F2 and pre-cutover restore entry point (§3.9.6): attests I-3 caller when required, takes non-blocking history_lock, refuses purge_not_purged on non-purged rows for every engine, commits purges(state='restored', restored_at, restored_by) for post-C7 Claude/OpenCode rows, dispatches purged Neon rows with an existing pre-cutover Neon original archive to files-only _restore_antigravity_flow while leaving purges.state='purged', and refuses antigravity_not_archived otherwise.,
 # ]
 def restore_purged(
     key,
@@ -3738,10 +4218,10 @@ def restore_purged(
         return _log_restore(result, settings)
 
     with ExitStack() as stack:
-        engine_store = store
+        engine_store = store if _writable_store(store) else None
         if engine_store is None and room is not None:
             candidate = getattr(room, 'store', None)
-            if candidate is not None and hasattr(candidate, 'write'):
+            if _writable_store(candidate):
                 engine_store = candidate
         reading = room
         if reading is None and engine_store is not None:
@@ -3749,7 +4229,7 @@ def restore_purged(
             reading = Room.over(engine_store)
 
         if require_caller:
-            engine_store = _ensure_store(stack, engine_store)
+            engine_store = _ensure_store(stack, engine_store, room=reading)
             if reading is None:
                 from engine.room import Room
                 reading = Room.over(engine_store)
@@ -3770,20 +4250,6 @@ def restore_purged(
         purge_row = _lookup_purge_row_for_restore(reading, norm_target)
         if purge_row is not None:
             eng = purge_row['engine']
-            if eng == 'antigravity':
-                result['conversations'].append({
-                    'key': f'antigravity:{norm_target}',
-                    'backend': 'antigravity',
-                    'outcome': 'refused',
-                    'original': None,
-                    'code': 'antigravity_not_archived',
-                    'detail': ('antigravity_not_archived: Antigravity is purge-only and post-cutover '
-                               'sessions are not archived as raw bytes; read the reduced History with '
-                               'oc.sh history show or oc.sh search'),
-                    'differences': [],
-                    'not_imported': [],
-                })
-                return _log_restore(result, settings)
             if purge_row['state'] != 'purged':
                 result['conversations'].append({
                     'key': f'{eng}:{norm_target}',
@@ -3792,6 +4258,29 @@ def restore_purged(
                     'original': purge_row.get('archive_path'),
                     'code': f"purge_not_purged:{purge_row['state']}",
                     'detail': f"purge row {norm_target} is in state {purge_row['state']!r}, not 'purged'",
+                    'differences': [],
+                    'not_imported': [],
+                })
+                return _log_restore(result, settings)
+            if eng == 'antigravity':
+                hist_key = f"antigravity:{purge_row['target']}"
+                hist_row = con.execute('SELECT * FROM sessions WHERE key=?', (hist_key,)).fetchone()
+                if hist_row is not None:
+                    hist_row = dict(hist_row)
+                    orig_path = history.original_path(settings, hist_row)
+                    if orig_path.exists():
+                        return _restore_antigravity_flow(
+                            con, settings, sources, host, result, hist_row, reading, antigravity_root, _lock_held=True,
+                        )
+                result['conversations'].append({
+                    'key': hist_key,
+                    'backend': 'antigravity',
+                    'outcome': 'refused',
+                    'original': None,
+                    'code': 'antigravity_not_archived',
+                    'detail': ('antigravity_not_archived: Antigravity is purge-only and post-cutover '
+                               'sessions are not archived as raw bytes; read the reduced History with '
+                               'oc.sh history show or oc.sh search'),
                     'differences': [],
                     'not_imported': [],
                 })
@@ -3808,6 +4297,7 @@ def restore_purged(
                     'not_imported': [],
                 })
                 return _log_restore(result, settings)
+            engine_store = _ensure_store(stack, engine_store, room=reading)
             return _restore_from_f2_purge(
                 purge_row,
                 con=con,
@@ -3835,11 +4325,11 @@ def restore_purged(
         row = dict(row)
         backend = row['backend']
         if backend == 'claude':
-            return _restore_claude_flow(con, settings, sources, host, result, row)
+            return _restore_claude_flow(con, settings, sources, host, result, row, _lock_held=True)
         if backend == 'opencode':
-            return _restore_opencode_flow(con, settings, sources, result, row, import_session)
+            return _restore_opencode_flow(con, settings, sources, result, row, import_session, _lock_held=True)
         if backend == 'antigravity':
-            return _restore_antigravity_flow(con, settings, sources, host, result, row, room, antigravity_root)
+            return _restore_antigravity_flow(con, settings, sources, host, result, row, room, antigravity_root, _lock_held=True)
         result['conversations'].append(_failed_item(key, backend, 'unsupported archived backend: ' + str(backend)))
         return _log_restore(result, settings)
 
@@ -3889,22 +4379,20 @@ def _restore_from_f2_purge(
         return _log_restore(result, settings)
 
     if eng == 'opencode':
-        # Order closure parents-first from members_json (which was stored leaves-first).
-        leaves_first = json.loads(purge_row.get('members_json') or '[]')
-        member_ids = list(reversed(leaves_first)) if leaves_first else [target]
-        if target not in member_ids:
-            member_ids.insert(0, target)
+        # Resolve every member strictly from its durably recorded (archive_path, archive_sha256) binding in members_json.
+        try:
+            bindings = _parse_opencode_member_bindings(purge_row.get('members_json'))
+        except PurgeHold as hold:
+            item = _restore_item({'key': f'opencode:{target}', 'backend': 'opencode'}, apath)
+            item['detail'] = hold.reason
+            result['conversations'].append(item)
+            return _log_restore(result, settings)
         prepared = []
-        for mid in member_ids:
-            m_prow = purge_row if mid == target else _lookup_purge_row_for_restore(room, mid)
-            if m_prow is not None and m_prow.get('archive_path'):
-                m_path = Path(m_prow['archive_path'])
-                m_sha = m_prow.get('archive_sha256')
-            else:
-                arow = con.execute('SELECT * FROM sessions WHERE key=?', (f'opencode:{mid}',)).fetchone() if con else None
-                created = arow['created_at'] if arow is not None else None
-                m_path = history.original_path(settings, {'key': f'opencode:{mid}', 'created_at': created})
-                m_sha = None
+        root_native = purge_row.get('engine_session_id') or target
+        for entry in reversed(bindings):
+            mid = entry['id']
+            m_path = Path(entry['archive_path'])
+            m_sha = entry['archive_sha256']
             try:
                 m_orig, _ = _verify_archive_file(m_path, m_sha)
             except PurgeHold as hold:
@@ -3912,7 +4400,16 @@ def _restore_from_f2_purge(
                 item['detail'] = hold.reason
                 result['conversations'].append(item)
                 return _log_restore(result, settings)
-            prepared.append((mid, m_path, m_orig, m_prow is not None))
+            if mid == target or mid == root_native:
+                m_prow = purge_row
+            else:
+                m_prow = _lookup_purge_row_for_restore(room, mid)
+            purge_target = (
+                m_prow['target']
+                if (m_prow is not None and m_prow.get('state') == 'purged')
+                else None
+            )
+            prepared.append((mid, m_path, m_orig, purge_target))
 
         # Re-sort parents-first using parentID inside session.json so parents ALWAYS import before children.
         by_mid = {mid: item for mid, *item in prepared}
@@ -3938,7 +4435,7 @@ def _restore_from_f2_purge(
             restored_targets = []
             all_ok = True
             for mid in ordered_mids:
-                m_path, m_orig, has_prow = by_mid[mid]
+                m_path, m_orig, purge_target = by_mid[mid]
                 item = _restore_item({'key': f'opencode:{mid}', 'backend': 'opencode'}, m_path)
                 result['conversations'].append(item)
                 try:
@@ -3950,8 +4447,8 @@ def _restore_from_f2_purge(
                 if item['outcome'] not in ('restored', 'already-restored'):
                     all_ok = False
                     break
-                if has_prow:
-                    restored_targets.append(mid)
+                if purge_target is not None:
+                    restored_targets.append(purge_target)
             if all_ok:
                 result['purges_restored'] = _commit_purge_restored(
                     store, restored_targets, caller=caller_id, now_iso=now_iso,
@@ -3995,7 +4492,7 @@ def restore(key, *, con=None, settings=None, sources=None, host=None, room=None,
     )
 
 
-def _restore_claude_flow(con, settings, sources, host, result, row):
+def _restore_claude_flow(con, settings, sources, host, result, row, *, _lock_held=False):
     key = row['key']
     path = history.original_path(settings, row)
     item = _restore_item(row, path)
@@ -4008,7 +4505,7 @@ def _restore_claude_flow(con, settings, sources, host, result, row):
             item['original_verdict'] = error.kind
         return _log_restore(result, settings)
     keys = list(original['manifest']['witnesses'])
-    with history.history_lock(settings, 'restore', blocking=False):
+    with (nullcontext() if _lock_held else history.history_lock(settings, 'restore', blocking=False)):
         with history.history_session_locks(settings, keys, 'restore', blocking=False):
             try:
                 verified_keys = _restore_claude_original(original, sources, host, item)
@@ -4019,7 +4516,7 @@ def _restore_claude_flow(con, settings, sources, host, result, row):
     return _log_restore(result, settings)
 
 
-def _restore_opencode_flow(con, settings, sources, result, row, import_session):
+def _restore_opencode_flow(con, settings, sources, result, row, import_session, *, _lock_held=False):
     key = row['key']
     try:
         ordered = _restore_rows(con, key, sources)
@@ -4040,7 +4537,7 @@ def _restore_opencode_flow(con, settings, sources, result, row, import_session):
             return _log_restore(result, settings)
         prepared.append((member, path, original))
     keys = [member['key'] for member, _, _ in prepared]
-    with history.history_lock(settings, 'restore', blocking=False):
+    with (nullcontext() if _lock_held else history.history_lock(settings, 'restore', blocking=False)):
         with history.history_session_locks(settings, keys, 'restore', blocking=False):
             verified_keys = []
             for member, path, original in prepared:
@@ -4057,7 +4554,7 @@ def _restore_opencode_flow(con, settings, sources, result, row, import_session):
     return _log_restore(result, settings)
 
 
-def _restore_antigravity_flow(con, settings, sources, host, result, row, room, antigravity_root):
+def _restore_antigravity_flow(con, settings, sources, host, result, row, room, antigravity_root, *, _lock_held=False):
     key = row['key']
     path = history.original_path(settings, row)
     item = _restore_item(row, path)
@@ -4076,7 +4573,7 @@ def _restore_antigravity_flow(con, settings, sources, host, result, row, room, a
         if isinstance(error, history.OriginalUnusable):
             item['original_verdict'] = error.kind
         return _log_restore(result, settings)
-    with history.history_lock(settings, 'restore', blocking=False):
+    with (nullcontext() if _lock_held else history.history_lock(settings, 'restore', blocking=False)):
         with history.history_session_locks(settings, [key], 'restore', blocking=False):
             try:
                 verified_keys = _restore_antigravity_original(
@@ -4144,7 +4641,11 @@ def _restore_claude_original(original, sources, host, item):
     item['files_written'] = written
     item['cwd'] = record['cwd']
     item['native_uuid'] = record['native_uuid']
-    hint = f"claude --resume {record['native_uuid']} from {record['cwd']}"
+    hint = (
+        f"claude --resume {record['native_uuid']} from {record['cwd']}"
+        if record['cwd']
+        else f"claude --resume {record['native_uuid']}"
+    )
     if original['run_folder']:
         item.update(outcome='restored' if written else 'already-restored',
                     detail='files are back; native resume hint from the historical record: ' + hint)

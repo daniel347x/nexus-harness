@@ -642,7 +642,8 @@ def test_compact_month_refuses_open_or_non_purged_owners_and_admits_once_all_pur
         real_room = RealRoom.over(store)
 
         h.capture_neon(sid_a, source_path=tpath, engine_session_id=ENGINE_NATIVE,
-                       con=world.con, settings=world.settings, room=real_room, store=store)
+                       con=world.con, settings=world.settings, room=real_room, store=store,
+                       env={'OPENCODE_SESSION_ID': caller_sid})
         key_a = 'antigravity:' + sid_a
         # 1. Refused before export exists.
         res_unexported = h.compact_month('2026-10', con=world.con, settings=world.settings,
@@ -747,14 +748,14 @@ def test_reduce_claude_uses_typed_queued_delivery_no_prose_steer_classifier(tmp_
 
 
 def test_history_locks_nonblocking_busy_or_blocking_os_flock_no_sleep_poll(world, monkeypatch):
-    path = Path(world.settings.lock_dir) / h.HISTORY_CAPTURE_LOCK_NAME
+    path = Path(world.settings.lock_dir) / h.HISTORY_LOCK_NAME
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         with pytest.raises(h.HistoryBusy):
-            with h.history_capture_lock(world.settings):
-                pytest.fail('a held capture lock was admitted')
+            with h.history_lock(world.settings, 'capture'):
+                pytest.fail('a held unified history lock was admitted')
     finally:
         os.close(fd)
     modes, actual = [], h.fcntl.flock
@@ -767,7 +768,10 @@ def test_history_locks_nonblocking_busy_or_blocking_os_flock_no_sleep_poll(world
     with h.history_lock(world.settings, 'sweep', blocking=True):
         pass
     acquisitions = [mode for mode in modes if mode != fcntl.LOCK_UN]
-    assert acquisitions == [fcntl.LOCK_EX, fcntl.LOCK_SH]
+    assert acquisitions == [fcntl.LOCK_EX]
+    assert not hasattr(h, 'HISTORY_CAPTURE_LOCK_NAME')
+    assert not hasattr(h, 'HISTORY_MAINTENANCE_LOCK_NAME')
+    assert not hasattr(h, 'history_capture_lock')
     assert 'sleep' not in inspect.getsource(h._history_file_lock)
     assert 'wait_seconds' not in inspect.signature(h.history_lock).parameters
 
@@ -890,6 +894,85 @@ def test_real_room_multipage_pagination_for_names_and_purges_active(tmp_path):
         assert failures == [] and prog_marks == {'keep'}
     finally:
         store.close()
+
+
+def test_wo1_default_capture_and_sweep_open_writable_store_when_room_is_readonly(world, tmp_path):
+    """WO-1 (F24): capture() and sweep() with room=None, engine_store=None use real Room.open()
+    (Store.reader, read_only=True) and open a dedicated writable Store.open() for history_captures."""
+    from engine.mark import schema as mark_schema
+    from engine.purge import ensure as ensure_purge
+    from engine.room import Room as RealRoom
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
+    store = Store.open()
+    state_schema.ensure(store)
+    mark_schema.ensure(store)
+    ensure_purge(store)
+    caller_sid = 'ses_wo1_caller_open'
+    sid = 'agy-' + NATIVE
+    key = 'antigravity:' + sid
+    tpath = jsonl(tmp_path / 'brain' / ENGINE_NATIVE / 'transcript_full.jsonl', [
+        {'step_index': 1, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT',
+         'created_at': '2026-10-01T12:34:56.789Z', 'content': 'Default path turn 1'}])
+    _seed_store_session(store, caller_sid, engine='opencode', close_requested_at=None)
+    _seed_store_session(
+        store, sid, engine='antigravity', engine_session_id=ENGINE_NATIVE,
+        transcript_path=str(tpath), close_requested_at=None,
+    )
+    store.close()
+
+    # Verify default Room.open() really returns a read_only Store.
+    ro_check = RealRoom.open()
+    try:
+        assert getattr(ro_check.store, 'read_only', False) is True
+    finally:
+        ro_check.store.close()
+
+    caller_env = {'OPENCODE_SESSION_ID': caller_sid}
+    default_sources = h.Sources(world.projects, opencode=world.client)
+    cap_res = h.capture(
+        world.con, world.settings, sources=default_sources, room=None, engine_store=None,
+        require_caller=True, env=caller_env,
+    )
+    assert cap_res['failed'] == 0, cap_res['failures']
+    assert cap_res['archived'] == 1
+    assert cap_res['state'] == 'ok'
+
+    ro_after_cap = RealRoom.open()
+    try:
+        hc1 = ro_after_cap.history_capture(sid)
+        assert hc1['ok'] is True
+        assert hc1['data']['status'] == 'captured'
+        assert hc1['data']['recorded_by'] == caller_sid
+        assert hc1['data']['archive_key'] == key
+        assert hc1['data']['source_sha256'] == hashlib.sha256(tpath.read_bytes()).hexdigest()
+        assert hc1['data']['body_sha256'] == row(world, key)['body_sha256']
+    finally:
+        ro_after_cap.store.close()
+
+    # Append a second turn and verify sweep() with room=None, engine_store=None also succeeds.
+    with tpath.open('ab') as fh:
+        fh.write((json.dumps({
+            'step_index': 2, 'type': 'PLANNER_RESPONSE', 'source': 'MODEL',
+            'created_at': '2026-10-01T12:35:00Z', 'content': 'Default path turn 2', 'status': 'DONE',
+        }) + '\n').encode())
+    sweep_res = h.sweep(
+        world.con, world.settings, sources=default_sources, room=None, engine_store=None,
+        blocking=False, require_caller=True, env=caller_env,
+    )
+    assert sweep_res['failed'] == 0, sweep_res['failures']
+    assert sweep_res['state'] == 'ok'
+
+    ro_after_sweep = RealRoom.open()
+    try:
+        hc2 = ro_after_sweep.history_capture(sid)
+        assert hc2['ok'] is True
+        assert hc2['data']['source_sha256'] == hashlib.sha256(tpath.read_bytes()).hexdigest()
+        assert hc2['data']['body_sha256'] == row(world, key)['body_sha256']
+        assert hc2['data']['source_sha256'] != hc1['data']['source_sha256']
+    finally:
+        ro_after_sweep.store.close()
 
 
 REAL_COMPACT_FACTS = h.compact_facts
