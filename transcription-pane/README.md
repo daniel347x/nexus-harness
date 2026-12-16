@@ -2225,10 +2225,10 @@ current behavior only.
   `{letter}` the sub-session letter, `{name}` the whole name. A saved default that arrives after that
    box is already open does not replace words typed into it meanwhile; an untouched box still receives the saved text,
    and reopening a sub-session keeps text already in its opening box.
-* **↳ Sub-session** (beside ＋ New Manager; on the phone ⋯ → ↳ New sub-session, under ＋) starts the next
-  sub-session of the newest primary in Manager Sessions: its number is the highest listed, its
-  letter the one after the highest letter that number already has (`a` when none; a skipped letter
-  stays skipped; `static/manager-order.js` `nextSub`). It opens a box with the sub-session default
+* **↳ Sub-session** (beside ＋ New Manager; on the phone ⋯ → ↳ New sub-session, under ＋) uses Room's
+  `primary_seat_number`: the held primary's recorded number, or the latest recorded primary when none is held.
+  `static/manager-order.js` `nextSub` only suggests the next display letter; titles never choose the parent.
+  A missing Room number is shown visibly, never guessed. It opens a box with the sub-session default
   filled in (`sub-session 219-b of Manager-Session-219`, the [ap:M8T0EO] instruction and the
   `oc.sh session sub --parent 219 --letter b` line), ending `Reason for this sub-session:`, still
   editable, and under it **the reason's own box** (focused on open) with the main box's **Refine**,

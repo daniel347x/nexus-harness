@@ -18,7 +18,7 @@ function oldTarget() {
     cwd:'/w',executionId:'cc-'+OLD,generation:3,role:'Manager',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
 }
 
-function setup({launchError = null, launchReply = {}, managerNames = [], order = true, storage, defaults = null, holdLaunch = null} = {}) {
+function setup({launchError = null, launchReply = {}, managerNames = [], primarySeatNumber = 219, order = true, storage, defaults = null, holdLaunch = null} = {}) {
   const f = pane({storage});
   if (order) vm.runInContext(ORDER, f.ctx);
   vm.runInContext('Object.assign(this.api,{openNewSub,launchNewSub,launchNewManagerBox,saveFirstMessages,wireNewManager})', f.ctx);
@@ -56,7 +56,8 @@ function setup({launchError = null, launchReply = {}, managerNames = [], order =
       const sid = decodeURIComponent(url.slice('/api/v2/sessions/'.length));
       return response({schemaVersion:1,session:{id:sid,state:'ready',runtime:'claude'}});
     }
-    if (url === '/api/v2/managers') return response({schemaVersion:1,managers:[]});
+    if (url === '/api/v2/managers') return response({schemaVersion:1, primary_seat_number:primarySeatNumber,
+      managers:managerNames.map(names => ({manager_session:names[0], title:names[1]}))});
     throw new Error('unexpected request '+url);
   };
   return {f, server};
@@ -176,7 +177,7 @@ test('↳ Sub-session names the newest primary next letter, fills its saved defa
 });
 
 test('↳ Sub-session launch body carries numeric subSessionOf and opening without duplicate /api/send across runtimes', async () => {
-  const {f, server} = setup({managerNames: [['Manager-Session-084']]});
+  const {f, server} = setup({managerNames: [['Manager-Session-084']], primarySeatNumber:84});
   f.el('manager-new-runtime').value = 'opencode';
   await f.api.openNewSub();
   f.el('claude-new-sub-added').value = 'crisis check';
@@ -190,10 +191,10 @@ test('↳ Sub-session launch body carries numeric subSessionOf and opening witho
   assert.equal(server.sends.length, 0);
 });
 
-test('↳ Sub-session with no numbered Manager listed starts nothing; Save and Restore defaults write the shared copy', async () => {
-  const {f, server} = setup({managerNames: [[null, 'a4dfde44-748a-488c-9f8c-d46bad861f04']]});
+test('↳ Sub-session without a recorded primary number starts nothing; Save and Restore defaults write the shared copy', async () => {
+  const {f, server} = setup({managerNames: [['Manager-Session-219']], primarySeatNumber:null});
   await f.api.openNewSub();
-  assert.match(f.el('claude-new-status').textContent, /No numbered Manager-Session in the list yet/);
+  assert.match(f.el('claude-new-status').textContent, /Room reports no primary seat number/);
   await f.api.launchNewSub();
   assert.ok(!server.calls.some(c => c.url === '/api/launch-manager'));
   f.el('claude-first-manager').value = 'Hi {N}'; f.el('claude-first-sub').value = 'Sub {N}-{letter}';
@@ -205,6 +206,42 @@ test('↳ Sub-session with no numbered Manager listed starts nothing; Save and R
     {schemaVersion:1, backend:'claude', manager:'', subSession:''});
   assert.equal(f.el('claude-first-manager').value, 'default manager');
   assert.match(f.el('claude-new-status').textContent, /restored/);
+});
+
+test('↳ binds to Room seat 220 despite a primary display title of 219 or an unnumbered custom title', async () => {
+  for (const title of ['Manager-Session-219', 'Custom primary for the crisis']) {
+    const {f, server} = setup({managerNames:[[title]], primarySeatNumber:220});
+    await f.api.openNewSub();
+    assert.equal(f.el('claude-new-sub-form').dataset.subSessionOf, '220');
+    assert.equal(f.el('claude-new-sub-form').dataset.name, 'Manager-Session-220-a');
+    // The display suggestion is not launch authority, even if another UI changes it.
+    f.el('claude-new-sub-form').dataset.managerSession = '219-a';
+    await f.api.launchNewSub();
+    assert.equal(server.launches[0].subSessionOf, 220, title);
+    assert.equal(server.launches[0].name, 'Manager-Session-220-a', title);
+    assert.match(server.launches[0].opening, /sub-session 220-a of Manager-Session-220/, title);
+    assert.equal(server.sends.length, 0);
+  }
+});
+
+test('↳ supports a closed latest primary with no open Manager rows', async () => {
+  const {f, server} = setup({managerNames:[], primarySeatNumber:220});
+  await f.api.openNewSub();
+  await f.api.launchNewSub();
+  assert.equal(server.launches[0].subSessionOf, 220);
+  assert.equal(server.launches[0].name, 'Manager-Session-220-a');
+});
+
+test('↳ clears a prior binding when the next Room read fails, without using a title fallback', async () => {
+  const {f, server} = setup({managerNames:[['Manager-Session-219']], primarySeatNumber:220});
+  await f.api.openNewSub();
+  const fetch = f.ctx.fetch;
+  f.ctx.fetch = async (url, options) => url === '/api/v2/managers' ? response({error:'Room read failed'}, 503) : fetch(url, options);
+  await f.api.openNewSub();
+  assert.match(f.el('claude-new-status').textContent, /Sub-session primary read failed/);
+  assert.equal(f.el('claude-new-sub-form').dataset.subSessionOf, '');
+  await f.api.launchNewSub();
+  assert.equal(server.launches.length, 0);
 });
 
 test('a refused launch shows the reason, reopens the form and changes nothing', async () => {

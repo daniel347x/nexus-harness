@@ -151,7 +151,7 @@ function jsonResp(status, data) {
   return { ok: status >= 200 && status < 300, status, headers: {}, text: async () => raw, json: async () => JSON.parse(raw) };
 }
 
-function createPhoneEnv() {
+function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Session-318', closed = false} = {}) {
   const { doc, byId } = makeDoc();
   const storage = new Storage();
   const requests = [];
@@ -161,16 +161,17 @@ function createPhoneEnv() {
 
   const nowSec = Math.floor(Date.now() / 1000);
   const managersPayload = {
-    ok: true, available: true,
+    ok: true, available: true, primary_seat_number:primarySeatNumber,
     managers: [
       { id: CC_1, runtime: 'claude', state: 'open', phase: 'idle', turn_live: false, generation: 2,
-        manager_session: 'Manager-Session-318', display_name: 'Manager-Session-318', display: { actual_model: 'claude-opus-5-5', actual_effort: 'xhigh' },
+        manager_session: primaryTitle, display_name: primaryTitle, display: { actual_model: 'claude-opus-5-5', actual_effort: 'xhigh' },
         resumable: true, can_receive_now: { status: 'ready', ok: true }, started_at: nowSec - 1000, recency: nowSec - 10 },
       { id: CC_SUB_EXISTING, runtime: 'claude', state: 'open', phase: 'idle', turn_live: false, generation: 1,
         manager_session: 'Manager-Session-318-a', display_name: 'Manager-Session-318-a', display: {},
         resumable: true, can_receive_now: { status: 'ready', ok: true }, started_at: nowSec - 900, recency: nowSec - 20 },
     ],
   };
+  if (closed) managersPayload.managers = [];
 
   const ctx = {
     console, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, DOMException, Response,
@@ -238,7 +239,7 @@ function createPhoneEnv() {
   };
   const stripped = M_JS.replace(/\nphoneManager\.start\(\);\s*$/, '\n');
   vm.runInContext(stripped + '\nglobalThis.__phone = phoneManager;', ctx);
-  return { api: ctx.__phone, byId, requests, launches, sends, getProgramsOptions: () => programsOptions };
+  return { api: ctx.__phone, byId, requests, launches, sends, managersPayload, getProgramsOptions: () => programsOptions };
 }
 
 test('phone m.html and m.js restore ↳ New sub-session and post subSessionOf + opening without duplicate /api/send', async () => {
@@ -287,4 +288,40 @@ test('phone m.html and m.js restore ↳ New sub-session and post subSessionOf + 
   assert.equal('effort' in env.launches[1], false);
   assert.match(env.launches[1].opening, /sub-session 318-b of Manager-Session-318/);
   assert.equal(env.sends.length, 0);
+});
+
+test('phone ↳ captures Room seat 220 rather than title 219 or an unnumbered display name', async () => {
+  for (const primaryTitle of ['Manager-Session-219', 'Custom primary for the crisis']) {
+    const env = createPhoneEnv({primaryTitle, primarySeatNumber:220});
+    await env.api.start();
+    await env.api.openNewSub();
+    assert.equal(env.byId.get('m-sub-form').dataset.subSessionOf, '220');
+    assert.equal(env.byId.get('m-sub-form').dataset.name, 'Manager-Session-220-b');
+    env.byId.get('m-sub-form').dataset.managerSession = '219-a';
+    const result = await env.api.launchNewSub();
+    assert.equal(result.acknowledged, true);
+    assert.equal(env.launches[0].subSessionOf, 220, primaryTitle);
+    assert.equal(env.launches[0].name, 'Manager-Session-220-b', primaryTitle);
+    assert.match(env.launches[0].opening, /sub-session 220-b of Manager-Session-220/, primaryTitle);
+    assert.equal(env.sends.length, 0);
+  }
+});
+
+test('phone ↳ supports the closed latest primary when no Manager is open', async () => {
+  const env = createPhoneEnv({primarySeatNumber:220, closed:true});
+  await env.api.start();
+  await env.api.openNewSub();
+  assert.equal((await env.api.launchNewSub()).acknowledged, true);
+  assert.equal(env.launches[0].subSessionOf, 220);
+  assert.equal(env.launches[0].name, 'Manager-Session-220-a');
+});
+
+test('phone ↳ visibly reports a missing Room number even with a numbered title', async () => {
+  const env = createPhoneEnv({primarySeatNumber:null, primaryTitle:'Manager-Session-219'});
+  await env.api.start();
+  await env.api.openNewSub();
+  assert.match(env.byId.get('m-sub-status').textContent, /Room reports no primary seat number/);
+  assert.equal(env.byId.get('m-sub-form').dataset.subSessionOf, '');
+  await env.api.launchNewSub();
+  assert.equal(env.launches.length, 0);
 });

@@ -459,7 +459,7 @@ async def watch_tenure(action: str, sid: str, page: str, *, room: Any = None, en
 #   id=oc-session@cmd_sub,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Create the sub-Dock and tagged Residue/Board page with SUB_KINDS flags (--watch). When not --dry-run, reads own attested session via I-3 session_identity and Room.session; for role='manager_sub', records label (NNN-x) and socket (page AP-ID) in one Store.write('state') via sessions.declare_label + sessions.declare_socket (exiting non-zero on refusal with pages left intact, or printing not recorded and exiting 0 when unattested or non-manager_sub).,
+#   comment=Create the sub-Dock and Residue/Board page; an attested manager_sub declares its label and socket in one state transaction. Claim recorded only when both CAS calls return True; otherwise read Room's stored values, report each outcome and exit non-zero without extra locks or Workflowy rollback. Unattested and non-manager_sub calls still leave their pages and report not recorded.,
 # ]
 async def cmd_sub(
     ctx: Ctx,
@@ -604,12 +604,43 @@ async def cmd_sub(
                 else:
                     try:
                         with active_store.write("state") as tx:
-                            state_sessions.declare_label(tx, session=self_sid, label=sid, env=env)
-                            state_sessions.declare_socket(tx, session=self_sid, socket=page_ap, env=env)
+                            label_written = state_sessions.declare_label(
+                                tx, session=self_sid, label=sid, env=env
+                            )
+                            socket_written = state_sessions.declare_socket(
+                                tx, session=self_sid, socket=page_ap, env=env
+                            )
                     except StateRefused as err:
                         print(f"❌ {err.code}: {err.message}")
                         return 1
-                    print(f"   recorded : label {sid} · socket {page_ap} on {self_sid}")
+                    if label_written is True and socket_written is True:
+                        print(f"   recorded : label {sid} · socket {page_ap} on {self_sid}")
+                    else:
+                        stored_ans = active_room.session(self_sid, live=False)
+                        stored = (
+                            stored_ans.get("data")
+                            if isinstance(stored_ans, dict) and stored_ans.get("ok") is True
+                            else None
+                        )
+                        if isinstance(stored, dict):
+                            stored_label = stored.get("label")
+                            stored_socket = stored.get("socket")
+                            stored_note = (
+                                "existing stored: label "
+                                f"{stored_label if stored_label is not None else '(none)'} · socket "
+                                f"{stored_socket if stored_socket is not None else '(none)'}"
+                            )
+                        else:
+                            err = (stored_ans or {}).get("error") if isinstance(stored_ans, dict) else {}
+                            code = (err or {}).get("code") or "unavailable"
+                            stored_note = f"existing stored values unavailable ({code})"
+                        print(
+                            f"   not recorded on {self_sid}: "
+                            f"label {sid} {'recorded' if label_written else 'not recorded'}; "
+                            f"socket {page_ap} {'recorded' if socket_written else 'not recorded'} "
+                            f"({stored_note})"
+                        )
+                        return 1
         finally:
             if owned:
                 active_store.close()

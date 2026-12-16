@@ -31,6 +31,7 @@ from engine import identity  # noqa: E402
 from engine.alloc import schema as alloc_schema  # noqa: E402
 from engine.app import schema as app_schema  # noqa: E402
 from engine.login import schema as login_schema  # noqa: E402
+from engine.mark import schema as mark_schema  # noqa: E402
 from engine.neon_gate import schema as neon_gate_schema, store as neon_gate_store  # noqa: E402
 from engine.purge import schema as purge_schema  # noqa: E402
 from engine.refusals import schema as refusals_schema  # noqa: E402
@@ -122,13 +123,16 @@ class _AppServer:
         self.thread.join(timeout=5)
 
 
-def test_launch_manager_sub_session_route_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("primary_title", ["Manager-Session-219", "Custom primary for the crisis"])
+def test_launch_manager_sub_session_route_end_to_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, primary_title: str
+) -> None:
     _setup_attested_app(tmp_path, monkeypatch)
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
-    for mod in (state_schema, alloc_schema, app_schema, sup_schema, login_schema, neon_gate_schema, purge_schema, refusals_schema):
+    for mod in (state_schema, alloc_schema, app_schema, sup_schema, login_schema, mark_schema, neon_gate_schema, purge_schema, refusals_schema):
         mod.ensure(store)
 
-    # Open Neon gate and seed live primary 219 + closed primary 218.
+    # Open Neon gate and seed live primary seat 220 with a different display title, plus closed primary 218.
     with store.write("state") as tx:
         tx.execute(
             "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, program_kind, close_on_done, covered_seq, started_at) "
@@ -137,12 +141,13 @@ def test_launch_manager_sub_session_route_end_to_end(tmp_path: Path, monkeypatch
         tx.execute(
             "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, program_kind, close_on_done, covered_seq, started_at) "
             "VALUES "
-            "('cc-prim-219', 'claude', 'manager', 'role:primary', 219, 1, 'freestanding', 0, 0, 120.0),"
+            "('cc-prim-220', 'claude', 'manager', 'role:primary', 220, 1, 'freestanding', 0, 0, 120.0),"
             "('cc-prim-218', 'claude', 'manager', 'role:primary', 218, 0, 'freestanding', 0, 0, 110.0)"
         )
         tx.execute(
             "UPDATE sessions SET close_requested_at = 115.0, close_requested_by = 'app:oc-manager-app' WHERE id = 'cc-prim-218'"
         )
+        tx.execute("UPDATE sessions SET label = ? WHERE id = 'cc-prim-220'", (primary_title,))
     neon_gate_store.set_gate(store, state="open", expected_version=0, caller="ses_alloc",
                              env={"OPENCODE_SESSION_ID": "ses_alloc"}, now=100.0)
 
@@ -189,8 +194,13 @@ def test_launch_manager_sub_session_route_end_to_end(tmp_path: Path, monkeypatch
     monkeypatch.setattr(oc_client, "oc_interrupt", lambda _sid: (200, {}))
     monkeypatch.setattr(server._first_messages, "get", lambda: {"manager": "default mgr", "subSession": "default sub opening"})
 
-    srv = _AppServer(store=store, access_verifier=_verifier(), host=_Host(), attestation_env={})
+    srv = _AppServer(store=store, room=Room.over(store), access_verifier=_verifier(), host=_Host(), attestation_env={})
     try:
+        st, metadata = srv.call("GET", "/api/v2/managers")
+        assert st == 200, metadata
+        assert metadata["primary_seat_number"] == 220
+        assert next(row for row in metadata["managers"] if row["is_primary"])["title"] == primary_title
+
         # Loopback refused 403 dan_door_required.
         st, r = srv.call("POST", "/api/launch-manager", {"operationId": "op-lb", "engine": "claude", "subSessionOf": 219})
         assert (st, r["status"]) == (403, "dan_door_required")
@@ -208,23 +218,25 @@ def test_launch_manager_sub_session_route_end_to_end(tmp_path: Path, monkeypatch
                          headers=_dan_door())
         assert (st, r["status"]) == (404, "not_found")
 
-        # Valid Claude sub-session under live primary 219 with explicit opening.
+        # The Room metadata, not display title 219, supplies the POST parent number.
         st, r1 = srv.call("POST", "/api/launch-manager", {
             "operationId": "op-sub-cc", "engine": "claude", "model": "anthropic/claude-opus-5-5",
-            "effort": "xhigh", "subSessionOf": 219, "name": "Manager-Session-219-a",
-            "opening": "Hello 219-a", "cwd": str(tmp_path),
+            "effort": "xhigh", "subSessionOf": metadata["primary_seat_number"], "name": "Manager-Session-220-a",
+            "opening": "Hello 220-a", "cwd": str(tmp_path),
         }, headers=_dan_door())
         assert st == 200
         assert r1["session"] == r1["sid"] == r1["session_id"] == "cc-sub-1"
-        assert r1["role"] == "manager_sub" and r1["parent"] == "cc-prim-219" and r1["deduped"] is False
+        assert r1["role"] == "manager_sub" and r1["parent"] == "cc-prim-220" and r1["deduped"] is False
+        child = Room.over(store).session(r1["sid"], live=False)["data"]
+        assert child["role"] == "manager_sub" and child["parent"] == "cc-prim-220"
         m1 = Room.over(store).message(r1["message_id"])["data"]
-        assert m1["body"] == "Hello 219-a" and m1["key"] == "app:new-manager:op-sub-cc"
-        # Live primary 219 stays seated.
-        assert Room.over(store).seat("role:primary")["data"]["holder"] == "cc-prim-219"
+        assert m1["body"] == "Hello 220-a" and m1["key"] == "app:new-manager:op-sub-cc"
+        # Live primary 220 stays seated.
+        assert Room.over(store).seat("role:primary")["data"]["holder"] == "cc-prim-220"
 
         # Dedupe retry returns deduped=True without spawning a new session.
         st, r1_dup = srv.call("POST", "/api/launch-manager", {
-            "operationId": "op-sub-cc", "engine": "claude", "subSessionOf": 219,
+            "operationId": "op-sub-cc", "engine": "claude", "subSessionOf": 220,
         }, headers=_dan_door())
         assert st == 200 and r1_dup["deduped"] is True and r1_dup["sid"] == "cc-sub-1"
 
@@ -237,12 +249,50 @@ def test_launch_manager_sub_session_route_end_to_end(tmp_path: Path, monkeypatch
         m2 = Room.over(store).message(r2["message_id"])["data"]
         assert m2["body"] == "default sub opening"
 
-        # Neon sub-session under live primary 219.
+        # Neon sub-session under live primary 220.
         st, r3 = srv.call("POST", "/api/launch-manager", {
             "operationId": "op-sub-agy", "engine": "antigravity", "model": "antigravity/gemini-4-neon",
-            "effort": "high", "subSessionOf": 219, "opening": "Hello Neon sub", "cwd": str(tmp_path),
+            "effort": "high", "subSessionOf": 220, "opening": "Hello Neon sub", "cwd": str(tmp_path),
         }, headers=_dan_door())
-        assert st == 200 and r3["engine"] == "antigravity" and r3["role"] == "manager_sub" and r3["parent"] == "cc-prim-219"
+        assert st == 200 and r3["engine"] == "antigravity" and r3["role"] == "manager_sub" and r3["parent"] == "cc-prim-220"
+    finally:
+        srv.close()
+        store.close()
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("held", 220), ("closed", 220), ("empty", None), ("held_without_number", None),
+])
+def test_managers_primary_number_is_room_owned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, expected: int | None
+) -> None:
+    """No title guess, no latest-number fallback while held, and closed primaries remain usable."""
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
+    for mod in (state_schema, mark_schema):
+        mod.ensure(store)
+    room = Room.over(store)
+    if case != "empty":
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, label, "
+                "program_kind, close_on_done, covered_seq, started_at) VALUES "
+                "('cc-primary', 'claude', 'manager', 'role:primary', ?, ?, 'Manager-Session-219', "
+                "'freestanding', 0, 0, 100.0)",
+                (None if case == "held_without_number" else 220, int(case != "closed")),
+            )
+            if case == "closed":
+                tx.execute("UPDATE sessions SET close_requested_at = 101.0 WHERE id = 'cc-primary'")
+    if case.startswith("held"):
+        def no_latest(_seat):
+            raise AssertionError("a held primary must not read a historical number")
+        monkeypatch.setattr(room, "seat_latest_number", no_latest)
+    srv = _AppServer(store=store, room=room)
+    try:
+        st, payload = srv.call("GET", "/api/v2/managers")
+        assert st == 200, payload
+        assert payload["primary_seat_number"] == expected
+        if case in ("closed", "empty"):
+            assert payload["managers"] == []
     finally:
         srv.close()
         store.close()
