@@ -1,28 +1,29 @@
-"""Atomic 3-state health evaluation, publication, scoped alarms.json, and status rendering.
+"""Atomic 3-state health evaluation, publication, scoped alarms.json, N-10 due rings, and status rendering.
 
-Implements MasterSpec [ap:K22O85] §5.1, §5.3, §5.4, and §6.5 (C6, C9, C10, C11, C18):
-- `evaluate_health`: 100% read-only evaluation of `ok | degraded | red` across all 6 tiers
-  (`15m`, `1h`, `6h`, `daily`, `library`, `verify`), preserving unrelated tiers' `last_good_at`
-  and re-evaluating every tier's `stale` against `now` so an hourly/daily run NEVER masks a stale 15m tier.
-- `publish_health`: atomic temp + `os.replace` publication of `receipts/health.json` (schema
-  `backup-health/2`) strictly under `run.lock`; the retired `last-success.json` /
-  `library-last-success.json` shims are never written or read (only `verify-*` success files remain).
-- `alarms.json` v2 (`schema: backup-alarms/2`) per-domain latching + one-time `ALARM.json` migration
-  (never writes `ALARM.json`), and `ack_alarms` per-domain or `--all` acknowledgement with atomic
-  `health.json` republication.
-- `render_text` revealing every `degraded` notice immediately from run #1 (D2) and `render_unaccounted`.
+Clock-free, recorded-facts-only evaluation (U8-P9 / 15-s15:117-126):
+- `evaluate_health`: 100% read-only evaluation of `ok | degraded | red` from recorded facts only
+  (zero wall-clock staleness comparisons, zero age-against-limit verdicts, zero unit/run reconciliation).
+- `units[uname]` serializes systemd's own `Result`, `ActiveState`, `started_at`, and `exited_at`
+  (ExecMainExitTimestamp verbatim or None, U9K-2); `"unknown"` or `""` reads `"not known"` and turns red.
+- `due[key]` reads each configured key's N-10 `backup-due:` ring through `Room.backup_deadline(key)` with
+  ISO-8601 `passed_at` matching `transcription-pane/backup_status.py`.
+- `last_good_at` is display-only and read freshly from vault records (never carried from prior `health.json`).
+- Every failed read (`unit_states`, `_tool_commit`, `runs.jsonl(.1)`, corrupt decisions, receipts, byte counts,
+  `statvfs`, or Room errors) renders `"not known (<reason>)"` and turns health red.
+- `due_first`: primary-only (`role:primary`) N-10 initial ring issuer behind `oc.sh backup due --first`.
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence
 
+from . import catalog as _catalog
 from . import decisions as _decisions
 from .catalog import Catalog, is_clean_group_receipt
 from .decisions import (
@@ -41,12 +42,12 @@ from .vault import (
     LIBRARY_REPOSITORY_RE,
     LIBRARY_WEEKLY_RE,
     LOCAL_ID,
-    LONG_TIERS,
     STAMP,
     check_root,
     git_second_root,
     iso,
     list_snapshots,
+    parse_stamp,
     read_json,
     run_lock,
     utc_now,
@@ -80,15 +81,22 @@ ESCALATING_DEGRADED_CODES = frozenset(
 )
 
 ALL_HEALTH_TIERS = ("15m", "1h", "6h", "daily", "library", "verify")
-TIER_TO_UNIT = {
-    "15m": "wsl-backup-15m.service",
-    "1h": "wsl-backup-1h.service",
-    "6h": "wsl-backup-6h.service",
-    "daily": "wsl-backup-daily.service",
-    "library": "wsl-backup-library.service",
-    "verify": "wsl-backup-weekly.service",
-}
-UNIT_TO_TIER = {v: k for k, v in TIER_TO_UNIT.items()}
+
+
+def _discovered_unit_maps() -> tuple[dict[str, str], dict[str, str], tuple[str, ...]]:
+    """Derive tier <-> systemd unit maps dynamically from engine.discover_units() (no hardcoded dict)."""
+    from .engine import discover_units
+
+    all_units, _timers = discover_units()
+    services = tuple(u for u in all_units if u.endswith(".service"))
+    tier_to_unit: dict[str, str] = {}
+    unit_to_tier: dict[str, str] = {}
+    for uname in services:
+        stem = uname.removeprefix("wsl-backup-").removesuffix(".service")
+        tier = "verify" if stem == "weekly" else stem
+        tier_to_unit[tier] = uname
+        unit_to_tier[uname] = tier
+    return tier_to_unit, unit_to_tier, services
 
 
 # ---------------------------------------------------------------- SystemdPort & data models
@@ -293,19 +301,18 @@ class HealthVerdict:
     domains: dict[str, dict[str, Any]]
     alarms: dict[str, dict[str, Any]]
     verify: dict[str, Any]
-    disk_free_bytes: int | None
+    disk_free_bytes: int | str | None
     last_success: dict[str, Any] | None
-    last_success_age_minutes: float | None
     alarm: bool
     root: str | None = None
     groups: dict[str, Any] = field(default_factory=dict)
     snapshots: dict[str, Any] = field(default_factory=dict)
     library: dict[str, Any] | None = None
-    in_progress: dict[str, Any] | None = None
     last_run: dict[str, Any] | None = None
     last_failure: dict[str, Any] | None = None
     warnings: list[str] = field(default_factory=list)
     units: dict[str, Any] = field(default_factory=dict)
+    due: dict[str, dict[str, Any]] = field(default_factory=dict)
     git_second_disk: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -329,16 +336,15 @@ class HealthVerdict:
             "verify": self.verify,
             "disk_free_bytes": self.disk_free_bytes,
             "last_success": self.last_success,
-            "last_success_age_minutes": self.last_success_age_minutes,
             "alarm": self.alarm,
             "root": self.root,
             "groups": self.groups,
             "snapshots": self.snapshots,
-            "in_progress": self.in_progress,
             "last_run": self.last_run,
             "last_failure": self.last_failure,
             "warnings": list(self.warnings),
             "units": self.units,
+            "due": self.due,
         }
         if self.library is not None:
             out["library"] = self.library
@@ -350,31 +356,24 @@ class HealthVerdict:
 # ---------------------------------------------------------------- helpers
 
 
-def _age_minutes(text: str | None, now: datetime) -> float | None:
-    dt = _parse_iso(text)
-    if dt is None:
-        return None
-    return round((now.astimezone(timezone.utc) - dt).total_seconds() / 60.0, 1)
-
-
-def _busy_limit(cat: Catalog, holder_tier: str | None) -> float:
-    bfm = cat.busy_fail_minutes or {}
-    if holder_tier and holder_tier in bfm:
-        return float(bfm[holder_tier])
-    return float(bfm.get("default", 40.0))
-
-
-def _tool_commit() -> str | None:
+def _tool_commit() -> str:
     try:
         done = subprocess.run(
             ["git", "-C", str(HERE), "rev-parse", "--short", "HEAD"],
             capture_output=True,
             text=True,
             timeout=10,
+            stdin=subprocess.DEVNULL,
         )
-        return done.stdout.strip() or None
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except (OSError, subprocess.SubprocessError) as err:
+        return f"not known ({type(err).__name__}: {err})"
+    if done.returncode != 0:
+        detail = (done.stderr or done.stdout).strip() or f"exit {done.returncode}"
+        return f"not known ({detail})"
+    out = done.stdout.strip()
+    if not out:
+        return "not known (empty git rev-parse output)"
+    return out
 
 
 def _mb(value: int | float | None) -> str:
@@ -382,25 +381,85 @@ def _mb(value: int | float | None) -> str:
     return f"{v / 1e6:,.0f} MB" if v >= 1e6 else f"{v / 1e3:,.0f} KB"
 
 
-def _library_sets(folder: Path, regex: Any) -> list[dict[str, Any]]:
+def _read_optional_json(path: Path, problems: list[str], label: str) -> Any:
+    """Read an optional JSON file; absence returns None cleanly, unreadable/corrupt records a red problem."""
+    if not path.exists():
+        return None
+    try:
+        return read_json(path)
+    except (OSError, ValueError) as err:
+        problems.append(f"{label} ({path.name}) unreadable: not known ({err})")
+        return None
+
+
+def _list_snapshots_checked(root: Path, problems: list[str]) -> list[dict[str, Any]]:
+    """List snapshots recording unreadable/corrupt receipt.json entries as red problems instead of swallowing."""
+    from .vault import SNAPSHOT_RE
+
+    out: list[dict[str, Any]] = []
+    folder = Path(root) / "snapshots"
+    try:
+        entries = list(os.scandir(folder))
+    except FileNotFoundError:
+        return out
+    except OSError as err:
+        problems.append(f"snapshots folder ({folder}) unreadable: not known ({err})")
+        return out
+    for entry in entries:
+        match = SNAPSHOT_RE.fullmatch(entry.name)
+        if not match or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            continue
+        receipt_path = Path(entry.path) / "receipt.json"
+        try:
+            receipt = read_json(receipt_path)
+            if not isinstance(receipt, dict):
+                raise ValueError(f"expected JSON object, got {type(receipt).__name__}")
+        except (OSError, ValueError) as err:
+            problems.append(f"snapshot {entry.name} receipt unreadable: not known ({err})")
+            receipt = None
+        out.append(
+            {
+                "name": entry.name,
+                "path": Path(entry.path),
+                "at": parse_stamp(match[1]),
+                "tier": match[2],
+                "label": match[3],
+                "receipt": receipt,
+            }
+        )
+    out.sort(key=lambda s: (s["at"], s["tier"] != "daily", s["name"]))
+    return out
+
+
+def _library_sets(folder: Path, regex: Any, problems: list[str]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     try:
         entries = list(os.scandir(folder))
     except FileNotFoundError:
         return out
-    from .vault import parse_stamp
+    except OSError as err:
+        problems.append(f"Library folder ({folder}) unreadable: not known ({err})")
+        return out
 
     for entry in entries:
         match = regex.fullmatch(entry.name)
         if not match or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
             continue
+        receipt_path = Path(entry.path) / "receipt.json"
+        try:
+            receipt = read_json(receipt_path)
+            if not isinstance(receipt, dict):
+                raise ValueError(f"expected JSON object, got {type(receipt).__name__}")
+        except (OSError, ValueError) as err:
+            problems.append(f"Library set {entry.name} receipt unreadable: not known ({err})")
+            receipt = None
         out.append(
             {
                 "name": entry.name,
                 "path": Path(entry.path),
                 "at": parse_stamp(match[1]),
                 "label": match[2] if match.lastindex and match.lastindex >= 2 else None,
-                "receipt": read_json(Path(entry.path) / "receipt.json"),
+                "receipt": receipt,
             }
         )
     out.sort(key=lambda s: (s["at"], s["name"]))
@@ -474,17 +533,24 @@ def _legacy_alarm_to_domains(legacy: dict[str, Any], cat: Catalog) -> dict[str, 
 
 
 def load_alarms(vault_root: Path, cat: Catalog) -> dict[str, dict[str, Any]]:
-    """Read-only load of receipts/alarms.json merged in-memory with any unmigrated legacy ALARM.json."""
+    """Read-only load of receipts/alarms.json merged with any unmigrated legacy ALARM.json; corrupt files raise."""
     receipts = Path(vault_root) / "receipts"
     domains: dict[str, dict[str, Any]] = {}
-    legacy = read_json(receipts / "ALARM.json")
-    if isinstance(legacy, dict):
+    legacy_path = receipts / "ALARM.json"
+    if legacy_path.exists():
+        legacy = read_json(legacy_path)
+        if not isinstance(legacy, dict):
+            raise GuardError(f"{legacy_path}: expected JSON object")
         domains.update(_legacy_alarm_to_domains(legacy, cat))
-    v2 = read_json(receipts / "alarms.json")
-    if isinstance(v2, dict) and isinstance(v2.get("domains"), dict):
-        for dom, entry in v2["domains"].items():
-            if isinstance(entry, dict):
-                domains[str(dom)] = dict(entry)
+    v2_path = receipts / "alarms.json"
+    if v2_path.exists():
+        v2 = read_json(v2_path)
+        if not isinstance(v2, dict):
+            raise GuardError(f"{v2_path}: expected JSON object")
+        if isinstance(v2.get("domains"), dict):
+            for dom, entry in v2["domains"].items():
+                if isinstance(entry, dict):
+                    domains[str(dom)] = dict(entry)
     return domains
 
 
@@ -498,10 +564,11 @@ def migrate_legacy_alarm(
     receipts.mkdir(parents=True, exist_ok=True)
     legacy_path = receipts / "ALARM.json"
     v2_path = receipts / "alarms.json"
-    existing_v2 = read_json(v2_path)
     domains: dict[str, dict[str, Any]] = {}
-    if isinstance(existing_v2, dict) and isinstance(existing_v2.get("domains"), dict):
-        domains.update({str(k): dict(v) for k, v in existing_v2["domains"].items() if isinstance(v, dict)})
+    if v2_path.exists():
+        existing_v2 = read_json(v2_path)
+        if isinstance(existing_v2, dict) and isinstance(existing_v2.get("domains"), dict):
+            domains.update({str(k): dict(v) for k, v in existing_v2["domains"].items() if isinstance(v, dict)})
     if not legacy_path.exists():
         return domains
     legacy = read_json(legacy_path)
@@ -557,12 +624,6 @@ def latch_domain_alarms(
 # ---------------------------------------------------------------- run receipt helpers
 
 
-def write_current_run(vault_root: Path, payload: dict[str, Any]) -> None:
-    receipts = Path(vault_root) / "receipts"
-    receipts.mkdir(parents=True, exist_ok=True)
-    write_json_atomic(receipts / "current-run.json", payload)
-
-
 def record_run(vault_root: Path, entry: dict[str, Any], prefix: str = "", *, allow_last_success: bool = True) -> None:
     """Write last-run, a verify-only last-success (on ok|degraded when allowed) or last-failure, and append runs.jsonl."""
     folder = Path(vault_root) / "receipts"
@@ -582,79 +643,66 @@ def record_run(vault_root: Path, entry: dict[str, Any], prefix: str = "", *, all
         pass
     with open(log, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry, separators=(",", ":")) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
-# ---------------------------------------------------------------- Library & verify status projections
+# ---------------------------------------------------------------- Library & verify status projections (clock-free)
 
 
-def _library_status(cat: Catalog, vault_root: Path, now: datetime) -> dict[str, Any]:
+def _library_status(cat: Catalog, vault_root: Path) -> dict[str, Any]:
     out: dict[str, Any] = {
         "root": str(cat.library_root) if cat.library_root else None,
         "credentials": cat.library_credentials,
         "problems": [],
     }
-    stale = cat.stale_minutes or {}
     try:
         lib = check_root(cat.library_root, LIBRARY_ID, cat)
     except GuardError as error:
         out["problems"].append(f"Library: {error}")
         return out
 
-    import re
-
-    daily = [s for s in _library_sets(lib / "daily", LIBRARY_DAILY_RE) if s["receipt"]]
-    weekly = [s for s in _library_sets(lib / "weekly", LIBRARY_WEEKLY_RE) if s["receipt"]]
-    exports = _library_sets(lib / "exports", re.compile(r"(\d{8}T\d{4}Z)-exports"))
-    memory = _library_sets(lib / "memory", LIBRARY_MEMORY_RE) if "M" in cat.groups else []
-    repository = _library_sets(lib / "nexus-data", LIBRARY_REPOSITORY_RE) if cat.library_repository else []
-
-    def _set_age(s: dict[str, Any]) -> float | None:
-        return _age_minutes(s["receipt"].get("finished_at"), now) if s.get("receipt") else None
+    daily = [s for s in _library_sets(lib / "daily", LIBRARY_DAILY_RE, out["problems"]) if s["receipt"]]
+    weekly = [s for s in _library_sets(lib / "weekly", LIBRARY_WEEKLY_RE, out["problems"]) if s["receipt"]]
+    exports = _library_sets(lib / "exports", re.compile(r"(\d{8}T\d{4}Z)-exports"), out["problems"])
+    memory = _library_sets(lib / "memory", LIBRARY_MEMORY_RE, out["problems"]) if "M" in cat.groups else []
+    repository = _library_sets(lib / "nexus-data", LIBRARY_REPOSITORY_RE, out["problems"]) if cat.library_repository else []
 
     out["daily"] = {
         "count": len(daily),
         "newest": daily[-1]["name"] if daily else None,
         "finished_at": daily[-1]["receipt"].get("finished_at") if daily else None,
-        "age_minutes": _set_age(daily[-1]) if daily else None,
+        "last_good_at": daily[-1]["receipt"].get("finished_at") if daily else None,
     }
-    limit = float(stale.get("library", 1560))
-    newest_age = out["daily"]["age_minutes"]
-    if not daily or newest_age is None or newest_age > limit:
-        since = "ever" if not daily else f"{(newest_age or 0) / 60:.0f} h"
-        out["problems"].append(f"Library: no daily set for {since} (limit {limit / 60:.0f} h)")
 
     if "M" in cat.groups:
         good_m = [s for s in memory if is_clean_group_receipt(((s["receipt"] or {}).get("items") or {}).get("M"))]
         out["memory"] = {
             "count": len(good_m),
             "newest": good_m[-1]["name"] if good_m else None,
-            "age_minutes": _set_age(good_m[-1]) if good_m else None,
+            "finished_at": good_m[-1]["receipt"].get("finished_at") if good_m else None,
+            "last_good_at": good_m[-1]["receipt"].get("finished_at") if good_m else None,
         }
-        if not good_m or out["memory"]["age_minutes"] is None or out["memory"]["age_minutes"] > limit:
-            out["problems"].append(f"Library: no daily memory index within {limit / 60:.0f} h")
 
     if cat.library_repository:
         good_r = [s for s in repository if is_clean_group_receipt(((s["receipt"] or {}).get("items") or {}).get("K"))]
         out["repository"] = {
             "count": len(good_r),
             "newest": good_r[-1]["name"] if good_r else None,
-            "age_minutes": _set_age(good_r[-1]) if good_r else None,
+            "finished_at": good_r[-1]["receipt"].get("finished_at") if good_r else None,
+            "last_good_at": good_r[-1]["receipt"].get("finished_at") if good_r else None,
             "source": cat.library_repository.get("source"),
         }
-        if not good_r or out["repository"]["age_minutes"] is None or out["repository"]["age_minutes"] > limit:
-            out["problems"].append(f"Library: no daily nexus-data repository within {limit / 60:.0f} h")
 
     out["weekly"] = {}
-    wlimit = float(stale.get("library_weekly", 11520))
     for label in ("host", "transcripts"):
         own = [s for s in weekly if s["label"] == label]
         out["weekly"][label] = {
             "count": len(own),
             "newest": own[-1]["name"] if own else None,
-            "age_minutes": _set_age(own[-1]) if own else None,
+            "finished_at": own[-1]["receipt"].get("finished_at") if own else None,
+            "last_good_at": own[-1]["receipt"].get("finished_at") if own else None,
         }
-        if not own or out["weekly"][label]["age_minutes"] is None or out["weekly"][label]["age_minutes"] > wlimit:
-            out["problems"].append(f"Library: no weekly {label} set within {wlimit / 1440:.0f} days")
 
     out["exports"] = {
         "folders": len(exports),
@@ -662,13 +710,18 @@ def _library_status(cat: Catalog, vault_root: Path, now: datetime) -> dict[str, 
             len(((e["receipt"] or {}).get("items") or {}).get("H", {}).get("exports") or {}) for e in exports
         ),
     }
-    total = 0
-    for snap in daily + weekly + exports + memory + repository:
-        with contextlib.suppress(OSError):
-            total += sum(e.stat(follow_symlinks=False).st_size for e in os.scandir(snap["path"]))
-    out["bytes"] = total
 
-    last = read_json(Path(vault_root) / "receipts" / "library-last-run.json")
+    total = 0
+    bytes_error: str | None = None
+    for snap in daily + weekly + exports + memory + repository:
+        try:
+            total += sum(e.stat(follow_symlinks=False).st_size for e in os.scandir(snap["path"]))
+        except OSError as err:
+            bytes_error = f"not known ({err})"
+            out["problems"].append(f"Library bytes unreadable ({snap['name']}): {bytes_error}")
+    out["bytes"] = bytes_error if bytes_error is not None else total
+
+    last = _read_optional_json(Path(vault_root) / "receipts" / "library-last-run.json", out["problems"], "Library last run")
     out["last_run"] = (
         {
             k: last.get(k)
@@ -677,19 +730,19 @@ def _library_status(cat: Catalog, vault_root: Path, now: datetime) -> dict[str, 
         if isinstance(last, dict)
         else None
     )
-    if isinstance(last, dict) and last.get("outcome") == "failed":
-        detail = "; ".join(last.get("failures") or [last.get("error") or ""])
+    if isinstance(last, dict) and last.get("outcome") in ("failed", "alarm"):
+        detail = "; ".join(str(x) for x in (last.get("failures") or [last.get("error") or ""]))
         out["problems"].append(f"Library: the last run failed: {detail}"[:400])
     return out
 
 
-def _verify_status(cat: Catalog, vault_root: Path, snaps: list[dict[str, Any]], now: datetime) -> dict[str, Any]:
+def _verify_status(vault_root: Path) -> dict[str, Any]:
     receipts = Path(vault_root) / "receipts"
-    last = read_json(receipts / "verify-last-run.json")
-    good = read_json(receipts / "verify-last-success.json")
-    bad = read_json(receipts / "verify-last-failure.json")
-    one_bad = read_json(receipts / "verify-one-last-failure.json")
-    limit = float((cat.stale_minutes or {}).get("verify", 11520))
+    problems: list[str] = []
+    last = _read_optional_json(receipts / "verify-last-run.json", problems, "verify last run")
+    good = _read_optional_json(receipts / "verify-last-success.json", problems, "verify last success")
+    bad = _read_optional_json(receipts / "verify-last-failure.json", problems, "verify last failure")
+    one_bad = _read_optional_json(receipts / "verify-one-last-failure.json", problems, "verify-one last failure")
 
     def _pick(row: Any) -> dict[str, Any] | None:
         if not isinstance(row, dict):
@@ -711,42 +764,21 @@ def _verify_status(cat: Catalog, vault_root: Path, snaps: list[dict[str, Any]], 
             return ("", "")
         return (str(row.get("started_at") or ""), str(row.get("finished_at") or ""))
 
-    problems: list[str] = []
     last_failed_out: dict[str, Any] | None = None
     if isinstance(bad, dict) and _when(bad) > _when(good):
         last_failed_out = _pick(bad)
-        detail = "; ".join((bad.get("failures") or [bad.get("error") or ""])[:3])
+        detail = "; ".join(str(x) for x in (bad.get("failures") or [bad.get("error") or ""])[:3])
         problems.append(f"verify {bad.get('verify')} failed: {detail}"[:400])
     if isinstance(one_bad, dict) and _when(one_bad) > _when(good):
         if last_failed_out is None:
             last_failed_out = _pick(one_bad)
-        detail = "; ".join((one_bad.get("failures") or [one_bad.get("error") or ""])[:2])
+        detail = "; ".join(str(x) for x in (one_bad.get("failures") or [one_bad.get("error") or ""])[:2])
         problems.append(f"a verify of {one_bad.get('scope')} failed: {detail}"[:400])
-
-    good_at = (good or {}).get("finished_at") if isinstance(good, dict) else None
-    age = _age_minutes(good_at, now) if good_at else None
-    stale = False
-    if good is None:
-        oldest = (now.astimezone(timezone.utc) - snaps[0]["at"]).total_seconds() / 60.0 if snaps else None
-        if oldest is not None and oldest > limit:
-            stale = True
-            problems.append(
-                f"no verify has ever passed, and the backup is {oldest / 1440:.0f} days old "
-                f"(limit {limit / 1440:.0f} days): oc.sh backup verify"
-            )
-    elif age is not None and age > limit:
-        stale = True
-        problems.append(
-            f"no verify has passed for {age / 1440:.1f} days (limit {limit / 1440:.0f} days): oc.sh backup verify"
-        )
 
     return {
         "last_ok": _pick(good),
         "last_failed": last_failed_out,
         "last_run": _pick(last),
-        "age_minutes": age,
-        "stale_limit_minutes": limit,
-        "stale": stale,
         "problems": problems,
     }
 
@@ -785,7 +817,7 @@ def _domain_for_snapshot(snap: dict[str, Any], cat: Catalog) -> str:
 
 
 def _strict_critical_alarm_exists(alarms: dict[str, dict[str, Any]], cat: Catalog) -> bool:
-    for dom, entry in alarms.items():
+    for _dom, entry in alarms.items():
         if not isinstance(entry, dict):
             continue
         if entry.get("kind") == "missing_required":
@@ -799,6 +831,181 @@ def _strict_critical_alarm_exists(alarms: dict[str, dict[str, Any]], cat: Catalo
     return False
 
 
+# ---------------------------------------------------------------- N-10 backup-due rings (Room + --first)
+
+
+def _read_due_rings(
+    cat: Catalog,
+    problems: list[str],
+    *,
+    room: Any = None,
+    include_due: bool = False,
+    room_error: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Read each key in cat.backup_due_s via Room.backup_deadline(key), matching backup_status.py."""
+    keys = sorted(cat.backup_due_s)
+    if not keys or (room is None and not include_due and room_error is None):
+        return {}
+    owned_room: Any = None
+    active_room = room
+    eff_error = room_error
+    if active_room is None and eff_error is None and include_due:
+        try:
+            from engine.room import Room
+
+            owned_room = Room.open()
+            active_room = owned_room
+        except Exception as err:  # noqa: BLE001 — fail closed as red due reading
+            eff_error = f"{type(err).__name__}: {err}"
+
+    due_out: dict[str, dict[str, Any]] = {}
+    try:
+        if eff_error is not None:
+            problems.append(f"backup due rings unreadable: not known ({eff_error})")
+            for key in keys:
+                due_out[key] = {
+                    "key": key,
+                    "state": "not_known",
+                    "error": f"not known ({eff_error})",
+                    "passed_at": None,
+                }
+            return due_out
+
+        for key in keys:
+            try:
+                ans = active_room.backup_deadline(key)
+            except Exception as err:  # noqa: BLE001 — fail closed as red due reading
+                err_txt = f"not known ({type(err).__name__}: {err})"
+                due_out[key] = {"key": key, "state": "not_known", "error": err_txt, "passed_at": None}
+                problems.append(f"backup due ring {key}: {err_txt}")
+                continue
+
+            if isinstance(ans, dict) and ans.get("ok") is True:
+                data = ans.get("data") if isinstance(ans.get("data"), dict) else {}
+                msg = data.get("message") if isinstance(data.get("message"), dict) else {}
+                m_state = msg.get("state")
+                raw_passed = msg.get("passed_at")
+                passed_at_iso: str | None = None
+                if m_state == "passed" and raw_passed is not None:
+                    passed_at_iso = iso(datetime.fromtimestamp(float(raw_passed), timezone.utc))
+                due_out[key] = {
+                    "key": key,
+                    "n": data.get("n"),
+                    "message_id": data.get("message_id"),
+                    "state": m_state,
+                    "wake": msg.get("wake"),
+                    "passed_at": passed_at_iso,
+                    "sender": msg.get("sender"),
+                    "body": msg.get("body"),
+                }
+                if m_state == "passed":
+                    body_text = msg.get("body") or ""
+                    suffix = f": {body_text}" if body_text else ""
+                    problems.append(
+                        f"no renewal of the {key} backup deadline recorded; ring passed at {passed_at_iso}{suffix}"
+                    )
+            else:
+                code = ans.get("code") if isinstance(ans, dict) else None
+                if code is None and isinstance(ans, dict) and isinstance(ans.get("error"), dict):
+                    code = ans["error"].get("code")
+                if code == "not_found":
+                    due_out[key] = {"key": key, "state": "not_recorded", "passed_at": None}
+                else:
+                    msg_txt = (
+                        ans.get("message")
+                        if isinstance(ans, dict) and ans.get("message")
+                        else str(ans)
+                    )
+                    err_txt = f"not known ({code or 'error'}: {msg_txt})"
+                    due_out[key] = {"key": key, "state": "not_known", "error": err_txt, "passed_at": None}
+                    problems.append(f"backup due ring {key}: {err_txt}")
+    finally:
+        if owned_room is not None:
+            owned_room.store.close()
+    return due_out
+
+
+# @beacon[
+#   id=backup@due_first,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Primary-only (role:primary) N-10 initial backup-deadline issuer behind `oc.sh backup due --first`: validates cat.backup_due_s strictly against catalog.configured_due_keys(cat) before opening Store(create=False) and invokes engine.operations.store.issue_first_backup_deadline for each configured key, skipping only already_exists and raising loudly on any mismatch or authority refusal.,
+# ]
+def due_first(
+    cat: Catalog,
+    *,
+    store: Any = None,
+    caller: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Validate cat.backup_due_s and issue missing first N-10 backup-due rings (role:primary only)."""
+    due_map = _catalog.validate_backup_due_s(cat)
+    ordered_keys = _catalog.configured_due_keys(cat)
+
+    from engine.operations.store import issue_first_backup_deadline
+    from engine.state import StateRefused
+    from engine.store import Store, default_path
+
+    owned_store: Any = None
+    active_store = store
+    if active_store is None:
+        owned_store = Store.open(default_path(), create=False)
+        active_store = owned_store
+
+    issued: list[dict[str, Any]] = []
+    already_present: list[str] = []
+    try:
+        for key in ordered_keys:
+            try:
+                res = issue_first_backup_deadline(
+                    active_store,
+                    key=key,
+                    due_s=due_map[key],
+                    caller=caller,
+                    env=env,
+                    now=now,
+                )
+            except StateRefused as err:
+                if err.code == "already_exists":
+                    already_present.append(key)
+                    continue
+                raise
+            msg = res["message"]
+            issued.append(
+                {
+                    "key": res["key"],
+                    "n": res["n"],
+                    "message_id": res["message_id"],
+                    "wake": msg.get("wake"),
+                    "sender": msg.get("sender"),
+                    "body": msg.get("body"),
+                }
+            )
+    finally:
+        if owned_store is not None:
+            owned_store.close()
+    return {"issued": issued, "already_present": already_present}
+
+
+def evaluate_status_with_due(cat: Catalog, ports: Any) -> HealthVerdict:
+    """CLI `oc.sh backup status` entry: wires Room (from ports.store or Room.open()) into evaluate_health."""
+    room = None
+    if getattr(ports, "store", None) is not None:
+        from engine.room import Room
+
+        room = Room.over(ports.store)
+    return evaluate_health(
+        cat,
+        cat.local_root,
+        ports.systemd,
+        ports.clock.utc_now(),
+        decisions_dir=cat.decisions_dir,
+        room=room,
+        include_due=(room is None and bool(cat.backup_due_s)),
+    )
+
+
 # ---------------------------------------------------------------- evaluate_health & publish_health
 
 
@@ -806,7 +1013,7 @@ def _strict_critical_alarm_exists(alarms: dict[str, dict[str, Any]], cat: Catalo
 #   id=backup@evaluate_health,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=100% read-only evaluation of 3-state ok|degraded|red health across all 6 tiers: the newest good copy per group and each tier's last_good_at count only clean receipts (status ok, no missing_required), preserving unrelated tiers' last_good_at and re-evaluating every tier's staleness against now so hourly/daily runs never mask a stale 15m tier.,
+#   comment=Clock-free read-only 3-state ok|degraded|red health evaluation from recorded facts only: serializes systemd ExecMainExitTimestamp as units[u].exited_at (U9K-2) and 'not known'+red on unknown/empty unit Result without reconciling runs.jsonl, reads Room.backup_deadline(key) into due with ISO-8601 passed_at matching backup_status.py, computes display-only last_good_at fresh from vault records only, and fails closed red on any unreadable figure, corrupt decision, runs.jsonl error, _tool_commit error, or systemd_port error.,
 # ]
 def evaluate_health(
     cat: Catalog,
@@ -819,27 +1026,49 @@ def evaluate_health(
     extra_notices: Sequence[dict[str, Any]] | None = None,
     unaccounted: Sequence[dict[str, Any]] | None = None,
     last_thinned_by_domain: dict[str, str] | None = None,
+    room: Any = None,
+    include_due: bool = False,
+    room_error: str | None = None,
 ) -> HealthVerdict:
-    """Evaluate 3-state backup health strictly read-only (never writes health.json or takes run.lock)."""
+    """Evaluate 3-state backup health strictly read-only from recorded facts (zero clock staleness)."""
     now_utc = now.astimezone(timezone.utc)
     now_iso = iso(now_utc)
     dec_dir = resolve_decisions_dir(decisions_dir if decisions_dir is not None else cat.decisions_dir)
-    active = load_active(dec_dir)
-    recent_receipts = [r.to_dict() for r in list_delete_receipts(dec_dir, limit=20)]
+
+    problems: list[str] = []
+    warnings: list[str] = []
+
+    try:
+        active = load_active(dec_dir)
+    except (OSError, GuardError) as err:
+        active = ActiveDecisions()
+        problems.append(f"active decisions unreadable: not known ({err})")
+    if active.corrupt_files:
+        problems.append(f"corrupt active decision file(s): {', '.join(active.corrupt_files)}")
+
+    try:
+        recent_receipts = [r.to_dict() for r in list_delete_receipts(dec_dir, limit=20)]
+    except (OSError, GuardError, KeyError, TypeError, ValueError) as err:
+        recent_receipts = []
+        problems.append(f"delete receipts unreadable: not known ({err})")
+
+    commit_val = _tool_commit()
+    if commit_val.startswith("not known"):
+        problems.append(f"tool_commit: {commit_val}")
+
+    due_out = _read_due_rings(cat, problems, room=room, include_due=include_due, room_error=room_error)
 
     # Verify marked vault root first (§5.3 rule 1).
     try:
         root = check_root(vault_root, LOCAL_ID, cat)
     except GuardError as error:
+        problems.insert(0, str(error))
         empty_tiers = {
             t: {
                 "last_good_at": None,
                 "last_good_snapshot": None,
                 "last_outcome": None,
-                "age_minutes": None,
-                "stale_minutes": float((cat.stale_minutes or {}).get(t, 45)),
-                "stale": True,
-                "in_progress": None,
+                "newest_run": None,
                 "unit": None,
             }
             for t in ALL_HEALTH_TIERS
@@ -850,8 +1079,8 @@ def evaluate_health(
             checked_at=now_iso,
             published_at=now_iso,
             published_by_tier=published_by_tier,
-            tool_commit=_tool_commit(),
-            problems=[str(error)],
+            tool_commit=commit_val,
+            problems=problems,
             notices=[],
             unaccounted=[],
             unaccounted_count=0,
@@ -860,29 +1089,28 @@ def evaluate_health(
             tiers=empty_tiers,
             domains={},
             alarms={},
-            verify={"last_ok": None, "last_failed": None},
+            verify={"last_ok": None, "last_failed": None, "last_run": None},
             disk_free_bytes=None,
             last_success=None,
-            last_success_age_minutes=None,
             alarm=False,
             root=str(vault_root),
+            due=due_out,
         )
 
     receipts_dir = root / "receipts"
-    prev_health = read_json(receipts_dir / "health.json")
-    if not isinstance(prev_health, dict) or prev_health.get("schema_version") != 2:
-        prev_health = {}
-    prev_tiers = prev_health.get("tiers") if isinstance(prev_health.get("tiers"), dict) else {}
+    prev_health_raw = _read_optional_json(receipts_dir / "health.json", problems, "previous health")
+    prev_health = prev_health_raw if (isinstance(prev_health_raw, dict) and prev_health_raw.get("schema_version") == 2) else {}
     prev_domains = prev_health.get("domains") if isinstance(prev_health.get("domains"), dict) else {}
 
-    last_run = read_json(receipts_dir / "last-run.json")
-    last_failure = read_json(receipts_dir / "last-failure.json")
-    current_run = read_json(receipts_dir / "current-run.json")
-    alarms = load_alarms(root, cat)
-    snaps = list_snapshots(root)
+    last_run = _read_optional_json(receipts_dir / "last-run.json", problems, "last run")
+    last_failure = _read_optional_json(receipts_dir / "last-failure.json", problems, "last failure")
+    try:
+        alarms = load_alarms(root, cat)
+    except (OSError, ValueError, GuardError) as err:
+        alarms = {}
+        problems.append(f"alarms unreadable: not known ({err})")
 
-    problems: list[str] = []
-    warnings: list[str] = []
+    snaps = _list_snapshots_checked(root, problems)
 
     # Active notices (explicit from run_tier, else carried from previous health.json), with active ignore applied.
     raw_notices = list(extra_notices) if extra_notices is not None else list(prev_health.get("notices") or [])
@@ -904,92 +1132,107 @@ def evaluate_health(
             u_copy["pending_decision_id"] = active.pending_delete_id(cp)
             unaccounted_list.append(u_copy)
 
-    # Gather historical good runs across runs.jsonl(.1) and the preserved verify last-success file.
+    # Gather historical runs across runs.jsonl(.1) and verify-last-success.json; count unparsable lines as red!
     good_runs: list[dict[str, Any]] = []
+    newest_run_by_tier: dict[str, dict[str, Any]] = {}
     for log_name in ("runs.jsonl.1", "runs.jsonl"):
         log_path = receipts_dir / log_name
         try:
-            with log_path.open(encoding="utf-8") as stream:
-                for line in stream:
-                    with contextlib.suppress(ValueError):
-                        row = json.loads(line)
-                        if isinstance(row, dict) and row.get("outcome") in ("ok", "degraded"):
-                            good_runs.append(row)
-        except OSError:
-            pass
-    verify_success = read_json(receipts_dir / "verify-last-success.json")
+            stream = log_path.open(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except OSError as err:
+            problems.append(f"{log_name} unreadable: not known ({err})")
+            continue
+        bad_lines = 0
+        try:
+            for raw_line in stream:
+                if not raw_line.strip():
+                    continue
+                try:
+                    row = json.loads(raw_line)
+                except ValueError:
+                    bad_lines += 1
+                    continue
+                if not isinstance(row, dict):
+                    bad_lines += 1
+                    continue
+                rt = row.get("tier") or row.get("job")
+                if isinstance(rt, str) and rt:
+                    newest_run_by_tier[rt] = {
+                        "outcome": row.get("outcome"),
+                        "started_at": row.get("started_at"),
+                        "finished_at": row.get("finished_at"),
+                        "snapshot": row.get("snapshot") or row.get("set") or row.get("verify"),
+                        "error": row.get("error"),
+                    }
+                if row.get("outcome") in ("ok", "degraded"):
+                    good_runs.append(row)
+        except OSError as err:
+            problems.append(f"{log_name} read error: not known ({err})")
+        finally:
+            stream.close()
+        if bad_lines > 0:
+            problems.append(f"{log_name}: {bad_lines} unparsable line(s) (not known)")
+
+    verify_success = _read_optional_json(receipts_dir / "verify-last-success.json", problems, "verify last success")
     if isinstance(verify_success, dict):
         good_runs.append(dict(verify_success, tier="verify"))
 
-    # Query systemd unit states via injected SystemdPort.
-    unit_states = systemd_port.unit_states(list(TIER_TO_UNIT.values())) if systemd_port is not None else {}
-    if isinstance(systemd_port, DefaultSystemdPort) and systemd_port.last_error:
-        warnings.append(f"backup unit results could not be read: {systemd_port.last_error}")
+    # Query systemd unit states via injected SystemdPort (unit list discovered dynamically).
+    _tier_to_unit, unit_to_tier, discovered_services = _discovered_unit_maps()
+    unit_states: dict[str, UnitState] = {}
+    if systemd_port is not None:
+        try:
+            unit_states = systemd_port.unit_states(list(discovered_services))
+        except (OSError, RuntimeError, subprocess.SubprocessError) as err:
+            problems.append(f"backup unit results could not be read: not known ({err})")
+        port_err = getattr(systemd_port, "last_error", None)
+        if port_err:
+            problems.append(f"backup unit results could not be read: not known ({port_err})")
 
     units_out: dict[str, dict[str, Any]] = {}
     unit_by_tier: dict[str, dict[str, Any]] = {}
     for uname, us in sorted(unit_states.items()):
         if not uname.startswith("wsl-backup-") or us.load_state != "loaded":
             continue
-        tier_key = UNIT_TO_TIER.get(uname)
+        tier_key = unit_to_tier.get(uname)
         if tier_key is None:
             stem = uname.removeprefix("wsl-backup-").removesuffix(".service")
             tier_key = "verify" if stem == "weekly" else stem
-        started_dt = _parse_iso(us.started_at)
-        exited_dt = _parse_iso(us.exited_at)
-        recovered: list[datetime] = []
-        if us.result not in ("success", "unknown", "") and started_dt is not None:
-            for row in good_runs:
-                row_tier = row.get("tier") or row.get("job")
-                if row_tier != tier_key or row.get("outcome") not in ("ok", "degraded"):
-                    continue
-                begin = _parse_iso(row.get("started_at"))
-                finish = _parse_iso(row.get("finished_at"))
-                if begin is not None and finish is not None and begin > started_dt and finish > (exited_dt or started_dt):
-                    recovered.append(finish)
-        recovered_at = iso(max(recovered)) if recovered else None
+        raw_result = us.result
+        eff_result = "not known" if (raw_result is None or raw_result in ("", "unknown")) else raw_result
         unit_record = {
             "name": uname,
-            "result": us.result,
+            "load_state": us.load_state,
+            "result": eff_result,
+            "active_state": us.active_state,
             "start": us.started_at,
             "started_at": us.started_at,
+            "exited_at": us.exited_at,
             "duration_s": us.duration_s,
             "duration_seconds": us.duration_s,
             "memory_peak_bytes": us.memory_peak_bytes,
-            "recovered_at": recovered_at,
         }
         units_out[uname] = unit_record
         if tier_key in ALL_HEALTH_TIERS:
             unit_by_tier[tier_key] = {
                 "name": uname,
-                "result": us.result,
+                "result": eff_result,
+                "active_state": us.active_state,
                 "start": us.started_at,
+                "started_at": us.started_at,
+                "exited_at": us.exited_at,
                 "duration_s": us.duration_s,
                 "memory_peak_bytes": us.memory_peak_bytes,
             }
-        if us.result not in ("success", "unknown", "") and not recovered_at:
-            problems.append(f"{uname}: last result {us.result}, started {us.started_at or 'unknown'}")
-
-    # Active in-progress run check (current-run.json).
-    in_progress_info: dict[str, Any] | None = None
-    in_progress_explains_15m = False
-    if isinstance(current_run, dict) and current_run.get("state") == "running" and current_run.get("tier") in LONG_TIERS:
-        held = _age_minutes(current_run.get("started_at"), now_utc)
-        limit = _busy_limit(cat, current_run.get("tier"))
-        in_progress_info = {
-            "tier": current_run["tier"],
-            "started_at": current_run.get("started_at"),
-            "minutes": held,
-        }
-        if held is not None and held <= limit:
-            in_progress_explains_15m = True
-        else:
+        if eff_result != "success":
             problems.append(
-                f"a {current_run['tier']} run started {current_run.get('started_at')} has not finished "
-                f"({held or 0:.0f} min, limit {limit:.0f})"
+                f"{uname}: last result {eff_result}, exited {us.exited_at or 'not recorded'}, "
+                f"started {us.started_at or 'not recorded'}"
             )
 
-    # Scan newest good copy per group across snapshots.
+    # Scan newest good copy per group across snapshots (display-only recorded timestamps; zero age).
     groups_summary: dict[str, dict[str, Any]] = {}
     git_failures: set[str] = set()
     for snap in reversed(snaps):
@@ -997,10 +1240,11 @@ def evaluate_health(
         for gname, gdata in (receipt.get("groups") or {}).items():
             if gname in groups_summary or not is_clean_group_receipt(gdata):
                 continue
+            finished = receipt.get("finished_at")
             groups_summary[gname] = {
                 "snapshot": snap["name"],
-                "finished_at": receipt.get("finished_at"),
-                "age_minutes": _age_minutes(receipt.get("finished_at"), now_utc),
+                "finished_at": finished,
+                "last_good_at": finished,
                 "mode": gdata.get("mode"),
                 "held_in": gdata.get("held_in") or gdata.get("copy_in"),
                 "packed_bytes": sum(p.get("bytes", 0) for p in gdata.get("packed") or []),
@@ -1038,17 +1282,16 @@ def evaluate_health(
             if other:
                 problems.append(f"the last run failed: {'; '.join(str(x) for x in other)}")
 
-    # Compute Library and verify status.
+    # Compute Library and verify status (clock-free).
     lib_stat: dict[str, Any] | None = None
     if cat.library_root is not None:
-        lib_stat = _library_status(cat, root, now_utc)
+        lib_stat = _library_status(cat, root)
         problems.extend(lib_stat["problems"])
 
-    verify_stat = _verify_status(cat, root, snaps, now_utc)
+    verify_stat = _verify_status(root)
     problems.extend(verify_stat["problems"])
 
-    # Build per-tier freshness across all 6 tiers (preserving unrelated tiers' last_good_at, re-evaluating stale!).
-    stale_cfg = cat.stale_minutes or {}
+    # Per-tier display-only last_good_at read strictly from vault records (NEVER carried from prior health.json!).
     tiers_out: dict[str, dict[str, Any]] = {}
 
     def _newest_tier_good(tier_name: str) -> tuple[str | None, str | None, str | None]:
@@ -1068,12 +1311,6 @@ def evaluate_health(
                 best_snap = snap_name
                 best_outcome = outcome
 
-        # 1. Previous health.json entry (preserves unrelated tiers' last_good_at!).
-        prev_t = prev_tiers.get(tier_name)
-        if isinstance(prev_t, dict) and prev_t.get("last_good_at"):
-            _consider(prev_t.get("last_good_at"), prev_t.get("last_good_snapshot"), prev_t.get("last_outcome"))
-
-        # 2. Snapshots on disk.
         if tier_name == "15m":
             tier_groups = {a.group for a in cat.groups.values() if "15m" in a.tiers}
             for s in snaps:
@@ -1114,7 +1351,6 @@ def evaluate_health(
             if isinstance(v_ok, dict):
                 _consider(v_ok.get("finished_at"), v_ok.get("verify"), v_ok.get("outcome") or "ok")
 
-        # 3. Historical good runs from runs.jsonl for exact outcome (ok vs degraded).
         for row in good_runs:
             rt = row.get("tier") or row.get("job")
             if rt == tier_name or (tier_name == "15m" and rt == "daily"):
@@ -1123,82 +1359,46 @@ def evaluate_health(
         return best_at, best_snap, best_outcome
 
     for tier_name in ALL_HEALTH_TIERS:
-        limit = float(stale_cfg.get(tier_name, 45.0))
         last_good_at, last_good_snap, last_outcome = _newest_tier_good(tier_name)
-        age = _age_minutes(last_good_at, now_utc)
-
         if tier_name in ("15m", "1h", "6h", "daily"):
             tier_configured = any(tier_name in a.tiers for a in cat.groups.values())
         elif tier_name == "library":
             tier_configured = cat.library_root is not None
-        else:  # verify
-            tier_configured = True
-
-        tier_in_progress = in_progress_info if (in_progress_info and in_progress_info.get("tier") == tier_name) else None
-        if tier_name == "verify":
-            is_stale = bool(verify_stat.get("stale", False))
-        elif not tier_configured:
-            is_stale = False
-            if last_outcome is None:
-                last_outcome = "not_configured"
         else:
-            is_stale = (age is None) or (age > limit)
-            if tier_name == "15m" and is_stale and in_progress_explains_15m:
-                is_stale = False
-
-        if is_stale and tier_name != "verify" and tier_name != "library":
-            age_desc = "ever" if age is None else f"{age:.0f} min"
-            problems.append(f"tier {tier_name}: no good run for {age_desc} (limit {limit:.0f} min)")
-
+            tier_configured = True
+        if not tier_configured and last_outcome is None:
+            last_outcome = "not_configured"
         tiers_out[tier_name] = {
             "last_good_at": last_good_at,
             "last_good_snapshot": last_good_snap,
             "last_outcome": last_outcome,
-            "age_minutes": age,
-            "stale_minutes": limit,
-            "stale": is_stale,
-            "in_progress": tier_in_progress or (in_progress_info if tier_name == "15m" and in_progress_explains_15m else None),
+            "newest_run": newest_run_by_tier.get(tier_name),
             "unit": unit_by_tier.get(tier_name),
         }
 
-    # Per-group freshness checks.
+    # Standard group with no copy yet stays a displayed warning (never red by age).
     for gname, asset in cat.groups.items():
-        limit = min(float(stale_cfg.get(t, 45.0)) for t in asset.tiers)
-        if gname in groups_summary:
-            groups_summary[gname]["stale_limit_minutes"] = limit
-        if gname not in groups_summary:
-            if asset.criticality == "critical":
-                problems.append(f"group {gname} has no good copy")
-            else:
-                warnings.append(f"standard group {gname} has no copy yet")
-        else:
-            gage = groups_summary[gname].get("age_minutes")
-            if gage is not None and gage > limit and not (in_progress_explains_15m and "15m" in asset.tiers):
-                if asset.criticality == "critical":
-                    label = "published Git run" if gname == "K" else "good copy"
-                    problems.append(f"group {gname}: the newest {label} is {gage:.0f} min old (limit {limit:.0f} min)")
+        if gname not in groups_summary and asset.criticality != "critical":
+            warnings.append(f"standard group {gname} has no copy yet")
 
-    # K second disk check if configured.
+    # K second disk display fact if configured (never red by age; errors still red).
     git_second_out: dict[str, Any] | None = None
     k_asset = cat.groups.get("K")
     second_raw = k_asset.raw.get("second_root") if k_asset is not None else None
     if second_raw:
-        git_second_out = {"root": second_raw, "snapshot": None}
+        git_second_out = {"root": second_raw, "snapshot": None, "finished_at": None, "last_good_at": None}
         try:
             sec_root = git_second_root(cat)
             assert sec_root is not None
+            sec_snaps = _list_snapshots_checked(sec_root, problems)
             copies = [
                 s
-                for s in list_snapshots(sec_root)
+                for s in sec_snaps
                 if is_clean_group_receipt(((s["receipt"] or {}).get("groups") or {}).get("K"))
             ]
             if copies:
-                git_second_out.update(
-                    snapshot=copies[-1]["name"],
-                    age_minutes=_age_minutes(copies[-1]["receipt"].get("finished_at"), now_utc),
-                )
-            if not copies or git_second_out.get("age_minutes") is None or git_second_out["age_minutes"] > float(stale_cfg.get("daily", 1560)):
-                problems.append("K second disk has no fresh copy")
+                fin = copies[-1]["receipt"].get("finished_at")
+                git_second_out.update(snapshot=copies[-1]["name"], finished_at=fin, last_good_at=fin)
         except (OSError, GuardError) as error:
             problems.append(f"K second disk: {error}")
 
@@ -1210,17 +1410,21 @@ def evaluate_health(
         else:
             warnings.append(f"alarm latched on non-critical domain {dom}: {detail}")
 
-    # Domain inventory & snapshot stats.
+    # Domain inventory & snapshot stats (fail closed on unreadable bytes / statvfs).
     counts_by_tier: dict[str, int] = {}
     domain_counts: dict[str, int] = {}
     total_snap_bytes = 0
+    snap_bytes_error: str | None = None
     for snap in snaps:
         kind_key = snap["tier"] + (f"-{snap['label']}" if snap.get("label") else "")
         counts_by_tier[kind_key] = counts_by_tier.get(kind_key, 0) + 1
         dom = _domain_for_snapshot(snap, cat)
         domain_counts[dom] = domain_counts.get(dom, 0) + 1
-        with contextlib.suppress(OSError):
+        try:
             total_snap_bytes += sum(e.stat(follow_symlinks=False).st_size for e in os.scandir(snap["path"]))
+        except OSError as err:
+            snap_bytes_error = f"not known ({err})"
+            problems.append(f"snapshot bytes unreadable ({snap['name']}): {snap_bytes_error}")
 
     domains_out: dict[str, dict[str, Any]] = {}
     for dom_id in cat.retention_domains:
@@ -1234,10 +1438,13 @@ def evaluate_health(
             "last_thinned_at": thinned_at,
         }
 
-    disk_free: int | None = None
-    with contextlib.suppress(OSError):
+    disk_free: int | str | None
+    try:
         usage = os.statvfs(root)
         disk_free = usage.f_bavail * usage.f_frsize
+    except OSError as err:
+        disk_free = f"not known ({err})"
+        problems.append(f"disk free space unreadable: {disk_free}")
 
     # Deduplicate problems preserving order.
     dedup_problems: list[str] = []
@@ -1247,7 +1454,7 @@ def evaluate_health(
             seen_p.add(p)
             dedup_problems.append(p)
 
-    # Top-level backward-compatible last_success (reflects the newest good 15m/daily run if present).
+    # Top-level display-only last_success (newest good 15m/daily or newest configured tier from vault records).
     last_good_summary: dict[str, Any] | None = None
     t15 = tiers_out.get("15m") or {}
     if t15.get("last_good_at"):
@@ -1257,7 +1464,6 @@ def evaluate_health(
             "finished_at": t15.get("last_good_at"),
         }
     else:
-        # Fall back to newest configured tier with a good run (e.g., daily-only test catalogs).
         best_dt: datetime | None = None
         for tname in ("daily", "6h", "1h", "library", "verify"):
             ti = tiers_out.get(tname) or {}
@@ -1270,11 +1476,6 @@ def evaluate_health(
                     "finished_at": ti.get("last_good_at"),
                 }
 
-    last_success_age = (
-        _age_minutes(last_good_summary.get("finished_at"), now_utc) if isinstance(last_good_summary, dict) else None
-    )
-
-    # Exact §5.3 3-state determination.
     has_degraded_notice = any(str(n.get("code") or "") in DEGRADED_NOTICE_CODES for n in notices)
     if dedup_problems:
         state = "red"
@@ -1292,7 +1493,7 @@ def evaluate_health(
         checked_at=now_iso,
         published_at=published_at,
         published_by_tier=pub_tier,
-        tool_commit=_tool_commit(),
+        tool_commit=commit_val,
         problems=dedup_problems,
         notices=notices,
         unaccounted=unaccounted_list,
@@ -1306,27 +1507,25 @@ def evaluate_health(
             "last_ok": verify_stat.get("last_ok"),
             "last_failed": verify_stat.get("last_failed"),
             "last_run": verify_stat.get("last_run"),
-            "age_minutes": verify_stat.get("age_minutes"),
         },
         disk_free_bytes=disk_free,
         last_success=last_good_summary,
-        last_success_age_minutes=last_success_age,
         alarm=bool(alarms),
         root=str(root),
         groups=groups_summary,
         snapshots={
             "count": len(snaps),
             "by_tier": counts_by_tier,
-            "bytes": total_snap_bytes,
+            "bytes": snap_bytes_error if snap_bytes_error is not None else total_snap_bytes,
             "oldest": snaps[0]["name"] if snaps else None,
             "newest": snaps[-1]["name"] if snaps else None,
         },
         library=lib_stat,
-        in_progress=in_progress_info,
         last_run=last_run if isinstance(last_run, dict) else None,
         last_failure=last_failure if isinstance(last_failure, dict) else None,
         warnings=warnings,
         units=units_out,
+        due=due_out,
         git_second_disk=git_second_out,
     )
 
@@ -1359,7 +1558,13 @@ def publish_health(
 def read_health_observer(vault_root: Path | str) -> dict[str, Any]:
     """Read receipts/health.json as an observer: missing, corrupt or unknown-schema ALWAYS evaluates red (C6, §5.3 #8)."""
     path = Path(vault_root) / "receipts" / "health.json"
-    data = read_json(path)
+    try:
+        data = read_json(path)
+    except (OSError, ValueError) as err:
+        data = None
+        reason = f"{path} is missing or unreadable ({err})"
+    else:
+        reason = f"{path} is missing or unreadable"
     schema = data.get("schema") if isinstance(data, dict) else None
     if (
         not isinstance(data, dict)
@@ -1371,7 +1576,7 @@ def read_health_observer(vault_root: Path | str) -> dict[str, Any]:
             "schema_version": 2,
             "state": "red",
             "checked_at": iso(utc_now()),
-            "problems": [f"{path} is missing or unreadable"],
+            "problems": [reason],
             "notices": [],
             "unaccounted": [],
             "unaccounted_count": 0,
@@ -1445,12 +1650,11 @@ def ack_alarms(
 
 
 def render_text(verdict: HealthVerdict | dict[str, Any]) -> str:
-    """Format human-readable status, immediately revealing every degraded notice from run #1 (D2)."""
+    """Format human-readable status from recorded timestamps and facts only (zero clock age wording)."""
     report = verdict.to_dict() if isinstance(verdict, HealthVerdict) else dict(verdict)
     lines = [f"WSL backup · {report.get('root')} · {str(report.get('state', 'red')).upper()}"]
     for problem in report.get("problems") or []:
         lines.append(f"  ! {problem}")
-    # Revelation invariant (D2): reveal EVERY non-informational degraded notice immediately from run #1.
     for notice in report.get("notices") or []:
         code = str(notice.get("code") or "")
         if code in DEGRADED_NOTICE_CODES:
@@ -1467,16 +1671,10 @@ def render_text(verdict: HealthVerdict | dict[str, Any]) -> str:
     active_dec = int(report.get("active_decisions_count") or 0)
     if active_dec > 0:
         lines.append(f"  decisions       {active_dec} active")
-    running = report.get("in_progress")
-    if running:
-        lines.append(
-            f"  in progress     a {running['tier']} run since {running['started_at']} "
-            f"({running.get('minutes') or 0:.0f} min)"
-        )
     success = report.get("last_success") or {}
     if success:
         lines.append(
-            f"  last good run   {success.get('snapshot')}, {report.get('last_success_age_minutes') or 0:.0f} min ago"
+            f"  last good run   {success.get('snapshot')} ({success.get('finished_at') or 'not recorded'})"
         )
     tiers = report.get("tiers") or {}
     if tiers:
@@ -1485,12 +1683,31 @@ def render_text(verdict: HealthVerdict | dict[str, Any]) -> str:
             ti = tiers.get(tname) or {}
             if ti.get("last_outcome") == "not_configured":
                 continue
-            age = ti.get("age_minutes")
-            flag = "STALE" if ti.get("stale") else (ti.get("last_outcome") or "none")
-            age_txt = f"{age:.0f}m" if isinstance(age, (int, float)) else "never"
-            bits.append(f"{tname}={flag}({age_txt})")
+            outcome = ti.get("last_outcome") or "none"
+            when = ti.get("last_good_at") or "never"
+            bits.append(f"{tname}={outcome}({when})")
         if bits:
             lines.append("  tiers           " + " · ".join(bits))
+    units = report.get("units") or {}
+    if units:
+        ubits = [
+            f"{name}={u.get('result')} (exited={u.get('exited_at') or 'none'})"
+            for name, u in sorted(units.items())
+            if isinstance(u, dict)
+        ]
+        if ubits:
+            lines.append("  units           " + " · ".join(ubits))
+    due = report.get("due") or {}
+    if due:
+        dbits = []
+        for key, ring in sorted(due.items()):
+            if not isinstance(ring, dict):
+                continue
+            rstate = ring.get("state") or "not_known"
+            detail = ring.get("passed_at") or ring.get("wake") or ""
+            dbits.append(f"{key}={rstate}" + (f"({detail})" if detail else ""))
+        if dbits:
+            lines.append("  due             " + " · ".join(dbits))
     for name, group in sorted((report.get("groups") or {}).items()):
         where = (
             f"unchanged since {group['held_in']}"
@@ -1503,40 +1720,43 @@ def render_text(verdict: HealthVerdict | dict[str, Any]) -> str:
             if group.get("missed_repositories"):
                 where += f" · {len(group['missed_repositories'])} missed"
         lines.append(
-            f"  {name} {(group.get('title') or '')[:42]:<42} {group.get('age_minutes') or 0:.0f} min ago · {where}"
+            f"  {name} {(group.get('title') or '')[:42]:<42} {group.get('finished_at') or 'not recorded'} · {where}"
         )
     snaps = report.get("snapshots") or {}
     if snaps:
         by_t = ", ".join(f"{k} {v}" for k, v in sorted((snaps.get("by_tier") or {}).items()))
-        lines.append(
-            f"  snapshots       {snaps.get('count', 0)} ({by_t}) · {snaps.get('bytes', 0) / 1e9:.1f} GB · "
-            f"{(report.get('disk_free_bytes') or 0) / 1e12:.1f} TB free"
-        )
+        sbytes = snaps.get("bytes")
+        bytes_txt = f"{sbytes / 1e9:.1f} GB" if isinstance(sbytes, (int, float)) else str(sbytes)
+        dfree = report.get("disk_free_bytes")
+        free_txt = f"{dfree / 1e12:.1f} TB free" if isinstance(dfree, (int, float)) else f"free {dfree}"
+        lines.append(f"  snapshots       {snaps.get('count', 0)} ({by_t}) · {bytes_txt} · {free_txt}")
     library = report.get("library") or {}
     if library.get("daily"):
         weekly = ", ".join(
-            f"{label} {(w.get('age_minutes') or 0) / 1440:.1f} d ago" if w.get("newest") else f"{label} none"
+            f"{label} {w.get('finished_at') or 'not recorded'}" if w.get("newest") else f"{label} none"
             for label, w in (library.get("weekly") or {}).items()
         )
+        lbytes = library.get("bytes")
+        lbytes_txt = f"{lbytes / 1e9:.1f} GB" if isinstance(lbytes, (int, float)) else str(lbytes)
         lines.append(
             f"  Library         {library['daily']['newest']} "
-            f"{(library['daily'].get('age_minutes') or 0) / 60:.1f} h ago ({library['daily']['count']} daily)"
+            f"({library['daily'].get('finished_at') or 'not recorded'}, {library['daily']['count']} daily)"
             f" · weekly: {weekly} · {library.get('exports', {}).get('files', 0)} exports · "
-            f"{(library.get('bytes') or 0) / 1e9:.1f} GB · credentials {library.get('credentials')}"
+            f"{lbytes_txt} · credentials {library.get('credentials')}"
         )
     verify = report.get("verify") or {}
     if verify:
         good = verify.get("last_ok") or {}
         if good:
             lines.append(
-                f"  verify          {good.get('verify') or good.get('snapshot')} ok, "
-                f"{(verify.get('age_minutes') or 0) / 1440:.1f} d ago"
+                f"  verify          {good.get('verify') or good.get('snapshot')} ok "
+                f"({good.get('finished_at') or 'not recorded'})"
             )
         else:
             lines.append("  verify          none has run yet")
     failure = report.get("last_failure") or {}
     if failure:
-        detail = "; ".join(failure.get("failures") or [failure.get("error") or ""])
+        detail = "; ".join(str(x) for x in (failure.get("failures") or [failure.get("error") or ""]))
         lines.append(f"  last failure    {failure.get('snapshot')} {failure.get('finished_at')}: {detail}")
     else:
         lines.append("  last failure    none")

@@ -9,7 +9,8 @@ Implements MasterSpec [ap:K22O85] §5.1, §5.7, §5.8, and §6.5 (C1-C4, C12-C15
   delete with pure boolean vault/shell mutual exclusion (`claim_for_vault` / `complete_vault_delete`,
   zero wall-clock timers, zero `run.lock`, receipt written LAST + mirrored to `receipts/deletes/`).
 - `init_vaults`, `restore_side` (`restore_group` / `restore_git_group`), and `restore_in_place`
-  (including Group `N` L1 restore marker gated on `restore.in_place_enabled`).
+  (U8-P9 opener-excluding `<target>.maintenance.lock`, Group N staged `messages.mark_restored(tx)` +
+  `<target>.restore.json` + `os.replace`, Group P keeping its configured `restore_marker`).
 """
 from __future__ import annotations
 
@@ -71,7 +72,6 @@ GIT_SECOND_ID = "oc-backup:git-second"
 
 TIERS = ("15m", "1h", "6h", "daily")
 LADDER_TIERS = ("15m", "daily")
-LONG_TIERS = ("1h", "6h", "daily", "library", "verify")
 STAMP = "%Y%m%dT%H%MZ"
 
 SNAPSHOT_RE = re.compile(r"(\d{8}T\d{4}Z)-(15m|1h|6h|daily|weekly|library|exports)(?:-([a-z]+))?")
@@ -213,6 +213,14 @@ def _fsync_dir(directory: Path) -> None:
         os.close(dir_fd)
 
 
+def _fsync_file(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def write_json_atomic(path: Path | str, data: Any, *, mode: int | None = None) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -220,29 +228,37 @@ def write_json_atomic(path: Path | str, data: Any, *, mode: int | None = None) -
     raw = (json.dumps(data, indent=1, sort_keys=False) + "\n").encode("utf-8")
     open_mode = mode if mode is not None else 0o644
     fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, open_mode)
+    closed = False
     try:
         os.write(fd, raw)
         if mode is not None:
             os.fchmod(fd, mode)
         os.fsync(fd)
-    except Exception:
-        with contextlib.suppress(OSError):
-            os.close(fd)
-        with contextlib.suppress(OSError):
+        os.close(fd)
+        closed = True
+    except Exception as err:
+        cleanup_errors: list[str] = []
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError as close_err:
+                cleanup_errors.append(f"close({part}): {close_err}")
+        try:
             os.unlink(part)
+        except FileNotFoundError:
+            pass
+        except OSError as unlink_err:
+            cleanup_errors.append(f"unlink({part}): {unlink_err}")
+        if cleanup_errors:
+            err.add_note(f"cleanup failed: {'; '.join(cleanup_errors)}")
         raise
-    os.close(fd)
     os.replace(part, target)
     if mode is not None:
-        with contextlib.suppress(OSError):
-            os.chmod(target, mode)
+        os.chmod(target, mode)
 
 
 def read_json(path: Path | str) -> Any:
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
 class _HashWriter:
@@ -383,13 +399,13 @@ def _verify_packed(snapshot_path: Path, packed: list[dict[str, Any]] | None) -> 
             )
 
 
-def _load_manifest(snapshot_path: Path | str, name: str) -> dict[str, Any] | None:
-    try:
-        with gzip.open(Path(snapshot_path) / f"{name}-manifest.json.gz", "rb") as handle:
-            data = json.loads(handle.read().decode("utf-8"))
-            return data if isinstance(data, dict) else None
-    except (OSError, ValueError, EOFError):
-        return None
+def _load_manifest(snapshot_path: Path | str, name: str) -> dict[str, Any]:
+    manifest_path = Path(snapshot_path) / f"{name}-manifest.json.gz"
+    with gzip.open(manifest_path, "rb") as handle:
+        data = json.loads(handle.read().decode("utf-8"))
+    if not isinstance(data, dict):
+        raise SnapshotError(f"{manifest_path}: expected JSON object manifest, got {type(data).__name__}")
+    return data
 
 
 # ---------------------------------------------------------------- marked roots & guarded_delete
@@ -742,9 +758,16 @@ def _recover_staged_hot_journal(
             "recovered_hot_journal": True,
         }
     except Exception as error:
+        cleanup_errors: list[str] = []
         for leftover in (staged, *(staged.with_name(staged.name + s) for s in SQLITE_SIDECARS)):
-            with contextlib.suppress(GuardError, OSError):
+            try:
                 guarded_delete(leftover, stage_zone, cat)
+            except FileNotFoundError:
+                pass
+            except (GuardError, OSError) as cleanup_err:
+                cleanup_errors.append(f"{leftover.name}: {cleanup_err}")
+        if cleanup_errors:
+            error.add_note(f"staging cleanup failed: {'; '.join(cleanup_errors)}")
         if isinstance(error, (SnapshotError, NoRoomError)):
             raise
         raise SnapshotError(f"{source}: staged hot-journal recovery failed: {type(error).__name__}: {error}") from error
@@ -804,9 +827,16 @@ def sqlite_snapshot(
             }
         except (sqlite3.Error, SnapshotError) as error:
             last_error = error
+            cleanup_errors: list[str] = []
             for leftover in (target, *(target.with_name(target.name + s) for s in SQLITE_SIDECARS)):
-                with contextlib.suppress(GuardError, OSError):
+                try:
                     guarded_delete(leftover, stage_zone, cat)
+                except FileNotFoundError:
+                    pass
+                except (GuardError, OSError) as cleanup_err:
+                    cleanup_errors.append(f"{leftover.name}: {cleanup_err}")
+            if cleanup_errors:
+                error.add_note(f"staging cleanup failed: {'; '.join(cleanup_errors)}")
             if (
                 recover_incidental_hot_journal
                 and isinstance(error, sqlite3.OperationalError)
@@ -837,6 +867,8 @@ def _drop_staged(paths: list[Path | None], cat: Catalog, zone: Zone) -> None:
             for leftover in (Path(path), *(Path(f"{path}{s}") for s in SQLITE_SIDECARS)):
                 with contextlib.suppress(FileNotFoundError):
                     guarded_delete(leftover, zone, cat)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(Path(f"{path}.maintenance.lock"))
 
 
 def _stage_packed_db(
@@ -1443,8 +1475,7 @@ def init_vaults(cat: Catalog, sudo_port: SudoReadPort | None = None, *, now: dat
     k_asset = cat.groups.get("K")
     second_raw = k_asset.raw.get("second_root") if k_asset is not None else None
     second = _init_snapshot_root(cat, git_path(cat, second_raw), GIT_SECOND_ID) if second_raw else None
-    with contextlib.suppress(OSError):
-        _decisions._ensure_store_dirs(cat.decisions_dir)
+    _decisions._ensure_store_dirs(cat.decisions_dir)
     return {
         "local_root": str(root),
         "stage_dir": str(checked_stage),
@@ -1484,7 +1515,10 @@ def _unpack_git_archive(path: Path, dest: Path, *, check_only: bool = False) -> 
             tar.extractall(dest, members=selected(), filter=filter_member)
         for _ in iter(lambda: gz.read(1 << 20), b""):
             pass
-    manifest = read_json(dest / "index.json")
+    try:
+        manifest = read_json(dest / "index.json")
+    except (OSError, ValueError) as err:
+        raise SnapshotError(f"{path.name}: its Git index.json is missing or unreadable: {err}") from err
     if not isinstance(manifest, dict) or not isinstance(manifest.get("worktrees"), list) or not (dest / "git").is_dir():
         raise SnapshotError(f"{path.name}: its Git store or worktree inventory is missing")
     return manifest, counts
@@ -1601,8 +1635,11 @@ def restore_group(
         if real_parent == forbidden or forbidden in real_parent.parents:
             raise GuardError(f"{dest} is inside the backup's own tree")
     snap_path = root / "snapshots" / snapshot
-    receipt = read_json(snap_path / "receipt.json")
-    if not SNAPSHOT_RE.fullmatch(snapshot) or not isinstance(receipt, dict):
+    receipt_path = snap_path / "receipt.json"
+    if not SNAPSHOT_RE.fullmatch(snapshot) or not receipt_path.exists():
+        raise GuardError(f"no readable snapshot {snapshot}")
+    receipt = read_json(receipt_path)
+    if not isinstance(receipt, dict):
         raise GuardError(f"no readable snapshot {snapshot}")
     _check_snapshot_receipt_schema(receipt, snapshot)
     result = (receipt.get("groups") or {}).get(group)
@@ -1631,8 +1668,10 @@ def restore_group(
         holder = result.get("held_in") or snapshot
         holder_path = root / "snapshots" / holder
         held = read_json(holder_path / "receipt.json")
+        if not isinstance(held, dict):
+            raise SnapshotError(f"{holder}: snapshot receipt is not a JSON object")
         _check_snapshot_receipt_schema(held, holder)
-        held_group = ((held or {}).get("groups") or {}).get(group)
+        held_group = (held.get("groups") or {}).get(group)
         if not is_clean_group_receipt(held_group):
             raise SnapshotError(f"{holder} holds no good copy of group {group}")
         packed = held_group.get("packed")
@@ -1651,10 +1690,12 @@ def restore_group(
     _verify_packed(snap_path, result.get("packed"))
     sources: list[tuple[Path, list[dict[str, Any]], set[str] | None]] = [(snap_path, result.get("packed") or [], None)]
     if result.get("mode") == "delta":
-        manifest = _load_manifest(snap_path, group) or {"files": {}}
+        manifest = _load_manifest(snap_path, group)
         base_name = result.get("base")
         base_path = root / "snapshots" / str(base_name)
-        base_receipt = read_json(base_path / "receipt.json") or {}
+        base_receipt = read_json(base_path / "receipt.json")
+        if not isinstance(base_receipt, dict):
+            raise SnapshotError(f"{base_name}: delta base receipt is not a JSON object")
         base_packed = ((base_receipt.get("groups") or {}).get(group) or {}).get("packed") or []
         _verify_packed(base_path, base_packed)
         from_base = {rel for rel, item in manifest["files"].items() if item[2] == base_name}
@@ -1711,61 +1752,131 @@ def _unit_active(unit: str, user: bool = False) -> bool | None:
     state = done.stdout.strip()
     if state in ("active", "activating", "reloading", "deactivating"):
         return True
-    if state in ("inactive", "failed", "unknown") or done.returncode in (3, 4):
+    if state == "unknown" or not state:
+        return None
+    if state in ("inactive", "failed"):
         return False
     return None
 
 
 def _port_open(port: int) -> bool:
-    with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", int(port)), timeout=0.5):
-        return True
-    return False
+    """Return True if 127.0.0.1:port accepts, False ONLY on ECONNREFUSED, OsProbeUnknown on any other OSError."""
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.5):
+            return True
+    except ConnectionRefusedError:
+        return False
+    except OSError as err:
+        if err.errno == errno.ECONNREFUSED:
+            return False
+        raise os_probes.OsProbeUnknown(f"port 127.0.0.1:{port} probe failed: {err}") from err
 
 
-def owner_running(cat: Catalog, group: str, target: Path, *, systemd_port: Any = None) -> list[str]:
-    """Read-only checks proving whether a database's owner is still running."""
+# @beacon[
+#   id=backup@owner_running,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Fail-closed read-only checks proving whether a database owner is running before in-place restore: refuses on open /proc fds, scan.hidden_count > 0, OsProbeUnknown from scan_proc_fds/lock_held/_port_open, missing unit_states entries, active_state unknown/empty, or _unit_active returning None.,
+# ]
+def owner_running(
+    cat: Catalog,
+    group: str,
+    target: Path,
+    *,
+    systemd_port: Any = None,
+    proc_root: Path | None = None,
+    proc_locks_path: Path | None = None,
+) -> list[str]:
+    """Fail-closed checks proving whether a database's owner is running or cannot be verified."""
     asset = cat.groups[group]
     rules = asset.restore or {}
     reasons: list[str] = []
-    scan = os_probes.scan_proc_fds(
-        [target, *(f"{target}{s}" for s in SQLITE_SIDECARS)],
-        match_descendants=False,
-        include_comm=True,
-    )
-    for holder in scan.holders[:5]:
-        reasons.append(f"{holder.comm} (pid {holder.pid}) holds {Path(holder.target).name} open")
+    try:
+        scan = os_probes.scan_proc_fds(
+            [target, *(f"{target}{s}" for s in SQLITE_SIDECARS)],
+            match_descendants=False,
+            include_comm=True,
+            proc_root=proc_root,
+        )
+    except os_probes.OsProbeUnknown as err:
+        reasons.append(f"cannot inspect /proc fds for {target.name}: {err}")
+    else:
+        if scan.hidden_count > 0:
+            noun = "directory" if scan.hidden_count == 1 else "directories"
+            reasons.append(f"cannot inspect {scan.hidden_count} hidden /proc fd {noun} (not known)")
+        for holder in scan.holders[:5]:
+            reasons.append(f"{holder.comm} (pid {holder.pid}) holds {Path(holder.target).name} open")
     for port in rules.get("ports") or []:
-        if _port_open(int(port)):
-            reasons.append(f"something answers on 127.0.0.1:{port}")
+        try:
+            if _port_open(int(port)):
+                reasons.append(f"something answers on 127.0.0.1:{port}")
+        except os_probes.OsProbeUnknown as err:
+            reasons.append(f"cannot tell whether 127.0.0.1:{port} is open: {err}")
     for key, user in (("units", False), ("user_units", True)):
         for unit in rules.get(key) or []:
-            active: bool | None = None
             if not user and systemd_port is not None:
-                states = systemd_port.unit_states([unit])
-                us = states.get(unit)
-                if us is not None:
-                    active = us.active_state in ("active", "activating", "reloading", "deactivating")
-                else:
-                    active = False
+                try:
+                    states = systemd_port.unit_states([unit])
+                except (OSError, RuntimeError, subprocess.SubprocessError) as err:
+                    reasons.append(f"cannot tell whether {unit} runs (not known: {err})")
+                    continue
+                port_err = getattr(systemd_port, "last_error", None)
+                if port_err:
+                    reasons.append(f"cannot tell whether {unit} runs (not known: {port_err})")
+                    continue
+                us = states.get(unit) if isinstance(states, dict) else None
+                if us is None:
+                    reasons.append(f"cannot tell whether {unit} runs (missing unit_states entry: not known)")
+                elif not us.active_state or us.active_state == "unknown":
+                    reasons.append(f"cannot tell whether {unit} runs (active_state={us.active_state!r}: not known)")
+                elif us.active_state in ("active", "activating", "reloading", "deactivating"):
+                    reasons.append(f"{unit} is active")
             else:
                 active = _unit_active(unit, user)
-            if active is None:
-                reasons.append(
-                    f"cannot tell whether {unit} runs (systemctl{' --user' if user else ''} did not answer)"
-                )
-            elif active:
-                reasons.append(f"{unit} is active")
+                if active is None:
+                    reasons.append(
+                        f"cannot tell whether {unit} runs (not known; systemctl{' --user' if user else ''} did not answer or returned unknown)"
+                    )
+                elif active:
+                    reasons.append(f"{unit} is active")
     for lock in rules.get("locks") or []:
-        if os_probes.lock_held(cat.home / lock):
-            reasons.append(f"{Path(lock).name} is held")
+        try:
+            if os_probes.lock_held(cat.home / lock, proc_locks_path=proc_locks_path):
+                reasons.append(f"{Path(lock).name} is held")
+        except os_probes.OsProbeUnknown as err:
+            reasons.append(f"cannot tell whether {Path(lock).name} is held: {err}")
     return reasons
+
+
+def _describe_existing_restore_record(record_path: Path) -> str:
+    try:
+        data = read_json(record_path)
+    except (OSError, ValueError) as err:
+        return f"unreadable ({type(err).__name__}: {err})"
+    if not isinstance(data, dict):
+        return f"unreadable (expected JSON object, got {type(data).__name__})"
+    parts: list[str] = []
+    if data.get("restore_id"):
+        parts.append(f"restore_id={data['restore_id']}")
+    if data.get("staged"):
+        parts.append(f"staged={data['staged']}")
+    moves = data.get("moves")
+    if isinstance(moves, list) and moves:
+        formatted = []
+        for entry in moves:
+            if isinstance(entry, dict):
+                formatted.append(f"{entry.get('src')} -> {entry.get('aside')}")
+            else:
+                formatted.append(str(entry))
+        parts.append(f"moves=[{', '.join(formatted)}]")
+    return "; ".join(parts) if parts else "no files listed"
 
 
 # @beacon[
 #   id=backup@restore_in_place,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=In-place database restore for every catalog SQLite group whose restore.in_place_enabled is true, with the allowed list derived from cat.groups instead of a letter literal (refusing a missing or non-SQLite group, and any group explicitly disabled): refuses while owner_running (os_probes fd holders and lock files, local unit/port probes), selects only a clean receipt (status ok, no missing_required, holder included, schema absent or backup-snapshot/1), runs pre-link quick_check, and for a group carrying restore.restore_marker (Group N or P) fsyncs restore-marker.json (0600, schema engine-restore-marker/1, schema_version 1, phase="linking", consumed_at null) plus its parent directory strictly BEFORE moving the old database and -wal/-shm/-journal aside under unique dated names and BEFORE hard-linking the verified staged copy in, then runs post-link PRAGMA quick_check and atomically advances that same marker to phase="linked" with the final moved_aside record, keeping group|snapshot|restored_at|engine_db byte-identical so receipt_id is invariant across both phases.,
+#   comment=U8-P9 in-place database restore: stages clean receipt copy, runs pre-restore quick_check, for Group N opens staged through Store.open(staged, create=False) and commits messages.mark_restored(tx) + wal_checkpoint(TRUNCATE) + journal_mode=DELETE + quick_check + chmod + fsync, then holds exclusive non-blocking <target>.maintenance.lock through final owner_running check, <target>.restore.json refusal/write, main-first aside moves, os.replace(staged, target), post-replace quick_check, and record deletion; Group N writes no restore marker while Group P keeps its configured restore_marker.,
 # ]
 def restore_in_place(
     cat: Catalog,
@@ -1774,8 +1885,12 @@ def restore_in_place(
     *,
     systemd_port: Any = None,
     now: datetime | None = None,
+    proc_root: Path | None = None,
+    proc_locks_path: Path | None = None,
+    store_opener: Any = None,
+    mark_restored_fn: Any = None,
 ) -> dict[str, Any]:
-    """Put an in-place-enabled SQLite database group back at its live path; writes L1 restore marker for N or P (§5.8)."""
+    """Put an in-place-enabled SQLite database group back at its live path under U8-P9 plain publication."""
     asset = cat.groups.get(group)
     if asset is None or asset.kind != "sqlite":
         allowed = sorted(
@@ -1787,11 +1902,9 @@ def restore_in_place(
             f"restore {group} into a side folder with --to"
         )
     rules = asset.restore or {}
-    # Tower round-3 W2-A atomic activation gate (§5.8): refuse N --in-place until W2-A flips in_place_enabled=true.
     if rules.get("in_place_enabled") is False:
         raise GuardError(
-            f"w2a_reader_not_landed: restore {group} --in-place is disabled until [ap:TE5SN4] W2-A lands "
-            f"Store.open()'s restore-marker.json reader and flips Group {group} restore.in_place_enabled to true; "
+            f"in_place_disabled: restore {group} --in-place is disabled in config/backup.json; "
             f"use `oc.sh backup restore {group} --from {snapshot} --to <side_dir>` for non-invasive inspection"
         )
 
@@ -1800,7 +1913,14 @@ def restore_in_place(
     stop = rules.get("stop") or "its program"
 
     def refuse_if_running() -> None:
-        running = owner_running(cat, group, target, systemd_port=systemd_port)
+        running = owner_running(
+            cat,
+            group,
+            target,
+            systemd_port=systemd_port,
+            proc_root=proc_root,
+            proc_locks_path=proc_locks_path,
+        )
         if running:
             raise GuardError(
                 f"owner_running: {group} is in use: {'; '.join(running)}. Stop {stop} first, then run this again; "
@@ -1810,23 +1930,23 @@ def restore_in_place(
     refuse_if_running()
     root = check_root(cat.local_root, LOCAL_ID, cat)
     stage = zones(cat)["stage"]
-    receipt = read_json(root / "snapshots" / snapshot / "receipt.json") if SNAPSHOT_RE.fullmatch(snapshot) else None
+    snap_receipt_path = root / "snapshots" / snapshot / "receipt.json"
+    receipt = read_json(snap_receipt_path) if (SNAPSHOT_RE.fullmatch(snapshot) and snap_receipt_path.exists()) else None
     _check_snapshot_receipt_schema(receipt, snapshot)
     result = ((receipt or {}).get("groups") or {}).get(group)
     if not is_clean_group_receipt(result):
         raise SnapshotError(f"{snapshot} holds no good copy of group {group}")
     holder = result.get("held_in") or snapshot
-    held_receipt = read_json(root / "snapshots" / holder / "receipt.json")
+    held_receipt_path = root / "snapshots" / holder / "receipt.json"
+    held_receipt = read_json(held_receipt_path) if held_receipt_path.exists() else None
     _check_snapshot_receipt_schema(held_receipt, holder)
     held = (((held_receipt or {}).get("groups") or {}).get(group)) or {}
     if not is_clean_group_receipt(held):
         raise SnapshotError(f"{holder} holds no good copy of group {group} (its copy lives there)")
+
     restored_dt = now or utc_now()
     stamp = restored_dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    aside = {s: target.with_name(f"{target.name}.before-restore-{stamp}{s}") for s in ("", *SQLITE_SIDECARS)}
-    taken = [p.name for p in aside.values() if os.path.lexists(p)]
-    if taken:
-        raise GuardError(f"{', '.join(taken)} already exists: nothing was moved (try again in a second)")
+    restore_id = f"{stamp}-{secrets.token_hex(4)}"
     if target.parent.exists() and os.stat(stage.container).st_dev != os.stat(target.parent).st_dev:
         raise GuardError(f"{stage.container} and {target.parent} are on different disks: restore into a side folder")
 
@@ -1835,74 +1955,178 @@ def restore_in_place(
         "group": group,
         "snapshot": snapshot,
         "from_snapshot": holder,
+        "restore_id": restore_id,
         "path": str(target),
         "moved_aside": {},
     }
     moved_aside_marker: dict[str, str] = {}
     suffix_to_marker_key = {"": "db", "-wal": "wal", "-shm": "shm", "-journal": "journal"}
+    record_path = target.with_name(f"{target.name}.restore.json")
+    lock_path = target.with_name(f"{target.name}.maintenance.lock")
+
     try:
         with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(str(staged))}?mode=ro", uri=True)) as db:
             out["quick_check"] = db.execute("PRAGMA quick_check").fetchone()[0]
         if out["quick_check"] != "ok":
             raise SnapshotError(f"quick_check on the copy says {out['quick_check']!r}: nothing was moved")
+
+        if group == "N":
+            if store_opener is None:
+                from engine.store import Store as EngineStore
+
+                opener = EngineStore.open
+            else:
+                opener = store_opener
+            if mark_restored_fn is None:
+                from engine.state import messages as engine_messages
+
+                mark_fn = engine_messages.mark_restored
+            else:
+                mark_fn = mark_restored_fn
+            staged_store = opener(staged, create=False)
+            try:
+                with staged_store.write("state") as tx:
+                    out["marked_restored"] = int(mark_fn(tx, now=restored_dt.timestamp()))
+                with staged_store._held():
+                    cp_rows = staged_store._run("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                    if not cp_rows or int(cp_rows[0][0]) != 0:
+                        raise SnapshotError(
+                            f"wal_checkpoint(TRUNCATE) on staged {staged} did not finish cleanly: {cp_rows!r}"
+                        )
+                    jm_row = staged_store._run("PRAGMA journal_mode=DELETE").fetchone()
+                    if not jm_row or str(jm_row[0]).lower() != "delete":
+                        raise SnapshotError(
+                            f"journal_mode=DELETE on staged {staged} returned {jm_row!r}"
+                        )
+            finally:
+                staged_store.close()
+            with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(str(staged))}?mode=ro", uri=True)) as db:
+                out["quick_check"] = db.execute("PRAGMA quick_check").fetchone()[0]
+            if out["quick_check"] != "ok":
+                raise SnapshotError(
+                    f"quick_check after mark_restored on staged {staged} says {out['quick_check']!r}: nothing was moved"
+                )
+
         mode = os.stat(target).st_mode & 0o777 if target.exists() else 0o600
         os.chmod(staged, mode)
-        refuse_if_running()
+        _fsync_file(staged)
+
         target.parent.mkdir(parents=True, exist_ok=True)
-        # Write-before-link (W2-A §5.8): a durable phase="linking" marker must be on disk BEFORE the old
-        # database is moved aside and BEFORE os.link, so a crash between the link and the post-link
-        # quick_check still leaves Store.open() a marker that holds the restored messages.
-        marker_rel = rules.get("restore_marker")
-        marker_path: Path | None = None
-        marker_payload: dict[str, Any] | None = None
-        if isinstance(marker_rel, str) and marker_rel.strip():
-            marker_path = Path(marker_rel) if os.path.isabs(marker_rel) else (cat.home / marker_rel)
-            marker_payload = {
-                "schema": "engine-restore-marker/1",
-                "schema_version": 1,
+        if os.stat(stage.container).st_dev != os.stat(target.parent).st_dev:
+            raise GuardError(f"{stage.container} and {target.parent} are on different disks: restore into a side folder")
+
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        locked = False
+        try:
+            os.fchmod(lock_fd, 0o600)
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError as err:
+                if err.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise GuardError(
+                        f"store_maintenance: {lock_path.name} is held by another opener or restore"
+                    ) from err
+                raise
+
+            refuse_if_running()
+
+            if os.path.lexists(record_path):
+                details = _describe_existing_restore_record(record_path)
+                raise GuardError(
+                    f"restore_in_progress: {record_path} exists ({details}); nothing was moved"
+                )
+
+            move_plan: list[tuple[Path, Path, str]] = []
+            for suffix in ("", *SQLITE_SIDECARS):
+                current = Path(f"{target}{suffix}")
+                if os.path.lexists(current):
+                    aside_path = target.with_name(f"{current.name}.before-restore-{restore_id}")
+                    if os.path.lexists(aside_path):
+                        raise GuardError(
+                            f"{aside_path.name} already exists: nothing was moved (try again in a second)"
+                        )
+                    move_plan.append((current, aside_path, suffix))
+
+            record_payload = {
+                "schema": "backup-restore-record/1",
+                "restore_id": restore_id,
                 "group": group,
                 "snapshot": snapshot,
-                "restored_at": iso(restored_dt),
-                "engine_db": str(target),
-                "moved_aside": {},
-                "consumed_at": None,
-                "phase": "linking",
+                "target": str(target),
+                "staged": str(staged),
+                "moves": [{"src": str(src), "aside": str(dst)} for src, dst, _ in move_plan],
             }
-            write_json_atomic(marker_path, marker_payload, mode=0o600)
-            _fsync_dir(marker_path.parent)
-        for suffix, new_path in aside.items():
-            current = Path(f"{target}{suffix}")
-            if os.path.lexists(current):
-                if os.path.lexists(new_path):
+            write_json_atomic(record_path, record_payload, mode=0o600)
+            _fsync_dir(target.parent)
+
+            # Group N writes NO restore marker; Group P keeps its configured restore_marker (15-s15:116).
+            marker_rel = None if group == "N" else rules.get("restore_marker")
+            marker_path: Path | None = None
+            marker_payload: dict[str, Any] | None = None
+            if isinstance(marker_rel, str) and marker_rel.strip():
+                marker_path = Path(marker_rel) if os.path.isabs(marker_rel) else (cat.home / marker_rel)
+                marker_payload = {
+                    "schema": "engine-restore-marker/1",
+                    "schema_version": 1,
+                    "group": group,
+                    "snapshot": snapshot,
+                    "restored_at": iso(restored_dt),
+                    "engine_db": str(target),
+                    "moved_aside": {},
+                    "consumed_at": None,
+                    "phase": "linking",
+                }
+                write_json_atomic(marker_path, marker_payload, mode=0o600)
+                _fsync_dir(marker_path.parent)
+
+            for current, aside_path, suffix in move_plan:
+                if os.path.lexists(aside_path):
                     raise GuardError(
-                        f"{new_path.name} appeared meanwhile: stopped; already moved aside: {out['moved_aside']}"
+                        f"{aside_path.name} appeared meanwhile: stopped; already moved aside: {out['moved_aside']}"
                     )
-                os.rename(current, new_path)
-                out["moved_aside"][current.name] = new_path.name
-                moved_aside_marker[suffix_to_marker_key[suffix]] = str(new_path)
-        left = [f"{target.name}{s}" for s in ("", *SQLITE_SIDECARS) if os.path.lexists(f"{target}{s}")]
-        if left:
-            raise GuardError(
-                f"{', '.join(left)} appeared beside the database meanwhile (is {stop} starting?): the "
-                f"current files are moved aside as {out['moved_aside']}; nothing went in"
-            )
-        os.link(staged, target)
+                os.rename(current, aside_path)
+                out["moved_aside"][current.name] = aside_path.name
+                moved_aside_marker[suffix_to_marker_key[suffix]] = str(aside_path)
+
+            left = [f"{target.name}{s}" for s in ("", *SQLITE_SIDECARS) if os.path.lexists(f"{target}{s}")]
+            if left:
+                raise GuardError(
+                    f"{', '.join(left)} appeared beside the database meanwhile (is {stop} starting?): the "
+                    f"current files are moved aside as {out['moved_aside']}; nothing went in"
+                )
+
+            os.replace(staged, target)
+            _fsync_dir(target.parent)
+
+            with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(str(target))}?mode=ro", uri=True)) as db:
+                out["quick_check_in_place"] = db.execute("PRAGMA quick_check").fetchone()[0]
+            if out["quick_check_in_place"] != "ok":
+                raise SnapshotError(
+                    f"post-replace quick_check on {target} says {out['quick_check_in_place']!r}; "
+                    f"{record_path} left on disk"
+                )
+
+            os.unlink(record_path)
+            _fsync_dir(target.parent)
+
+            if marker_path is not None and marker_payload is not None:
+                linked_payload = {**marker_payload, "moved_aside": moved_aside_marker, "phase": "linked"}
+                write_json_atomic(marker_path, linked_payload, mode=0o600)
+                _fsync_dir(marker_path.parent)
+                out["restore_marker"] = str(marker_path)
+        finally:
+            try:
+                if locked:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
     finally:
         _drop_staged([staged], cat, stage)
-
-    with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(str(target))}?mode=ro", uri=True)) as db:
-        out["quick_check_in_place"] = db.execute("PRAGMA quick_check").fetchone()[0]
-
-    # Strictly after the post-link quick_check: advance the SAME L1 marker (0600) atomically to
-    # phase="linked" with the final moved_aside record. group|snapshot|restored_at|engine_db stay
-    # byte-identical, so receipt_id is invariant across the linking and linked phases.
-    if marker_path is not None and marker_payload is not None:
-        linked_payload = {**marker_payload, "moved_aside": moved_aside_marker, "phase": "linked"}
-        write_json_atomic(marker_path, linked_payload, mode=0o600)
-        _fsync_dir(marker_path.parent)
-        out["restore_marker"] = str(marker_path)
+        if group == "N":
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(stage.container / "state.wake")
 
     out["beside"] = [f"{target.name}{s}" for s in SQLITE_SIDECARS if os.path.lexists(f"{target}{s}")]
     out["start_again"] = rules.get("start") or f"start {stop.split(' (')[0]} again"
-
     return out
