@@ -33,8 +33,10 @@ import stat
 import subprocess
 import tarfile
 import time
+import tomllib
 import urllib.parse
 import zlib
+from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -79,8 +81,6 @@ from .health import (
     DefaultSystemdPort,
     ItemNotice,
     SystemdPort,
-    _age_minutes,
-    _busy_limit,
     _git_last_good,
     _library_sets,
     _mb,
@@ -91,7 +91,6 @@ from .health import (
     migrate_legacy_alarm,
     publish_health,
     record_run,
-    write_current_run,
 )
 from .vault import (
     EXIT_ALARM,
@@ -109,7 +108,6 @@ from .vault import (
     LIBRARY_STAGE,
     LIBRARY_WEEKLY_RE,
     LOCAL_ID,
-    LONG_TIERS,
     MARKER,
     SNAPSHOT_RE,
     SQLITE_MAGIC,
@@ -161,6 +159,22 @@ from .vault import (
 HERE = Path(__file__).resolve().parents[1]
 UNIT_SOURCE_DIR = HERE / "systemd"
 UNIT_DIR = Path("/etc/systemd/system")
+DEFAULT_OWNERSHIP_CONFIG = HERE.parent / "config" / "field_ownership.toml"
+BACKUP_DUE_ACT = "backup_deadline"
+LIBRARY_DUE_KEY_BY_KIND: dict[str, str] = {
+    "daily": "library-daily",
+    "memory": "library-memory",
+    "repository": "library-repository",
+    "host": "library-weekly-host",
+    "transcripts": "library-weekly-transcripts",
+}
+LIBRARY_DUE_KEY_ORDER: tuple[str, ...] = (
+    "library-daily",
+    "library-memory",
+    "library-repository",
+    "library-weekly-host",
+    "library-weekly-transcripts",
+)
 VERIFY_JSON_MAX = 256 << 20
 
 SECRET_KEY_RE = re.compile(
@@ -189,6 +203,9 @@ class BackupPorts:
     library_settings: LibrarySettingsPort
     sudo_read: SudoReadPort
     clock: ClockPort
+    store: Any = None
+    env: Mapping[str, Any] | None = None
+    due_ring_port: Any = None
 
 
 def default_ports() -> BackupPorts:
@@ -197,6 +214,141 @@ def default_ports() -> BackupPorts:
         library_settings=DefaultLibrarySettingsPort(),
         sudo_read=DefaultSudoReadPort(),
         clock=DefaultClockPort(),
+    )
+
+
+def _fsync_durable_paths(paths: Sequence[Path]) -> None:
+    """Fsync each existing receipt file and its parent directory before issuing N-10 due rings."""
+    dirs: set[Path] = set()
+    for p in paths:
+        target = Path(p)
+        if not target.is_file():
+            continue
+        fd = os.open(target, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        dirs.add(target.parent)
+    for d in sorted(dirs):
+        if not d.is_dir():
+            continue
+        dfd = os.open(d, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            os.fsync(dfd)
+        except OSError as err:
+            # Some virtual filesystems (e.g. DrvFs) return EINVAL on directory fsync; file fsync above already ran.
+            if err.errno not in (22, 1):
+                raise
+        finally:
+            os.close(dfd)
+
+
+def _invocation_id_from(env: Mapping[str, Any] | None) -> str | None:
+    src = os.environ if env is None else env
+    raw = src.get("INVOCATION_ID")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+# @beacon[
+#   id=backup@due_ring,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Renews each vouched N-10 backup-due:<key>:<n> ring in declared order strictly AFTER durable owner receipts are fsynced, calling O0 engine.operations.store.renew_backup_deadline with BACKUP_DUE_ACT and recorded-facts-only wording; refuses missing backup_due_s keys loudly with zero code default and never retries or re-sends on failure.,
+# ]
+def due_ring(
+    cat: Catalog,
+    keys: Sequence[str],
+    *,
+    writer_unit: str,
+    invocation_id: str | None,
+    receipt_ref: str,
+    finished_at: datetime,
+    store: Any = None,
+    env: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Renew one or more vouched N-10 backup-due rings strictly after durable owner receipts."""
+    ordered_keys = tuple(keys)
+    if not ordered_keys:
+        return []
+    if not isinstance(writer_unit, str) or not writer_unit.strip():
+        raise GuardError(f"due_ring requires a non-empty writer_unit, got {writer_unit!r}")
+    if not isinstance(receipt_ref, str) or not receipt_ref.strip():
+        raise GuardError(f"due_ring requires a non-empty receipt_ref, got {receipt_ref!r}")
+    resolved_dues: list[tuple[str, int]] = []
+    for key in ordered_keys:
+        due_s = cat.backup_due_s.get(key)
+        if type(due_s) is not int or due_s <= 0:
+            raise GuardError(
+                f"{cat.config_path}: backup_due_s has no valid positive integer duration for key {key!r}"
+            )
+        resolved_dues.append((key, due_s))
+
+    from engine.operations.store import renew_backup_deadline
+
+    owned_store = False
+    store_obj = store
+    if store_obj is None:
+        from engine.store import Store, default_path
+
+        store_obj = Store.open(default_path())
+        owned_store = True
+
+    finished_utc = finished_at.astimezone(timezone.utc)
+    t0_iso = iso(finished_utc)
+    ts = finished_utc.timestamp()
+    inv_text = (
+        invocation_id.strip()
+        if isinstance(invocation_id, str) and invocation_id.strip()
+        else "not recorded"
+    )
+    renewed: list[dict[str, Any]] = []
+    try:
+        for key, due_s in resolved_dues:
+            due_iso = iso(finished_utc + timedelta(seconds=due_s))
+            body = (
+                f"no renewal of the {key} backup deadline recorded since {t0_iso} "
+                f"(writer: {writer_unit}, invocation: {inv_text}, receipt: {receipt_ref}); "
+                f"it fell due at {due_iso}; the vault's own receipts, shown by oc.sh backup status, "
+                f"record what succeeded."
+            )
+            res = renew_backup_deadline(
+                store_obj,
+                key=key,
+                due_s=due_s,
+                body=body,
+                act=BACKUP_DUE_ACT,
+                env=env,
+                now=ts,
+            )
+            renewed.append(res)
+    finally:
+        if owned_store:
+            store_obj.close()
+    return renewed
+
+
+def _call_due_ring(
+    ports: BackupPorts,
+    cat: Catalog,
+    keys: Sequence[str],
+    *,
+    writer_unit: str,
+    receipt_ref: str,
+    finished_at: datetime,
+) -> list[dict[str, Any]]:
+    fn = ports.due_ring_port if ports.due_ring_port is not None else due_ring
+    return fn(
+        cat,
+        keys,
+        writer_unit=writer_unit,
+        invocation_id=_invocation_id_from(ports.env),
+        receipt_ref=receipt_ref,
+        finished_at=finished_at,
+        store=ports.store,
+        env=ports.env,
     )
 
 
@@ -604,13 +756,23 @@ def _apply_parse_checks(
                 mtime_ns=st.st_mtime_ns,
                 mode=st.st_mode & 0o7777,
             )
-            with contextlib.suppress(OSError):
+            try:
                 if not keep.exists() or keep.read_bytes() != data:
                     part = keep.with_name(keep.name + f".{os.getpid()}.part")
                     fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
                     with os.fdopen(fd, "wb") as handle:
                         handle.write(data)
                     os.replace(part, keep)
+            except OSError as error:
+                notices.append(
+                    ItemNotice(
+                        code="degraded_capture",
+                        group=asset.group,
+                        path=str(keep),
+                        detail=f"could not update parse-check last-good cache for {member['rel']}: {error}",
+                        first_seen=now_iso,
+                    ).to_dict()
+                )
             continue
         try:
             good = keep.read_bytes()
@@ -765,7 +927,11 @@ def pack_tree_group(
     if asset.delta:
         result["mode"] = "full" if full else "delta"
         result["base"] = snapshot if full else base["name"]
-        base_files = {} if full else (_load_manifest(base["path"], name) or {}).get("files", {})
+        if full:
+            base_files = {}
+        else:
+            base_manifest_path = Path(base["path"]) / f"{name}-manifest.json.gz"
+            base_files = (_load_manifest(base["path"], name) or {}).get("files", {}) if base_manifest_path.exists() else {}
         if not full and not base_files:
             full, result["mode"], result["base"] = True, "full", snapshot
         manifest = {}
@@ -797,12 +963,19 @@ def pack_tree_group(
     buckets = _shards(members, shard_count) or [[]]
     names = [f"{name}.tar.gz"] if len(buckets) == 1 else [f"{name}-{i}.tar.gz" for i in range(len(buckets))]
     jobs = [(str(tmpdir / file_name), asset.level, bucket) for file_name, bucket in zip(names, buckets)]
+    cleanup_errors: list[str] = []
     try:
         packs = _run_pack_jobs(jobs)
     finally:
         for path in staged:
-            with contextlib.suppress(GuardError, OSError):
+            if not os.path.lexists(path):
+                continue
+            try:
                 guarded_delete(path, zones_["stage"], cat)
+            except (GuardError, OSError) as cleanup_err:
+                cleanup_errors.append(f"staging cleanup {path.name}: {cleanup_err}")
+    if cleanup_errors:
+        result["warnings"].extend(cleanup_errors)
 
     result["packed"] = [{"file": p["file"], "bytes": p["bytes"], "sha256": p["sha256"]} for p in packs]
     result["files"] = sum(p["files"] for p in packs)
@@ -1624,13 +1797,22 @@ def pack_git_group(
                 result["files"] += packed["files"]
                 result["bytes"] += packed["raw_bytes"]
             except (OSError, EOFError, ValueError, SnapshotError, tarfile.TarError, zlib.error) as error:
-                with contextlib.suppress(GuardError, OSError):
-                    guarded_delete(target, archive_zone, cat)
+                cleanup_err_text: str | None = None
+                if os.path.lexists(target):
+                    try:
+                        guarded_delete(target, archive_zone, cat)
+                    except (GuardError, OSError) as cleanup_err:
+                        cleanup_err_text = str(cleanup_err)[:200]
+                err_msg = str(error)[:300]
+                if cleanup_err_text:
+                    err_msg = f"{err_msg} (cleanup error: {cleanup_err_text})"[:300]
                 errors[source] = {
-                    "error": str(error)[:300],
+                    "error": err_msg,
                     "attempts": 1,
                     "consecutive": int(previous_misses.get(source, {}).get("consecutive", 0)) + 1,
                 }
+                if cleanup_err_text:
+                    errors[source]["cleanup_error"] = cleanup_err_text
     if errors:
         result.update(mode="partial", missed_repositories=errors)
         for src, miss in sorted(errors.items()):
@@ -1666,8 +1848,11 @@ def copy_git_to_second_disk(cat: Catalog, local: Path, receipt: dict[str, Any], 
         write_json_new(tmpdir / "receipt.json", {**receipt, "schema": receipt.get("schema") or "backup-snapshot/1"})
         _publish_snapshot(tmpdir, final)
     finally:
-        with contextlib.suppress(GuardError, OSError):
-            guarded_delete(tmpdir, zones_["tmp"], cat)
+        if os.path.lexists(tmpdir):
+            try:
+                guarded_delete(tmpdir, zones_["tmp"], cat)
+            except (GuardError, OSError) as cleanup_err:
+                problems.append(f"second-disk staging cleanup {tmpdir.name}: {cleanup_err}")
     if thin:
         plan = plan_thinning(list_snapshots(root), cat)
         removed, issues = apply_thinning(cat, plan, zones_)
@@ -2165,12 +2350,7 @@ def _inspect_dir_hints(canonical: str) -> tuple[int, list[str], list[dict[str, A
 
 
 def _probable_owner(name: str) -> str:
-    low = name.lower()
-    if "chrome-for-testing" in low:
-        return "google-chrome-for-testing"
-    if "chrome" in low or "chromium" in low:
-        return "chromium"
-    return name
+    return "unknown"
 
 
 # @beacon[
@@ -2201,7 +2381,7 @@ def scan_unaccounted(
             str(k): dict(v) for k, v in prev_seen.items() if isinstance(v, dict)
         }
     else:
-        loaded = read_json(seen_file)
+        loaded = read_json(seen_file) if seen_file.exists() else None
         tracker = (
             {str(k): dict(v) for k, v in loaded.items() if isinstance(v, dict)}
             if isinstance(loaded, dict)
@@ -2313,16 +2493,19 @@ def scan_unaccounted(
             continue
 
         witness_obj = None
-        entry_type = "file"
-        size_bytes = 0
-        file_count = 0
-        mtime_ns = 0
-        with contextlib.suppress(OSError, GuardError):
+        entry_type = "not known"
+        size_bytes: int | None = None
+        file_count: int | None = None
+        mtime_ns: int | None = None
+        witness_error: str | None = None
+        try:
             witness_obj = capture_witness(canon)
             entry_type = witness_obj.entry_type
             size_bytes = witness_obj.size_bytes
             file_count = witness_obj.file_count
             mtime_ns = witness_obj.max_data_mtime_ns
+        except (OSError, GuardError) as error:
+            witness_error = f"not known ({error})"
         holders = check_live_holders(canon)
         pending_id = active.pending_delete_id(canon)
 
@@ -2357,6 +2540,7 @@ def scan_unaccounted(
                     "degraded_code": code,
                     "group": notice.get("group"),
                     "pinned_snapshot": notice.get("pinned_snapshot"),
+                    **({"witness_error": witness_error} if witness_error is not None else {}),
                 },
                 "holder_evidence": holders.to_dict(),
                 "witness": witness_obj.to_dict() if witness_obj is not None else None,
@@ -2367,8 +2551,7 @@ def scan_unaccounted(
     # Prune tracker paths no longer on disk and persist atomically.
     pruned_tracker = {p: row for p, row in tracker.items() if os.path.lexists(p)}
     if persist_seen and (prev_seen is None or seen_path is not None):
-        with contextlib.suppress(OSError):
-            write_json_atomic(seen_file, pruned_tracker, mode=0o600)
+        write_json_atomic(seen_file, pruned_tracker, mode=0o600)
 
     entries_out.sort(key=lambda e: (e["source_kind"], e["canonical_path"]))
     return entries_out
@@ -2385,10 +2568,7 @@ def _sync_unmirrored_delete_receipts(cat: Catalog, root: Path) -> int:
     dst_dir = root / "receipts" / "deletes"
     dst_dir.mkdir(parents=True, exist_ok=True)
     synced = 0
-    try:
-        entries = list(os.scandir(src_dir))
-    except OSError:
-        return 0
+    entries = list(os.scandir(src_dir))
     for entry in entries:
         if not entry.name.endswith(".json") or entry.name.startswith("."):
             continue
@@ -2397,9 +2577,8 @@ def _sync_unmirrored_delete_receipts(cat: Catalog, root: Path) -> int:
             continue
         data = read_json(entry.path)
         if isinstance(data, dict):
-            with contextlib.suppress(OSError):
-                write_json_atomic(dst_file, data)
-                synced += 1
+            write_json_atomic(dst_file, data)
+            synced += 1
     return synced
 
 
@@ -2463,6 +2642,12 @@ def _cleanup_leftovers(cat: Catalog, zones_: dict[str, Zone]) -> tuple[list[str]
     return removed, problems
 
 
+# @beacon[
+#   id=backup@_busy_skip,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Records an expected lock-held skip naming the current holder's recorded pid, tier, and started_at with exit 0 and zero age-against-limit failure logic (a hung holder is ended by its own systemd unit deadline, U8-P14).,
+# ]
 def _busy_skip(
     cat: Catalog,
     lock: dict[str, Any],
@@ -2473,28 +2658,21 @@ def _busy_skip(
     prefix: str = "",
 ) -> tuple[int, dict[str, Any]]:
     holder = lock.get("holder") or {}
-    held = _age_minutes(holder.get("started_at"), now_utc)
-    limit = _busy_limit(cat, holder.get("tier"))
-    too_long = held is not None and held > limit
-    expected = not too_long and holder.get("tier") in LONG_TIERS
     reason = (
-        f"another run (pid {holder.get('pid')}, {holder.get('tier')}) has held the lock for {held or 0:.0f} min (limit {limit:.0f})"
-        if too_long
-        else f"expected: the {holder.get('tier')} run (started {holder.get('started_at')}) holds the lock"
-        if expected
-        else f"another run ({holder.get('tier')}) is in progress"
+        f"another run (pid {holder.get('pid')}, {holder.get('tier')}, "
+        f"started {holder.get('started_at')}) holds the lock"
     )
     entry.update(
-        outcome="failed" if too_long else "skipped",
-        expected=expected,
+        outcome="skipped",
+        expected=True,
         reason=reason,
         finished_at=iso(now_utc),
         holder=holder,
-        error=reason if too_long else None,
+        error=None,
     )
     record_run(root, entry, prefix, allow_last_success=False)
-    print(f"{title} {'FAILED' if too_long else 'skipped'}: {reason}")
-    return (EXIT_FAILED if too_long else 0), entry
+    print(f"{title} skipped: {reason}")
+    return 0, entry
 
 
 def _unchanged_copy(
@@ -2631,7 +2809,7 @@ def _merge_notices(
 #   id=backup@run_tier,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Executes one backup tier (15m|1h|6h|daily) under run.lock (6h waits six_hour_lock_wait_seconds): migrates legacy ALARM.json, reconciles shell-admitted decisions before shrink checks, syncs delete receipts, captures assets independently, commits shrink credits post-publish, runs unconditional per-domain thinning with Last-Good Pin, scans unaccounted and publishes health.json atomically; only after that lock is released and current-run.json is finished does it delegate --library/--library-catch-up to run_library under the tier="library" lock.,
+#   comment=Executes one backup tier (15m|1h|6h|daily) under run.lock (6h waits six_hour_lock_wait_seconds): migrates legacy ALARM.json, reconciles shell-admitted decisions before shrink checks, syncs delete receipts, captures assets independently, commits shrink credits post-publish, runs unconditional per-domain thinning with Last-Good Pin, scans unaccounted, records and publishes health.json atomically, and renews vouched N-10 backup-due rings strictly after durable receipt fsync; only after that lock is released does it delegate --library/--library-catch-up to run_library under the tier="library" lock.,
 # ]
 def run_tier(
     cat: Catalog,
@@ -2665,51 +2843,36 @@ def run_tier(
     with run_lock(cat, wait_s, tier) as lock:
         if lock["busy"]:
             return _busy_skip(cat, lock, entry, root, f"wsl-backup {tier} {name}", ports.clock.utc_now())
-        write_current_run(root, {"state": "running", "tier": tier, "started_at": iso(started), "pid": os.getpid()})
         try:
+            code, entry = _run_tier_locked(cat, tier, name, started, clock, entry, zones_, root, ports)
+        except Exception as error:  # noqa: BLE001
+            entry.update(
+                outcome="failed",
+                error=f"{type(error).__name__}: {error}"[:400],
+                finished_at=iso(ports.clock.utc_now()),
+            )
             try:
-                code, entry = _run_tier_locked(cat, tier, name, started, clock, entry, zones_, root, ports)
-            except Exception as error:  # noqa: BLE001
-                entry.update(
-                    outcome="failed",
-                    error=f"{type(error).__name__}: {error}"[:400],
-                    finished_at=iso(ports.clock.utc_now()),
+                record_run(root, entry, allow_last_success=False)
+                verdict = evaluate_health(
+                    cat, root, ports.systemd, ports.clock.utc_now(), decisions_dir=cat.decisions_dir, published_by_tier=tier
                 )
-                with contextlib.suppress(OSError):
-                    write_current_run(
-                        root,
-                        {
-                            "state": "finished",
-                            "tier": tier,
-                            "started_at": iso(started),
-                            "finished_at": iso(ports.clock.utc_now()),
-                            "pid": os.getpid(),
-                        },
-                    )
-                    record_run(root, entry, allow_last_success=False)
-                    verdict = evaluate_health(
-                        cat, root, ports.systemd, ports.clock.utc_now(), decisions_dir=cat.decisions_dir, published_by_tier=tier
-                    )
-                    publish_health(verdict, root)
-                print(f"wsl-backup {tier} {name} FAILED: {entry['error']}")
-                code = EXIT_FAILED
-        finally:
-            with contextlib.suppress(OSError):
-                write_current_run(
-                    root,
-                    {
-                        "state": "finished",
-                        "tier": tier,
-                        "started_at": iso(started),
-                        "finished_at": iso(ports.clock.utc_now()),
-                        "pid": os.getpid(),
-                    },
-                )
-    # The tier lock is released and the tier's current-run.json is closed (its health.json was published under
-    # that lock) BEFORE any Library work. Library work runs only through run_library, under its own
-    # tier="library" lock, so run.lock's holder and current-run.json always name the Library build.
+                publish_health(verdict, root)
+            except Exception as record_err:
+                raise RuntimeError(
+                    f"wsl-backup {tier} {name} FAILED ({entry['error']}); "
+                    f"failed to record failure ({type(record_err).__name__}: {record_err})"
+                ) from error
+            print(f"wsl-backup {tier} {name} FAILED: {entry['error']}")
+            code = EXIT_FAILED
+    # The tier lock is released (and its health.json was published under that lock) BEFORE any Library work.
+    # Library work runs only through run_library, under its own tier="library" lock, preserving this unit's writer_unit.
     if library:
-        lib_code, lib_entry = run_library(cat, ports, catch_up=(library == "catch-up"))
+        lib_code, lib_entry = run_library(
+            cat,
+            ports,
+            catch_up=(library == "catch-up"),
+            writer_unit=f"job:wsl-backup-{tier}",
+        )
         if lib_entry is not None:
             entry["library"] = {k: lib_entry.get(k) for k in ("set", "outcome", "reason", "error")}
         code = code or lib_code
@@ -2736,7 +2899,8 @@ def _run_tier_locked(
     cleaned, problems = _cleanup_leftovers(cat, zones_)
     snaps = list_snapshots(root)
     previous = previous_by_group(snaps)
-    prev_health = read_json(root / "receipts" / "health.json") or {}
+    health_path = root / "receipts" / "health.json"
+    prev_health = (read_json(health_path) or {}) if health_path.exists() else {}
     prev_notices = list(prev_health.get("notices") or []) if isinstance(prev_health, dict) else []
 
     selected = assets_for_tier(cat, tier)
@@ -2904,17 +3068,6 @@ def _run_tier_locked(
         exit_code = 0
 
     finished_dt = ports.clock.utc_now()
-    # Mark current-run finished BEFORE evaluating/publishing health so this completed tier never masks stale 15m!
-    write_current_run(
-        root,
-        {
-            "state": "finished",
-            "tier": tier,
-            "started_at": iso(started),
-            "finished_at": iso(finished_dt),
-            "pid": os.getpid(),
-        },
-    )
     entry.update(
         outcome=run_outcome,
         finished_at=iso(finished_dt),
@@ -2960,6 +3113,33 @@ def _run_tier_locked(
         last_thinned_by_domain=thinned_ts,
     )
     publish_health(verdict, root)
+
+    # N-10 backup-due rings: renew strictly AFTER the vouching owner receipts are durably fsynced, own tier first.
+    if run_outcome in ("ok", "degraded"):
+        vouched_keys: list[str] = [tier]
+        if tier == "daily":
+            vouched_keys.append("15m")
+        second_disk_info = entry.get("git_second_disk")
+        if isinstance(second_disk_info, dict) and second_disk_info.get("snapshot"):
+            vouched_keys.append("k-second")
+        durable_paths: list[Path] = [
+            root / "receipts" / "runs.jsonl",
+            root / "receipts" / "last-run.json",
+            *(zones_["snapshots"].container / u / "receipt.json" for u in names),
+        ]
+        if isinstance(second_disk_info, dict) and second_disk_info.get("snapshot"):
+            sec_root = git_second_root(cat)
+            if sec_root is not None:
+                durable_paths.append(sec_root / "snapshots" / str(second_disk_info["snapshot"]) / "receipt.json")
+        _fsync_durable_paths(durable_paths)
+        entry["due_rings"] = _call_due_ring(
+            ports,
+            cat,
+            vouched_keys,
+            writer_unit=f"job:wsl-backup-{tier}",
+            receipt_ref=f"snapshot:{entry['snapshot']}",
+            finished_at=finished_dt,
+        )
 
     print(
         f"wsl-backup {tier} {name} {run_outcome} {entry['seconds']}s · "
@@ -3137,7 +3317,8 @@ def prune_now(
     root = zones_["snapshots"].root
 
     def _pinned_from_health() -> dict[str, list[str]]:
-        ph = read_json(root / "receipts" / "health.json") or {}
+        health_path = root / "receipts" / "health.json"
+        ph = (read_json(health_path) or {}) if health_path.exists() else {}
         pins: dict[str, list[str]] = {}
         for n in (ph.get("notices") or []) if isinstance(ph, dict) else []:
             if isinstance(n, dict) and n.get("code") in DEGRADED_NOTICE_CODES and n.get("pinned_snapshot"):
@@ -3366,11 +3547,13 @@ def sqlite_secret_counts(path: Path | str, needles: list[tuple[bytes, str]], wor
     con = sqlite3.connect(f"file:{urllib.parse.quote(str(path))}?mode=ro", uri=True)
     jobs: list[Any] = []
     try:
-        for table, sql in con.execute("SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall():
+        for schema, table, tbl_type, _ncol, wr, _strict in con.execute("PRAGMA table_list").fetchall():
+            if schema != "main" or tbl_type != "table" or table.startswith("sqlite_"):
+                continue
             columns = [r[1] for r in con.execute(f'PRAGMA table_info("{table}")')]
             if not columns:
                 continue
-            if "without rowid" in (sql or "").lower():
+            if wr:
                 jobs.append((str(path), table, columns, None, None, needles, rows))
                 continue
             lo, hi = con.execute(f'SELECT min(rowid), max(rowid) FROM "{table}"').fetchone()
@@ -3604,8 +3787,8 @@ def collect_library_secrets(
             return sec, None, problems
         con = sqlite3.connect(f"file:{urllib.parse.quote(str(staged))}?mode=ro", uri=True)
         try:
-            names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if "credential" in names:
+            b_empty = set((cat.groups["B"].library or {}).get("empty_tables") or ())
+            if "credential" in b_empty:
                 for cid, value in con.execute("SELECT id, value FROM credential"):
                     if isinstance(value, str):
                         before = len(sec.values)
@@ -3613,7 +3796,7 @@ def collect_library_secrets(
                         if len(sec.values) == before:
                             sec.add(value, f"B:credential:{cid}")
             for table in ("account", "control_account"):
-                if table in names:
+                if table in b_empty:
                     for row in con.execute(f'SELECT access_token, refresh_token FROM "{table}"'):
                         for value in row:
                             sec.add(value, f"B:{table}")
@@ -3647,10 +3830,8 @@ def library_scrub_sqlite(
         con = sqlite3.connect(staged)
         try:
             con.execute("PRAGMA secure_delete=ON")
-            names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             for table in lib.get("empty_tables", []):
-                if table in names:
-                    item["emptied"][table] = con.execute(f'DELETE FROM "{table}"').rowcount
+                item["emptied"][table] = con.execute(f'DELETE FROM "{table}"').rowcount
             con.commit()
             _, where = sqlite_secret_counts(staged, needles, workers, rows=True)
             for table, places in where.items():
@@ -3704,6 +3885,8 @@ def _library_c_state(lib: Path, ctx: dict[str, Any]) -> dict[str, Any] | None:
         return ctx["c_state"]
     sets = _library_sets(lib / "daily", LIBRARY_DAILY_RE) + _library_sets(lib / "weekly", LIBRARY_WEEKLY_RE)
     for snap in sorted(sets, key=lambda s: (s["at"], s["name"]), reverse=True):
+        if not (snap["path"] / "C-manifest.json.gz").exists():
+            continue
         manifest = _load_manifest(snap["path"], "C")
         if manifest and isinstance(manifest.get("files"), dict):
             return manifest["files"]
@@ -4184,40 +4367,66 @@ def _move_in(tmpdir: Path, final: Path, clock: ClockPort) -> None:
             time.sleep(0.5 * (2**attempt))
 
 
-def library_due(cat: Catalog, now_local: datetime) -> bool:
+def _in_syncback_window(local: datetime) -> bool:
+    """Explicit predicate wrapping refuse_in_syncback_window (catches ONLY SyncBackWindowError)."""
+    try:
+        refuse_in_syncback_window(local)
+    except SyncBackWindowError:
+        return True
+    return False
+
+
+# @beacon[
+#   id=backup@library_due,
+#   slice_labels=opc-backup,
+#   kind=ast,
+#   comment=Decides whether hourly Library catch-up should run using an explicit SyncBackWindowError predicate, named check_root error recording, and local calendar-date comparison on library-last-run.json (raising loudly on unreadable/corrupt JSON with zero minutes-since-midnight arithmetic or GuardError swallow).,
+# ]
+def library_due(cat: Catalog, now_local: datetime, *, problems: list[str] | None = None) -> bool:
     local = now_local.astimezone()
     if (local.hour, local.minute) < (5, 15):
         return False
-    with contextlib.suppress(GuardError):
-        refuse_in_syncback_window(local)
-        try:
-            lib = check_root(cat.library_root, LIBRARY_ID, cat)
-        except GuardError:
+    if _in_syncback_window(local):
+        return False
+    try:
+        lib = check_root(cat.library_root, LIBRARY_ID, cat)
+    except GuardError as error:
+        if problems is not None:
+            problems.append(f"library_due: {error}")
+        return False
+    sets = [s for s in _library_sets(lib / "daily", LIBRARY_DAILY_RE) if s["receipt"]]
+    if sets and sets[-1]["at"].astimezone(local.tzinfo).date() == local.date():
+        extras: list[tuple[str, Any, str]] = []
+        if "M" in cat.groups:
+            extras.append(("memory", LIBRARY_MEMORY_RE, "M"))
+        if cat.library_repository:
+            extras.append(("nexus-data", LIBRARY_REPOSITORY_RE, "K"))
+
+        def present(folder: str, pattern: Any, group: str) -> bool:
+            good = [
+                s
+                for s in _library_sets(lib / folder, pattern)
+                if is_clean_group_receipt(((s["receipt"] or {}).get("items") or {}).get(group))
+            ]
+            return bool(good) and good[-1]["at"].astimezone(local.tzinfo).date() == local.date()
+
+        if all(present(*extra) for extra in extras):
             return False
-        sets = [s for s in _library_sets(lib / "daily", LIBRARY_DAILY_RE) if s["receipt"]]
-        if sets and sets[-1]["at"].astimezone(local.tzinfo).date() == local.date():
-            extras: list[tuple[str, Any, str]] = []
-            if "M" in cat.groups:
-                extras.append(("memory", LIBRARY_MEMORY_RE, "M"))
-            if cat.library_repository:
-                extras.append(("nexus-data", LIBRARY_REPOSITORY_RE, "K"))
-
-            def present(folder: str, pattern: Any, group: str) -> bool:
-                good = [
-                    s
-                    for s in _library_sets(lib / folder, pattern)
-                    if is_clean_group_receipt(((s["receipt"] or {}).get("items") or {}).get(group))
-                ]
-                return bool(good) and good[-1]["at"].astimezone(local.tzinfo).date() == local.date()
-
-            if all(present(*extra) for extra in extras):
+    last_path = cat.local_root / "receipts" / "library-last-run.json"
+    if last_path.exists():
+        last = json.loads(last_path.read_text(encoding="utf-8"))
+        if not isinstance(last, dict):
+            raise GuardError(f"{last_path}: expected JSON object, got {type(last).__name__}")
+        if last.get("outcome") == "failed":
+            raw_started = last.get("started_at")
+            if not isinstance(raw_started, str) or not raw_started.strip():
+                raise GuardError(f"{last_path}: failed run record is missing started_at")
+            started_dt = datetime.fromisoformat(raw_started.strip().replace("Z", "+00:00"))
+            if started_dt.tzinfo is None:
+                started_dt = started_dt.replace(tzinfo=timezone.utc)
+            if started_dt.astimezone(local.tzinfo).date() == local.date():
                 return False
-        last = read_json(cat.local_root / "receipts" / "library-last-run.json") or {}
-        when = _age_minutes(last.get("started_at"), local.astimezone(timezone.utc))
-        if last.get("outcome") == "failed" and when is not None and when < (local.hour * 60 + local.minute):
-            return False
-        return True
-    return False
+    return True
 
 
 def _library_line(item: dict[str, Any]) -> str:
@@ -4253,6 +4462,7 @@ def _library_guarded(
     weekly: bool | None = None,
     dry_run: bool = False,
     catch_up: bool = False,
+    writer_unit: str | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
     if catch_up and not library_due(cat, ports.clock.local_now()):
         return 0, None
@@ -4266,12 +4476,19 @@ def _library_guarded(
         "catch_up": catch_up,
     }
     try:
-        return _library_locked(cat, root, started, entry, weekly, dry_run, ports)
+        return _library_locked(
+            cat, root, started, entry, weekly, dry_run, ports, writer_unit=writer_unit or "job:wsl-backup-library"
+        )
     except Exception as error:  # noqa: BLE001
         entry.update(outcome="failed", error=f"{type(error).__name__}: {error}"[:400], finished_at=iso(ports.clock.utc_now()))
-        with contextlib.suppress(OSError):
-            if not dry_run:
+        if not dry_run:
+            try:
                 record_run(root, entry, "library-", allow_last_success=False)
+            except Exception as record_err:
+                raise RuntimeError(
+                    f"wsl-backup library {entry['set']} FAILED ({entry['error']}); "
+                    f"failed to record failure ({type(record_err).__name__}: {record_err})"
+                ) from error
         print(f"wsl-backup library {entry['set']} FAILED: {entry['error']}")
         return EXIT_FAILED, entry
 
@@ -4280,7 +4497,7 @@ def _library_guarded(
 #   id=backup@run_library,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Library job under run.lock, always labelled tier="library" (standalone: waits library_lock_wait_seconds=3600; catch-up from 1h: fast-path skip when not due, waits 0 and clean-skips when the lock is taken): builds credential-scrubbed daily (incl. N), memory, nexus-data, exports, and weekly sets outside SyncBack's window, runs per-domain Library thinning, keeps current-run.json running/library while building, and republishes health.json atomically.,
+#   comment=Library job under run.lock, always labelled tier="library" (standalone: waits library_lock_wait_seconds=3600; catch-up from 1h: fast-path skip when not due, waits 0 and clean-skips when the lock is taken): builds credential-scrubbed daily (incl. N), memory, nexus-data, exports, and weekly sets outside SyncBack's window, runs per-domain Library thinning, renews N-10 backup-due rings for each clean built set strictly after durable receipts, and republishes health.json atomically.,
 # ]
 def run_library(
     cat: Catalog,
@@ -4289,6 +4506,7 @@ def run_library(
     weekly: bool | None = None,
     dry_run: bool = False,
     catch_up: bool = False,
+    writer_unit: str | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
     ports = ports or default_ports()
     if catch_up and not library_due(cat, ports.clock.local_now()):
@@ -4308,39 +4526,17 @@ def run_library(
         if catch_up and not library_due(cat, ports.clock.local_now()):
             # Another Library run completed while we waited for the lock: nothing to build, no state written.
             return 0, None
-        write_current_run(root, {"state": "running", "tier": "library", "started_at": iso(started), "pid": os.getpid()})
-        try:
-            code, res = _library_guarded(cat, root, ports, weekly=weekly, dry_run=dry_run, catch_up=catch_up)
-            if res is None:
-                return 0, None
-            write_current_run(
-                root,
-                {
-                    "state": "finished",
-                    "tier": "library",
-                    "started_at": iso(started),
-                    "finished_at": iso(ports.clock.utc_now()),
-                    "pid": os.getpid(),
-                },
+        code, res = _library_guarded(
+            cat, root, ports, weekly=weekly, dry_run=dry_run, catch_up=catch_up, writer_unit=writer_unit
+        )
+        if res is None:
+            return 0, None
+        if not dry_run:
+            verdict = evaluate_health(
+                cat, root, ports.systemd, ports.clock.utc_now(), decisions_dir=cat.decisions_dir, published_by_tier="library"
             )
-            if not dry_run:
-                verdict = evaluate_health(
-                    cat, root, ports.systemd, ports.clock.utc_now(), decisions_dir=cat.decisions_dir, published_by_tier="library"
-                )
-                publish_health(verdict, root)
-            return code, res
-        finally:
-            with contextlib.suppress(OSError):
-                write_current_run(
-                    root,
-                    {
-                        "state": "finished",
-                        "tier": "library",
-                        "started_at": iso(started),
-                        "finished_at": iso(ports.clock.utc_now()),
-                        "pid": os.getpid(),
-                    },
-                )
+            publish_health(verdict, root)
+        return code, res
 
 
 def _library_locked(
@@ -4351,6 +4547,8 @@ def _library_locked(
     weekly: bool | None,
     dry_run: bool,
     ports: BackupPorts,
+    *,
+    writer_unit: str = "job:wsl-backup-library",
 ) -> tuple[int, dict[str, Any]]:
     clock = time.monotonic()
     title = f"wsl-backup library {entry['set']}"
@@ -4407,6 +4605,7 @@ def _library_locked(
 
     ctx: dict[str, Any] = {"lib": lib, "b_staged": None}
     entry.update(sets={}, items={}, failures=[], problems=[], moved=[], notes=[])
+    clean_sets: dict[str, tuple[str, Path]] = {}
     refused: str | None = None
     try:
         secrets_, ctx["b_staged"], secret_problems = collect_library_secrets(cat, sources, zl)
@@ -4449,6 +4648,9 @@ def _library_locked(
             try:
                 _move_in(tmpdir, final, ports.clock)
                 entry["moved"].append(sname)
+                due_key = LIBRARY_DUE_KEY_BY_KIND.get(kind)
+                if due_key and not failures and items and all(is_clean_group_receipt(i) for i in items.values()):
+                    clean_sets[due_key] = (sname, final / "receipt.json")
             except SyncBackWindowError as error:
                 refused = str(error)
                 break
@@ -4476,15 +4678,33 @@ def _library_locked(
         entry["problems"] += probs
 
     outcome = "failed" if entry["failures"] else "refused" if refused else "ok"
+    finished_dt = ports.clock.utc_now()
     entry.update(
         outcome=outcome,
-        finished_at=iso(ports.clock.utc_now()),
+        finished_at=iso(finished_dt),
         seconds=round(time.monotonic() - clock, 1),
         reason=refused,
         expected=bool(refused and not entry["failures"]),
     )
     if not dry_run:
         record_run(root, {k: v for k, v in entry.items() if k != "items"}, "library-", allow_last_success=(outcome == "ok"))
+        vouched_keys = [k for k in LIBRARY_DUE_KEY_ORDER if k in clean_sets]
+        if outcome in ("ok", "degraded") and vouched_keys:
+            durable_paths = [
+                root / "receipts" / "runs.jsonl",
+                root / "receipts" / "library-last-run.json",
+                *(clean_sets[k][1] for k in vouched_keys),
+            ]
+            _fsync_durable_paths(durable_paths)
+            receipt_ref = ", ".join(f"library:{clean_sets[k][0]}" for k in vouched_keys)
+            entry["due_rings"] = _call_due_ring(
+                ports,
+                cat,
+                vouched_keys,
+                writer_unit=writer_unit,
+                receipt_ref=receipt_ref,
+                finished_at=finished_dt,
+            )
     print(f"{title} {outcome}{' (dry run)' if dry_run else ''} {entry['seconds']}s · moved {len(entry['moved'])} · rotated {len(entry['thinning']['removed'])}")
     return (EXIT_FAILED if entry["failures"] else 0), entry
 
@@ -4594,8 +4814,7 @@ def _verify_db(cat: Catalog, folder: Path, group: str, entry: dict[str, Any], st
         with contextlib.closing(sqlite3.connect(f"file:{urllib.parse.quote(str(staged))}?mode=ro", uri=True)) as db:
             check = db.execute("PRAGMA quick_check").fetchone()[0]
             size = db.execute("PRAGMA page_size").fetchone()[0] * db.execute("PRAGMA page_count").fetchone()[0]
-            names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            rows = {t: db.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0] for t in empty_tables if t in names}
+            rows = {t: db.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0] for t in empty_tables}
     finally:
         _drop_staged([staged], cat, stage_zone)
     out: dict[str, Any] = {
@@ -4696,7 +4915,17 @@ def _tar_verdict(cat: Catalog, group: str, results: list[dict[str, Any]], librar
 
 def _verify_delta(snap: dict[str, Any], group: str, by_name: dict[str, dict[str, Any]], manifests: dict[tuple[str, str], Any]) -> tuple[str | None, Any]:
     result = ((snap["receipt"] or {}).get("groups") or {}).get(group) or {}
-    manifest = manifests.setdefault((snap["name"], group), _load_manifest(snap["path"], group))
+    key_m = (snap["name"], group)
+    if key_m not in manifests:
+        mpath = Path(snap["path"]) / f"{group}-manifest.json.gz"
+        if not mpath.exists():
+            manifests[key_m] = None
+        else:
+            try:
+                manifests[key_m] = _load_manifest(snap["path"], group)
+            except (OSError, ValueError, EOFError, gzip.BadGzipFile):
+                manifests[key_m] = None
+    manifest = manifests[key_m]
     if not manifest or not isinstance(manifest.get("files"), dict):
         return f"{snap['name']}: its {group} manifest is missing or unreadable", None
     base_name = result.get("base")
@@ -4707,7 +4936,17 @@ def _verify_delta(snap: dict[str, Any], group: str, by_name: dict[str, dict[str,
     base_g = (((base or {}).get("receipt") or {}).get("groups") or {}).get(group) or {}
     if not base or not isinstance(base_g, dict) or base_g.get("status") != "ok" or base_g.get("mode") != "full":
         return f"{snap['name']}: its {group} base {base_name} is missing or holds no full {group}", manifest
-    base_files = (manifests.setdefault((str(base_name), group), _load_manifest(base["path"], group)) or {}).get("files") or {}
+    base_key = (str(base_name), group)
+    if base_key not in manifests:
+        bmpath = Path(base["path"]) / f"{group}-manifest.json.gz"
+        if not bmpath.exists():
+            manifests[base_key] = None
+        else:
+            try:
+                manifests[base_key] = _load_manifest(base["path"], group)
+            except (OSError, ValueError, EOFError, gzip.BadGzipFile):
+                manifests[base_key] = None
+    base_files = (manifests[base_key] or {}).get("files") or {}
     wrong = [
         rel
         for rel, e in manifest["files"].items()
@@ -4752,7 +4991,11 @@ def _verify_delete_receipts(root: Path) -> dict[str, Any]:
         if not entry.name.endswith(".json") or entry.name.startswith("."):
             continue
         checked += 1
-        data = read_json(entry.path)
+        try:
+            data = read_json(entry.path)
+        except (OSError, ValueError) as err:
+            errors.append(f"{entry.name}: unreadable JSON ({err})")
+            continue
         if not isinstance(data, dict):
             errors.append(f"{entry.name}: unreadable JSON")
             continue
@@ -4837,7 +5080,7 @@ def _verify_plan_local(cat: Catalog, snaps: list[dict[str, Any]], snapshot: str 
 #   id=backup@run_verify,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Full or single-snapshot verification under run.lock (verify_lock_wait_seconds=3600): picks only clean receipts (an operator-named incomplete group reports its missing-required failure instead of a green pass), decodes Group G through the strict NEXUS v1 envelope reader, and checks SHA-256 checksums, tar/JSON/SQLite integrity (including Group N and inline SQLite without cap), C/S delta manifests, offline git fsck, Library copies, and mirrored delete receipts in receipts/deletes/.,
+#   comment=Full or single-snapshot verification under run.lock (verify_lock_wait_seconds=3600): picks only clean receipts (an operator-named incomplete group reports its missing-required failure instead of a green pass), decodes Group G through the strict NEXUS v1 envelope reader, checks SHA-256 checksums, tar/JSON/SQLite integrity (including Group N and inline SQLite without cap), C/S delta manifests, offline git fsck, Library copies, and mirrored delete receipts, and renews the N-10 verify due ring strictly after durable receipts on full verify success.,
 # ]
 def run_verify(
     cat: Catalog,
@@ -4859,19 +5102,8 @@ def run_verify(
     with run_lock(cat, cat.verify_lock_wait_seconds, "verify") as lock:
         if lock["busy"]:
             return _busy_skip(cat, lock, entry, root, f"wsl-backup verify {vname}", ports.clock.utc_now(), prefix)
-        write_current_run(root, {"state": "running", "tier": "verify", "started_at": iso(started), "pid": os.getpid()})
         try:
             code, res = _verify_locked(cat, root, zones_, entry, snapshot, prefix, ports)
-            write_current_run(
-                root,
-                {
-                    "state": "finished",
-                    "tier": "verify",
-                    "started_at": iso(started),
-                    "finished_at": iso(ports.clock.utc_now()),
-                    "pid": os.getpid(),
-                },
-            )
             verdict = evaluate_health(
                 cat, root, ports.systemd, ports.clock.utc_now(), decisions_dir=cat.decisions_dir, published_by_tier="verify"
             )
@@ -4884,26 +5116,19 @@ def run_verify(
                 finished_at=iso(ports.clock.utc_now()),
                 failures=[f"verify crashed: {type(error).__name__}: {error}"[:400]],
             )
-            with contextlib.suppress(OSError):
+            try:
                 record_run(root, entry, prefix, allow_last_success=False)
                 verdict = evaluate_health(
                     cat, root, ports.systemd, ports.clock.utc_now(), decisions_dir=cat.decisions_dir, published_by_tier="verify"
                 )
                 publish_health(verdict, root)
+            except Exception as record_err:
+                raise RuntimeError(
+                    f"wsl-backup verify {vname} FAILED ({entry['error']}); "
+                    f"failed to record failure ({type(record_err).__name__}: {record_err})"
+                ) from error
             print(f"wsl-backup verify {vname} FAILED: {entry['error']}")
             return EXIT_FAILED, entry
-        finally:
-            with contextlib.suppress(OSError):
-                write_current_run(
-                    root,
-                    {
-                        "state": "finished",
-                        "tier": "verify",
-                        "started_at": iso(started),
-                        "finished_at": iso(ports.clock.utc_now()),
-                        "pid": os.getpid(),
-                    },
-                )
 
 
 def _verify_locked(
@@ -4922,7 +5147,8 @@ def _verify_locked(
     by_name = {s["name"]: s for s in snaps}
     if snapshot and (snapshot not in by_name or not by_name[snapshot]["receipt"]):
         raise GuardError(f"no readable snapshot {snapshot}")
-    previous = read_json(root / "receipts" / f"{prefix}last-run.json") or {}
+    prev_path = root / "receipts" / f"{prefix}last-run.json"
+    previous = (read_json(prev_path) or {}) if prev_path.exists() else {}
     cleaned, problems = _cleanup_leftovers(cat, zones_)
     entry.update(cleaned=cleaned, problems=problems)
     checks: dict[str, dict[str, Any]] = {}
@@ -5163,7 +5389,14 @@ def _verify_locked(
         for r in results.get(key, []):
             members.update(r["members"])
         if group in ("C", "S") and verdict["status"] == "ok" and gentry.get("mode") in ("delta", "full", None):
-            manifest = _load_manifest(snap["path"], group) or {}
+            mpath = Path(snap["path"]) / f"{group}-manifest.json.gz"
+            if not mpath.exists():
+                manifest = {}
+            else:
+                try:
+                    manifest = _load_manifest(snap["path"], group) or {}
+                except (OSError, ValueError, EOFError, gzip.BadGzipFile):
+                    manifest = {}
             files_m = manifest.get("files") if isinstance(manifest.get("files"), dict) else None
             if files_m is None and (group == "C" or (gentry.get("mode") == "delta")):
                 verdict.update(status="failed", error=f"its {group} manifest is missing or unreadable")
@@ -5189,7 +5422,7 @@ def _verify_locked(
         deltas_chk: dict[str, Any] = {"status": "ok", "checked": 0, "errors": []}
         for snap in [by_name[snapshot]] if snapshot else snaps:
             dg = ((snap["receipt"] or {}).get("groups") or {}).get(dgroup) or {}
-            if dg.get("status") == "ok" and dg.get("mode") in ("delta", "full") and _load_manifest(snap["path"], dgroup) is not None:
+            if dg.get("status") == "ok" and dg.get("mode") in ("delta", "full") and (Path(snap["path"]) / f"{dgroup}-manifest.json.gz").exists():
                 deltas_chk["checked"] += 1
                 prob, _ = _verify_delta(snap, dgroup, by_name, manifests)
                 if prob:
@@ -5221,15 +5454,31 @@ def _verify_locked(
         for warning in check.get("warnings") or []:
             warnings.append(f"{key}: {warning}"[:300])
 
+    verify_finished_dt = ports.clock.utc_now()
     entry.update(
         outcome="failed" if failures else "ok",
-        finished_at=iso(ports.clock.utc_now()),
+        finished_at=iso(verify_finished_dt),
         seconds=round(time.monotonic() - clock, 1),
         failures=failures,
         warnings=warnings,
         checks={k: {f: v for f, v in c.items() if f not in ("warnings",)} for k, c in checks.items()},
     )
     record_run(root, entry, prefix, allow_last_success=(not failures))
+    if snapshot is None and not failures:
+        durable_paths = [
+            root / "receipts" / "runs.jsonl",
+            root / "receipts" / f"{prefix}last-run.json",
+            root / "receipts" / f"{prefix}last-success.json",
+        ]
+        _fsync_durable_paths(durable_paths)
+        entry["due_rings"] = _call_due_ring(
+            ports,
+            cat,
+            ["verify"],
+            writer_unit="job:wsl-backup-weekly",
+            receipt_ref=f"verify:{entry['verify']}",
+            finished_at=verify_finished_dt,
+        )
     print(
         f"wsl-backup verify {entry['verify']} {entry['outcome']} {entry['seconds']}s · "
         + f"{len(checks)} checks"
@@ -5288,11 +5537,59 @@ def _sudo_cmd(*command: str, input_text: str | None = None) -> str:
     return done.stdout
 
 
+def _verify_timers_in_unit_registry(
+    timers: Sequence[str],
+    *,
+    expected_manager: str = "system",
+    ownership_config: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Enforce X-12 enable-time gate: every timer to install/enable must be declared in [[units]] with matching manager."""
+    reg_path = Path(ownership_config) if ownership_config is not None else DEFAULT_OWNERSHIP_CONFIG
+    try:
+        data = tomllib.loads(reg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise GuardError(f"X-12 unit registry unreadable ({reg_path}): {error}") from error
+    raw_units = data.get("units")
+    if not isinstance(raw_units, list) or not raw_units:
+        raise GuardError(f"X-12 unit registry invalid ({reg_path}): missing non-empty [[units]] table")
+    by_timer: dict[str, dict[str, Any]] = {}
+    for idx, row in enumerate(raw_units):
+        if not isinstance(row, dict):
+            raise GuardError(f"X-12 unit registry invalid ({reg_path}): units[{idx}] must be a table")
+        timer_name = row.get("timer")
+        if isinstance(timer_name, str) and timer_name.strip():
+            by_timer[timer_name.strip()] = row
+    matched: dict[str, dict[str, Any]] = {}
+    for timer in timers:
+        row = by_timer.get(timer)
+        if row is None:
+            raise GuardError(
+                f"X-12 unit registry refusal: timer {timer!r} is absent from {reg_path} [[units]]"
+            )
+        mgr = row.get("manager")
+        if mgr != expected_manager:
+            raise GuardError(
+                f"X-12 unit registry refusal: timer {timer!r} declares manager={mgr!r}, expected {expected_manager!r}"
+            )
+        expected_service = timer.removesuffix(".timer") + ".service"
+        if row.get("unit") != expected_service:
+            raise GuardError(
+                f"X-12 unit registry refusal: timer {timer!r} pairs with unit={row.get('unit')!r}, expected {expected_service!r}"
+            )
+        halt_class = row.get("halt_class")
+        if halt_class not in ("pause", "run"):
+            raise GuardError(
+                f"X-12 unit registry refusal: timer {timer!r} has invalid halt_class={halt_class!r}"
+            )
+        matched[timer] = row
+    return matched
+
+
 # @beacon[
 #   id=backup@install_or_show_units,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=CLI entry behind oc.sh backup units [--install]: dynamically discovers all wsl-backup-* unit templates, renders them with canonical stable_entry paths, installs them alongside History capture units via sudo -n with daemon-reload and enable --now, and prints timer and service status.,
+#   comment=CLI entry behind oc.sh backup units [--install]: dynamically discovers all wsl-backup-* unit templates (zero History capture coupling), enforces the X-12 config/field_ownership.toml [[units]] enable-time registry gate before installing or enabling any timer, renders templates with canonical stable_entry paths, installs via sudo -n with daemon-reload and enable --now, and prints timer and service status.,
 # ]
 def install_or_show_units(
     cat_or_cfg: Catalog | dict[str, Any],
@@ -5301,15 +5598,14 @@ def install_or_show_units(
     unit_dir: Path | None = None,
     unit_source_dir: Path | None = None,
     origin: str | None = None,
+    ownership_config: Path | None = None,
 ) -> int:
-    """Show or install all dynamically discovered wsl-backup-* units alongside History capture units."""
-    import history_capture_units
-
+    """Show or install all dynamically discovered wsl-backup-* units under the X-12 [[units]] registry gate."""
     src = Path(unit_source_dir) if unit_source_dir is not None else UNIT_SOURCE_DIR
     target_dir = Path(unit_dir) if unit_dir is not None else UNIT_DIR
     all_units, timers = discover_units(src)
     if install:
-        history_capture_units.install_capture_units()
+        _verify_timers_in_unit_registry(timers, expected_manager="system", ownership_config=ownership_config)
         for name, text in render_units(cat_or_cfg, unit_source_dir=src, origin=origin).items():
             target = target_dir / name
             current = target.read_text(encoding="utf-8") if target.exists() else None
@@ -5321,13 +5617,13 @@ def install_or_show_units(
         if timers:
             _sudo_cmd("systemctl", "enable", "--now", *timers)
     done = subprocess.run(
-        ["systemctl", "list-timers", "--all", *timers, history_capture_units.TIMER],
+        ["systemctl", "list-timers", "--all", *timers],
         capture_output=True,
         text=True,
         timeout=60,
     )
     print((done.stdout or done.stderr).strip())
-    for service in (u for u in (*all_units, history_capture_units.SERVICE) if u.endswith(".service")):
+    for service in (u for u in all_units if u.endswith(".service")):
         shown = subprocess.run(
             ["systemctl", "show", service, "-p", "Result", "-p", "ExecMainStatus", "-p", "ExecMainExitTimestamp"],
             capture_output=True,
@@ -5344,19 +5640,23 @@ def list_snapshots_summary(cat: Catalog) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for snap in list_snapshots(root):
         rec = snap["receipt"] or {}
-        total_bytes = 0
-        with contextlib.suppress(OSError):
+        total_bytes: int | None = None
+        bytes_error: str | None = None
+        try:
             total_bytes = sum(e.stat(follow_symlinks=False).st_size for e in os.scandir(snap["path"]))
-        rows.append(
-            {
-                "snapshot": snap["name"],
-                "tier": snap["tier"],
-                "label": snap["label"],
-                "at": iso(snap["at"]),
-                "groups": sorted((rec.get("groups") or {}).keys()),
-                "depends_on": rec.get("depends_on") or [],
-                "bytes": total_bytes,
-                "readable": bool(snap["receipt"]),
-            }
-        )
+        except OSError as error:
+            bytes_error = f"not known ({error})"
+        row: dict[str, Any] = {
+            "snapshot": snap["name"],
+            "tier": snap["tier"],
+            "label": snap["label"],
+            "at": iso(snap["at"]),
+            "groups": sorted((rec.get("groups") or {}).keys()),
+            "depends_on": rec.get("depends_on") or [],
+            "bytes": total_bytes,
+            "readable": bool(snap["receipt"]),
+        }
+        if bytes_error is not None:
+            row["bytes_error"] = bytes_error
+        rows.append(row)
     return rows

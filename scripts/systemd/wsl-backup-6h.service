@@ -11,7 +11,10 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 # Waits up to six_hour_lock_wait_seconds (3600 s, inside TimeoutStartSec=5400) for a running morning daily, library,
 # or 15-minute backup; the 15-minute runs it displaces are recorded as expected skips.
 ExecStart=/bin/bash "@OC_SH@" backup run --tier 6h
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# Hung-run deadline basis: 15 healthy runs, longest 89.5 s (2026-12-11 05:20 UTC); existing 5400 s kept; measured 2026-12-14; Dan [ap:ERSQ0A].
 TimeoutStartSec=5400
+TimeoutStopSec=5400
 Nice=10
 IOSchedulingClass=idle
 ProtectSystem=full

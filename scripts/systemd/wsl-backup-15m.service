@@ -11,7 +11,10 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 # A run takes seconds: the explicit allowlist (Group A) and the engine database (SQLite Group N) are snapshotted, and
 # the one health verdict is published as ok, degraded or red. The tool skips itself when another run holds its lock.
 ExecStart=/bin/bash "@OC_SH@" backup run --tier 15m
-TimeoutStartSec=600
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# Hung-run deadline basis: 354 healthy runs, longest 356.6 s (2026-12-13 19:45 UTC); twice 713 s < 3600 s floor; measured 2026-12-14; Dan [ap:ERSQ0A].
+TimeoutStartSec=3600
+TimeoutStopSec=3600
 Nice=10
 IOSchedulingClass=idle
 ProtectSystem=full
