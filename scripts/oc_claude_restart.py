@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""oc_claude_restart.py — synchronous Claude host warm restart, offline compaction, operation status, and --close-covered.
+"""oc_claude_restart.py — synchronous Claude host warm restart, account switch, offline compaction, operation status, and --close-covered.
 
   oc.sh claude_restart                                          # synchronous warm restart (answers from ready line)
+  oc.sh claude_restart --account <LABEL> [--expected-active <LABEL>] [--operation-id <ID>]
   oc.sh claude_restart --compact-store [--warm] [--host-already-stopped]
   oc.sh claude_restart --status <ID> | --operations [--all] [--json]
   oc.sh claude_restart --close-covered [--socket-path PATH] [--json]
@@ -126,7 +127,7 @@ def close_covered(
 #   id=opc@oc_claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,opc-runtime-code,opc-runtime-compat,
 #   kind=ast,
-#   comment=Synchronous CLI entry for oc.sh claude_restart: standalone --close-covered over Room.open_sessions(engine='claude'|'antigravity') + sessions.owes_work + real oc_seat.cmd_close, or direct delegation to claude_headless.restart.main (warm restart, --compact-store [--warm] [--host-already-stopped], --status ID, --operations) with zero detached subprocesses, popups, or settlement loops.,
+#   comment=Synchronous CLI entry for oc.sh claude_restart: standalone --close-covered over Room.open_sessions(engine='claude'|'antigravity') + sessions.owes_work + real oc_seat.cmd_close, or direct delegation to claude_headless.restart.main (warm restart, --account LABEL [--expected-active LABEL], --compact-store [--warm] [--host-already-stopped], --status ID, --operations) with zero detached subprocesses, popups, or settlement loops.,
 # ]
 def main(
     argv: Sequence[str] | None = None,
