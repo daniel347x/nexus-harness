@@ -192,8 +192,8 @@ def _seed_deadline(
 def _seed_login_selection(store: Store, *, label: str = "max-a", email: str = "dan-a@example.com") -> None:
     with store.write("login") as tx:
         tx.execute(
-            "INSERT INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at, selected_by) "
-            "VALUES ('claude', ?, '/tmp/claude-a', ?, 'acct-a/org-a', 3, '2026-12-15T20:00:00Z', 'cc-primary')",
+            "INSERT INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at) "
+            "VALUES ('claude', ?, '/tmp/claude-a', ?, 'acct-a/org-a', 3, '2026-12-15T20:00:00Z')",
             (label, email),
         )
 

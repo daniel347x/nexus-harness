@@ -218,8 +218,8 @@ def _stage_f1_login_and_config(
     primary_scope = "acct-uuid-1/org-uuid-1"
     with store.write("login") as tx:
         tx.execute(
-            "INSERT INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at, selected_by) "
-            "VALUES ('claude', 'primary-login', 'default', ?, ?, 1, '2026-12-15T00:00:00Z', 'cc-seed')",
+            "INSERT INTO login_selection (engine, label, config_dir, identity, scope, version, selected_at) "
+            "VALUES ('claude', 'primary-login', 'default', ?, ?, 1, '2026-12-15T00:00:00Z')",
             (primary_id, primary_scope),
         )
         tx.execute(

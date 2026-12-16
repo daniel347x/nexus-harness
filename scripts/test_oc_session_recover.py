@@ -656,8 +656,8 @@ def test_end_to_end_three_field_host_resume_with_f5_x20_double(
     with eng.write("login") as tx:
         tx.execute(
             "INSERT OR REPLACE INTO login_selection "
-            "(engine, label, config_dir, identity, scope, version, selected_at, selected_by) "
-            "VALUES ('claude', 'rec-login', 'default', ?, ?, 1, '2026-12-16T00:00:00Z', 'cc-test-seed')",
+            "(engine, label, config_dir, identity, scope, version, selected_at) "
+            "VALUES ('claude', 'rec-login', 'default', ?, ?, 1, '2026-12-16T00:00:00Z')",
             (rec_id, rec_scope),
         )
 

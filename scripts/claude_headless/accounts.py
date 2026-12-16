@@ -1105,7 +1105,6 @@ def commit_selection(
     expected_version: int,
     *,
     store: Any,
-    selected_by: str,
     registry_file: str | Path | None = None,
     auth_reader: Callable[[str | None], dict[str, Any]] | None = None,
     profile_reader: Callable[[str | None], dict[str, Any]] | None = None,
@@ -1114,8 +1113,6 @@ def commit_selection(
     """Commit `target = {label, config_dir, identity, scope}` into `login_selection` via `Store.write('login')`."""
     if isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 0:
         raise ValueError(f"expected_version must be a non-negative integer, got {expected_version!r}")
-    if not isinstance(selected_by, str) or not selected_by.strip():
-        raise ValueError("selected_by must be a non-empty actor string")
     for field in ("label", "config_dir", "identity", "scope"):
         val = target.get(field)
         if not isinstance(val, str) or not val.strip():
@@ -1172,7 +1169,7 @@ def commit_selection(
 
     with store.write("login") as tx:
         row = tx.execute(
-            "SELECT engine, label, config_dir, identity, scope, version, selected_at, selected_by "
+            "SELECT engine, label, config_dir, identity, scope, version, selected_at "
             "FROM login_selection WHERE engine = 'claude'"
         ).fetchone()
         if row is not None and (
@@ -1198,21 +1195,20 @@ def commit_selection(
         new_version = current_version + 1
         tx.execute(
             """INSERT INTO login_selection (
-                   engine, label, config_dir, identity, scope, version, selected_at, selected_by
-               ) VALUES ('claude', ?, ?, ?, ?, ?, ?, ?)
+                   engine, label, config_dir, identity, scope, version, selected_at
+               ) VALUES ('claude', ?, ?, ?, ?, ?, ?)
                ON CONFLICT(engine) DO UPDATE SET
                    label = excluded.label,
                    config_dir = excluded.config_dir,
                    identity = excluded.identity,
                    scope = excluded.scope,
                    version = excluded.version,
-                   selected_at = excluded.selected_at,
-                   selected_by = excluded.selected_by""",
-            (label, config_dir, identity_val, scope_val, new_version, selected_at, selected_by),
+                   selected_at = excluded.selected_at""",
+            (label, config_dir, identity_val, scope_val, new_version, selected_at),
         )
         saved = dict(
             tx.execute(
-                "SELECT engine, label, config_dir, identity, scope, version, selected_at, selected_by "
+                "SELECT engine, label, config_dir, identity, scope, version, selected_at "
                 "FROM login_selection WHERE engine = 'claude'"
             ).fetchone()
         )
@@ -1228,26 +1224,22 @@ def record_signin(
     label: str,
     *,
     store: Any,
-    signed_in_by: str,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Record an interactive sign-in timestamp in `login_signins` inside `Store.write('login')` (§3.8)."""
     if not valid_label(label):
         raise ValueError("account label must contain only lowercase letters, digits or hyphens")
-    if not isinstance(signed_in_by, str) or not signed_in_by.strip():
-        raise ValueError("signed_in_by must be a non-empty string")
     login_schema.ensure(store)
     signed_in_at = _now_iso(now)
     with store.write("login") as tx:
         tx.execute(
-            """INSERT INTO login_signins (label, signed_in_at, signed_in_by)
-               VALUES (?, ?, ?)
+            """INSERT INTO login_signins (label, signed_in_at)
+               VALUES (?, ?)
                ON CONFLICT(label) DO UPDATE SET
-                   signed_in_at = excluded.signed_in_at,
-                   signed_in_by = excluded.signed_in_by""",
-            (label, signed_in_at, signed_in_by),
+                   signed_in_at = excluded.signed_in_at""",
+            (label, signed_in_at),
         )
-    return {"label": label, "signed_in_at": signed_in_at, "signed_in_by": signed_in_by}
+    return {"label": label, "signed_in_at": signed_in_at}
 
 
 def private_store_name(name: str) -> bool:

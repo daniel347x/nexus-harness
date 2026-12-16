@@ -70,8 +70,8 @@ def _open_engine(tmp_path: Path) -> EngineStore:
     with store.write("login") as tx:
         tx.execute(
             "INSERT OR REPLACE INTO login_selection "
-            "(engine, label, config_dir, identity, scope, version, selected_at, selected_by) "
-            "VALUES ('claude', 'c2b-login', 'default', ?, ?, 1, '2026-12-16T00:00:00Z', 'cc-test-seed')",
+            "(engine, label, config_dir, identity, scope, version, selected_at) "
+            "VALUES ('claude', 'c2b-login', 'default', ?, ?, 1, '2026-12-16T00:00:00Z')",
             (_C2B_ID, _C2B_SCOPE),
         )
     from engine.neon_gate import schema as neon_gate_schema

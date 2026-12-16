@@ -3179,15 +3179,6 @@ owner_script = "claude_headless.accounts.commit_selection"
 moment = "ISO-8601 UTC timestamp of the selection commit"
 
 [[fields]]
-block = "engine.login.login_selection"
-field = "selected_by"
-plane = "managed"
-table = "login_selection"
-column = "selected_by"
-owner_script = "claude_headless.accounts.commit_selection"
-moment = "attested caller identity (role:primary/role:allocator session or job:oc-login-watch or activation/restart)"
-
-[[fields]]
 block = "engine.login.login_signins"
 field = "label"
 plane = "managed"
@@ -3204,15 +3195,6 @@ table = "login_signins"
 column = "signed_in_at"
 owner_script = "claude_headless.accounts.record_signin"
 moment = "ISO-8601 UTC timestamp recorded immediately after interactive browser sign-in succeeds"
-
-[[fields]]
-block = "engine.login.login_signins"
-field = "signed_in_by"
-plane = "managed"
-table = "login_signins"
-column = "signed_in_by"
-owner_script = "claude_headless.accounts.record_signin"
-moment = "actor identity recorded at the interactive login act"
 
 [[fields]]
 block = "engine.login.login_watch_registry"

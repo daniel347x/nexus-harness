@@ -149,7 +149,6 @@ def _setup_accounts_fixture(tmp_path: Path) -> dict[str, Any]:
         personal_target,
         0,
         store=eng,
-        selected_by="seed",
         registry_file=registry_file,
         auth_reader=auth_reader,
         profile_reader=profile_reader,
@@ -298,12 +297,20 @@ def test_account_switch_committed_happy_path_and_pane_row_shape(
         assert report["new_host"]["pid"] == 41002
         assert "Account-switch restart completed: account work (committed)" in restart_record.warm_outcome_text(report)
 
-        # login_selection advanced v1 personal -> v2 work with default actor 'claude-restart'.
+        # login_selection advanced v1 personal -> v2 work with exact §3.8 columns (no actor column).
         sel = Room(eng).login_selection()
         assert sel["ok"] is True
         assert sel["data"]["label"] == "work"
         assert sel["data"]["version"] == 2
-        assert sel["data"]["selected_by"] == "claude-restart"
+        assert set(sel["data"]) == {
+            "engine",
+            "label",
+            "config_dir",
+            "identity",
+            "scope",
+            "version",
+            "selected_at",
+        }
 
         # Committed restart_operations row matches transcription-pane/claude_accounts.py::_public_operation verbatim.
         row = restart_record.read_operations(root, "op-acct-commit")
@@ -392,7 +399,7 @@ def test_account_switch_unchanged_preserves_version_and_uses_i3_caller(
         assert after["version"] == 1
         assert after["selected_at"] == before["selected_at"]
 
-        # Verify I-3 caller identity is written on a real commit.
+        # Verify a subsequent real commit advances version with exact §3.8 columns (no actor column).
         report2 = restart.account_switch_restart(
             account_target="work",
             expected_active="personal",
@@ -416,7 +423,18 @@ def test_account_switch_unchanged_preserves_version_and_uses_i3_caller(
             notice_fn=lambda msg: None,
         )
         assert report2["selection_answer"] == "committed"
-        assert Room(eng).login_selection()["data"]["selected_by"] == "cc-operator-1"
+        sel2 = Room(eng).login_selection()["data"]
+        assert sel2["label"] == "work"
+        assert sel2["version"] == 2
+        assert set(sel2) == {
+            "engine",
+            "label",
+            "config_dir",
+            "identity",
+            "scope",
+            "version",
+            "selected_at",
+        }
     finally:
         eng.close()
 
@@ -629,7 +647,6 @@ def test_post_stop_selection_moved_race_keeps_newer_choice_and_starts_replacemen
                 other_target,
                 1,
                 store=eng,
-                selected_by="concurrent-writer",
                 registry_file=fx["registry_file"],
                 auth_reader=fx["auth_reader"],
                 profile_reader=fx["profile_reader"],
@@ -699,7 +716,15 @@ def test_post_stop_selection_moved_race_keeps_newer_choice_and_starts_replacemen
         sel = Room(eng).login_selection()["data"]
         assert sel["label"] == "other"
         assert sel["version"] == 2
-        assert sel["selected_by"] == "concurrent-writer"
+        assert set(sel) == {
+            "engine",
+            "label",
+            "config_dir",
+            "identity",
+            "scope",
+            "version",
+            "selected_at",
+        }
 
         # Persisted restart_operations row records both selection_answer and new_host_pid, compatible with App reader.
         row = restart_record.read_operations(root, "op-race-moved")
