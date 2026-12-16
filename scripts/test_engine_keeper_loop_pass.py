@@ -1035,3 +1035,124 @@ def test_default_keeper_and_mail_step_load_declared_catalog_and_fail_loud_on_cor
             allocator_providers.load_provider_data.cache_clear()
     finally:
         store.close()
+
+
+def test_nonzero_launch_exit_fails_loud_and_suppresses_watchdog_for_pass_and_settler(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WO 3 (F10): nonzero systemd-run exit is an error, never appended to launched/settlers_launched or WATCHDOG=1."""
+    import subprocess
+    from engine.msg import store as msg_store
+
+    store = _open_store(tmp_path)
+    try:
+        with store.write("state") as tx:
+            _seed_session(tx, "cc-mgr", role="manager")
+            _seed_session(tx, "cc-target", engine="claude")
+            _seed_session(tx, "ses-oc", engine="opencode")
+            m_pass = _insert_msg(tx, key="wo3-pass", to="cc-target", body="deliver me")
+            m_settle = _insert_msg(tx, key="wo3-settle", to="ses-oc", body="settle me")
+            tx.execute(
+                """UPDATE messages
+                      SET state = 'passing', passed_to = 'ses-oc', claims = 1,
+                          native_id = 'oc-nat-1', claim_pid = 99991,
+                          claim_start = 12345, claim_boot = 'boot-old', marked_at = 950.0
+                    WHERE id = ?""",
+                (m_settle,),
+            )
+
+        def _oracle(pid: Any, *_a: Any, **_kw: Any) -> str:
+            return "gone" if pid == 99991 else "alive"
+
+        # 1. Default _default_launch_unit (launch_unit=None) with subprocess.run returning exit 1.
+        monkeypatch.setattr(
+            msg_store.subprocess,
+            "run",
+            lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Failed to connect to bus"),
+        )
+        notified_default: list[str] = []
+        keeper_default = Keeper(
+            store,
+            clock=lambda: 1010.0,
+            notify=notified_default.append,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            launch_unit=None,
+            read_proc=_oracle,
+            exts=_empty_exts(),
+            catalog=_CATALOG,
+        )
+        keeper_default.run(passes=1, sleep=lambda _s: None)
+        err_out = capsys.readouterr().err
+        assert notified_default == ["READY=1"]  # WATCHDOG=1 suppressed!
+        assert "Failed to connect to bus" in err_out
+
+        # Direct Mail.step with default launcher records errors for both pass and settler, launches neither.
+        res_default = Mail(store, clock=lambda: 1010.0).step(
+            halt_lock_path=tmp_path / "no-halt.lock",
+            launch_unit=None,
+            read_proc=_oracle,
+            exts=_empty_exts(),
+            catalog=_CATALOG,
+        )
+        assert res_default["launched"] == []
+        assert res_default["settlers_launched"] == []
+        assert any(f"launch-pass:M-{m_pass}" in e and "Failed to connect to bus" in e for e in res_default["errors"])
+        assert any(f"launch-settle:M-{m_settle}" in e and "Failed to connect to bus" in e for e in res_default["errors"])
+
+        # 2. Injected launcher returning nonzero CompletedProcess directly (without raising).
+        notified_inj: list[str] = []
+        keeper_inj = Keeper(
+            store,
+            clock=lambda: 1010.0,
+            notify=notified_inj.append,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            launch_unit=lambda cmd: subprocess.CompletedProcess(cmd, 2, stdout="", stderr="unit start denied"),
+            read_proc=_oracle,
+            exts=_empty_exts(),
+            catalog=_CATALOG,
+        )
+        keeper_inj.run(passes=1, sleep=lambda _s: None)
+        err_inj = capsys.readouterr().err
+        assert notified_inj == ["READY=1"]  # WATCHDOG=1 suppressed!
+        assert "unit start denied" in err_inj
+
+        res_inj = Mail(store, clock=lambda: 1010.0).step(
+            halt_lock_path=tmp_path / "no-halt.lock",
+            launch_unit=lambda cmd: subprocess.CompletedProcess(cmd, 2, stdout="", stderr="unit start denied"),
+            read_proc=_oracle,
+            exts=_empty_exts(),
+            catalog=_CATALOG,
+        )
+        assert res_inj["launched"] == []
+        assert res_inj["settlers_launched"] == []
+        assert any(f"launch-pass:M-{m_pass}" in e and "exit 2: unit start denied" in e for e in res_inj["errors"])
+        assert any(f"launch-settle:M-{m_settle}" in e and "exit 2: unit start denied" in e for e in res_inj["errors"])
+
+        # 3. Positive control: returncode 0 appends both and sends WATCHDOG=1.
+        notified_ok: list[str] = []
+        keeper_ok = Keeper(
+            store,
+            clock=lambda: 1010.0,
+            notify=notified_ok.append,
+            halt_lock_path=tmp_path / "no-halt.lock",
+            launch_unit=lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+            read_proc=_oracle,
+            exts=_empty_exts(),
+            catalog=_CATALOG,
+        )
+        keeper_ok.run(passes=1, sleep=lambda _s: None)
+        assert notified_ok == ["READY=1", "WATCHDOG=1"]
+        res_ok = Mail(store, clock=lambda: 1010.0).step(
+            halt_lock_path=tmp_path / "no-halt.lock",
+            launch_unit=lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+            read_proc=_oracle,
+            exts=_empty_exts(),
+            catalog=_CATALOG,
+        )
+        assert [x["id"] for x in res_ok["launched"]] == [m_pass]
+        assert [x["id"] for x in res_ok["settlers_launched"]] == [m_settle]
+        assert res_ok["errors"] == []
+    finally:
+        store.close()

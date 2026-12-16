@@ -127,8 +127,21 @@ def build_settle_unit_cmd(
     ]
 
 
+def _launch_failure_detail(res: Any) -> str | None:
+    """Return failure detail if `res` carries a nonzero `returncode`, else None."""
+    rc = getattr(res, "returncode", 0)
+    if rc is None or rc == 0:
+        return None
+    output = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()[:240]
+    return f"exit {rc}: {output}" if output else f"exit {rc}"
+
+
 def _default_launch_unit(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    detail = _launch_failure_detail(res)
+    if detail is not None:
+        raise RuntimeError(f"systemd-run failed ({detail})")
+    return res
 
 
 class _ReadOnlyCursor:
@@ -291,7 +304,7 @@ class Mail:
     #   id=msg@Mail.step,
     #   slice_labels=opc-mail,opc-engine,
     #   kind=ast,
-    #   comment=Single-job Destination 2 loop pass (U4-P2 + X-13 SH-U4-02) making zero engine/host calls: loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), settles dead claims via I-9 (leaving not known passing), returns superseded/session-closed waiting rows (never sealed), evaluates due waiting rows with read-only X11 and halt.lock/X21 gate, and launches transient oc-pass, oc-pass-recovery, and oc-settle user units with independent per-item transactions so any raise rolls back alone, journals its traceback to stderr, and suppresses WATCHDOG=1.,
+    #   comment=Single-job Destination 2 loop pass (U4-P2 + X-13 SH-U4-02) making zero engine/host calls: loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), settles dead claims via I-9 (leaving not known passing), returns superseded/session-closed waiting rows (never sealed), evaluates due waiting rows with read-only X11 and halt.lock/X21 gate, and launches transient oc-pass, oc-pass-recovery, and oc-settle user units inspecting returncode (nonzero exit records error to stderr and errors without appending to launched/settlers_launched) with independent per-item transactions so any raise or launch refusal suppresses WATCHDOG=1.,
     # ]
     def step(
         self,
@@ -519,10 +532,16 @@ class Mail:
                 if lock_state == "absent":
                     cmd = build_settle_unit_cmd(mid, int(row["claims"]), oc_sh=oc_sh_path)
                     try:
-                        launcher(cmd)
-                        settlers_launched.append(
-                            {"id": mid, "unit": f"oc-settle-{mid}-{int(row['claims'])}", "cmd": cmd}
-                        )
+                        res = launcher(cmd)
+                        fail_detail = _launch_failure_detail(res)
+                        if fail_detail is not None:
+                            err_msg = f"launch-settle:M-{mid}: {fail_detail}"
+                            print(err_msg, file=sys.stderr, flush=True)
+                            errors.append(err_msg)
+                        else:
+                            settlers_launched.append(
+                                {"id": mid, "unit": f"oc-settle-{mid}-{int(row['claims'])}", "cmd": cmd}
+                            )
                     except StaleBuildError:
                         raise
                     except Exception as exc:  # noqa: BLE001
@@ -651,17 +670,23 @@ class Mail:
                         else f"oc-pass-recovery-{mid}-{next_claims}"
                     )
                     try:
-                        launcher(cmd)
-                        launched.append(
-                            {
-                                "id": mid,
-                                "unit": unit_name,
-                                "cmd": cmd,
-                                "halt_incident": active_halt_incident,
-                                "rang_on": item["rang_on"],
-                                "gone_detail": item["gone_detail"],
-                            }
-                        )
+                        res = launcher(cmd)
+                        fail_detail = _launch_failure_detail(res)
+                        if fail_detail is not None:
+                            err_msg = f"launch-pass:M-{mid}: {fail_detail}"
+                            print(err_msg, file=sys.stderr, flush=True)
+                            errors.append(err_msg)
+                        else:
+                            launched.append(
+                                {
+                                    "id": mid,
+                                    "unit": unit_name,
+                                    "cmd": cmd,
+                                    "halt_incident": active_halt_incident,
+                                    "rang_on": item["rang_on"],
+                                    "gone_detail": item["gone_detail"],
+                                }
+                            )
                     except StaleBuildError:
                         raise
                     except Exception as exc:  # noqa: BLE001
