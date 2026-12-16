@@ -381,6 +381,11 @@ class = "timer_job"
 timer = "oc-boom.timer"
 halt_class = "pause"
 
+[[units]]
+unit = "oc-tripwire.service"
+owner_unit = "unit8"
+manager = "system"
+class = "watchdog_daemon"
 [[fields]]
 block = "engine.optimizer.optimizer_passes"
 field = "program"
