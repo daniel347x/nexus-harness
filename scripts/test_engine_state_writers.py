@@ -52,11 +52,13 @@ def _open_store(path: Path | None = None) -> Store:
     store = Store.memory() if path is None else Store.open(path, create=True)
     schema.ensure(store)
     from engine.login import schema as login_schema
+    from engine.operations import schema as operations_schema
     from engine.purge import schema as purge_schema
     from engine.supervision import schema as supervision_schema
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
     login_schema.ensure(store)
+    operations_schema.ensure(store)
     return store
 
 

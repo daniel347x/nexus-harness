@@ -96,11 +96,13 @@ def _seed_program_and_conductor(
     store = Store.memory()
     schema.ensure(store)
     from engine.login import schema as login_schema
+    from engine.operations import schema as operations_schema
     from engine.purge import schema as purge_schema
     from engine.supervision import schema as supervision_schema
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
     login_schema.ensure(store)
+    operations_schema.ensure(store)
     binding_sha = hashlib.sha256(outgoing_binding.encode("utf-8")).hexdigest() if outgoing_binding else None
     gen = 1 if outgoing_engine != "opencode" else None
     boot_id = "boot-out" if outgoing_engine != "opencode" else None
