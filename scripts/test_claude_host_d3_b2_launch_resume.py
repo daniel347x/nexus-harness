@@ -613,8 +613,26 @@ def test_b2b_claude_await_confirmation_x4_and_neon_sync_setup_acp_cleanup(
     x12_calls: list[dict[str, Any]] = []
     refuse_x4_phase: dict[str, str | None] = {"phase": "initialize"}
 
-    def _x4(tx: Any, *, phase: str, session: str, generation: int, reply: Any = None) -> None:
-        x4_calls.append({"phase": phase, "session": session, "generation": generation, "reply": reply})
+    def _x4(
+        tx: Any,
+        *,
+        phase: str,
+        session: str,
+        generation: int,
+        expected_identity: str | None = None,
+        expected_scope: str | None = None,
+        reply: Any = None,
+    ) -> None:
+        x4_calls.append(
+            {
+                "phase": phase,
+                "session": session,
+                "generation": generation,
+                "expected_identity": expected_identity,
+                "expected_scope": expected_scope,
+                "reply": reply,
+            }
+        )
         if refuse_x4_phase["phase"] == phase:
             raise StateRefused("login_account_mismatch", f"x4 refused at {phase}")
 
