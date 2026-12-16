@@ -52,8 +52,6 @@ def _no_live_neon_login(tmp_path, monkeypatch):
 # throughout. A serial run (no --parallel) ignores the marker; @pytest.mark.exclusive on a test does the same as an
 # entry. test_run_tests.py checks that every entry still names a file and a test that exist.
 EXCLUSIVE = {
-    "test_claude_observations.py::test_current_and_legacy_full_effect_grammar":
-        "random ids: uuid.uuid4() in its parametrize",
     "test_claude_questions_c2_views.py::test_the_tripwire_stops_asking_at_its_timeout":
         "a 2 s window that must see 1-3 asks",
     "test_claude_reader_catalog.py": "0.9-3 s waits and sub-second wakes",

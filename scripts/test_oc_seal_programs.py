@@ -152,15 +152,27 @@ def _setup_app_cgroup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, includ
     cg = tmp_path / "cg_app"
     cg.write_text("0::/system.slice/oc-manager-app.service\n", encoding="utf-8")
     toml_path = tmp_path / "ownership.toml"
-    body = "extension_fillers = []\nmessage_key_families = []\n"
+    body = "message_key_families = []\n"
     if include_app:
         body += (
+            '\n[[extension_fillers]]\n'
+            'piece = "F8"\n'
+            'factory = "engine.operations.fillers:build_f8_fillers"\n'
+            'interfaces = ["X1", "X5", "X7", "X21"]\n'
+            'store_modules = ["operations"]\n'
+            '\n[[extension_fillers]]\n'
+            'piece = "F3"\n'
+            'factory = "engine.alloc.fillers:build_f3_fillers"\n'
+            'interfaces = ["X1", "X7"]\n'
+            'store_modules = ["alloc"]\n'
             '\n[[non_session_actors]]\n'
             'id = "app:oc-manager-app"\n'
             'kind = "app"\n'
             'unit = "oc-manager-app.service"\n'
             'acts = ["mail_send", "pause", "close", "seal", "reopen"]\n'
         )
+    else:
+        body = "extension_fillers = []\n" + body
     toml_path.write_text(body, encoding="utf-8")
     monkeypatch.setattr(identity, "DEFAULT_NS_LINK", ns_link)
     monkeypatch.setattr(identity, "DEFAULT_CGROUP_FILE", cg)
@@ -250,27 +262,6 @@ def test_seal_run_records_landed_writes_before_finish_stop_errors(
         purge_schema.ensure(st)
         supervision_schema.ensure(st)
         return st
-
-    # Adapt pre-B2 programs.seal return (missing already_sealed/closed/returned/tenures_ended)
-    # strictly in this test while still running the real programs.seal SQLite commit.
-    real_seal = programs.seal
-
-    def _seal_with_locked_shape(tx: Any, **kwargs: Any) -> dict[str, Any]:
-        raw = real_seal(tx, **kwargs)
-        closed_pairs = []
-        for sid in raw.get("closed_sessions", ()):
-            gen_row = tx.execute("SELECT generation FROM sessions WHERE id = ?", (sid,)).fetchone()
-            closed_pairs.append((sid, gen_row["generation"] if gen_row is not None else None))
-        raw_returned = raw.get("returned_waiting", ())
-        return {
-            "sealed": raw["sealed"],
-            "already_sealed": not raw["sealed"],
-            "returned": [] if isinstance(raw_returned, int) else list(raw_returned),
-            "closed": closed_pairs,
-            "tenures_ended": [],
-        }
-
-    monkeypatch.setattr(oc_seal.programs, "seal", _seal_with_locked_shape)
 
     # Case (a): programs.seal commits, then step (1) OpenCode oc_interrupt returns HTTP 409.
     store_a = _open_full_seal_store("case_a")
@@ -438,12 +429,12 @@ def test_reopen_brings_nothing_back(tmp_path: Path) -> None:
             )
         msg_id = msg_row["id"]
 
-        from engine.state import seal_write_modules
+        from engine.state import reopen_write_modules, seal_write_modules
 
         with store.write(seal_write_modules()) as tx:
             programs.seal(tx, id=PROG, caller="ses_mgr", env=env_mgr)
 
-        with store.write("state") as tx:
+        with store.write(reopen_write_modules()) as tx:
             reopened = programs.reopen(tx, id=PROG, caller="ses_mgr", env=env_mgr)
         assert reopened == {"id": PROG, "reopened": True}
 
@@ -689,7 +680,7 @@ def test_app_seal_fails_closed_without_f4(tmp_path: Path, monkeypatch: pytest.Mo
                 oc_seal.seal(
                     program=PROG,
                     attested_actor=True,
-                    door="app:desktop",
+                    door="loopback",
                     env={},
                     store=store,
                 )
@@ -866,7 +857,7 @@ def test_app_seal_admitted_by_door_never_by_hold(tmp_path: Path, monkeypatch: py
             oc_seal.seal(
                 program=PROG,
                 attested_actor=True,
-                door="app:desktop",
+                door="loopback",
                 env={},
                 store=store,
                 wf=wf,

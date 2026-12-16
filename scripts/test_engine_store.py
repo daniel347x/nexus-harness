@@ -16,6 +16,7 @@ import time
 import pytest
 
 from engine.mark.schema import SCHEMA as MARK_SCHEMA
+from engine.operations.schema import OPERATIONS_SCHEMA
 from engine.relay.schema import RELAY_SCHEMA
 from engine.seats.forks import FORKS_SCHEMA
 from engine.store import (
@@ -333,7 +334,7 @@ def test_another_threads_write_waits_for_this_transaction_and_never_joins_it():
     """One connection, one transaction at a time: another thread's write waits, never nests into an unrelated thread's tx."""
     store = Store.memory()
     store.schema("mark", MARK_SCHEMA)
-    store.schema("relay", RELAY_SCHEMA)
+    store.schema("operations", OPERATIONS_SCHEMA)
     outcome: dict = {}
 
     def theirs(module: str, trying: threading.Event):
@@ -343,12 +344,15 @@ def test_another_threads_write_waits_for_this_transaction_and_never_joins_it():
                 if module == "mark":
                     tx.execute("INSERT INTO mark_meta(key, value, updated_at) VALUES ('t', 'theirs', 1.0)")
                 else:
-                    tx.execute("INSERT INTO relay_meta(key, value) VALUES ('t', 'theirs')")
+                    tx.execute(
+                        "INSERT INTO opencode_restart_runs(id, boot_id, state, started_at) "
+                        "VALUES ('t', 'boot-1', 'started', 1.0)"
+                    )
             outcome[module] = "committed"
         except Exception as error:  # noqa: BLE001
             outcome[module] = f"{type(error).__name__}: {error}"
 
-    for module in ("mark", "relay"):
+    for module in ("mark", "operations"):
         trying = threading.Event()
         worker = threading.Thread(target=theirs, args=(module, trying))
         with pytest.raises(RuntimeError, match="abandoned"):
@@ -361,7 +365,7 @@ def test_another_threads_write_waits_for_this_transaction_and_never_joins_it():
         worker.join(10)
         assert outcome[module] == "committed"
     assert [r["value"] for r in store.read("SELECT value FROM mark_meta")] == ["theirs"]
-    assert [r["value"] for r in store.read("SELECT value FROM relay_meta")] == ["theirs"]
+    assert [r["id"] for r in store.read("SELECT id FROM opencode_restart_runs")] == ["t"]
 
 
 def test_threads_sharing_one_store_see_only_whole_transactions(tmp_path):

@@ -61,6 +61,10 @@ def _install_test_ownership(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, 
         blocks.append(
             f'[[extension_fillers]]\npiece = "{piece}"\nfactory = "{mod_name}:{factory_name}"\ninterfaces = [{ifaces_toml}]\n'
         )
+    if "F4" not in by_piece:
+        blocks.append(
+            '[[extension_fillers]]\npiece = "F4"\nfactory = "engine.app.fillers:build_f4_fillers"\ninterfaces = ["X14"]\nstore_modules = []\n'
+        )
     monkeypatch.setitem(sys.modules, mod_name, mod)
     toml_path = tmp_path / "ownership.toml"
     toml_path.write_text(
@@ -75,10 +79,12 @@ def _seed_store():
     schema.ensure(store)
     from engine.login import schema as login_schema
     from engine.purge import schema as purge_schema
+    from engine.refusals import schema as refusals_schema
     from engine.supervision import schema as supervision_schema
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
     login_schema.ensure(store)
+    refusals_schema.ensure(store)
     b_hash = hashlib.sha256(b"bind-sec").hexdigest()
     with store.write("state") as tx:
         tx.execute(
@@ -689,24 +695,24 @@ def test_self_fork_context_limit_refuses_at_or_above_and_not_known_unless_overri
 
 
 def test_openrouter_start_check_via_x1_refuses_below_floor(tmp_path, monkeypatch):
-    """Proves OpenCode OpenRouter start flows through sessions.start -> F3 X1 gate and refuses below floor.
-    (Live F3 X1 balance check against OpenRouter /key+/credits stays pending Unit 6 merge.)
-    """
+    """Proves OpenCode OpenRouter start runs K2a pre-create F3 admission against openrouter_min_remaining_usd
+    and refuses openrouter_below_minimum before creating any native session."""
     store, room = _seed_store()
     try:
-        def f3_x1(tx, **kw):
-            if kw["phase"] == "gate" and str(kw.get("requested_model") or "").startswith("openrouter/"):
-                raise StateRefused("openrouter_below_floor", "OpenRouter balance is below openrouter_min_remaining_usd")
+        from engine.alloc.store import Allocator
+        from engine.operations import schema as operations_schema
 
-        _install_test_ownership(
-            tmp_path,
-            monkeypatch,
-            mod_name="_test_f3_openrouter_filler",
-            fillers={"f3_x1": f3_x1, "__entries__": [("F3", "X1", "f3_x1")]},
+        operations_schema.ensure(store)
+        Allocator(store)
+        cfg = tmp_path / ".oc_config.json"
+        cfg.write_text(json.dumps({"openrouter_min_remaining_usd": 10.0}), encoding="utf-8")
+
+        created: list[dict] = []
+        monkeypatch.setattr(
+            oc_client,
+            "oc_create_session",
+            lambda **kw: created.append(kw) or {"id": "ses_or_blocked"},
         )
-        monkeypatch.setattr(oc_client, "oc_create_session", lambda **kw: {"id": "ses_or_blocked"})
-        interrupts: list[str] = []
-        monkeypatch.setattr(oc_client, "oc_interrupt", lambda sid: interrupts.append(sid))
 
         with pytest.raises(oc_backend.SeatError) as exc:
             oc_seat.dispatch_two_tx(
@@ -722,11 +728,17 @@ def test_openrouter_start_check_via_x1_refuses_below_floor(tmp_path, monkeypatch
                 no_wait=True,
                 env={"OPENCODE_SESSION_ID": "ses_mgr_1"},
                 catalog=_CATALOG,
+                preflight={"config_path": cfg},
+                openrouter_preflight_reader=lambda: {
+                    "ok": True,
+                    "key": {"data": {"limit": None, "limit_remaining": None}},
+                    "credits": {"data": {"total_credits": 20.0, "total_usage": 15.0}},
+                },
             )
-        assert exc.value.code == "openrouter_below_floor"
-        assert interrupts == ["ses_or_blocked"]
-        # Post-create refusal mode recorded the refused session already closed!
-        row = room.session("ses_or_blocked", live=False)["data"]
-        assert row["close_requested_at"] is not None
+        assert exc.value.code == "openrouter_below_minimum"
+        assert created == [], "K2a pre-create OpenRouter refusal must create zero native OpenCode sessions"
+        assert store.read("SELECT id FROM sessions WHERE id = 'ses_or_blocked'") == []
+        refusals = store.read("SELECT code FROM refusals_events WHERE act = 'start'")
+        assert [r["code"] for r in refusals] == ["openrouter_below_minimum"]
     finally:
         store.close()
