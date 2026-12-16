@@ -1,5 +1,4 @@
-"""Live-isolation guards: no test opens the live engine store, spends a live Neon quota read or reads the
-published crunch policy."""
+"""Live-isolation guards: no test opens the live engine store or spends a live Neon quota read."""
 import sys
 from pathlib import Path
 
@@ -25,25 +24,12 @@ def no_live_neon_quota_reads(monkeypatch, tmp_path):
     """No ordinary unit test may spend a live Neon quota read (one global hourly allowance).
 
     The App's Neon batch reads the existing subscription reader; the native command itself is
-    replaced offline and its private state lives under this test's tmp_path. A test that needs a
-    batch injects run_neon instead of reaching the real reader.
+    replaced offline. A test that needs a batch injects run_neon instead of reaching the real reader.
     """
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
     import oc_usage_neon
-    state = tmp_path / "neon-native-state"
-    state.mkdir()
-    monkeypatch.setattr(oc_usage_neon, "NATIVE_STATE", state / "neon-native-quota.json")
 
     def offline(*args, **kwargs):
         raise RuntimeError("native Neon quota reads are disabled in tests")
     monkeypatch.setattr(oc_usage_neon, "_native_command", offline)
     monkeypatch.setenv("OC_SUBSCRIPTIONS", str(tmp_path / "subscriptions.json"))
-
-
-@pytest.fixture(autouse=True)
-def no_live_crunch_policy(monkeypatch):
-    """No test reads the published crunch file (config/claude-crunch.json through claude_crunch): a boom default is
-    the environment's or the built-in one unless a test injects its own policy."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-    import claude_crunch
-    monkeypatch.setattr(claude_crunch, "_read", lambda: {})

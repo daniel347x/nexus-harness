@@ -197,6 +197,105 @@ def read_records(
 
 
 # @beacon[
+#   id=claude_records@read_tail_records,
+#   slice_labels=opc-v2-reader,opc-pane,
+#   kind=ast,
+#   comment=Byte-bounded Claude JSONL tail reader: validates exact regular transcript_path, reads backwards from EOF in chunk_bytes chunks up to max_bytes, drops any split leading line when start_offset > 0, parses complete UTF-8 JSON objects strictly, and returns (records, bytes_read, file_size, reached_start) with zero wall clock or swallow.,
+# ]
+def read_tail_records(
+    transcript_path: str | Path | None,
+    *,
+    max_bytes: int,
+    chunk_bytes: int = 65536,
+) -> tuple[list[dict[str, Any]], int, int, bool]:
+    """Read complete JSONL object records from the tail of exact regular transcript_path within max_bytes."""
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive integer")
+    if type(chunk_bytes) is not int or chunk_bytes <= 0:
+        raise ValueError("chunk_bytes must be a positive integer")
+    if transcript_path is None or (isinstance(transcript_path, str) and not transcript_path.strip()):
+        raise CopyUnavailableError("copy_unavailable: transcript_path is missing")
+    path = Path(transcript_path)
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise CopyUnavailableError(f"copy_unavailable: {path}", path=str(path)) from exc
+    except OSError as exc:
+        raise ClaudeReadError(f"read_failed: {path}: {exc}", path=str(path)) from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise CopyUnavailableError(f"copy_unavailable: not a regular file: {path}", path=str(path))
+
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            file_size = fh.tell()
+            if file_size == 0:
+                return [], 0, 0, True
+
+            chunks: list[bytes] = []
+            bytes_read = 0
+            pos = file_size
+            while pos > 0 and bytes_read < max_bytes:
+                want = min(chunk_bytes, pos, max_bytes - bytes_read)
+                pos -= want
+                fh.seek(pos)
+                data = fh.read(want)
+                if not data:
+                    break
+                chunks.append(data)
+                bytes_read += len(data)
+            start_offset = pos
+            reached_start = start_offset == 0
+            starts_on_boundary = reached_start
+            if not reached_start:
+                fh.seek(start_offset - 1)
+                starts_on_boundary = fh.read(1) == b"\n"
+    except ClaudeRecordError:
+        raise
+    except OSError as exc:
+        raise ClaudeReadError(f"read_failed: {path}: {exc}", path=str(path)) from exc
+
+    chunks.reverse()
+    raw = b"".join(chunks)
+    if not starts_on_boundary:
+        nl = raw.find(b"\n")
+        if nl == -1:
+            return [], bytes_read, file_size, False
+        raw = raw[nl + 1:]
+
+    records: list[dict[str, Any]] = []
+    for idx, raw_line in enumerate(raw.splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        lineno = idx if reached_start else None
+        loc = f"{path}:{lineno}" if lineno is not None else str(path)
+        try:
+            decoded = raw_line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ClaudeReadError(
+                f"read_failed: {loc}: invalid UTF-8 ({exc})",
+                path=str(path),
+                line=lineno,
+            ) from exc
+        try:
+            obj = json.loads(decoded)
+        except json.JSONDecodeError as exc:
+            raise ClaudeReadError(
+                f"read_failed: {loc}: malformed JSON ({exc.msg})",
+                path=str(path),
+                line=lineno,
+            ) from exc
+        if not isinstance(obj, dict):
+            raise ClaudeReadError(
+                f"read_failed: {loc}: JSONL record must be an object, got {type(obj).__name__}",
+                path=str(path),
+                line=lineno,
+            )
+        records.append(obj)
+    return records, bytes_read, file_size, reached_start
+
+
+# @beacon[
 #   id=claude_records@merge_answer,
 #   slice_labels=opc-v2-reader,opc-usage-store,
 #   kind=ast,

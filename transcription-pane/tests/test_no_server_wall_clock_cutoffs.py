@@ -55,13 +55,14 @@ def named_code(path):
 def test_claude_glance_tail_is_bounded_by_bytes_and_messages_only(tmp_path, monkeypatch):
     path = tmp_path / "transcript.jsonl"
     records = [{"i": index, "text": "x" * 100} for index in range(5)]
-    path.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
-    one = len(json.dumps(records[-1], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-    monkeypatch.setattr(claude_glance, "TAIL_LIMIT", one * 2 + 1)
-    kept, used, size, total = claude_glance.tail(str(path))
-    assert (total, size) == (5, path.stat().st_size)
-    assert kept == records[-2:], "the newest records whose own bytes fit are the whole window"
-    assert used <= claude_glance.TAIL_LIMIT
+    lines = [json.dumps(record) + "\n" for record in records]
+    path.write_text("".join(lines), encoding="utf-8")
+    tail_two = len("".join(lines[-2:]).encode("utf-8"))
+    monkeypatch.setattr(claude_glance, "TAIL_LIMIT", tail_two)
+    kept, used, size, reached_start = claude_glance.tail(str(path))
+    assert (size, reached_start) == (path.stat().st_size, False)
+    assert kept == records[-2:], "the newest records inside the file-byte tail window are returned"
+    assert used == tail_two and used <= claude_glance.TAIL_LIMIT
     with pytest.raises(claude_records.CopyUnavailableError):
         claude_glance.tail(str(tmp_path / "absent.jsonl"))
 
