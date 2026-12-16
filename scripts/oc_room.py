@@ -2375,10 +2375,10 @@ def _format_cutover(answer: dict) -> str:
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=CLI entry point for Destination 2 oc.sh room: opens strict Room.open for reads and Store.open(create=False) for I-3 attested writes including mail resolve (only cutover --apply creates via apply_7a); isolates relay roots, session, and cutover --apply; uses the current Mail error vocabulary without retired CutoverBlocked or MailNotLive imports and propagates core resolution refusals through typed JSON/text exits (2 invalid_argument, 3 auth/identity refusal, 4 conflict/store_missing, 5 unknown_coverage/not_known, 75 stale_build).,
+#   comment=CLI entry point for Destination 2 oc.sh room: opens strict Room.open for reads and Store.open(create=False) for I-3 attested writes including mail resolve (only cutover --apply creates via apply_7a); isolates relay roots, session, and cutover --apply; uses the current Mail and Relay error vocabularies without retired migration or owner-alive exception imports and propagates core resolution refusals through typed JSON/text exits (2 invalid_argument, 3 auth/identity refusal, 4 conflict/store_missing, 5 unknown_coverage/not_known, 75 stale_build).,
 # ]
 def main(argv=None, *, env=None, wf_factory=None) -> int:
-    """Dispatch once through Room or an existing writable Store, using current Mail errors and typed JSON/text."""
+    """Dispatch once through Room or an existing writable Store, using current domain errors and typed JSON/text."""
     argv = list(sys.argv[1:] if argv is None else argv)
     room, verb, as_json = None, "room", "--json" in argv
     try:
@@ -2471,7 +2471,7 @@ def main(argv=None, *, env=None, wf_factory=None) -> int:
         InvalidEnvelope, InvalidRecipient, InvalidTransition, UnauthorizedAction,
     )
     from engine.prog import ProgConflict, ProgNotFound
-    from engine.relay.store import RelayConflict, RelayInvalidRecord, RelayNotFound, RelayNotMigrated, RelayOwnerAlive
+    from engine.relay.store import RelayConflict, RelayInvalidRecord, RelayNotFound
     from engine.seats.forks import SeatsConflict, SeatsInvalidForkReport
     from engine.state import StateRefused
     from engine.store import ProgNotMigrated
@@ -2488,11 +2488,9 @@ def main(argv=None, *, env=None, wf_factory=None) -> int:
         answer = _failure("stale_build", str(error), coverage={"store": "stale_build"})
     except (StateRefused, IdentityRefused) as error:
         answer = _failure(error.code, error.message, data=getattr(error, "details", None))
-    except RelayNotMigrated as error:
-        answer = _failure("relay_migration_pending", str(error), coverage={"relay": "migration_pending"})
     except RelayNotFound as error:
         answer = _failure("not_found", str(error))
-    except (RelayConflict, RelayOwnerAlive, SeatsConflict) as error:
+    except (RelayConflict, SeatsConflict) as error:
         answer = _failure("conflict", str(error))
     except (RelayInvalidRecord, SeatsInvalidForkReport, InvalidActorsConfig) as error:
         answer = _failure("invalid_argument", str(error))
