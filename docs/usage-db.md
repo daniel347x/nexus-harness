@@ -1,6 +1,6 @@
 # Where the tokens go
 
-> Destination 2 draft against locked Unit 9 U9-P8/U9-P11, Unit 6 and F1/F3 contracts at `d2/part2 @ 51fe65433`; pending 10d source-edge reconciliation and C7 activation.
+> Destination 2 draft reconciled against joined Unit 9 (`U9-P8`/`U9-P11`), Unit 6 (`A3`/`A4`), `H3` (`proxy_exchanges`), and `F4` (`refusals_events`) code at `d2/part2 @ 271adb461`; pending 10d source-edge reconciliation and C7 activation.
 
 `oc.sh usage_db` keeps incremental model-call and tool/turn analytics in `~/.local/state/opencode-companion/usage.sqlite`. It is an accounting store, not the program/session state owner. `oc.sh usage` reads provider meters; `oc.sh room` reads managed state. No amount of recorded token traffic proves that a session is alive, idle or done.
 
@@ -38,7 +38,7 @@ The ledger discovers births through bounded `Room.sessions_born(since, until)` a
 | OpenCode | `opencode_records.read_usage_delta`, paging the native message route and refreshing open assistant, compaction, shell and tool records. It owns accounting and tool/turn read order together. |
 | Neon | `usage_db_neon.py` extracts per-answer counts through pure `agy_records` at the recorded `transcript_full.jsonl` path. |
 | ChatGPT login evidence | `usage_db_login.py` reads R11's proxy exchanges and OpenCode's typed `provider.auth` errors. |
-| Refusals | `usage_db_refusals.py` reads structured rows written by the refusing act. |
+| Refusals | `usage_db_refusals.py` reads structured `refusals_events` rows through `Room.refusals`, written by the refusing act (30-day retention). |
 | Provider meters | `usage_db_quota.sample` records the provider's own normalized answer and observation clock. |
 
 Each source advances its own read mark only in the transaction that writes the covered rows. Native completion/finality, not a time window or a session title, decides what is final. The exact rules belong to the readers and their locked contract.
@@ -55,7 +55,7 @@ The payload proxy writes one R11 `proxy_exchanges` row per forwarded request, re
 
 Where the exact response id is available, the OpenAI usage observation joins by that id. An unmatched observation remains unjoined, never assigned by timestamp proximity. Out-of-band title/generate usage without an owned numeric source stays `not known`; it is not inferred by subtracting message totals.
 
-The explicit ChatGPT switch is Unit 6's `oc_chatgpt_accounts.use_account`; Grok renewal is `oc.sh usage --provider grok --renew`. Their verification result comes from the dispatched input's native turn and the admitted credential evidence. An unbound refusal stays `not known`; it does not justify automatic account attribution or switch-back.
+The explicit ChatGPT switch is Unit 6's `oc_chatgpt_accounts.use_account` (three-step observational preflight, activation POST and live `GET /api/integration` readback — `switched_not_verified`, with no synthetic verification turn under `[ap:95BZJ7]`; the next real turn supplies R11 `proxy_exchanges` wire-account evidence). Grok renewal is `oc.sh usage --provider grok --renew` (`oc_usage_grok.refresh`), which dispatches one rowed OpenCode Grok turn and reads the live meter at that act. An unbound refusal stays `not known`; it does not justify automatic account attribution or switch-back.
 
 ## Prices and meter comparisons
 

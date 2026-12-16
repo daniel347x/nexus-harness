@@ -1,6 +1,6 @@
 # The WSL backup
 
-> Destination 2 draft against locked Unit 8 and F5/F8 contracts at `d2/part2 @ 51fe65433`, including Dan's scope and simplicity rulings. Pending 10d source-edge reconciliation and C7 activation.
+> Destination 2 draft reconciled against locked Unit 8, F5/F8 and `[ap:95BZJ7]` contracts at `d2/part2 @ 271adb461`, including Dan's scope and simplicity rulings. Pending 10d source-edge reconciliation and C7 activation.
 
 `oc.sh backup` versions the declared WSL home data, selected Windows files and local Git work in `E:\WSL-Backup\`, outside the home. A separate daily set goes to the Manager Library. Off-machine copying is the user's own system. Code lives in `scripts/backup/{catalog,decisions,vault,health,engine}.py`, behind `scripts/oc_backup.py`; `config/backup.json` is the Asset Catalog.
 
@@ -100,7 +100,7 @@ For an in-place database restore, `restore GROUP --from SNAPSHOT --in-place` rep
 
 For Group N, the restore opens the **staged** store through `Store`, commits `messages.mark_restored` so every restored waiting/passing message is already `not known` with its notice, checkpoints, closes and checks it, then publishes under the exclusive lock. The old main file and sidecars stay aside as the pre-restore copy. No later store opener performs that restore operation.
 
-If interrupted, `oc.sh backup restore --finish` reads the restore act's own `‹store›.restore.json` and the OS file identities. It finishes forward, reports an already-published copy, rolls back where publication did not occur, or names a changed-store conflict; it never replaces a new canonical file by guessing from absence. Group P retains its own claims-restore marker.
+While an in-place Group N publication runs, the restore act writes its own `‹store›.restore.json` record (restore id, staged path and move list: main file, `-wal`, `-shm`) and deletes it once publication completes. While that record exists, a new restore refuses `restore_in_progress` naming the listed files; nothing else reads it (the separate `--finish` recovery ritual was removed under `[ap:95BZJ7]`). Group P retains its own claims-restore marker.
 
 The Library nexus-data capsule is verified against its receipt and reconstructed into a new directory. For current copy locations and receipts, use `backup list` and `status`, not an old example date.
 
