@@ -25,14 +25,10 @@ def no_live_neon_quota_reads(monkeypatch, tmp_path):
     """No ordinary unit test may spend a live Neon quota read (one global hourly allowance).
 
     The App's Neon batch reads the existing subscription reader; the native command itself is
-    replaced offline and its private state lives under this test's tmp_path. A test that needs a
-    batch injects run_neon instead of reaching the real reader.
+    replaced offline. A test that needs a batch injects run_neon instead of reaching the real reader.
     """
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
     import oc_usage_neon
-    state = tmp_path / "neon-native-state"
-    state.mkdir()
-    monkeypatch.setattr(oc_usage_neon, "NATIVE_STATE", state / "neon-native-quota.json")
 
     def offline(*args, **kwargs):
         raise RuntimeError("native Neon quota reads are disabled in tests")

@@ -172,12 +172,9 @@ def test_totals_and_every_row_equal_oc_view_usage_on_the_same_window(ledger, mon
     # The independent CLI oracle now fails closed rather than substituting a
     # memory store. Give that oracle its own empty, admitted engine fixture.
     from engine.store import Store
-    from engine.meta import index
-    from engine.prog import ProgRecords
+    from engine.state import schema as state_schema
     with Store.open() as store:
-        index.ensure(store)
-        ProgRecords.ensure(store)
-        ProgRecords(store).mark_migrated()
+        state_schema.ensure(store)
     monkeypatch.setattr(oc_view_usage, 'point_rates', lambda conn, end, families: {f: r for f, r in RATES.items() if f in families})
     report, answer = cli(ledger, window), ask(ledger, window)
     same_cost(answer['windowTotals']['cost']['total'], report['window_total']['total'])

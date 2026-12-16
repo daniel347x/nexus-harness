@@ -109,7 +109,7 @@ CLASS_A = frozenset((
     "/api/program-seal", "/api/launch-manager", "/api/session/close",
     "/api/claude/control", "/api/claude/reconnect",
     "/api/claude/account-default", "/api/claude/account-switch",
-    "/api/claude/account-switch/cancel", "/api/claude/account-renewal",
+    "/api/claude/account-renewal",
     "/api/chatgpt/account-switch", "/api/opencode/model", "/api/desk/explain",
     "/api/boom", "/api/note-writer", "/api/dictation",
     "/api/read-aloud/audio", "/api/read-aloud/cue", "/api/read-aloud/settings",
@@ -996,7 +996,7 @@ def chatgpt_usage(credential_id):
         raise ReaderError(404, "credential_not_recorded", "that ChatGPT credential is not enrolled")
     if len(matches) != 1:
         raise ReaderError(409, "credential_ambiguous", "the credential names more than one enrolled account")
-    return oc_usage.chatgpt_account_usage(matches[0].label, force_refresh=True)
+    return oc_usage.chatgpt_account_usage(matches[0].label)
 
 
 import urllib.request
@@ -1713,6 +1713,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _claude_accounts_route(self, path, query):
         accounts = getattr(self.server, 'claude_accounts', _accounts_switch)
+        if path not in ('/api/claude/accounts', '/api/claude/account-default',
+                        '/api/claude/account-switch', '/api/claude/account-renewal'):
+            raise ReaderError(404, 'not_found', 'unknown Claude account route')
         if path == '/api/claude/accounts':
             if self.command != 'GET':
                 raise ReaderError(405, 'method', 'the account status is read-only')
@@ -1731,21 +1734,14 @@ class Handler(BaseHTTPRequestHandler):
                         or set(args) != {'schemaVersion', 'backend', 'account'}):
                     raise ReaderError(400, 'schema', 'default selection needs exactly schemaVersion, backend, account')
                 return self._json(200, accounts.use(args['account']))
-            if path == '/api/claude/account-switch/cancel':
-                if (not isinstance(args, dict) or type(args.get('schemaVersion')) is not int
-                        or args.get('schemaVersion') != 1 or args.get('backend') != 'claude'
-                        or set(args) != {'schemaVersion', 'backend', 'operationId'}):
-                    raise ReaderError(400, 'schema', 'cancel needs exactly schemaVersion, backend, operationId')
-                cancel = getattr(self.server, "account_switch_cancel", None)
-                if cancel is None:
-                    raise ReaderError(503, "account_cancel_producer_not_recorded", "the restart owner's cancellation act is not recorded")
-                return self._json(200, cancel(args["operationId"], door=self._request_door()))
-            if (not isinstance(args, dict) or args.get('schemaVersion') != 1 or type(args.get('schemaVersion')) is not int
-                    or args.get('backend') != 'claude'
-                    or set(args) != {'schemaVersion', 'backend', 'account', 'operationId'}):
-                raise ReaderError(400, 'schema', 'a switch needs exactly schemaVersion, backend, account, operationId')
-            body, code = accounts.switch(args['account'], args['operationId'])
-            return self._json(code, body)
+            if path == '/api/claude/account-switch':
+                if (not isinstance(args, dict) or args.get('schemaVersion') != 1 or type(args.get('schemaVersion')) is not int
+                        or args.get('backend') != 'claude'
+                        or set(args) != {'schemaVersion', 'backend', 'account', 'operationId'}):
+                    raise ReaderError(400, 'schema', 'a switch needs exactly schemaVersion, backend, account, operationId')
+                body, code = accounts.switch(args['account'], args['operationId'])
+                return self._json(code, body)
+            raise ReaderError(405, 'method', 'wrong account route method')
         if self.command == 'GET' and path == '/api/claude/account-switch':
             try:
                 q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True, max_num_fields=2)
