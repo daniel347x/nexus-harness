@@ -40,6 +40,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from claude_headless.host import SOCKET_PATH as HOST_SOCKET
+import oc_tripwire
 from published_source import identity_from_file
 import workflowy_endpoint as wf_endpoint
 
@@ -1079,11 +1080,38 @@ def _num(value):
 
 # ============================================================================= the system timer
 
+def _resolve_vitals_manager(*, registry_path=None):
+    row = oc_tripwire.check_timer_registry_for_enable(
+        f"{UNIT}.timer",
+        timer_path=HERE / "systemd" / f"{UNIT}.timer",
+        registry_path=registry_path,
+    )
+    return row["manager"]
+
+
+def _vitals_unit_dir(manager, *, unit_dir=None):
+    if unit_dir is not None:
+        return Path(unit_dir)
+    if manager == "system":
+        return UNIT_DIR
+    if manager == "user":
+        return Path.home() / ".config" / "systemd" / "user"
+    raise ValueError(f"unsupported systemd manager {manager!r}")
+
+
 def sudo(*command, input_text=None):
     """One non-interactive sudo call (Dan's passwordless rule); a refusal names the command and stops."""
     done = subprocess.run(["sudo", "-n", *command], input=input_text, capture_output=True, text=True)
     if done.returncode != 0:
         raise RuntimeError(f"sudo {' '.join(command)}: {(done.stderr or done.stdout or '').strip()[:300]}")
+    return done.stdout
+
+
+def _user_run(*command, input_text=None):
+    """Run one user-owned command without sudo; a refusal names the command and stops."""
+    done = subprocess.run(list(command), input=input_text, capture_output=True, text=True)
+    if done.returncode != 0:
+        raise RuntimeError(f"{' '.join(command)}: {(done.stderr or done.stdout or '').strip()[:300]}")
     return done.stdout
 
 
@@ -1097,8 +1125,9 @@ def render_units(user, home):
             for name in (f"{UNIT}.service", f"{UNIT}.timer")}
 
 
-def _systemctl(*args):
-    done = subprocess.run(["systemctl", *args], capture_output=True, text=True)
+def _systemctl(*args, manager="system"):
+    prefix = ["systemctl"] if manager == "system" else ["systemctl", "--user"]
+    done = subprocess.run([*prefix, *args], capture_output=True, text=True)
     return (done.stdout.strip() or done.stderr.strip()).splitlines()[0] if (done.stdout or done.stderr) else ""
 
 
@@ -1106,43 +1135,63 @@ def _systemctl(*args):
 #   id=oc-vitals@install,
 #   slice_labels=opc-engine,opc-runtime-code,
 #   kind=ast,
-#   comment=oc.sh vitals --install: writes /etc/systemd/system/oc-vitals.{service,timer} bound to the canonical stable_entry oc.sh path (each tick runs published origin/main), rewriting only changed unit text through sudo -n, then daemon-reload and enable --now; run as the user; safe to rerun.,
+#   comment=X-12 oc.sh vitals --install: validates oc-vitals.timer via oc_tripwire.check_timer_registry_for_enable before writing, reloading, or enabling, derives system/user manager and default unit dir solely from its registry row, binds canonical stable_entry oc.sh, rewrites only changed unit text, and runs daemon-reload and enable --now.,
 # ]
-def install(unit_dir=UNIT_DIR, run=sudo, out=print):
-    if os.geteuid() == 0:
+def install(unit_dir=None, run=None, out=print, *, registry_path=None):
+    manager = _resolve_vitals_manager(registry_path=registry_path)
+    target_dir = _vitals_unit_dir(manager, unit_dir=unit_dir)
+    if manager == "system" and os.geteuid() == 0:
         raise RuntimeError("run --install as the user the sampler runs as (it uses sudo -n itself), not as root")
+    exec_run = run if run is not None else (sudo if manager == "system" else _user_run)
+    sc_flags = () if manager == "system" else ("--user",)
+    if manager == "user" and run is None:
+        target_dir.mkdir(parents=True, exist_ok=True)
     import pwd
     user, home = pwd.getpwuid(os.getuid()).pw_name, str(Path.home())
     for name, content in render_units(user, home).items():
-        target = unit_dir / name
-        current = target.read_text(encoding="utf-8") if target.exists() else None
+        target = target_dir / name
+        current = target.read_text(encoding="utf-8") if target.exists() and not target.is_symlink() else None
         if current != content:
-            run("tee", str(target), input_text=content)
-            run("chmod", "0644", str(target))
+            exec_run("tee", str(target), input_text=content)
+            exec_run("chmod", "0644", str(target))
             out(f"installed {target}")
-    run("systemctl", "daemon-reload")
-    run("systemctl", "enable", "--now", f"{UNIT}.timer")
+    timer_target = target_dir / f"{UNIT}.timer"
+    if timer_target.exists():
+        oc_tripwire.check_timer_registry_for_enable(
+            f"{UNIT}.timer",
+            manager=manager,
+            timer_path=timer_target,
+            registry_path=registry_path,
+        )
+    exec_run("systemctl", *sc_flags, "daemon-reload")
+    exec_run("systemctl", *sc_flags, "enable", "--now", f"{UNIT}.timer")
     out(f"{UNIT}.timer enabled and started: one record a minute at :{SLOT_SECOND:02d} into {LOG_DIR}")
     return 0
 
 
-def uninstall(unit_dir=UNIT_DIR, run=sudo, out=print):
-    if (unit_dir / f"{UNIT}.timer").exists():
-        run("systemctl", "disable", "--now", f"{UNIT}.timer")
+def uninstall(unit_dir=None, run=None, out=print, *, registry_path=None):
+    manager = _resolve_vitals_manager(registry_path=registry_path)
+    target_dir = _vitals_unit_dir(manager, unit_dir=unit_dir)
+    exec_run = run if run is not None else (sudo if manager == "system" else _user_run)
+    sc_flags = () if manager == "system" else ("--user",)
+    if (target_dir / f"{UNIT}.timer").exists():
+        exec_run("systemctl", *sc_flags, "disable", "--now", f"{UNIT}.timer")
     for name in (f"{UNIT}.timer", f"{UNIT}.service"):
-        if (unit_dir / name).exists():
-            run("rm", "-f", str(unit_dir / name))
-            out(f"removed {unit_dir / name}")
-    run("systemctl", "daemon-reload")
+        if (target_dir / name).exists():
+            exec_run("rm", "-f", str(target_dir / name))
+            out(f"removed {target_dir / name}")
+    exec_run("systemctl", *sc_flags, "daemon-reload")
     out(f"the log stays in {LOG_DIR} (delete it by hand if it is no longer wanted)")
     return 0
 
 
-def status(unit_dir=UNIT_DIR, out=print):
+def status(unit_dir=None, out=print, *, registry_path=None):
     """The timer's state and the newest record's age and gaps; exit 1 when it is not installed and sampling."""
-    installed = (unit_dir / f"{UNIT}.timer").exists()
-    enabled = _systemctl("is-enabled", f"{UNIT}.timer") if installed else "not installed"
-    active = _systemctl("is-active", f"{UNIT}.timer") if installed else "inactive"
+    manager = _resolve_vitals_manager(registry_path=registry_path)
+    target_dir = _vitals_unit_dir(manager, unit_dir=unit_dir)
+    installed = (target_dir / f"{UNIT}.timer").exists()
+    enabled = _systemctl("is-enabled", f"{UNIT}.timer", manager=manager) if installed else "not installed"
+    active = _systemctl("is-active", f"{UNIT}.timer", manager=manager) if installed else "inactive"
     out(f"timer {UNIT}.timer: installed {'yes' if installed else 'no'} · enabled {enabled} · active {active}")
     now = time.time()
     records = load(now - 3600, now)

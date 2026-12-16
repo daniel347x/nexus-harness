@@ -40,6 +40,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import oc_tripwire  # noqa: E402 — after the path line above
 from published_source import latest_published_root, stable_entry  # noqa: E402 — after the path line above
 
 DIGEST_DIR = Path.home() / ".local/state/opencode-companion/optimizer"
@@ -2199,6 +2200,25 @@ UNITS = ("oc-optimizer.service", "oc-optimizer.timer")
 UNIT_DIR = Path("/etc/systemd/system")
 
 
+def _resolve_optimizer_manager(*, registry_path: Path | None = None) -> str:
+    row = oc_tripwire.check_timer_registry_for_enable(
+        "oc-optimizer.timer",
+        timer_path=HERE / "systemd" / "oc-optimizer.timer",
+        registry_path=registry_path,
+    )
+    return row["manager"]
+
+
+def _optimizer_unit_dir(manager: str, *, unit_dir: Path | None = None) -> Path:
+    if unit_dir is not None:
+        return Path(unit_dir)
+    if manager == "system":
+        return UNIT_DIR
+    if manager == "user":
+        return Path.home() / ".config" / "systemd" / "user"
+    raise ValueError(f"unsupported systemd manager {manager!r}")
+
+
 def unit_text(name: str, *, user: str | None = None, home: str | None = None) -> str:
     """Render one optimizer systemd unit template with canonical stable paths."""
     import pwd
@@ -2215,15 +2235,25 @@ def unit_text(name: str, *, user: str | None = None, home: str | None = None) ->
     )
 
 
-def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
-    """Commands `install` runs through sudo -n: write units, chmod 0644, daemon-reload, enable --now timer."""
-    commands = []
+def install_commands(unit_dir: Path | None = None, *, registry_path: Path | None = None) -> list[list[str]]:
+    """Commands `install` runs for the registry-declared manager: write units, chmod 0644, daemon-reload, enable --now."""
+    manager = _resolve_optimizer_manager(registry_path=registry_path)
+    target_dir = _optimizer_unit_dir(manager, unit_dir=unit_dir)
+    commands: list[list[str]] = []
+    if manager == "system":
+        for name in UNITS:
+            target = target_dir / name
+            commands += [["sudo", "-n", "tee", str(target)], ["sudo", "-n", "chmod", "0644", str(target)]]
+        return commands + [
+            ["sudo", "-n", "systemctl", "daemon-reload"],
+            ["sudo", "-n", "systemctl", "enable", "--now", "oc-optimizer.timer"],
+        ]
     for name in UNITS:
-        target = unit_dir / name
-        commands += [["sudo", "-n", "tee", str(target)], ["sudo", "-n", "chmod", "0644", str(target)]]
+        target = target_dir / name
+        commands += [["tee", str(target)], ["chmod", "0644", str(target)]]
     return commands + [
-        ["sudo", "-n", "systemctl", "daemon-reload"],
-        ["sudo", "-n", "systemctl", "enable", "--now", "oc-optimizer.timer"],
+        ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "enable", "--now", "oc-optimizer.timer"],
     ]
 
 
@@ -2231,19 +2261,42 @@ def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
 #   id=oc-optimizer@install,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh optimizer install [--dry-run]: writes oc-optimizer.service and oc-optimizer.timer into /etc/systemd/system via sudo -n (no per-call deadline), reloads systemd, and enables --now the timer.,
+#   comment=X-12 oc.sh optimizer install [--dry-run]: validates oc-optimizer.timer via oc_tripwire.check_timer_registry_for_enable before writing, reloading, or enabling, derives system/user manager and default unit dir solely from its registry row (sudo -n for system, user commands + --user for user, no per-call deadline), reloads systemd, and enables --now the timer.,
 # ]
-def install(*, dry_run: bool = False, run: Any = None) -> int:
+def install(
+    *,
+    dry_run: bool = False,
+    run: Any = None,
+    unit_dir: Path | None = None,
+    registry_path: Path | None = None,
+) -> int:
+    manager = _resolve_optimizer_manager(registry_path=registry_path)
+    target_dir = _optimizer_unit_dir(manager, unit_dir=unit_dir)
     texts = {name: unit_text(name) for name in UNITS}
-    commands = install_commands()
+    commands = install_commands(target_dir, registry_path=registry_path)
     if dry_run:
         for name, text in texts.items():
-            print(f"# {UNIT_DIR / name}\n{text}")
+            print(f"# {target_dir / name}\n{text}")
         print("would run:\n" + "\n".join("  " + " ".join(c) for c in commands))
         return 0
+    if manager == "user" and run is None:
+        target_dir.mkdir(parents=True, exist_ok=True)
     runner = run or subprocess.run
+    verified_target = False
     for command in commands:
-        name = Path(command[-1]).name if command[2] == "tee" else None
+        is_tee = command[0] == "tee" or (len(command) > 2 and command[2] == "tee")
+        is_systemctl = command[0] == "systemctl" or (len(command) > 2 and command[2] == "systemctl")
+        if is_systemctl and not verified_target:
+            timer_target = target_dir / "oc-optimizer.timer"
+            if timer_target.exists():
+                oc_tripwire.check_timer_registry_for_enable(
+                    "oc-optimizer.timer",
+                    manager=manager,
+                    timer_path=timer_target,
+                    registry_path=registry_path,
+                )
+            verified_target = True
+        name = Path(command[-1]).name if is_tee else None
         done = runner(command, input=texts[name] if name else None, capture_output=True, text=True)
         if done.returncode != 0:
             print(
@@ -2251,7 +2304,8 @@ def install(*, dry_run: bool = False, run: Any = None) -> int:
                 f"{' '.join((done.stderr or done.stdout or '').split())[:300]}"
             )
             return 1
-    print("✅ oc-optimizer.timer installed and started (systemctl list-timers oc-optimizer.timer)")
+    list_hint = "systemctl list-timers" if manager == "system" else "systemctl --user list-timers"
+    print(f"✅ oc-optimizer.timer installed and started ({list_hint} oc-optimizer.timer)")
     return 0
 
 
