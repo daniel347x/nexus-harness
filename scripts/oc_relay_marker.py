@@ -1,35 +1,23 @@
-"""The lean surfaces' reading of the proxy's relay facts: at most one short marker per session.
+"""Pure formatter for the proxy's own reported relay facts: at most one short factual marker per session.
 
-The proxy separates unresolved relay authority from passive open-step display evidence, so a returned
-provider reply does not hide a native step that still has not ended. The lean surfaces (the boom's running and recent rows,
-every `seat wait` return, `seat info` by default) show at most one marker per session, and only when it
-says something: the newest reply reached the proxy, nothing is streaming since, and the turn has stayed
-open past the threshold for that kind of reply. That is the stall signature; a long tool after a
-tool-call reply needs a longer quiet before it counts. The exact list stays one flag away
-(`oc.sh seat info SID --relay`) and in the proxy's own `/_proxy/status`.
-
-Display only: nothing here waits, wakes, retries or decides a hang.
+Display only: nothing here waits, wakes, retries, applies duration thresholds, or decides a hang.
+Every displayed field comes directly from the proxy payload's own reported values.
 """
 from __future__ import annotations
 
-import time
 
-# How long the turn may stay open after the newest reply reached the proxy before the marker shows.
-TEXT_REPLY_S = 120      # a final text reply: the turn closes within seconds
-UNKNOWN_REPLY_S = 300   # reply kind not parsed yet
-TOOL_REPLY_S = 900      # a tool-call reply: the tool may run for minutes (a Conductor's wait runs up to ten)
-ABNORMAL_S = 60         # the relay itself ended badly (write or read error)
-
-
-def now_ms(payload) -> float:
-    """The proxy's own clock when it gave one, else this machine's."""
+def now_ms(payload) -> float | None:
+    """The proxy's own clock in milliseconds when the payload reported one, else None."""
     payload = payload if isinstance(payload, dict) else {}
-    if isinstance(payload.get("now"), (int, float)):
-        return float(payload["now"]) * 1000
+    now_val = payload.get("now")
+    if isinstance(now_val, (int, float)) and not isinstance(now_val, bool):
+        return float(now_val) * 1000
     observation = payload.get("observation")
-    if isinstance(observation, dict) and isinstance(observation.get("as_of_ms"), (int, float)):
-        return float(observation["as_of_ms"])
-    return time.time() * 1000
+    if isinstance(observation, dict):
+        as_of = observation.get("as_of_ms")
+        if isinstance(as_of, (int, float)) and not isinstance(as_of, bool):
+            return float(as_of)
+    return None
 
 
 def ago(ms: float) -> str:
@@ -60,45 +48,39 @@ def reply_kind(stream: dict) -> str:
 #   id=oc-relay@relay_marker,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shows one passive marker for the newest ended reply with no later stream; settled open steps use a two-minute settlement threshold while the displayed reply age stays tied to the relay ending.,
+#   comment=Pure formatter of the proxy's own reported relay fields for the newest ended unresolved stream with zero duration thresholds, clock fallback, or hang inference.,
 # ]
 def relay_marker(payload, session: str, *, at_ms: float | None = None) -> str | None:
-    """One short marker, or None when the facts say nothing.
+    """One short factual marker from the proxy's own reported fields, or None when nothing is unresolved.
 
-    Nothing while a model call is streaming or in backoff, nothing once the native step ends, and
-    nothing before the reply-kind threshold. Positive completed-reply/open-step evidence with settled
-    tools uses two minutes from the later reply/provider return/tool settlement, even after Streamed.
-    The displayed reply age still measures time since the relay ending."""
+    Emits raw proxy-phase/reply facts with zero duration thresholds or local-clock fallbacks.
+    Returns None while a stream is actively in flight or when no ended stream is unresolved.
+    """
     rows = _streams(payload, session)
     if any(s.get("relay_end_at_ms") is None and (s.get("retry") or {}).get("phase") != "retried" for s in rows):
         return None
-    ended = [s for s in rows if isinstance(s.get("relay_end_at_ms"), (int, float))]
+    ended = [
+        s for s in rows
+        if isinstance(s.get("relay_end_at_ms"), (int, float)) and not isinstance(s.get("relay_end_at_ms"), bool)
+    ]
     if not ended:
         return None
     newest = max(ended, key=lambda s: s["relay_end_at_ms"])
     if not (newest.get("unresolved") or newest.get("step_unresolved")):
         return None
-    if newest.get("step_unresolved"):
-        since = newest.get("step_unresolved_since_ms") or newest["relay_end_at_ms"]
-        age = (now_ms(payload) if at_ms is None else at_ms) - since
-        if age < TEXT_REPLY_S * 1000:
-            return None
-        what = "tool-call reply" if reply_kind(newest) == "tool call" else "final reply"
-        return f"⚠ {what} reached proxy {ago(age + since - newest['relay_end_at_ms'])} ago, turn still open"
-    age = (now_ms(payload) if at_ms is None else at_ms) - newest["relay_end_at_ms"]
+    clock = at_ms if at_ms is not None else now_ms(payload)
+    age_part = f" {ago(clock - newest['relay_end_at_ms'])} ago" if clock is not None else ""
     phase = newest.get("relay_phase")
     if phase not in (None, "normal_end"):
-        return f"⚠ reply relay ended in {phase} {ago(age)} ago, turn still open" if age >= ABNORMAL_S * 1000 else None
+        return f"⚠ proxy relay_phase={phase}{age_part}"
     kind = reply_kind(newest)
-    limit = {"final": TEXT_REPLY_S, "tool call": TOOL_REPLY_S}.get(kind, UNKNOWN_REPLY_S)
-    if age < limit * 1000:
-        return None
     what = {"final": "final reply", "tool call": "tool-call reply"}.get(kind, "reply")
-    return f"⚠ {what} reached proxy {ago(age)} ago, turn still open"
+    status = "step_unresolved" if newest.get("step_unresolved") else "unresolved"
+    return f"⚠ proxy {what} ended{age_part} ({status})"
 
 
 def backoff_note(payload, session: str) -> str | None:
-    """The short live-backoff note for a lean row (the full wording stays with `seat wait`)."""
+    """The short live-backoff note from the proxy's own retry state."""
     from oc_stream_status import retry_states
     states = [s for s in retry_states(payload, session) if s.get("phase") == "backoff"]
     if not states:
@@ -109,8 +91,7 @@ def backoff_note(payload, session: str) -> str | None:
 
 
 def observer_note(payload) -> str | None:
-    """One line for a whole view when the proxy observer is not observing, so a missing marker is not read as calm.
-    Historical coverage codes (a restart gap, a replaced file) say nothing here; `seat info --relay` lists them."""
+    """One line when the proxy observer reports it is not observing."""
     if not isinstance(payload, dict):
         return None
     observation = payload.get("observation")
@@ -124,32 +105,33 @@ def observer_note(payload) -> str | None:
 
 
 def info_lines(payload, session: str, *, full: bool = False) -> list[str]:
-    """`seat info`'s proxy lines, printed before any native read. Default: live backoffs and retry outcomes of the
-    last ten minutes, the one marker (including passive open-step evidence) and the observer note;
-    full=True (`--relay`): the exact unresolved-authority list and coverage (oc_stream_status.status_lines)."""
+    """Proxy lines for `seat info`: raw retry lines (no time-window filter), marker, and observer note;
+    full=True (`--relay`) returns `oc_stream_status.status_lines`."""
     from oc_stream_status import retry_lines, status_lines
     if full:
         return status_lines(payload, session)
-    lines = retry_lines(payload, session, since=now_ms(payload) / 1000 - 600)
+    lines = retry_lines(payload, session)
     lines += [text for text in (relay_marker(payload, session), observer_note(payload)) if text]
     return lines
 
 
-MARKER_KEY = "turn still open"
-
-
 def relay_footer(lines, payload) -> list[str]:
-    """A view's footer, once: the observer note when it is not observing, and the marker's key when one showed."""
+    """A view's footer, once: the observer note when not observing, and the factual marker legend when shown."""
     footer = []
     note = observer_note(payload)
     if note:
         footer.append("note: " + note)
-    if any(MARKER_KEY in line for line in lines):
-        footer.append("⚠ = the newest reply reached the proxy and the turn stayed open (a fact, not a hang verdict); "
+    if any("⚠ proxy " in line for line in lines):
+        footer.append("⚠ = proxy reported an ended reply with unresolved status (raw proxy fact); "
                       "exact relay facts: oc.sh seat info SID --relay")
     return footer
 
 
 def relay_count(payload, session: str) -> int:
-    """How many relay ends of this session have unresolved authority or passive open-step evidence."""
-    return sum(1 for s in _streams(payload, session) if (s.get("unresolved") or s.get("step_unresolved")) and s.get("relay_end_at_ms") is not None)
+    """How many ended streams of this session carry unresolved or step_unresolved proxy flags."""
+    return sum(
+        1 for s in _streams(payload, session)
+        if (s.get("unresolved") or s.get("step_unresolved"))
+        and isinstance(s.get("relay_end_at_ms"), (int, float))
+        and not isinstance(s.get("relay_end_at_ms"), bool)
+    )
