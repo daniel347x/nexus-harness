@@ -1,4 +1,4 @@
-"""Memory seats use the existing Claude or OpenCode quick-seat owner and native caller identity."""
+"""Memory seats use the existing Claude, OpenCode or Antigravity owner and native caller identity."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -10,7 +10,7 @@ import uuid
 #   id=memory-seats@new_input_ids,
 #   slice_labels=opc-memory,opc-desk-delivery,
 #   kind=ast,
-#   comment=Preallocate the memory seat and first-input identities in the selected backend before an engine offer claim; use the existing native id generators without creating or sending anything.,
+#   comment=Preallocate the memory seat and first-input identities in the selected backend before an engine offer claim; use the existing OpenCode Claude or Antigravity id generators without creating or sending anything.,
 # ]
 def new_input_ids(agent: str | None = None) -> tuple[str, str]:
     """The offer owner and launcher use the same backend's native identity forms."""
@@ -21,6 +21,9 @@ def new_input_ids(agent: str | None = None) -> tuple[str, str]:
         from oc_seat import new_session_id
         from oc_client import new_message_id
         return new_session_id(), new_message_id(time.time() * 1000)
+    if agent and oc_backend.backend_for(agent) == "antigravity":
+        import oc_agy
+        return oc_agy.new_execution_id(), str(uuid.uuid4())
     import oc_claude
     return oc_claude.new_execution_id(), str(uuid.uuid4())
 
@@ -60,7 +63,7 @@ def _verify_persisted_first_input(eid: str, *, backend: str, message_id: str, te
 #   id=memory-seats@start_seat,
 #   slice_labels=opc-memory,opc-runtime-code,
 #   kind=ast,
-#   comment=Start registered memory or daily-engine seats through vocab on Claude and inline OpenCode with registry birth kind class owner and row; retain doctrine preallocated native ids caller attribution extra run labels and context target. A proxy seat writes its first-input recovery record and proves it on disk before any host create or launch (SeatError otherwise). The Neon background exclusion precedes launch effects; GPT Desk and proxy seats use the existing OpenCode path during Dan's Claude freeze.,
+#   comment=Start registered memory or daily-engine seats through the existing Claude inline OpenCode or native Antigravity owner with registry birth kind class owner and row; retain memory doctrine preallocated native ids run labels and context target. Antigravity persists its exact first input before the host admits the launch through its existing gate, then uses the shared readiness and delivery readers. A proxy retains its first-input readback boundary; background policy still precedes launch effects.,
 # ]
 def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], str], *,
                model: str | None = None, effort: str | None = None, context_target: float = 0.65,
@@ -69,14 +72,15 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
                new_execution_id: Callable[[], str] | None = None,
                launch_choice: Callable | None = None,
                message_uuid: str | None = None, quick_start: Callable | None = None) -> dict:
-    """Return the native launch identity with registry birth attribution on either backend.
+    """Return the native launch identity with registry birth attribution on the selected backend.
 
     A string first_message gets an id preface. A callable also receives that id
     so its own text can name it wherever useful (for example --parent-seat).
     The existing starter owns admission and exact first input. Extra labels retain
     run facts but cannot replace the registered kind, class or accounting owner.
     All settings are arguments; this module never loads memory.config. GPT Desk
-    and proxy seats use the existing OpenCode path during Dan's Claude freeze.
+    and proxy seats can use the existing OpenCode path. A permitted Neon memory
+    seat delegates to the same host launch, readiness and Send owners as native quick workers.
     """
     from background_seat_policy import check_launch
     from oc_backend import SeatError, agent_front_matter, backend_for
@@ -91,6 +95,51 @@ def start_seat(kind: str, run_dir: Path, first_message: str | Callable[[str], st
         from published_source import latest_published_root
         root = latest_published_root(__file__)
     system = (root / "agents" / "memory" / f"{kind}.md").read_text(encoding="utf-8")
+    if backend_for(agent or model) == "antigravity":
+        import json
+        import oc_agy
+        import oc_seat
+        import oc_stamp
+        from oc_backend import agy_launch_choice, native_quick_worker
+        from engine.meta import vocab
+
+        choice = agy_launch_choice(selected, effort)
+        native = native_quick_worker(choice["agent"])
+        eid, mid = new_input_ids(choice["agent"])
+        eid = new_execution_id() if new_execution_id is not None else eid
+        mid = message_uuid or mid
+        body = first_message(eid) if callable(first_message) else first_message
+        prompt = f"You are the {kind} (session {eid}).\n\n" + body
+        system += "\n\n---\n\n" + (root / "agents/prompts/overlays/agy_quick_runtime.md").read_text(encoding="utf-8")
+        system += f"\n\nThis is a memory seat, not an ordinary quick-worker socket job. Your run folder is {run_dir}. Use absolute paths for its files."
+        sk = vocab.get_kind(kind)
+        stamp, _ = oc_stamp.launch_stamp(launcher=f"memory.{kind}", row=sk.default_row, row_by="default")
+        extras = {key: value for key, value in (extra_labels or {}).items()
+                  if key not in ("kind", "lifetime_class", "accounting_owner")}
+        labels, provenance = vocab.antigravity(
+            vocab.Start(kind, stamp), memory_role=kind, result_required="false",
+            title=(extra_labels or {}).get("desk") or f"Memory {kind}",
+            native_context_reference=json.dumps(native["context_reference"], separators=(",", ":")), **extras)
+        first = oc_seat.record_first_input(
+            eid, "antigravity", prompt, oc_seat.send_stamp_for("launch", leg=1),
+            socket=None, message_id=mid, system_prompt=system, directory=str(run_dir))
+        host = oc_agy.connect()
+        try:
+            record = oc_agy.call(
+                host, "launch", host_uuid=eid[4:], model=choice["model"], effort=choice["effort"],
+                system_prompt=system, doctrine_source=str(root / "agents/memory" / f"{kind}.md"),
+                agent=choice["agent"], labels=labels, context_target=context_target, **provenance)
+        except SeatError as error:
+            if not error.lost:
+                raise
+            record = oc_agy.state(host, eid)
+        if not isinstance(record, dict) or record.get("execution_id") != eid:
+            raise SeatError(f"❓ {eid}: launch did not return its matched registration; retain its first-input record.",
+                            lost=True)
+        ready = oc_agy.wait_ready(host, eid)
+        receipt = oc_agy.deliver(host, eid, ready["generation"], prompt, mid, first["stamp"])
+        oc_agy.matched_receipt(receipt, eid, mid, prompt)
+        return {"execution_id": eid, "message_uuid": mid}
     if agent and backend_for(agent) == "opencode":
         import oc_seat
         eid, mid = new_input_ids(agent)
