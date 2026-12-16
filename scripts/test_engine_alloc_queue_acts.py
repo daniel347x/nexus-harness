@@ -240,3 +240,136 @@ def test_second_program_ladder_for_same_role_refused():
         assert len(store.read("SELECT ladder_id FROM alloc_ladders")) == 3
     finally:
         store.close()
+
+
+def test_lines_fixed_refuses_lines_change_unless_primary():
+    """R15 (c) / CQ-3: alloc_queue.lines_fixed refuses non-primary lines changes while allowing omitted/same lines and primary."""
+    store = _setup_store()
+    try:
+        with store.write("state") as tx:
+            tx.execute(
+                """
+                INSERT INTO sessions
+                    (id, engine, program, role, seat, holds_seat, generation, covered_seq, close_on_done)
+                VALUES ('ses_alloc', 'opencode', NULL, 'allocator', 'role:allocator', 1, 1, 0, 0)
+                """
+            )
+        alloc = Allocator(store)
+        primary_env = {"OPENCODE_SESSION_ID": "ses_primary"}
+        alloc_env = {"OPENCODE_SESSION_ID": "ses_alloc"}
+
+        alloc.create_queue_entry(
+            row={
+                "queue_key": "[ap:QACT01]",
+                "program": "[ap:QACT01]",
+                "class": "important",
+                "care": "strict",
+                "lines_fixed": 3,
+            },
+            env=primary_env,
+            now=100.0,
+        )
+        alloc.commit_directive_and_notify(
+            program="[ap:QACT01]",
+            expected_version=0,
+            verb="run",
+            lines=3,
+            env=primary_env,
+            now=101.0,
+        )
+
+        # role:allocator changing lines to 1 -> refused lines_fixed, zero writes.
+        with pytest.raises(StateRefused) as err:
+            alloc.commit_directive_and_notify(
+                program="[ap:QACT01]",
+                expected_version=1,
+                verb="run",
+                lines=1,
+                env=alloc_env,
+                now=102.0,
+            )
+        assert err.value.code == "lines_fixed"
+        assert len(store.read("SELECT * FROM alloc_directives WHERE program='[ap:QACT01]'")) == 1
+        assert store.read("SELECT lines_cap, version FROM alloc_program_policy WHERE program='[ap:QACT01]'")[0]["lines_cap"] == 3
+
+        # role:allocator omitting lines (has_lines=0) -> succeeds and carries forward lines_cap=3.
+        p2, d2, _m2 = alloc.commit_directive_and_notify(
+            program="[ap:QACT01]",
+            expected_version=1,
+            verb="pause",
+            env=alloc_env,
+            now=103.0,
+        )
+        assert d2["directive_version"] == 2 and d2["has_lines"] == 0
+        assert p2["lines_cap"] == 3 and p2["state"] == "paused"
+
+        # role:allocator restating the same effective lines (3) -> succeeds.
+        p3, d3, _m3 = alloc.commit_directive_and_notify(
+            program="[ap:QACT01]",
+            expected_version=2,
+            verb="run",
+            lines=3,
+            env=alloc_env,
+            now=104.0,
+        )
+        assert d3["directive_version"] == 3 and p3["lines_cap"] == 3
+
+        # role:allocator still refused on changing lines away from 3.
+        with pytest.raises(StateRefused) as err:
+            alloc.commit_directive_and_notify(
+                program="[ap:QACT01]",
+                expected_version=3,
+                verb="run",
+                lines=5,
+                env=alloc_env,
+                now=105.0,
+            )
+        assert err.value.code == "lines_fixed"
+
+        # role:primary changing lines to 1 -> succeeds.
+        p4, d4, _m4 = alloc.commit_directive_and_notify(
+            program="[ap:QACT01]",
+            expected_version=3,
+            verb="run",
+            lines=1,
+            env=primary_env,
+            now=106.0,
+        )
+        assert d4["directive_version"] == 4 and d4["created_by"] == "ses_primary"
+        assert p4["lines_cap"] == 1
+
+        # Fresh program with lines_fixed=2 and no prior directive: role:allocator setting lines refuses lines_fixed; primary succeeds.
+        alloc.create_queue_entry(
+            row={
+                "queue_key": "[ap:QACT02]",
+                "program": "[ap:QACT02]",
+                "class": "important",
+                "care": "flexible",
+                "lines_fixed": 2,
+            },
+            env=primary_env,
+            now=110.0,
+        )
+        with pytest.raises(StateRefused) as err:
+            alloc.commit_directive_and_notify(
+                program="[ap:QACT02]",
+                expected_version=0,
+                verb="run",
+                lines=1,
+                env=alloc_env,
+                now=111.0,
+            )
+        assert err.value.code == "lines_fixed"
+        assert store.read("SELECT * FROM alloc_directives WHERE program='[ap:QACT02]'") == []
+
+        p_q2, d_q2, _ = alloc.commit_directive_and_notify(
+            program="[ap:QACT02]",
+            expected_version=0,
+            verb="run",
+            lines=2,
+            env=primary_env,
+            now=112.0,
+        )
+        assert d_q2["directive_version"] == 1 and p_q2["lines_cap"] == 2
+    finally:
+        store.close()

@@ -437,14 +437,6 @@ def _no_live_seat_posture(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _no_live_crunch_policy(monkeypatch):
-    """No launch under test reads the published crunch file (config/claude-crunch.json through claude_crunch): every
-    seat is the ladders page's and the built-in defaults' unless a test injects its own policy."""
-    import claude_crunch
-    monkeypatch.setattr(claude_crunch, "_read", lambda: {})
-
-
-@pytest.fixture(autouse=True)
 def _no_live_status_page(monkeypatch):
     """No delivery-table classification under test reads the live status page [ap:153CP4] for a program's class
     (engine.seats.policy.critical_programs); a test that needs a critical program patches that reader. The table is the

@@ -120,7 +120,7 @@ def _keep_command(_args: argparse.Namespace) -> int:
 #   id=oc-allocator@main,
 #   slice_labels=opc-basic,opc-allocator,
 #   kind=ast,
-#   comment=Clean allocator CLI dispatcher supporting only keep (job:oc-allocator-loop), actuate steer, telemetry, and lazy delegation of pin/never/hold/set to oc_allocator_statements.main; all look, solver, pricing, replay, cockpit, and deleted programs verbs are removed.,
+#   comment=Clean allocator CLI dispatcher supporting only keep (job:oc-allocator-loop), actuate steer, lazy telemetry, and lazy delegation of pin/never/hold/set to oc_allocator_statements.main; all look, solver, pricing, replay, cockpit, and deleted programs verbs are removed.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     """Dispatch the surviving allocator CLI verbs."""
@@ -145,8 +145,11 @@ def main(argv: list[str] | None = None) -> int:
     import allocator_actuation
     allocator_actuation.add_verb(verbs, _noop_options)
 
-    import allocator_telemetry
-    allocator_telemetry.add_verb(verbs, _noop_options)
+    if argv and argv[0] == "telemetry":
+        import allocator_telemetry
+        allocator_telemetry.add_verb(verbs, _noop_options)
+    else:
+        verbs.add_parser("telemetry", add_help=False, help="read-only allocator telemetry figures")
 
     for verb, help_text in (
         ("pin", "keep one program ladder or role on its cast"),

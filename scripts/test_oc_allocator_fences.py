@@ -394,7 +394,11 @@ def test_no_dan_or_manager_default():
         assert "caller" in sig.parameters and "env" in sig.parameters, name
 
     dir_sig = inspect.signature(Allocator.commit_directive_and_notify)
-    assert dir_sig.parameters["updated_by"].default is None
+    assert "updated_by" not in dir_sig.parameters
+    assert "source" not in dir_sig.parameters
+    assert "caller" in dir_sig.parameters
+    assert "env" in dir_sig.parameters
+    assert "expected_version" in dir_sig.parameters
 
     assert not hasattr(Allocator, "_require_live_conductor")
     assert not hasattr(Allocator, "_check_conductor_programs")
