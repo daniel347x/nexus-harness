@@ -297,7 +297,7 @@ def test_sessionless_meter_failure_writes_no_message(capsys):
 def test_attested_job_meter_failure_records_real_sender(tmp_path, monkeypatch):
     from test_oc_standing_seat import _attest_unit
 
-    _attest_unit(monkeypatch, tmp_path, "oc-engine-daily.service")
+    _attest_unit(monkeypatch, tmp_path, "oc-mem-claims.service")
     store, _room = _make_full_store()
     try:
         emitted = oc_seat._send_pool_meter_notices(
@@ -307,7 +307,7 @@ def test_attested_job_meter_failure_records_real_sender(tmp_path, monkeypatch):
             attested_job_start=True,
         )
         assert len(emitted) == 1
-        assert [row["sender"] for row in store.read("SELECT sender FROM messages")] == ["job:oc-engine-daily"]
+        assert [row["sender"] for row in store.read("SELECT sender FROM messages")] == ["job:oc-mem-claims"]
     finally:
         store.close()
 
@@ -318,6 +318,17 @@ def test_unseated_conductor_composed_close_and_engine_stop(tmp_path, monkeypatch
     import oc_launch
     from test_oc_standing_seat import _seed_session_row
 
+    # Exercise the additional declared X6 operations module through the real registry and fillers.
+    # The base F2 registration needs purge; this private fixture also requires operations.
+    ownership = identity.DEFAULT_OWNERSHIP_CONFIG.read_text(encoding="utf-8")
+    f2_modules = 'interfaces = ["X6", "X12"]\nstore_modules = ["purge"]'
+    assert ownership.count(f2_modules) == 1
+    test_ownership = tmp_path / "field_ownership.toml"
+    test_ownership.write_text(
+        ownership.replace(f2_modules, 'interfaces = ["X6", "X12"]\nstore_modules = ["purge", "operations"]'),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", test_ownership)
     store, room = _make_full_store(tmp_path / "cleanup.sqlite3")
     try:
         env = _seed_primary_and_programs(store)
