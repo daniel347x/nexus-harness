@@ -60,14 +60,48 @@ def test_every_refused_vector_holds_a_delete_token():
 
 @pytest.fixture
 def cfg(tmp_path, monkeypatch):
+    from engine.operations import ensure as operations_ensure, set_delete_guard_mode
+    from engine.state import schema as state_schema
+    from engine.store import Store
+
     config = tmp_path / 'delete-guard.json'
     config.write_text((SCRIPTS.parent / 'config/delete-guard.json').read_text(encoding='utf-8'), encoding='utf-8')
     monkeypatch.setattr(guard, 'CONFIG_PATH', config)
 
-    def configure(**values):
-        config.write_text(json.dumps({**json.loads(config.read_text(encoding='utf-8')), **values}), encoding='utf-8')
+    engine_dir = tmp_path / 'engine'
+    engine_dir.mkdir(parents=True, exist_ok=True)
+    db_path = engine_dir / 'engine.sqlite3'
+    monkeypatch.setenv('OC_ENGINE_DIR', str(engine_dir))
+    version = {'v': 0}
 
-    return {'path': config, 'configure': configure}
+    store = Store.open(db_path)
+    try:
+        state_schema.ensure(store)
+        operations_ensure(store)
+        with store.write('state') as tx:
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, seat, holds_seat, covered_seq, close_on_done) "
+                "VALUES ('mgr-test', 'opencode', 'manager', 'role:primary', 1, 0, 0)"
+            )
+        set_delete_guard_mode(store, mode='enforce', expected_version=0, caller='mgr-test', env={}, now=100.0)
+        version['v'] = 1
+    finally:
+        store.close()
+
+    def configure(**values):
+        remaining = dict(values)
+        if 'mode' in remaining:
+            new_mode = remaining.pop('mode')
+            s = Store.open(db_path)
+            try:
+                row = set_delete_guard_mode(s, mode=new_mode, expected_version=version['v'], caller='mgr-test', env={}, now=101.0)
+                version['v'] = row['version']
+            finally:
+                s.close()
+        if remaining:
+            config.write_text(json.dumps({**json.loads(config.read_text(encoding='utf-8')), **remaining}), encoding='utf-8')
+
+    return {'path': config, 'db_path': db_path, 'configure': configure}
 
 
 def check(command=HOME_DELETE, cwd='/tmp', session='cc-1', **kwargs):
@@ -75,7 +109,7 @@ def check(command=HOME_DELETE, cwd='/tmp', session='cc-1', **kwargs):
 
 
 def test_static_config_enforces_and_off_passes_without_sidecar(cfg):
-    assert guard.read_mode() == 'enforce'
+    assert guard.read_mode() == ('enforce', None)
     decision = check()
     assert decision.deny and decision.record['outcome'] == 'refused'
     assert 'Refused by the delete guard: `rm -r ${HOME}`' in decision.message
@@ -84,25 +118,29 @@ def test_static_config_enforces_and_off_passes_without_sidecar(cfg):
     assert 'delete_guard wait' not in decision.message
 
     cfg['configure'](mode='off')
-    assert guard.read_mode() == 'off'
+    assert guard.read_mode() == ('off', None)
     assert check() is None
 
 
 def test_unreadable_or_invalid_config_fails_closed_to_deny(cfg, tmp_path):
     missing = tmp_path / 'missing.json'
     with pytest.raises(OSError):
-        guard.read_mode(missing)
+        guard._load_path_declarations(missing)
     decision = check(config_path=missing)
     assert decision.deny and decision.record['outcome'] == 'guard_config_error'
-    assert 'cannot read config/delete-guard.json' in decision.message
+    assert 'config/delete-guard.json' in decision.message
 
     cfg['path'].write_text('{broken json', encoding='utf-8')
     decision = check()
     assert decision.deny and decision.record['outcome'] == 'guard_config_error'
 
-    cfg['path'].write_text(json.dumps({'mode': 'unknown'}), encoding='utf-8')
-    decision = check()
-    assert decision.deny and decision.record['outcome'] == 'guard_config_error'
+    # Invalid/missing N-3 mode row falls back to fail-closed enforce stating 'not known'.
+    assert guard.read_mode(mode_reader=lambda: {'ok': True, 'data': {'mode': 'unknown'}})[0] == 'enforce'
+    assert 'not known' in guard.read_mode(mode_reader=lambda: {'ok': False, 'code': 'not_found', 'message': 'absent'})[1]
+    cfg['path'].write_text((SCRIPTS.parent / 'config/delete-guard.json').read_text(encoding='utf-8'), encoding='utf-8')
+    decision = check(mode_reader=lambda: {'ok': False, 'code': 'not_found', 'message': 'absent'})
+    assert decision.deny and decision.record['mode_status'] == 'not known'
+    assert 'delete_guard_mode is not known' in decision.message
 
 
 def test_shadow_logs_and_never_denies(cfg, caplog):

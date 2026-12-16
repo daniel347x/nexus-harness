@@ -172,7 +172,7 @@ const { Effect } = await import("effect")
 const { Tool } = await import("@opencode/plugin/effect")
 const mod = await import(join(SNAPSHOT, "plugins", "delete-guard.ts"))
 const Plugin = mod.default
-const { BRIDGE_FAILED, PREFILTER, bridge, effectDeleteGuard, readMode, startFolder } = mod
+const { BRIDGE_FAILED, PREFILTER, bridge, effectDeleteGuard, startFolder } = mod
 
 const runEff = (eff) => Effect.runPromise(eff)
 
@@ -283,24 +283,10 @@ test("the shared vectors pass through the plugin's real Effect runScopedJSON bri
   }
 })
 
-test("readMode reads static config/delete-guard.json only and throws fail-closed on missing or malformed config", (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "delete-guard-config-"))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
-  assert.equal(readMode(join(REPO, "config/delete-guard.json")), "enforce")
-
-  const shadowCfg = join(dir, "shadow.json")
-  writeFileSync(shadowCfg, JSON.stringify({ mode: "shadow" }))
-  assert.equal(readMode(shadowCfg), "shadow")
-
-  const broken = join(dir, "broken.json")
-  writeFileSync(broken, "{not json")
-  assert.throws(() => readMode(broken), /not valid JSON/)
-
-  const badMode = join(dir, "bad-mode.json")
-  writeFileSync(badMode, JSON.stringify({ mode: "bogus" }))
-  assert.throws(() => readMode(badMode), /mode must be one of/)
-
-  assert.throws(() => readMode(join(dir, "missing.json")), /cannot read/)
+test("plugins/delete-guard.ts delegates mode to the bridge and drops static config/delete-guard.json mode reading", () => {
+  assert.equal(mod.readMode, undefined)
+  const cfg = JSON.parse(readFileSync(join(REPO, "config/delete-guard.json"), "utf8"))
+  assert.equal("mode" in cfg, false)
 })
 
 test("the start folder resolves workdir relative to session location directory and expands ~", () => {
@@ -311,15 +297,14 @@ test("the start folder resolves workdir relative to session location directory a
   assert.equal(startFolder("rel", undefined), null)
 })
 
-test("enforce: direct and nested execute.before reject with Tool.Error and send parentID chain without session.metadata", async () => {
+test("enforce: direct and nested execute.before reject with Tool.Error and send parentID chain and call_id without session.metadata", async () => {
   const f = makeCtx()
   const requests = []
   await runEff(
     Plugin.effect(f.ctx, {
-      mode: () => "enforce",
       bridge: (request) => {
         requests.push(request)
-        return Effect.succeed({ deny: true, message: "Refused by the delete guard: x", outcome: "refused" })
+        return Effect.succeed({ deny: true, mode: "enforce", message: "Refused by the delete guard: x", outcome: "refused" })
       },
     }),
   )
@@ -333,6 +318,7 @@ test("enforce: direct and nested execute.before reject with Tool.Error and send 
     session: "ses_child",
     chain: ["ses_child", "ses_parent"],
     backend: "opencode",
+    call_id: "call_outer",
   })
   assert.equal("context" in requests[0], false, "legacy metadata context bag must not be sent")
 
@@ -340,18 +326,18 @@ test("enforce: direct and nested execute.before reject with Tool.Error and send 
   const nested = await runBefore(f.hooks, 'rm -rf "$HOME"', { id: "call_nested_99" })
   assert.equal(nested.allowed, false)
   assert.equal(nested.message, "Refused by the delete guard: x")
+  assert.equal(requests[1].call_id, "call_nested_99")
 })
 
-test("no delete token, mode off, another tool, or allowed bridge answer passes without refusal", async () => {
+test("no delete token, mode off via bridge, another tool, or allowed bridge answer passes without refusal", async () => {
   const f = makeCtx()
   const requests = []
   let current = "enforce"
   await runEff(
     Plugin.effect(f.ctx, {
-      mode: () => current,
       bridge: (request) => {
         requests.push(request)
-        return Effect.succeed({ deny: false, message: null, outcome: "pass" })
+        return Effect.succeed({ deny: false, mode: current, message: null, outcome: "pass" })
       },
     }),
   )
@@ -361,48 +347,57 @@ test("no delete token, mode off, another tool, or allowed bridge answer passes w
   assert.equal(requests.length, 1)
   current = "off"
   assert.equal((await runBefore(f.hooks, 'rm -rf "$HOME"')).allowed, true)
-  assert.equal(requests.length, 1)
+  assert.equal(requests.length, 2)
   await runEff(f.hooks["execute.before"]({ tool: "read", id: "call_r", sessionID: "ses_child", input: { command: "rm -rf /" } }))
-  assert.equal(requests.length, 1)
+  assert.equal(requests.length, 2)
 })
 
-test("failed bridge, malformed answer, unreadable config, and session error fail closed in enforce and log visibly in shadow", async () => {
+test("failed bridge fails closed, session error delegates to bridge unknown_coverage, and shadow logs visibly without denying", async () => {
   const warns = []
   const origWarn = console.warn
   console.warn = (msg) => warns.push(String(msg))
   try {
-    // 1. Bridge failure refuses in enforce and logs visibly without refusing in shadow.
-    for (const [mode, expectAllowed] of [["enforce", false], ["shadow", true]]) {
+    // 1. Bridge failure always fails closed via Tool.Error (mode is not known when bridge fails).
+    warns.length = 0
+    const f = makeCtx()
+    await runEff(
+      Plugin.effect(f.ctx, {
+        bridge: () => Effect.fail(new Error("python3 missing")),
+      }),
+    )
+    const res = await runBefore(f.hooks, 'rm -rf "$HOME"')
+    assert.equal(res.allowed, false)
+    assert.ok(res.message.includes(BRIDGE_FAILED) && res.message.includes("python3 missing"))
+    assert.ok(warns.some((w) => w.includes("python3 missing")))
+
+    // 2. Malformed bridge answer also fails closed via Tool.Error.
+    warns.length = 0
+    const fBad = makeCtx()
+    await runEff(Plugin.effect(fBad.ctx, { bridge: () => Effect.succeed({ bad: true }) }))
+    const badRes = await runBefore(fBad.hooks, 'rm -rf "$HOME"')
+    assert.equal(badRes.allowed, false)
+    assert.ok(badRes.message.includes("malformed bridge response"))
+
+    // 3. Session lineage error forwards unknown_coverage context to bridge so enforce denies and shadow logs without denying.
+    for (const [mode, expectAllowed, bridgeAnswer] of [
+      ["enforce", false, { deny: true, mode: "enforce", outcome: "refused_unknown_coverage", message: "Refused by the delete guard: lineage" }],
+      ["shadow", true, { deny: false, mode: "shadow", outcome: "would_refuse_unknown_coverage", message: null }],
+    ]) {
       warns.length = 0
-      const f = makeCtx()
+      const seen = []
+      const fSes = makeCtx({ ses_child: new Error("session lookup failed") })
       await runEff(
-        Plugin.effect(f.ctx, {
-          mode: () => mode,
-          bridge: () => Effect.fail(new Error("python3 missing")),
+        Plugin.effect(fSes.ctx, {
+          bridge: (req) => {
+            seen.push(req)
+            return Effect.succeed(bridgeAnswer)
+          },
         }),
       )
-      const res = await runBefore(f.hooks, 'rm -rf "$HOME"')
-      assert.equal(res.allowed, expectAllowed, mode)
-      if (!expectAllowed) assert.ok(res.message.includes(BRIDGE_FAILED) && res.message.includes("python3 missing"))
-      assert.ok(warns.some((w) => w.includes("python3 missing")), `must log visibly in ${mode}`)
-    }
-
-    // 2. Unreadable config fails closed with Tool.Error (never defaults to off).
-    warns.length = 0
-    const fCfg = makeCtx()
-    await runEff(Plugin.effect(fCfg.ctx, { configPath: "/nonexistent/delete-guard.json" }))
-    const cfgRes = await runBefore(fCfg.hooks, 'rm -rf "$HOME"')
-    assert.equal(cfgRes.allowed, false)
-    assert.match(cfgRes.message, /cannot read config\/delete-guard\.json/)
-    assert.ok(warns.some((w) => w.includes("cannot read mode")))
-
-    // 3. Session lineage error fails closed in enforce and logs visibly without refusing in shadow.
-    for (const [mode, expectAllowed] of [["enforce", false], ["shadow", true]]) {
-      warns.length = 0
-      const fSes = makeCtx({ ses_child: new Error("session lookup failed") })
-      await runEff(Plugin.effect(fSes.ctx, { mode: () => mode, bridge: () => Effect.succeed({ deny: false }) }))
-      const res = await runBefore(fSes.hooks, 'rm -rf "$HOME"')
-      assert.equal(res.allowed, expectAllowed, mode)
+      const sesRes = await runBefore(fSes.hooks, 'rm -rf "$HOME"')
+      assert.equal(sesRes.allowed, expectAllowed, mode)
+      assert.equal(seen.length, 1)
+      assert.deepEqual(seen[0].context, { coverage: "unknown_coverage", message: "session lookup failed" })
       assert.ok(warns.some((w) => w.includes("session lookup failed")))
     }
 
@@ -411,8 +406,7 @@ test("failed bridge, malformed answer, unreadable config, and session error fail
     const fShadow = makeCtx()
     await runEff(
       Plugin.effect(fShadow.ctx, {
-        mode: () => "shadow",
-        bridge: () => Effect.succeed({ deny: false, message: null, outcome: "would_refuse" }),
+        bridge: () => Effect.succeed({ deny: false, mode: "shadow", message: null, outcome: "would_refuse" }),
       }),
     )
     assert.equal((await runBefore(fShadow.hooks, 'rm -rf "$HOME"')).allowed, true)
