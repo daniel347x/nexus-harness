@@ -30,16 +30,17 @@ class Telemetry:
 
 
     def __init__(self):
-        self.computed, self.inventories, self.fail, self.t_end = [], 0, False, 1_000 * MIN
+        self.computed, self.inventories, self.closed, self.fail, self.t_end = [], 0, 0, False, 1_000 * MIN
 
     def Inventory(self):
         outer = self
 
         class Inventory:
-            con = None
-
             def get(self, sid):
                 return {"sid": sid} if sid == "cc-x" else None
+
+            def close(self):
+                outer.closed += 1
 
         self.inventories += 1
         return Inventory()
@@ -76,6 +77,7 @@ def test_a_program_is_read_and_computed_at_every_request_never_kept(reader):
     again = pane_telemetry.program("PROGAA", clock=lambda: now[0])
     assert reader.computed == ["[ap:PROGAA]"] * 2, "no kept answer: every request reads the ledger again"
     assert reader.inventories == 2
+    assert reader.closed == 2
     assert again["sessions"] == answer["sessions"], "no state is reclassified from timestamps and this clock"
 
 
@@ -118,4 +120,66 @@ def test_the_request_path_owns_no_child_worker_or_memo():
     """The deleted design's names never come back: one request, one read, no child and no kept state."""
     for name in ("PaneTelemetry", "RUN_SECONDS", "DEMAND_SECONDS", "CHILD_SECONDS", "subprocess", "threading", "OC_SH"):
         assert not hasattr(pane_telemetry, name), name
-    assert "mark_live" not in Path(pane_telemetry.__file__).read_text(), "no live marker is derived here"
+    source = Path(pane_telemetry.__file__).read_text(encoding="utf-8")
+    assert "mark_live" not in source, "no live marker is derived here"
+    assert ".con" not in source, "Inventory exposes .close() over .room, never removed .con"
+
+
+def test_real_oc_telemetry_inventory_closes_room_without_attribute_error(tmp_path, monkeypatch):
+    """WO-7: pane_telemetry.program and .sessions close a real oc_telemetry.Inventory cleanly."""
+    import json
+    import engine.room
+    from engine.state import schema as state_schema
+    from engine.store import Store, default_path
+    import oc_telemetry
+
+    monkeypatch.setattr(engine.room, "_read_opencode_active", lambda: None)
+    monkeypatch.setattr(engine.room, "_read_opencode_recent_messages", lambda _sid: None)
+
+    transcript = tmp_path / "claude.jsonl"
+    transcript.write_text(
+        json.dumps({"type": "user", "uuid": "u-1", "timestamp": "2026-12-15T10:00:00.000Z",
+                    "message": {"role": "user", "content": "hi"}}) + "\n"
+        + json.dumps({"type": "assistant", "uuid": "a-1", "timestamp": "2026-12-15T10:00:01.000Z",
+                      "message": {"id": "msg_1", "model": "claude-sonnet-4-6",
+                                  "usage": {"input_tokens": 10, "output_tokens": 5},
+                                  "content": [{"type": "text", "text": "hello"}]}}) + "\n",
+        encoding="utf-8",
+    )
+    sid = "cc-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    with Store.open(default_path(), create=True) as store:
+        state_schema.ensure(store)
+        with store.write("state") as tx:
+            tx.execute("INSERT INTO programs (id, title, lifecycle) VALUES ('[ap:TELE01]', 'Telemetry', 'open')")
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, program, "
+                "transcript_path, engine_session_id, started_at) "
+                "VALUES (?, 'claude', 'worker', 0, 0, 0, '[ap:TELE01]', ?, ?, 1800000000.0)",
+                (sid, str(transcript), sid[3:]),
+            )
+
+    created = []
+    real_inventory_cls = oc_telemetry.Inventory
+
+    def tracking_inventory(*args, **kwargs):
+        inv = real_inventory_cls(*args, **kwargs)
+        created.append(inv)
+        return inv
+
+    monkeypatch.setattr(oc_telemetry, "Inventory", tracking_inventory)
+
+    prog_answer = pane_telemetry.program("TELE01", clock=lambda: 1800000100.0)
+    assert prog_answer["status"] == "complete"
+    assert prog_answer["program"] == "[ap:TELE01]"
+    assert prog_answer["backend"] == "telemetry"
+    assert len(created) == 1
+    assert not hasattr(created[0], "con")
+    assert created[0].room is None
+
+    sess_answer = pane_telemetry.sessions([sid], clock=lambda: 1800000101.0)
+    assert sess_answer["status"] == "complete"
+    assert sess_answer["program"] is None
+    assert sess_answer["backend"] == "telemetry"
+    assert len(created) == 2
+    assert not hasattr(created[1], "con")
+    assert created[1].room is None

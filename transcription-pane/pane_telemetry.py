@@ -62,8 +62,7 @@ def program(core: str, *, clock=time.time) -> dict:
     except LEDGER_ERRORS as error:
         raise _unavailable(error) from None
     finally:
-        if inventory.con is not None:
-            inventory.con.close()
+        inventory.close()
     return {"schemaVersion": SCHEMA, "backend": "telemetry", "program": prog, "asOf": clock(), "computedAt": clock(),
             "status": "complete", "rollup": result["rollup"], "problems": result["problems"],
             "sessions": result["sessions"]}
@@ -94,8 +93,7 @@ def sessions(sids: list[str], *, clock=time.time) -> dict:
             if entry is not None:
                 entries[sid] = entry
     finally:
-        if inventory.con is not None:
-            inventory.con.close()
+        inventory.close()
     if failures and not entries:
         raise _unavailable(failures[-1]) from None
     return {"schemaVersion": SCHEMA, "backend": "telemetry", "program": None, "asOf": clock(), "computedAt": clock(),

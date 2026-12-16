@@ -3405,11 +3405,14 @@ class Handler(BaseHTTPRequestHandler):
             override = getattr(self.server, "opencode_programs", None)
             if override is not None:
                 return self._json(200, override.programs())
-            from opencode_programs import OpenCodePrograms
+            from opencode_programs import OpenCodePrograms, room_places, room_universe
             with request_room(self) as room:
                 rows = room_items(room, "open_sessions", engine="opencode")
-            return self._json(200, OpenCodePrograms().programs(
-                view=args.get("view", "all"), open_ids=[row["id"] for row in rows]))
+                payload = OpenCodePrograms(
+                    universe_state=room_universe(room),
+                    places=room_places(rows),
+                ).programs(view=args.get("view", "all"), open_ids=[row["id"] for row in rows])
+            return self._json(200, payload)
         sid = args.get("id") or args.get("session")
         if path == "/api/opencode/glance":
             from opencode_programs import OpenCodePrograms
