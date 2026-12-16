@@ -19,6 +19,7 @@ import argparse
 import asyncio
 from datetime import datetime, timezone
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -384,10 +385,15 @@ def format_receipt_body(report: Mapping[str, Any]) -> str:
     sealed_rows = report.get("sealed") or []
     lines.append(f"sealed ({len(sealed_rows)} program(s)):")
     for item in sealed_rows:
+        pa = item.get("program_archive") if isinstance(item.get("program_archive"), Mapping) else None
+        pa_sha = (pa.get("archive_sha256") if pa else None) or item.get("archive_sha256")
+        pa_basis = pa.get("basis") if pa else None
         lines.append(
             f"  {item.get('program')}: outcome={item.get('outcome')}"
             + (f" reason={item['reason']}" if item.get("reason") else "")
             + (f" file={item['file']}" if item.get("file") else "")
+            + (f" sha256={str(pa_sha)[:12]}" if pa and isinstance(pa_sha, str) and pa_sha else "")
+            + (f" basis={pa_basis}" if pa and pa_basis else "")
             + (f" detail={item['detail']}" if item.get("detail") else "")
         )
     clean_rows = report.get("dev_clean") or []
@@ -787,7 +793,7 @@ async def _plan_and_cut_open_program(
 #   id=oc-archive-daily@run_daily,
 #   slice_labels=opc-archive,opc-trim,
 #   kind=ast,
-#   comment=Execute one daily archive step (open-program cuts using F8 Room.archive_target(P) verified live vs positively archived via oc_seal_status.read_root, reusing live targets, creating and recording the next acknowledged Dock via attested set_archive_target outside NEXUS I/O when absent or positively archived, and holding fail-closed on unreadable/transient targets -> due sealed archives reading archive_sealed_after_days[kind] from config/archive.toml at the act with zero code defaults and holding unrecorded/malformed kinds -> direct oc_dev_artifacts.clean propagation -> one Mail.send receipt to role:inbox -> filename-order report retention).,
+#   comment=Execute one daily archive step (open-program cuts using F8 Room.archive_target(P) verified live vs positively archived via oc_seal_status.read_root, reusing live targets, creating and recording the next acknowledged Dock via attested set_archive_target outside NEXUS I/O when absent or positively archived, and holding fail-closed on unreadable/transient targets -> due sealed archives reading archive_sealed_after_days[kind] from config/archive.toml at the act with zero code defaults, holding unrecorded/malformed kinds, and publishing confirmed-delete operations.program_archives as attested job:oc-archive-daily act archive_program outside NEXUS I/O -> direct oc_dev_artifacts.clean propagation -> one Mail.send receipt to role:inbox -> filename-order report retention).,
 # ]
 async def run_daily(
     wf: Any,
@@ -911,14 +917,28 @@ async def run_daily(
                 continue
 
             try:
-                sealed_res = await active_export_sealed(
-                    wf,
-                    prog_handle,
-                    apply=apply,
-                    room=active_room,
-                    library_dir=library_dir,
-                    actor=actor or "job:oc-archive-daily",
-                )
+                sealed_kwargs: dict[str, Any] = {
+                    "apply": apply,
+                    "room": active_room,
+                    "library_dir": library_dir,
+                    "actor": actor or "job:oc-archive-daily",
+                }
+                extra_sealed_kwargs: dict[str, Any] = {
+                    "store": store,
+                    "env": environ,
+                    "attested_actor": True,
+                    "archive_act": "archive_program",
+                    "now": started_ts,
+                }
+                try:
+                    sealed_params = inspect.signature(active_export_sealed).parameters
+                except (TypeError, ValueError):
+                    sealed_params = {}
+                accepts_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sealed_params.values())
+                for key, value in extra_sealed_kwargs.items():
+                    if accepts_var_kw or key in sealed_params:
+                        sealed_kwargs[key] = value
+                sealed_res = await active_export_sealed(wf, prog_handle, **sealed_kwargs)
             except (sealed.SealedArchiveRefused, sealed.Hold, cut.CutRefused, oc_freeze.ArchiveRefused) as error:
                 held_entry: dict[str, Any] = {
                     "program": prog_handle,
