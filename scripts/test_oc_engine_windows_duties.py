@@ -384,3 +384,100 @@ def test_windows_duty_systemd_units_are_run_class_without_halt_lock_and_carry_1h
         timer_raw = (oc_engine.HERE / "systemd" / f"{base}.timer").read_text(encoding="utf-8")
         assert f"Unit={base}.service" in timer_raw
         assert "WantedBy=timers.target" in timer_raw
+
+
+def test_empty_and_whitespace_serve_stdout_fail_closed_for_access_heal_and_windows_watch() -> None:
+    """WO 19 (F2): empty or whitespace-only `tailscale serve status --json` stdout returns
+    `empty_serve_status_output` (read_unavailable, zero repairs); only explicit JSON object (e.g. `{}`) is ok=True."""
+    # 1. Direct _read_tailscale_serve contract.
+    assert windows_duties._read_tailscale_serve(lambda _argv: {"ok": True, "stdout": "", "error": None}) == {
+        "ok": False,
+        "error": "empty_serve_status_output",
+    }
+    assert windows_duties._read_tailscale_serve(lambda _argv: {"ok": True, "stdout": " \t\r\n ", "error": None}) == {
+        "ok": False,
+        "error": "empty_serve_status_output",
+    }
+    assert windows_duties._read_tailscale_serve(lambda _argv: {"ok": True, "stdout": "{}", "error": None}) == {
+        "ok": True,
+        "data": {},
+    }
+
+    # 2. access_heal: empty and whitespace stdout run ZERO repairs and publish read_unavailable.
+    for blank_stdout in ("", "  \n\t "):
+        store = _memory_store()
+        commands: list[list[str]] = []
+        try:
+            def _win_blank(argv: list[str], _out: str = blank_stdout) -> dict[str, Any]:
+                commands.append(list(argv))
+                if argv[0] == windows_duties.WINDOWS_POWERSHELL and "Get-Service" in argv[-1]:
+                    return {"ok": True, "stdout": "Running\n", "error": None}
+                if argv[:3] == [windows_duties.TAILSCALE_EXE, "serve", "status"]:
+                    return {"ok": True, "stdout": _out, "error": None}
+                raise AssertionError(f"access_heal must not run repairs on blank Serve output: {argv}")
+
+            res = oc_engine.access_heal(store, run_windows=_win_blank, clock=lambda: 4000.0)
+            assert res["ok"] is True
+            assert res["repairs"] == []
+            assert not any(c[:2] == [windows_duties.TAILSCALE_EXE, "serve"] and c[2:3] != ["status"] for c in commands)
+            for port in ("443", "8501", "8505"):
+                head = Room.over(store).unit_notice("windows", f"tailscale-{port}")["data"]
+                assert head["meaning"] == "fault"
+                assert head["reason"] == "read_unavailable"
+                assert head["error_code"] == "empty_serve_status_output"
+        finally:
+            store.close()
+
+    # 3. windows_watch: empty and whitespace stdout publish read_unavailable (never infrastructure_failed).
+    for blank_stdout in ("", "\r\n  "):
+        store = _memory_store()
+        try:
+            def _watch_blank(argv: list[str], _out: str = blank_stdout) -> dict[str, Any]:
+                if argv[0] == windows_duties.WINDOWS_POWERSHELL and "Get-Service" in argv[-1]:
+                    return {"ok": True, "stdout": "Running\n", "error": None}
+                if argv[:3] == [windows_duties.TAILSCALE_EXE, "serve", "status"]:
+                    return {"ok": True, "stdout": _out, "error": None}
+                if argv[0] == windows_duties.WINDOWS_POWERSHELL and "Get-ScheduledTask" in argv[-1]:
+                    return {
+                        "ok": True,
+                        "stdout": json.dumps(
+                            {"TaskName": "t", "State": "Ready", "LastRunTime": "2026-12-15T00:00:00Z", "LastTaskResult": 0}
+                        ),
+                        "error": None,
+                    }
+                raise AssertionError(f"unexpected: {argv}")
+
+            ww = oc_engine.windows_watch(
+                store,
+                run_windows=_watch_blank,
+                read_nexus=lambda **_kw: {"ok": True, "ping_ok": True, "endpoint_count": 1},
+                clock=lambda: 5000.0,
+            )
+            by_unit = {o["unit"]: o for o in ww["observations"]}
+            for port in ("443", "8501", "8505"):
+                assert by_unit[f"tailscale-{port}"]["action"] == "read_unavailable"
+                head = Room.over(store).unit_notice("windows", f"tailscale-{port}")["data"]
+                assert head["meaning"] == "fault"
+                assert head["reason"] == "read_unavailable"
+                assert head["error_code"] == "empty_serve_status_output"
+        finally:
+            store.close()
+
+    # 4. Explicit JSON `{}` still counts as a positive zero-mapping answer and triggers Serve repairs in access_heal.
+    store = _memory_store()
+    try:
+        serve_reads = iter(["{}", json.dumps(_healthy_serve_json())])
+
+        def _win_explicit_empty(argv: list[str]) -> dict[str, Any]:
+            if argv[0] == windows_duties.WINDOWS_POWERSHELL and "Get-Service" in argv[-1]:
+                return {"ok": True, "stdout": "Running\n", "error": None}
+            if argv[:3] == [windows_duties.TAILSCALE_EXE, "serve", "status"]:
+                return {"ok": True, "stdout": next(serve_reads), "error": None}
+            if argv[:2] == [windows_duties.TAILSCALE_EXE, "serve"]:
+                return {"ok": True, "stdout": "", "error": None}
+            raise AssertionError(f"unexpected: {argv}")
+
+        res_obj = oc_engine.access_heal(store, run_windows=_win_explicit_empty, clock=lambda: 6000.0)
+        assert [r["target"] for r in res_obj["repairs"]] == ["tailscale-443", "tailscale-8501", "tailscale-8505"]
+    finally:
+        store.close()

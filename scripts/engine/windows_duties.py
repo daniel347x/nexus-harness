@@ -263,7 +263,7 @@ def _read_tailscale_serve(
         return {"ok": False, "error": str(res.get("error") or "tailscale_serve_status_failed")}
     raw = str(res.get("stdout") or "").strip()
     if not raw:
-        return {"ok": True, "data": {}}
+        return {"ok": False, "error": "empty_serve_status_output"}
     try:
         parsed = json.loads(raw)
     except ValueError as err:
