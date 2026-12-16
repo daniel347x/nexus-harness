@@ -11,7 +11,9 @@ zero fake sys.modules, zero sleeps):
 - Mandatory fail-closed exit-0 deny in agy_hooks.py on PreToolUse binding/transport/IPC/host
   or invalid-decision errors while keeping exit-1 on non-PreToolUse errors
 - Constant-time hmac.compare_digest binding verification (including adopted sessions via
-  sessions.binding_sha256) and malformed run_command args fail-closed denial
+  sessions.binding_sha256), malformed run_command args fail-closed denial, strict hook-payload
+  cwd enforcement (cwd_not_in_hook_payload, zero sess.cwd/row fallback), and direct declared
+  delete_guard.Decision attribute reads (zero fail-open getattr probes)
 - CQ-3 workspace hooks.json placement (strictly inside session_dir/workspace, zero binding,
   zero timeout; explicit external --cwd writes no hooks.json anywhere and adds no refusal)
 - External verb contract preserved ('_hook' absent from ANTIGRAVITY_OPERATIONS / Host.health)
@@ -27,6 +29,7 @@ import secrets
 import sqlite3
 import subprocess
 import sys
+import types
 from typing import Any
 import uuid
 
@@ -37,7 +40,7 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
 import _test_u3_host_fixture
-from claude_headless import antigravity, channels, host as host_mod
+from claude_headless import antigravity, channels, delete_guard, host as host_mod
 from claude_headless.errors import EXECUTION_NOT_FOUND, error_code
 from engine.operations import set_delete_guard_mode
 from engine.room import Room
@@ -533,16 +536,15 @@ def test_runtime_hook_validation_binding_generation_adopted_and_malformed_args(
             assert parsed["decision"] == "deny"
             assert "Refused by the delete guard" in parsed["reason"]
 
-        # 5. Adopted generation (in-memory sess.binding=None, sess.cwd=None) verifies sessions.binding_sha256.
+        # 5. Adopted generation (in-memory sess.binding=None) verifies sessions.binding_sha256.
         sess.binding = None
-        sess.cwd = None
         with pytest.raises(host_mod.SendBusy) as exc_adopted_bad:
             await h.antigravity.dispatch(
                 operation="_hook",
                 execution_id=exec_id,
                 generation=1,
                 binding="wrong-adopted-" + secrets.token_urlsafe(32),
-                raw=json.dumps(_pretool_payload(call_id="toolu_adopted_bad")),
+                raw=json.dumps(_pretool_payload(call_id="toolu_adopted_bad", cwd=str(tmp_path))),
             )
         assert exc_adopted_bad.value.code == "binding_mismatch"
 
@@ -551,7 +553,7 @@ def test_runtime_hook_validation_binding_generation_adopted_and_malformed_args(
             execution_id=exec_id,
             generation=1,
             binding=good_binding,
-            raw=json.dumps(_pretool_payload(call_id="toolu_adopted_ok", cwd=None)),
+            raw=json.dumps(_pretool_payload(call_id="toolu_adopted_ok", cwd=str(tmp_path))),
         )
         assert json.loads(res_adopted["response_text"])["decision"] == "deny"
         adopted_row = Room.over(eng).message_by_key(f"delete-guard:{exec_id}:toolu_adopted_ok")
@@ -628,6 +630,213 @@ def test_internal_hook_excluded_from_external_antigravity_operations(tmp_path: P
         assert "_hook" not in antigravity.ANTIGRAVITY_OPERATIONS
         assert "_hook" not in antigravity.IMPLEMENTED_OPERATIONS
         assert "_hook" not in h.health()["antigravity_operations"]
+    finally:
+        _terminate_sessions(h)
+        eng.close()
+
+
+def test_pretooluse_missing_or_blank_cwd_denies_with_cwd_not_in_hook_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PreToolUse run_command takes cwd ONLY from hook payload; absent/blank/non-str denies by name."""
+    eng = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    _seed_delete_guard_mode(eng, "enforce")
+    h = _make_host(tmp_path, eng)
+    check_calls: list[Any] = []
+
+    def _spy_check(*args: Any, **kwargs: Any) -> Any:
+        check_calls.append((args, kwargs))
+        return None
+
+    monkeypatch.setattr(antigravity, "check_delete", _spy_check)
+
+    async def _run() -> None:
+        launched = await h.antigravity.launch(
+            model="antigravity/gemini-4-neon",
+            effort="xhigh",
+            system_prompt="neon missing cwd test",
+            role="worker",
+            auto_setup=False,
+        )
+        exec_id = launched["execution_id"]
+        sess = h.antigravity.sessions[exec_id[4:]]
+        good_binding = sess.binding
+        assert isinstance(good_binding, str)
+
+        # Live session (sess.cwd and sessions.cwd both populated): missing, empty, whitespace, non-string cwd.
+        non_str_payload = _pretool_payload(command="ls -la", call_id="toolu_cwd_int", cwd="/tmp")
+        non_str_payload["cwd"] = 123
+        cases = (
+            _pretool_payload(command="ls -la", call_id="toolu_cwd_missing", cwd=None),
+            _pretool_payload(command="ls -la", call_id="toolu_cwd_empty", cwd=""),
+            _pretool_payload(command="ls -la", call_id="toolu_cwd_blank", cwd="   \t "),
+            non_str_payload,
+            _pretool_payload(command='rm -rf "$HOME"', call_id="toolu_cwd_rm", cwd=None),
+        )
+        for bad_payload in cases:
+            res = await h.antigravity.dispatch(
+                operation="_hook",
+                execution_id=exec_id,
+                generation=1,
+                binding=good_binding,
+                raw=json.dumps(bad_payload),
+            )
+            parsed = json.loads(res["response_text"])
+            assert set(parsed.keys()) == {"decision", "reason"}
+            assert parsed["decision"] == "deny"
+            assert "cwd_not_in_hook_payload" in parsed["reason"]
+
+        # Adopted generation (sess.binding=None, sessions.cwd still in SQLite): still denies by name.
+        sess.binding = None
+        res_adopted = await h.antigravity.dispatch(
+            operation="_hook",
+            execution_id=exec_id,
+            generation=1,
+            binding=good_binding,
+            raw=json.dumps(_pretool_payload(command="ls -la", call_id="toolu_cwd_adopted", cwd=None)),
+        )
+        parsed_adopted = json.loads(res_adopted["response_text"])
+        assert set(parsed_adopted.keys()) == {"decision", "reason"}
+        assert parsed_adopted["decision"] == "deny"
+        assert "cwd_not_in_hook_payload" in parsed_adopted["reason"]
+
+        # Never reached check_delete with a guessed cwd.
+        assert check_calls == []
+
+    try:
+        asyncio.run(_run())
+    finally:
+        _terminate_sessions(h)
+        eng.close()
+
+
+def test_pretooluse_reads_declared_decision_attributes_directly_no_fail_open_probes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_hook and _send_delete_denial_notice read delete_guard.Decision directly and never fail open."""
+    eng = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
+    _seed_delete_guard_mode(eng, "enforce")
+    h = _make_host(tmp_path, eng)
+
+    async def _run() -> None:
+        server = await asyncio.start_unix_server(h.connection, path=str(h.socket_path))
+        try:
+            launched = await h.antigravity.launch(
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
+                system_prompt="neon decision attrs test",
+                role="worker",
+                auto_setup=False,
+            )
+            exec_id = launched["execution_id"]
+            sess = h.antigravity.sessions[exec_id[4:]]
+            good_binding = sess.binding
+            assert isinstance(good_binding, str)
+
+            # 1. Declared Decision(deny=True) reads decision.deny, decision.message, decision.record directly.
+            def _declared_deny(command, cwd, **kwargs):
+                dec = delete_guard.Decision(
+                    deny=True,
+                    message="Refused by the delete guard: declared Decision message",
+                    record={"outcome": "guard_config_error"},
+                )
+                kwargs["notice_sender"](
+                    session=kwargs["session"],
+                    call_id=kwargs["call_id"],
+                    command=command,
+                    cwd=cwd,
+                    decision=dec,
+                )
+                return dec
+
+            monkeypatch.setattr(antigravity, "check_delete", _declared_deny)
+            res_deny = await h.antigravity.dispatch(
+                operation="_hook",
+                execution_id=exec_id,
+                generation=1,
+                binding=good_binding,
+                raw=json.dumps(_pretool_payload(call_id="toolu_decl_deny", cwd=str(tmp_path))),
+            )
+            out_deny = json.loads(res_deny["response_text"])
+            assert out_deny == {
+                "decision": "deny",
+                "reason": "Refused by the delete guard: declared Decision message",
+            }
+            notice = Room.over(eng).message_by_key(f"delete-guard:{exec_id}:toolu_decl_deny")
+            assert notice["ok"] is True
+            assert "declared Decision message" in notice["data"]["body"]
+
+            # 2. Declared Decision(deny=False) (e.g., shadow/admitted) allows.
+            monkeypatch.setattr(
+                antigravity,
+                "check_delete",
+                lambda *a, **kw: delete_guard.Decision(deny=False, message=None, record={"outcome": "would_refuse"}),
+            )
+            res_allow = await h.antigravity.dispatch(
+                operation="_hook",
+                execution_id=exec_id,
+                generation=1,
+                binding=good_binding,
+                raw=json.dumps(_pretool_payload(call_id="toolu_decl_allow", cwd=str(tmp_path))),
+            )
+            assert json.loads(res_allow["response_text"]) == {"decision": "allow"}
+
+            # 3. Non-Decision object lacking 'deny' raises loudly (never silently allows) and fails closed via agy_hooks.py.
+            monkeypatch.setattr(
+                antigravity,
+                "check_delete",
+                lambda *a, **kw: types.SimpleNamespace(message="missing deny attr", record={}),
+            )
+            with pytest.raises(TypeError, match="expected Decision"):
+                await h.antigravity.dispatch(
+                    operation="_hook",
+                    execution_id=exec_id,
+                    generation=1,
+                    binding=good_binding,
+                    raw=json.dumps(_pretool_payload(call_id="toolu_bad_obj", cwd=str(tmp_path))),
+                )
+
+            hook_res = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, "-B", str(HOOK_SCRIPT)],
+                input=json.dumps(_pretool_payload(call_id="toolu_bad_obj_cli", cwd=str(tmp_path))),
+                text=True,
+                capture_output=True,
+                env={
+                    **os.environ,
+                    "AGY_CONTEXT_EXECUTION_ID": exec_id,
+                    "AGY_CONTEXT_GENERATION": "1",
+                    "AGY_CONTEXT_BINDING": good_binding,
+                    "AGY_CONTEXT_HOST_SOCKET": str(h.socket_path),
+                    "AGY_SCRIPTS": _SCRIPTS,
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                },
+                check=False,
+            )
+            assert hook_res.returncode == 0
+            hook_out = json.loads(hook_res.stdout)
+            assert hook_out["decision"] == "deny"
+            assert "Refused by delete guard" in hook_out["reason"]
+
+            # 4. _send_delete_denial_notice also rejects non-Decision objects loudly instead of getattr probing.
+            with pytest.raises(TypeError, match="expected Decision"):
+                h.antigravity._send_delete_denial_notice(
+                    execution_id=exec_id,
+                    generation=1,
+                    binding=good_binding,
+                    call_id="toolu_bad_notice",
+                    command='rm -rf "$HOME"',
+                    cwd=str(tmp_path),
+                    decision=types.SimpleNamespace(message="not a Decision"),  # type: ignore[arg-type]
+                )
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    try:
+        asyncio.run(_run())
     finally:
         _terminate_sessions(h)
         eng.close()

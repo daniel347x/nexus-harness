@@ -52,7 +52,7 @@ import prompt_composer
 import session_ids
 
 from . import agy_delivery, agy_hooks, census, channels, close_task
-from .delete_guard import check as check_delete
+from .delete_guard import Decision, check as check_delete
 from .errors import (
     EXECUTION_NOT_FOUND,
     NATIVE_NOT_READY,
@@ -2806,12 +2806,16 @@ class Runtime:
         execution_id: str,
         generation: int,
         binding: str,
-        call_id: Any,
-        command: Any,
-        cwd: Any,
-        decision: Any,
+        call_id: str | None,
+        command: str,
+        cwd: str,
+        decision: Decision,
     ) -> dict[str, Any]:
         """Send one Neon I-3 attested delete-guard denial notice to role:desk; never overturns the denial."""
+        if not isinstance(decision, Decision):
+            raise TypeError(
+                f"delete_guard.check passed unexpected type {type(decision).__name__}; expected Decision"
+            )
         if not isinstance(call_id, str) or not call_id.strip():
             logger.warning(
                 "delete_guard denial notice skipped for %s: native toolCall.id missing",
@@ -2838,15 +2842,11 @@ class Runtime:
         from engine.identity import IdentityRefused
         from engine.store import StoreError
 
-        rec = getattr(decision, "record", None)
-        refusal = (
-            rec.get("refusal")
-            if isinstance(rec, Mapping) and rec.get("refusal")
-            else {
-                "outcome": rec.get("outcome") if isinstance(rec, Mapping) else None,
-                "message": getattr(decision, "message", ""),
-            }
-        )
+        rec = decision.record
+        refusal = rec.get("refusal") or {
+            "outcome": rec.get("outcome"),
+            "message": decision.message,
+        }
         # Full Neon I-3 session attestation checked by engine.state.sessions.check_caller:
         # AGY_CONTEXT_EXECUTION_ID + AGY_CONTEXT_GENERATION + AGY_CONTEXT_BINDING.
         caller_env: dict[str, str] = {
@@ -2859,9 +2859,9 @@ class Runtime:
                 self.host.engine_store,
                 session=execution_id,
                 call_id=call_id,
-                command_summary=str(command or ""),
+                command_summary=command,
                 refusal=refusal,
-                cwd=cwd if isinstance(cwd, str) else None,
+                cwd=cwd,
                 env=caller_env,
             )
         except (StateRefused, IdentityRefused) as err:
@@ -2895,7 +2895,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime._handle_hook,
     #   slice_labels=opc-neon-host,opc-delete-guard,opc-host-core,
     #   kind=ast,
-    #   comment=Internal Neon hook handler for Runtime.dispatch(operation='_hook'): verifies (execution_id, generation, binding) via hmac.compare_digest against live Native session (or sessions.binding_sha256 on adopted generations), runs off-loop via run_hook_thread, evaluates PreToolUse run_command via delete_guard.check + Neon I-3 attested oc_delete_guard.send_denial_notice (delete-guard:<eid>:<toolCall.id>, never hashing missing call_id and never overturning denial on notice failure), denies fail-closed on malformed run_command args, and delegates PostToolUse/PreInvocation to agy_hooks.handle_hook + DeliveryQueue.,
+    #   comment=Internal Neon hook handler for Runtime.dispatch(operation='_hook'): verifies (execution_id, generation, binding) via hmac.compare_digest against live Native session (or sessions.binding_sha256 on adopted generations), runs off-loop via run_hook_thread, evaluates PreToolUse run_command taking cwd strictly from the hook payload (denying fail-closed with cwd_not_in_hook_payload when absent or blank, zero sess.cwd/row fallback), reads delete_guard.Decision declared attributes directly with zero getattr probes, sends Neon I-3 attested oc_delete_guard.send_denial_notice (delete-guard:<eid>:<toolCall.id>, never hashing missing call_id and never overturning denial on notice failure), denies fail-closed on malformed run_command args, and delegates PostToolUse/PreInvocation to agy_hooks.handle_hook + DeliveryQueue.,
     # ]
     async def _handle_hook(
         self,
@@ -2918,7 +2918,6 @@ class Runtime:
             raise SendBusy("invalid_argument", "raw hook payload must be a JSON string")
 
         sess = self._require_session(execution_id, generation)
-        fallback_cwd: str | None = None
         if isinstance(sess.binding, str) and sess.binding:
             if not hmac.compare_digest(sess.binding, binding):
                 raise SendBusy(
@@ -2932,7 +2931,7 @@ class Runtime:
                     f"Neon hook binding unverifiable for {sess.execution_id!r} generation {generation}",
                 )
             rows = self.host.engine_store.read(
-                "SELECT binding_sha256, cwd FROM sessions WHERE id = ? AND generation = ? AND close_requested_at IS NULL",
+                "SELECT binding_sha256 FROM sessions WHERE id = ? AND generation = ? AND close_requested_at IS NULL",
                 (sess.execution_id, generation),
             )
             stored_hash = rows[0]["binding_sha256"] if rows else None
@@ -2945,9 +2944,6 @@ class Runtime:
                     "binding_mismatch",
                     f"Neon hook binding mismatch for {sess.execution_id!r} generation {generation}",
                 )
-            row_cwd = rows[0]["cwd"]
-            if isinstance(row_cwd, str) and row_cwd.strip():
-                fallback_cwd = row_cwd
 
         try:
             payload = json.loads(raw)
@@ -2990,18 +2986,32 @@ class Runtime:
                             ensure_ascii=False,
                         )
                     }
+                raw_cwd = payload.get("cwd")
+                if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+                    return {
+                        "response_text": json.dumps(
+                            {
+                                "decision": "deny",
+                                "reason": (
+                                    "Refused by the delete guard (cwd_not_in_hook_payload): "
+                                    "missing or blank cwd in PreToolUse hook payload. "
+                                    "Nothing in this command ran."
+                                ),
+                            },
+                            ensure_ascii=False,
+                        )
+                    }
+                cwd = raw_cwd
                 raw_call_id = tool_call.get("id")
                 call_id = raw_call_id.strip() if isinstance(raw_call_id, str) and raw_call_id.strip() else None
-                raw_cwd = payload.get("cwd")
-                cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd.strip() else (sess.cwd or fallback_cwd)
 
                 def _notice_sender(
                     *,
-                    session: Any,
-                    call_id: Any,
-                    command: Any,
-                    cwd: Any,
-                    decision: Any,
+                    session: str | None,
+                    call_id: str | None,
+                    command: str,
+                    cwd: str,
+                    decision: Decision,
                 ) -> dict[str, Any]:
                     del session
                     return self._send_delete_denial_notice(
@@ -3023,14 +3033,20 @@ class Runtime:
                     call_id=call_id,
                     notice_sender=_notice_sender,
                 )
-                if decision is not None and getattr(decision, "deny", False):
-                    reason = decision.message or "Refused by the delete guard. Nothing in this command ran."
-                    return {
-                        "response_text": json.dumps(
-                            {"decision": "deny", "reason": reason},
-                            ensure_ascii=False,
+                if decision is not None:
+                    if not isinstance(decision, Decision):
+                        raise TypeError(
+                            f"delete_guard.check returned unexpected type {type(decision).__name__}; expected Decision"
                         )
-                    }
+                    if decision.deny:
+                        if not isinstance(decision.message, str) or not decision.message:
+                            raise ValueError("delete_guard.Decision(deny=True) missing message")
+                        return {
+                            "response_text": json.dumps(
+                                {"decision": "deny", "reason": decision.message},
+                                ensure_ascii=False,
+                            )
+                        }
                 return {"response_text": json.dumps({"decision": "allow"})}
 
             if event_name in ("PostToolUse", "PreInvocation"):
