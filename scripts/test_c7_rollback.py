@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import socket
 import sqlite3
@@ -560,13 +561,12 @@ def test_c1_refuses_malformed_memory_cap_symlink_and_missing_sudoers(tmp_path: P
 # C2 helpers and tests (scripts/c7_rollback.sh)
 # ---------------------------------------------------------------------------
 
-EXACT_POWERSHELL_STEP11 = (
-    'wsl.exe -d Ubuntu -u root -- bash -c "sed \'s/@USER@/daniel347x/\' '
-    "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/sudoers/92-oc-mail-workers "
-    "> /etc/sudoers.d/92-oc-mail-workers.tmp && visudo -cf /etc/sudoers.d/92-oc-mail-workers.tmp "
-    "&& install -o root -g root -m 0440 /etc/sudoers.d/92-oc-mail-workers.tmp "
-    '/etc/sudoers.d/92-oc-mail-workers && rm /etc/sudoers.d/92-oc-mail-workers.tmp"'
-)
+def _expected_powershell_sudoers_cmd(sudoers_backup: Path) -> str:
+    src_q = shlex.quote(str(sudoers_backup.resolve()))
+    dst_q = shlex.quote("/etc/sudoers.d/92-oc-mail-workers")
+    inner = f"visudo -cf {src_q} && install -o root -g root -m 0440 {src_q} {dst_q}"
+    ps_inner = inner.replace("`", "``").replace('"', '`"').replace("$", "`$")
+    return f'wsl.exe -d Ubuntu -u root -- bash -c "{ps_inner}"'
 
 
 def _proc_start_ticks(pid: int) -> int:
@@ -927,12 +927,141 @@ def test_c2_upfront_sudo_preflight_failure_prints_exact_powershell_command_witho
     )
     assert proc.returncode != 0
     assert proc.stdout.splitlines()[0] == EXPECTED_STATED_LOSS
-    assert EXACT_POWERSHELL_STEP11 in proc.stderr
-    assert str((fx["out_dir"] / "files/92-oc-mail-workers").resolve()) in proc.stderr
+    staged_sudoers = (fx["out_dir"] / "files/92-oc-mail-workers").resolve()
+    assert staged_sudoers.is_file()
+    assert _expected_powershell_sudoers_cmd(staged_sudoers) in proc.stderr
+    assert str(staged_sudoers) in proc.stderr
+    assert "scripts/sudoers/92-oc-mail-workers" not in proc.stderr
     # Zero targets mutated before preflight stopped
     assert _git(fx["companion_repo"], "rev-parse", "HEAD") == mut["post_comp_sha"]
     assert (fx["sys_dir"] / "oc-manager-app.service").is_file()
     assert not fx["sudoers_file"].exists()
+
+
+@pytest.mark.parametrize("post_step8", [False, True])
+def test_c2_post_step6_rollback_handles_d2_wrappers_and_stops_pre_c7_standalone_daemons(
+    tmp_path: Path, post_step8: bool
+):
+    """WO-11: post-step-6 rollback succeeds both before step 8 (interlude) and after step 8 without invoking failing D2 stop wrappers."""
+    fx = _build_c1_fixture(tmp_path)
+    log_path = tmp_path / "post6.jsonl"
+    mgr_proc = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+    pane_proc = None
+    v2_proc = None
+    unrelated_proc = None
+    try:
+        fx["companion_sha"] = _install_recording_pre_c7_repo_scripts(
+            fx["companion_repo"], fx["runtime_root"], log_path, mgr_proc.pid
+        )
+        proc_m = _run_manifest_writer(fx, rollback_script=ROLLBACK_SCRIPT)
+        assert proc_m.returncode == 0, proc_m.stderr
+        _apply_simulated_c7_mutations(fx)
+
+        # Simulate post-step-6 merged D2 repo wrappers: proxy/App stop wrappers fail fatally
+        # (mirroring unprivileged systemctl stop + pane_quiet.py against absent/removed units)
+        # and manager-v2/start.sh is deleted whole.
+        for rel in ("proxy/oc_payload_proxy.sh", "transcription-pane/start.sh"):
+            p = fx["companion_repo"] / rel
+            p.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "${1:-}" = "stop" ]; then\n'
+                '  echo "Failed to stop unit: Interactive authentication required." >&2\n'
+                "  exit 1\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            p.chmod(0o755)
+        (fx["companion_repo"] / "manager-v2/start.sh").unlink()
+        _git(fx["companion_repo"], "add", "-A")
+        _git(fx["companion_repo"], "commit", "-m", "simulated post-step-6 D2 systemd wrappers")
+        _git(fx["companion_repo"], "push", "origin", "main")
+
+        comp_state = fx["home_dir"] / ".local/state/opencode-companion"
+        proxy_state = fx["home_dir"] / ".local/state/opencode-payload-proxy"
+        comp_state.mkdir(parents=True, exist_ok=True)
+        proxy_state.mkdir(parents=True, exist_ok=True)
+
+        if post_step8:
+            # Post-step-8: both D2 systemd units are installed on disk and removed by step (a)(1).
+            (fx["sys_dir"] / "oc-manager-app.service").write_text("[Unit]\nDescription=D2 app\n", encoding="utf-8")
+            (fx["sys_dir"] / "oc-payload-proxy.service").write_text("[Unit]\nDescription=D2 proxy\n", encoding="utf-8")
+        else:
+            # Step 6->8 interlude: D2 units not yet installed; pre-C7 standalone daemons still running.
+            for unit_name in ("oc-manager-app.service", "oc-payload-proxy.service"):
+                u = fx["sys_dir"] / unit_name
+                if u.exists():
+                    u.unlink()
+
+            pane_proc = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+            (comp_state / "pane.registration.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "service-runtime/1",
+                        "service": "manager-app",
+                        "pid": pane_proc.pid,
+                        "start_ticks": _proc_start_ticks(pane_proc.pid),
+                        "boot_id": _kernel_boot_id(),
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (comp_state / "transcription-pane.pid").write_text(f"{pane_proc.pid}\n", encoding="utf-8")
+
+            fake_v2_script = tmp_path / "fake_tree/manager-v2/server.py"
+            fake_v2_script.parent.mkdir(parents=True, exist_ok=True)
+            fake_v2_script.write_text("import signal\nsignal.pause()\n", encoding="utf-8")
+            v2_proc = subprocess.Popen([sys.executable, str(fake_v2_script)])
+            (comp_state / "manager-v2.pid").write_text(f"{v2_proc.pid}\n", encoding="utf-8")
+
+            # Stale proxy.pid pointing at an unrelated process must NOT be signalled.
+            unrelated_proc = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+            (proxy_state / "proxy.pid").write_text(f"{unrelated_proc.pid}\n", encoding="utf-8")
+
+        env = _make_path_stubs(tmp_path / "bin", log_path, pane_commit=fx["companion_sha"])
+        proc = subprocess.run(
+            [
+                "bash",
+                str(fx["out_dir"] / "c7_rollback.sh"),
+                "--manifest",
+                str(fx["out_dir"] / "manifest.json"),
+                "--host-socket",
+                str(tmp_path / "absent.sock"),
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert _git(fx["companion_repo"], "rev-parse", "HEAD") == fx["companion_sha"]
+        assert _git(fx["companion_origin"], "rev-parse", "refs/heads/main") == fx["companion_sha"]
+
+        if post_step8:
+            assert not (fx["sys_dir"] / "oc-manager-app.service").exists()
+            assert not (fx["sys_dir"] / "oc-payload-proxy.service").exists()
+            events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            disabled_units = [
+                e["args"][2]
+                for e in events
+                if e["script"] == "systemctl" and e["args"][:2] == ["disable", "--now"]
+            ]
+            assert "oc-manager-app.service" in disabled_units
+            assert "oc-payload-proxy.service" in disabled_units
+        else:
+            assert pane_proc is not None and pane_proc.wait(timeout=5) == -signal.SIGTERM
+            assert v2_proc is not None and v2_proc.wait(timeout=5) == -signal.SIGTERM
+            assert not (comp_state / "pane.registration.json").exists()
+            assert not (comp_state / "transcription-pane.pid").exists()
+            assert not (comp_state / "manager-v2.pid").exists()
+            assert not (proxy_state / "proxy.pid").exists()
+            assert unrelated_proc is not None and unrelated_proc.poll() is None
+    finally:
+        for p in (pane_proc, v2_proc, unrelated_proc, mgr_proc):
+            if p is not None and p.poll() is None:
+                p.terminate()
+                p.wait(timeout=5)
 
 
 @pytest.mark.parametrize("witness_key", ["pid_start", "start_ticks"])

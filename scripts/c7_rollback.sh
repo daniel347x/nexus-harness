@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -38,15 +39,20 @@ STATED_LOSS = (
     "What a rollback loses: whatever the new store has taken in since C7 step 6 "
     "(messages, decisions, rulings)."
 )
-POWERSHELL_SUDOERS_CMD = (
-    'wsl.exe -d Ubuntu -u root -- bash -c "sed \'s/@USER@/daniel347x/\' '
-    "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/sudoers/92-oc-mail-workers "
-    "> /etc/sudoers.d/92-oc-mail-workers.tmp && visudo -cf /etc/sudoers.d/92-oc-mail-workers.tmp "
-    "&& install -o root -g root -m 0440 /etc/sudoers.d/92-oc-mail-workers.tmp "
-    '/etc/sudoers.d/92-oc-mail-workers && rm /etc/sudoers.d/92-oc-mail-workers.tmp"'
-)
 BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 PROC_ROOT = Path("/proc")
+
+
+def powershell_sudoers_cmd(
+    sudoers_backup: str,
+    sudoers_target: str = "/etc/sudoers.d/92-oc-mail-workers",
+) -> str:
+    """Build a runnable Windows PowerShell command installing sudoers from the verified staged backup."""
+    src_q = shlex.quote(str(sudoers_backup))
+    dst_q = shlex.quote(str(sudoers_target))
+    inner = f"visudo -cf {src_q} && install -o root -g root -m 0440 {src_q} {dst_q}"
+    ps_inner = inner.replace("`", "``").replace('"', '`"').replace("$", "`$")
+    return f'wsl.exe -d Ubuntu -u root -- bash -c "{ps_inner}"'
 
 
 def die(msg: str) -> None:
@@ -353,16 +359,16 @@ def preflight_root_and_sudoers(manifest: dict) -> None:
     sudoers_dir = str(sudoers_target.parent)
 
     # Check sudoers write capability and visudo syntax FIRST so any sudo -n failure prints the exact
-    # PowerShell docs/install.md step-11 recovery command BEFORE mutating any live store.
+    # PowerShell recovery command pointing at the verified staged sudoers_backup BEFORE mutating any live store.
+    ps_cmd = powershell_sudoers_cmd(sudoers_backup)
     sudoers_write_check = run_cmd(["sudo", "-n", "test", "-w", sudoers_dir], check=False)
     if sudoers_write_check.returncode != 0:
         detail = (sudoers_write_check.stderr or sudoers_write_check.stdout).strip()
         print(
             "c7_rollback: ERROR: non-interactive root (sudo -n) cannot write "
             f"{sudoers_target} ({detail}); stopping BEFORE mutating any live store.\n"
-            "Restore /etc/sudoers.d/92-oc-mail-workers first from Windows PowerShell "
-            "(docs/install.md step 11):\n"
-            f"  {POWERSHELL_SUDOERS_CMD}\n"
+            "Restore /etc/sudoers.d/92-oc-mail-workers first from Windows PowerShell:\n"
+            f"  {ps_cmd}\n"
             f"Staged pre-C7 backup copy: {sudoers_backup}",
             file=sys.stderr,
             flush=True,
@@ -375,9 +381,8 @@ def preflight_root_and_sudoers(manifest: dict) -> None:
         print(
             f"c7_rollback: ERROR: sudo -n visudo -cf {sudoers_backup} failed "
             f"(exit {visudo_check.returncode}: {detail}); stopping BEFORE mutating any live store.\n"
-            "If sudo -n cannot install /etc/sudoers.d/92-oc-mail-workers, run from Windows PowerShell "
-            "(docs/install.md step 11):\n"
-            f"  {POWERSHELL_SUDOERS_CMD}\n"
+            "If sudo -n cannot install /etc/sudoers.d/92-oc-mail-workers, run from Windows PowerShell:\n"
+            f"  {ps_cmd}\n"
             f"Staged pre-C7 backup copy: {sudoers_backup}",
             file=sys.stderr,
             flush=True,
@@ -477,7 +482,7 @@ def _query_host_health_ipc(host_socket: Path) -> dict | None:
         sock.close()
 
 
-def _verify_pid_gone(pid: int, expected_start: int, expected_boot: str) -> None:
+def _verify_pid_gone(pid: int, expected_start: int, expected_boot: str, label: str = "Claude host") -> None:
     current_boot = _read_boot_id()
     if current_boot is None:
         die("I-9 post-stop check failed (not_known): cannot read kernel boot_id")
@@ -496,7 +501,7 @@ def _verify_pid_gone(pid: int, expected_start: int, expected_boot: str) -> None:
     state, actual_start = parsed
     if state in ("Z", "X") or actual_start != expected_start:
         return
-    die(f"I-9 post-stop check failed: Claude host pid {pid} is still alive (state={state})")
+    die(f"I-9 post-stop check failed: {label} pid {pid} is still alive (state={state})")
 
 
 def stop_claude_host_pidfd(host_socket: Path, tracer: Tracer) -> None:
@@ -613,9 +618,237 @@ def _systemctl_stop_ignore_not_loaded(cmd: list[str]) -> None:
     die(f"command failed (exit {proc.returncode}): {' '.join(cmd)}: {(proc.stderr or proc.stdout).strip()}")
 
 
+def _read_pid_list(path: Path) -> list[int]:
+    if not path.is_file():
+        return []
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        die(f"cannot read static PID file {path}: {exc}")
+    pids: list[int] = []
+    for line in raw.splitlines():
+        token = line.strip()
+        if not token:
+            continue
+        if token.isdigit():
+            val = int(token)
+            if val > 0:
+                pids.append(val)
+        else:
+            log(f"Ignoring non-numeric PID entry {token!r} in {path}")
+    return pids
+
+
+def _stop_standalone_registration_pidfd(label: str, reg_path: Path) -> int | None:
+    if not reg_path.is_file():
+        return None
+    try:
+        data = json.loads(reg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        log(f"Ignoring unreadable/malformed {label} registration {reg_path}: {exc}")
+        return None
+    if not isinstance(data, dict):
+        return None
+    pid = data.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    raw_ticks = data.get("pid_start") if "pid_start" in data else data.get("start_ticks")
+    expected_start = _parse_start_ticks(raw_ticks)
+    expected_boot = data.get("boot_id")
+    if expected_start is None or not isinstance(expected_boot, str) or not expected_boot.strip():
+        return None
+    expected_boot = expected_boot.strip()
+
+    current_boot = _read_boot_id()
+    if current_boot is None:
+        die(f"cannot read /proc/sys/kernel/random/boot_id (not_known); refusing to signal {label}")
+    if current_boot != expected_boot:
+        log(f"{label} pid {pid} belongs to an earlier boot ({expected_boot}); already gone")
+        return pid
+
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        log(f"{label} pid {pid} already exited before pidfd_open")
+        return pid
+    except OSError as exc:
+        die(f"os.pidfd_open({pid}) failed for {label} (not_known): {exc}")
+
+    try:
+        confirm_boot = _read_boot_id()
+        if confirm_boot is None:
+            die(f"cannot re-read /proc/sys/kernel/random/boot_id while holding pidfd for {label} (not_known)")
+        if confirm_boot != expected_boot:
+            log(f"{label} pid {pid} boot_id changed; already gone")
+            return pid
+
+        stat_path = PROC_ROOT / str(pid) / "stat"
+        try:
+            stat_text = stat_path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            log(f"{label} pid {pid} exited before stat verification")
+            return pid
+        except OSError as exc:
+            die(f"cannot read {stat_path} while holding pidfd for {label} (not_known): {exc}")
+
+        parsed = _parse_stat_text(stat_text)
+        if parsed is None:
+            die(f"malformed {stat_path} while holding pidfd for {label} (not_known)")
+        state, actual_start = parsed
+        if state in ("Z", "X") or actual_start != expected_start:
+            log(f"{label} pid {pid} already gone (state={state}, start_ticks={actual_start} != {expected_start})")
+            return pid
+
+        log(f"Sending verified SIGTERM via pidfd to {label} pid {pid}")
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+        except ProcessLookupError:
+            log(f"{label} pid {pid} exited before SIGTERM delivery")
+        else:
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            poller.poll()
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    _verify_pid_gone(pid, expected_start, expected_boot, label=label)
+    log(f"Verified {label} pid {pid} gone (I-9)")
+    return pid
+
+
+def _stop_standalone_pid_if_argv_suffix(label: str, pid: int, required_argv_suffix: str) -> None:
+    current_boot = _read_boot_id()
+    if current_boot is None:
+        die(f"cannot read /proc/sys/kernel/random/boot_id (not_known); refusing to signal {label}")
+
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        log(f"{label} pid {pid} already exited before pidfd_open")
+        return
+    except OSError as exc:
+        die(f"os.pidfd_open({pid}) failed for {label} (not_known): {exc}")
+
+    actual_start: int | None = None
+    signalled = False
+    try:
+        stat_path = PROC_ROOT / str(pid) / "stat"
+        try:
+            stat_text = stat_path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            log(f"{label} pid {pid} exited before stat verification")
+            return
+        except OSError as exc:
+            die(f"cannot read {stat_path} while holding pidfd for {label} (not_known): {exc}")
+
+        parsed = _parse_stat_text(stat_text)
+        if parsed is None:
+            die(f"malformed {stat_path} while holding pidfd for {label} (not_known)")
+        state, actual_start = parsed
+        if state in ("Z", "X"):
+            log(f"{label} pid {pid} already zombie/dead (state={state})")
+            return
+
+        cmdline_path = PROC_ROOT / str(pid) / "cmdline"
+        try:
+            raw_cmdline = cmdline_path.read_bytes()
+        except FileNotFoundError:
+            log(f"{label} pid {pid} exited before cmdline verification")
+            return
+        except PermissionError:
+            log(f"Skipping stale {label} pid {pid}: cmdline unreadable (different owner)")
+            return
+        except OSError as exc:
+            die(f"cannot read {cmdline_path} while holding pidfd for {label} (not_known): {exc}")
+
+        argv = [part.decode("utf-8", errors="replace") for part in raw_cmdline.split(b"\x00") if part]
+        matches = any(arg == required_argv_suffix or arg.endswith("/" + required_argv_suffix) for arg in argv)
+        if not matches:
+            log(f"Skipping stale {label} pid {pid}: cmdline does not match {required_argv_suffix}")
+            return
+
+        log(f"Sending verified SIGTERM via pidfd to {label} pid {pid}")
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+        except ProcessLookupError:
+            log(f"{label} pid {pid} exited before SIGTERM delivery")
+        else:
+            signalled = True
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            poller.poll()
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    if signalled and actual_start is not None:
+        _verify_pid_gone(pid, actual_start, current_boot, label=label)
+        log(f"Verified {label} pid {pid} gone (I-9)")
+
+
+def stop_pre_c7_standalone_daemons(manifest: dict, tracer: Tracer) -> None:
+    """Stop any live pre-C7 standalone proxy/App/manager-v2 processes using exact static PID/registration files.
+
+    Never invokes post-merge systemd wrappers (proxy/oc_payload_proxy.sh stop, transcription-pane/start.sh stop),
+    which call unprivileged systemctl stop against absent or already-removed Destination 2 units before step (b).
+    """
+    home_dir = Path(manifest["paths"]["home_dir"])
+    proxy_state = home_dir / ".local/state/opencode-payload-proxy"
+    comp_state = home_dir / ".local/state/opencode-companion"
+    specs = (
+        (
+            "payload-proxy",
+            "proxy/oc_payload_proxy.py",
+            proxy_state / "proxy.registration.json",
+            (proxy_state / "proxy.pid", proxy_state / "proxy.draining.pid"),
+        ),
+        (
+            "transcription-pane",
+            "transcription-pane/server.py",
+            comp_state / "pane.registration.json",
+            (comp_state / "transcription-pane.pid",),
+        ),
+        (
+            "manager-v2",
+            "manager-v2/server.py",
+            None,
+            (comp_state / "manager-v2.pid",),
+        ),
+    )
+
+    if tracer.active:
+        for name, _suffix, reg_path, pid_paths in specs:
+            paths = ([str(reg_path)] if reg_path is not None else []) + [str(p) for p in pid_paths]
+            tracer.record("a", ["pidfd-stop-pre-c7-standalone", name, *paths])
+        return
+
+    for name, argv_suffix, reg_path, pid_paths in specs:
+        label = f"pre-C7 {name}"
+        handled_pids: set[int] = set()
+        if reg_path is not None:
+            reg_pid = _stop_standalone_registration_pidfd(label, reg_path)
+            if reg_pid is not None:
+                handled_pids.add(reg_pid)
+        for pid_file in pid_paths:
+            for pid in _read_pid_list(pid_file):
+                if pid in handled_pids:
+                    continue
+                _stop_standalone_pid_if_argv_suffix(label, pid, argv_suffix)
+                handled_pids.add(pid)
+        for stale_file in (([reg_path] if reg_path is not None else []) + list(pid_paths)):
+            try:
+                stale_file.unlink()
+            except FileNotFoundError:
+                pass
+
+
 def step_a_stop_services(manifest: dict, host_socket: Path, tracer: Tracer) -> None:
     log("Step (a): stopping NEW D2 services, pre-C7 services, OpenCode, Claude host, and standalone daemons")
-    repo = Path(manifest["repositories"]["opencode_companion"]["path"])
 
     # 1. Disable/stop and remove every listed NEW Destination 2 system unit present on disk.
     for entry in manifest["new_d2_system_units"]:
@@ -660,17 +893,9 @@ def step_a_stop_services(manifest: dict, host_socket: Path, tracer: Tracer) -> N
     # 5. Stop Claude host via verified kernel pidfd SIGTERM + synchronous wait.
     stop_claude_host_pidfd(host_socket, tracer)
 
-    # 6. Stop pre-C7 standalone daemons if their scripts exist.
-    for rel_script in (
-        "proxy/oc_payload_proxy.sh",
-        "transcription-pane/start.sh",
-        "manager-v2/start.sh",
-    ):
-        script_path = repo / rel_script
-        if tracer.active:
-            tracer.record("a", ["bash", str(script_path), "stop"])
-        elif script_path.is_file():
-            run_cmd(["bash", str(script_path), "stop"])
+    # 6. Stop any live pre-C7 standalone daemons directly via static PID/registration files + pidfd
+    #    (never invoking post-merge systemd wrapper scripts before step (b) resets the repo).
+    stop_pre_c7_standalone_daemons(manifest, tracer)
 
     # 7. Reload both systemd managers.
     for cmd in (["sudo", "-n", "systemctl", "daemon-reload"], ["systemctl", "--user", "daemon-reload"]):
