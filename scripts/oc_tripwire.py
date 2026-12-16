@@ -27,6 +27,7 @@ import errno
 import fcntl
 import fnmatch
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -944,26 +945,57 @@ def query_host_peer_pid(
         return None, f'invalid JSON from _host-peer-pid: {err}'
 
 
-def read_opencode_server_pid(cfg: Config) -> tuple[int | None, str | None]:
-    """Read OpenCode server's own PID strictly from GET /api/info (no timeout, no swallow)."""
+def _is_connection_refused(err: BaseException) -> bool:
+    """Return True strictly when err (or a URLError's reason, never HTTPError) is ECONNREFUSED."""
+    if isinstance(err, ConnectionRefusedError):
+        return True
+    if isinstance(err, OSError) and err.errno == errno.ECONNREFUSED:
+        return True
+    if isinstance(err, urllib.error.URLError) and not isinstance(err, urllib.error.HTTPError):
+        reason = getattr(err, 'reason', None)
+        if isinstance(reason, BaseException):
+            return _is_connection_refused(reason)
+    return False
+
+
+def read_opencode_server_pid(cfg: Config) -> tuple[int | None, str]:
+    """Read OpenCode server's own PID strictly from GET /api/info (no timeout, no swallow).
+
+    Returns (pid, 'ok') on valid positive int PID, (None, 'not_running') strictly on
+    ConnectionRefusedError / ECONNREFUSED, or (None, 'not known (<reason>)') on any
+    password, HTTP, JSON, PID, or other transport/OS error.
+    """
     try:
         password = read_opencode_password(cfg)
-        auth = 'Basic ' + base64.b64encode(f'opencode:{password}'.encode()).decode()
-        rq = urllib.request.Request(
-            cfg.opencode_base + '/api/info',
-            method='GET',
-            headers={'Authorization': auth, 'Accept': 'application/json'},
-        )
+    except (OSError, ValueError) as err:
+        return None, f'not known (opencode password unreadable: {err})'
+
+    auth = 'Basic ' + base64.b64encode(f'opencode:{password}'.encode()).decode()
+    rq = urllib.request.Request(
+        cfg.opencode_base + '/api/info',
+        method='GET',
+        headers={'Authorization': auth, 'Accept': 'application/json'},
+    )
+    try:
         with urllib.request.urlopen(rq) as resp:
-            info = json.loads(resp.read().decode('utf-8'))
-        if not isinstance(info, dict):
-            return None, f'/api/info returned non-object payload: {info!r}'
-        pid = info.get('pid')
-        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-            return None, f'/api/info returned invalid pid: {pid!r}'
-        return pid, None
-    except (OSError, urllib.error.URLError, ValueError) as err:
-        return None, str(err)
+            raw = resp.read()
+    except urllib.error.HTTPError as err:
+        return None, f'not known (HTTP {err.code}: {err.reason})'
+    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as err:
+        if _is_connection_refused(err):
+            return None, 'not_running'
+        return None, f'not known ({err})'
+
+    try:
+        info = json.loads(raw.decode('utf-8'))
+    except ValueError as err:
+        return None, f'not known (/api/info invalid JSON: {err})'
+    if not isinstance(info, dict):
+        return None, f'not known (/api/info returned non-object payload: {info!r})'
+    pid = info.get('pid')
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None, f'not known (/api/info returned invalid pid: {pid!r})'
+    return pid, 'ok'
 
 
 # ----------------------------------------------------------------------------------------------- systemd helpers & timers
@@ -1081,18 +1113,44 @@ def stop_zone(
             'host_pid': None,
             'opencode_server_pid': None,
             'opencode_server_pid_status': 'skipped',
+            'cgroup_errors': [],
             'witnesses': [],
             'unknown': [],
         }
 
-    oc_pid, oc_err = (read_opencode_server_pid(cfg) if opencode_pid_fn is None else opencode_pid_fn(cfg))
-    oc_pid_status = 'ok' if oc_pid is not None else f'not known ({oc_err})'
+    oc_pid, oc_detail = (read_opencode_server_pid(cfg) if opencode_pid_fn is None else opencode_pid_fn(cfg))
+    if oc_pid is not None:
+        oc_pid_status = 'ok'
+    elif oc_detail == 'not_running':
+        oc_pid_status = 'not_running'
+    elif isinstance(oc_detail, str) and oc_detail.startswith('not known'):
+        oc_pid_status = oc_detail
+    else:
+        oc_pid_status = f'not known ({oc_detail or "unknown error"})'
 
     spared_cgroups, cgroup_errors = _collect_spared_unit_cgroups(
         cfg,
         registry_path=registry_path,
         run_systemctl=run_systemctl,
     )
+
+    exclusion_reasons: list[str] = []
+    if oc_pid_status not in ('ok', 'not_running'):
+        exclusion_reasons.append(f'OpenCode server PID unreadable: {oc_pid_status}')
+    if cgroup_errors:
+        exclusion_reasons.append('spared unit cgroups unreadable: ' + '; '.join(cgroup_errors))
+    if exclusion_reasons:
+        return {
+            'status': 'not known',
+            'skipped': True,
+            'reason': '; '.join(exclusion_reasons),
+            'host_pid': host_pid,
+            'opencode_server_pid': oc_pid,
+            'opencode_server_pid_status': oc_pid_status,
+            'cgroup_errors': cgroup_errors,
+            'witnesses': [],
+            'unknown': [],
+        }
 
     witnesses: list[dict[str, Any]] = []
     unknown: list[dict[str, Any]] = []
@@ -1228,7 +1286,12 @@ def stop_zone(
         finally:
             close_fd_fn(fd)
 
-    has_issue = bool(unknown) or any(w['status'].startswith('not known') for w in witnesses)
+    has_issue = (
+        bool(unknown)
+        or bool(cgroup_errors)
+        or oc_pid_status not in ('ok', 'not_running')
+        or any(w['status'].startswith('not known') for w in witnesses)
+    )
     return {
         'status': 'not known' if has_issue else 'done',
         'skipped': False,
@@ -1668,7 +1731,7 @@ def interrupted_sessions_from_incident(incident: dict[str, Any]) -> dict[str, li
 #   id=oc-tripwire@compose_messages,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Formats popup and Manager trip notice from the durable incident WAL: quotes DAN_WORDS verbatim, names Route (a) halted CLI commands (--halt-recovery fork/forklift, backup status/list/restore, seat close, resume --kill-pid/--force, mode off), states per-scope freeze and X-13 mail gating, and includes plain (b)-skipped text when host SO_PEERCRED failed.,
+#   comment=Formats popup and Manager trip notice from the durable incident WAL: quotes DAN_WORDS verbatim, names Route (a) halted CLI commands (--halt-recovery fork/forklift, backup status/list/restore, seat close, resume --kill-pid/--force, mode off), states per-scope freeze and X-13 mail gating, and includes plain (b)-skipped text when host SO_PEERCRED or spared-process exclusions (OpenCode PID / unit cgroups) could not be read.,
 # ]
 def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, str]:
     """→ (popup title, popup text, Manager trip notice Markdown)."""
@@ -1729,11 +1792,25 @@ def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, s
             scope_bits = [f"{s['name']} (pids {s.get('pids') or []})" for s in frozen_scopes]
             m.append('Frozen command scopes: ' + '; '.join(scope_bits))
         if stop_b.get('skipped'):
-            reason = stop_b.get('host_error') or stop_b.get('reason') or 'unknown error'
-            m.append(
-                f'processes working in {zone_desc} outside the tools slice were not stopped: '
-                f"the Claude host's identity could not be read ({reason})"
-            )
+            if stop_b.get('host_error'):
+                reason = stop_b['host_error']
+                m.append(
+                    f'processes working in {zone_desc} outside the tools slice were not stopped: '
+                    f"the Claude host's identity could not be read ({reason})"
+                )
+            else:
+                details: list[str] = []
+                oc_status = stop_b.get('opencode_server_pid_status')
+                if isinstance(oc_status, str) and oc_status.startswith('not known'):
+                    details.append(f'OpenCode server PID {oc_status}')
+                cg_errs = stop_b.get('cgroup_errors') or []
+                if cg_errs:
+                    details.append('unit cgroup reads failed: ' + '; '.join(str(e) for e in cg_errs))
+                reason = '; '.join(details) if details else (stop_b.get('reason') or 'unknown error')
+                m.append(
+                    f'processes working in {zone_desc} outside the tools slice were not stopped: '
+                    f'spared-process exclusions could not be read ({reason})'
+                )
         else:
             if stopped_b:
                 m.append(
@@ -1746,6 +1823,14 @@ def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, s
                 m.append(
                     'Zone processes with unreadable facts (not signalled): '
                     + '; '.join(f"PID {u.get('pid')} ({u.get('status')})" for u in stop_b['unknown'])
+                )
+            oc_status = stop_b.get('opencode_server_pid_status')
+            if isinstance(oc_status, str) and oc_status.startswith('not known'):
+                m.append(f'OpenCode server PID read failure: {oc_status}')
+            if stop_b.get('cgroup_errors'):
+                m.append(
+                    'Spared unit cgroup read failures: '
+                    + '; '.join(str(e) for e in stop_b['cgroup_errors'])
                 )
         m.append(
             f'Interrupted turns: Claude ({len(inter_ids["claude"])}): {", ".join(inter_ids["claude"]) or "none"} · '
@@ -2510,11 +2595,14 @@ class Watcher:
         if incident['mode'] == 'halt':
             # Phase 1: freeze_scopes pass 1
             if (phases.get('freeze_scopes_1') or {}).get('status') != 'done':
-                f1 = freeze_scopes(
-                    cgroup_root=self.cgroup_root,
-                    on_freeze_write=self.on_freeze_write,
-                    wait_cgroup_event=self.wait_cgroup_event,
-                )
+                if cfg.drill:
+                    f1: dict[str, Any] = {'status': 'done', 'drill': True, 'scopes': [], 'errors': []}
+                else:
+                    f1 = freeze_scopes(
+                        cgroup_root=self.cgroup_root,
+                        on_freeze_write=self.on_freeze_write,
+                        wait_cgroup_event=self.wait_cgroup_event,
+                    )
                 phases['freeze_scopes_1'] = {**f1, 'at': now_iso()}
                 self.save(incident)
 
@@ -2608,17 +2696,20 @@ class Watcher:
 
             # Phase 5: freeze_scopes pass 2 (catches any scope spawned during interrupt, BEFORE notice)
             if (phases.get('freeze_scopes_2') or {}).get('status') != 'done':
-                already = {
-                    s['scope']: s
-                    for s in (phases.get('freeze_scopes_1') or {}).get('scopes') or []
-                    if s.get('scope')
-                }
-                f2 = freeze_scopes(
-                    cgroup_root=self.cgroup_root,
-                    already=already,
-                    on_freeze_write=self.on_freeze_write,
-                    wait_cgroup_event=self.wait_cgroup_event,
-                )
+                if cfg.drill:
+                    f2: dict[str, Any] = {'status': 'done', 'drill': True, 'scopes': [], 'errors': []}
+                else:
+                    already = {
+                        s['scope']: s
+                        for s in (phases.get('freeze_scopes_1') or {}).get('scopes') or []
+                        if s.get('scope')
+                    }
+                    f2 = freeze_scopes(
+                        cgroup_root=self.cgroup_root,
+                        already=already,
+                        on_freeze_write=self.on_freeze_write,
+                        wait_cgroup_event=self.wait_cgroup_event,
+                    )
                 phases['freeze_scopes_2'] = {**f2, 'at': now_iso()}
                 self.save(incident)
         else:
@@ -2685,7 +2776,7 @@ class Watcher:
     #   id=oc-tripwire@Watcher.trip,
     #   slice_labels=opc-tripwire,
     #   kind=ast,
-    #   comment=Synchronous flock-serialized halt path on tripwire.lock: writes incidents/<iid>.json (all phases pending) + fsync dir first, writes halt.lock JSON second, then runs freeze_scopes pass 1 -> stop_zone -> pause_timers -> interrupt -> freeze_scopes pass 2 -> attested tripwire:<iid> notice -> popup with zero aftermath thread or 120s observe merge.,
+    #   comment=Synchronous flock-serialized halt path on tripwire.lock: writes incidents/<iid>.json (all phases pending) + fsync dir first, writes halt.lock JSON second, then runs freeze_scopes pass 1 (skipped in drill mode) -> stop_zone -> pause_timers -> interrupt -> freeze_scopes pass 2 (skipped in drill mode) -> attested tripwire:<iid> notice -> popup with zero aftermath thread or 120s observe merge.,
     # ]
     def trip(self, trips: list[dict[str, Any]]) -> dict[str, Any] | None:
         cfg = self.cfg
@@ -2757,11 +2848,26 @@ class Watcher:
     def _write_refusal_file(self, req_id: str, payload: dict[str, Any]) -> None:
         write_atomic(os.path.join(self.incidents_dir, f'resume-refusal-{req_id}.json'), json.dumps(payload, indent=1))
 
+    def _stop_resume_at(self, inc: dict[str, Any], req_id: str, phase: str, err: str) -> dict[str, Any]:
+        inc['status'] = 'stopped'
+        inc['stopped_at_phase'] = phase
+        inc['stopped_reason'] = err
+        resp = {
+            'request_id': req_id,
+            'status': 'stopped',
+            'phase': phase,
+            'reason': f'stopped at {phase}: {err}',
+            'at': now_iso(),
+        }
+        inc.setdefault('resume_responses', {})[req_id] = resp
+        self.save(inc)
+        return resp
+
     # @beacon[
     #   id=oc-tripwire@Watcher.resume_requested,
     #   slice_labels=opc-tripwire,
     #   kind=ast,
-    #   comment=Watcher-owned flock-serialized resume: refuses no_halt / resume-in-progress / pre-resume_started alive witnesses without --force, writes resume_started, executes killed -> sentinels_placed -> resume-intent notice (blocking releases on failure) -> continued/thawed/units_thawed/timers_restored -> resume-outcome notice -> unlinks matching halt.lock last.,
+    #   comment=Watcher-owned flock-serialized resume: refuses no_halt / resume-in-progress / pre-resume_started alive witnesses without --force, writes resume_started, executes killed -> sentinels_placed -> resume-intent notice (blocking releases on failure) -> continued/thawed/units_thawed/timers_restored (stopping immediately without resume-outcome or halt.lock unlink if thawed, units_thawed, or timers_restored returns status!='done'; skipping thaw_scopes in drill mode) -> resume-outcome notice -> unlinks matching halt.lock last.,
     # ]
     def resume_requested(self, req_path: str) -> dict[str, Any]:
         """Consume one queued resume request file under tripwire.lock and drive watcher-owned resume phases."""
@@ -3040,14 +3146,26 @@ class Watcher:
 
         # Resume Phase 4b: thawed (recorded frozen oc-mem-*.scopes -> cgroup.freeze 0 until frozen 0)
         if (rphases.get('thawed') or {}).get('status') != 'done':
-            thaw_res = thaw_scopes(
-                _all_frozen_scopes(inc),
-                cgroup_root=self.cgroup_root,
-                on_freeze_write=self.on_freeze_write,
-                wait_cgroup_event=self.wait_cgroup_event,
-            )
+            if self.cfg.drill:
+                thaw_res: dict[str, Any] = {'status': 'done', 'drill': True, 'scopes': [], 'errors': []}
+            else:
+                thaw_res = thaw_scopes(
+                    _all_frozen_scopes(inc),
+                    cgroup_root=self.cgroup_root,
+                    on_freeze_write=self.on_freeze_write,
+                    wait_cgroup_event=self.wait_cgroup_event,
+                )
             rphases['thawed'] = {**thaw_res, 'at': now_iso()}
             self.save(inc)
+        thawed_phase = rphases.get('thawed') or {}
+        if thawed_phase.get('status') != 'done':
+            failed = [
+                f"{s.get('name') or s.get('scope')}: {s.get('status')}"
+                for s in (thawed_phase.get('scopes') or [])
+                if s.get('status') not in ('frozen 0', 'already_gone')
+            ]
+            err = '; '.join(failed) if failed else str(thawed_phase.get('status') or 'not known')
+            return self._stop_resume_at(inc, req_id, 'thawed', err)
 
         # Resume Phase 4c: units_thawed (recorded frozen oc-pass-* user units)
         if (rphases.get('units_thawed') or {}).get('status') != 'done':
@@ -3057,6 +3175,15 @@ class Watcher:
                 ut = thaw_pass_units(self.cfg, phases.get('pause_timers') or {}, run_systemctl=self.run_systemctl)
                 rphases['units_thawed'] = {**ut, 'at': now_iso()}
             self.save(inc)
+        units_phase = rphases.get('units_thawed') or {}
+        if units_phase.get('status') != 'done':
+            failed = [
+                f"{u.get('unit')} ({u.get('manager')}): {u.get('status')}"
+                for u in (units_phase.get('units') or [])
+                if u.get('status') != 'ok'
+            ]
+            err = '; '.join(failed) if failed else str(units_phase.get('status') or 'not known')
+            return self._stop_resume_at(inc, req_id, 'units_thawed', err)
 
         # Resume Phase 4d: timers_restored (thaw EVERY frozen pause .service + start EVERY stopped .timer across both managers)
         if (rphases.get('timers_restored') or {}).get('status') != 'done':
@@ -3073,6 +3200,15 @@ class Watcher:
                 tr = restore_timers(self.cfg, phases.get('pause_timers') or {}, run_systemctl=self.run_systemctl)
                 rphases['timers_restored'] = {**tr, 'at': now_iso()}
             self.save(inc)
+        timers_phase = rphases.get('timers_restored') or {}
+        if timers_phase.get('status') != 'done':
+            failed = [
+                f"{r.get('action', 'restore')} {r.get('manager')}:{r.get('unit')}: {r.get('status')}"
+                for r in (list(timers_phase.get('services_thawed') or []) + list(timers_phase.get('timers_started') or []))
+                if r.get('status') != 'ok'
+            ]
+            err = '; '.join(failed) if failed else str(timers_phase.get('status') or 'not known')
+            return self._stop_resume_at(inc, req_id, 'timers_restored', err)
 
         # Resume Phase 5: outcomes_reported (resume-outcome BEFORE halt.lock unlink!)
         if (rphases.get('outcomes_reported') or {}).get('status') != 'done':
@@ -3140,6 +3276,8 @@ class Watcher:
                 return resp
 
         inc['status'] = 'resumed'
+        inc.pop('stopped_at_phase', None)
+        inc.pop('stopped_reason', None)
         inc['resumed_at'] = now_iso()
         resp = {'request_id': req_id, 'status': 'resumed', 'incident': iid, 'at': inc['resumed_at']}
         inc.setdefault('resume_responses', {})[req_id] = resp
