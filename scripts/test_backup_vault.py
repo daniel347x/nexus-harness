@@ -721,3 +721,49 @@ def test_new_file_or_inode_after_partial_progress_still_refuses_witness_changed(
         assert r2.targets[0].removed_files == 4
     finally:
         _chmod_open(locked)
+
+
+def test_run_lock_uses_exact_kernel_flock_with_zero_sleep_and_port_open_has_no_timeout(tmp_path, monkeypatch):
+    """WO-4: run_lock uses non-blocking or blocking kernel flock with zero time.sleep; _port_open passes no timeout=."""
+    import socket
+    import threading
+    from backup import vault
+
+    cat, _home, _dec = _make_env(tmp_path)
+    monkeypatch.setattr(vault.time, "sleep", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("sleep forbidden")))
+
+    # Non-waiting caller immediately receives busy=True with holder metadata.
+    with vault.run_lock(cat, False, "15m") as first:
+        assert first["busy"] is False
+        with vault.run_lock(cat, False, "library") as second:
+            assert second["busy"] is True
+            assert second["holder"]["tier"] == "15m"
+
+    # Waiting caller blocks in kernel LOCK_EX until holder releases, with zero sleep calls.
+    held = threading.Event()
+    release = threading.Event()
+
+    def holder() -> None:
+        with vault.run_lock(cat, False, "15m"):
+            held.set()
+            release.wait(10)
+
+    t = threading.Thread(target=holder, daemon=True)
+    t.start()
+    assert held.wait(10)
+    threading.Timer(0.15, release.set).start()
+    with vault.run_lock(cat, True, "verify") as waited:
+        assert waited["busy"] is False
+    release.set()
+    t.join(10)
+
+    # _port_open calls socket.create_connection without timeout= and preserves ECONNREFUSED -> False.
+    seen_kwargs: list[dict] = []
+
+    def fake_create_connection(addr, **kwargs):
+        seen_kwargs.append(kwargs)
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(socket, "create_connection", fake_create_connection)
+    assert vault._port_open(19998) is False
+    assert seen_kwargs == [{}]

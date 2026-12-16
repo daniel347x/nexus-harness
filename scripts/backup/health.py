@@ -161,7 +161,6 @@ class DefaultSystemdPort:
             done = subprocess.run(
                 argv,
                 capture_output=True,
-                timeout=10,
                 env=dict(os.environ, LC_ALL="C", TZ="UTC"),
                 cwd=str(HERE),
                 stdin=subprocess.DEVNULL,
@@ -363,7 +362,6 @@ def _tool_commit() -> str:
             ["git", "-C", str(HERE), "rev-parse", "--short", "HEAD"],
             capture_output=True,
             text=True,
-            timeout=10,
             stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError) as err:
@@ -1733,7 +1731,7 @@ def ack_alarms(
     receipts = root / "receipts"
     receipts.mkdir(parents=True, exist_ok=True)
 
-    with run_lock(cat, 60, "ack") as lock:
+    with run_lock(cat, True, "ack") as lock:
         if lock["busy"]:
             raise GuardError("a backup run is in progress; retry oc.sh backup ack in a moment")
         domains = migrate_legacy_alarm(root, cat, now_dt)
@@ -1925,6 +1923,9 @@ def render_unaccounted(entries: Sequence[UnaccountedEntry | dict[str, Any]]) -> 
         hot = hints.get("sqlite_hot_journals") or []
         if hot:
             lines.append(f"    hot journals: {', '.join(hot[:5])}")
+        unreadable = hints.get("unreadable_errors") or []
+        if unreadable:
+            lines.append(f"    unreadable: {'; '.join(unreadable[:5])}")
         if holders.get("open_fd_pids"):
             lines.append(f"    open_fd_pids: {holders['open_fd_pids']}")
     return "\n".join(lines)

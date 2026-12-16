@@ -41,16 +41,19 @@ def _sandbox_cfg(tmp_path: Path) -> tuple[Path, dict, Path, Path]:
 
 # ---------------------------------------------------------------- package & real config/backup.json v2
 
-def test_six_hour_lock_wait_seconds_loads_and_defaults(tmp_path):
-    """W1: six_hour_lock_wait_seconds comes from config/backup.json and defaults to 3600 when absent."""
+def test_lock_wait_seconds_and_command_timeout_removed_from_catalog(tmp_path):
+    """WO-4: unapproved *_lock_wait_seconds and command_timeout keys stay absent from Catalog and config/backup.json."""
     cfg_path, raw, _home, dec_dir = _sandbox_cfg(tmp_path)
-    raw["six_hour_lock_wait_seconds"] = 1234
-    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
-    assert bc.load_catalog(cfg_path, decisions_dir=dec_dir).six_hour_lock_wait_seconds == 1234
-
-    raw.pop("six_hour_lock_wait_seconds")
-    cfg_path.write_text(json.dumps(raw), encoding="utf-8")
-    assert bc.load_catalog(cfg_path, decisions_dir=dec_dir).six_hour_lock_wait_seconds == 3600
+    cat = bc.load_catalog(cfg_path, decisions_dir=dec_dir)
+    for key in (
+        "daily_lock_wait_seconds",
+        "six_hour_lock_wait_seconds",
+        "library_lock_wait_seconds",
+        "verify_lock_wait_seconds",
+    ):
+        assert not hasattr(cat, key)
+        assert key not in raw
+    assert "command_timeout" not in (raw.get("groups", {}).get("I") or {})
 
 
 def test_backup_package_exports_catalog_and_decisions():
@@ -65,10 +68,15 @@ def test_real_config_v2_schema_and_groups(tmp_path):
 
     assert cat.schema_version == 2
     assert "inline_sqlite_max_bytes" not in cat.raw
-    assert cat.daily_lock_wait_seconds == 900
-    assert cat.six_hour_lock_wait_seconds == 3600
-    assert cat.library_lock_wait_seconds == 3600
-    assert cat.verify_lock_wait_seconds == 3600
+    for removed_wait in (
+        "daily_lock_wait_seconds",
+        "six_hour_lock_wait_seconds",
+        "library_lock_wait_seconds",
+        "verify_lock_wait_seconds",
+    ):
+        assert not hasattr(cat, removed_wait)
+        assert removed_wait not in cat.raw
+    assert "command_timeout" not in cat.groups["I"].raw
     assert cat.universal_excludes == ("*.lock", "*.pid", "*.tmp", "*.part")
     assert cat.watched_roots == (".config", ".local/state/opencode-companion", ".claude")
     assert cat.known_unbacked == {".config": ("procps",)}

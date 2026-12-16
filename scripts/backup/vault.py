@@ -136,7 +136,6 @@ class DefaultSudoReadPort:
         done = subprocess.run(
             ["sudo", "-n", "/usr/bin/cat", str(path)],
             capture_output=True,
-            timeout=60,
             stdin=subprocess.DEVNULL,
         )
         if done.returncode != 0:
@@ -150,7 +149,6 @@ class DefaultSudoReadPort:
             input=input_text,
             capture_output=True,
             text=True,
-            timeout=120,
         )
         if done.returncode != 0:
             raise RuntimeError(f"sudo {' '.join(command)}: {(done.stderr or done.stdout).strip()}")
@@ -380,14 +378,7 @@ def _copy_file(source: Path | str, target: Path | str, expect_sha: str | None = 
 
 def _publish_snapshot(tmpdir: Path | str, final: Path | str) -> None:
     """Publish one complete dated directory by same-volume atomic rename."""
-    for attempt in range(6):
-        try:
-            os.rename(tmpdir, final)
-            return
-        except OSError:
-            if attempt == 5:
-                raise
-            time.sleep(0.5 * (2**attempt))
+    os.rename(tmpdir, final)
 
 
 def _verify_packed(snapshot_path: Path, packed: list[dict[str, Any]] | None) -> None:
@@ -621,26 +612,30 @@ def refuse_in_syncback_window(now: datetime | None = None) -> None:
 
 
 @contextlib.contextmanager
-def run_lock(cat: Catalog, wait_seconds: float, tier: str) -> Iterator[dict[str, Any]]:
-    """Single-flight run.lock on the Linux state_dir; yields {busy: bool, holder?: dict}."""
+def run_lock(cat: Catalog, wait: bool, tier: str) -> Iterator[dict[str, Any]]:
+    """Single-flight run.lock on the Linux state_dir via exact kernel flock (no polling, no sleep).
+
+    When `wait` is False (`15m`, `library --catch-up`): one non-blocking `LOCK_EX | LOCK_NB`
+    attempt yields `{busy: True, holder: ...}` immediately on `BlockingIOError`.
+    When `wait` is True (`1h`, `6h`, `daily`, standalone `library`, `verify`, `prune`, `ack`):
+    one blocking `LOCK_EX` bounded solely by the containing unit's systemd `TimeoutStartSec=`.
+    """
     cat.state_dir.mkdir(parents=True, exist_ok=True)
     path = cat.state_dir / "run.lock"
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
     try:
-        deadline = time.monotonic() + max(0.0, float(wait_seconds))
-        while True:
+        if wait:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
             except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    try:
-                        holder = json.loads(os.pread(fd, 4096, 0).decode("utf-8") or "{}")
-                    except ValueError:
-                        holder = {}
-                    yield {"busy": True, "holder": holder if isinstance(holder, dict) else {}}
-                    return
-                time.sleep(min(2.0, max(0.05, deadline - time.monotonic())))
+                try:
+                    holder = json.loads(os.pread(fd, 4096, 0).decode("utf-8") or "{}")
+                except ValueError:
+                    holder = {}
+                yield {"busy": True, "holder": holder if isinstance(holder, dict) else {}}
+                return
         os.ftruncate(fd, 0)
         os.pwrite(fd, json.dumps({"pid": os.getpid(), "tier": tier, "started_at": iso(utc_now())}).encode(), 0)
         try:
@@ -795,59 +790,53 @@ def sqlite_snapshot(
     stage_free = _stage_room(src_path, stage_zone.container, cat)
     started = time.monotonic()
     target = stage_zone.container / f"{group}-{os.getpid()}-{secrets.token_hex(4)}.sqlite3"
-    last_error: Exception | None = None
-    for attempt in range(2):
+    try:
+        dst = sqlite3.connect(target)
         try:
-            dst = sqlite3.connect(target)
+            dst.execute("PRAGMA synchronous=OFF")
+            src = sqlite3.connect(f"file:{urllib.parse.quote(str(src_path))}?mode=ro", uri=True, timeout=30)
             try:
-                dst.execute("PRAGMA synchronous=OFF")
-                src = sqlite3.connect(f"file:{urllib.parse.quote(str(src_path))}?mode=ro", uri=True, timeout=30)
-                try:
-                    src.backup(dst)
-                finally:
-                    src.close()
-                backed_up = time.monotonic()
-                dst.execute("PRAGMA journal_mode=DELETE")
-                check = dst.execute("PRAGMA quick_check").fetchone()[0]
-                page_size = dst.execute("PRAGMA page_size").fetchone()[0]
-                page_count = dst.execute("PRAGMA page_count").fetchone()[0]
+                src.backup(dst)
             finally:
-                dst.close()
-            if check != "ok":
-                raise SnapshotError(f"quick_check on the copy of {src_path} says {check!r}")
-            return {
-                "staged": target,
-                "bytes": page_size * page_count,
-                "quick_check": check,
-                "seconds": round(time.monotonic() - started, 2),
-                "backup_step_seconds": round(backed_up - started, 2),
-                "quick_check_seconds": round(time.monotonic() - backed_up, 2),
-                "stage_free_before": stage_free,
-                "recovered_hot_journal": False,
-            }
-        except (sqlite3.Error, SnapshotError) as error:
-            last_error = error
-            cleanup_errors: list[str] = []
-            for leftover in (target, *(target.with_name(target.name + s) for s in SQLITE_SIDECARS)):
-                try:
-                    guarded_delete(leftover, stage_zone, cat)
-                except FileNotFoundError:
-                    pass
-                except (GuardError, OSError) as cleanup_err:
-                    cleanup_errors.append(f"{leftover.name}: {cleanup_err}")
-            if cleanup_errors:
-                error.add_note(f"staging cleanup failed: {'; '.join(cleanup_errors)}")
-            if (
-                recover_incidental_hot_journal
-                and isinstance(error, sqlite3.OperationalError)
-                and "readonly" in str(error).lower()
-                and os.path.exists(f"{src_path}-journal")
-            ):
-                return _recover_staged_hot_journal(src_path, group, cat, stage_zone, started, stage_free)
-            if isinstance(error, SnapshotError) or attempt:
-                break
-            time.sleep(0.5 if recover_incidental_hot_journal else 2.0)
-    raise SnapshotError(f"{src_path}: {type(last_error).__name__}: {last_error}")
+                src.close()
+            backed_up = time.monotonic()
+            dst.execute("PRAGMA journal_mode=DELETE")
+            check = dst.execute("PRAGMA quick_check").fetchone()[0]
+            page_size = dst.execute("PRAGMA page_size").fetchone()[0]
+            page_count = dst.execute("PRAGMA page_count").fetchone()[0]
+        finally:
+            dst.close()
+        if check != "ok":
+            raise SnapshotError(f"quick_check on the copy of {src_path} says {check!r}")
+        return {
+            "staged": target,
+            "bytes": page_size * page_count,
+            "quick_check": check,
+            "seconds": round(time.monotonic() - started, 2),
+            "backup_step_seconds": round(backed_up - started, 2),
+            "quick_check_seconds": round(time.monotonic() - backed_up, 2),
+            "stage_free_before": stage_free,
+            "recovered_hot_journal": False,
+        }
+    except (sqlite3.Error, SnapshotError) as error:
+        cleanup_errors: list[str] = []
+        for leftover in (target, *(target.with_name(target.name + s) for s in SQLITE_SIDECARS)):
+            try:
+                guarded_delete(leftover, stage_zone, cat)
+            except FileNotFoundError:
+                pass
+            except (GuardError, OSError) as cleanup_err:
+                cleanup_errors.append(f"{leftover.name}: {cleanup_err}")
+        if cleanup_errors:
+            error.add_note(f"staging cleanup failed: {'; '.join(cleanup_errors)}")
+        if (
+            recover_incidental_hot_journal
+            and isinstance(error, sqlite3.OperationalError)
+            and "readonly" in str(error).lower()
+            and os.path.exists(f"{src_path}-journal")
+        ):
+            return _recover_staged_hot_journal(src_path, group, cat, stage_zone, started, stage_free)
+        raise SnapshotError(f"{src_path}: {type(error).__name__}: {error}") from error
 
 
 def sqlite_witness(source: Path | str) -> dict[str, list[int] | None]:
@@ -1744,7 +1733,6 @@ def _unit_active(unit: str, user: bool = False) -> bool | None:
             ["systemctl", *(["--user"] if user else []), "is-active", unit],
             capture_output=True,
             text=True,
-            timeout=20,
             stdin=subprocess.DEVNULL,
         )
     except (OSError, subprocess.SubprocessError):
@@ -1762,7 +1750,7 @@ def _unit_active(unit: str, user: bool = False) -> bool | None:
 def _port_open(port: int) -> bool:
     """Return True if 127.0.0.1:port accepts, False ONLY on ECONNREFUSED, OsProbeUnknown on any other OSError."""
     try:
-        with socket.create_connection(("127.0.0.1", int(port)), timeout=0.5):
+        with socket.create_connection(("127.0.0.1", int(port))):
             return True
     except ConnectionRefusedError:
         return False

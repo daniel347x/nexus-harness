@@ -301,3 +301,33 @@ def test_degraded_revelation_from_run_1_ignore_exit_and_unit_failure(tmp_path):
 
     # render_unaccounted sanity check.
     assert "no unaccounted entries" in render_unaccounted([])
+
+
+def test_health_subprocesses_carry_no_unapproved_timeout(monkeypatch):
+    """WO-4: DefaultSystemdPort.unit_states and _tool_commit invoke subprocess.run without timeout=."""
+    import subprocess
+    from backup import health
+
+    seen: list[dict] = []
+
+    class _Done:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    def fake_run(argv, **kwargs):
+        seen.append({"argv": list(argv), "kwargs": dict(kwargs)})
+        done = _Done()
+        if kwargs.get("text"):
+            done.stdout = "abc1234\n"  # type: ignore[assignment]
+            done.stderr = ""  # type: ignore[assignment]
+        return done
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    port = health.DefaultSystemdPort()
+    port.unit_states(["wsl-backup-15m.service"])
+    commit = health._tool_commit()
+    assert commit == "abc1234"
+    assert len(seen) == 2
+    for call in seen:
+        assert "timeout" not in call["kwargs"]

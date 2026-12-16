@@ -355,9 +355,9 @@ def _call_due_ring(
 # ---------------------------------------------------------------- subprocess & tree helpers
 
 
-def _run_capture(argv: Sequence[str], env: dict[str, str], cwd: Path | str, timeout: int) -> tuple[int | None, bytes, bytes]:
+def _run_capture(argv: Sequence[str], env: dict[str, str], cwd: Path | str) -> tuple[int | None, bytes, bytes]:
     try:
-        done = subprocess.run(argv, capture_output=True, timeout=timeout, env=env, cwd=str(cwd), stdin=subprocess.DEVNULL)
+        done = subprocess.run(argv, capture_output=True, env=env, cwd=str(cwd), stdin=subprocess.DEVNULL)
         return done.returncode, done.stdout, done.stderr
     except (OSError, subprocess.SubprocessError) as error:
         return None, b"", f"{type(error).__name__}: {error}".encode()
@@ -396,10 +396,7 @@ def _dir_member(rel: str, st: os.stat_result) -> dict[str, Any]:
 
 
 def _link_member(rel: str, path: Path | str, st: os.stat_result) -> dict[str, Any]:
-    try:
-        target = os.readlink(path)
-    except OSError:
-        target = ""
+    target = os.readlink(path)
     return {
         "t": "link",
         "rel": rel,
@@ -485,8 +482,15 @@ def walk_tree(
             stack: list[str] = []
             if stat.S_ISLNK(st0.st_mode):
                 if rel0 not in seen_links:
+                    try:
+                        member = _link_member(rel0, path0, st0)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as error:
+                        unreadable.append([rel0, f"{type(error).__name__}: {error.strerror or error}"])
+                        continue
                     seen_links.add(rel0)
-                    links.append(_link_member(rel0, path0, st0))
+                    links.append(member)
             elif stat.S_ISREG(st0.st_mode):
                 if rel0 not in files:
                     files[rel0] = _file_member(rel0, path0, st0, stable=stable)
@@ -522,8 +526,15 @@ def walk_tree(
                         continue
                     if stat.S_ISLNK(st.st_mode):
                         if rel not in seen_links:
+                            try:
+                                member = _link_member(rel, home / rel, st)
+                            except FileNotFoundError:
+                                continue
+                            except OSError as error:
+                                unreadable.append([rel, f"{type(error).__name__}: {error.strerror or error}"])
+                                continue
                             seen_links.add(rel)
-                            links.append(_link_member(rel, home / rel, st))
+                            links.append(member)
                     elif stat.S_ISDIR(st.st_mode):
                         if rel not in seen_dirs:
                             seen_dirs.add(rel)
@@ -605,19 +616,15 @@ def _is_sqlite(path: str | Path, size: int) -> bool:
 
 
 def _read_parsed(path: str | Path) -> tuple[bytes | None, os.stat_result | None]:
-    for attempt in range(2):
-        try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            with os.fdopen(fd, "rb") as handle:
-                st = os.fstat(handle.fileno())
-                data = handle.read()
-            json.loads(data.decode("utf-8"))
-            return data, st
-        except (OSError, ValueError, UnicodeDecodeError):
-            if attempt:
-                return None, None
-            time.sleep(0.5)
-    return None, None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            data = handle.read()
+        json.loads(data.decode("utf-8"))
+        return data, st
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None, None
 
 
 def _last_good_path(cat: Catalog, rel: str) -> Path:
@@ -1201,7 +1208,6 @@ def pack_rebuild_group(
     home = str(cat.home)
     expand = lambda text: str(text).replace("~", home, 1) if str(text).startswith("~") else str(text)
     env = {"HOME": home, "LANG": "C.UTF-8", "PATH": ":".join(expand(p) for p in gcfg.get("path", ["/usr/bin", "/bin"]))}
-    timeout = int(gcfg.get("command_timeout", 120))
     members: list[dict[str, Any]] = []
     items: dict[str, str] = {}
     notes: list[str] = []
@@ -1209,7 +1215,7 @@ def pack_rebuild_group(
 
     for key, argv in (gcfg.get("commands") or {}).items():
         argv_e = [expand(a) for a in argv]
-        code, out, err = _run_capture(argv_e, env, home, timeout)
+        code, out, err = _run_capture(argv_e, env, home)
         members.append(
             _bytes_member(
                 f"manifests/{key}.txt",
@@ -1285,7 +1291,7 @@ def pack_rebuild_group(
         if not os.path.exists(os.path.join(folder, ".git")):
             notes.append(f"{label}: not a git checkout, skipped")
             continue
-        run_git = lambda *args: _run_capture([*git_cmd, "-C", folder, *args], env, folder, timeout)
+        run_git = lambda *args: _run_capture([*git_cmd, "-C", folder, *args], env, folder)
         code_h, head, _ = run_git("rev-parse", "HEAD")
         _, branch, _ = run_git("rev-parse", "--abbrev-ref", "HEAD")
         code_s, status_out, status_err = run_git("status", "--porcelain=v1", "--branch")
@@ -1375,7 +1381,6 @@ def _git_read(cat: Catalog, gcfg: dict[str, Any], cwd: Path, *args: str, options
         ],
         env,
         cwd,
-        int(gcfg.get("command_timeout", 600)),
     )
     if code not in allowed:
         detail = err.decode("utf-8", "replace").strip().splitlines()
@@ -1541,7 +1546,15 @@ def _git_worktree_changes(
         if st and stat.S_ISREG(st.st_mode):
             members.append(_file_member(member_path, source, st, stable=True))
         elif st and stat.S_ISLNK(st.st_mode):
-            members.append(dict(_link_member(member_path, source, st), stamp=_file_stamp(st)))
+            try:
+                link_m = _link_member(member_path, source, st)
+            except FileNotFoundError:
+                if r in tracked and tracked[r][1] != " ":
+                    removed.append(r)
+                continue
+            except OSError as error:
+                raise SnapshotError(f"{path.name}/{r}: cannot read symlink target: {error}") from error
+            members.append(dict(link_m, stamp=_file_stamp(st)))
         else:
             if r in tracked and tracked[r][1] != " ":
                 removed.append(r)
@@ -2282,22 +2295,29 @@ def apply_thinning(cat: Catalog, plan: dict[str, Any], zones_: dict[str, Zone]) 
 # ---------------------------------------------------------------- scan_unaccounted (§5.6)
 
 
-def _inspect_dir_hints(canonical: str) -> tuple[int, list[str], list[dict[str, Any]]]:
-    """Compute dir_count, sqlite_hot_journals, and up to 20 sample_children for an unrecognized directory."""
+def _inspect_dir_hints(canonical: str) -> tuple[int, list[str], list[dict[str, Any]], list[str]]:
+    """Compute dir_count, sqlite_hot_journals, up to 20 sample_children, and unreadable_errors for an unrecognized directory."""
     dir_count = 0
     hot_journals: list[str] = []
+    unreadable_errors: list[str] = []
     stack: list[tuple[str, str]] = [(canonical, "")]
     while stack:
         cur, pref = stack.pop()
         try:
             entries = list(os.scandir(cur))
-        except OSError:
+        except FileNotFoundError:
+            continue
+        except OSError as err:
+            unreadable_errors.append(f"{pref or '.'}: not known ({type(err).__name__}: {err.strerror or err})")
             continue
         for entry in entries:
             rel = f"{pref}/{entry.name}" if pref else entry.name
             try:
                 est = entry.stat(follow_symlinks=False)
-            except OSError:
+            except FileNotFoundError:
+                continue
+            except OSError as err:
+                unreadable_errors.append(f"{rel}: not known ({type(err).__name__}: {err.strerror or err})")
                 continue
             if stat.S_ISDIR(est.st_mode):
                 dir_count += 1
@@ -2308,45 +2328,83 @@ def _inspect_dir_hints(canonical: str) -> tuple[int, list[str], list[dict[str, A
     sample_children: list[dict[str, Any]] = []
     try:
         top_entries = sorted(os.scandir(canonical), key=lambda e: e.name)[:20]
-    except OSError:
+    except FileNotFoundError:
         top_entries = []
+    except OSError as err:
+        top_entries = []
+        err_line = f".: not known ({type(err).__name__}: {err.strerror or err})"
+        if err_line not in unreadable_errors:
+            unreadable_errors.append(err_line)
     for entry in top_entries:
         try:
             cw = capture_witness(entry.path)
             ch = check_live_holders(entry.path)
-        except (OSError, GuardError):
+        except FileNotFoundError:
+            continue
+        except (OSError, GuardError) as err:
+            err_txt = f"not known ({type(err).__name__}: {err})"
+            unreadable_errors.append(f"{entry.name}: {err_txt}")
+            sample_children.append(
+                {
+                    "name": entry.name,
+                    "canonical_path": entry.path,
+                    "entry_type": "not known",
+                    "error": err_txt,
+                }
+            )
             continue
         child_j: list[str] = []
+        child_errs: list[str] = []
         if cw.entry_type == "dir":
             cstack = [(entry.path, "")]
             while cstack and len(child_j) < 10:
                 cd, cp = cstack.pop()
                 try:
-                    for ce in os.scandir(cd):
-                        crel = f"{cp}/{ce.name}" if cp else ce.name
-                        if ce.is_dir(follow_symlinks=False):
-                            cstack.append((ce.path, crel))
-                        elif ce.is_file(follow_symlinks=False) and ce.name.endswith("-journal"):
-                            child_j.append(crel)
-                except OSError:
+                    c_entries = list(os.scandir(cd))
+                except FileNotFoundError:
                     continue
-        sample_children.append(
-            {
-                "name": entry.name,
-                "canonical_path": entry.path,
-                "entry_type": cw.entry_type,
-                "size_bytes": cw.size_bytes,
-                "file_count": cw.file_count,
-                "mtime_ns": cw.max_data_mtime_ns,
-                "sqlite_hot_journals": child_j,
-                "holder_evidence": {
-                    "active_in_use": ch.active_in_use,
-                    "open_fd_pids": list(ch.open_fd_pids),
-                    "lock_symlinks": [dict(x) for x in ch.lock_symlinks],
-                },
-            }
-        )
-    return dir_count, hot_journals, sample_children
+                except OSError as err:
+                    c_loc = f"{entry.name}/{cp}" if cp else entry.name
+                    err_line = f"{c_loc}: not known ({type(err).__name__}: {err.strerror or err})"
+                    child_errs.append(err_line)
+                    if err_line not in unreadable_errors:
+                        unreadable_errors.append(err_line)
+                    continue
+                for ce in c_entries:
+                    crel = f"{cp}/{ce.name}" if cp else ce.name
+                    try:
+                        is_d = ce.is_dir(follow_symlinks=False)
+                        is_f = ce.is_file(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as err:
+                        err_line = f"{entry.name}/{crel}: not known ({type(err).__name__}: {err.strerror or err})"
+                        child_errs.append(err_line)
+                        if err_line not in unreadable_errors:
+                            unreadable_errors.append(err_line)
+                        continue
+                    if is_d:
+                        cstack.append((ce.path, crel))
+                    elif is_f and ce.name.endswith("-journal"):
+                        child_j.append(crel)
+        child_row: dict[str, Any] = {
+            "name": entry.name,
+            "canonical_path": entry.path,
+            "entry_type": cw.entry_type,
+            "size_bytes": cw.size_bytes,
+            "file_count": cw.file_count,
+            "mtime_ns": cw.max_data_mtime_ns,
+            "sqlite_hot_journals": child_j,
+            "holder_evidence": {
+                "active_in_use": ch.active_in_use,
+                "open_fd_pids": list(ch.open_fd_pids),
+                "lock_symlinks": [dict(x) for x in ch.lock_symlinks],
+            },
+        }
+        if child_errs:
+            child_row["unreadable_errors"] = child_errs
+        sample_children.append(child_row)
+    return dir_count, hot_journals, sample_children, unreadable_errors
 
 
 def _probable_owner(name: str) -> str:
@@ -2435,8 +2493,9 @@ def scan_unaccounted(
             dir_count = 0
             hot_journals: list[str] = []
             sample_children: list[dict[str, Any]] = []
+            hint_errors: list[str] = []
             if witness.entry_type == "dir":
-                dir_count, hot_journals, sample_children = _inspect_dir_hints(canon)
+                dir_count, hot_journals, sample_children, hint_errors = _inspect_dir_hints(canon)
 
             item_id = "ua-" + hashlib.sha256(canon.encode("utf-8")).hexdigest()[:12]
             why = (
@@ -2444,6 +2503,13 @@ def scan_unaccounted(
                 if cls == "ignored"
                 else f"unrecognized top-level entry under ~/{wr} (not in Asset Catalog, known_unbacked, known_ephemeral, or active ignore/allowlist)"
             )
+            hints_payload: dict[str, Any] = {
+                "probable_owner": _probable_owner(child.name),
+                "sqlite_hot_journals": hot_journals,
+                "sample_children": sample_children,
+            }
+            if hint_errors:
+                hints_payload["unreadable_errors"] = hint_errors
             entries_out.append(
                 {
                     "item_id": item_id,
@@ -2460,11 +2526,7 @@ def scan_unaccounted(
                     "last_seen_at": now_iso,
                     "seen_runs": seen_runs,
                     "why": why,
-                    "hints": {
-                        "probable_owner": _probable_owner(child.name),
-                        "sqlite_hot_journals": hot_journals,
-                        "sample_children": sample_children,
-                    },
+                    "hints": hints_payload,
                     "holder_evidence": holders.to_dict(),
                     "witness": witness.to_dict(),
                 }
@@ -2809,7 +2871,7 @@ def _merge_notices(
 #   id=backup@run_tier,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Executes one backup tier (15m|1h|6h|daily) under run.lock (6h waits six_hour_lock_wait_seconds): migrates legacy ALARM.json, reconciles shell-admitted decisions before shrink checks, syncs delete receipts, captures assets independently, commits shrink credits post-publish, runs unconditional per-domain thinning with Last-Good Pin, scans unaccounted, records and publishes health.json atomically, and renews vouched N-10 backup-due rings strictly after durable receipt fsync; only after that lock is released does it delegate --library/--library-catch-up to run_library under the tier="library" lock.,
+#   comment=Executes one backup tier (15m|1h|6h|daily) under kernel flock run.lock (15m non-blocking busy-skip; 1h/6h/daily blocking flock bounded by systemd TimeoutStartSec=): migrates legacy ALARM.json, reconciles shell-admitted decisions before shrink checks, syncs delete receipts, captures assets independently, commits shrink credits post-publish, runs unconditional per-domain thinning with Last-Good Pin, scans unaccounted, records and publishes health.json atomically, and renews vouched N-10 backup-due rings strictly after durable receipt fsync; only after that lock is released does it delegate --library/--library-catch-up to run_library under the tier="library" lock.,
 # ]
 def run_tier(
     cat: Catalog,
@@ -2833,14 +2895,9 @@ def run_tier(
         return EXIT_FAILED, entry
 
     root = zones_["snapshots"].root
-    if tier == "6h":
-        wait_s = cat.six_hour_lock_wait_seconds
-    elif tier in ("daily", "1h"):
-        wait_s = cat.daily_lock_wait_seconds
-    else:
-        wait_s = 0
+    wait_lock = tier in ("1h", "6h", "daily")
     code = EXIT_FAILED
-    with run_lock(cat, wait_s, tier) as lock:
+    with run_lock(cat, wait_lock, tier) as lock:
         if lock["busy"]:
             return _busy_skip(cat, lock, entry, root, f"wsl-backup {tier} {name}", ports.clock.utc_now())
         try:
@@ -3336,7 +3393,7 @@ def prune_now(
         )
         return 0, plan
 
-    with run_lock(cat, 60, "prune") as lock:
+    with run_lock(cat, True, "prune") as lock:
         if lock["busy"]:
             raise GuardError("a backup run is in progress; try again in a minute")
         now_dt = ports.clock.utc_now()
@@ -4357,14 +4414,7 @@ def _move_in(tmpdir: Path, final: Path, clock: ClockPort) -> None:
     if os.path.lexists(final):
         raise GuardError(f"{final} already exists: the Library never overwrites")
     final.parent.mkdir(exist_ok=True)
-    for attempt in range(6):
-        try:
-            os.rename(tmpdir, final)
-            return
-        except OSError:
-            if attempt == 5:
-                raise
-            time.sleep(0.5 * (2**attempt))
+    os.rename(tmpdir, final)
 
 
 def _in_syncback_window(local: datetime) -> bool:
@@ -4497,7 +4547,7 @@ def _library_guarded(
 #   id=backup@run_library,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Library job under run.lock, always labelled tier="library" (standalone: waits library_lock_wait_seconds=3600; catch-up from 1h: fast-path skip when not due, waits 0 and clean-skips when the lock is taken): builds credential-scrubbed daily (incl. N), memory, nexus-data, exports, and weekly sets outside SyncBack's window, runs per-domain Library thinning, renews N-10 backup-due rings for each clean built set strictly after durable receipts, and republishes health.json atomically.,
+#   comment=Library job under kernel flock run.lock, always labelled tier="library" (standalone: blocking flock bounded by systemd TimeoutStartSec=; catch-up from 1h: fast-path skip when not due, non-blocking flock and clean-skips when the lock is taken): builds credential-scrubbed daily (incl. N), memory, nexus-data, exports, and weekly sets outside SyncBack's window, runs per-domain Library thinning, renews N-10 backup-due rings for each clean built set strictly after durable receipts, and republishes health.json atomically.,
 # ]
 def run_library(
     cat: Catalog,
@@ -4518,8 +4568,8 @@ def run_library(
         return EXIT_FAILED, {"outcome": "failed", "error": str(error)}
     root = zones_["snapshots"].root
     started = ports.clock.utc_now().astimezone(timezone.utc)
-    wait_s = 0 if catch_up else cat.library_lock_wait_seconds
-    with run_lock(cat, wait_s, "library") as lock:
+    wait_lock = not catch_up
+    with run_lock(cat, wait_lock, "library") as lock:
         if lock["busy"]:
             entry = {"job": "library", "set": f"{started.strftime(STAMP)}-library", "started_at": iso(started)}
             return _busy_skip(cat, lock, entry, root, f"wsl-backup library {entry['set']}", ports.clock.utc_now(), "library-")
@@ -5080,7 +5130,7 @@ def _verify_plan_local(cat: Catalog, snaps: list[dict[str, Any]], snapshot: str 
 #   id=backup@run_verify,
 #   slice_labels=opc-backup,
 #   kind=ast,
-#   comment=Full or single-snapshot verification under run.lock (verify_lock_wait_seconds=3600): picks only clean receipts (an operator-named incomplete group reports its missing-required failure instead of a green pass), decodes Group G through the strict NEXUS v1 envelope reader, checks SHA-256 checksums, tar/JSON/SQLite integrity (including Group N and inline SQLite without cap), C/S delta manifests, offline git fsck, Library copies, and mirrored delete receipts, and renews the N-10 verify due ring strictly after durable receipts on full verify success.,
+#   comment=Full or single-snapshot verification under blocking kernel flock run.lock (bounded by systemd TimeoutStartSec=): picks only clean receipts (an operator-named incomplete group reports its missing-required failure instead of a green pass), decodes Group G through the strict NEXUS v1 envelope reader, checks SHA-256 checksums, tar/JSON/SQLite integrity (including Group N and inline SQLite without cap), C/S delta manifests, offline git fsck, Library copies, and mirrored delete receipts, and renews the N-10 verify due ring strictly after durable receipts on full verify success.,
 # ]
 def run_verify(
     cat: Catalog,
@@ -5099,7 +5149,7 @@ def run_verify(
         print(f"wsl-backup verify {vname} FAILED: {error}")
         return EXIT_FAILED, dict(entry, outcome="failed", error=str(error))
     root = zones_["snapshots"].root
-    with run_lock(cat, cat.verify_lock_wait_seconds, "verify") as lock:
+    with run_lock(cat, True, "verify") as lock:
         if lock["busy"]:
             return _busy_skip(cat, lock, entry, root, f"wsl-backup verify {vname}", ports.clock.utc_now(), prefix)
         try:
