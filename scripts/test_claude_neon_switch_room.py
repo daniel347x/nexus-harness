@@ -532,7 +532,7 @@ def test_gate_real_host_round_trip(tmp_path: Path, capsys: pytest.CaptureFixture
     from engine.neon_gate import schema as neon_gate_schema
 
     short_dir = Path(tempfile.mkdtemp(prefix="ns-", dir="/tmp"))
-    eng = Store.open(tmp_path / "engine.sqlite3")
+    eng = Store.open(tmp_path / "engine.sqlite3", create=True)
     ensure_state(eng)
     neon_gate_schema.ensure(eng)
     token = "tok-real-rt"

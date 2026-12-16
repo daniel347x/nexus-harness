@@ -1255,7 +1255,7 @@ def test_workflowy_finished_core_room_retains_open_alarm_when_program_state_unkn
     from engine.state import schema as state_schema
     from engine.store import Store
 
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     try:
         _seed_core_programs(store, [

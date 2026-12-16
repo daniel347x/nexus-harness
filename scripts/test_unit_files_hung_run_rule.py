@@ -237,7 +237,7 @@ def test_oc_phone_links_continuous_service_and_stop_report(tmp_path, monkeypatch
     for var in identity.SESSION_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
 
-    with Store.open(tmp_path / "phone-links-stop.sqlite3") as st:
+    with Store.open(tmp_path / "phone-links-stop.sqlite3", create=True) as st:
         ensure_state(st)
         row, created = Mail(st).send(
             kind="notice",

@@ -139,7 +139,7 @@ def _open_isolated_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tup
     engine_dir = tmp_path / "engine"
     engine_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("OC_ENGINE_DIR", str(engine_dir))
-    store = Store.open(engine_dir / "engine.sqlite3")
+    store = Store.open(engine_dir / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     mark_schema.ensure(store)
     with store.write("purge") as tx:

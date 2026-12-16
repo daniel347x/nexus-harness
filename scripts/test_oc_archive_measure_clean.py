@@ -77,7 +77,7 @@ def make_runtime_snapshot(tmp_path: Path, nodes: list[dict], *, epoch: int = 7) 
 
 
 def make_engine_store(path: Path, programs: list[tuple[str, str, str | None, str | None]]) -> Store:
-    store = Store.open(path)
+    store = Store.open(path, create=True)
     state_schema.ensure(store)
     with store.write('state') as tx:
         for pid, kind, lifecycle, stance in programs:

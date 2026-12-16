@@ -49,7 +49,7 @@ def make_dbs(tmp_path):
 
 
 def make_room_store(tmp_path, session_rows):
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     with store.write("state") as tx:
         for row in session_rows:

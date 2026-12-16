@@ -27,7 +27,7 @@ CATALOG = {
 
 
 def _make_store_and_room(tmp_path: Path) -> tuple[Store, Room]:
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     from engine.login import schema as login_schema
     from engine.purge import schema as purge_schema

@@ -81,7 +81,7 @@ def test_held_capture_history_lock_blocks_sweep_purge_restore_and_compact_month(
     from engine.store import Store
 
     settings = oc_history_settings.load()
-    store = Store.open(tmp_path / 'engine.sqlite3')
+    store = Store.open(tmp_path / 'engine.sqlite3', create=True)
     state_schema.ensure(store)
     mark_schema.ensure(store)
     ensure_purge(store)

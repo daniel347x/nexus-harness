@@ -196,7 +196,7 @@ class _IsolatedEnv:
         from engine.state import schema as state_schema
         from engine.store import Store
 
-        self.store = Store.open()
+        self.store = Store.open(create=True)
         state_schema.ensure(self.store)
         mark_schema.ensure(self.store)
         ensure_purge(self.store)

@@ -101,7 +101,7 @@ def run(*argv):
 def mirror(tmp_path, monkeypatch):
     monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
     monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_primary")
-    store = Store.open()
+    store = Store.open(create=True)
     try:
         _seed_store(store)
     finally:
@@ -128,7 +128,7 @@ def test_a_queue_edit_commits_sqlite_and_then_publishes_the_mirror(mirror, capsy
 def test_a_mirror_failure_keeps_the_committed_row_and_warns(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
     monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_primary")
-    store = Store.open()
+    store = Store.open(create=True)
     try:
         _seed_store(store)
     finally:

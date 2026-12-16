@@ -48,7 +48,7 @@ def cache(tmp_path, monkeypatch):
     from engine.store import FILE_NAME, Store
     engine = tmp_path / "engine"
     monkeypatch.setenv("OC_ENGINE_DIR", str(engine))
-    store = Store.open(engine / FILE_NAME)
+    store = Store.open(engine / FILE_NAME, create=True)
     ensure(store)
     Boom(store).mark_migrated()
     ProgRecords(store).mark_migrated()

@@ -187,7 +187,7 @@ def test_enabled_boom_overlay_merges_three_tiers_only_without_company_facing():
 
 def test_ladders_default_room_open_and_close_on_private_store():
     """Default room=None opens private conftest Room.open(), reads enabled overlay, and closes cleanly."""
-    with Store.open() as store:
+    with Store.open(create=True) as store:
         state_schema.ensure(store)
         Allocator(store)
         with store.write("state") as tx:

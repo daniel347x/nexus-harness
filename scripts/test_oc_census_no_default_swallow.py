@@ -336,7 +336,7 @@ def test_publish_items_sends_attested_mail_notice_and_fails_loudly(tmp_path, mon
     )
     from engine.state import schema as state_schema
 
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     try:
         line = {

@@ -384,7 +384,7 @@ def _build_temp_room_db(
     from engine.store import Store as EngineStore
 
     db_path = tmp_path / "engine.sqlite3"
-    store = EngineStore.open(db_path)
+    store = EngineStore.open(db_path, create=True)
     try:
         state_schema.ensure(store)
         relay_schema.ensure(store)

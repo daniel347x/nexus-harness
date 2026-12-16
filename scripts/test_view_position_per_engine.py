@@ -55,7 +55,7 @@ def _ensure_store() -> None:
     from engine.state import schema as state_schema
     from engine.store import Store
 
-    with Store.open(_engine_path()) as store:
+    with Store.open(_engine_path(), create=True) as store:
         state_schema.ensure(store)
         purge_schema.ensure(store)
         mark_schema.ensure(store)

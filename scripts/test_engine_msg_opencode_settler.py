@@ -11,7 +11,7 @@ from engine.store import Store
 
 
 def _setup_marked_opencode_claim(tmp_path: Path) -> tuple[Store, int, str]:
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     native_id = "msg_000000000100ExactMatch1234"
     with store.write("state") as tx:

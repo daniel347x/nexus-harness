@@ -452,7 +452,7 @@ def test_resume_refuses_sealed_and_not_recorded(monkeypatch):
 def test_no_swallowed_failure(tmp_path, monkeypatch):
     """Store errors, stale floors, duplicate births, and seating failures raise loudly with zero swallow."""
     db_path = tmp_path / "launch_noswallow.sqlite3"
-    disk_store = Store.open(db_path)
+    disk_store = Store.open(db_path, create=True)
     try:
         schema.ensure(disk_store)
         with disk_store.write("state") as tx:

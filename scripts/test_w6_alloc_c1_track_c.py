@@ -57,7 +57,7 @@ def engine_path(home):
 def admitted_store(home):
     from engine.alloc import Allocator
     from engine.store import Store
-    store = Store.open(engine_path(home))
+    store = Store.open(engine_path(home), create=True)
     Allocator(store)
     return store
 
@@ -73,7 +73,7 @@ def register(home, path, kind):
     from engine.alloc import Allocator
     from engine.store import Store
     payload = path.read_bytes()
-    with Store.open(engine_path(home)) as store:
+    with Store.open(engine_path(home), create=True) as store:
         Allocator(store).register_artifact(
             artifact_id=f"{kind}:{LOOK_ID}:{path.name}", look_id=LOOK_ID, artifact_kind=kind,
             path=str(path), sha256=hashlib.sha256(payload).hexdigest(), size_bytes=len(payload))

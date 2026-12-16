@@ -17,7 +17,7 @@ import oc_seat_posture as sp  # noqa: E402
 
 
 def _seed_store(tmp_path: Path) -> tuple[Store, Room, Allocator, dict[str, str]]:
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     alloc = Allocator(store)
     with store.write("state") as tx:
@@ -94,7 +94,7 @@ def test_read_ladders_and_policy_read_typed_room_and_refuse_on_failure(tmp_path:
         store.close()
 
     # Absent alloc tables refuse loudly (never return None).
-    empty = Store.open(tmp_path / "empty.sqlite3")
+    empty = Store.open(tmp_path / "empty.sqlite3", create=True)
     try:
         empty_room = Room.over(empty)
         with pytest.raises(sp.SeatChoiceError) as exc:

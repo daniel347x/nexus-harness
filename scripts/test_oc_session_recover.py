@@ -36,7 +36,7 @@ def _sha256(val: str) -> str:
 
 
 def _open_engine(tmp_path: Path) -> EngineStore:
-    store = EngineStore.open(tmp_path / "engine.sqlite3")
+    store = EngineStore.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     return store
 

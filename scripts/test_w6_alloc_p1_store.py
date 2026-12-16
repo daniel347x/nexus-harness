@@ -305,7 +305,7 @@ def database(path, *, old=False):
                          "VALUES (?,'seed','old fixture',?)", (P, NOW - 100))
             conn.execute("INSERT INTO alloc_look_state(scope,look_at,hard_accounts,version) "
                          "VALUES ('*',?,'[\"chatgpt:personal\"]',7)", (NOW - 100,))
-    with Store.open(path) as store:
+    with Store.open(path, create=True) as store:
         writer = api().Allocator(store)
         need(writer, "ensure_schema")()
         yield store, writer

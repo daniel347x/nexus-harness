@@ -20,7 +20,7 @@ def engine_store(root) -> str:
     from engine.store import Store
 
     path = Path(root) / "engine" / "engine.sqlite3"
-    with Store.open(path) as handle:
+    with Store.open(path, create=True) as handle:
         ensure(handle)
     return str(path)
 

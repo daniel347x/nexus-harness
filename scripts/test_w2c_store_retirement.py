@@ -57,7 +57,7 @@ def private_store(tmp_path, monkeypatch, name="store"):
     path = tmp_path / name / FILE_NAME
     monkeypatch.setenv("OC_ENGINE_DIR", str(path.parent))
     monkeypatch.setenv("OC_ENGINE_SENDS", "off")
-    with Store.open(path) as store:
+    with Store.open(path, create=True) as store:
         Mail.ensure(store)
         yield store
 

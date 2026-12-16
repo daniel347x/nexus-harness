@@ -36,7 +36,7 @@ def seed_session(store, sid, engine):
 
 
 def open_marks_store(path):
-    store = Store.open(path)
+    store = Store.open(path, create=True)
     state_schema.ensure(store)
     mark_schema.ensure(store)
     MarkStore(store).admit_fresh(ts=1.0)

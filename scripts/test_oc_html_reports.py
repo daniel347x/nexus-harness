@@ -53,7 +53,7 @@ class ReportPages:
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     monkeypatch.setattr(phone_links_server, "address", lambda ident: f"https://test.invalid/r/{ident}/")
-    with Store.open(tmp_path / "engine.sqlite3") as store:
+    with Store.open(tmp_path / "engine.sqlite3", create=True) as store:
         schema.ensure(store)
         CardsStore(store)
         ReportsStore(store)
@@ -304,7 +304,7 @@ def test_open_and_land_default_cards_sync_uses_explicit_store(world, tmp_path, m
     default_dir.mkdir()
     monkeypatch.setenv("OC_ENGINE_DIR", str(default_dir))
 
-    with Store.open(default_dir / "engine.sqlite3") as store_b:
+    with Store.open(default_dir / "engine.sqlite3", create=True) as store_b:
         schema.ensure(store_b)
         CardsStore(store_b)
         ReportsStore(store_b)

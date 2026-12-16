@@ -396,7 +396,7 @@ def test_each_line_one_owner_read_not_known_on_failure(
 
     # StaleBuildError exits 75 via real Store.reader(raise_on_stale=True) on tmp_path.
     db_path = tmp_path / "stale.sqlite3"
-    disk_store = _init_schemas(Store.open(db_path))
+    disk_store = _init_schemas(Store.open(db_path, create=True))
     disk_store.close()
     raw_conn = sqlite3.connect(db_path)
     try:
@@ -474,7 +474,7 @@ def test_no_workflowy_adoption(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
     # Prove real Store.reader(mode=ro) succeeds with zero writes against a tmp_path SQLite store.
     db_path = tmp_path / "engine.sqlite3"
-    writer = _init_schemas(Store.open(db_path))
+    writer = _init_schemas(Store.open(db_path, create=True))
     _seed_session(writer, "cc-primary", engine="claude", role="manager", seat="role:primary", seat_number=422, holds_seat=1, pid=202, pid_start=2020)
     writer.close()
 

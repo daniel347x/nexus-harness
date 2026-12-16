@@ -849,7 +849,7 @@ def test_real_room_multipage_pagination_for_names_and_purges_active(tmp_path):
     from engine.state import schema as state_schema
     from engine.store import Store
 
-    store = Store.open()
+    store = Store.open(create=True)
     try:
         state_schema.ensure(store)
         mark_schema.ensure(store)
@@ -905,7 +905,7 @@ def test_wo1_default_capture_and_sweep_open_writable_store_when_room_is_readonly
     from engine.state import schema as state_schema
     from engine.store import Store
 
-    store = Store.open()
+    store = Store.open(create=True)
     state_schema.ensure(store)
     mark_schema.ensure(store)
     ensure_purge(store)

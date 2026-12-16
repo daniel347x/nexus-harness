@@ -158,7 +158,7 @@ def test_generation_value_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
 
     host_root = tmp_path / "host-root"
     sock = tmp_path / "host.sock"
-    eng_store = Store.open(tmp_path / "engine.sqlite3")
+    eng_store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(eng_store)
     purge_schema.ensure(eng_store)
     supervision_schema.ensure(eng_store)

@@ -306,7 +306,7 @@ def test_declare_only_from_null_by_primary(tmp_path):
 
     # Refusal 7: store's own refusals (read-only store and StaleBuildError floor refusal).
     db_path = tmp_path / "kind_store.sqlite3"
-    disk_store = Store.open(db_path)
+    disk_store = Store.open(db_path, create=True)
     try:
         schema.ensure(disk_store)
         with disk_store.write("state") as tx:

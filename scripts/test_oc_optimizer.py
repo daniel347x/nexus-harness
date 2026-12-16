@@ -219,7 +219,7 @@ def test_legacy_choose_seat_removed_and_posture_chooser_used(tmp_path: Path):
 
     assert not hasattr(O, "choose_seat")
     assert not hasattr(O, "BAND_RANK")
-    with Store.open(tmp_path / "seat.sqlite3") as st:
+    with Store.open(tmp_path / "seat.sqlite3", create=True) as st:
         ensure_state(st)
         ensure_optimizer(st)
         ensure_alloc(st)
@@ -311,7 +311,7 @@ def test_tower_and_veto_starts_leave_optimizer_passes_untouched(tmp_path: Path, 
     monkeypatch.setattr(O, "write_socket", lambda parent, name, content, tags=("prog-recon",): seen.update(parent=parent, name=name, content=content) or "[ap:SOCK99]")
     monkeypatch.setattr(O, "start_seat", lambda agent, socket, program, *, row=O.ROW: (seen.update(agent=agent, row=row) or "ses_started1111111", "ok", 0))
 
-    with Store.open(tmp_path / "t.sqlite3") as st:
+    with Store.open(tmp_path / "t.sqlite3", create=True) as st:
         ensure_state(st)
         ensure_optimizer(st)
         ensure_alloc(st)

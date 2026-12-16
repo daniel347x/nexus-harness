@@ -28,7 +28,7 @@ def _isolate_manager_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def _open_state_store(tmp_path: Path, name: str = "engine.sqlite3") -> EngineStore:
-    store = EngineStore.open(tmp_path / name)
+    store = EngineStore.open(tmp_path / name, create=True)
     state_schema.ensure(store)
     purge_schema.ensure(store)
     supervision_schema.ensure(store)

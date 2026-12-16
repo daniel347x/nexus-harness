@@ -31,7 +31,7 @@ NOW = datetime(2026, 12, 15, 18, 0, 0, tzinfo=timezone.utc).timestamp()
 
 
 def _setup_env(tmp_path: Path, **cfg_overrides) -> tuple[Store, Path, Path, str]:
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     login_schema.ensure(store)
     from engine.purge import schema as purge_schema

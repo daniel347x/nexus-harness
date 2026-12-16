@@ -18,7 +18,7 @@ NOW = 1800000000.0
 
 @pytest.fixture
 def world(tmp_path):
-    with Store.open(tmp_path / "engine.sqlite3") as store:
+    with Store.open(tmp_path / "engine.sqlite3", create=True) as store:
         schema.ensure(store)
         CardsStore(store)
         reports_schema(store)

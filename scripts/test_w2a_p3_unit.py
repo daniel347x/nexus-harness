@@ -34,7 +34,7 @@ class Clock:
 @contextmanager
 def _mailbox(tmp_path, *, clock=None):
     clock = clock or Clock()
-    with Store.open(tmp_path / "mailbox" / FILE_NAME) as store:
+    with Store.open(tmp_path / "mailbox" / FILE_NAME, create=True) as store:
         Mail.ensure(store)
         mail = Mail(store, None, clock=clock)
         yield mail, store, clock

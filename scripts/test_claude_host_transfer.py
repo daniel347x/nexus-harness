@@ -37,7 +37,7 @@ from engine.supervision import schema as supervision_schema
 
 
 def _open_engine(tmp_path: Path, name: str = "engine.sqlite3") -> EngineStore:
-    store = EngineStore.open(tmp_path / name)
+    store = EngineStore.open(tmp_path / name, create=True)
     state_schema.ensure(store)
     purge_schema.ensure(store)
     supervision_schema.ensure(store)

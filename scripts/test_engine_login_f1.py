@@ -109,7 +109,7 @@ def _ok_preflight(cfg: Path, *, seven_day: float = 0.25, extra_enabled: bool = F
 
 
 def _make_store(tmp_path: Path) -> Store:
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     login_schema.ensure(store)
     from engine.purge import schema as purge_schema

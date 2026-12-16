@@ -57,7 +57,7 @@ W2 = {"pid": 2002, "pid_start": 60002, "boot_id": "boot-alpha"}
 
 
 def _make_v3_store(path: Path | None = None) -> tuple[Store, Boom]:
-    store = Store.memory() if path is None else Store.open(path)
+    store = Store.memory() if path is None else Store.open(path, create=True)
     assert Boom.ensure(store) == 3
     boom = Boom(store, clock=lambda: 10_000.0)
     boom.register_program(PROG_UUID, PROG_HANDLE, now=10_000.0)
@@ -770,7 +770,7 @@ def test_terminal_transitions_touch_boom_wake_after_commit(tmp_path: Path):
     db_path = tmp_path / "engine.sqlite3"
     wake_path = tmp_path / "boom.wake"
     cfg = _write_boom_config(tmp_path, 86400)
-    store = Store.open(db_path)
+    store = Store.open(db_path, create=True)
     try:
         assert Boom.ensure(store) == 3
         observed_states_at_wake: list[tuple[str, str]] = []

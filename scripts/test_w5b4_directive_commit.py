@@ -65,7 +65,7 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr(conductor_fence, "require_conductor_hold", lambda *a, **k: None)
     monkeypatch.setattr(oc_room, "_conductor_session", lambda room: None)
     path = tmp_path / "engine.sqlite3"
-    with Store.open(path) as store:
+    with Store.open(path, create=True) as store:
         writer = Allocator(store)
         Mail.ensure(store)
         with store.write("msg") as tx:

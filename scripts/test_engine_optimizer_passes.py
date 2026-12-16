@@ -40,7 +40,7 @@ def _seed_session(tx, sid, **cols):
 
 @pytest.fixture
 def store(tmp_path: Path):
-    with Store.open(tmp_path / "optimizer.sqlite3") as store:
+    with Store.open(tmp_path / "optimizer.sqlite3", create=True) as store:
         ensure_state(store)
         optimizer.ensure(store)
         with store.write("state") as tx:
@@ -332,7 +332,7 @@ def test_room_readers_use_supplied_transaction(store):
 
 
 def test_absent_optimizer_schema_answers_unknown_coverage(tmp_path):
-    with Store.open(tmp_path / "without-optimizer.sqlite3") as store:
+    with Store.open(tmp_path / "without-optimizer.sqlite3", create=True) as store:
         room = Room.over(store)
         for answer in (room.optimizer_passes(P), room.optimizer_program_summary(P)):
             assert not answer["ok"] and answer["error"]["code"] == "unknown_coverage"

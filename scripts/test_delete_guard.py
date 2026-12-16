@@ -74,7 +74,7 @@ def cfg(tmp_path, monkeypatch):
     monkeypatch.setenv('OC_ENGINE_DIR', str(engine_dir))
     version = {'v': 0}
 
-    store = Store.open(db_path)
+    store = Store.open(db_path, create=True)
     try:
         state_schema.ensure(store)
         operations_ensure(store)

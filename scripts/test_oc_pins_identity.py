@@ -34,7 +34,7 @@ AGY_SID = "agy-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 
 
 def _open_store(tmp_path: Path) -> Store:
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     mark_schema.ensure(store)
     return store

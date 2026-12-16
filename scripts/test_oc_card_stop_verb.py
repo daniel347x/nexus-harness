@@ -19,7 +19,7 @@ PROG = "[ap:CARD01]"
 
 
 def _open_store(tmp_path: Path) -> Store:
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     ensure_mark_schema(store)
     from engine.login import schema as login_schema
@@ -548,7 +548,7 @@ def test_card_run_explicit_db_writes_only_selected_store(tmp_path: Path, monkeyp
     db_b = default_dir / "engine.sqlite3"
 
     for db_file in (db_a, db_b):
-        st = Store.open(db_file)
+        st = Store.open(db_file, create=True)
         try:
             state_schema.ensure(st)
             ensure_mark_schema(st)

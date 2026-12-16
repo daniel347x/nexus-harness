@@ -105,7 +105,7 @@ def scenario(tmp_path, monkeypatch, *, migrated=True):
     }.items():
         monkeypatch.setenv(key, str(value))
     path = engine_dir / "engine.sqlite3"
-    with Store.open(path):
+    with Store.open(path, create=True):
         pass
     with sqlite3.connect(path) as db:
         db.executescript(SCENARIO_DDL)
@@ -160,7 +160,7 @@ def production(tmp_path, *, migrated=True):
     from engine.mark import MarkStore
     from engine.mark import schema
     from engine.store import Store
-    with Store.open(tmp_path / "engine.sqlite3") as store:
+    with Store.open(tmp_path / "engine.sqlite3", create=True) as store:
         schema.ensure(store)
         marks = MarkStore(store, clock=lambda: T0)
         if migrated:

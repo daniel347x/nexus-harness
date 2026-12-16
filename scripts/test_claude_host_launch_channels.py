@@ -35,7 +35,7 @@ def _bind_f1_x1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "_t
 
 
 def _open_engine(tmp_path: Path) -> EngineStore:
-    store = EngineStore.open(tmp_path / "engine.sqlite3")
+    store = EngineStore.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     return store
 

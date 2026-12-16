@@ -25,7 +25,7 @@ def run(coro):
 
 
 def _open_store(tmp_path: Path) -> Store:
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     reports_schema.ensure(store)
     dev_roots_schema.ensure(store)
@@ -637,7 +637,7 @@ def test_program_listing_groups_by_pk_room_session_and_open_sessions_no_sessions
 
 def test_load_programs_from_room_refuses_reports_unknown_coverage(tmp_path: Path) -> None:
     # Real Room over a store lacking prog.reports tables returns code='unknown_coverage'.
-    store = Store.open(tmp_path / "no-reports.sqlite3")
+    store = Store.open(tmp_path / "no-reports.sqlite3", create=True)
     try:
         state_schema.ensure(store)
         _seed_program(store, "[ap:OPEN01]", title="Open Demo", lifecycle="open")

@@ -15,7 +15,7 @@ import oc_dev_artifacts as D
 
 
 def _seed_cli_store(eng_dir: Path) -> None:
-    store = Store.open(eng_dir / "engine.sqlite3")
+    store = Store.open(eng_dir / "engine.sqlite3", create=True)
     try:
         state_schema.ensure(store)
         mark_schema.ensure(store)

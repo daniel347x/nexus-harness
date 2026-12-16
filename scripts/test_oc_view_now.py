@@ -73,7 +73,7 @@ def migrated_records():
     gate: this test's own store (conftest's private one) is schema-applied and marked migrated, as the keeper's is."""
     from engine.prog import ProgRecords, ensure
     from engine.store import Store
-    with Store.open() as store:
+    with Store.open(create=True) as store:
         ensure(store)
         ProgRecords(store).mark_migrated(at=NOW / 1000 - 1000)
 

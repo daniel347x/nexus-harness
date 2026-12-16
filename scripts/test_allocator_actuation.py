@@ -269,7 +269,7 @@ def test_send_steer_refuses_not_holder_stale_version_and_lines_fixed():
 
 def test_oc_allocator_cli_actuate_steer_file_stdin_errors_and_deleted_verbs(tmp_path, monkeypatch, capsys):
     # Private tmp_path store is isolated by scripts/conftest.py (_private_engine_store).
-    with Store.open() as store:
+    with Store.open(create=True) as store:
         _seed_store(store)
 
     monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_alloc")

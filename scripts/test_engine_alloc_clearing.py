@@ -135,7 +135,7 @@ def _populate_v3_store(store: Store) -> None:
 def test_clearing_step_empties_the_tables(tmp_path: Path):
     """Populating a v3 store and running ensure(store) executes step 4, emptying every kept table at v4."""
     path = tmp_path / "engine.sqlite3"
-    with Store.open(path) as store:
+    with Store.open(path, create=True) as store:
         _populate_v3_store(store)
         assert store.read("SELECT COUNT(*) AS n FROM alloc_program_policy")[0]["n"] == 1
         assert store.read("SELECT COUNT(*) AS n FROM alloc_queue")[0]["n"] == 1
@@ -256,7 +256,7 @@ def test_old_build_refused(tmp_path: Path):
     """Step 4 commits writer/reader floors (4, 4); an older code version (< floor) raises StaleBuildError."""
     assert SCHEMA_CODE_VERSIONS["alloc"] == (4, "kept")
     path = tmp_path / "engine.sqlite3"
-    with Store.open(path) as store:
+    with Store.open(path, create=True) as store:
         ensure(store)
         row = store.read(
             "SELECT version, min_writer_version, min_reader_version FROM engine_schema WHERE name='alloc'"
@@ -293,7 +293,7 @@ def test_old_build_refused(tmp_path: Path):
 
     # Writer opened before a floor bump refuses inside Store.write('alloc') with StaleBuildError.
     wpath = tmp_path / "queued-alloc.sqlite3"
-    writer = Store.open(wpath)
+    writer = Store.open(wpath, create=True)
     try:
         ensure(writer)
         bump = sqlite3.connect(wpath)

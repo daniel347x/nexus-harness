@@ -76,7 +76,7 @@ def _isolate_allocator_tests(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
     monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
     monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_primary")
-    store = Store.open()
+    store = Store.open(create=True)
     try:
         _seed_primary(store)
     finally:

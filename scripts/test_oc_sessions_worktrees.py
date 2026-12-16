@@ -111,7 +111,7 @@ def test_worktree_rows_reads_room_dev_roots(repos, tmp_path):
     from engine.store import Store
 
     root, wt = repos
-    store = Store.open(tmp_path / "wt-room.sqlite3")
+    store = Store.open(tmp_path / "wt-room.sqlite3", create=True)
     try:
         state_schema.ensure(store)
         dev_roots_schema.ensure(store)

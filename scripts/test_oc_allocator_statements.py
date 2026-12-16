@@ -74,7 +74,7 @@ def _seed_store(store: Store) -> None:
 def _isolated_engine(tmp_path, monkeypatch):
     monkeypatch.setenv("OC_ENGINE_DIR", str(tmp_path / "engine"))
     monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_primary")
-    store = Store.open()
+    store = Store.open(create=True)
     try:
         _seed_store(store)
     finally:

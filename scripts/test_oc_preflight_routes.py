@@ -76,7 +76,7 @@ def test_prior_session_gone_brief_failure_named(tmp_path, monkeypatch, capsys):
     assert "seats_tenures" not in src
     assert "Room.policy" not in src
 
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     with store.write("state") as tx:
         tx.execute(

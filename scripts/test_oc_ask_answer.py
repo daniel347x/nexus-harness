@@ -24,7 +24,7 @@ def _sha256(secret: str) -> str:
 
 
 def _open_store(tmp_path: Path) -> Store:
-    store = Store.open(tmp_path / "u4_4a_ask.sqlite3")
+    store = Store.open(tmp_path / "u4_4a_ask.sqlite3", create=True)
     state_schema.ensure(store)
     return store
 

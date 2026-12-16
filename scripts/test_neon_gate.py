@@ -134,7 +134,7 @@ def _seed_session(
 
 
 def _open_full_engine(tmp_path: Path, *, with_neon_gate: bool = True) -> Store:
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
@@ -741,7 +741,7 @@ def test_fail_closed_launch_fork_resume_load_and_open_success(tmp_path: Path) ->
 
 def test_atomic_serialization_concurrent_close_blocks_launch(tmp_path: Path) -> None:
     db_path = tmp_path / "engine.sqlite3"
-    eng1 = Store.open(db_path)
+    eng1 = Store.open(db_path, create=True)
     state_schema.ensure(eng1)
     purge_schema.ensure(eng1)
     supervision_schema.ensure(eng1)
@@ -824,7 +824,7 @@ def test_closed_gate_survives_real_host_sigkill(tmp_path: Path, capsys: pytest.C
         sock = short_dir / "h.sock"
         engine_db = tmp_path / "engine.sqlite3"
 
-        seed = Store.open(engine_db)
+        seed = Store.open(engine_db, create=True)
         try:
             state_schema.ensure(seed)
             purge_schema.ensure(seed)

@@ -458,7 +458,7 @@ def test_only_state_writes_the_three_tables():
 def test_old_build_refused_by_floors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     # Fresh Store.open runs only ENGINE_SCHEMA and never creates state tables.
     path_a = (tmp_path / "case_a" / "engine.sqlite3").resolve()
-    with Store.open(path_a) as fresh:
+    with Store.open(path_a, create=True) as fresh:
         for table in ("programs", "sessions", "messages", "cutover"):
             assert table not in fresh.tables()
         assert [r["name"] for r in fresh.read("SELECT name FROM engine_schema")] == ["engine"]

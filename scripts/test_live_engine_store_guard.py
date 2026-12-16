@@ -65,7 +65,7 @@ def test_private_engine_directory_is_in_force():
     expected = Path(os.environ["OC_ENGINE_DIR"]) / stores.FILE_NAME
     assert stores.default_path() == expected
     assert expected.resolve() != stores._canonical_live_path()
-    with stores.Store.open() as private:
+    with stores.Store.open(create=True) as private:
         assert private.path.resolve() == expected.resolve()
     room = Room.open()
     try:

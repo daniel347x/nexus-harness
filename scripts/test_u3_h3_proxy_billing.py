@@ -444,7 +444,7 @@ def test_c2_live_proxy_retries_models_wire_identity_and_header_strip(
 ) -> None:
     """In-process proxy writes one row per attempt, truthful retried stream_outcome, models, NULL session, and wire identity."""
     db_path = tmp_path / "engine.sqlite3"
-    store = Store.open(db_path)
+    store = Store.open(db_path, create=True)
     ensure_proxy_schema(store)
     upstream = _ScriptedUpstream([
         # Attempt 1: 429 with short clean-EOF JSON error body -> retried, stream_outcome='normal_end'
@@ -554,7 +554,7 @@ def test_c2_connect_failure_records_failed_and_write_failure_never_blocks_relay(
     """Pre-status connect error CAS-fails the attempt; R11 SQLite write error logs stderr+status counter and relays 200 OK."""
     # Part 1: Pre-status connect failure -> state='failed', error_type populated.
     db_ok = tmp_path / "ok.sqlite3"
-    store_ok = Store.open(db_ok)
+    store_ok = Store.open(db_ok, create=True)
     ensure_proxy_schema(store_ok)
     # Grab an unused loopback port so connection fails immediately.
     import socket
@@ -580,7 +580,7 @@ def test_c2_connect_failure_records_failed_and_write_failure_never_blocks_relay(
 
     # Part 2: Hot-path R11 write failure (store missing proxy_exchanges table) -> relays 200 OK, stderr + status counter, no buffer.
     db_bad = tmp_path / "no_proxy_table.sqlite3"
-    store_bad = Store.open(db_bad)  # deliberately NOT calling ensure_proxy_schema
+    store_bad = Store.open(db_bad, create=True)  # deliberately NOT calling ensure_proxy_schema
     upstream = _ScriptedUpstream([{"status": 200, "headers": {"Content-Type": "application/json"}, "body": b'{"model":"ok"}'}])
     _patch_route(monkeypatch, "openai", upstream.origin)
     base2, srv2, obs2 = _start_proxy_server(monkeypatch, tmp_path / "p2", store=store_bad)
@@ -608,7 +608,7 @@ def test_c2_single_form_unique_epoch_across_supervisor_restarts(tmp_path: Path) 
     """Two separate _ProxyControl starts mint distinct single-form e-<uuid4 hex> epochs with no ':' and recorded created_at."""
     state_dir = tmp_path / "state"
     engine_db = tmp_path / "engine.sqlite3"
-    store = Store.open(engine_db)
+    store = Store.open(engine_db, create=True)
     ensure_proxy_schema(store)
     store.close()
 

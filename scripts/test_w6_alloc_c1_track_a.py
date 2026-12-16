@@ -110,7 +110,7 @@ def meta_tables(store, *, programs=(), tenure_rows=()):
 @contextmanager
 def database(path, *, meta=False, programs=(), tenure_rows=()):
     from engine.store import Store
-    with Store.open(path) as store:
+    with Store.open(path, create=True) as store:
         writer = api().Allocator(store)
         writer.ensure_schema()
         if meta:

@@ -26,7 +26,7 @@ class DeskWorld:
 
     def __init__(self, tmp_path, name="engine.sqlite3"):
         self._placeholders = 1
-        self.store = Store.open(tmp_path / name)
+        self.store = Store.open(tmp_path / name, create=True)
         desk_schema.ensure(self.store)
         self.room = Room.over(self.store)
 

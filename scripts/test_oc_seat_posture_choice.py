@@ -22,7 +22,7 @@ import oc_seat_posture as posture  # noqa: E402
 
 def _make_store(tmp_path: Path) -> tuple[Store, Room, Allocator, dict[str, str]]:
     """Create a real tmp_path SQLite store with state + alloc schemas and an attested primary session."""
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     alloc = Allocator(store)
     with store.write("state") as tx:

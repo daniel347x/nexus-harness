@@ -75,7 +75,7 @@ import workflowy_endpoint  # noqa: E402
 
 
 def _make_union_store(path: Path | None = None) -> EngineStore:
-    store = EngineStore.memory() if path is None else EngineStore.open(path)
+    store = EngineStore.memory() if path is None else EngineStore.open(path, create=True)
     state_schema.ensure(store)
     alloc_schema.ensure(store)
     supervision_schema.ensure(store)

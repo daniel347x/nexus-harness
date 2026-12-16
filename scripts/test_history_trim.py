@@ -12,7 +12,7 @@ def _f2_store_with_session(tmp_path):
     from engine.state import schema as state_schema
     from engine.store import Store
 
-    store = Store.open()
+    store = Store.open(create=True)
     state_schema.ensure(store)
     mark_schema.ensure(store)
     ensure_purge(store)

@@ -36,7 +36,7 @@ def _sha256(secret: str) -> str:
 
 
 def _open_store(tmp_path: Path) -> Store:
-    store = Store.open(tmp_path / "u4_4a_steer.sqlite3")
+    store = Store.open(tmp_path / "u4_4a_steer.sqlite3", create=True)
     exts = identity.load_extension_fillers()
     required_schemas = {"state"}
     for iface in VALID_EXTENSION_INTERFACES:
@@ -1953,7 +1953,7 @@ def test_manager_admission_is_read_only_dry_run_never_starts_continuation_and_re
 ) -> None:
     """11-s11:174: manager_admission works over Store.reader() with zero writes and dry-run never starts continuation."""
     db_path = tmp_path / "u4_adm_ro.sqlite3"
-    store = Store.open(db_path)
+    store = Store.open(db_path, create=True)
     state_schema.ensure(store)
     try:
         pri_env = _seed_session(

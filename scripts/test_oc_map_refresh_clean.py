@@ -366,7 +366,7 @@ def test_completion_notice_uses_exact_root_job_key(tmp_path: Path) -> None:
     mark_dir = tmp_path / "marks"
     mark_path = _write_initial_mark(mark_dir, ROOT_UUID, c1)
 
-    store = Store.open(tmp_path / "map_refresh_notice.sqlite3")
+    store = Store.open(tmp_path / "map_refresh_notice.sqlite3", create=True)
     state_schema.ensure(store)
     try:
         caller_env = _seed_session(store, "cc-conductor-99")

@@ -298,7 +298,7 @@ def test_prune_never_deletes_effective_directive():
 def test_failure_sent_as_the_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """oc_allocator.keep refuses unattested/wrong units and commits an own_failure notice as job:oc-allocator-loop on failure."""
     path = tmp_path / "engine.sqlite3"
-    with Store.open(path) as store:
+    with Store.open(path, create=True) as store:
         ensure_state(store)
         Allocator(store)
 

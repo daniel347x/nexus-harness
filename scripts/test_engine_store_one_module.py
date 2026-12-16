@@ -197,7 +197,7 @@ def test_open_reads_no_restore_marker(tmp_path):
     marker_body = '{"schema_version": 1, "group": "N", "snapshot": "s1", "restored_at": "2026-12-14", "engine_db": "x"}\n'
     marker.write_text(marker_body, encoding="utf-8")
 
-    with Store.open(valid_dir / "engine.sqlite3") as store:
+    with Store.open(valid_dir / "engine.sqlite3", create=True) as store:
         assert marker.read_text(encoding="utf-8") == marker_body
         tables = store.tables()
         for dropped in ("engine_once", "engine_heartbeat", "engine_events", "engine_restore_receipts"):
@@ -211,7 +211,7 @@ def test_open_reads_no_restore_marker(tmp_path):
     corrupt_dir.mkdir()
     corrupt_marker = corrupt_dir / "restore-marker.json"
     corrupt_marker.write_text("{corrupt", encoding="utf-8")
-    with Store.open(corrupt_dir / "engine.sqlite3"):
+    with Store.open(corrupt_dir / "engine.sqlite3", create=True):
         assert corrupt_marker.exists()
         assert corrupt_marker.read_text(encoding="utf-8") == "{corrupt"
         assert [p.name for p in corrupt_dir.glob("restore-marker*")] == ["restore-marker.json"]
@@ -262,7 +262,7 @@ def test_open_reads_no_restore_marker(tmp_path):
 
 def test_engine_floor_fences_an_old_build(tmp_path):
     path = tmp_path / "floor.sqlite3"
-    with Store.open(path) as store:
+    with Store.open(path, create=True) as store:
         store.schema("mark", MARK_SCHEMA)
 
     # Simulate a newer build raising engine's floors to 12.
@@ -290,7 +290,7 @@ def test_engine_floor_fences_an_old_build(tmp_path):
     # and commits; Writer B then enforces the floor inside its outermost BEGIN IMMEDIATE, refuses with
     # StaleBuildError, rolls back, and writes ZERO bytes.
     qpath = tmp_path / "queued.sqlite3"
-    store_a = Store.open(qpath)
+    store_a = Store.open(qpath, create=True)
     store_a.schema("mark", MARK_SCHEMA)
     store_b = Store.open(qpath)
     try:
@@ -341,7 +341,7 @@ def test_unknown_schema_name_refused(tmp_path):
     folder = (tmp_path / "unknown_dir").resolve()
     folder.mkdir()
     path = folder / "engine.sqlite3"
-    with Store.open(path) as store:
+    with Store.open(path, create=True) as store:
         store.schema("mark", MARK_SCHEMA)
         # Store.schema refuses unlisted and retired names immediately.
         with pytest.raises(StoreError, match="unlisted.part"):
@@ -417,7 +417,7 @@ def test_retired_names_admitted_until_cutover(tmp_path):
     assert SCHEMA_CODE_VERSIONS["prog.boom"] == (3, "kept")
 
     path = tmp_path / "retired.sqlite3"
-    with Store.open(path) as store:
+    with Store.open(path, create=True) as store:
         store.schema("mark", MARK_SCHEMA)
 
     raw = sqlite3.connect(path)
@@ -437,7 +437,7 @@ def test_retired_names_admitted_until_cutover(tmp_path):
     # Unlisted schema names (such as unknown fixtures) are still refused loudly.
     for unlisted in ("unlisted.future", "desk.unlisted_fixture"):
         ex_path = tmp_path / f"{unlisted}.sqlite3"
-        with Store.open(ex_path):
+        with Store.open(ex_path, create=True):
             pass
         raw = sqlite3.connect(ex_path)
         raw.execute("INSERT INTO engine_schema VALUES (?, 1, 1.0, 0, 0)", (unlisted,))

@@ -23,7 +23,7 @@ REF = "[ap:WORD01]"
 
 
 def _open_store(tmp_path: Path) -> Store:
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     return store
 
@@ -462,7 +462,7 @@ def test_pause_explicit_db_syncs_only_selected_store(tmp_path: Path, monkeypatch
         (db_a, "[ap:PAGEA1]", "Explicit store A card"),
         (db_b, "[ap:PAGEB1]", "Default store B card"),
     ):
-        st = Store.open(db_file)
+        st = Store.open(db_file, create=True)
         try:
             state_schema.ensure(st)
             cards_schema.ensure(st)

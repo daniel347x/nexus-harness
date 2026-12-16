@@ -44,7 +44,7 @@ _WITNESS = {"pid": 4242, "pid_start": 99001, "boot_id": "boot-sup-1"}
 
 
 def _open_store(tmp_path: Path, *, with_supervision: bool = True) -> Store:
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     alloc_schema.ensure(store)
     purge_schema.ensure(store)
@@ -270,7 +270,7 @@ def test_cutover_apply_7a_registers_and_applies_supervision(tmp_path: Path) -> N
     names = [name for name, _fn in cutover.KEPT_SCHEMA_ENSURERS]
     assert "supervision" in names
     db_path = tmp_path / "engine.sqlite3"
-    store = Store.open(db_path)
+    store = Store.open(db_path, create=True)
     store.close()
     res = cutover.apply_7a(db_path)
     assert "supervision" in res["kept_schemas"]

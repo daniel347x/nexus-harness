@@ -25,7 +25,7 @@ def answer_lab(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setattr(C, "ROOT", tmp_path / "answers")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "transcription-pane"))
-    store = Store.open(tmp_path / "engine" / FILE_NAME)
+    store = Store.open(tmp_path / "engine" / FILE_NAME, create=True)
     ensure(store)
     boom = B.Boom(store)
     boom.mark_migrated(at=100)
@@ -60,7 +60,7 @@ def patch_row(lab, table, key, value, **updates):
 
 
 def test_w5b2_step_two_upgrades_existing_v1_and_queries_use_both_indexes(tmp_path):
-    with Store.open(tmp_path / FILE_NAME) as store:
+    with Store.open(tmp_path / FILE_NAME, create=True) as store:
         assert store.schema(B.SCHEMA_NAME, [B.BOOM_DDL]) == 1
         assert B.Boom.ensure(store) == 2
         assert B.Boom.ensure(store) == 2

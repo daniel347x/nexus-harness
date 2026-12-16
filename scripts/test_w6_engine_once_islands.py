@@ -117,7 +117,7 @@ def prog_for(store, *, migrated=True, verified=False):
 
 @pytest.fixture
 def db(tmp_path):
-    with Store.open(tmp_path / "engine.sqlite3") as store:
+    with Store.open(tmp_path / "engine.sqlite3", create=True) as store:
         yield store
 
 
@@ -141,7 +141,7 @@ def test_engine_once_typed_columns_and_backfill(tmp_path, monkeypatch):
     assert len(complete) >= 7, "P1 must append ENGINE_SCHEMA Step 7"
     with monkeypatch.context() as patch:
         patch.setattr(module, "ENGINE_SCHEMA", complete[:6])
-        store = Store.open(tmp_path / "legacy.sqlite3")
+        store = Store.open(tmp_path / "legacy.sqlite3", create=True)
     try:
         with store.write("engine") as tx:
             for key, intent, *_ in BACKFILL:

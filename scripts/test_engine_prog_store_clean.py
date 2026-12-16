@@ -105,7 +105,7 @@ def test_step3_drops_cut_kinds_and_prog_meta(tmp_path):
     program = "[ap:PROG5D]"
     extended_bodies = _valid_extended_bodies()
 
-    store = Store.open(db_path)
+    store = Store.open(db_path, create=True)
     try:
         # 1. Apply Step 1 and seed v1 cut-kind rows + prog_meta so v1 -> v2 -> v3 is proved end-to-end.
         assert store.schema(schema.SCHEMA_NAME, schema.PROG_SCHEMA[:1]) == 1
@@ -400,7 +400,7 @@ def test_no_mail_or_has_table_in_prog_store(tmp_path):
     now = [1700010000.0]
     bodies = _valid_extended_bodies()
 
-    with Store.open(crud_db) as store:
+    with Store.open(crud_db, create=True) as store:
         assert store.schema(schema.SCHEMA_NAME, schema.PROG_SCHEMA) == 3
         assert store.read("SELECT name FROM sqlite_master WHERE type='table' AND name='prog_meta'") == []
 
@@ -524,7 +524,7 @@ def test_no_mail_or_has_table_in_prog_store(tmp_path):
         assert len(all_ro) == 8 and has_more_ro is False
 
     empty_db = tmp_path / "unapplied.sqlite3"
-    with Store.open(empty_db):
+    with Store.open(empty_db, create=True):
         pass
     with Store.reader(empty_db, raise_on_stale=True) as reader:
         with pytest.raises(ProgNotMigrated):
@@ -532,7 +532,7 @@ def test_no_mail_or_has_table_in_prog_store(tmp_path):
 
     # 5. Fresh-store engine.prog.ensure(store): applies ONLY the 4 kept sub-schemas (zero baton tables) + Q1 branch.
     fresh_db = tmp_path / "fresh_ensure.sqlite3"
-    with Store.open(fresh_db) as fresh:
+    with Store.open(fresh_db, create=True) as fresh:
         versions = prog_pkg.ensure(fresh)
         assert versions == {
             "prog.records": 3,
@@ -572,7 +572,7 @@ def test_no_mail_or_has_table_in_prog_store(tmp_path):
 
 def test_cards_step2_drops_kind_running_and_digest(tmp_path):
     from engine.prog import cards
-    with Store.open(tmp_path / "cards.sqlite3") as store:
+    with Store.open(tmp_path / "cards.sqlite3", create=True) as store:
         # Reconstruct the shipped v1 table shape for a genuine upgrade, not a production fallback.
         v1 = list(cards.CARDS_SCHEMA[0])
         v1[0] = v1[0].replace("purpose_text TEXT", "kind TEXT NOT NULL, purpose_text TEXT")

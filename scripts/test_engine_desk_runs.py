@@ -94,7 +94,7 @@ def _make_cfg(tmp_path: Path, store_path: Path, *, desk_page: str | None = "[ap:
 
 def _open_world(tmp_path: Path) -> tuple[Store, Room, Desk, dict[str, Any]]:
     store_path = tmp_path / "engine.sqlite3"
-    store = Store.open(store_path)
+    store = Store.open(store_path, create=True)
     exts = identity.load_extension_fillers()
     required_schemas = {"state", "desk"}
     for iface in VALID_EXTENSION_INTERFACES:
@@ -1781,7 +1781,7 @@ def test_explain_write_report_named_id_starts_and_backlog_runs_owed(tmp_path, mo
 def test_v3_to_v4_migration_refuses_open_run_and_migrates_terminal_history(tmp_path):
     # Part A: Open pre-C7 run refuses migration with DeskMigrationBlocked naming every open run_id.
     p_open = tmp_path / "v3_open.sqlite3"
-    s_open = Store.open(p_open)
+    s_open = Store.open(p_open, create=True)
     try:
         s_open.schema("desk", DESK_SCHEMA[:3], min_writer_version=1, min_reader_version=1)
         with s_open.write("desk") as tx:
@@ -1803,7 +1803,7 @@ def test_v3_to_v4_migration_refuses_open_run_and_migrates_terminal_history(tmp_p
     # Part B: Terminal v3 rows migrate cleanly into v4 with legacy_imported=1, pre_c7_report JSON,
     # dropped legacy tables/counters/'schema' mode, and floors 4/4.
     p_mig = tmp_path / "v3_term.sqlite3"
-    s_mig = Store.open(p_mig)
+    s_mig = Store.open(p_mig, create=True)
     try:
         s_mig.schema("desk", DESK_SCHEMA[:3], min_writer_version=1, min_reader_version=1)
         with s_mig.write("desk") as tx:
@@ -2008,7 +2008,7 @@ def test_x18_all_four_custodian_cases_and_unknown_coverage_fail_closed(tmp_path,
         store.close()
 
     # Fail-closed unknown_coverage when desk_relays table does not exist (core state-only store).
-    s_core = Store.open(tmp_path / "core_only.sqlite3")
+    s_core = Store.open(tmp_path / "core_only.sqlite3", create=True)
     try:
         state_schema.ensure(s_core)
         with s_core.write("state") as tx:

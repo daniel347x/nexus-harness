@@ -21,7 +21,7 @@ SCRIPTS = REPO / "scripts"
 
 
 def _make_host(tmp_path: Path) -> host_mod.Host:
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     from engine.state import schema as state_schema
 
     state_schema.ensure(store)

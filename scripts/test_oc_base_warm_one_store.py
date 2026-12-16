@@ -119,7 +119,7 @@ def test_warm_schema_creates_warm_bases_and_enforces_module_ownership(tmp_path: 
                 assert baton not in lower
 
     db_path = tmp_path / "warm-schema.sqlite3"
-    store = Store.open(db_path)
+    store = Store.open(db_path, create=True)
     try:
         ensure_state(store)
         assert ensure_warm(store) == 1
@@ -198,7 +198,7 @@ def test_no_private_registry_or_flock(tmp_path: Path, monkeypatch: pytest.Monkey
 
     db_dir = tmp_path / "store"
     db_dir.mkdir()
-    store = Store.open(db_dir / "engine.sqlite3")
+    store = Store.open(db_dir / "engine.sqlite3", create=True)
     _attest_unit(monkeypatch, tmp_path)
     try:
         ensure_state(store)

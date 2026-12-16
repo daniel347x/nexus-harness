@@ -123,7 +123,7 @@ def _setup_scratch(tmp_path: Path, monkeypatch) -> dict:
     from engine.state import schema as state_schema
     from engine.store import Store, default_path as engine_default_path
 
-    with Store.open(engine_default_path()) as _init_store:
+    with Store.open(engine_default_path(), create=True) as _init_store:
         state_schema.ensure(_init_store)
 
     repo_e = Repo(e_path)
@@ -292,7 +292,7 @@ def test_s10_5_dirty_clone_stops_ff_export_status_names_it_and_nexus_view_raises
     e_path, l_path = env["e_path"], env["l_path"]
     from engine.state import schema as state_schema
 
-    mail_store = Store.open(tmp_path / "engine.sqlite3")
+    mail_store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(mail_store)
     try:
         R.relocate(to_path=l_path, apply=True, systemd=env["systemd"], store=mail_store)
@@ -512,7 +512,7 @@ def test_s10_5_refuses_intent_dirty_artifacts_unlanded_reports_and_allow_dirty_v
     _setup_attested_export_actor(tmp_path, monkeypatch)
     from engine.state import schema as state_schema
 
-    mail_store = Store.open(tmp_path / "engine.sqlite3")
+    mail_store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(mail_store)
     try:
         art_file.parent.mkdir(parents=True)
@@ -1108,7 +1108,7 @@ def _setup_drvfs_scratch(tmp_path: Path, monkeypatch) -> tuple[Path, dict]:
     from engine.state import schema as state_schema
     from engine.store import Store, default_path as engine_default_path
 
-    with Store.open(engine_default_path()) as _init_store:
+    with Store.open(engine_default_path(), create=True) as _init_store:
         state_schema.ensure(_init_store)
 
     repo_e = Repo(e_path)
@@ -1432,7 +1432,7 @@ def test_s10_5_relocate_and_view_pause_preserve_settings_docks(tmp_path, monkeyp
     env = _setup_scratch(tmp_path, monkeypatch)
     docks = [{"core": "DKKEEP", "root_id": "11111111-2222-4333-8444-555555555555"}]
     E.save_settings(E.Settings(repository=env["e_path"], configured=True, docks=docks), env["settings_file"])
-    mail_store = Store.open(tmp_path / "engine.sqlite3")
+    mail_store = Store.open(tmp_path / "engine.sqlite3", create=True)
     from engine.state import schema as state_schema
     state_schema.ensure(mail_store)
     try:

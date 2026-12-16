@@ -52,7 +52,7 @@ def status_world(monkeypatch, *, age=5, mode="published"):
     steps = {"fixture step": ["all old heartbeat values survive"]}
     if identity is not None:
         steps["source"] = identity
-    with Store.open() as store:
+    with Store.open(create=True) as store:
         with store.write("engine") as tx:
             tx.execute(
                 "INSERT INTO engine_heartbeat(id,pass,started_at,ended_at,pid,steps,errors) "

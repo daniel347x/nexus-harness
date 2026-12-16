@@ -51,7 +51,7 @@ def _commit(cwd: Path, rel: str, text: str, msg: str = "commit") -> None:
 
 
 def _open_store(tmp_path: Path) -> Store:
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     mark_schema.ensure(store)
     dev_roots_schema.ensure(store)
@@ -537,7 +537,7 @@ def test_worktree_cli_via_isolated_oc_engine_dir(
     monkeypatch.setenv("OC_ENGINE_DIR", str(eng_dir))
     monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_cli")
 
-    store = Store.open(eng_dir / "engine.sqlite3")
+    store = Store.open(eng_dir / "engine.sqlite3", create=True)
     try:
         state_schema.ensure(store)
         dev_roots_schema.ensure(store)

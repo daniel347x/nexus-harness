@@ -111,7 +111,7 @@ _ROWS_DDL: tuple[str, ...] = (
 
 def _create_post_7a_db(db_path: Path, *, with_bookkeeping: bool = True, with_rows: bool = True) -> None:
     """Create a private tmp_path store at C7 stage 7a (engine floors 10/10, state v1, optional retired baton tables)."""
-    with Store.open(db_path) as store:
+    with Store.open(db_path, create=True) as store:
         state_schema.ensure(store)
 
     conn = sqlite3.connect(db_path)
@@ -340,7 +340,7 @@ def test_refuses_before_7a_or_when_no_rows_remain(tmp_path, capsys):
 
     # Case B: engine floors raised to 10/10, but `state` schema is still absent -> still cutover_7a_not_done.
     no_state_db = tmp_path / "no_state.sqlite3"
-    with Store.open(no_state_db):
+    with Store.open(no_state_db, create=True):
         pass
     rc_nostate = oc_baton_publish.main(["--apply", "--db", str(no_state_db), "--activation-record", str(act_rec)])
     assert rc_nostate == 2

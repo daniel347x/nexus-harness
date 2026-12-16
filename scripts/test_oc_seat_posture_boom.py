@@ -214,7 +214,7 @@ def test_committed_crunch_picks_neon_when_sol_is_walled_for_question_and_standin
             "last_resort": ["neon-xhigh"],
         },
     }
-    store = Store.open()
+    store = Store.open(create=True)
     try:
         writer = Allocator(store)
         for name, tiers in committed.items():

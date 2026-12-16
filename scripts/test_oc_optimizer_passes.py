@@ -83,7 +83,7 @@ def _seed_ladders(tx: Any) -> None:
 
 @pytest.fixture
 def store(tmp_path: Path):
-    with Store.open(tmp_path / "optimizer-cli.sqlite3") as st:
+    with Store.open(tmp_path / "optimizer-cli.sqlite3", create=True) as st:
         ensure_state(st)
         ensure_optimizer(st)
         ensure_alloc(st)

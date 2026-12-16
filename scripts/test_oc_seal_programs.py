@@ -22,7 +22,7 @@ BOARD = "[ap:BRD001]"
 
 
 def _open_store(tmp_path: Path) -> Store:
-    store = Store.open(tmp_path / "engine.sqlite3")
+    store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     from engine.login import schema as login_schema
     from engine.purge import schema as purge_schema

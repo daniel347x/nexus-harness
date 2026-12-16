@@ -45,7 +45,7 @@ def _env_claude(sid: str, *, generation: int = 1, binding: str = "bind-secret") 
 
 
 def _open_store(tmp_path: Path) -> Store:
-    store = Store.open(tmp_path / "ring.sqlite3")
+    store = Store.open(tmp_path / "ring.sqlite3", create=True)
     state_schema.ensure(store)
     purge_schema.ensure(store)
     supervision_schema.ensure(store)

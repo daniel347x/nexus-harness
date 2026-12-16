@@ -501,7 +501,7 @@ def test_pin_rejects_no_chinese_and_defaults(tmp_path, monkeypatch, capsys):
 
     # Exercise oc_allocator_statements.pin against an isolated file store
     db_path = tmp_path / "engine.sqlite3"
-    file_store = Store.open(db_path)
+    file_store = Store.open(db_path, create=True)
     try:
         state_schema.ensure(file_store)
         Allocator(file_store)

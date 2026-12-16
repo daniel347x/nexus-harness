@@ -186,7 +186,7 @@ def test_fork_reports_record_cas_and_reads_on_2m_store(tmp_path: Path, use_file:
     assert bound.arguments["source"] == "cmd_report"
     assert forks._ap("[ap:RCPT01]", "receipt_ap") == "[ap:RCPT01]"
 
-    store = Store.open(tmp_path / "engine.sqlite3") if use_file else Store.memory()
+    store = Store.open(tmp_path / "engine.sqlite3", create=True) if use_file else Store.memory()
     try:
         fr = ForkReports(store, clock=lambda: T0)
 

@@ -28,7 +28,7 @@ from engine.store import Store  # noqa: E402
 
 
 def _open_store(tmp_path: Path) -> Store:
-    store = Store.open(tmp_path / "runon_alert.sqlite3")
+    store = Store.open(tmp_path / "runon_alert.sqlite3", create=True)
     state_schema.ensure(store)
     return store
 

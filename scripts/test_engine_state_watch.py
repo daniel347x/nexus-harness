@@ -33,7 +33,7 @@ def test_state_wake_attrib_wakes_watcher(tmp_path: Path) -> None:
 
     store_dir = tmp_path / "store_attrib"
     db_path = store_dir / "engine.sqlite3"
-    with Store.open(db_path) as store:
+    with Store.open(db_path, create=True) as store:
         state_schema.ensure(store)
         room = Room(store)
         with room.open_state_watch() as watch:
@@ -74,7 +74,7 @@ def test_sigkill_after_wal_commit_wakes_on_in_close_write(tmp_path: Path) -> Non
     db_path = store_dir / "engine.sqlite3"
     scripts_dir = str(Path(__file__).resolve().parent)
 
-    with Store.open(db_path) as store:
+    with Store.open(db_path, create=True) as store:
         state_schema.ensure(store)
         room = Room(store)
 
@@ -125,7 +125,7 @@ def test_state_wake_oserror_keeps_committed_row_and_raises_state_wake_signal_err
             raise OSError(errno.EACCES, "simulated wake failure")
         return real_open(path, *args, **kwargs)
 
-    with Store.open(db_path) as store:
+    with Store.open(db_path, create=True) as store:
         state_schema.ensure(store)
         room = Room(store)
         # Simplified CH-F3-1 per pass 29: zero R36C-1 cursor tracking or forced close/reopen state.
@@ -151,7 +151,7 @@ def test_store_dir_delete_or_move_closes_fd_and_raises_room_watch_error(tmp_path
     # Case 1: directory moved (IN_MOVE_SELF)
     move_dir = tmp_path / "dir_move"
     moved_dir = tmp_path / "dir_moved"
-    with Store.open(move_dir / "engine.sqlite3") as store:
+    with Store.open(move_dir / "engine.sqlite3", create=True) as store:
         state_schema.ensure(store)
         watch = Room(store).open_state_watch()
         try:
@@ -166,7 +166,7 @@ def test_store_dir_delete_or_move_closes_fd_and_raises_room_watch_error(tmp_path
 
     # Case 2: directory deleted (IN_DELETE_SELF / IN_IGNORED)
     del_dir = tmp_path / "dir_del"
-    store_del = Store.open(del_dir / "engine.sqlite3")
+    store_del = Store.open(del_dir / "engine.sqlite3", create=True)
     state_schema.ensure(store_del)
     watch_del = Room(store_del).open_state_watch()
     store_del.close()

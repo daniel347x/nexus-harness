@@ -31,7 +31,7 @@ def authority(tmp_path, monkeypatch):
     monkeypatch.setenv("OC_TEST_ISOLATION", "1")
     monkeypatch.setenv("OC_ENGINE_SENDS", "off")
     path = folder / "engine.sqlite3"
-    with Store.open(path) as store:
+    with Store.open(path, create=True) as store:
         writer = Allocator(store)
         for program in (P, Q):
             writer.create_queue_entry(queue_key=program, program=program, words="Private program",
@@ -235,7 +235,7 @@ def test_cli_main_refuses_check_all_cleanly(authority, capsys, json_mode):
 @pytest.mark.parametrize("admitted", ["absent", "unimported", "empty"])
 def test_empty_admitted_is_distinct_from_missing_coverage(tmp_path, admitted, active_only):
     path = tmp_path / "coverage.sqlite3"
-    with Store.open(path) as store:
+    with Store.open(path, create=True) as store:
         if admitted != "absent":
             Allocator(store)
         if admitted == "unimported":
