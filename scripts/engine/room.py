@@ -196,10 +196,6 @@ _MARK_NOTES_COLS_12 = (
     "id, subject, subject_kind, subject_id, text, captured_sha256, "
     "created_at, updated_at, noted_at, state, version, capture_meta_json"
 )
-_MARK_NOTES_COLS_11 = (
-    "id, subject, subject_kind, subject_id, text, captured_sha256, "
-    "created_at, updated_at, noted_at, state, version"
-)
 _HEX_PREFIX_RE = re.compile(r"[0-9a-f]{8,32}")
 
 CLAUDE_SESSIONS_DIR: Path = Path.home() / ".claude" / "sessions"
@@ -4079,7 +4075,7 @@ class Room:
 
     @staticmethod
     def _note_item(row: sqlite3.Row) -> dict[str, Any]:
-        raw_meta = row["capture_meta_json"] if "capture_meta_json" in row.keys() else None
+        raw_meta = row["capture_meta_json"]
         return {
             "id": int(row["id"]),
             "subject": row["subject"],
@@ -4258,7 +4254,7 @@ class Room:
     #   id=engine-room@Room.notes,
     #   slice_labels=opc-room-api,opc-marks,
     #   kind=ast,
-    #   comment=Read mark_notes directly via explicit non-captured column list (zero PRAGMA table_info probes) with standard limit, id keyset, state, subject, literal prefix, kind, and optional parts; absent mark_notes refuses unknown_coverage.,
+    #   comment=Read mark_notes through the current explicit non-captured column list with standard filters and optional parts; absent tables or capture metadata columns report unknown_coverage with no legacy reader fallback.,
     # ]
     @_query
     def notes(
@@ -4273,7 +4269,7 @@ class Room:
         limit: int = 20,
         cursor: str | None = None,
     ) -> dict[str, Any]:
-        """Notes by state, subject, literal prefix, or kind without selecting captured bodies."""
+        """Read current-schema note metadata without captured bodies; schema gaps remain unknown coverage."""
         limit = _limit(limit)
         if state not in ("live", "deleted", "all"):
             raise ValueError("state must be live, deleted or all")
@@ -4301,12 +4297,7 @@ class Room:
             args.append(after)
         clause = f" WHERE {' AND '.join(where)}" if where else ""
         tail = clause + " ORDER BY id ASC LIMIT ?"
-        try:
-            rows = self.store.read(f"SELECT {_MARK_NOTES_COLS_12} FROM mark_notes{tail}", (*args, limit + 1))
-        except sqlite3.OperationalError as error:
-            if "no such column: capture_meta_json" not in str(error):
-                raise
-            rows = self.store.read(f"SELECT {_MARK_NOTES_COLS_11} FROM mark_notes{tail}", (*args, limit + 1))
+        rows = self.store.read(f"SELECT {_MARK_NOTES_COLS_12} FROM mark_notes{tail}", (*args, limit + 1))
         more, selected = len(rows) > limit, rows[:limit]
         items = [self._note_item(row) for row in selected]
         if include_parts and items:

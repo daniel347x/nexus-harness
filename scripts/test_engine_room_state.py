@@ -89,6 +89,32 @@ def _make_state_store() -> Store:
     return store
 
 
+def test_notes_missing_capture_metadata_reports_unknown_coverage():
+    """An older note table is not a successful current-schema note reading."""
+    store = Store.memory()
+    try:
+        with store.write("mark") as tx:
+            tx.execute(
+                """CREATE TABLE mark_notes (
+                    id INTEGER PRIMARY KEY, subject TEXT, subject_kind TEXT, subject_id TEXT,
+                    text TEXT, captured_sha256 TEXT, created_at REAL, updated_at REAL,
+                    noted_at REAL, state TEXT, version INTEGER
+                )"""
+            )
+            tx.execute(
+                """INSERT INTO mark_notes VALUES (
+                    1, 'session:test', 'session', 'test', 'A retained note', NULL,
+                    1.0, 1.0, NULL, 'live', 1
+                )"""
+            )
+        answer = Room.over(store).notes()
+        assert answer["ok"] is False
+        assert answer["code"] == "unknown_coverage"
+        assert "capture_meta_json" in answer["message"]
+    finally:
+        store.close()
+
+
 def _insert_program(store: Store, pid: str, **cols: Any) -> None:
     row: dict[str, Any] = {"id": pid, **cols}
     names = list(row.keys())
