@@ -101,6 +101,7 @@ def test_dev_artifacts_cli_add_list_clean_over_isolated_store(
     out_dry = json.loads(capsys.readouterr().out)
     assert out_dry["apply"] is False
     assert len(out_dry["would_remove"]) == 1
+    assert out_dry["proc_unreadable"] == 0
     assert victim.exists()
 
     # Apply removes scratch directory and updates dev_roots state='removed'.
@@ -108,6 +109,7 @@ def test_dev_artifacts_cli_add_list_clean_over_isolated_store(
     out_apply = json.loads(capsys.readouterr().out)
     assert out_apply["apply"] is True
     assert len(out_apply["removed"]) == 1
+    assert out_apply["proc_unreadable"] == 0
     assert not victim.exists()
 
 

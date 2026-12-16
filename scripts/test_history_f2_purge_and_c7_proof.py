@@ -785,8 +785,167 @@ def test_claude_in_use_holds_modified_file_hold_cas_loser_and_carried_paths(env)
     # Explicit --path purges carried Claude row cleanly after reboot.
     with_path = trim.purge_one(carried_sid, **env.sweep_kwargs(), paths=[str(carried_tpath)])
     assert with_path['ok'] is True and with_path['outcome'] == 'purged'
+    assert with_path['proc_unreadable'] == 0
     assert not carried_tpath.exists()
     assert f'carried_boot:{BOOT_1}->{BOOT_2}' in (env.room.purge(carried_sid)['data']['why'] or '')
+
+
+def test_claude_d744_proc_unreadable_counts_without_holding_and_preserves_holds(env, tmp_path, monkeypatch):
+    """Desk D-744 rev 1 (§3.9.3:6): simulated EACCES on /proc/<pid>/fd increments proc_unreadable
+    and proceeds on all 4 Claude purge paths, while positive matches on later PIDs (or later fds on
+    the same PID), unreadable/malformed ~/.claude/sessions/<pid>.json, malformed readable stat, and
+    unreadable /proc root STILL hold fail-closed."""
+    native = _uuid(104)
+    sid = 'cc-' + native
+    slug_dir = env.claude_projects / 'proj-d744'
+    tpath = _write_jsonl(slug_dir / f'{native}.jsonl', _claude_records('D-744', 'Yes'))
+    run_dir = env.host_state / native
+    (run_dir / 'g000001').mkdir(parents=True, exist_ok=True)
+    (run_dir / 'g000001' / 'prompt.md').write_text('prompt', encoding='utf-8')
+
+    env.insert_session(sid, engine='claude', transcript_path=str(tpath), run_dir=str(run_dir))
+    env.close_via_x6(sid)
+
+    # Non-dumpable own-UID boot daemon (like (sd-pam) / gpg-agent --supervised): readable cmdline, EACCES on fd.
+    env.add_fake_proc(6001, start_ticks=66001, cmdline=['gpg-agent', '--supervised'])
+    real_iterdir = Path.iterdir
+    real_readlink = os.readlink
+    eacces_fd_dir = env.proc_root / '6001' / 'fd'
+
+    def eacces_iterdir(self_path: Path):
+        if self_path == eacces_fd_dir:
+            raise PermissionError(13, 'Permission denied', str(self_path))
+        return real_iterdir(self_path)
+
+    monkeypatch.setattr(Path, 'iterdir', eacces_iterdir)
+
+    # A. Positive matches on a later PID (6002 > 6001) STILL hold despite EACCES on /proc/6001/fd.
+    env.add_fake_proc(
+        6002,
+        start_ticks=66002,
+        cmdline=['/usr/bin/node', 'claude'],
+        claude_session_record={'pid': 6002, 'procStart': 66002, 'bootId': BOOT_1, 'sessionId': native},
+    )
+    res_rec = trim.purge_one(sid, **env.sweep_kwargs())
+    assert res_rec['ok'] is False and res_rec['reason'].startswith('claude_session_record_live:pid=6002')
+    env.remove_fake_proc(6002)
+
+    env.add_fake_proc(6002, start_ticks=66002, cmdline=['claude', '--resume', native])
+    res_cmd = trim.purge_one(sid, **env.sweep_kwargs())
+    assert res_cmd['ok'] is False and res_cmd['reason'].startswith('claude_cmdline_live:pid=6002')
+    env.remove_fake_proc(6002)
+
+    tasks_target = env.tmp_root / f'claude-{os.getuid()}' / 'proj-d744' / native / 'tasks' / 't1'
+    env.add_fake_proc(6002, start_ticks=66002, fds={'3': str(tasks_target)})
+    res_tasks = trim.purge_one(sid, **env.sweep_kwargs())
+    assert res_tasks['ok'] is False and res_tasks['reason'].startswith('claude_tasks_fd_live:pid=6002')
+    env.remove_fake_proc(6002)
+
+    env.add_fake_proc(6002, start_ticks=66002, fds={'4': str(run_dir / 'g000001' / 'prompt.md')})
+    res_rd = trim.purge_one(sid, **env.sweep_kwargs())
+    assert res_rd['ok'] is False and res_rd['reason'].startswith('claude_rundir_fd_live:pid=6002')
+    env.remove_fake_proc(6002)
+
+    # B. Unreadable or malformed ~/.claude/sessions/<pid>.json STILL holds fail-closed (§3.9.8).
+    env.add_fake_proc(6002, start_ticks=66002, cmdline=['/usr/bin/node'])
+    bad_rec = env.claude_sessions_dir / '6002.json'
+    bad_rec.write_text('{not-valid-json', encoding='utf-8')
+    res_bad_rec = trim.purge_one(sid, **env.sweep_kwargs())
+    assert res_bad_rec['ok'] is False and res_bad_rec['reason'].startswith('claude_session_record_unreadable:6002:')
+    bad_rec.write_text('{}', encoding='utf-8')
+    real_read_text = Path.read_text
+
+    def eacces_session_read_text(self_path: Path, *a, **kw):
+        if self_path == bad_rec:
+            raise PermissionError(13, 'Permission denied', str(self_path))
+        return real_read_text(self_path, *a, **kw)
+
+    monkeypatch.setattr(Path, 'read_text', eacces_session_read_text)
+    res_unreadable_rec = trim.purge_one(sid, **env.sweep_kwargs())
+    assert res_unreadable_rec['ok'] is False and res_unreadable_rec['reason'].startswith('claude_session_record_unreadable:6002:')
+    monkeypatch.setattr(Path, 'read_text', real_read_text)
+    env.remove_fake_proc(6002)
+
+    # C. Malformed readable /proc/<pid>/stat STILL holds fail-closed.
+    p6002 = env.add_fake_proc(6002, start_ticks=66002, cmdline=['/usr/bin/node'])
+    (p6002 / 'stat').write_text('6002 (broken) S not-enough-fields\n', encoding='utf-8')
+    res_bad_stat = trim.purge_one(sid, **env.sweep_kwargs())
+    assert res_bad_stat['ok'] is False and res_bad_stat['reason'] == 'claude_proc_unreadable:6002/stat:malformed'
+    env.remove_fake_proc(6002)
+
+    # D. Unreadable /proc root itself STILL holds fail-closed.
+    res_bad_root = trim.purge_one(sid, **env.sweep_kwargs(proc_root=tmp_path / 'missing-proc-root'))
+    assert res_bad_root['ok'] is False and res_bad_root['reason'].startswith('claude_proc_unreadable:')
+
+    # E. Single unreadable fd on a PID increments proc_unreadable and STILL checks remaining fds on that PID.
+    env.add_fake_proc(
+        6003,
+        start_ticks=66003,
+        fds={'3': '/tmp/benign', '4': str(run_dir / 'g000001' / 'prompt.md')},
+    )
+
+    def eacces_fd3_readlink(p, *a, **kw):
+        if str(p).endswith('/6003/fd/3'):
+            raise PermissionError(13, 'Permission denied', str(p))
+        return real_readlink(p, *a, **kw)
+
+    monkeypatch.setattr(os, 'readlink', eacces_fd3_readlink)
+    res_same_pid_fd = trim.purge_one(sid, **env.sweep_kwargs())
+    assert res_same_pid_fd['ok'] is False and res_same_pid_fd['reason'].startswith('claude_rundir_fd_live:pid=6003')
+    monkeypatch.setattr(os, 'readlink', real_readlink)
+    env.remove_fake_proc(6003)
+
+    # F. With ONLY EACCES on /proc/6001/fd, rowed Claude purge (_execute_rowed_purge) SUCCEEDS with proc_unreadable == 1.
+    assert tpath.exists() and run_dir.exists()
+    res_rowed = trim.purge_one(sid, **env.sweep_kwargs())
+    assert res_rowed['ok'] is True and res_rowed['outcome'] == 'purged'
+    assert res_rowed['proc_unreadable'] == 1
+    assert not tpath.exists() and not run_dir.exists()
+    assert Path(res_rowed['archive_path']).is_file()
+
+    # G. Rowed Claude crash-in-deleting recovery (_recover_deleting_rowed) SUCCEEDS with proc_unreadable == 1.
+    rec_native = _uuid(105)
+    rec_sid = 'cc-' + rec_native
+    rec_tpath = _write_jsonl(slug_dir / f'{rec_native}.jsonl', _claude_records('Recover', 'Yes'))
+    env.insert_session(rec_sid, engine='claude', transcript_path=str(rec_tpath), run_dir=None)
+    env.close_via_x6(rec_sid)
+    fspecs, fdirs = trim._collect_claude_files(str(rec_tpath), None, native_uuid=rec_native)
+    rec_apath, rec_asha, rec_entries = trim._build_claude_original(
+        rec_sid, {'generation': 1}, fspecs, con=env.con, settings=env.settings,
+    )
+    with env.store.write('purge') as tx:
+        tx.execute(
+            "UPDATE purges SET state='deleting', archive_path=?, archive_sha256=?, members_json=? WHERE target=?",
+            (str(rec_apath), rec_asha, json.dumps([e['path'] for e in rec_entries] + list(fdirs)), rec_sid),
+        )
+    res_recover = trim.purge_one(rec_sid, **env.sweep_kwargs())
+    assert res_recover['ok'] is True and res_recover['outcome'] == 'purged'
+    assert res_recover['proc_unreadable'] == 1
+    assert not rec_tpath.exists()
+
+    # H. Foreign Claude plain delete AND foreign deleting recovery (_execute_foreign_purge) SUCCEED with proc_unreadable == 1.
+    for_native = _uuid(106)
+    for_target = f'foreign:claude:{for_native}'
+    for_tpath = _write_jsonl(slug_dir / f'{for_native}.jsonl', _claude_records('Foreign', 'Plain'))
+    res_foreign = trim.purge_one(for_target, **env.sweep_kwargs(), paths=[str(for_tpath)])
+    assert res_foreign['ok'] is True and res_foreign['outcome'] == 'purged'
+    assert res_foreign['proc_unreadable'] == 1
+    assert not for_tpath.exists()
+
+    for_rec_native = _uuid(107)
+    for_rec_target = f'foreign:claude:{for_rec_native}'
+    for_rec_tpath = _write_jsonl(slug_dir / f'{for_rec_native}.jsonl', _claude_records('Foreign', 'Recover'))
+    with env.store.write('purge') as tx:
+        tx.execute(
+            'INSERT INTO purges (target, engine, engine_session_id, state, plan_count, '
+            'archive_path, archive_sha256, members_json, started_at, started_by, ended_at, why) '
+            "VALUES (?, 'claude', ?, 'deleting', 0, NULL, NULL, ?, '2026-12-16T00:00:00Z', 'operator', NULL, NULL)",
+            (for_rec_target, for_rec_native, json.dumps([str(for_rec_tpath)])),
+        )
+    res_foreign_rec = trim.purge_one(for_rec_target, **env.sweep_kwargs())
+    assert res_foreign_rec['ok'] is True and res_foreign_rec['outcome'] == 'purged'
+    assert res_foreign_rec['proc_unreadable'] == 1
+    assert not for_rec_tpath.exists()
 
 
 # ------------------------------------------------------------------ 2. OpenCode round-trip & in-use holds

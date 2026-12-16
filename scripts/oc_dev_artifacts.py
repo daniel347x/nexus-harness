@@ -10,8 +10,11 @@ Every development root is stored in `engine.sqlite3` under Store module `dev_roo
 (`scripts/engine/dev_roots/schema.py`), read strictly through `Room.dev_roots` /
 `Room.program` / `Room.marks`, and mutated only by an attested caller (`I-3` session
 or attested `job:oc-archive-daily` with act `dev_artifacts_clean` for program clean).
-Cleanup uses git's own first-class answers and a fail-closed own-UID `/proc` pass
-(zero heuristics, zero process-name allowlists, zero subprocess timeouts).
+Cleanup uses git's own first-class answers and a single OS `/proc` pass (positive
+readable `cwd`/`cmdline` matches and unreadable `/proc` root hold fail-closed;
+unreadable per-PID `/proc/<pid>` entries are counted honestly as unknown in
+`proc_unreadable` without holding; zero heuristics, zero process-name allowlists,
+zero start-time rules, zero subprocess timeouts; Desk D-744 rev 1).
 """
 from __future__ import annotations
 
@@ -532,7 +535,7 @@ def _token_references_root(token: str, canonical_root: str) -> bool:
 #   id=oc_dev_artifacts@check_proc_in_use,
 #   slice_labels=opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Fail-closed OS /proc liveness pass under Design §3.9.10: checks cmdline across every live PID (skipping only self cmdline), checks cwd across own-UID live PIDs (including self cwd), skips exited PIDs (ENOENT/ESRCH) and zombies (Z/X/x), and holds proc_unreadable on any unreadable live own-UID entry with zero process-name heuristics.,
+#   comment=Single OS /proc liveness pass under Design §3.9.10 (Desk D-744 rev 1): checks cmdline across every live PID (skipping self cmdline) and cwd across own-UID live PIDs (including self cwd), skips exited PIDs (ENOENT/ESRCH) and zombies (Z/X/x), holds fail-closed on unreadable /proc root or any positive readable match, and counts unreadable per-PID /proc/<pid> entries honestly in proc_unreadable without holding while continuing the pass so later positive matches still hold (zero daemon-name allowlists or start-time heuristics).,
 # ]
 def check_proc_in_use(
     root_path: str,
@@ -540,8 +543,8 @@ def check_proc_in_use(
     proc_root: Path = Path("/proc"),
     self_pid: int | None = None,
     my_uid: int | None = None,
-) -> tuple[bool, str, str]:
-    """Confirm /proc shows no live process with cwd or cmdline inside `root_path`; fail closed on unreadable entries."""
+) -> tuple[bool, str, str, int]:
+    """Confirm /proc shows no live process with readable cwd or cmdline inside `root_path`; count unreadable per-PID entries in `proc_unreadable` without holding (Desk D-744 rev 1)."""
     canonical_root = canonical_path(root_path)
     pid_self = os.getpid() if self_pid is None else int(self_pid)
     uid_self = os.geteuid() if my_uid is None else int(my_uid)
@@ -549,8 +552,9 @@ def check_proc_in_use(
     try:
         entries = os.listdir(proc_root)
     except OSError as error:
-        return False, "proc_unreadable", f"cannot list {proc_root}: {error}"
+        return False, "proc_unreadable", f"cannot list {proc_root}: {error}", 0
 
+    proc_unreadable = 0
     pids = sorted(int(name) for name in entries if name.isdigit())
     for pid in pids:
         pid_dir = proc_root / str(pid)
@@ -558,38 +562,50 @@ def check_proc_in_use(
             st = pid_dir.stat()
         except (FileNotFoundError, ProcessLookupError):
             continue
-        except OSError as error:
-            return False, "proc_unreadable", f"pid {pid}: cannot stat {pid_dir}: {error}"
+        except OSError:
+            proc_unreadable += 1
+            continue
 
         own_uid = st.st_uid == uid_self
         state, stat_err = _proc_stat_state(pid_dir)
         if state in ("Z", "X", "x"):
             continue
         if stat_err is not None and own_uid:
-            return False, "proc_unreadable", f"pid {pid}: unreadable stat ({stat_err})"
+            if not pid_dir.exists():
+                continue
+            proc_unreadable += 1
 
         # Check cmdline across EVERY live PID (skip only our own PID's cmdline self-match).
         if pid != pid_self:
+            raw_cmd: bytes | None = None
             try:
                 raw_cmd = (pid_dir / "cmdline").read_bytes()
             except (FileNotFoundError, ProcessLookupError):
                 if not pid_dir.exists():
                     continue
                 if own_uid:
-                    return False, "proc_unreadable", f"pid {pid}: missing cmdline on live process"
-                raw_cmd = b""
-            except OSError as error:
-                return False, "proc_unreadable", f"pid {pid}: unreadable cmdline ({error})"
-
-            for raw_tok in raw_cmd.split(b"\x00"):
-                if not raw_tok:
+                    proc_unreadable += 1
+            except OSError:
+                if not pid_dir.exists():
                     continue
-                tok = raw_tok.decode("utf-8", errors="replace")
-                if _token_references_root(tok, canonical_root):
-                    return False, "proc_cmdline_in_use", f"pid {pid}: cmdline references {canonical_root}"
+                proc_unreadable += 1
+
+            if raw_cmd:
+                for raw_tok in raw_cmd.split(b"\x00"):
+                    if not raw_tok:
+                        continue
+                    tok = raw_tok.decode("utf-8", errors="replace")
+                    if _token_references_root(tok, canonical_root):
+                        return (
+                            False,
+                            "proc_cmdline_in_use",
+                            f"pid {pid}: cmdline references {canonical_root}",
+                            proc_unreadable,
+                        )
 
         # Check cwd across own-UID live PIDs (including our own PID's cwd).
         if own_uid:
+            cwd_target: str | None = None
             try:
                 cwd_target = os.readlink(pid_dir / "cwd")
             except (FileNotFoundError, ProcessLookupError):
@@ -598,23 +614,34 @@ def check_proc_in_use(
                 state_after, _ = _proc_stat_state(pid_dir)
                 if state_after in ("Z", "X", "x"):
                     continue
-                return False, "proc_unreadable", f"pid {pid}: unreadable cwd (absent on live process)"
-            except OSError as error:
+                proc_unreadable += 1
+            except OSError:
                 if not pid_dir.exists():
                     continue
                 state_after, _ = _proc_stat_state(pid_dir)
                 if state_after in ("Z", "X", "x"):
                     continue
-                return False, "proc_unreadable", f"pid {pid}: unreadable cwd ({error})"
+                proc_unreadable += 1
 
-            cleaned = cwd_target[:-10] if cwd_target.endswith(" (deleted)") else cwd_target
-            norm_cwd = os.path.normpath(cleaned)
-            if _is_same_or_under(norm_cwd, canonical_root):
-                return False, "proc_cwd_in_use", f"pid {pid}: cwd {cwd_target} is inside {canonical_root}"
-            if os.path.lexists(cleaned) and _is_same_or_under(os.path.realpath(cleaned), canonical_root):
-                return False, "proc_cwd_in_use", f"pid {pid}: cwd {cwd_target} resolves inside {canonical_root}"
+            if cwd_target is not None:
+                cleaned = cwd_target[:-10] if cwd_target.endswith(" (deleted)") else cwd_target
+                norm_cwd = os.path.normpath(cleaned)
+                if _is_same_or_under(norm_cwd, canonical_root):
+                    return (
+                        False,
+                        "proc_cwd_in_use",
+                        f"pid {pid}: cwd {cwd_target} is inside {canonical_root}",
+                        proc_unreadable,
+                    )
+                if os.path.lexists(cleaned) and _is_same_or_under(os.path.realpath(cleaned), canonical_root):
+                    return (
+                        False,
+                        "proc_cwd_in_use",
+                        f"pid {pid}: cwd {cwd_target} resolves inside {canonical_root}",
+                        proc_unreadable,
+                    )
 
-    return True, "", ""
+    return True, "", "", proc_unreadable
 
 
 # ----------------------------------------------------------------------------- Room / Store helpers
@@ -940,10 +967,15 @@ def _evaluate_recorded_root(
         ok, code, detail = check_merged_in_origin_main(root_path, runner=runner)
         if not ok:
             return False, code, detail, {}
-        ok, code, detail = check_proc_in_use(root_path, proc_root=proc_root, self_pid=self_pid, my_uid=my_uid)
+        ok, code, detail, proc_unreadable = check_proc_in_use(
+            root_path, proc_root=proc_root, self_pid=self_pid, my_uid=my_uid
+        )
         if not ok:
-            return False, code, detail, {}
-        return True, "", "", {"primary_worktree": row.get("repo_path") or git_info["primary_worktree"]}
+            return False, code, detail, {"proc_unreadable": proc_unreadable}
+        return True, "", "", {
+            "primary_worktree": row.get("repo_path") or git_info["primary_worktree"],
+            "proc_unreadable": proc_unreadable,
+        }
 
     if kind == "clone":
         if _is_direct_repo_under_repos_root(root_path, repos_root, scratch_root):
@@ -966,10 +998,12 @@ def _evaluate_recorded_root(
         ok, code, detail = check_commits_on_remotes(root_path, runner=runner)
         if not ok:
             return False, code, detail, {}
-        ok, code, detail = check_proc_in_use(root_path, proc_root=proc_root, self_pid=self_pid, my_uid=my_uid)
+        ok, code, detail, proc_unreadable = check_proc_in_use(
+            root_path, proc_root=proc_root, self_pid=self_pid, my_uid=my_uid
+        )
         if not ok:
-            return False, code, detail, {}
-        return True, "", "", {}
+            return False, code, detail, {"proc_unreadable": proc_unreadable}
+        return True, "", "", {"proc_unreadable": proc_unreadable}
 
     if kind == "scratch":
         if not _is_strictly_under(root_path, scratch_root):
@@ -982,10 +1016,12 @@ def _evaluate_recorded_root(
         git_info = inspect_git_checkout(root_path, runner=runner)
         if git_info["is_git"] or os.path.lexists(os.path.join(root_path, ".git")):
             return False, "scratch_is_git_repo", f"scratch path must never be a git repo: {root_path}", {}
-        ok, code, detail = check_proc_in_use(root_path, proc_root=proc_root, self_pid=self_pid, my_uid=my_uid)
+        ok, code, detail, proc_unreadable = check_proc_in_use(
+            root_path, proc_root=proc_root, self_pid=self_pid, my_uid=my_uid
+        )
         if not ok:
-            return False, code, detail, {}
-        return True, "", "", {}
+            return False, code, detail, {"proc_unreadable": proc_unreadable}
+        return True, "", "", {"proc_unreadable": proc_unreadable}
 
     return False, "unknown_kind", f"unsupported dev_roots kind: {kind!r}", {}
 
@@ -1044,6 +1080,7 @@ def _clean_program(
         removed: list[dict[str, Any]] = []
         would_remove: list[dict[str, Any]] = []
         held: list[dict[str, Any]] = []
+        proc_unreadable_total = 0
 
         for row in rows:
             root_path = str(row["root_path"])
@@ -1057,8 +1094,18 @@ def _clean_program(
                 my_uid=my_uid,
                 runner=runner,
             )
+            row_proc_unreadable = int(extra.get("proc_unreadable", 0))
+            proc_unreadable_total += row_proc_unreadable
             if not eligible:
-                held.append({"root_path": root_path, "kind": kind, "reason": reason, "detail": detail})
+                held_item: dict[str, Any] = {
+                    "root_path": root_path,
+                    "kind": kind,
+                    "reason": reason,
+                    "detail": detail,
+                }
+                if row_proc_unreadable:
+                    held_item["proc_unreadable"] = row_proc_unreadable
+                held.append(held_item)
                 continue
 
             if extra.get("already_absent_on_disk"):
@@ -1079,7 +1126,10 @@ def _clean_program(
                 continue
 
             if not apply:
-                would_remove.append({"root_path": root_path, "kind": kind})
+                would_item: dict[str, Any] = {"root_path": root_path, "kind": kind}
+                if row_proc_unreadable:
+                    would_item["proc_unreadable"] = row_proc_unreadable
+                would_remove.append(would_item)
                 continue
 
             if kind == "worktree":
@@ -1087,39 +1137,42 @@ def _clean_program(
                 proc = _run_git(primary, "worktree", "remove", root_path, runner=runner, read_only=False)
                 if proc.returncode != 0:
                     err_txt = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
-                    held.append(
-                        {
-                            "root_path": root_path,
-                            "kind": kind,
-                            "reason": "git_worktree_remove_failed",
-                            "detail": err_txt,
-                        }
-                    )
+                    held_err: dict[str, Any] = {
+                        "root_path": root_path,
+                        "kind": kind,
+                        "reason": "git_worktree_remove_failed",
+                        "detail": err_txt,
+                    }
+                    if row_proc_unreadable:
+                        held_err["proc_unreadable"] = row_proc_unreadable
+                    held.append(held_err)
                     continue
             else:
                 try:
                     shutil.rmtree(root_path)
                 except OSError as error:
-                    held.append(
-                        {
-                            "root_path": root_path,
-                            "kind": kind,
-                            "reason": "rmtree_failed",
-                            "detail": str(error),
-                        }
-                    )
+                    held_rm: dict[str, Any] = {
+                        "root_path": root_path,
+                        "kind": kind,
+                        "reason": "rmtree_failed",
+                        "detail": str(error),
+                    }
+                    if row_proc_unreadable:
+                        held_rm["proc_unreadable"] = row_proc_unreadable
+                    held.append(held_rm)
                     continue
 
             now_iso = _utc_iso(now_fn)
             _mark_removed(active_store, root_path, removed_at=now_iso, removed_by=str(caller))
-            removed.append(
-                {
-                    "root_path": root_path,
-                    "kind": kind,
-                    "removed_at": now_iso,
-                    "removed_by": caller,
-                }
-            )
+            removed_item: dict[str, Any] = {
+                "root_path": root_path,
+                "kind": kind,
+                "removed_at": now_iso,
+                "removed_by": caller,
+            }
+            if row_proc_unreadable:
+                removed_item["proc_unreadable"] = row_proc_unreadable
+            removed.append(removed_item)
 
         counts = dict(sorted(Counter(item["reason"] for item in held).items()))
         return {
@@ -1132,6 +1185,7 @@ def _clean_program(
             "would_remove": would_remove,
             "held": held,
             "held_by_reason": counts,
+            "proc_unreadable": proc_unreadable_total,
         }
     finally:
         if opened_store is not None:
@@ -1185,6 +1239,7 @@ def _clean_path(
             )
 
         held: list[dict[str, Any]] = []
+        proc_unreadable = 0
         ok, code, detail = check_git_clean(canon_root, runner=runner)
         if not ok:
             held.append({"root_path": canon_root, "kind": "worktree", "reason": code, "detail": detail})
@@ -1193,7 +1248,7 @@ def _clean_path(
             if not ok:
                 held.append({"root_path": canon_root, "kind": "worktree", "reason": code, "detail": detail})
             else:
-                ok, code, detail = check_proc_in_use(
+                ok, code, detail, proc_unreadable = check_proc_in_use(
                     canon_root,
                     proc_root=proc_root,
                     self_pid=self_pid,
@@ -1214,6 +1269,7 @@ def _clean_path(
                 "would_remove": [],
                 "held": held,
                 "held_by_reason": counts,
+                "proc_unreadable": proc_unreadable,
             }
 
         if not apply:
@@ -1227,6 +1283,7 @@ def _clean_path(
                 "would_remove": [{"root_path": canon_root, "kind": "worktree"}],
                 "held": [],
                 "held_by_reason": {},
+                "proc_unreadable": proc_unreadable,
             }
 
         primary = str(git_info["primary_worktree"])
@@ -1260,6 +1317,7 @@ def _clean_path(
             "would_remove": [],
             "held": [],
             "held_by_reason": {},
+            "proc_unreadable": proc_unreadable,
         }
     finally:
         if opened_store is not None:
@@ -1270,7 +1328,7 @@ def _clean_path(
 #   id=oc_dev_artifacts@clean,
 #   slice_labels=opc-trim,opc-engine-stores,
 #   kind=ast,
-#   comment=Clean development roots for a sealed unkept program (keyset-paginated Room.dev_roots, attested I-3 session or job:oc-archive-daily dev_artifacts_clean, marking ENOENT rows removed as already_absent_on_disk, checking git/scratch + /proc) or an explicit hand-created worktree path (--path, attested I-3 session only, failing closed on post-removal Room.dev_roots errors); apply=False runs a read-only preview.,
+#   comment=Clean development roots for a sealed unkept program (keyset-paginated Room.dev_roots, attested I-3 session or job:oc-archive-daily dev_artifacts_clean, marking ENOENT rows removed as already_absent_on_disk, checking git/scratch + single OS /proc pass reporting unreadable per-PID entries honestly in proc_unreadable without holding per Desk D-744 rev 1) or an explicit hand-created worktree path (--path, attested I-3 session only, failing closed on post-removal Room.dev_roots errors); apply=False runs a read-only preview.,
 # ]
 def clean(
     target: str | None = None,

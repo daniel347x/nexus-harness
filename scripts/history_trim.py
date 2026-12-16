@@ -1076,6 +1076,12 @@ def _default_claude_sessions_dir():
     return base / 'sessions'
 
 
+# @beacon[
+#   id=history-trim@_claude_live_in_use,
+#   slice_labels=opc-history,opc-trim,
+#   kind=ast,
+#   comment=Single pass over own-UID /proc checking ~/.claude/sessions/<pid>.json, cmdline, and tasks/run_dir fds (§3.9.3:6 amended by Desk D-744 rev 1): positive matches, unreadable /proc root, malformed readable stat, and unreadable/malformed session records hold fail-closed; unreadable per-PID /proc/<pid> entries increment proc_unreadable without holding while continuing the pass so every readable check and later PID still catches positive matches (zero daemon-name allowlist or start-time rule).,
+# ]
 def _claude_live_in_use(
     native_uuids,
     run_dirs,
@@ -1085,7 +1091,7 @@ def _claude_live_in_use(
     claude_sessions_dir=None,
     tmp_root=None,
 ):
-    """Single pass over our user's /proc checking ~/.claude/sessions/<pid>.json, cmdline, and fds (§3.9.3:6)."""
+    """Single pass over our user's /proc checking ~/.claude/sessions/<pid>.json, cmdline, and fds (§3.9.3:6, Desk D-744 rev 1); returns (hold_reason_or_none, proc_unreadable)."""
     proc_path = Path('/proc') if proc_root is None else Path(proc_root)
     sessions_dir = _default_claude_sessions_dir() if claude_sessions_dir is None else Path(claude_sessions_dir)
     tmp_base = Path('/tmp') if tmp_root is None else Path(tmp_root)
@@ -1103,34 +1109,42 @@ def _claude_live_in_use(
     try:
         entries = list(proc_path.iterdir())
     except OSError as error:
-        return f'claude_proc_unreadable:{error}'
+        return f'claude_proc_unreadable:{error}', 0
 
-    for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        pid = int(entry.name)
+    proc_unreadable = 0
+    pid_entries = sorted(
+        ((int(entry.name), entry) for entry in entries if entry.name.isdigit()),
+        key=lambda pair: pair[0],
+    )
+    for pid, entry in pid_entries:
         if pid == my_pid:
             continue
         try:
             st = entry.stat()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
-        except OSError as error:
-            return f'claude_proc_unreadable:{entry.name}:{error}'
+        except OSError:
+            proc_unreadable += 1
+            continue
         if proc_root is None and st.st_uid != my_uid:
             continue
+        proc_start = None
+        stat_text = None
         try:
             stat_text = (entry / 'stat').read_text(encoding='utf-8', errors='replace')
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
-        except OSError as error:
-            return f'claude_proc_unreadable:{pid}/stat:{error}'
-        parsed = _parse_proc_stat(stat_text)
-        if parsed is None:
-            return f'claude_proc_unreadable:{pid}/stat:malformed'
-        proc_state, proc_start = parsed
-        if proc_state in ('Z', 'X'):
-            continue
+        except OSError:
+            if not entry.exists():
+                continue
+            proc_unreadable += 1
+        if stat_text is not None:
+            parsed = _parse_proc_stat(stat_text)
+            if parsed is None:
+                return f'claude_proc_unreadable:{pid}/stat:malformed', proc_unreadable
+            proc_state, proc_start = parsed
+            if proc_state in ('Z', 'X'):
+                continue
 
         # 1. Per-process Claude session record ~/.claude/sessions/<pid>.json
         rec_file = sessions_dir / f'{pid}.json'
@@ -1140,59 +1154,71 @@ def _claude_live_in_use(
             except FileNotFoundError:
                 rec = None
             except (OSError, ValueError) as error:
-                return f'claude_session_record_unreadable:{pid}:{error}'
+                return f'claude_session_record_unreadable:{pid}:{error}', proc_unreadable
             if isinstance(rec, dict):
                 rec_pid = rec.get('pid')
                 rec_start = rec.get('procStart')
                 rec_boot = rec.get('bootId', rec.get('boot_id'))
                 rec_sid = rec.get('sessionId')
                 start_match = False
-                if isinstance(rec_start, int) and not isinstance(rec_start, bool):
-                    start_match = rec_start == proc_start
-                elif isinstance(rec_start, str) and rec_start.strip().isdigit():
-                    start_match = int(rec_start.strip()) == proc_start
+                if proc_start is not None:
+                    if isinstance(rec_start, int) and not isinstance(rec_start, bool):
+                        start_match = rec_start == proc_start
+                    elif isinstance(rec_start, str) and rec_start.strip().isdigit():
+                        start_match = int(rec_start.strip()) == proc_start
                 boot_match = (rec_boot is None) or (current_boot_id is not None and str(rec_boot) == current_boot_id)
                 if rec_pid == pid and start_match and boot_match and rec_sid in id_tokens:
-                    return f'claude_session_record_live:pid={pid}'
+                    return f'claude_session_record_live:pid={pid}', proc_unreadable
 
         # 2. /proc/<pid>/cmdline naming session id (e.g. hand-run claude --resume <uuid>)
+        raw_cmd = None
         try:
             raw_cmd = (entry / 'cmdline').read_bytes()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
-        except OSError as error:
-            return f'claude_proc_unreadable:{pid}/cmdline:{error}'
-        argv_parts = [part.decode('utf-8', errors='replace') for part in raw_cmd.split(b'\x00') if part]
-        for token in id_tokens:
-            if any(token in arg for arg in argv_parts):
-                return f'claude_cmdline_live:pid={pid}'
+        except OSError:
+            if not entry.exists():
+                continue
+            proc_unreadable += 1
+        if raw_cmd:
+            argv_parts = [part.decode('utf-8', errors='replace') for part in raw_cmd.split(b'\x00') if part]
+            for token in id_tokens:
+                if any(token in arg for arg in argv_parts):
+                    return f'claude_cmdline_live:pid={pid}', proc_unreadable
 
         # 3. /proc/<pid>/fd/* under /tmp/claude-<uid>/.../<uuid>/tasks or run_dir
         fd_dir = entry / 'fd'
+        fd_entries = None
         try:
             fd_entries = list(fd_dir.iterdir())
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             continue
-        except OSError as error:
-            return f'claude_proc_unreadable:{pid}/fd:{error}'
-        for fd_item in fd_entries:
-            try:
-                link_target = os.readlink(fd_item)
-            except FileNotFoundError:
+        except OSError:
+            if not entry.exists():
                 continue
-            except OSError as error:
-                return f'claude_proc_unreadable:{pid}/fd/{fd_item.name}:{error}'
-            norm_link = os.path.normpath(link_target)
-            if norm_link.startswith(tasks_prefix + os.sep) or norm_link == tasks_prefix:
-                parts = norm_link.split(os.sep)
-                if 'tasks' in parts:
-                    idx = parts.index('tasks')
-                    if idx > 0 and parts[idx - 1] in id_tokens:
-                        return f'claude_tasks_fd_live:pid={pid}'
-            for rdir in norm_run_dirs:
-                if norm_link == rdir or norm_link.startswith(rdir + os.sep):
-                    return f'claude_rundir_fd_live:pid={pid}'
-    return None
+            proc_unreadable += 1
+        if fd_entries is not None:
+            for fd_item in fd_entries:
+                try:
+                    link_target = os.readlink(fd_item)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except OSError:
+                    if not entry.exists():
+                        break
+                    proc_unreadable += 1
+                    continue
+                norm_link = os.path.normpath(link_target)
+                if norm_link.startswith(tasks_prefix + os.sep) or norm_link == tasks_prefix:
+                    parts = norm_link.split(os.sep)
+                    if 'tasks' in parts:
+                        idx = parts.index('tasks')
+                        if idx > 0 and parts[idx - 1] in id_tokens:
+                            return f'claude_tasks_fd_live:pid={pid}', proc_unreadable
+                for rdir in norm_run_dirs:
+                    if norm_link == rdir or norm_link.startswith(rdir + os.sep):
+                        return f'claude_rundir_fd_live:pid={pid}', proc_unreadable
+    return None, proc_unreadable
 
 
 def _claude_carried_archive_path(con, key, sources):
@@ -2464,7 +2490,7 @@ def _recover_deleting_rowed(
             raise PurgeHold('deleting_missing_archive_path')
         parsed, _ = _verify_archive_file(prow['archive_path'], prow.get('archive_sha256'))
         facts = _read_trim_facts(room, target)
-        live_hold = _claude_live_in_use(
+        live_hold, proc_unreadable = _claude_live_in_use(
             [target], [facts.get('run_dir')],
             current_boot_id=current_boot,
             proc_root=proc_root,
@@ -2489,7 +2515,10 @@ def _recover_deleting_rowed(
         _verify_archive_file(prow['archive_path'], prow.get('archive_sha256'))
         why = ('already_absent:' + ','.join(already_absent)) if already_absent else None
         _commit_purged(store, target, why=why, now_iso=now_iso)
-        return {'target': target, 'engine': engine, 'outcome': 'purged', 'already_absent': already_absent}
+        return {
+            'target': target, 'engine': engine, 'outcome': 'purged',
+            'already_absent': already_absent, 'proc_unreadable': proc_unreadable,
+        }
 
     if engine == 'opencode':
         client = _opencode_client(opencode, sources)
@@ -2612,7 +2641,7 @@ def _execute_rowed_purge(
         tpath, run_dir = _resolve_claude_rowed_paths(
             target, facts, explicit_paths, con=con, sources=sources,
         )
-        live_hold = _claude_live_in_use(
+        live_hold, proc_unreadable = _claude_live_in_use(
             [target], [run_dir],
             current_boot_id=current_boot,
             proc_root=proc_root,
@@ -2664,6 +2693,7 @@ def _execute_rowed_purge(
         return {
             'target': target, 'engine': engine, 'outcome': 'purged',
             'archive_path': str(archive_path), 'archive_sha256': archive_sha256,
+            'proc_unreadable': proc_unreadable,
         }
 
     if engine == 'opencode':
@@ -3018,7 +3048,7 @@ def _execute_foreign_purge(
         # Plain delete per §3.9.5 & Dan [ap:HAOAN5]: zero quarantine, archive_path=NULL
         if existing is not None and existing['state'] == 'deleting':
             members = json.loads(existing['members_json'] or '[]')
-            live_hold = _claude_live_in_use(
+            live_hold, proc_unreadable = _claude_live_in_use(
                 [native_id], [],
                 current_boot_id=current_boot,
                 proc_root=proc_root,
@@ -3035,7 +3065,10 @@ def _execute_foreign_purge(
                 if os.path.lexists(p):
                     raise PurgeHold(f'foreign_claude_still_present:{p}')
             _commit_purged(store, target, why=('already_absent:' + str(len(already_absent))) if already_absent else None, now_iso=now_iso)
-            return {'target': target, 'engine': engine, 'outcome': 'purged', 'members': members}
+            return {
+                'target': target, 'engine': engine, 'outcome': 'purged',
+                'members': members, 'proc_unreadable': proc_unreadable,
+            }
 
         if not explicit_paths:
             raise PurgeHold('foreign_claude_requires_path')
@@ -3064,7 +3097,7 @@ def _execute_foreign_purge(
                 raise PurgeHold(f'foreign_path_not_regular:{p}')
         resolved_paths = list(dict.fromkeys(resolved_paths))
 
-        live_hold = _claude_live_in_use(
+        live_hold, proc_unreadable = _claude_live_in_use(
             [native_id], [],
             current_boot_id=current_boot,
             proc_root=proc_root,
@@ -3100,7 +3133,10 @@ def _execute_foreign_purge(
             if os.path.lexists(p):
                 raise PurgeHold(f'foreign_claude_still_present:{p}')
         _commit_purged(store, target, why=('already_absent:' + str(len(already_absent))) if already_absent else None, now_iso=now_iso)
-        return {'target': target, 'engine': engine, 'outcome': 'purged', 'members': resolved_paths}
+        return {
+            'target': target, 'engine': engine, 'outcome': 'purged',
+            'members': resolved_paths, 'proc_unreadable': proc_unreadable,
+        }
 
     if engine == 'antigravity':
         # Plain delete per §3.9.5 & Dan [ap:HAOAN5]: zero quarantine, archive_path=NULL
