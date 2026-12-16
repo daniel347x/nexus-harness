@@ -45,9 +45,11 @@ from engine.msg.store import Mail  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import StateRefused  # noqa: E402
 from engine.store import Store  # noqa: E402
+import oc_tripwire  # noqa: E402
 
-UNIT_DIR = Path("/etc/systemd/system")
-UNITS = ("oc-login-watch.service", "oc-login-watch.timer")
+SYSTEM_UNIT_DIR = Path("/etc/systemd/system")
+TIMER_UNIT = "oc-login-watch.timer"
+UNITS = ("oc-login-watch.service", TIMER_UNIT)
 SENDER = "job:oc-login-watch"
 LOGIN_RECOVERY_TEXT = (
     "Your previous Claude login expired or exhausted its quota and your session was moved "
@@ -643,40 +645,103 @@ def unit_text(
     )
 
 
-def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
+def _resolve_timer_manager(
+    *,
+    unit_dir: Path | None = None,
+    registry_path: Path | None = None,
+) -> tuple[str, Path]:
+    """Validate `oc-login-watch.timer` against the ONE unit registry and return `(manager, unit_dir)`."""
+    try:
+        row = oc_tripwire.check_timer_registry_for_enable(
+            TIMER_UNIT,
+            registry_path=registry_path,
+        )
+    except OSError as exc:
+        raise ValueError(f"registry_unreadable: {exc}") from exc
+    manager = row["manager"]
+    template_timer = _SCRIPTS / "systemd" / TIMER_UNIT
+    try:
+        oc_tripwire.check_timer_registry_for_enable(
+            TIMER_UNIT,
+            manager=manager,
+            timer_path=template_timer,
+            registry_path=registry_path,
+        )
+    except OSError as exc:
+        raise ValueError(f"timer_template_unreadable: {exc}") from exc
+    if manager == "system":
+        eff_dir = SYSTEM_UNIT_DIR if unit_dir is None else Path(unit_dir)
+    elif manager == "user":
+        eff_dir = (Path.home() / ".config" / "systemd" / "user") if unit_dir is None else Path(unit_dir)
+    else:
+        raise ValueError(f"invalid_manager: {manager!r}; expected system or user")
+    target_timer = eff_dir / TIMER_UNIT
+    parts = target_timer.parts
+    for i in range(len(parts) - 1):
+        if parts[i] == "systemd" and parts[i + 1] in ("system", "user") and parts[i + 1] != manager:
+            raise ValueError(
+                f"timer_path_manager_mismatch: {TIMER_UNIT!r} declares manager={manager!r}, "
+                f"but {target_timer} implies manager={parts[i + 1]!r}"
+            )
+    return manager, eff_dir
+
+
+def _build_install_commands(manager: str, eff_dir: Path) -> list[list[str]]:
     commands: list[list[str]] = []
-    for name in UNITS:
-        target = unit_dir / name
-        commands += [["sudo", "-n", "tee", str(target)], ["sudo", "-n", "chmod", "0644", str(target)]]
-    return commands + [
-        ["sudo", "-n", "systemctl", "daemon-reload"],
-        ["sudo", "-n", "systemctl", "enable", "--now", "oc-login-watch.timer"],
-    ]
+    if manager == "system":
+        for name in UNITS:
+            target = eff_dir / name
+            commands += [["sudo", "-n", "tee", str(target)], ["sudo", "-n", "chmod", "0644", str(target)]]
+        return commands + [
+            ["sudo", "-n", "systemctl", "daemon-reload"],
+            ["sudo", "-n", "systemctl", "enable", "--now", TIMER_UNIT],
+        ]
+    if manager == "user":
+        commands.append(["mkdir", "-p", str(eff_dir)])
+        for name in UNITS:
+            target = eff_dir / name
+            commands += [["tee", str(target)], ["chmod", "0644", str(target)]]
+        return commands + [
+            ["systemctl", "--user", "daemon-reload"],
+            ["systemctl", "--user", "enable", "--now", TIMER_UNIT],
+        ]
+    raise ValueError(f"invalid_manager: {manager!r}; expected system or user")
+
+
+def install_commands(
+    unit_dir: Path | None = None,
+    *,
+    registry_path: Path | None = None,
+) -> list[list[str]]:
+    manager, eff_dir = _resolve_timer_manager(unit_dir=unit_dir, registry_path=registry_path)
+    return _build_install_commands(manager, eff_dir)
 
 
 def install(
     *,
     dry_run: bool = False,
     run: Any = None,
-    unit_dir: Path = UNIT_DIR,
+    unit_dir: Path | None = None,
     user: str | None = None,
     home: str | None = None,
     base_posix_path: Sequence[str] | None = None,
+    registry_path: Path | None = None,
 ) -> int:
-    """Install `oc-login-watch.{service,timer}` as system units with `User=` and zero timeouts."""
+    """Install `oc-login-watch.{service,timer}` via the ONE unit registry (X-12) with zero timeouts."""
+    manager, eff_dir = _resolve_timer_manager(unit_dir=unit_dir, registry_path=registry_path)
     texts = {
         name: unit_text(name, user=user, home=home, base_posix_path=base_posix_path)
         for name in UNITS
     }
-    commands = install_commands(unit_dir)
+    commands = _build_install_commands(manager, eff_dir)
     if dry_run:
         for name, text in texts.items():
-            print(f"# {unit_dir / name}\n{text}")
+            print(f"# {eff_dir / name}\n{text}")
         print("would run:\n" + "\n".join("  " + " ".join(c) for c in commands))
         return 0
     runner = subprocess.run if run is None else run
     for command in commands:
-        name = Path(command[-1]).name if len(command) >= 3 and command[2] == "tee" else None
+        name = Path(command[-1]).name if len(command) >= 2 and command[-2] == "tee" else None
         done = runner(command, input=texts[name] if name else None, capture_output=True, text=True)
         if done.returncode != 0:
             print(
@@ -692,7 +757,7 @@ def install(
 #   id=opc@oc_login_watch.main,
 #   slice_labels=opc-claude-seats,opc-host-core,
 #   kind=ast,
-#   comment=CLI entrypoint for job:oc-login-watch (`run`, `status`, `install`): checks enrolled Claude logins via engine auth + bound provider usage/profile, writes 4-state login_watch_registry/login_watch_health atomically, sends keyed notices to role:inbox, and executes §5.1 act-9 recovery.,
+#   comment=CLI entrypoint for job:oc-login-watch (`run`, `status`, `install`): checks enrolled Claude logins via engine auth + bound provider usage/profile, writes 4-state login_watch_registry/login_watch_health atomically, sends keyed notices to role:inbox, executes §5.1 act-9 recovery, and installs units via X-12 oc_tripwire.check_timer_registry_for_enable deriving systemd manager solely from the ONE unit registry.,
 # ]
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Claude login health watch and §5.1 act-9 recovery.")

@@ -130,6 +130,186 @@ def test_unit_and_check_carry_no_timeout(tmp_path: Path) -> None:
     assert any(c == ["sudo", "-n", "systemctl", "daemon-reload"] for c in recorded)
 
 
+def test_install_uninstall_status_x12_registry_driven_manager_and_fail_closed_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """X-12: install/uninstall/status derive manager solely from ONE unit registry and refuse fail-closed before running."""
+    # 1. Default config/field_ownership.toml declares system -> /etc/systemd/system + sudo -n systemctl.
+    default_cmds = oc_upgrade_watch.install_commands()
+    assert default_cmds[0] == ["sudo", "-n", "tee", "/etc/systemd/system/oc-upgrade-watch.service"]
+    assert default_cmds[-2:] == [
+        ["sudo", "-n", "systemctl", "daemon-reload"],
+        ["sudo", "-n", "systemctl", "enable", "--now", "oc-upgrade-watch.timer"],
+    ]
+
+    sys_calls: list[list[str]] = []
+
+    def fake_sys_runner(cmd, **_kw):
+        sys_calls.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="active\n", stderr="")
+
+    assert oc_upgrade_watch.uninstall(runner=fake_sys_runner) == 0
+    assert sys_calls == [
+        ["sudo", "-n", "systemctl", "disable", "--now", "oc-upgrade-watch.timer"],
+        [
+            "sudo",
+            "-n",
+            "rm",
+            "-f",
+            "/etc/systemd/system/oc-upgrade-watch.service",
+            "/etc/systemd/system/oc-upgrade-watch.timer",
+        ],
+        ["sudo", "-n", "systemctl", "daemon-reload"],
+    ]
+
+    sys_calls.clear()
+    assert oc_upgrade_watch.status(state_dir=tmp_path / "state", runner=fake_sys_runner) == 0
+    assert sys_calls == [["systemctl", "status", "oc-upgrade-watch.timer", "--no-pager"]]
+
+    # 2. Synthetic user-manager registry routes install/uninstall/status to ~/.config/systemd/user and systemctl --user.
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    user_reg = tmp_path / "user-registry.toml"
+    user_reg.write_text(
+        '[[units]]\n'
+        'unit = "oc-upgrade-watch.service"\n'
+        'owner_unit = "unit3"\n'
+        'manager = "user"\n'
+        'class = "timer_job"\n'
+        'timer = "oc-upgrade-watch.timer"\n'
+        'halt_class = "run"\n',
+        encoding="utf-8",
+    )
+    expected_user_dir = fake_home / ".config" / "systemd" / "user"
+    calls: list[list[str]] = []
+    written: dict[str, str] = {}
+
+    def fake_runner(cmd, *, input=None, **_kw):
+        calls.append(list(cmd))
+        if len(cmd) >= 2 and cmd[-2] == "tee":
+            assert isinstance(input, str) and input
+            written[Path(cmd[-1]).name] = input
+        return SimpleNamespace(returncode=0, stdout="active\n", stderr="")
+
+    rc = oc_upgrade_watch.install(
+        runner=fake_runner,
+        user="dan",
+        home=str(fake_home),
+        base_posix_path=("/usr/bin", "/bin"),
+        registry_path=user_reg,
+    )
+    assert rc == 0
+    assert not any("sudo" in c for c in calls)
+    assert calls == [
+        ["mkdir", "-p", str(expected_user_dir)],
+        ["tee", str(expected_user_dir / "oc-upgrade-watch.service")],
+        ["chmod", "0644", str(expected_user_dir / "oc-upgrade-watch.service")],
+        ["tee", str(expected_user_dir / "oc-upgrade-watch.timer")],
+        ["chmod", "0644", str(expected_user_dir / "oc-upgrade-watch.timer")],
+        ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "enable", "--now", "oc-upgrade-watch.timer"],
+    ]
+    assert 'ExecStopPost=/bin/bash "' in written["oc-upgrade-watch.service"]
+    assert "engine stopped" in written["oc-upgrade-watch.service"]
+    for banned in ("TimeoutStartSec", "TimeoutStopSec", "RuntimeMaxSec", "WatchdogSec"):
+        assert banned not in written["oc-upgrade-watch.service"]
+        assert banned not in written["oc-upgrade-watch.timer"]
+
+    # Dry-run resolves default unit_dir from registry without invoking runner.
+    capsys.readouterr()
+    assert oc_upgrade_watch.install(
+        dry_run=True,
+        user="dan",
+        home=str(fake_home),
+        base_posix_path=("/usr/bin", "/bin"),
+        registry_path=user_reg,
+    ) == 0
+    dry_out = capsys.readouterr().out
+    assert f"# {expected_user_dir / 'oc-upgrade-watch.timer'}" in dry_out
+    assert "systemctl --user enable --now oc-upgrade-watch.timer" in dry_out
+
+    calls.clear()
+    assert oc_upgrade_watch.uninstall(runner=fake_runner, registry_path=user_reg) == 0
+    assert not any("sudo" in c for c in calls)
+    assert calls == [
+        ["systemctl", "--user", "disable", "--now", "oc-upgrade-watch.timer"],
+        [
+            "rm",
+            "-f",
+            str(expected_user_dir / "oc-upgrade-watch.service"),
+            str(expected_user_dir / "oc-upgrade-watch.timer"),
+        ],
+        ["systemctl", "--user", "daemon-reload"],
+    ]
+
+    calls.clear()
+    assert oc_upgrade_watch.status(state_dir=tmp_path / "state", runner=fake_runner, registry_path=user_reg) == 0
+    assert calls == [["systemctl", "--user", "status", "oc-upgrade-watch.timer", "--no-pager"]]
+
+    # 3. Missing timer row refuses with ValueError BEFORE any command runs (install, uninstall, status).
+    other_reg = tmp_path / "other-registry.toml"
+    other_reg.write_text(
+        '[[units]]\n'
+        'unit = "oc-other.service"\n'
+        'owner_unit = "unit3"\n'
+        'manager = "system"\n'
+        'class = "timer_job"\n'
+        'timer = "oc-other.timer"\n'
+        'halt_class = "run"\n',
+        encoding="utf-8",
+    )
+    calls.clear()
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        oc_upgrade_watch.install(runner=fake_runner, registry_path=other_reg)
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        oc_upgrade_watch.uninstall(runner=fake_runner, registry_path=other_reg)
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        oc_upgrade_watch.status(state_dir=tmp_path / "state", runner=fake_runner, registry_path=other_reg)
+    assert calls == []
+
+    # 4. Unreadable (missing file and corrupt TOML) registry refuses with ValueError BEFORE any command runs.
+    missing_reg = tmp_path / "missing-registry.toml"
+    with pytest.raises(ValueError, match="registry_unreadable"):
+        oc_upgrade_watch.install(runner=fake_runner, registry_path=missing_reg)
+    with pytest.raises(ValueError, match="registry_unreadable"):
+        oc_upgrade_watch.uninstall(runner=fake_runner, registry_path=missing_reg)
+    with pytest.raises(ValueError, match="registry_unreadable"):
+        oc_upgrade_watch.status(state_dir=tmp_path / "state", runner=fake_runner, registry_path=missing_reg)
+    assert calls == []
+
+    corrupt_reg = tmp_path / "corrupt-registry.toml"
+    corrupt_reg.write_text("[[units]\nbroken = \n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        oc_upgrade_watch.install(runner=fake_runner, registry_path=corrupt_reg)
+    assert calls == []
+
+    # 5. Mismatched destination unit_dir refuses BEFORE any command runs.
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        oc_upgrade_watch.install(runner=fake_runner, unit_dir=tmp_path / "systemd" / "user")
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        oc_upgrade_watch.install(runner=fake_runner, unit_dir=tmp_path / "systemd" / "system", registry_path=user_reg)
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        oc_upgrade_watch.uninstall(runner=fake_runner, unit_dir=tmp_path / "systemd" / "user")
+    assert calls == []
+
+    # 6. Mismatched .timer template content (# manager: user vs registry manager=system) refuses BEFORE any command runs.
+    fake_here = tmp_path / "fake_scripts"
+    (fake_here / "systemd").mkdir(parents=True)
+    (fake_here / "systemd" / "oc-upgrade-watch.service").write_text(
+        (Path(__file__).resolve().parent / "systemd" / "oc-upgrade-watch.service").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (fake_here / "systemd" / "oc-upgrade-watch.timer").write_text(
+        "# manager: user\n[Unit]\n[Timer]\nOnCalendar=Sun *-*-* 12:00:00\n[Install]\nWantedBy=timers.target\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(oc_upgrade_watch, "HERE", fake_here)
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        oc_upgrade_watch.install(runner=fake_runner, unit_dir=tmp_path / "neutral")
+    assert calls == []
+
+
 def test_claude_version_live_mark_good_and_no_fallbacks(tmp_path: Path) -> None:
     paths = claude_version.Paths(home=tmp_path)
     paths.versions.mkdir(parents=True)

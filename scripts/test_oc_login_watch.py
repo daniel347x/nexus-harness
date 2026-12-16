@@ -34,10 +34,14 @@ def _setup_env(tmp_path: Path, **cfg_overrides) -> tuple[Store, Path, Path, str]
     store = Store.open(tmp_path / "engine.sqlite3", create=True)
     state_schema.ensure(store)
     login_schema.ensure(store)
+    from engine.alloc.store import Allocator
+    from engine.operations import schema as operations_schema
     from engine.purge import schema as purge_schema
     from engine.supervision import schema as supervision_schema
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
+    operations_schema.ensure(store)
+    Allocator(store)
 
     folder_b = tmp_path / ".claude-work"
     folder_b.mkdir(exist_ok=True)
@@ -110,6 +114,10 @@ def _bound_401() -> dict:
 
 
 def _seed_session(store: Store, cfg: Path, sid: str, *, role: str, login_id: str, login_dir: str, login_scope: str) -> None:
+    from engine.state import start_write_modules
+
+    work_dir = cfg.parent / "work" / sid
+    work_dir.mkdir(parents=True, exist_ok=True)
     row = {
         "id": sid,
         "engine": "claude",
@@ -132,7 +140,9 @@ def _seed_session(store: Store, cfg: Path, sid: str, *, role: str, login_id: str
         "holds_seat": 0,
         "covered_seq": 0,
         "program_kind": "freestanding",
-        "run_dir": f"/tmp/run/{sid}",
+        "run_dir": str(cfg.parent / "run" / sid),
+        "cwd": str(work_dir),
+        "effort": "high",
         "close_on_done": 0,
         "excluded_families": None,
         "prompt_source": None,
@@ -148,7 +158,7 @@ def _seed_session(store: Store, cfg: Path, sid: str, *, role: str, login_id: str
         "observed_scope": login_scope,
         "usage": {"seven_day": {"utilization": 0.2}, "extra_usage": {"is_enabled": False}},
     }
-    with store.write("state") as tx:
+    with store.write(start_write_modules()) as tx:
         state_sessions.start(tx, core_row=row, preflight=pre)
 
 
@@ -394,3 +404,132 @@ def test_missing_config_keys_and_systemd_unit_zero_timeouts_and_quota_wake_absen
     )
     assert rc == 0
     assert calls[-1] == ["sudo", "-n", "systemctl", "enable", "--now", "oc-login-watch.timer"]
+
+
+def _write_unit_registry(path: Path, body: str) -> Path:
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def test_install_x12_registry_driven_manager_and_fail_closed_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """X-12: install derives system/user manager solely from ONE unit registry and refuses fail-closed before running."""
+    # 1. Default config/field_ownership.toml declares system -> /etc/systemd/system + sudo -n systemctl.
+    default_cmds = oc_login_watch.install_commands()
+    assert default_cmds[0] == ["sudo", "-n", "tee", "/etc/systemd/system/oc-login-watch.service"]
+    assert default_cmds[-2:] == [
+        ["sudo", "-n", "systemctl", "daemon-reload"],
+        ["sudo", "-n", "systemctl", "enable", "--now", "oc-login-watch.timer"],
+    ]
+
+    # 2. Synthetic user-manager registry routes default unit_dir to ~/.config/systemd/user with zero sudo -n.
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    user_reg = _write_unit_registry(
+        tmp_path / "user-registry.toml",
+        '[[units]]\n'
+        'unit = "oc-login-watch.service"\n'
+        'owner_unit = "unit3"\n'
+        'manager = "user"\n'
+        'class = "timer_job"\n'
+        'timer = "oc-login-watch.timer"\n'
+        'halt_class = "pause"\n',
+    )
+    expected_user_dir = fake_home / ".config" / "systemd" / "user"
+    written: dict[str, str] = {}
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, *, input=None, **_kw):
+        calls.append(list(cmd))
+        if len(cmd) >= 2 and cmd[-2] == "tee":
+            assert isinstance(input, str) and input
+            written[Path(cmd[-1]).name] = input
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    rc = oc_login_watch.install(
+        run=fake_run,
+        user="dan",
+        home=str(fake_home),
+        base_posix_path=("/usr/bin", "/bin"),
+        registry_path=user_reg,
+    )
+    assert rc == 0
+    assert not any("sudo" in c for c in calls)
+    assert calls == [
+        ["mkdir", "-p", str(expected_user_dir)],
+        ["tee", str(expected_user_dir / "oc-login-watch.service")],
+        ["chmod", "0644", str(expected_user_dir / "oc-login-watch.service")],
+        ["tee", str(expected_user_dir / "oc-login-watch.timer")],
+        ["chmod", "0644", str(expected_user_dir / "oc-login-watch.timer")],
+        ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "enable", "--now", "oc-login-watch.timer"],
+    ]
+    assert 'ExecStopPost=/bin/bash "' in written["oc-login-watch.service"]
+    assert "engine stopped" in written["oc-login-watch.service"]
+    for banned in ("TimeoutStartSec", "TimeoutStopSec", "RuntimeMaxSec", "WatchdogSec"):
+        assert banned not in written["oc-login-watch.service"]
+        assert banned not in written["oc-login-watch.timer"]
+
+    # Dry-run resolves default unit_dir from registry without raising or invoking runner.
+    assert oc_login_watch.install(
+        dry_run=True,
+        user="dan",
+        home=str(fake_home),
+        base_posix_path=("/usr/bin", "/bin"),
+        registry_path=user_reg,
+    ) == 0
+    dry_out = capsys.readouterr().out
+    assert f"# {expected_user_dir / 'oc-login-watch.timer'}" in dry_out
+    assert "systemctl --user enable --now oc-login-watch.timer" in dry_out
+
+    # 3. Missing timer row refuses with ValueError BEFORE any command runs.
+    other_reg = _write_unit_registry(
+        tmp_path / "other-registry.toml",
+        '[[units]]\n'
+        'unit = "oc-other.service"\n'
+        'owner_unit = "unit3"\n'
+        'manager = "system"\n'
+        'class = "timer_job"\n'
+        'timer = "oc-other.timer"\n'
+        'halt_class = "pause"\n',
+    )
+    calls.clear()
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        oc_login_watch.install(run=fake_run, registry_path=other_reg)
+    assert calls == []
+
+    # 4. Unreadable (missing file and corrupt TOML) registry refuses with ValueError BEFORE any command runs.
+    with pytest.raises(ValueError, match="registry_unreadable"):
+        oc_login_watch.install(run=fake_run, registry_path=tmp_path / "missing-registry.toml")
+    assert calls == []
+
+    corrupt_reg = _write_unit_registry(tmp_path / "corrupt-registry.toml", "[[units]\nbroken = \n")
+    with pytest.raises(ValueError):
+        oc_login_watch.install(run=fake_run, registry_path=corrupt_reg)
+    assert calls == []
+
+    # 5. Mismatched destination unit_dir (systemd/user vs manager=system, and systemd/system vs manager=user).
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        oc_login_watch.install(run=fake_run, unit_dir=tmp_path / "systemd" / "user")
+    assert calls == []
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        oc_login_watch.install(run=fake_run, unit_dir=tmp_path / "systemd" / "system", registry_path=user_reg)
+    assert calls == []
+
+    # 6. Mismatched .timer template content (# manager: user vs registry manager=system) refuses BEFORE any command runs.
+    fake_scripts = tmp_path / "fake_scripts"
+    (fake_scripts / "systemd").mkdir(parents=True)
+    (fake_scripts / "systemd" / "oc-login-watch.service").write_text(
+        (SCRIPTS / "systemd" / "oc-login-watch.service").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (fake_scripts / "systemd" / "oc-login-watch.timer").write_text(
+        "# manager: user\n[Unit]\n[Timer]\nOnBootSec=2min\n[Install]\nWantedBy=timers.target\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(oc_login_watch, "_SCRIPTS", fake_scripts)
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        oc_login_watch.install(run=fake_run, unit_dir=tmp_path / "neutral")
+    assert calls == []
