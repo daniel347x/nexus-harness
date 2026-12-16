@@ -1,6 +1,6 @@
 # Adding a subscription provider
 
-> Destination 2 draft against locked Unit 6 and F1/F3 contracts at `d2/part2 @ 51fe65433`; pending 10d source-edge reconciliation and C7 activation.
+> Destination 2 draft reconciled against joined Unit 6 (`A3`, `A4`, `F1`/`F3`) code at `d2/part2 @ 271adb461`; pending 10d source-edge reconciliation and C7 activation.
 
 A new plan or second account joins the existing provider catalog, subscription registry, native authentication, usage reader and seat chooser. Do not build a private meter or a second pool-selection path. The operating entry is [ap:TT2OT8]; Unit 6 [ap:HC042L] and Database Design [ap:CQBBJZ] own the contract. Architecture: [provider billing](architecture/opc-provider-billing.md), [pool choice](architecture/opc-pool-choice.md) and [allocator](architecture/opc-allocator.md).
 
@@ -46,7 +46,7 @@ Register the adapter in `oc_subscriptions`, its schema/example entry and recorde
 
 Helpers choose among the subscription pools **by room left** through `choose_seat` (b1), which reads each candidate pool's own provider usage answer at the start act. R5's one rule does the spread; prompts and callers cite it rather than implementing another ranking.
 
-The chooser applies program/global closure facts through `alloc_global_closures`, the program's exclusions and its declared ladder. A failed or partial read is `not known` for that start, not free capacity. `sessions.pool` records the pool the start actually selected. Background admission uses `background_seat_policy.resolve` and `alloc_session_background`, with exact declared roles/launchers and recorded parent/fork-source facts.
+The chooser applies each program's temporary pool closures from `Room.allocator(program)` (`alloc_program_policy.closed_families`), `programs.excluded_families`, and the declared ladders (`alloc_ladders` / `alloc_ladder_rungs`). A failed or partial read is `not known` for that start, not free capacity. `sessions.pool` records the pool the start actually selected. Background admission uses `background_seat_policy` (`neon_allowed` / `check_launch`) as the sole home of Dan's Neon background ban, validating `config/allocator-providers.json`'s `background_work` table (`standing_roles`, `rows`, `launchers`) plus one-hop stored parent/fork-source `seat` and `row`, with zero dedicated database table.
 
 Move on only for the chooser's named pre-effect refusal. A provider error after a session exists is not silently retried on a different pool. An explicit model choice still obeys the program's closures and admission.
 
@@ -56,7 +56,7 @@ OpenRouter cash is closed at C7 under Dan's [ap:IS1M0D]. That is not a ban on a 
 
 ## 5 · Switches and renewal
 
-`oc_chatgpt_accounts.use_account` is the one ChatGPT switch act for CLI and App. It reports activation and verification separately. Verification dispatches a rowed session with M1; OpenCode's durable record of M1's turn supplies the result, its event feed only the wakeup, and R11 supplies any admitted wire-account binding.
+`oc_chatgpt_accounts.use_account` is the one ChatGPT switch act for CLI and App (R18 three-step act, with no synthetic verification turn under `[ap:95BZJ7]`): (1) observational `GET /api/integration` preflight (not engine CAS; last writer wins; refuses `conflict` or `not_known` with zero POST when `expected_active_id` mismatches or is unread), (2) `POST /api/credential/‹id›/activate` (zero auto-retry and zero rollback; a lost reply reports `not_known`), and (3) immediate live `GET /api/integration` readback, returning `phase: "switched"` and `verification: "switched_not_verified"`. The next real turn proves the saved login, with R11 `proxy_exchanges` supplying admitted on-wire account evidence.
 
 A provider authentication error does not identify a saved login unless the owned causal binding proves it. An unbound refusal or uncertain result stays `not known`; switch-back is an explicit press, not an inferred repair. A lost native activation reply is likewise uncertain.
 
@@ -66,7 +66,7 @@ Grok refresh is explicit:
 oc.sh usage --provider grok --renew
 ```
 
-It dispatches its verification turn through the same shared read. Only a successful result on the requested Grok model proves renewal; the meter is then read at that act. Ordinary meter reads never start a model call. Other credential renewals use their owners' explicit native login acts.
+`oc_usage_grok.refresh` dispatches one rowed OpenCode Grok session via `oc_seat.dispatch_two_tx` (`close_on_done=0`) and immediately reads the live Grok billing meter at that act. Ordinary meter reads and timers never start a model call. Other credential renewals use their owners' explicit native login acts.
 
 ## 6 · Prices, reports and proof
 

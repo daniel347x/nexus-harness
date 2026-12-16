@@ -1,6 +1,6 @@
 # The sentinel tripwire
 
-> Destination 2 draft against locked Unit 8, F5/F8 and chrsw-b contracts at `d2/part2 @ 51fe65433`; pending 10d source-edge reconciliation and C7 activation.
+> Destination 2 draft reconciled against locked Unit 8, F5/F8, chrsw-b and `[ap:95BZJ7]` contracts at `d2/part2 @ 271adb461`; `O9`/`O10` client edges remain pending 10d source-edge reconciliation and C7 activation.
 
 The tripwire complements [backups](backup.md) and the [delete guard](delete-guard.md). A sentinel's deletion or move trips the watcher. Existing command scopes are frozen and running turns interrupted; recovery can still use the ordinary memory-capped shell before the halt is lifted. This is Route (a), not a command whitelist or a second recovery tool.
 
@@ -28,7 +28,6 @@ oc.sh tripwire mode off|observe|halt
 oc.sh tripwire place
 oc.sh tripwire trip --reason-file F
 oc.sh tripwire resume [--kill-pid P …] [--force]
-oc.sh tripwire check-unit UNIT
 oc.sh tripwire drill [--popup]
 oc.sh tripwire install [--mode M]
 ```
@@ -44,13 +43,13 @@ oc.sh tripwire install [--mode M]
 5. Freeze existing leaf scopes a second time after the interrupts, before sending the trip notice. Record the exact outcomes.
 6. The watcher runs its notice act as `job:oc-tripwire`: direct keyed `Mail.send` to `role:primary`, with the incident, recovery commands and Dan's standing word [ap:9P73OJ]. The popup and recorded errors do not replace the message row.
 
-The one timer registry is `config/field_ownership.toml`, including each unit's manager and `halt_class` (`pause` or `run`). `oc.sh tripwire check-unit` validates every timer at enable/update time. A pre-run `ExecStartPre=` check belongs strictly to the three `run` observer services: `usage-db-sample`, `oc-upgrade-watch` and `oc-infra-watch`. It is never added to a `pause` service or any `wsl-backup-*` service.
+The one timer registry is `config/field_ownership.toml`, including each unit's manager and `halt_class` (`pause` or `run`). Every timer installer checks its unit against that registry at enable/update time (no separate `check-unit` verb). A pre-run `ExecStartPre=` check belongs strictly to the three `run` observer services: `usage-db-sample`, `oc-upgrade-watch` and `oc-infra-watch`. It is never added to a `pause` service or any `wsl-backup-*` service.
 
 ## What can work while halted
 
 The Manager and its recovery worker retain full capped shell access: investigate, use the whole of `oc.sh backup restore`, stop/start the relevant owner, explicitly close a session with `oc.sh seat close ‹S›`, and request `oc.sh tripwire resume`. No uncapped escape or special MCP adapter is needed.
 
-Dan's standing recovery instruction [ap:9P73OJ] calls for an Opus 5.5 max recovery fork, or a forklifted quick program when the Manager's context is low. The primary starts it through the normal quick self-fork door with `--halt-recovery`, the appropriate row, and the ordinary start protections. Where its context requires an override, use Unit 2's locked context-override flag; its spelling is reconciled at 10d rather than guessed here.
+Dan's standing recovery instruction [ap:9P73OJ] calls for an Opus 5.5 max recovery fork, or a forklifted quick program when the Manager's context is low. The primary starts it through the normal quick self-fork door (`oc.sh seat quick --fork-self`, with `--override-context` when context requires an override; `scripts/oc_seat.py`), the appropriate row, and the ordinary start protections. The `O9`/`O10` `--halt-recovery` client wiring remains pending 10d reconciliation.
 
 The X-13 registration is `operations.halt_recovery_sessions`: the primary's halt-recovery start records the incident/session pair at X1, and its child starts inherit registration there. It is not inferred from a title, a parent walk or a message key.
 

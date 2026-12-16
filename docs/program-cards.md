@@ -1,6 +1,6 @@
 # Program cards and the stop verb
 
-> Destination 2 draft against locked Unit 5, Core, F5/F8 and CH-W contracts at `d2/part2 @ 51fe65433`; pending 10d source-edge reconciliation and C7 activation.
+> Destination 2 draft reconciled against joined Unit 5, Core, F5/F8, CH-W and `[ap:95BZJ7]` contracts at `d2/part2 @ 271adb461`; pending 10d source-edge reconciliation and C7 activation.
 
 The card is a readable account of a program, not its lifecycle oracle. `CardsStore` owns `prog_cards`, `prog_owed` and its owner rows; `ReportsStore` owns reports and report links. Every reader asks Room. `program_cards.py` renders those facts to the card page in one direction; neither a hand-edited note nor a local JSON projection is imported as truth.
 
@@ -55,7 +55,7 @@ The note shows Purpose, Progress, Result, Seal request, Reports and Owed as appl
 - `oc.sh pause "[ap:P]" --until T` or `--forever` records the pause; `--clear` removes it. The card refresh shows it. The program root is not a second pause display.
 - `oc.sh seal "[ap:P]"` calls the one seal act, then `oc_seal.finish` on exactly the cohort that transaction returned. It records lifecycle, returns waiting messages, ends the program's seat hold and requests closes; it does not scan sessions again after commit.
 - The X7 seal hook removes the allocator queue entry and lifts the program's holds in the admitted transaction. CH-W clears `operations.program_waits` through X7; a non-sealing lead done-stop clears that mark through X5.
-- `oc.sh room reopen "[ap:P]"` is the primary's reopen act. The post-archive gate refuses a program whose record has already left; an archived quick program's follow-up is a new quick program citing it.
+- `oc.sh room reopen "[ap:P]"` is the primary's reopen act (calling `X12`'s purge fence; it makes no archive check, while archiving refuses any program that is still open under `[ap:95BZJ7]` — an archived quick program's follow-up is a new quick program citing it).
 - `oc.sh promote "[ap:P]"` changes quick to full through the owning act, without replacing its card.
 
 Workflowy archiving is the daily archive owner's work after retention, not a foreground seal child. Developer-root cleanup uses Unit 7's recorded `dev_roots`, not a seal-time prose list. App Seal/Reopen admission belongs to the separate F4 door contract; this draft does not choose it.
