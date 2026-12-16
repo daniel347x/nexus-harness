@@ -1,28 +1,11 @@
-"""The series relay's one schema (Tail Packet 3 §4.2): ``relay_meta`` and the sixteen physical ``relay_*`` tables.
+"""The series relay's one schema: the sixteen physical ``relay_*`` tables (v2).
 
-A series replaces the legacy ``~/.local/state/opencode-companion/relay/<CORE>.json`` + ``.lock`` pair: one typed
-root row (``relay_series``) with its standing lines, structured piece plan, legs (their start attempts and the
-popped unstarted legs), hand-ups (and their refs), evaluations, delegated piece checks (and their phase container),
-audits (and their Work Order items), recorded test runs, acceptance recordings and chronological series orders
-beside it. Every field the live code ever scraped out of a name, a note or a Markdown block is a typed column or a
-whole-value JSON column here, and no predicate reads inside the JSON: ``own_sessions_json``,
-``assigned_pieces_json``, ``pieces_done_json``, ``depends_on_json``, ``done_when_json`` and ``config_json`` are
-validated by ``json_valid`` and read whole in Python, so the schema carries zero ``json_extract``, zero opaque
-state blob and no v1 to v2 rebuild.
-
-Two handle CHECKs, one per column family: ``_ap_check`` pins a true AP-only identity or ruling column to a whole
-``[ap:CORE]`` handle, and ``_handle_check`` accepts either an AP or a canonical 36-character lowercase UUID on every
-Workflowy socket, evidence-home and capture-adoption column (a socket may be a mapped node UUID, and a crash-recovery
-witness may cite either form).
-
-What a caller learns:
-
-- ``SCHEMA_NAME`` (``"relay"``) and ``RELAY_SCHEMA`` (one version step holding every table and index, applied by
-  ``store.schema("relay", RELAY_SCHEMA)``).
-- ``ensure(store)``: apply the schema; on a ``Store.reader()`` verify its version and never write.
-- The closed vocabularies of every enumerated column, and the pure normalizers the writer and the one-time importer
-  share (``canon_ap``, ``normalize_role``, ``normalize_confidence``, ``normalize_verdict``,
-  ``validate_piece_risk_route``), so a legacy spelling is normalized in exactly one place.
+Step 1 keeps the pre-C7 schema for existing stores; Step 2 (Destination 2 breaking step,
+floors 2/2) drops ``relay_meta``, legacy owner columns, ``stall_minutes``/``unknown_minutes``,
+and ``first_input_*``/wait/stall columns, and adds ``attempt_num``, ``m1_message_id``, and
+``back_message_id`` on ``relay_legs``, ``relay_piece_checks``, and ``relay_audits`` while
+preserving ``CHECK(record_format IN (1, 2, 3))`` (terminal format-1/2 history remains readable
+in ``status``), ``relay_legs_session_idx``, and ``relay_leg_handups``.
 """
 from __future__ import annotations
 
@@ -636,18 +619,63 @@ RELAY_SCHEMA: tuple[tuple[str, ...], ...] = (
         "PRIMARY KEY(series_ap, seq))",
         "CREATE INDEX IF NOT EXISTS relay_series_orders_kind_idx ON relay_series_orders(series_ap, order_kind, seq)",
     ),
+    (
+        # Version 2 (Destination 2 U8-P6 breaking step): drop relay_meta, owner_*, stall/unknown limits,
+        # and first_input_*/wait/stall columns; add attempt_num, m1_message_id, back_message_id CAS columns
+        # on relay_legs, relay_piece_checks, and relay_audits. Preserves CHECK(record_format IN (1, 2, 3)),
+        # relay_legs_session_idx, and relay_leg_handups.
+        "DROP TABLE IF EXISTS relay_meta",
+        "ALTER TABLE relay_series DROP COLUMN owner_pid",
+        "ALTER TABLE relay_series DROP COLUMN owner_start",
+        "ALTER TABLE relay_series DROP COLUMN owner_boot_id",
+        "ALTER TABLE relay_series DROP COLUMN stall_minutes",
+        "ALTER TABLE relay_series DROP COLUMN unknown_minutes",
+        "ALTER TABLE relay_legs DROP COLUMN unknown_since",
+        "ALTER TABLE relay_legs DROP COLUMN last_wait_code",
+        "ALTER TABLE relay_legs DROP COLUMN last_wait_text",
+        "ALTER TABLE relay_legs DROP COLUMN stall_status",
+        "ALTER TABLE relay_legs DROP COLUMN stall_detail",
+        "ALTER TABLE relay_legs DROP COLUMN stall_value_json",
+        "ALTER TABLE relay_legs DROP COLUMN first_input_session",
+        "ALTER TABLE relay_legs DROP COLUMN first_input_answer",
+        "ALTER TABLE relay_legs DROP COLUMN first_input_witness_json",
+        "ALTER TABLE relay_legs DROP COLUMN first_input_retained",
+        "ALTER TABLE relay_legs DROP COLUMN first_input_at",
+        "ALTER TABLE relay_legs ADD COLUMN attempt_num INTEGER NOT NULL DEFAULT 1 CHECK(attempt_num >= 1)",
+        "ALTER TABLE relay_legs ADD COLUMN m1_message_id INTEGER NULL",
+        "ALTER TABLE relay_legs ADD COLUMN back_message_id INTEGER NULL",
+        "ALTER TABLE relay_piece_checks DROP COLUMN unknown_since",
+        "ALTER TABLE relay_piece_checks DROP COLUMN last_wait_code",
+        "ALTER TABLE relay_piece_checks DROP COLUMN last_wait_text",
+        "ALTER TABLE relay_piece_checks ADD COLUMN attempt_num INTEGER NOT NULL DEFAULT 1 CHECK(attempt_num >= 1)",
+        "ALTER TABLE relay_piece_checks ADD COLUMN m1_message_id INTEGER NULL",
+        "ALTER TABLE relay_piece_checks ADD COLUMN back_message_id INTEGER NULL",
+        "ALTER TABLE relay_audits DROP COLUMN unknown_since",
+        "ALTER TABLE relay_audits DROP COLUMN last_wait_code",
+        "ALTER TABLE relay_audits DROP COLUMN last_wait_text",
+        "ALTER TABLE relay_audits DROP COLUMN first_input_session",
+        "ALTER TABLE relay_audits DROP COLUMN first_input_answer",
+        "ALTER TABLE relay_audits DROP COLUMN first_input_witness_json",
+        "ALTER TABLE relay_audits DROP COLUMN first_input_retained",
+        "ALTER TABLE relay_audits DROP COLUMN first_input_at",
+        "ALTER TABLE relay_audits ADD COLUMN attempt_num INTEGER NOT NULL DEFAULT 1 CHECK(attempt_num >= 1)",
+        "ALTER TABLE relay_audits ADD COLUMN m1_message_id INTEGER NULL",
+        "ALTER TABLE relay_audits ADD COLUMN back_message_id INTEGER NULL",
+    ),
 )
 
 
-def ensure(store: Store) -> None:
-    """Apply ``relay``; on a ``Store.reader()`` verify the version and never write."""
+def ensure(store: Store) -> int:
+    """Apply ``relay`` v2 (floors 2/2); on a ``Store.reader()`` validate reader floors without writing."""
     if getattr(store, "read_only", False):
-        rows = store.read("SELECT version FROM engine_schema WHERE name = ?", (SCHEMA_NAME,))
-        if rows and int(rows[0][0]) >= len(RELAY_SCHEMA):
-            return None
-        raise StoreError(f"{SCHEMA_NAME} is not applied and a read-only store cannot apply it")
-    store.schema(SCHEMA_NAME, RELAY_SCHEMA)
-    return None
+        store.check_reader_floors()
+        return store.schema(SCHEMA_NAME, RELAY_SCHEMA)
+    return store.schema(
+        SCHEMA_NAME,
+        RELAY_SCHEMA,
+        min_writer_version=len(RELAY_SCHEMA),
+        min_reader_version=len(RELAY_SCHEMA),
+    )
 
 
 # ------------------------------------------------------------------------------ pure normalizers
