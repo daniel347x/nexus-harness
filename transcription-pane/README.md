@@ -1,4 +1,4 @@
-# transcription-pane: Transcription Control for OpenCode / Claude
+# transcription-pane: Manager App for OpenCode, Claude and Neon
 
 > **Activation & live-snapshot verification:**
 > The Manager App server executes loaded Python from the published `origin/main` snapshot bound at
@@ -13,13 +13,12 @@
 > - **Server-executing Python changes** (`transcription-pane/*.py` or imported `scripts/**/*.py`),
 >   and any browser/NEXUS change paired with them: the server holds the startup `(C0, N0)` pair and
 >   shows a compact expandable amber title-bar notice (`↻ App restart needed ▾`, or a warning row on
->   `/m`) until `bash transcription-pane/start.sh restart --max 1800` runs, followed by a desktop
+>   `/m`) until `bash transcription-pane/start.sh restart` runs, followed by a desktop
 >   and `/m` reload.
 > - **Verification:** never accept a landed change as live until confirming
 >   `git merge-base --is-ancestor <commit> <active_commit>` against `GET /api/pane-quiet`
 >   (`companion_source.commit` / `nexus_source.commit` for server restarts;
->   `page_source.served_companion_commit` / `served_nexus_commit` with `restart_required: false`
->   for browser-only reloads).
+>   the served page's commit-pinned asset URLs for browser-only reloads).
 
 ## Claude Manager / live history — the terminal cockpit is gone
 
@@ -158,7 +157,7 @@ or `config/session-history.json`, the archive scripts (`oc_archive_daily.py`, `o
 and 📦 ARCHIVING [ap:8AWIWO], updates that tab, its Glossary terms and `checked` too; the test reads the unit files and
 the three config files, so a changed schedule or limit fails it until the tab says the same.
 Maintainer guide: ❓ IN-APP HELP [ap:41RJSJ].
-Activation for Help content: once pushed to `origin/main`, reload the desktop App and `/m` (Help content is a browser-only static asset and follows the newest compatible published snapshot without a server restart; if server-executing Python also changed, run `transcription-pane/start.sh restart --max 1800` first). The tool inspector lives in
+Activation for Help content: once pushed to `origin/main`, reload the desktop App and `/m` (Help content is a browser-only static asset and follows the newest compatible published snapshot without a server restart; if server-executing Python also changed, run `transcription-pane/start.sh restart` first). The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
 "No tool call selected" until a tool is clicked; input above output) and moves back under
 dictation in OpenCode mode, keeping its reading position. Its top is one thin row, the tool name
@@ -485,7 +484,7 @@ block that does not parse stays the ordinary code block. Another game is one mor
 `boards` map of `message-markdown.js` (e.g. `sgf` for Go); a `pgn` block would need a move
 generator and is not drawn.
 Unchanged prose is not reparsed on polling/metadata updates. Activate with a guarded pane-server
-restart (`start.sh restart --max 1800`), then a pane page reload (save unsaved dictation first); no Claude host restart.
+restart (`start.sh restart`), then a pane page reload (save unsaved dictation first); no Claude host restart.
 The same banner carries the session's context figure as of the **last completed model
 call** — its input only (`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`;
 output is never occupancy) with an honest time, e.g. `context 348K / 1M (35%) · as of 15:29`.
@@ -625,70 +624,20 @@ their children: live/waiting, starred, active within the view window, or an unse
 not truly idle for `idle_unsealed_days` (90 by default). Managers never enter by that last rule.
 Busy/waiting sessions and their launch ancestors lead the host pages;
 the OpenCode inventory is read alongside it.
-One App follower reads the host's `changes` at most once a second while a list was asked
-for in the last minute. It builds each changed display row once and publishes an immutable
-snapshot; list requests do not call the host, build rows or take the conversation lock.
-Initial fills read Managers before the week. A warm host restart keeps the last list visible
-while the follower refills and diffs it; only a new App process, host store or reversed host
-version changes the App's token instance.
-Each host view is read once through its byte-bounded pages, painting the first page immediately.
-Then the browser follows `since=version` every three seconds, merging changed `executionId`s and
-removing rows that left that view. A foreign/expired version or an oversized delta becomes a full
-answer; its cursor pages send no `since`, and the final page supplies the next version.
-An expired cursor restarts at the next ordinary poll, never immediately. Everything live selects all ages.
+The App keeps no background follower, RAM snapshot, or long-poll `/api/cards` hold: each HTTP
+request reads `Room` and `MarkStore` directly (and V2 routes `/api/v2/sessions/<sid>`,
+`/api/v2/programs/<P>/card`, and `/api/v2/marks` run in-process inside `oc-manager-app.service`).
+Conversation rows come straight from each engine's recorded source (`scripts/claude_records.py`,
+`scripts/agy_records.py`, `scripts/opencode_records.py`), with no directory scan or wall-clock
+timeout budget.
 **Last 7 days · 30 days · Everything live** selects the live scope, desktop and phone Programs.
 On desktop (embedded or `/sessions`), **⤢** immediately right of **Show** toggles a compact Programs header: only the Show row remains above the list, hiding New Manager/sub-session and their forms/status, quota, live-scope selector, host/activity captions, list info and stored native history; a nonempty notice still shows, and every list section, filter and fold works as before. The conversation top row's ＋ and ↳, and the box opened from them, are outside it.
 Press **⤡** to restore the header with open forms and drafts untouched; the desktop choice is remembered in this browser across reloads.
 Phone Programs has the same button at the right end of **Show**: it maximizes the pane, hiding the
 live-scope row and other header extras, leaving Show and the tiny activity/updated line. Press it
 again to restore. The pinned Manager family remains its own foldable list section.
-The same sidebar top bar has one quiet host caption while work is behind: **host catching up · N conversations**
-for queued/running row sets, otherwise **host busy · lag X s** when the host's last-60-second maximum
-one-second wake-up lag exceeds one second. It disappears on the next clear inventory answer
-or in 📦 History. Unreadable sets do not keep the catch-up count on forever; their
-per-conversation damaged-rows line stays. Every list answer's optional `hostLoad` forwards only
-`rows_behind_sets` and `loop_lag_ms_max_60s` from the follower's ten-second health observation.
-Directly beside it in desktop and phone Programs, `#sessions-reaping` paints the reaping line
-(`Reaping: resident N · past grace N · watch items N · oldest …`) combining cached host
-`health.lifecycle` with read-only watch-queue counts (`Meta.reaping`), hiding in 📦 History.
-Closed resumable host sessions read `closed · resumable`, apart from forgotten (`gone`) sessions.
-Each desktop and phone page holds one `GET /api/cards?ids=…&since=V&hold=25` request against
-`ClaudeList`'s card map instead of polling `/api/claude/state` on a 2 s / 1 s clock; conversation
-events read on their 600 ms / 1 s clocks only while `card.turn` is in progress, otherwise once
-when the card's version moves and then stop. Parked card requests answer `503` immediately on
-server shutdown and answer at once with every requested card on a foreign instance token.
-`host.rowsAsOf` dates the last complete follow. A reader behind by more than ten seconds says
-`stalled`, an App observation, not a claim that the host is down.
-An older host/server without load simply shows no caption. Host and pane activate independently:
-a guarded host restart, then the guarded pane-server restart and a desktop/phone page reload.
-`/api/claude/sessions` without `since` pages a full snapshot, in current-work-first order,
-at 200 rows or 4 MiB of encoded rows per page. Its cursors pin that snapshot for 120 seconds
-from last use, independently of other tabs. `since=instance.seq` returns only changed rows
-and removed execution ids from the App's ten-minute change log; a foreign or expired token,
-or a delta above 500 rows or 4 MiB, returns a full list instead. Exact `executionId` or `uuid`
-lookups return one row or an empty list, never a whole-list walk. A row not yet in the snapshot
-(a just-launched Manager) is read by the asking request itself (the lookup lane: one stored read,
-one per id at a time, at most four across the App), never by waiting on the follower's lap; the
-follower's next lap takes it into the snapshot. A lap of 30 s or more logs its wall and its own CPU time.
-Host row builds and labels never take the conversation's `history_lock`.
-Host `createdAt` uses `first_launched_at`, then `context_generation_started_at`, then `last_activity_at`,
-not a transcript lookup. Transcript-derived Manager letters remain: found labels are cached, and the
-display-head caches use only their own short map lock, never held across file IO or conversation reads.
-An already labelled or non-Manager host row never locates a native transcript for cosmetic metadata.
-Host turn details come only from the existing visible-row `/api/claude/turns` read,
-not from list replies, including a legacy request with `details=1`. Native history keeps its
-own explicit path. Browser reads retain their twelve-second observation budget and no
-half-second retry burst. A view's first fill waits at most ten seconds; a sleeping follower's
-first request waits at most two seconds for one follow, then receives the snapshot and its time.
-Aborting that HTTP request does not cancel native execution; no execution timeout policy is added.
-There is no separate Claude activity read, browser health poll, setting, dialog or work gate.
-Desktop Manager family follows `role=Manager&since=version` on its separate ten-second cycle;
-the `/m` Claude Manager strip follows every three seconds. Cards and trimmed counts stay on
-the separate ten-second sidebar cycle, with trimmed's existing minute/five-minute gate.
-The editor's target recovery, launch adoption, phone session finder and Standing agents read
-one `executionId` or `uuid`; a native-only UUID uses the existing exact binding route.
-Each host-list lane skips an in-flight read and waits three seconds after its answer or failure;
-there is no half-second retry burst. The browser keeps its 12 s per-read abort and its 8 MiB page limit.
+`/api/claude/sessions` reads `Room.open_sessions(engine='claude')` (or `Room.sessions_overlapping`
+when `since` and `until` are supplied) per request without a snapshot cache or follower lap.
 Last-good rows stay: **Claude host not answering since HH:MM:SS (a restart takes about 10 s) ·
 showing the list as of HH:MM:SS**, **re-reading the Claude list · showing the list as of HH:MM:SS**,
 or **list as of HH:MM:SS · the App's reader is behind**. A non-`ok` host state makes running
@@ -1193,8 +1142,8 @@ estimates a missing first), and OpenCode's session `createdAt` to `max(updatedAt
 estimate, disclosed on the meters. Any member's unknown/unread endpoint keeps that program endpoint
 and duration unknown (`—`), including a still-scanning Claude transcript; no partial prefix is presented
 as a short run. Duration ends at the latest turn, never the seal or now, and a later follow-up does
-not reset age (it brightens the name). The App follower supplies health, never a browser read per
-program or continuation; an older/unavailable health reply disables fading without blocking rows.
+not reset age (it brightens the name). Program health is read per request from `Room` with no App
+follower; an unavailable health reply surfaces by name without silently fading rows.
 No browser request, timer or cache is added. Activate with a pane-server restart and page reload.
 
 Open/closed choices per program, Conductor and seat use this browser's existing fold store
@@ -1343,13 +1292,9 @@ own compact preview (`opcToolPreview`) and its time as the row says it (`opcTool
 a finished call, `… so far` for one running now (no result yet while the session is busy), `no result yet` when the
 session is not busy. A glance is read when it opens and again every 5 s while it stays open (at most eight open
 glances, one read at a time, the list redrawn only when what a glance shows changed); a closed glance is never read,
-and no glance is ever part of the inventory, activity or telemetry reads. The glance's (and the header's) **Open in CodeNomad** (round 8) shows that session in the CodeNomad page
-beside the pane: the pane server holds one request (`codenomad_focus.FocusRequests`), and our Chrome
-extension (`session-focus.js`, 0.1.13) on the page whose workspace tab holds the session's folder
-claims it, clicks that tab and the session's row, and reports back. The button reads pending →
-"✓ shown in CodeNomad" or "✗ ‹what was missing›". With no tab for that folder it says "Open the
-CodeNomad tab for ‹folder›", and the request waits up to a minute, completing by itself once the tab
-is open. With no CodeNomad page answering, it says so. OpenCode uses the same whole-unit universe as Claude;
+and no glance is ever part of the inventory, activity or telemetry reads. CodeNomad integration
+(`codenomad_focus.py`, `/api/focus-request`, `/claim`, `/report`) is retired and removed alongside
+CodeNomad itself. OpenCode uses the same Room-backed universe as Claude;
 Everything live lists every nonparked session without an age or row cap. OpenCode is read by the pane server (below), beside the
 Claude list and never in front of it: OpenCode down or slow leaves the Claude rows as they are,
 with an "OpenCode unavailable" line in the program sections and Quick workers and helpers (and earlier OpenCode rows marked "last known").
@@ -1709,51 +1654,15 @@ the conversation event pages (`/events`), other types and the `/oc/` relay stay 
   `reconciled` — the whole retained entries of requested cores an earlier clear or unstar had already made
   inactive — beside an empty `cleared`, so Undo keeps its exact entries either way (the page pushes `cleared` and
   `reconciled` together; restoring `reconciled` entries is the same exact Undo).
-- `GET /api/program-cards` also carries the page's `seals`: `{sealed: {CORE: {sealed_at, seal, via, outcome}}, reopened: [CORE…],
-  queue, scan_as_of}`, from the Library seal index and the seal queue, never Workflowy, on the same revision as its cards.
-  `GET /api/program-seal` answers
-  the same block plus `scan` (the last status scan: every unsealed program's status word, 🗄️ `archived`, `accepts`,
-  `session_stars`, and the hourly `seal_notes` check). `POST /api/program-seal` (same-origin JSON, schema 1) takes
-  `{action:"seal", via:"app:phone"|"app:desktop", items:[{core, outcome:"auto"|"completed"|"stopped", clear_star}],
-  batch?}`, `{action:"unseal", via, cores}` (a seal of that core still queued is cancelled instead),
-  `{action:"cancel", ids | batch}` (entries not yet started), `{action:"resume"}` and `{action:"dismiss", ids}`, and
-  answers the `seals` block. The route never runs the seal script itself: one `SealQueue` worker (`seal_queue.py`)
-  does, one `oc.sh seal … --via app:… --json` child at a time, two seconds apart, each with a 10-minute
-  process-group deadline. On Linux, seal and status-scan children die with the pane thread that
-  started them; a deadline or abandoned read kills and reaps only that child's process group.
-  The queue lives in the Library (`app-marks/seal-queue.json`, lock
-  `seal-queue.json.lock` under `lock_dir`) and survives a restart: an entry that was running is looked at again ten
-  minutes later (the script looks before it writes). An `account` refusal pauses everything until Resume and nothing
-  is re-sent; two deadlines, or two unwritable-seals-Dock refusals, in a row pause too; an `uncertain` reply runs
-  again after ten minutes; every other refusal stays on its row. A Seal all leaves the History copy to the daily
-  sweep (`--no-archive`). `SealScan` runs `oc.sh seal --unsealed --json --root-cache PATH` (nice 19) a minute
-  after start and every 30 minutes, independently of `universe_idle_scan_minutes`, with a five-minute
-  process-group deadline and `--seal-notes` hourly, keeping the last answer when one fails. It passes the last
-  `--changed-since MARK` between full scans at start and every 24 hours. The child alone reads and replaces
-  `$XDG_STATE_HOME/opencode-companion/pane/seal-roots.json` (the usual `~/.local/state` when unset):
-  `{CORE: {version, root, read_at}}`. Only unchanged Workflowy root reads are reused; cards, seal lines, session
-  stars and every status judgment are refreshed each scan. Missing cache entries and unindexed programs are read;
-  an unreadable root file or Program Core makes the whole scan full. The pane retains MARK, never the root file's
-  contents. The child's JSON returns the next MARK under `changed_since` (URL-safe base64 of the JSON
-  `{CORE: version}` map, or `null` without readable Program Core); an unreadable MARK also scans fully.
-  Without the new flags, CLI callers keep the existing listing output and exit codes.
-- **Release uses that same queue and route**, not a release store or another poll. In Programs and the shared Running
-  strip (desktop and phone), an unsealed program's ⋯ offers **📤 Release** beside Seal; the selection bar's
-  **Actions ▾** offers it for the same eligible programs. A half-written seal that offers Finish, a sealed program,
-  an already-queued program and 📦 History offer no Release. It records Dan's word, with the device and reason
-  `pressed Release in the Manager App`: for full programs, already-frozen finished pages may leave at the daily archive
-  after the two-day grace; unfinished and pinned pages stay, and later work cancels the release. The shared tooltip
-  explains that Release moves no quick-program pages at the daily archive: those programs leave whole when sealed,
-  and Keep, not Release, prevents their automatic seal. A manual archive cut can still use a quick program's release. POST uses
-  `{action:"release"|"release_revoke", via, items:[{core}], batch?}`. The worker runs `oc.sh release … --by Dan --via
-  app:… --reason … --json` (`--revoke` for Undo) with the seal script's reply contract. **Revoke release** uses only
-  the last successful Release receipt retained in this queue, not a fresh claim that the release is still in force.
-  The CLI remains the Undo for releases made elsewhere or whose receipts have aged out. Card buttons and the seal
-  filters' Seal N buttons are unchanged.
-- `GET /api/pane-quiet` (loopback, no query) — `{quiet, busy}`: mutation requests in flight here (Send,
-  control, reconnect, launch, resolve, OpenCode prompt) and the page's leases. `POST /api/pane-activity` —
-  same-origin JSON `{schemaVersion:1, id, kind, active}`: the editor holds a lease (180 s, renewed) while a
-  Send, Refine, control, launch or incident resolve runs, so `start.sh restart` waits for it. Memory only.
+- `GET /api/program-seal` reads `Room.programs(include_sealed=True)` directly. `POST /api/program-seal`
+  (Class A, Dan door required) executes the owner act directly with no background `seal_queue.py`
+  worker or local queue file: `seal` calls `oc_seal.seal(..., attested_actor=True, door=door)`,
+  `unseal` and `reopen` call core `programs.reopen(..., attested_actor=True)`, `pause` and `unpause`
+  call core `programs.set_pause(..., attested_actor=True)`, and `release` / `release_revoke` call
+  NEXUS `node.freeze.release` / `node.freeze.release_revoked`.
+- `GET /api/pane-quiet` (no query) — `{quiet, busy, companion_source, nexus_source}`: tracks only
+  this process's own in-flight mutation requests (`PaneActivity.begin`/`end`). `POST /api/pane-activity`
+  and browser leases are deleted.
 - `POST /api/boom` — same-origin JSON, the U56-Boom-v1 body only (below, under *💥 Boom in View*); while one of its
   `oc.sh view --json` children runs, `/api/pane-quiet` says `/api/boom request in flight`, so `start.sh restart` waits for it.
 - `GET /api/claude/subagents` — required opaque primary/child `sessionRef`, optional
@@ -1920,9 +1829,7 @@ native inventory 4096 summaries with ≤8 newly discovered files/index refreshes
 discovery 1000 directory entries per call; one page performs ≤8 bounded scan
 operations. Every fresh native inventory read walks the folders as its own scan (up to 8 at once), so two
 readers (a second tab or another deliberate native scan) never reset each other's cursor.
-The host inventory has no record cap: the App's one follower fills summary selections once,
-then follows changes. Full App lists page its built snapshot at 200 rows or 4 MiB; deltas
-read only the change-log tail. Deltas are not paged; over 500 rows or 4 MiB they become full answers.
+Session lists are read directly from `Room` per request (with no App follower or snapshot cache).
 Held list refs remain usable while their rows or cursors are held,
 outside the ordinary 50,000-handle LRU. Complete host conversation rows read the addressed page
 plus its activity window and metadata, looking up each missing activity anchor at most once per read. A host
@@ -2025,7 +1932,7 @@ Pins and successful launch choices are shared between desktop and phone through 
 cadence). They survive reloads and restarts, with no age expiry or automatic deletion; only the top recent group
 is limited to twelve. Pinning and recording a use update independent fields under the store's existing lock.
 A failed preference save never holds a launch or changes its receipt. **Activation:** guarded pane-server
-restart (`start.sh restart --max 1800`), then reload desktop and `/m` (for both the shared marks kind and the
+restart (`start.sh restart`), then reload desktop and `/m` (for both the shared marks kind and the
 browser filtering/label assets). No OpenCode or Claude-host restart is needed for this picker.
 
 Existing genuine OpenCode Managers share **Manager Sessions** on desktop and the phone's chip
@@ -2442,8 +2349,8 @@ above goes as draft-before context), else everything. Either runs at once (⏹ C
 and only once Refine has applied its result does the ordinary Send send the whole box, to whatever Send would send it
 to: the Manager selected when it was pressed (*Bound to where it started*, below). A failed or canceled Refine, or text
 edited meanwhile, sends nothing and keeps the text; the status line then ends *Refine & Send: nothing sent*. It adds no question of its own (the legacy CodeNomad target keeps
-Send's own existing prompts), is available whenever Send is (a click on it while a Refine runs cancels that Refine),
-and holds one pane-activity lease across both steps. A field chosen while Refine waits keeps its words and caret:
+Send's own existing prompts), and is available whenever Send is (a click on it while a Refine runs cancels that Refine);
+Claude Refine's server mutation (`POST /api/note-writer`) and `POST /api/send` are tracked in flight by `PaneActivity`. A field chosen while Refine waits keeps its words and caret:
 the following Send does not treat that field as permission to focus the main draft. An ordinary uncovered RA&S or
 Send still returns focus as before. Native Claude and integrated OpenCode Send do not gain a focus return.
 On the phone, since 2026-11-24 ([ap:66SFR3], landed by [ap:3WS19Q]), RA&S's two choices live in one **Refine…** menu: the bottom row is
@@ -3189,7 +3096,7 @@ preserves the validated backend wire part once (without duplicating its body) an
 No OpenCode/proxy restart. (Historically, before startup-pinned published-source snapshots, browser-only inspector updates needed only a Pane page reload; today every Manager App change — including static assets — requires a guarded pane-server restart first, then a page reload.)
 
 For **Word wrap and size emphasis (0.1.11)**, reload the unpacked extension and CodeNomad, run a guarded pane-server
-restart (`start.sh restart --max 1800`) to bind the updated static snapshot, and reload the Pane page (save any unsaved dictation externally before reload).
+restart (`start.sh restart`) to bind the updated static snapshot, and reload the Pane page (save any unsaved dictation externally before reload).
 
 ## CodeNomad thinking level on Send
 
@@ -3257,7 +3164,7 @@ closes. Save and Delete use the captured operation's acknowledgement. New Manage
 mounted words. Wispr remains available.
 All recorders share one Read Aloud microphone handoff. Reply and note pills are views of the page's one composer
 snapshot, not additional unsent-words stores; the deferred desktop main draft strip is unchanged.
-Browser assets require a guarded pane-server restart (`transcription-pane/start.sh restart --max 1800`) first, then reload the desktop App and `/m`, including View.
+Browser assets require a guarded pane-server restart (`transcription-pane/start.sh restart`) first, then reload the desktop App and `/m`, including View.
 
 Ported from the TypingMind widget (`deepgram-typingmind-extension.js`, the "Transcription Control" widget):
 the four editable prompt parts with their anti-injection order (`static/refine-defaults.js`, now the source of truth, edited
@@ -3544,7 +3451,7 @@ of the cause of any particular missing brain dump** without its original/provide
 clipping, stored-message integrity, model context windows, and explicit saved tool-output stubs are distinct.
 These tests prove the offline pane transport, not what a dictation tool typed or a provider saw in a past incident.
 
-**Activate this safety update:** run a guarded pane-server restart (`transcription-pane/start.sh restart --max 1800`), then reload the pane page after saving any unsaved text externally (no OpenCode/proxy server restart or extension reload is required).
+**Activate this safety update:** run a guarded pane-server restart (`transcription-pane/start.sh restart`), then reload the pane page after saving any unsaved text externally (no OpenCode/proxy server restart or extension reload is required).
 
 ## ☆ Starred items (one message or tool call)
 
@@ -3778,7 +3685,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   position is not transferred between live host, native transcript and History readers; a whole-conversation scan
   has no page or elapsed-time cutoff. If the item is truly absent, it says so (on the desktop in Status messages too, for Programs hidden); a conversation no longer live (including
   a still-listed Claude trim tombstone) opens its 📦 History copy. Found nowhere, the saved copy remains. A locate whose tab has already gone still answers; it does not fail the server.
-- **Activation:** guarded pane-server restart (`start.sh restart --max 1800`, required for both server routes and static browser assets), then a desktop and `/m` page reload.
+- **Activation:** guarded pane-server restart (`start.sh restart`, required for both server routes and static browser assets), then a desktop and `/m` page reload.
 
 ### The Edit Note window (session notes and starred items)
 
@@ -4493,63 +4400,38 @@ and read by ElevenLabs in a pop-over player.
   warm) plus the first part's synthesis (4.3–6.1 s). Cost: a few cents more per long turn (each pass re-reads the cached
   history and sees the message once more): $0.090 vs $0.087 warm, $0.32 vs $0.25 cold.
 - **Activation:** every Manager App change — browser/player/native-admission assets and server changes alike —
-  requires a guarded pane-server restart (`transcription-pane/start.sh restart --max 1800`) first, then a page reload
+  requires a guarded pane-server restart (`transcription-pane/start.sh restart`) first, then a page reload
   on desktop and phone; loading A4 alone is not a live View activation.
 
 ## Running it
 
-    bash transcription-pane/start.sh            # start (WSL, 127.0.0.1:9911)
-    bash transcription-pane/start.sh stop|status
-    bash transcription-pane/start.sh restart [--max SECONDS]
+The backend is the system unit `oc-manager-app.service`, running as the configured user.
+`start.sh` is a thin systemd wrapper:
 
-**`start.sh restart` is how the pane server is restarted — required for server-executing Python changes
-(and any browser/NEXUS change paired with them) and to fetch GitHub-side merges.** Pure browser-only
-companion changes (`transcription-pane/static/*`, Help content, shared watcher JS) and already-local
-NEXUS renderer updates go live on a desktop and `/m` page reload without restarting the server, because
-HTML routes select the newest locally published `refs/remotes/origin/main` snapshot when the server's
-executing Python closure (`transcription-pane/*.py` and imported `scripts/**/*.py`) is unchanged
-(`docs/architecture/opc-runtime-code.md`). When server-executing Python and browser/NEXUS assets both
-change, the server holds the working startup `(C0, N0)` pair and displays a compact expandable amber
-title-bar notice (`page-source.js`) until restarted. `start.sh restart` refreshes both companion and
-NEXUS `origin/main`, waits for a quiet moment (`tools/pane_quiet.py`: no Send, Refine, control,
-reconnect or launch in flight in the pane on `/api/pane-quiet`, and every live Manager's reply finished
-— host records: turn closed, no Send unanswered; a Manager only waiting on a background task is quiet —
-two checks a second apart), then stops, starts on the new bound snapshots, and verifies
-`companion_source` and `nexus_source` on `GET /api/pane-quiet` (which also reports additive
-`page_source`). Once restarted, open pane tabs resync by themselves for server-only changes, and
-desktop + `/m` browser reloads load updated browser-side assets and clear any restart notice. Never
-accept a change as live until confirming `git merge-base --is-ancestor <commit> <active_commit>`
-against `GET /api/pane-quiet`. From a Manager's own turn, run it in the background (`--max 1800`): it
-restarts once that turn ends. `--max` gives up (exit 3, nothing restarted). A pane server older than
-the quiet check is waited on only for the Managers' replies, once.
+    bash transcription-pane/start.sh start
+    bash transcription-pane/start.sh stop
+    bash transcription-pane/start.sh restart
+    bash transcription-pane/start.sh status
 
-`~/.local/state/opencode-companion/transcription-pane.log` uses the same 4 MiB diagnostic bound, keeping a
-recent 2 MiB tail on overflow. `start.sh` trims an already-oversized log before launching the server and drains
-stdout/stderr through the bounded sink without changing the server PID, stop or quiet-restart behavior.
-View request timings go to `~/.local/state/opencode-companion/view-latency.jsonl` (or the same path under
-`XDG_STATE_HOME`), through that existing bounded sink on a separate log thread. `X-View-Trace` joins the real
-App route to MCP construction, initialize, notification, response headers and complete body observations.
-The log contains scalar timings and explicit node handles, never credentials, headers or document bodies.
+Restart refreshes the published companion and NEXUS sources before the synchronous systemd
+restart. Before stopping, `tools/pane_quiet.py` checks systemd once and reads
+`GET /api/pane-quiet` once. A non-empty `busy` list names the requests in flight and refuses
+that attempt; retry explicitly when they finish. HTTP, JSON and transport failures are errors,
+never evidence of quiet. There is no wall-clock limit, sleep, Manager-idle check or browser lease.
+The quiet read cannot see browser-only editing or a non-Claude browser Refine call; Claude Refine's
+`POST /api/note-writer` is a server mutation and is counted.
 
-The App's own sampler (`pane_sampler.py`, P3 W2.0) writes to `transcription-pane.log` too, so a CPU episode names
-its consumer. A request over 250 ms of wall time or 100 ms of its thread's CPU gets a `route {…}` line: the route
-(its path, ids written as `{commit}`, `{path}` or `{sessionID}`), method, status, wall and CPU ms, reply bytes, the
-`X-Pane-Tab` when sent, and the App's thread count. Each minute, one `route-minute {…}` line per route gives its
-count and its total and maximum wall and CPU. The `pane-sampler` thread reads `/proc/self/stat` every 5 s; when the
-last minute used more than one core it writes at most one block a minute: a `sampler {…}` line, a `sampler-thread`
-line for each of the twelve busiest threads (name, CPU seconds, top eight frames), and from 30 threads a
-`sampler-waiters` count by top frame. It only reads; it changes no answer.
+After start or restart, one source readback must match the expected commits. Verify
+`git merge-base --is-ancestor <commit> <active_commit>` against
+`GET /api/pane-quiet`'s `companion_source.commit`, then reload desktop and `/m` for browser changes.
+Nothing on a private development branch becomes live by pushing it.
 
-`server.py` serves the page, proxies `/oc/*` to the OpenCode service with its Basic auth (the password never
-reaches the page; base URL and password come from `scripts/oc_client.py`), and relays the watcher's reports
-(`/api/active-session`).
-Normal Send goes through pane-only `/api/send`, which performs the guarded thinking bridge and then submits
-OpenCode's text prompt. The watcher origin is restricted to the two loopback CodeNomad URLs; the Send bridge
-accepts same-origin pane JSON only and does not expose a general browser-control interface or credentials.
-
-**Activate this bridge after an update:** reload the unpacked extension in `chrome://extensions`, reload
-CodeNomad, restart the pane server with `start.sh restart` (it waits until no Send/Refine is in flight), and
-reload the pane. No OpenCode/proxy restart is needed.
+V2's `/v2/` page and `/api/v2/*` routes run inside this same process, not a second service or proxy.
+V2 uses the single pane `tag-filter.js` core. Commit-pinned V2 assets come from the requested
+snapshot's `manager-v2/static/`, except `v2/tag-filter.js`, which comes from that same snapshot's
+`transcription-pane/static/`. The App reads Room and MarkStore per request and starts no agent child
+inside its unit. A silent HTTP wedge without process exit is the accepted systemd limitation;
+no watchdog or self-probe is installed.
 
 ### NEXUS document view bridge
 
@@ -4762,7 +4644,7 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   catalog and the error say so); a pasted Node or Subtree works without one. A missing renderer file
   is named at the top with the `pane-glimpse.json` setting and the pane's own diagnostic; there is
   no fallback renderer.
-- **Activation:** a guarded pane-server restart (`start.sh restart --max 1800`, which refreshes both companion and NEXUS published snapshots), then a page reload; `pane-glimpse.json` must
+- **Activation:** a guarded pane-server restart (`start.sh restart`, which refreshes both companion and NEXUS published snapshots), then a page reload; `pane-glimpse.json` must
   point at a NEXUS checkout that has `glimpse-md-render.js` (tonight the B1 worktree, a local
   setting only). After Dan merges NEXUS, point it back at main (or remove it) and restart the pane.
   The row list needs a daemon with `include_rows` (Dan merges the NEXUS branch and restarts the
@@ -4928,7 +4810,7 @@ Reading the history writes nothing. Its one action, **Generate report**, starts 
   reading is reused 15 s (↻ skips that); identical reads in flight share one child; 502 with a plain error for anything
   unusable. History reads write nothing. The one action is `POST /api/desk/explain`, running the fixed
   `oc.sh desk explain DR-… --write-report --json` through the same `DeskHistory` owner and changing only the `report` field.
-- **Activation:** loading the **Generate report** route and browser assets needs one guarded pane-server restart (`start.sh restart --max 1800`); until it is loaded, the
+- **Activation:** loading the **Generate report** route and browser assets needs one guarded pane-server restart (`start.sh restart`); until it is loaded, the
   card says “Generate report needs the pane server restarted once”. After that restart, reload the desktop page and `/m` for the icons,
   filter, fold and report slot. Report configuration and automatic coverage: [Manager memory](../docs/memory.md#grill-me-and-explanation-reports).
   Checks: `node --test transcription-pane/tests/desk-history.test.cjs`, `desk-explain.test.cjs`, `desk-attention.test.cjs`,
@@ -5616,117 +5498,38 @@ acceptance still needs the real second login/mapping if desired, desktop and phy
 viewing, A → B → A actual active-ID checks and a short new call per login. Offline fixtures do not prove
 real credentials, quota binding, billing or physical-phone behavior.
 
-### Remote Manager App access through Tailscale Serve (optional; OFF by default)
+### Remote Manager App access and pairing
 
-The pane still binds only to `127.0.0.1:9911`. To reach the full desktop Manager App at `/`, its
-OpenCode and Claude APIs, `/sessions` viewer and [phone Manager page `/m`](#phone-manager-page-m) from another computer or your phone, use
-**HTTPS Tailscale Serve, not Funnel**. This is a server access setting, not a login page. Loopback clients work exactly as
-before, without a Tailscale identity. Nothing installs Tailscale or restarts services automatically.
+The App binds to `127.0.0.1:9911`. Tailscale Serve and Cloudflare Tunnel carry traffic;
+neither a transport login header nor a Host or Origin header proves who pressed.
+Each request has one of three verified doors: Cloudflare Access's signed token,
+a paired device cookie, or bare loopback (which proves no person). Consequential acts
+and Dan's own marks and notes require a verified Dan door. Loopback Mail is recorded
+as loopback and never as Dan's words.
 
-1. **Windows PC and iPhone:** install Tailscale, sign into the same account/tailnet and turn on
-   the phone's Tailscale connection. In the Tailscale admin console, keep MagicDNS ON and enable
-   HTTPS certificates. On the admin console's **Users** page, copy **your exact full login**
-   (usually the account email, including its domain and original case). Do not use a display name
-   or a shortened `tailscale status` label such as `dan@`: the comparison is exact.
-2. **On Windows, in PowerShell/Windows Terminal:**
-
-   ```powershell
-   tailscale serve --bg http://127.0.0.1:9911
-   tailscale serve status
-   ```
-
-   Copy the exact `https://<pc>.<tailnet>.ts.net` origin shown by status, not an HTTP URL or
-   bare tailnet IP. Serve reaches the existing WSL localhost pane through Windows localhost
-   forwarding and preserves that external Host.
-3. **In the WSL account running the pane:** replace both placeholders below with the origin
-   from step 2 and the full login from step 1, then create the setting:
-
-   ```bash
-   mkdir -p "$HOME/.config/opencode-companion"
-   cat > "$HOME/.config/opencode-companion/pane-remote.json" <<'JSON'
-   {"origin":"https://<pc>.<tailnet>.ts.net","login":"<your exact Tailscale login>"}
-   JSON
-   ```
-
-   No API key goes in this file. An absent file, empty file or `{}` means OFF. One valid
-   nonempty `origin` + `login` enables one HTTPS origin; this is not a list. The origin may
-   have an explicit port, but no credentials, URL path, query or fragment (a trailing `/`
-   is normalized away, as are host/scheme case and HTTPS's default port). Invalid, partial
-   or unreadable configuration leaves remote access OFF with a startup-log diagnostic;
-   loopback still starts.
-4. **Dan or his Manager activates it with the existing guarded pane restart, in WSL:**
-
-   ```bash
-   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh restart
-   ```
-
-   It waits for the quiet conditions described above; from a Manager's own turn, run it in
-   the background so it can proceed after that turn ends. No Claude host or OpenCode restart.
-   The policy is read once at server startup: editing the file alone does not change the
-     running server. Reload pages for changed browser code. Open the configured HTTPS origin's
-     `/` for the desktop app, or `/m` for the phone page.
-
-On the configured remote authority only, every guarded request needs exactly one
-`Tailscale-User-Login` equal to the configured login. Serve strips client-supplied identity
-headers and supplies this header; no browser form or extra token is needed. Origin, when
-present, must exactly equal the serialized HTTPS origin; page navigations may omit it.
-Foreign/duplicate Host or Origin, missing/wrong/duplicate identity, and `cross-site` or
-`same-site` fetches are refused. `Sec-Fetch-Site` may be absent, `same-origin` or `none`.
-Forwarded headers alone authorize nothing; this adds no cross-origin CORS grant.
-
-**Turn guarded remote access OFF:** in that WSL account, rename/remove the setting, then
-Dan or his Manager runs the same guarded restart:
-
-```bash
-mv "$HOME/.config/opencode-companion/pane-remote.json" "$HOME/.config/opencode-companion/pane-remote.json.disabled"
-bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh restart
-```
-
-To stop this specific Serve mapping too, in Windows (append `off` with the original flags;
-do not reset unrelated mappings):
-
-```powershell
-tailscale serve --bg http://127.0.0.1:9911 off
-tailscale serve status
-```
-
-**The desktop app shares `/m`'s existing origin policy:** `/oc/*`, `/api/send` and the held-tool
-inspector accept loopback same-origin requests, or the configured HTTPS Serve authority/origin
-with exactly one matching login header, as described above. Session lists, programs, live conversations
-and Send work at the plain HTTPS origin; OpenCode Basic auth stays server-side and no preflight is
-granted. With remote access OFF, these routes refuse the tailnet Host. CodeNomad remains local:
-**Open in CodeNomad**, following its visible selection and tool-selection POSTs from its watcher need
-the PC's CodeNomad page; they are not meeting-computer features. Generic static files keep their
-existing policy; the remote switch is not an all-path firewall, and stopping the Serve mapping removes it entirely.
-Serve reference: <https://tailscale.com/kb/1242/tailscale-serve>.
-
-### A second remote door: Cloudflare Access (optional; OFF by default)
-
-For when Tailscale itself fails. The same `pane-remote.json` takes an optional `cloudflare` object beside (or
-instead of) the Tailscale `origin`/`login`; each door is validated on its own, so an invalid `cloudflare` object
-leaves only that door OFF, with one startup-log line, and the guarded restart above activates it:
+Configure Cloudflare Access's application in the App user's
+`~/.config/opencode-companion/pane-remote.json`:
 
 ```json
-{"origin":"https://<pc>.<tailnet>.ts.net","login":"<your exact Tailscale login>",
- "cloudflare":{"origin":"https://mgr.<your-domain>","team_domain":"<team>.cloudflareaccess.com",
-               "aud":"<the Access application's AUD tag>","email":"<the one email Access lets through>"}}
+{"cloudflare":{"origin":"https://mgr.<your-domain>","team_domain":"<team>.cloudflareaccess.com",
+               "aud":"<the Access application's AUD tag>","email":"<the email Access admits>"}}
 ```
 
-**Cloudflare must send it:** a Cloudflare Tunnel (`cloudflared`) whose public hostname is that origin's host and whose
-service is `http://127.0.0.1:9911`, keeping the public Host (never set an HTTP Host Header override such as
-`httpHostHeader`: a request Cloudflare forwards is refused on any other Host, loopback included), and a self-hosted
-Access application on exactly that hostname, with an Allow policy for only that email; its AUD tag is on the
-application's overview. Access then adds one `Cf-Access-Jwt-Assertion` to every request it lets through.
+The tunnel sends the Access token in `Cf-Access-Jwt-Assertion`. The App verifies RS256,
+issuer, audience, expiry and configured email with 60 s clock-skew leeway. A signing-key
+fetch or verification failure is an explicit error, with no stale-key fallback.
 
-On that host **every path**, static files included, needs exactly one such token, checked here (`cloudflare_access.py`):
-RS256 against the team's keys from `https://<team_domain>/cdn-cgi/access/certs` (fetched at startup, cached, refetched
-hourly or on an unknown key id at most every 30 s, 5 s timeout), `aud` containing the AUD tag, `iss` the team domain,
-`exp`/`nbf` within 60 s, and `email` equal to the configured one (case-insensitive). `Cf-Access-Authenticated-User-Email`
-alone grants nothing, and a `Tailscale-User-Login` on this host is refused, as a Cloudflare token is on the Tailscale host.
-Host, Origin and `Sec-Fetch-Site` follow the Serve rules above, with one addition: a GET top-level document navigation to a
-fixed page (`/`, `/m`, `/sessions`, `/glimpse.html` …) may arrive `cross-site`, which is how Access's login redirect lands.
-No preflight is granted. Unreachable keys refuse requests (one log line per outage) and leave Tailscale untouched. On the
-iPhone, open `https://mgr.<your-domain>/m`; a Home Screen copy keeps its own cookies and signs in to Access once itself.
+Pair desktop and phone separately through the wired core pairing routes (`POST /api/pairing/{request,approve,finish,revoke}` backed by `engine.app.pairings`):
+
+1. On the device, **Request** pairing (`POST /api/pairing/request`) and display its one-time code.
+2. On a Cloudflare-admitted page, **Approve** (`POST /api/pairing/approve`) by typing that code. There is no list of
+   pending devices to pick from (`GET /api/pairing/requests` answers `404`), and another paired device cannot approve.
+3. Back on the requesting device, **Finish** (`POST /api/pairing/finish`) with that same code. Its credential is
+   delivered once as an `HttpOnly; SameSite=Strict` cookie, `Secure` on HTTPS, and never in the JSON body.
+
+Only SHA-256 hashes are stored. A paired cookie stays valid until explicitly revoked (`POST /api/pairing/revoke`); there is
+no expiry timer, extra login layer, rate limit or automatic logout. If Finish's reply is
+lost, pair again and revoke the unused credential rather than replaying its raw secret.
 
 ### Phone Manager page `/m`
 
@@ -6670,7 +6473,7 @@ first. Unreadable journal records are shown as
   so the phone does not auto-lock before the Send; the outcome releases it. Refine's provider call
   runs in this page, so locking the phone yourself or leaving Chrome can still cut it off: nothing
   is sent then until the page runs again, and a call cut off mid-stream fails (nothing sent, text
-  kept). One pane-activity lease covers both steps.
+  kept). Browser-only Refine calls are invisible to `PaneActivity`; server-side Claude Refine (`POST /api/note-writer`) and `POST /api/send` are counted while in flight.
 - **⋯ → What Refine sends** is the desktop's Refine-context View on a full-screen sheet. It reads
   this Manager's conversation context as Refine does (the same whole/budgeted choice and checks) and opens
   scrolled to the bottom. **Context** shows the chat history, then the unselected draft before
@@ -7144,8 +6947,7 @@ from global ⋯ and from a row's ⋯, tick boxes and each section's Select all N
 move out of Favorite programs, every Actions item's count (a mixed pin selection: Pin 6 of 8 and Unpin 2 of 8), one marks
 write per Pin, Unpin and Star, Unstar's exact cores and Undo, Seal and accept and Seal as one batch each (Queued, Sealing X of
 N, Cancel, a refusal on its row), Select none, Done, no confirmation, and thumb-sized targets on the phone. `history-marks` checks that 📦 History offers
-only the read-only 🔒 Sealed filter and never a seal press. `tests/test_seal_queue.py` holds the queue (a part-run
-queue after a restart, every pause class, Seal all over live and archived rows) and the route. Run those two suites through
+only the read-only 🔒 Sealed filter and never a seal press. `tests/test_seal_queue_gone.py` verifies the retired seal queue module, worker, and obsolete tests remain deleted. Run those suites through
 the same runner; also check `phone-program-cards.html` in Playwright WebKit at 390×844 with touch,
 since Chrome for iOS uses WebKit. `?shot=sidebar|single|cards` stops either fixture at that view for
 headless screenshots. `phone-programs-max` also checks that the card hook lends the whole visual

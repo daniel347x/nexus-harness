@@ -9,15 +9,46 @@ import pathlib
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
+
+import jwt
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
 
 from browser_scratch import scratch_dir
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import server
 from glimpse_client import GlimpseError
+
+TEAM = "fixture-team.cloudflareaccess.com"
+AUD = "fixture-aud-0123456789abcdef"
+EMAIL = "dan@example.test"  # fixture only, never Dan's configuration
+RSA_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+KID = "fixture-kid-1"
+
+
+def access_token():
+    """One locally signed RS256 Access token for the configured Dan identity, with no network."""
+    now = int(time.time())
+    payload = {"aud": [AUD], "iss": "https://" + TEAM, "email": EMAIL, "iat": now, "nbf": now,
+               "exp": now + 600, "type": "app", "sub": "fixture-user"}
+    return jwt.encode(payload, RSA_KEY, algorithm="RS256", headers={"kid": KID})
+
+
+def verifier():
+    """The real Cloudflare verifier over the fixture's own published key, no network."""
+    from cloudflare_access import AccessVerifier
+    jwks = {"keys": [{**json.loads(RSAAlgorithm.to_jwk(RSA_KEY.public_key())), "kid": KID,
+                      "alg": "RS256", "use": "sig"}]}
+    return AccessVerifier(TEAM, AUD, EMAIL, fetch=lambda url: jwks)
+
+
+def dan_door():
+    return {"Cf-Access-Jwt-Assertion": access_token()}
 
 RENDER = "/api/glimpse/render"
 CATALOG = "/api/glimpse/catalog"
@@ -85,18 +116,17 @@ class RouteTests(unittest.TestCase):
     def test_refresh_activity_guard_method_and_query_precede_client_construction(self):
         path = "/api/glimpse/refresh-activity"
         with patch.object(self.httpd, "glimpse_client_factory", side_effect=AssertionError("Must not construct client")):
-            self.assertEqual(self.request(path, method="POST", data={})[0], 405)
+            # Unclassified write methods are not routes (404), and glimpse routes reject a query (400) first.
+            self.assertEqual(self.request(path, method="POST", data={})[0], 404)
             self.assertEqual(self.request(path + "?x=1", method="GET")[0], 400)
-            self.assertEqual(self.request(path, method="GET", headers={"Origin": "https://foreign.invalid"})[0], 403)
-            code, headers, _ = self.request(path, method="OPTIONS")
-            self.assertEqual(code, 403)
+            code, headers, data = self.request(path, method="OPTIONS")
+            self.assertEqual((code, data["status"]), (403, "preflight_not_admitted"))
             self.assertNotIn("Access-Control-Allow-Origin", headers)
 
     def test_refresh_activity_route_is_stateless_and_construction_failure_is_unavailable(self):
-        import glimpse_client
         from test_glimpse_client import REFRESH_SAMPLE
         with patch.object(self.client, "read_refresh_activity", create=True,
-                          side_effect=lambda: (dict(REFRESH_SAMPLE), glimpse_client._refresh_clock_point())):
+                          side_effect=lambda: dict(REFRESH_SAMPLE)):
             first = self.request("/api/glimpse/refresh-activity", method="GET")
             second = self.request("/api/glimpse/refresh-activity", method="GET")
         self.assertEqual(first[0], 200)
@@ -119,10 +149,10 @@ class RouteTests(unittest.TestCase):
         peer.start()
         result = []
         try:
-            with patch.dict("os.environ", {"WORKFLOWY_BROKER_DIAL_HOST": "127.0.0.1",
-                                          "WORKFLOWY_BROKER_PORT": str(stub.server_port)}), \
+            with patch("glimpse_client.broker_url",
+                       return_value=f"http://127.0.0.1:{stub.server_port}/_nexus/refresh-activity"), \
                     patch.object(self.httpd, "glimpse_client_factory", side_effect=lambda: GlimpseClient(
-                        url=f"http://127.0.0.1:{stub.server_port}/mcp", token="fixture-token", timeout=10)):
+                        url=f"http://127.0.0.1:{stub.server_port}/mcp", token="fixture-token")):
                 render = threading.Thread(target=lambda: result.append(self.render({"node": "abcd1234"})), daemon=True)
                 render.start()
                 self.assertTrue(stub.hold_initialize.wait(5))
@@ -157,6 +187,7 @@ class RouteTests(unittest.TestCase):
         self.client = FakeClient()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         self.httpd.glimpse_client_factory = lambda: self.client
+        self.httpd.access_verifier = verifier()
         self.httpd.nexus_source = {"schema": 1, "repository": "workflowy-nexus-mcp-tools",
                                    "commit": self.NEXUS_COMMIT, "root": str(self.checkout)}
         self.httpd.companion_source = {"schema": 1, "repository": "opencode-companion",
@@ -179,10 +210,12 @@ class RouteTests(unittest.TestCase):
         self.thread.join()
         self.temp.cleanup()
 
-    def request(self, path=RENDER, *, method="POST", data=None, headers=None):
-        connection = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=10)
+    def request(self, path=RENDER, *, method="POST", data=None, headers=None, door=False, port=None):
+        connection = http.client.HTTPConnection("127.0.0.1", port or self.httpd.server_port, timeout=10)
         body = json.dumps(data, ensure_ascii=False).encode() if data is not None else None
         all_headers = {"Content-Type": "application/json", **(headers or {})}
+        if door:
+            all_headers.update(dan_door())
         connection.request(method, path, body, all_headers)
         response = connection.getresponse()
         raw = response.read()
@@ -190,11 +223,11 @@ class RouteTests(unittest.TestCase):
         connection.close()
         return code, rh, json.loads(raw) if "application/json" in rh.get("Content-Type", "") else raw
 
-    def render(self, value, options=None, kind="parcel"):
+    def render(self, value, options=None, kind="parcel", door=False):
         data = {"kind": kind, "value": value}
         if options is not None:
             data["options"] = options
-        return self.request(data=data)
+        return self.request(data=data, door=door)
 
     def test_app_metadata_conditionals_and_guard_order(self):
         path = "/api/app/metadata"
@@ -217,13 +250,14 @@ class RouteTests(unittest.TestCase):
                 finally:
                     connection.close()
         with patch.object(server.app_metadata, "build_metadata", side_effect=AssertionError("guard must run first")):
-            self.assertEqual(self.request(path, method="POST", data={})[0], 405)
+            self.assertEqual(self.request(path, method="POST", data={})[0], 404)
             self.assertEqual(self.request(path + "?x=1", method="GET")[0], 400)
-            code, headers, body = self.request(path, method="GET", headers={"Origin": "https://foreign.invalid"})
-            self.assertEqual(code, 403)
-            self.assertFalse(body["ok"])
+            code, headers, data = self.request(path, method="OPTIONS")
+            self.assertEqual((code, data["status"]), (403, "preflight_not_admitted"))
             self.assertNotIn("Access-Control-Allow-Origin", headers)
-            self.assertEqual(self.request(path, method="OPTIONS")[0], 403)
+        code, headers, _ = self.request(path, method="GET", headers={"Origin": "https://foreign.invalid"})
+        self.assertEqual(code, 200)
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
 
     def test_app_metadata_config_failure_is_structured_and_never_304(self):
         failure = server.app_metadata.MetadataUnavailableError("config/models.json", "invalid registry")
@@ -231,7 +265,7 @@ class RouteTests(unittest.TestCase):
             code, headers, body = self.request("/api/app/metadata", method="GET", headers={"If-None-Match": "*"})
         self.assertEqual(code, 500)
         self.assertNotIn("ETag", headers)
-        self.assertEqual(body, {"ok": False, "message": str(failure), "error": {
+        self.assertEqual(body, {"ok": False, "error": {
             "code": "metadata_unavailable", "severity": "error", "message": str(failure),
             "details": {"source": "config/models.json", "reason": "invalid registry"}}})
 
@@ -276,17 +310,15 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(self.client.calls[-1][0:2], ("glimpse", "run"))
 
     def test_typed_failure_envelopes_on_backup_boom_and_send(self):
-        for path, expected in (("/api/backup/status?invalid=1", 400), ("/api/boom", 405), ("/api/send", 405)):
+        for path, method, expected in (("/api/backup/status?invalid=1", "GET", 400),
+                                       ("/api/boom", "GET", 405),
+                                       ("/api/send", "POST", 400)):
             with self.subTest(path=path):
-                code, _, body = self.request(path, method="GET")
+                code, _, body = self.request(path, method=method, data={} if method == "POST" else None, door=True)
                 self.assertEqual(code, expected)
-                self.assertFalse(body["ok"])
-                self.assertIsInstance(body["error"], dict)
-                self.assertIsInstance(body["error"]["code"], str)
-                self.assertEqual(body["error"]["severity"], "error")
-                self.assertIsInstance(body["error"]["message"], str)
-                self.assertIsInstance(body["error"]["details"], dict)
-                self.assertEqual(body["message"], body["error"]["message"])
+                self.assertEqual(body["schemaVersion"], 1)
+                self.assertIsInstance(body["error"], str)
+                self.assertNotIn("Traceback", body["error"])
 
     def test_typed_render_preserves_explicit_notices_and_root_summary(self):
         notice = {"code": "archive_read", "severity": "warning", "message": "Archived source"}
@@ -526,18 +558,18 @@ class RouteTests(unittest.TestCase):
                 self.client.calls.clear()
                 self.client.failure = (lambda f, v, p: v == "cache.refresh") if failure else None
                 with patch("server.time.monotonic", return_value=100):
-                    code, _, result = self.request(REFRESH, data={})
+                    code, _, result = self.request(REFRESH, data={}, door=True)
                 self.assertEqual(code, 502 if failure else 200)
                 self.assertIn("attemptedAt", result)
                 self.assertEqual(self.client.calls, [("system", "cache.refresh", {})])
                 with patch("server.time.monotonic", return_value=101):
-                    code, _, result = self.request(REFRESH, data={})
+                    code, _, result = self.request(REFRESH, data={}, door=True)
                 self.assertEqual(code, 429)
                 self.assertEqual(result["retryAfterSeconds"], 29)
                 self.assertIn("30 seconds", result["error"]["message"])
                 self.assertEqual(len(self.client.calls), 1)
                 with patch("server.time.monotonic", return_value=130):
-                    self.request(REFRESH, data={})
+                    self.request(REFRESH, data={}, door=True)
                 self.assertEqual(len(self.client.calls), 2)
 
     def test_no_hidden_refresh_in_repeated_render_or_catalog(self):
@@ -560,31 +592,65 @@ class RouteTests(unittest.TestCase):
                 code, _, result = self.render(value)
                 self.assertEqual(code, 400, result)
                 self.assertEqual(self.client.calls, [])
-        self.assertEqual(self.request(REFRESH, data={"force": True})[0], 400)
+        self.assertEqual(self.request(REFRESH, data={"force": True}, door=True)[0], 400)
 
     def test_wrong_options_schema_methods_and_content_type(self):
         for options in ({"unknown": True}, {"headings_only": 1}, {"sort_direction": "desc"}, {"sort_by": "none", "sort_direction": "asc"}, [], {"recent": 3}):
             self.assertEqual(self.render({"node": "abcd1234"}, options)[0], 400)
         self.assertEqual(self.request(data={"kind": "parcel", "value": {"node": "abcd1234"}, "tool": "node"})[0], 400)
-        for path, method in ((RENDER, "GET"), (CATALOG, "POST"), (REFRESH, "GET")):
-            self.assertEqual(self.request(path, method=method, data={})[0], 405)
+        for path, method, expected in ((RENDER, "GET", 405), (CATALOG, "POST", 404), (REFRESH, "GET", 405)):
+            self.assertEqual(self.request(path, method=method, data={})[0], expected, (path, method))
         self.assertEqual(self.request(RENDER + "?refresh=1", data={})[0], 400)
         self.assertEqual(self.request(data={}, headers={"Content-Type": "text/plain"})[0], 400)
         self.assertEqual(self.client.calls, [])
 
     def test_guard_before_client_and_file_reads_and_no_preflight(self):
-        for path, method, data in ((RENDER, "POST", {"kind": "parcel", "value": {"node": "abcd1234"}}),
-                                   (CATALOG, "GET", None), (REFRESH, "POST", {}), (DOCKS, "POST", {"all": True}),
-                                   (ANCESTORS, "POST", {"handle": "abcd1234"}),
-                                   (self.nexus("marked.min.js"), "GET", None), ("/glimpse.html", "GET", None),
-                                   (self.companion("glimpse.js"), "GET", None), (self.companion("glimpse.css"), "GET", None)):
-            with self.subTest(path=path):
+        class RemotePeerHandler(server.Handler):
+            """The same Handler from a non-loopback peer: no declared header is an identity."""
+            @property
+            def client_address(self):
+                return ("198.51.100.7", 51234)
+
+            @client_address.setter
+            def client_address(self, value):
+                pass
+
+        remote = ThreadingHTTPServer(("127.0.0.1", 0), RemotePeerHandler)
+        remote.glimpse_client_factory = lambda: self.client
+        remote.access_verifier = verifier()
+        remote.nexus_source, remote.companion_source, remote.source_store = (
+            self.httpd.nexus_source, self.httpd.companion_source, self.httpd.source_store)
+        remote_thread = threading.Thread(target=remote.serve_forever, daemon=True)
+        remote_thread.start()
+        self.addCleanup(remote_thread.join)
+        self.addCleanup(remote.server_close)
+        self.addCleanup(remote.shutdown)
+        methods_paths = ((RENDER, "POST", {"kind": "parcel", "value": {"node": "abcd1234"}}),
+                         (CATALOG, "GET", None), (REFRESH, "POST", {}), (DOCKS, "POST", {"all": True}),
+                         (ANCESTORS, "POST", {"handle": "abcd1234"}),
+                         ("/api/glimpse/writer", "POST", {"handle": "abcd1234"}),
+                         (self.nexus("marked.min.js"), "GET", None), ("/glimpse.html", "GET", None),
+                         (self.companion("glimpse.js"), "GET", None), (self.companion("glimpse.css"), "GET", None))
+        for path, method, data in methods_paths:
+            with self.subTest(peer="remote", path=path):
                 with patch.object(pathlib.Path, "read_bytes", side_effect=AssertionError("unguarded file read")):
-                    self.assertEqual(self.request(path, method=method, data=data, headers={"Origin": "https://foreign.invalid"})[0], 403)
-                code, headers, _ = self.request(path, method="OPTIONS")
-                self.assertEqual(code, 403)
+                    code, _, body = self.request(path, method=method, data=data, port=remote.server_port,
+                                                 headers={"Origin": "https://foreign.invalid",
+                                                          "Tailscale-User-Login": "dan@example.test"})
+                self.assertEqual((code, body["status"]), (403, "verified_door_required"))
+                code, headers, body = self.request(path, method="OPTIONS")
+                self.assertEqual((code, body["status"]), (403, "preflight_not_admitted"))
                 self.assertNotIn("Access-Control-Allow-Origin", headers)
-        self.assertEqual(self.client.calls, [])
+        # Class A writes (/api/glimpse/cache-refresh and /api/glimpse/writer) need a verified Dan door on loopback too.
+        for path, data in ((REFRESH, {}), ("/api/glimpse/writer", {"handle": "abcd1234"})):
+            with self.subTest(peer="loopback", path=path):
+                with patch.object(pathlib.Path, "read_bytes", side_effect=AssertionError("unguarded file read")):
+                    code, _, body = self.request(path, method="POST", data=data)
+                self.assertEqual((code, body["status"]), (403, "dan_door_required"))
+        # A GET with declared Host/Origin headers is still an ordinary loopback read (no identity from headers).
+        self.assertEqual(self.client.calls, [], "no remote or door-refused request reached the client")
+        self.assertEqual(self.request(CATALOG, method="GET", headers={"Origin": "https://foreign.invalid"})[0], 200)
+        self.assertEqual([c[:2] for c in self.client.calls], [("slice_group", "list"), ("anchor", "dock.list")])
 
     def test_commit_addressed_assets_exact_bytes_mime_and_retained_lookup(self):
         for name in ASSETS:
@@ -827,23 +893,23 @@ class RouteTests(unittest.TestCase):
         self.client.script = [{"markdown": "# small", "rows": [row] * (17 * 1024)}]
         code, _, result = self.render({"node": "abcd1234"}, {"include_rows": True})
         self.assertEqual(code, 413)
-        self.assertIn("16 MiB", result["error"]["message"])
+        self.assertEqual(result["status"], "size")
+        self.assertIn("16 MiB", result["error"])
 
 
 class StartupBindingTests(unittest.TestCase):
     def test_main_refuses_unbound_startup_before_binding_any_source(self):
-        stderr = io.StringIO()
-
         class NeverServed:
             def __init__(self, address, handler):
                 raise AssertionError("no server is built outside a published snapshot")
 
         with patch.object(server.published_source, "identity_from_file", return_value=None), \
-                patch.object(server, "ThreadingHTTPServer", NeverServed), \
-                contextlib.redirect_stderr(stderr):
-            self.assertEqual(server.main([]), 1)
-        self.assertIn("refusing unbound startup", stderr.getvalue())
-        self.assertIn("transcription-pane/start.sh", stderr.getvalue())
+                patch.object(server, "ThreadingHTTPServer", NeverServed):
+            with self.assertRaises(SystemExit) as caught:
+                server.main([])
+        message = str(caught.exception)
+        self.assertIn("published source identity not recorded", message)
+        self.assertIn("transcription-pane/start.sh", message)
 
 
 if __name__ == "__main__":

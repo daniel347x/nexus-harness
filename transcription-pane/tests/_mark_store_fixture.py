@@ -23,7 +23,19 @@ for _path in (str(PANE), str(SCRIPTS)):
         sys.path.insert(0, _path)
 
 from test_w5a_mark_core import (  # noqa: E402  (immutable W5-A acceptance fixture, reused by contract)
-    AGY, CC, OC, T0, UUID, scenario, seed_mark, seed_note, seed_view, sql_rows)
+    AGY, CC, OC, T0, UUID, scenario as _w5a_scenario, seed_mark, seed_note, seed_view, sql_rows)
+from engine.purge import schema as _purge_schema  # noqa: E402
+from engine.state import schema as _state_schema  # noqa: E402
+from engine.store import Store as _EngineStore  # noqa: E402
+
+
+def scenario(tmp_path, monkeypatch, **kwargs):
+    """Wrap the W5-A mark fixture and ensure core state/purge tables for F2 purge-fence hooks."""
+    result = _w5a_scenario(tmp_path, monkeypatch, **kwargs)
+    with _EngineStore.open(store_path(tmp_path)) as eng:
+        _state_schema.ensure(eng)
+        _purge_schema.ensure(eng)
+    return result
 
 __all__ = ["AGY", "CC", "OC", "T0", "UUID", "Clock", "scenario", "seed_mark", "seed_note",
            "seed_rows", "seed_view", "sql_rows", "store_path"]

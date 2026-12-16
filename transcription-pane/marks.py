@@ -8,8 +8,9 @@ route, loader and toggler. Two shapes: sharded per conversation (`round-reads`, 
 booleans, high churn) and single-document (DocumentKind over mark_document.MarkDocument: one permanent document of
 valued entries, rarely written; `view-saved` is the first, `item-tags` the ★ list's colour-coded tags). The marks
 that predate the layer (U2: ★ `stars`, 📌 `showcase`, 🔖 `bookmarks`, `session-notes` and Recent roots' `view-roots`)
-are LegacyKind adapters: the same single-document envelope over each one's existing store, file, format and lock,
-unchanged.
+are LegacyKind adapters: the same single-document envelope over each one's own engine store, unchanged. Every read
+these kinds answer is one request-scoped MarkStore read of the store's own rows and counters (there is no
+process-wide snapshot), and every write is one mark transaction.
 Every mark is attached by an entity key of one grammar (ENTITY). Pages read every kind through static/marks.js.
 """
 from __future__ import annotations
@@ -28,7 +29,6 @@ if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
 from bookmarks import Bookmarks
-import hub_mark_projection
 import item_keys
 import mark_document
 import note_saves
@@ -535,10 +535,10 @@ def _results_committed(entries, outcomes):
 #   id=opc-marks@LegacyKind,
 #   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=Legacy mark adapters publish class descriptors without stores while retaining the existing engine-backed envelope and read-only polling. Promised-batch writes validate every key then apply one transaction with confirmed or uncertain per-key receipts; failed reads remain unavailable, and per-key C8 note and View-root saves retain their owning protocols.,
+#   comment=Legacy mark adapters publish class descriptors without stores while retaining the existing engine-backed envelope. Promised-batch writes validate every key then apply one transaction with confirmed or uncertain per-key receipts; every read opens its own request-scoped MarkStore read, failed reads stay unavailable, and per-key C8 note and View-root saves retain their owning protocols.,
 # ]
 class LegacyKind(Kind):
-    """A mark with a legacy file: §16's single-document envelope over its existing store (U2), the file unchanged.
+    """A mark that predates the layer: §16's single-document envelope over its own engine store (U2).
 
     Pure descriptors read class attributes only. A kind declares its write promise: ``'batch'`` — one POST set is one promised mutation of the
     kind's one document, every key validated first and then applied and published by one store batch
@@ -562,10 +562,6 @@ class LegacyKind(Kind):
 
     def make(self):
         """The store, when the server hands in none (the server always hands in its shared instance)."""
-        raise NotImplementedError
-
-    def current(self):
-        """The store's entries from a fresh read; mark_document.ReadFailure when its file cannot be read."""
         raise NotImplementedError
 
     def prepare(self, key, value):
@@ -602,15 +598,9 @@ class LegacyKind(Kind):
     def envelope(self, revision, entries):
         return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'entries': json.loads(json.dumps(entries))}
 
-    def read(self, shard, rev, *, uncached=False):
-        """A full read of the kind's one store; a subclass that can answer a revision overrides this."""
-        try:
-            shot = self.store.snapshot()
-        except mark_document.ReadFailure as error:
-            raise MarkError(502, 'read-failure', str(error)) from None
-        if not uncached and rev is not None and rev == shot['revision']:
-            return {'schemaVersion': 1, 'kind': self.name, 'revision': shot['revision'], 'unchanged': True}
-        return self.envelope(shot['revision'], shot['pins'])
+    def apply_changes(self, changes):
+        """Run the store's own batch for checked changes; a store that needs caller attestation overrides this."""
+        return self.store.apply_batch(changes)
 
     def write(self, shard, body):
         """One promised batch: every key validates first, then one store batch callback applies
@@ -629,7 +619,7 @@ class LegacyKind(Kind):
             raise MarkError(404, 'missing', str(error)) from None
         except ValueError as error:
             raise MarkError(400, 'schema', str(error)) from None
-        batch = self.store.apply_batch(changes)
+        batch = self.apply_changes(changes)
         if 'read_failure' in batch:
             detail = batch['read_failure'] or 'not a JSON object'
             raise MarkError(502, 'read-failure', f'{self.name} cannot be read: {detail}')
@@ -670,22 +660,16 @@ class PinsKind(LegacyKind):
     def make(self):
         return self.store_class()
 
-    def current(self):
-        shot = self.store.snapshot()  # the store's own fresh read; entries and revision come from one snapshot
-        if shot['state'] == 'unreadable':
-            raise mark_document.ReadFailure(f'{self.name} cannot be read: {shot["detail"] or "not a JSON object"}')
-        return shot['pins']
-
     def read(self, shard, rev, *, uncached=False):
-        """A matching rev is answered unchanged; a full read pairs the entries with the same snapshot's revision."""
+        """A matching rev is answered unchanged; a full read pairs the entries with the same snapshot's revision.
+
+        The snapshot is one request-scoped store read of that store's own rows and revision counter, so the
+        entries and the revision always belong together."""
         try:
-            try:
-                shot = self.store.snapshot(rev=rev, uncached=uncached)
-            except TypeError:
-                shot = self.store.snapshot()
+            shot = self.store.snapshot()
         except mark_document.ReadFailure as error:
             raise MarkError(502, 'read-failure', str(error)) from None
-        if shot.get('unchanged') or (not uncached and rev is not None and rev == shot['revision']):
+        if not uncached and rev is not None and rev == shot['revision']:
             return {'schemaVersion': 1, 'kind': self.name, 'revision': shot['revision'], 'unchanged': True}
         return self.envelope(shot['revision'], shot['pins'])
 
@@ -696,11 +680,30 @@ class PinsKind(LegacyKind):
             raise ValueError(f'a {self.name} value is an object, or null to remove it')
 
 
+def star_entries(marks):
+    """The stars document from one open MarkStore: active program/session entries with their active Keep.
+
+    The one per-request read of the stars kind, so the marks route and any other reader build the same document
+    from the same rows (mark_marks(kind='star') and their live mark_marks(kind='keep')) and the counter a client
+    last saw is the store's own `rev:stars`."""
+    from engine.mark.addresses import to_wire
+    kept = {row.subject for row in marks.list_marks('keep')}
+    entries = {}
+    for row in marks.list_marks('star'):
+        if not row.subject.startswith(('program:', 'session:')):
+            continue
+        entry = {'pinned_at': row.set_at}
+        if row.subject in kept:
+            entry['mark'] = 'keep'
+        entries[to_wire(row.subject)] = entry
+    return entries
+
+
 # @beacon[
 #   id=opc-marks@StarsKind,
 #   slice_labels=opc-pane,opc-marks,opc-history,
 #   kind=ast,
-#   comment=Program and session stars kind over mark_marks(kind='star'|'keep') behind POST /api/marks/stars: reads and revision answer from AppRoomHub's frozen RAM projection (zero SessionPins read); writes delegate through inherited PinsKind to SessionPins.apply_batch (one outer MarkStore.batch transaction). Empty object stars (restoring a retained program entry including retained_keep), {mark: 'keep' | null} sets or clears Keep on an active star only, and null unstars (retaining programs, deleting sessions).,
+#   comment=Program and session stars kind over mark_marks(kind='star'|'keep') behind POST /api/marks/stars: every read opens one request-scoped MarkStore.reader() read (star_entries) of the store's own active stars, their active Keep rows and the stars revision counter, with no process-wide snapshot; writes delegate through inherited PinsKind to SessionPins.apply_batch as the attested App unit (one outer MarkStore.batch transaction) with no post-write refresh. Empty object stars (restoring a retained program entry including retained_keep), {mark: 'keep' | null} sets or clears Keep on an active star only, and null unstars (retaining programs, deleting sessions).,
 # ]
 class StarsKind(PinsKind):
     """Program/session stars with pure class descriptors, Keep and retained-on-unstar program lineage."""
@@ -713,40 +716,21 @@ class StarsKind(PinsKind):
     ops = ('set', 'keep', 'clear')
     storage_key = 'stars'
 
-    @staticmethod
-    def _default_store(store):
-        """The production star store: a SessionPins with no injected Store, whose reads the Hub projection replaces."""
-        return type(store) is SessionPins and getattr(store, '_store', None) is None
-
-    @staticmethod
-    def _require_migrated():
-        """Fail closed before the one-time import, from the Hub's RAM migration flag (never a store open)."""
-        from engine.mark.addresses import MarkMigrationPendingError
-        if not hub_mark_projection.ready_snapshot().marks_migrated:
-            raise MarkMigrationPendingError('mark migration pending; run oc.sh room mark import-legacy')
-
-    def current(self):
-        if self._default_store(self.store):
-            return hub_mark_projection.mark_snapshot('stars')[1]
-        return super().current()
+    def apply_changes(self, changes):
+        """App star writes run as the attested oc-manager-app unit: the verified Dan door authorised the caller."""
+        return self.store.apply_batch(changes, attested_actor=True)
 
     def read(self, shard, rev, *, uncached=False):
-        self._require_migrated()
-        if self._default_store(self.store):
-            revision, entries, _data = hub_mark_projection.mark_snapshot('stars')
-            if not uncached and rev is not None and rev == revision:
-                return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'unchanged': True}
-            return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'entries': entries}
-        return super().read(shard, rev, uncached=uncached)
-
-    def write(self, shard, body):
-        self._require_migrated()
-        reply = super().write(shard, body)
-        # SessionPins keeps the writer, so the route's own committed event wakes the Hub here (a no-op skips).
-        event_id = getattr(self.store, 'last_event_id', None)
-        if event_id is not None:
-            hub_mark_projection.hub().refresh_domain_sync(event_id)
-        return reply
+        """The stars document from one request-scoped read; a matching rev is answered unchanged."""
+        try:
+            with mark_document.read_marks() as marks:
+                revision = marks.revision('stars')
+                entries = star_entries(marks)
+        except mark_document.ReadFailure as error:
+            raise MarkError(502, 'read-failure', str(error)) from None
+        if not uncached and rev is not None and rev == revision:
+            return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'unchanged': True}
+        return self.envelope(revision, entries)
 
     def prepare(self, key, value):
         self.checked(key, value)
@@ -886,14 +870,11 @@ class ViewRootsKind(LegacyKind):
 
     def read(self, shard, rev, *, uncached=False):
         try:
-            try:
-                revision, listed = self.store.read(shard, snapshot=True, rev=rev, uncached=uncached)
-            except TypeError:
-                revision, listed = self.store.read(shard, snapshot=True)
-            if listed is None or (not uncached and shard is None and rev is not None and rev == revision):
+            revision, listed = self.store.read(shard, snapshot=True, rev=None if uncached else rev)
+            if listed is None:
                 return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'unchanged': True}
             return self.envelope(revision, listed)
-        except OSError as error:
+        except mark_document.ReadFailure as error:
             raise MarkError(502, 'read-failure', str(error)) from None
         except view_roots.Missing as error:
             raise MarkError(404, 'missing', str(error)) from None
@@ -934,6 +915,8 @@ class ViewRootsKind(LegacyKind):
                 revision, listed = self.store.apply(body, snapshot=True)
         except view_roots.Missing as error:
             raise MarkError(404, 'missing', str(error)) from None
+        except mark_document.ReadFailure as error:
+            raise MarkError(502, 'read-failure', str(error)) from None
         except ValueError as error:
             raise MarkError(400, 'schema', str(error)) from None
         reply = self.envelope(revision, listed)
@@ -1006,9 +989,9 @@ class ItemFavoritesKind(Kind):
             raise MarkError(400, 'schema', 'limit must be a positive integer')
         try:
             revision, stars, notes, noted, next_after = self.store.page(
-                rev=rev if shard is None or after is not None else None,
-                after=after, limit=min(200, int(value)), uncached=uncached)
-        except OSError as error:
+                rev=None if uncached else (rev if shard is None or after is not None else None),
+                after=after, limit=min(200, int(value)))
+        except mark_document.ReadFailure as error:
             raise MarkError(502, 'read-failure', str(error)) from None
         if stars is None:
             return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'unchanged': True}

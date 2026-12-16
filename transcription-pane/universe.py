@@ -1,47 +1,41 @@
-"""The live view's one unit rule, over the latest independent backend evidence.
+"""The live view's one unit rule, over each backend's own recorded evidence.
 
-Evidence clocks are epoch milliseconds. Each row has a canonical session ``key``
-(without the ``session:`` pin prefix), optional ``parent_key``/``program``,
-``manager``, ``live`` and ``last_at``. Slow scans alone supply ``idle_at`` and
-``idle_as_of``: rule (c)'s horizon is frozen at that scan, not re-scanned per read.
-This module never reads a backend, Workflowy, a transcript or the archive.
+Evidence clocks are epoch milliseconds. Each row has a canonical session ``key`` (without the
+``session:`` pin prefix), optional ``parent_key``/``program``, ``manager``, ``live`` and ``last_at``.
+Membership (★/📌) and sealed cores are read from Room per request; this module never reads a backend,
+Workflowy, a transcript, the archive, or keeps a publication of its own.
 """
 from __future__ import annotations
 
 from pathlib import Path
 import sys
-import threading
 
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-import hub_mark_projection
 import oc_history_settings
-from oc_pins import SessionPins
-from showcase import Showcase
+from pane_room import drain_marks, drain_programs
+from program_cards import core_of
+from engine.room import Room
 
 
 # @beacon[
 #   id=opc-pane@session_key,
 #   slice_labels=opc-pane,opc-programs,
 #   kind=ast,
-#   comment=Canonical three-runtime session keys from native IDs or already canonical keys; excludes empty prefixes and session pin keys.,
+#   comment=Formats a session key from an explicitly recorded engine and exact id, or preserves an already typed canonical key; never chooses an engine from an id prefix.,
 # ]
-def session_key(identity):
-    """Return an idempotent backend key, never a pin key or an empty native ID."""
-    if not isinstance(identity, str):
+def session_key(identity, *, engine=None):
+    """Format an explicitly typed reference; an untyped id alone proves no engine."""
+    if not isinstance(identity, str) or not identity:
         return None
-    if identity.startswith('cc-') and len(identity) > 3:
-        return 'claude:' + identity
-    if identity.startswith('ses_') and len(identity) > 4:
-        return 'opencode:' + identity
-    if identity.startswith('agy-') and len(identity) > 4:
-        return 'antigravity:' + identity
-    for prefix in ('claude:cc-', 'opencode:ses_', 'antigravity:agy-'):
-        if identity.startswith(prefix) and len(identity) > len(prefix):
-            return identity
-    return None
+    if ':' in identity:
+        namespace, value = identity.split(':', 1)
+        return identity if namespace in ('claude', 'opencode', 'antigravity') and value else None
+    if engine not in ('claude', 'opencode', 'antigravity'):
+        return None
+    return engine + ':' + identity
 
 
 def unit_keys(rows):
@@ -84,15 +78,14 @@ def unit_keys(rows):
 #   id=opc-pane@universe,
 #   slice_labels=opc-pane,opc-history,opc-programs,
 #   kind=ast,
-#   comment=The ONE live-universe rule over independent millisecond evidence: whole source units enter by live/waiting, a session/program/subagent star or separate visual pin, slow-scan unsealed activity within idle_unsealed_days (never Managers), or the selected activity window; all applies no rule and no cap.,
+#   comment=The ONE live-universe rule over independent millisecond evidence: whole source units enter by live/waiting, a session/program/subagent star or separate visual pin, or the selected activity window; all applies no rule and no cap. Slow-scan idle evidence is not read here, so a rule-(c) horizon can never stand in for a current fact.,
 # ]
-def universe(view, now_ms, claude_rows, opencode_rows, ledger, pins, *, settings=None, _units=None):
+def universe(view, now_ms, claude_rows, opencode_rows, pins, *, settings=None, _units=None):
     """Return unit keys, not browser rows; no member of an admitted unit is split.
 
-    ``live`` is supplied by each backend's existing liveness authority. Rule (c)
-    uses only slow-scan evidence; ordinary inventory reads cannot extend it.
-    Pins are membership keys read from the independent star and visual-pin stores.
-    Their union affects only display inclusion, never either store's contents.
+    ``live`` is supplied by each backend's existing liveness authority. Pins are membership
+    keys read per request from Room's star and showcase marks. Their union affects only display
+    inclusion, never either store's contents.
     """
     settings = settings if settings is not None else oc_history_settings.load()
     rows = (*claude_rows, *opencode_rows)
@@ -116,82 +109,30 @@ def universe(view, now_ms, claude_rows, opencode_rows, ledger, pins, *, settings
         unit = units[row['key']]
         if row.get('live') or unit in pinned_units or row.get('last_at', 0) >= cutoff:
             selected.add(unit)
-        elif (unit.startswith('program:') and not row.get('manager') and
-              unit[len('program:'):] not in ledger and row.get('idle_at') is not None and
-              row['idle_at'] >= row.get('idle_as_of', now_ms) - settings.idle_unsealed_days * 86_400_000):
-            selected.add(unit)
     return selected
 
 
-class UniverseEvidence:
-    """Latest snapshots only: sides publish independently and never wait on each other.
+def membership(room: Room) -> dict[str, None]:
+    """Keys that keep a whole display unit available: Room's active ★ and 📌 mark subjects."""
+    subjects = {row['subject'] for kind in ('star', 'showcase') for row in drain_marks(room, kind)[0]}
+    return dict.fromkeys(key for key in subjects if key.startswith(('program:', 'session:')))
 
-    Locks protect tuple swaps, not enumeration or the universe calculation. Idle
-    evidence is refreshed at the settings cadence by the backend owners; it has
-    no expiry, nor does a failed refresh erase the last good evidence.
-    """
-    def __init__(self, *, settings=None, pins=None, ledger=None, showcase=None):
-        self.settings = settings if settings is not None else oc_history_settings.load()
-        # `pins`/`showcase` stay as accepted compatibility attributes; membership itself is read from the one
-        # AppRoomHub snapshot, never from a SessionPins/Showcase read.
-        self.pins = pins if pins is not None else SessionPins(self.settings.mark_path('stars'), self.settings.mark_lock('stars'))
-        self.showcase = showcase if showcase is not None else Showcase(self.settings.mark_path('showcase'), self.settings.mark_lock('showcase'))
-        self.ledger = ledger
-        self.lock = threading.Lock()
-        self._rows = {'claude': (), 'opencode': ()}
-        self._idle = {'claude': (), 'opencode': ()}
 
-    def publish(self, backend, rows):
-        snapshot = tuple(rows)
-        with self.lock:
-            if self._rows[backend] != snapshot:
-                self._rows[backend] = snapshot
+def sealed_cores(room: Room) -> set[str]:
+    """Program cores Room records as sealed now, read from the program rows themselves."""
+    rows, _ = drain_programs(room, include_sealed=True)
+    return {core_of(row['id']) for row in rows if row.get('lifecycle') == 'sealed'}
 
-    def publish_idle(self, backend, activity, as_of_ms):
-        snapshot = tuple({'key': 'activity:' + backend + ':' + core, 'program': core,
-                          'idle_at': last_at, 'idle_as_of': as_of_ms}
-                         for core, last_at in activity.items())
-        with self.lock:
-            if self._idle[backend] != snapshot:
-                self._idle[backend] = snapshot
 
-    def snapshot(self, *, claude=None, opencode=None):
-        with self.lock:
-            cc = self._rows['claude'] if claude is None else tuple(claude)
-            oc = self._rows['opencode'] if opencode is None else tuple(opencode)
-            idle_cc, idle_oc = self._idle['claude'], self._idle['opencode']
-        return (*cc, *idle_cc), (*oc, *idle_oc)
-
-    def _default_membership_stores(self):
-        """Compatibility probe for the default pane ★/📌 stores; membership itself now comes from the Hub."""
-        return (type(self.pins) is SessionPins and getattr(self.pins, '_store', None) is None
-                and type(self.showcase) is Showcase)
-
-    def membership(self):
-        """Keys that keep a whole display unit available, from the Hub's frozen ★ and 📌 RAM snapshots."""
-        stars = hub_mark_projection.mark_kind('stars').entries
-        showcase = hub_mark_projection.mark_kind('showcase').entries
-        found = [key for key in stars if key.startswith(('program:', 'session:'))]
-        found.extend(showcase)
-        return dict.fromkeys(found)
-
-    def _sealed(self):
-        """Program cores sealed now: an injected ledger when a caller supplied one, else the Hub's seal snapshot."""
-        if self.ledger is not None:
-            return self.ledger()
-        snapshot = hub_mark_projection.ready_snapshot()
-        return {core for core, record in snapshot.seals_latest.items()
-                if not (isinstance(record, dict) and record.get('state') == 'reopened')}
-
-    # @beacon[
-    #   id=opc-pane@UniverseEvidence.project,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Project the existing whole-unit display rule with membership from the AppRoomHub's frozen ★ and 📌 RAM snapshots and sealed cores from its seal snapshot (or a caller-injected ledger), computing unit_keys once per call so an old done pin remains available in Pinned outside the view's age window. Reads only; never changes favorites, cards, lifecycle or program records.,
-    # ]
-    def project(self, view, now_ms, *, claude=None, opencode=None):
-        """Display inclusion and attribution; separate visual pins do not become stars."""
-        cc, oc = self.snapshot(claude=claude, opencode=opencode)
-        units = unit_keys((*cc, *oc))
-        return (universe(view, now_ms, cc, oc, self._sealed(), self.membership(), settings=self.settings, _units=units),
-                units)
+# @beacon[
+#   id=opc-pane@universe.project,
+#   slice_labels=opc-pane,opc-programs,
+#   kind=ast,
+#   comment=Project the existing whole-unit display rule for one request: membership from Room's active star and showcase marks and sealed cores from Room's program rows, with unit_keys computed once per call so an old done pin remains available in Pinned outside the view's age window. Reads only; never changes favorites, cards, lifecycle or program records.,
+# ]
+def project(room: Room, view, now_ms, *, claude_rows, opencode_rows, settings=None):
+    """Display inclusion and attribution for one request; separate visual pins never become stars."""
+    cc, oc = tuple(claude_rows), tuple(opencode_rows)
+    units = unit_keys((*cc, *oc))
+    selected = universe(view, now_ms, cc, oc, membership(room), settings=settings, _units=units)
+    return selected, units

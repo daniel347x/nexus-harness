@@ -1,31 +1,61 @@
 """/api/marks/<kind>: the marks layer's one route over the migrated engine store.
 
 round-reads, view-saved and the legacy marks are served from one private, migrated ``engine.sqlite3``
-(``_mark_store_fixture``): no Library document, shard or lock file is read or written. Reads answer from the
-process ``AppRoomHub`` (``hub_fixture``): the fixture admits the program-records schema and runs one cold lap, so
-the first GET already answers from RAM.
+(``_mark_store_fixture``): no Library document, shard or lock file is read or written. Every kind reads that store
+itself, per request (``mark_document.read_marks``); ``hub_fixture`` only makes sure that store exists and carries
+its cutover stamps.
 """
 import sys
 import tempfile
 import http.client
 import json
 import threading
+import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import unittest
 from unittest import mock
 from urllib.parse import quote
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _mark_store_fixture import T0, scenario, seed_view, sql_rows  # noqa: E402  (also sets the pane and scripts paths)
 
-import hub_fixture  # noqa: E402  (one real Hub over this test's private store)
+import hub_fixture  # noqa: E402  (the private migrated store every reader opens)
 import marks  # noqa: E402
 import server  # noqa: E402
 from mark_document import MarkDocument  # noqa: E402
 from round_reads import RoundReads  # noqa: E402
+
+TEAM = 'fixture-team.cloudflareaccess.com'
+AUD = 'fixture-aud-0123456789abcdef'
+EMAIL = 'dan@example.test'  # fixture only, never Dan's configuration
+RSA_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+KID = 'fixture-kid-1'
+
+
+def access_token():
+    """One locally signed RS256 Access token for the configured Dan identity, with no network."""
+    now = int(time.time())
+    payload = {'aud': [AUD], 'iss': 'https://' + TEAM, 'email': EMAIL, 'iat': now, 'nbf': now,
+               'exp': now + 600, 'type': 'app', 'sub': 'fixture-user'}
+    return jwt.encode(payload, RSA_KEY, algorithm='RS256', headers={'kid': KID})
+
+
+def verifier():
+    """The real Cloudflare verifier over the fixture's own published key, no network."""
+    from cloudflare_access import AccessVerifier
+    jwks = {'keys': [{**json.loads(RSAAlgorithm.to_jwk(RSA_KEY.public_key())), 'kid': KID,
+                      'alg': 'RS256', 'use': 'sig'}]}
+    return AccessVerifier(TEAM, AUD, EMAIL, fetch=lambda url: jwks)
+
+
+def dan_door():
+    return {'Cf-Access-Jwt-Assertion': access_token()}
 
 
 class Clock:
@@ -43,7 +73,13 @@ SINCE = 1234.5
 
 
 def key(message, session=SESSION):
+    """The item key a request sends (the full canonical session key)."""
     return f'item:{session}@{message}'
+
+
+def wire_key(message, session=SESSION):
+    """The engine-free item key the store answers with (engine.mark.addresses.to_wire)."""
+    return f'item:{session.partition(":")[2]}@{message}'
 
 
 def of(item, rev=None):
@@ -57,8 +93,8 @@ def body(changes, session=SESSION):
 def document(reply):
     """A reply without its revision.
 
-    The revision is opaque: a write replies with the store's numeric counter, while the next read answers the
-    Hub's ``hub:<event id>`` segment, so only the document (schema, kind, shard, entries/reads) is compared.
+    The revision is opaque; a round-reads read and its write both answer the store's own counters (this
+    conversation's shard and the baseline), so only the document (schema, kind, shard, entries/reads) is compared.
     """
     return {key: value for key, value in reply.items() if key != 'revision'}
 
@@ -76,11 +112,12 @@ class RouteCase(unittest.TestCase):
         self.addCleanup(patch.undo)
         self.path, self.settings = scenario(tmp, patch)
         self.seed()
-        # The Hub is the only reader: one cold lap now, before the server's first GET.
-        self.hub = hub_fixture.bind(self.path)
+        # The private migrated store is the only preparation: round-reads reads it directly, per request.
+        hub_fixture.bind(self.path)
         self.store = RoundReads(clock=lambda: SINCE)
         self.httpd = httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         httpd.marks = marks.Registry({'round-reads': marks.RoundReadsKind(self.store)})
+        httpd.access_verifier = verifier()
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
         thread.start()
 
@@ -91,13 +128,15 @@ class RouteCase(unittest.TestCase):
         self.addCleanup(stop)
 
     def seed(self):
-        """The raw fixture rows the Hub's first cold lap must see (a later raw seed needs ``hub_fixture.bind``)."""
+        """The raw fixture rows the next store read answers; a raw seed needs no re-bind."""
         sql_rows(self.path, "INSERT INTO mark_meta VALUES ('round_reads_since',?,?)", (str(SINCE), T0))
 
-    def request(self, route=ROUTE, method='GET', data=None, headers=(), raw=None):
+    def request(self, route=ROUTE, method='GET', data=None, headers=(), raw=None, door=False):
         payload = raw if raw is not None else json.dumps(data).encode() if data is not None else None
-        conn = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=15)
         fields = list(headers)
+        if door:
+            fields.extend(dan_door().items())
+        conn = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=15)
         conn.putrequest(method, route, skip_host=any(k.lower() == 'host' for k, _ in fields))
         for name, value in fields:
             conn.putheader(name, value)
@@ -137,29 +176,29 @@ class MarksRoute(RouteCase):
                     original(connection, **kwargs)
                     raise failure('fixture peer closed during oversized upload')
                 with mock.patch.object(http.client.HTTPConnection, 'endheaders', closed_during_body):
-                    status, reply = self.request(method='POST', raw=b'x' * (512 * 1024 + 1))
+                    status, reply = self.request(method='POST', raw=b'x' * (512 * 1024 + 1), door=True)
                 self.assertEqual((status, reply['status']), (413, 'body-limit'))
 
     def test_roundtrip_addressed_by_any_stamped_key(self):
         status, reply = self.request(of(key('msg_a')))
         assert status == 200 and reply == {'schemaVersion': 1, 'kind': 'round-reads', 'session': SESSION,
                                            'since': SINCE, 'revision': reply['revision'], 'reads': {}}
-        status, written = self.request(method='POST', data=body({key('msg_a'): True, key('msg_b'): False}))
-        assert status == 200 and written['reads'] == {key('msg_a'): {'read': True, 'at': SINCE},
-                                                      key('msg_b'): {'read': False, 'at': SINCE}}
+        status, written = self.request(method='POST', data=body({key('msg_a'): True, key('msg_b'): False}), door=True)
+        assert status == 200 and written['reads'] == {wire_key('msg_a'): {'read': True, 'at': SINCE},
+                                                      wire_key('msg_b'): {'read': False, 'at': SINCE}}
         # A call key and an unrelated message of the same conversation address the same shard.
         for item in (key('msg_zzz'), key('msg_a') + '/toolu_01abc'):
             status, reply = self.request(of(item))
             assert status == 200 and document(reply) == document(written), item
         assert self.request(of(key('msg_a', OTHER)))[1]['reads'] == {}
-        status, undone = self.request(method='POST', data=body({key('msg_a'): None}))
-        assert status == 200 and set(undone['reads']) == {key('msg_b')}
+        status, undone = self.request(method='POST', data=body({key('msg_a'): None}), door=True)
+        assert status == 200 and set(undone['reads']) == {wire_key('msg_b')}
         assert RoundReads().read(SESSION)['reads'] == undone['reads']  # What a restarted server would read.
         assert len(self.round_rows()) == 1
 
     def test_a_conversation_not_on_screen_is_read_by_its_session_key(self):
         # The Programs rows' unread counts (marks.js peek): the same shard and reply as of=, addressed by the session key.
-        written = self.request(method='POST', data=body({key('msg_a'): False}))[1]
+        written = self.request(method='POST', data=body({key('msg_a'): False}), door=True)[1]
         by_session = ROUTE + '?session=' + quote(SESSION, safe='')
         status, current = self.request(by_session)
         assert status == 200 and document(current) == document(written)
@@ -176,9 +215,9 @@ class MarksRoute(RouteCase):
         first = self.request(of(key('msg_a')))[1]
         assert self.request(of(key('msg_a'), first['revision'])) == (200, {
             'schemaVersion': 1, 'kind': 'round-reads', 'session': SESSION, 'revision': first['revision'], 'unchanged': True})
-        written = self.request(method='POST', data=body({key('msg_a'): True}))[1]
+        written = self.request(method='POST', data=body({key('msg_a'): True}), door=True)[1]
         status, reply = self.request(of(key('msg_a'), first['revision']))
-        # The write moved this conversation's revision (the Hub now answers hub:<event id>), so the old stamp is stale.
+        # The write moved this conversation's revision (the store's own shard counter), so the old stamp is stale.
         assert status == 200 and document(reply) == document(written) and reply['revision'] != first['revision']
         assert self.request(of(key('msg_a'), reply['revision']))[1]['unchanged'] is True
 
@@ -195,46 +234,51 @@ class MarksRoute(RouteCase):
                      body({}), body({key('msg_a', OTHER): True}), body({'item:nope': True}), body({key('msg_a'): 1}),
                      body({key(f'msg_{n}'): True for n in range(2001)}), {'schemaVersion': 1, 'of': key('msg_a')}):
             status, reply = self.request(method='POST', data=data if data is not None else None,
-                                         raw=b'null' if data is None else None)
+                                         raw=b'null' if data is None else None, door=True)
             assert (status, reply['status']) == (400, 'schema'), str(data)[:80]
-        assert self.request(method='POST', raw=b'{not json')[0] == 400
+        assert self.request(method='POST', raw=b'{not json', door=True)[0] == 400
         assert self.round_rows() == []
 
     def test_unknown_kind_method_and_origin(self):
         for route in ('/api/marks/nope', '/api/marks/', '/api/marks/round-reads/x', '/api/marks/Round-Reads',
                       '/api/marks/' + 'a' * 70):
             for method in ('GET', 'POST'):
-                status, reply = self.request(route, method, body({key('msg_a'): True}) if method == 'POST' else None)
+                status, reply = self.request(route, method, body({key('msg_a'): True}) if method == 'POST' else None, door=method == 'POST')
                 assert (status, reply['status']) == (404, 'missing'), (route, method)
-        for route, method, headers, code in (
-                (of(key('msg_a')), 'PUT', (), 405), (of(key('msg_a')), 'DELETE', (), 405),
-                (ROUTE + '?of=x', 'POST', (), 403),
-                (ROUTE, 'POST', (('Content-Type', 'text/plain'),), 403),
-                (of(key('msg_a')), 'GET', (('Origin', 'http://foreign.invalid'),), 403),
-                (ROUTE, 'POST', (('Origin', 'http://foreign.invalid'),), 403),
-                (of(key('msg_a')), 'GET', (('Sec-Fetch-Site', 'cross-site'),), 403),
-                (ROUTE, 'OPTIONS', (), 403)):
-            status, reply = self.request(route, method, body({key('msg_a'): True}) if method == 'POST' else None, headers)
-            assert status == code, (route, method, headers)
-            assert reply['schemaVersion'] == 1
+        for route, method, headers, code, status in (
+                (of(key('msg_a')), 'PUT', (), 405, 'method'),
+                (of(key('msg_a')), 'DELETE', (), 405, 'method'),
+                (ROUTE + '?of=x', 'POST', (), 403, 'origin'),
+                (ROUTE, 'POST', (('Content-Type', 'text/plain'),), 403, 'origin')):
+            reply_data = body({key('msg_a'): True}) if method == 'POST' else None
+            status_code, reply = self.request(route, method, reply_data, headers, door=True)
+            assert status_code == code, (route, method, headers)
+            assert reply['schemaVersion'] == 1 and reply['status'] == status
+        # Loopback alone cannot write Class C marks; a verified Dan door is required.
+        status_code, reply = self.request(method='POST', data=body({key('msg_a'): True}))
+        assert (status_code, reply['status']) == (403, 'dan_door_required')
+        # Cross-origin preflight is refused by the one handler, never the retired Origin header check.
+        status_code, reply = self.request(ROUTE, 'OPTIONS')
+        assert status_code == 403 and reply['status'] == 'preflight_not_admitted'
         assert self.round_rows() == []
 
     def test_the_phone_serve_policy(self):
+        # Declared Host/Origin/Tailscale headers are never an identity; loopback reads work and loopback writes need a Dan door.
         origin, login = 'https://pane.example.ts.net', 'dan@example.test'
         headers = [('Host', 'pane.example.ts.net'), ('Origin', origin), ('Tailscale-User-Login', login)]
-        assert self.request(of(key('msg_a')), headers=headers)[0] == 403
-        config = self.tmp / 'pane-remote.json'
-        config.write_text(json.dumps({'origin': origin, 'login': login}))
-        self.httpd.remote_origin_policy = server.load_remote_policy(config)
-        assert self.request(method='POST', data=body({key('msg_a'): True}), headers=headers)[0] == 200
-        assert list(self.request(of(key('msg_a')), headers=headers)[1]['reads']) == [key('msg_a')]
+        assert self.request(of(key('msg_a')), headers=headers)[0] == 200
+        status_code, reply = self.request(method='POST', data=body({key('msg_a'): True}), headers=headers)
+        assert (status_code, reply['status']) == (403, 'dan_door_required')
+        status_code, _ = self.request(method='POST', data=body({key('msg_a'): True}), headers=headers, door=True)
+        assert status_code == 200
+        assert list(self.request(of(key('msg_a')), headers=headers)[1]['reads']) == [wire_key('msg_a')]
 
     def test_the_body_limit(self):
-        status, reply = self.request(method='POST', raw=json.dumps(body({key('msg_a'): True}) | {'pad': 'x' * (512 * 1024)}).encode())
+        status, reply = self.request(method='POST', raw=json.dumps(body({key('msg_a'): True}) | {'pad': 'x' * (512 * 1024)}).encode(), door=True)
         assert (status, reply['status']) == (413, 'body-limit')
         many = body({key('msg_' + 'm' * 150 + f'{n:04d}'): True for n in range(2000)})
         assert len(json.dumps(many)) < 512 * 1024
-        status, reply = self.request(method='POST', data=many)
+        status, reply = self.request(method='POST', data=many, door=True)
         assert status == 200 and len(reply['reads']) == 2000
 
     def test_the_server_registry_serves_round_reads_from_the_shared_store(self):
@@ -286,7 +330,7 @@ class ViewSavedRoute(RouteCase):
         self.httpd.marks = marks.Registry({'round-reads': marks.RoundReadsKind(self.store), 'view-saved': self.kind})
 
     def test_roundtrip_stamps_saved_and_noted_and_null_removes(self):
-        status, written = self.request(SAVED, 'POST', saved({VIEW: descriptor(device='phone')}))
+        status, written = self.request(SAVED, 'POST', saved({VIEW: descriptor(device='phone')}), door=True)
         assert status == 200 and written['entries'][VIEW]['saved'] == 1000.0
         assert written['entries'][VIEW]['root_ref'] == '[ap:ROOT01]'
         status, got = self.request(SAVED)
@@ -295,19 +339,19 @@ class ViewSavedRoute(RouteCase):
             'schemaVersion': 1, 'kind': 'view-saved', 'revision': got['revision'], 'unchanged': True}
         # The note alone changes: saved and device stay (the trail was saved on the phone); noted is stamped.
         self.clock.now = 2000.0
-        status, noted = self.request(SAVED, 'POST', saved({VIEW: {'text': '# why', 'base': ''}}))
+        status, noted = self.request(SAVED, 'POST', saved({VIEW: {'text': '# why', 'base': ''}}), door=True)
         assert noted['entries'][VIEW]['note'] == '# why'
         assert noted['entries'][VIEW]['saved'] == 1000.0 and noted['entries'][VIEW]['device'] == 'phone'
         assert noted['entries'][VIEW]['noted'] == 2000.0
         # A later descriptor save moves 'saved' and keeps the note and its time.
         self.clock.now = 3000.0
-        status, moved = self.request(SAVED, 'POST', saved({VIEW: descriptor(device='desktop', title='Renamed')}))
+        status, moved = self.request(SAVED, 'POST', saved({VIEW: descriptor(device='desktop', title='Renamed')}), door=True)
         assert moved['entries'][VIEW]['saved'] == 3000.0 and moved['entries'][VIEW]['noted'] == 2000.0
         assert moved['entries'][VIEW]['rootTitle'] == 'Renamed'
         # Unsave, then Undo writes the previous value back whole.
-        status, gone = self.request(SAVED, 'POST', saved({VIEW: None}))
+        status, gone = self.request(SAVED, 'POST', saved({VIEW: None}), door=True)
         assert status == 200 and gone['entries'] == {}
-        status, back = self.request(SAVED, 'POST', saved({VIEW: descriptor(device='desktop', title='Renamed')}))
+        status, back = self.request(SAVED, 'POST', saved({VIEW: descriptor(device='desktop', title='Renamed')}), door=True)
         assert set(back['entries']) == {VIEW} and back['entries'][VIEW]['root_ref'] == '[ap:ROOT01]'
         assert marks.ViewSavedKind().read(None, None)['entries'] == back['entries']  # what a restarted server reads
         assert self.round_rows() == []  # round-reads untouched.
@@ -328,20 +372,24 @@ class ViewSavedRoute(RouteCase):
                      saved({VIEW: {**view, 'note': 'x' * 16001}}), saved({VIEW: {**view, 'device': 'watch'}}),
                      saved({VIEW: {**view, 'extra': 1}}), saved({VIEW: {'whole': True}}), saved({VIEW: True}),
                      saved({VIEW: {**view, 'root_kind': 'nope'}}), saved({VIEW: {**view, 'whole': False}})):
-            status, reply = self.request(SAVED, 'POST', data, raw=b'null' if data is None else None)
+            status, reply = self.request(SAVED, 'POST', data, raw=b'null' if data is None else None, door=True)
             assert (status, reply['status']) == (400, 'schema'), str(data)[:120]
         assert self.kind.store.read()['entries'][VIEW].get('note') == ''  # nothing malformed was written
-        status, reply = self.request(SAVED, 'POST', saved({VIEW: {**view, 'note': 'x' * 16000}}))
+        status, reply = self.request(SAVED, 'POST', saved({VIEW: {**view, 'note': 'x' * 16000}}), door=True)
         assert status == 200 and len(reply['entries'][VIEW]['note']) == 16000
 
     def test_method_origin_and_the_body_limit(self):
-        for route, method, headers, code in ((SAVED, 'PUT', (), 405), (SAVED + '?rev=1', 'POST', (), 403),
-                                             (SAVED, 'POST', (('Content-Type', 'text/plain'),), 403),
-                                             (SAVED, 'GET', (('Origin', 'http://foreign.invalid'),), 403),
-                                             (SAVED, 'OPTIONS', (), 403)):
-            status, reply = self.request(route, method, saved({VIEW: descriptor()}) if method == 'POST' else None, headers)
-            assert (status, reply['schemaVersion']) == (code, 1), (route, method, headers)
-        status, reply = self.request(SAVED, 'POST', raw=json.dumps(saved({VIEW: descriptor()}) | {'pad': 'x' * (512 * 1024)}).encode())
+        for route, method, headers, code, status in ((SAVED, 'PUT', (), 405, 'method'), (SAVED + '?rev=1', 'POST', (), 403, 'origin'),
+                                                     (SAVED, 'POST', (('Content-Type', 'text/plain'),), 403, 'origin')):
+            status_code, reply = self.request(route, method, saved({VIEW: descriptor()}) if method == 'POST' else None, headers, door=True)
+            assert status_code == code and reply['schemaVersion'] == 1 and reply['status'] == status, (route, method, headers)
+        # A GET ignores declared Origin/Sec-Fetch-Site headers; loopback writes need a Dan door.
+        assert self.request(SAVED, 'GET', headers=(('Origin', 'http://foreign.invalid'), ('Sec-Fetch-Site', 'cross-site')))[0] == 200
+        status_code, reply = self.request(SAVED, 'POST', saved({VIEW: descriptor()}))
+        assert (status_code, reply['status']) == (403, 'dan_door_required')
+        status_code, reply = self.request(SAVED, 'OPTIONS')
+        assert status_code == 403 and reply['status'] == 'preflight_not_admitted'
+        status, reply = self.request(SAVED, 'POST', raw=json.dumps(saved({VIEW: descriptor()}) | {'pad': 'x' * (512 * 1024)}).encode(), door=True)
         assert (status, reply['status']) == (413, 'body-limit')
 
 
@@ -356,7 +404,7 @@ class ItemFavoritesAlias(unittest.TestCase):
         patch = pytest.MonkeyPatch()
         self.addCleanup(patch.undo)
         self.path, self.settings = scenario(Path(self._folder.name), patch)
-        self.hub = hub_fixture.bind(self.path)
+        hub_fixture.bind(self.path)
         from item_stars import ItemStars
         self.store = ItemStars(clock=lambda: 50)
         self.httpd = httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
@@ -390,9 +438,10 @@ class ItemFavoritesAlias(unittest.TestCase):
         self.assertEqual(alias_status, 200, alias)
         self.assertEqual(kind_status, 200, kind)
         self.assertEqual(kind.get('kind'), 'item-favorites')
-        self.assertIn(self.key, alias['stars'])
-        self.assertIn(self.key, kind['entries'])
         self.assertIs(self.httpd.item_stars, self.store)
+        wire = 'item:ses_abcdefgh@msg_user1'
+        self.assertIn(wire, alias['stars'])
+        self.assertIn(wire, kind['entries'])
 
 
 if __name__ == '__main__':

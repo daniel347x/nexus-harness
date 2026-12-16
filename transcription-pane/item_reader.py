@@ -6,20 +6,24 @@ against the stamped key. A whole read follows the reader's own continuations,
 including parts earlier than a near-end hint, and proves both ends from reader
 evidence or labels the result partial (with a reason) or preview. The end is a
 later different item key or source exhaustion: a keyless row, or this message's
-own tool row, is not the end. An empty indexing or validating answer is asked
-again, with no count, until the reader returns rows or a terminal status. It is
-not absence and not proof the span ended. No page-count cap, no timeout, no
-second cache, no star written here.
+own tool row, is not the end. A reader failure is a named ``ItemReadError``
+(``read_failed``) or the reader's own named error, never a partial row passed off
+as whole; only a completed read that does not hold the key is a miss. No
+page-count cap, no timeout, no second cache, no star written here.
 """
 from __future__ import annotations
 
+from pathlib import Path
+import sys
+
 import item_keys
 
-# A still-indexing or still-validating reader is asked again, as locate_item does,
-# with no count. An unchanged sourceProgress is not a stop: the native reader
-# re-checks a grown prefix one chunk per request and reports the same progress
-# until that chunk finishes. Two empty answers are not a boundary.
-_INDEXING = ('indexing', 'validating')
+_SCRIPTS = str(Path(__file__).resolve().parent.parent / "scripts")
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+from claude_records import ClaudeRecordError  # noqa: E402
+from claude_reader import ReaderError  # noqa: E402
+from opencode_records import OpenCodeReadError  # noqa: E402
 
 
 class ItemReadError(Exception):
@@ -28,6 +32,11 @@ class ItemReadError(Exception):
     def __init__(self, code, status, message):
         super().__init__(message)
         self.code, self.status = code, status
+
+
+# Every reader this pane calls raises one of these named errors. Anything else is a defect and propagates
+# untouched: no blanket catch turns a broken reader into a partial answer.
+READER_ERRORS = (ReaderError, ClaudeRecordError, OpenCodeReadError, ItemReadError)
 
 
 def _partial(reason):
@@ -59,42 +68,20 @@ def _page_rows(page):
 
 
 def _rows_exhausted(backend, page):
-    """No further rows, by this source's own end facts.
-
-    History's ``rowsAhead`` is always 0, even mid-conversation: only ``hasMore``
-    ends it. Claude's ``hasMore`` includes metadata; ``rowsAhead`` does not.
-    OpenCode's ``rowsAhead`` equals ``hasMore``. A page that names none of these
-    (a one-page test double) is exhausted.
-    """
+    """No further rows, by this source's own end facts: its ``hasMore``, else the absence of a forward cursor."""
     if not isinstance(page, dict):
         return True
-    if backend == 'history':
+    if 'hasMore' in page:
         return not page.get('hasMore')
-    if backend == 'claude':
-        ahead = page.get('rowsAhead')
-        if ahead is False or ahead == 0:
-            return True
-        if ahead is True:
-            return False
-        return not page.get('hasMore') and not page.get('indexingContinuation')
-    if page.get('hasMore') or page.get('rowsAhead'):
-        return False
-    if 'hasMore' in page or 'rowsAhead' in page:
-        return True
-    return not page.get('nextCursor') and not page.get('indexingContinuation')
+    return not page.get('nextCursor')
 
 
 def _continue(page):
-    """The reader's own next step: a continuation cursor, or an indexing re-ask. None when the source has stopped."""
+    """The reader's own next step: its forward cursor. None when the source has stopped."""
     if not isinstance(page, dict):
         return None
     cursor = page.get('nextCursor') if page.get('hasMore') else None
-    cursor = cursor or page.get('indexingContinuation')
-    if cursor:
-        return ('cursor', cursor, page.get('fileEpoch'))
-    if page.get('status') in _INDEXING:
-        return ('reask', None, page.get('fileEpoch'))
-    return None
+    return ('cursor', cursor, page.get('fileEpoch')) if cursor else None
 
 
 def _ask(read_page, backend, address, start, cursor=None, epoch=None):
@@ -150,33 +137,6 @@ def _end_by_neighbour(rows, key, matches):
     return False
 
 
-def _indexing_hold(page):
-    """An indexing or validating answer with no rows and no forward cursor.
-
-    Not source exhaustion and not an end. The native envelope has no
-    ``rowsAhead``, so ``_rows_exhausted`` would otherwise say the source ended.
-    A page that already names a forward cursor is a continuation, not a hold.
-    """
-    if not isinstance(page, dict) or page.get('status') not in _INDEXING:
-        return False
-    if _page_rows(page):
-        return False
-    return not (page.get('hasMore') and page.get('nextCursor'))
-
-
-def _hold_cursor(page, asked):
-    """The step to ask again after an indexing hold. None means the position read.
-
-    ``indexingContinuation``, else ``deltaCursor`` (the native reader hands back
-    the same cursor), else the cursor this answer was asked with. Repeating it
-    is not a stalled forward cursor. A position read is asked again from the
-    source start, as ``locate_item`` does.
-    """
-    if not isinstance(page, dict):
-        return asked
-    return page.get('indexingContinuation') or page.get('deltaCursor') or asked
-
-
 def _start_proven(rows, key, matches, began_at_source):
     """A different key before the first part, or the source start itself (the walk began at seq 0)."""
     first = min(matches)
@@ -190,7 +150,7 @@ def _start_proven(rows, key, matches, began_at_source):
 #   id=opc-pane@item_reader.locate_item,
 #   slice_labels=opc-pane,opc-conversation,
 #   kind=ast,
-#   comment=Finds a stamped key in each candidate reader in order (live, then History): the first page through every continuation, including cold indexing, with no page or time cutoff. Returns each reached reader's address and completeness; a saved position is not a hint and a neighbour is never a hit.,
+#   comment=Finds a stamped key in each candidate reader in order: the first whole read and its forward cursors, no page or time cutoff. Returns each reached reader's address and completeness; a saved position is not a hint and a neighbour is never a hit.,
 # ]
 def locate_item(key, read_page, candidates):
     """``[{reader, address, seq, fileEpoch, complete, completeness}]`` for candidates in order.
@@ -210,15 +170,12 @@ def locate_item(key, read_page, candidates):
                               'fileEpoch': page.get('fileEpoch'), 'complete': True, 'completeness': 'full'})
                 return found
             step = _continue(page)
-            if step and step[0] == 'cursor' and step[1] not in seen:
+            if step and step[1] not in seen:
                 seen.add(step[1])
                 page = _ask(read_page, backend, address, None, cursor=step[1], epoch=step[2])
                 continue
-            if step and step[0] == 'reask':
-                page = _ask(read_page, backend, address, 0)
-                continue
             complete = page.get('status') in (None, 'complete', 'incomplete-tail', 'empty') and not page.get('indexLimit')
-            reason = 'index-limit' if page.get('indexLimit') else ('indexing' if page.get('status') in _INDEXING else None)
+            reason = 'index-limit' if page.get('indexLimit') else None
             found.append({'reader': backend, 'address': list(address), 'seq': None,
                           'fileEpoch': page.get('fileEpoch'), 'complete': bool(complete),
                           'completeness': _partial(reason) if reason else 'full'})
@@ -230,16 +187,13 @@ def _walk(key, backend, address, read_page):
     """Every row of this reader from the source start until the key's span ends, or the source stops.
 
     Begins at seq 0 so parts earlier than a near-end hint are found by following the reader,
-    not by a fixed look-back. Follows every continuation, including a byte-short page's cursor.
-    A keyless row or this message's own tool row does not end the span. An empty indexing or
-    validating answer is asked again — the same cursor, or the position read when there is
-    none — with no count, until rows or a terminal status. That repeat is not a stalled cursor,
-    and an unchanged sourceProgress is not a stop.
+    not by a fixed look-back. Follows every forward cursor. A keyless row or this message's own
+    tool row does not end the span. A read failure is a named ``ItemReadError`` (``read_failed``)
+    unless it relocates to the next copy with nothing found yet; it never becomes a partial answer.
     """
     rows, pages = {}, {}
     seen = set()
     reason = None
-    asked = None
     last = _ask(read_page, backend, address, 0)
     while True:
         _ingest(last, rows, pages)
@@ -249,62 +203,31 @@ def _walk(key, backend, address, read_page):
         if last.get('indexLimit') and not (matches and _end_by_neighbour(rows, key, matches)):
             reason = 'index-limit'
             break
-        if _indexing_hold(last):
-            cursor = _hold_cursor(last, asked)
-            epoch = last.get('fileEpoch') if isinstance(last, dict) else None
-            try:
-                if cursor:
-                    last = _ask(read_page, backend, address, None, cursor=cursor, epoch=epoch)
-                else:
-                    last = _ask(read_page, backend, address, 0)
-            except Exception as error:
-                if _relocate(error) and not matches:
-                    raise
-                reason = 'page-failed: ' + str(error)
-                break
-            asked = cursor
-            continue
-        indexing = isinstance(last, dict) and last.get('status') in _INDEXING
         exhausted = _rows_exhausted(backend, last)
-        step = None if exhausted and not indexing else _continue(last)
-        if exhausted and not indexing:
-            step = None
+        step = None if exhausted else _continue(last)
         if step is None:
             if matches and not _end_by_neighbour(rows, key, matches) and not exhausted:
                 reason = reason or 'unproven-end'
             break
-        if step[0] == 'cursor':
-            if step[1] in seen:
-                reason = reason or 'cursor-stalled'
-                break
-            seen.add(step[1])
-            try:
-                last = _ask(read_page, backend, address, None, cursor=step[1], epoch=step[2])
-            except Exception as error:
-                if _relocate(error) and not matches:
-                    raise
-                reason = 'page-failed: ' + str(error)
-                break
-            asked = step[1]
-            continue
-        # Still indexing, with no forward cursor, and the page was not an empty hold
-        # (those already continued). Ask the position again, as locate_item does. No count.
+        if step[1] in seen:
+            reason = reason or 'cursor-stalled'
+            break
+        seen.add(step[1])
         try:
-            last = _ask(read_page, backend, address, 0)
-        except Exception as error:
+            last = _ask(read_page, backend, address, None, cursor=step[1], epoch=step[2])
+        except READER_ERRORS as error:
             if _relocate(error) and not matches:
                 raise
-            reason = 'page-failed: ' + str(error)
-            break
-        asked = None
+            raise ItemReadError(409, 'read_failed',
+                                'reading that conversation failed: ' + str(error)) from error
     return rows, pages, reason, last
 
 
 def _message(key, backend, address, rows, pages, reason, last):
     """The stamped text rows of one message. Full only when both ends are proved.
 
-    The end is a later different item key, or exhaustion of a terminal page. An
-    indexing or validating page is not that exhaustion. A missing end is partial.
+    The end is a later different item key, or exhaustion of a page with no further cursor.
+    A missing end is partial.
     """
     matches = sorted(seq for seq, row in rows.items() if (row.get('star') or {}).get('key') == key)
     if not matches:
@@ -313,8 +236,7 @@ def _message(key, backend, address, rows, pages, reason, last):
     texts = [row['text'] for row in parts if isinstance(row.get('text'), str)]
     oversize = len(texts) != len(parts)
     start_ok = _start_proven(rows, key, matches, True)
-    terminal = not (isinstance(last, dict) and last.get('status') in _INDEXING)
-    end_ok = _end_by_neighbour(rows, key, matches) or (_rows_exhausted(backend, last) and not reason and terminal)
+    end_ok = _end_by_neighbour(rows, key, matches) or (_rows_exhausted(backend, last) and not reason)
     if oversize:
         reason = reason or 'oversize'
     if not start_ok:
@@ -339,14 +261,15 @@ def _finish_call(key, backend, address, row, page, read_snapshot, message):
     if read_snapshot is not None:
         try:
             snapshot = read_snapshot(backend, address, page, call)
-        except Exception as error:
+        except READER_ERRORS as error:
             if getattr(error, 'status', None) == 'body-limit' or getattr(error, 'code', None) == 413:
                 availability, completeness = 'oversize', _partial('oversize')
                 snapshot = None
             elif _relocate(error):
                 raise
             else:
-                raise
+                raise ItemReadError(409, 'read_failed',
+                                    'reading that tool call failed: ' + str(error)) from error
         else:
             if snapshot is None:
                 availability, completeness = 'preview', 'preview'
@@ -374,8 +297,8 @@ def _read_one(key, call_id, backend, address, read_page, read_snapshot):
         hit = located[0]
         if hit['seq'] is None:
             if hit['completeness'] != 'full':
-                raise ItemReadError(409, hit['completeness']['reason'] if isinstance(hit['completeness'], dict) else 'indexing',
-                                    'that conversation is still being read; the item was not found there yet')
+                raise ItemReadError(409, hit['completeness']['reason'] if isinstance(hit['completeness'], dict) else 'incomplete',
+                                    'that conversation has not proved the item absent')
             return None
         # The call's own row, not the message span. read_row is the exact-row read.
         got = read_row(item_keys.make_ref(backend, address, hit['seq']), read_page)
@@ -384,15 +307,10 @@ def _read_one(key, call_id, backend, address, read_page, read_snapshot):
             return None
         return _finish_call(key, backend, address, row, got.get('page') or {}, read_snapshot,
                             item_keys.parse(key)[1])
-    try:
-        rows, pages, reason, last = _walk(key, backend, address, read_page)
-    except Exception as error:
-        if _relocate(error):
-            raise
-        raise
+    rows, pages, reason, last = _walk(key, backend, address, read_page)
     item = _message(key, backend, address, rows, pages, reason, last)
-    if item is None and reason in ('indexing', 'index-limit'):
-        raise ItemReadError(409, reason, 'that conversation is still being read; the item was not found there yet')
+    if item is None and reason == 'index-limit':
+        raise ItemReadError(409, reason, 'that conversation reached its read limit; the item was not found there')
     return item
 
 
@@ -436,10 +354,11 @@ def read_item(key, read_page, *, hint=None, candidates=None, read_snapshot=None)
                 else:
                     try:
                         got = read_row(item_keys.make_ref(backend, address, hit['seq']), read_page)
-                    except Exception as error:
+                    except READER_ERRORS as error:
                         if _relocate(error):
                             raise ItemReadError(409, 'changed', 'the located item changed before its row was read') from error
-                        raise
+                        raise ItemReadError(409, 'read_failed',
+                                            'reading that item row failed: ' + str(error)) from error
                     row = got.get('row')
                     if row is None or _call_of(row, key) is None:
                         raise ItemReadError(409, 'changed', 'the located item changed before its row was read')
@@ -457,16 +376,17 @@ def read_item(key, read_page, *, hint=None, candidates=None, read_snapshot=None)
                                             'that conversation has not proved the item absent')
         except ItemReadError as error:
             last_error = error
-            # Indexing is not proof the item is absent, so it is not a reason to read a later copy instead.
+            # A read that failed has not proved the item absent, so it is not a reason to read a later copy instead.
             raise
-        except Exception as error:
+        except READER_ERRORS as error:
             if _relocate(error):
                 # A typed 404 means this candidate copy does not exist, not an incomplete reached copy.
                 # Stale/cancelled reads remain failures if no later candidate supplies the exact item.
                 if has_hint or getattr(error, 'code', None) != 404:
                     last_error = error
                 continue
-            raise
+            raise ItemReadError(409, 'read_failed',
+                                'reading that conversation failed: ' + str(error)) from error
         if item is not None:
             return item
     if isinstance(last_error, ItemReadError):
@@ -505,10 +425,7 @@ def span(key, backend, address, read_page, hint=None):
     hold the key is a miss. Relocation across readers belongs to ``read_item``, not here.
     """
     _session, _message, call_id = item_keys.parse(key)
-    try:
-        item = _read_one(key, call_id, backend, address, read_page, None)
-    except ItemReadError:
-        return None
+    item = _read_one(key, call_id, backend, address, read_page, None)
     if item is None:
         return None
     seqs = [row['seq'] for row in item.get('rows') or [] if type(row.get('seq')) is int]

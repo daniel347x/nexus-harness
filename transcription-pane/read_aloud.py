@@ -43,9 +43,7 @@ RUN_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")  # one multi-pass rewrite (the brows
 BLOCK_CHARS = 600  # a long paragraph becomes several thumb-sized parts, never a third seek/alignment layer
 HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
 BACKENDS = ("claude", "opencode", "view")
-TOUCH_SECONDS = 60
 CUE_CHARS = 240
-RETRY_DELAYS = (0.5, 1, 2, 4, 8)  # the widget's elevenFetchChunk backoff, transient failures only
 # The settings section (ReadAloudSettings): the rewrite's own provider/model, beside elevenlabs.json.
 SETTINGS_PATH = CONFIG_PATH.parent / "read-aloud.json"
 API = "https://api.elevenlabs.io"
@@ -211,50 +209,38 @@ def item_id(key):
 #   id=opc-pane@ReadAloudConfig,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Reads local ElevenLabs overrides over the live models catalog defaults and bitrate table, invalidating the merged cache when either source changes; public() never carries the key.,
+#   comment=Reads local ElevenLabs overrides over the live models catalog defaults and bitrate table, reading both sources per call so a live edit needs no restart; public() never carries the key.,
 # ]
 class ReadAloudConfig:
     def __init__(self, path=CONFIG_PATH):
-        self.path, self.lock = Path(path), threading.Lock()
-        self._stamp, self._data, self._error = None, None, None
+        self.path = Path(path)
 
     def load(self):
         """The merged settings, or raise a plain-words error naming the file when the key is missing."""
-        with self.lock:
-            try:
-                stat = self.path.stat()
-                stamp = (stat.st_mtime_ns, stat.st_size)
-            except FileNotFoundError:
-                self._stamp, self._data, self._error = None, None, "not-configured"
-                raise ReadAloudError(503, "not-configured", "ElevenLabs is not set up: add your key in 🔊 Read Aloud settings "
-                                     f"(⚙ here, Refine setup on the phone, ⚙ Refine settings on the desktop; it is kept in {self.path}), "
-                                     "then click again") from None
-            # The catalog loader is stat-cached; include its descriptor in the merge key so default edits
-            # propagate without an unrelated elevenlabs.json write. Never blame catalog errors on that file.
-            catalog = _catalog()
-            stamp = (*stamp, catalog)
-            if stamp != self._stamp:
-                defaults = catalog["defaults"]
-                try:
-                    raw = json.loads(self.path.read_text(encoding="utf-8"))
-                    if not isinstance(raw, dict):
-                        raise ValueError("not an object")
-                    data = {**defaults, **{k: v for k, v in raw.items() if k in defaults or k == "api_key"}}
-                    data["voice_settings"] = {**defaults["voice_settings"], **(raw.get("voice_settings") or {})}
-                    if not isinstance(data.get("api_key"), str) or not data["api_key"].strip():
-                        raise ValueError("api_key missing")
-                    if data["output_format"] not in catalog["mp3_bitrate"]:
-                        raise ValueError("output_format must be an mp3_* format")
-                    data["chunk_chars"] = min(9500, max(300, int(data["chunk_chars"])))
-                    data["continuity_chars"] = min(2000, max(0, int(data["continuity_chars"])))
-                    data["first_chunk_chars"] = min(data["chunk_chars"], max(0, int(data["first_chunk_chars"])))
-                    self._data, self._error = data, None
-                except (OSError, ValueError, TypeError) as e:
-                    self._data, self._error = None, f"{self.path} is unreadable or incomplete ({e})"
-                self._stamp = stamp
-            if self._data is None:
-                raise ReadAloudError(503, "not-configured", "ElevenLabs settings: " + (self._error or "missing"))
-            return dict(self._data)
+        try:
+            self.path.stat()
+        except FileNotFoundError:
+            raise ReadAloudError(503, "not-configured", "ElevenLabs is not set up: add your key in 🔊 Read Aloud settings "
+                                 f"(⚙ here, Refine setup on the phone, ⚙ Refine settings on the desktop; it is kept in {self.path}), "
+                                 "then click again") from None
+        defaults = _catalog()["defaults"]
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("not an object")
+            data = {**defaults, **{k: v for k, v in raw.items() if k in defaults or k == "api_key"}}
+            data["voice_settings"] = {**defaults["voice_settings"], **(raw.get("voice_settings") or {})}
+            if not isinstance(data.get("api_key"), str) or not data["api_key"].strip():
+                raise ValueError("api_key missing")
+            if data["output_format"] not in _catalog()["mp3_bitrate"]:
+                raise ValueError("output_format must be an mp3_* format")
+            data["chunk_chars"] = min(9500, max(300, int(data["chunk_chars"])))
+            data["continuity_chars"] = min(2000, max(0, int(data["continuity_chars"])))
+            data["first_chunk_chars"] = min(data["chunk_chars"], max(0, int(data["first_chunk_chars"])))
+        except (OSError, ValueError, TypeError) as e:
+            raise ReadAloudError(503, "not-configured",
+                                 f"ElevenLabs settings: {self.path} is unreadable or incomplete ({e})") from None
+        return data
 
     def public(self):
         try:
@@ -269,11 +255,11 @@ class ReadAloudConfig:
 #   id=opc-pane@ElevenLabsVoice.synthesize,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One chunk through ElevenLabs text-to-speech (the widget's request: voice, Multilingual v2, stability 0.5 / similarity 0.75 / speed 1.2) plus free previous/next text for an even voice across seams; the widget's backoff on network/429/5xx only, plain-words errors for a bad key, voice or quota.,
+#   comment=One chunk through ElevenLabs text-to-speech (the widget's request: voice, Multilingual v2, stability 0.5 / similarity 0.75 / speed 1.2) plus free previous/next text for an even voice across seams. One attempt: a transient provider failure (network, 429, 5xx) answers 502 in plain words at once, never a sleep-and-retry loop; a bad key, voice or quota has its own words.,
 # ]
 class ElevenLabsVoice:
-    def __init__(self, opener=urllib.request.urlopen, sleep=time.sleep):
-        self.opener, self.sleep = opener, sleep
+    def __init__(self, opener=urllib.request.urlopen):
+        self.opener = opener
 
     def synthesize(self, config, voice, text, previous_text="", next_text=""):
         body = {"text": text, "model_id": voice["model_id"], "voice_settings": voice["voice_settings"]}
@@ -282,46 +268,43 @@ class ElevenLabsVoice:
         if next_text:
             body["next_text"] = next_text
         url = ENDPOINT + urllib.parse.quote(voice["voice_id"], safe="") + "?output_format=" + voice["output_format"]
-        last = None
-        for attempt in range(len(RETRY_DELAYS) + 1):
-            request = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers={
-                "xi-api-key": config["api_key"], "Content-Type": "application/json", "Accept": "audio/mpeg"})
+        request = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers={
+            "xi-api-key": config["api_key"], "Content-Type": "application/json", "Accept": "audio/mpeg"})
+        try:
+            with self.opener(request) as response:
+                audio = response.read()
+                cost = response.headers.get("character-cost")
+            if not audio:
+                raise ReadAloudError(502, "tts-empty", "ElevenLabs returned no audio for this part")
+            return audio, int(cost) if cost and cost.isdigit() else None
+        except urllib.error.HTTPError as e:
+            status, detail = "", ""
             try:
-                with self.opener(request, timeout=90) as response:
-                    audio = response.read()
-                    cost = response.headers.get("character-cost")
-                if not audio:
-                    raise ReadAloudError(502, "tts-empty", "ElevenLabs returned no audio for this part")
-                return audio, int(cost) if cost and cost.isdigit() else None
-            except urllib.error.HTTPError as e:
-                status, detail = "", ""
-                try:
-                    payload = json.loads(e.read() or b"{}")
-                    d = payload.get("detail") if isinstance(payload, dict) else None
-                    if isinstance(d, dict):
-                        status = str(d.get("status") or "")
-                        detail = str(d.get("message") or status or "")
-                    else:
-                        detail = str(d or "")
-                except (ValueError, OSError):
-                    pass
-                if e.code == 401:
-                    raise ReadAloudError(502, "tts-key", "ElevenLabs rejected the API key (401). Check api_key in "
-                                         + str(CONFIG_PATH)) from None
-                if e.code in (404, 422):
-                    raise ReadAloudError(502, "tts-voice", f"ElevenLabs could not use that voice or model ({e.code}"
-                                         + (": " + detail if detail else "") + ")") from None
-                if e.code == 429 and status == "quota_exceeded":
-                    raise ReadAloudError(502, "tts-quota", "ElevenLabs quota exceeded: " + detail) from None
-                if e.code != 429 and not 500 <= e.code <= 599:
-                    raise ReadAloudError(502, "tts-refused", f"ElevenLabs refused this part (HTTP {e.code}"
-                                         + (": " + detail if detail else "") + ")") from None
-                last = f"HTTP {e.code}" + (": " + detail if detail else "")
-            except (urllib.error.URLError, TimeoutError, OSError) as e:
-                last = "network: " + str(getattr(e, "reason", e))
-            if attempt < len(RETRY_DELAYS):
-                self.sleep(RETRY_DELAYS[attempt])
-        raise ReadAloudError(502, "tts-unavailable", "ElevenLabs did not answer after retries (" + str(last) + ")")
+                payload = json.loads(e.read() or b"{}")
+                d = payload.get("detail") if isinstance(payload, dict) else None
+                if isinstance(d, dict):
+                    status = str(d.get("status") or "")
+                    detail = str(d.get("message") or status or "")
+                else:
+                    detail = str(d or "")
+            except (ValueError, OSError):
+                pass
+            if e.code == 401:
+                raise ReadAloudError(502, "tts-key", "ElevenLabs rejected the API key (401). Check api_key in "
+                                     + str(CONFIG_PATH)) from None
+            if e.code in (404, 422):
+                raise ReadAloudError(502, "tts-voice", f"ElevenLabs could not use that voice or model ({e.code}"
+                                     + (": " + detail if detail else "") + ")") from None
+            if e.code == 429 and status == "quota_exceeded":
+                raise ReadAloudError(502, "tts-quota", "ElevenLabs quota exceeded: " + detail) from None
+            if e.code != 429 and not 500 <= e.code <= 599:
+                raise ReadAloudError(502, "tts-refused", f"ElevenLabs refused this part (HTTP {e.code}"
+                                     + (": " + detail if detail else "") + ")") from None
+            raise ReadAloudError(502, "tts-unavailable", f"ElevenLabs could not answer this part now (HTTP {e.code}"
+                                 + (": " + detail if detail else "") + "); click again") from None
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise ReadAloudError(502, "tts-unavailable", "ElevenLabs could not be reached ("
+                                 + str(getattr(e, "reason", e)) + "); click again") from None
 
 
 def write_private_json(path, data):
@@ -357,7 +340,7 @@ class ElevenLabsAccount:
     def _get(self, key, path):
         request = urllib.request.Request(API + path, method="GET", headers={"xi-api-key": key, "Accept": "application/json"})
         try:
-            with self.opener(request, timeout=20) as response:
+            with self.opener(request) as response:
                 return json.loads(response.read() or b"null")
         except urllib.error.HTTPError as e:
             status, detail = "", ""
@@ -416,19 +399,17 @@ class ReadAloudSettings:
         self.lock = threading.Lock()
 
     @staticmethod
-    def _json(path, strict):
+    def _json(path):
+        """One settings JSON object, `{}` only when the file does not exist yet; a file that exists and cannot be
+        read is named (409 unreadable), never answered as empty settings."""
         try:
             raw = json.loads(Path(path).read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
         except (OSError, ValueError):
-            if strict:
-                raise ReadAloudError(409, "unreadable", f"{path} is not valid JSON; fix or remove it by hand first") from None
-            return {}
+            raise ReadAloudError(409, "unreadable", f"{path} is not valid JSON; fix or remove it by hand first") from None
         if not isinstance(raw, dict):
-            if strict:
-                raise ReadAloudError(409, "unreadable", f"{path} is not a JSON object; fix or remove it by hand first")
-            return {}
+            raise ReadAloudError(409, "unreadable", f"{path} is not a JSON object; fix or remove it by hand first")
         return raw
 
     def _key(self, raw):
@@ -436,7 +417,7 @@ class ReadAloudSettings:
         return key.strip() if isinstance(key, str) and key.strip() else None
 
     def rewrite(self):
-        raw = self._json(self.path, False)
+        raw = self._json(self.path)
         catalog = _catalog()
         provider = raw.get("rewrite_provider") if raw.get("rewrite_provider") in catalog["rewrite_providers"] else None
         model = raw.get("rewrite_model") if provider and isinstance(raw.get("rewrite_model"), str) and REWRITE_MODEL.fullmatch(raw["rewrite_model"]) else None
@@ -445,9 +426,9 @@ class ReadAloudSettings:
 
     def view(self):
         """The section's whole state: never the key, and no ElevenLabs call (the lists come from the last refresh)."""
-        raw = self._json(self.config.path, False)
+        raw = self._json(self.config.path)
         key = self._key(raw)
-        catalog = self._json(self.catalog_path, False)
+        catalog = self._json(self.catalog_path)
         if not key or catalog.get("key") != key_print(key):
             catalog = {}
         descriptor = _catalog()
@@ -518,14 +499,14 @@ class ReadAloudSettings:
             rewrite = {**(rewrite or {}), "rewrite_thinking": thinking}
         with self.lock:
             if eleven:
-                raw = self._json(self.config.path, True)
+                raw = self._json(self.config.path)
                 write_private_json(self.config.path, {**raw, **eleven})
             if rewrite is not None:
-                write_private_json(self.path, {**self._json(self.path, False), **rewrite})
+                write_private_json(self.path, {**self._json(self.path), **rewrite})
         return self.view()
 
     def _need_key(self):
-        key = self._key(self._json(self.config.path, False))
+        key = self._key(self._json(self.config.path))
         if not key:
             raise ReadAloudError(409, "not-configured", "no ElevenLabs API key yet: paste one and save it first")
         return key
@@ -596,7 +577,7 @@ def mp3_seconds(size, output_format, bitrate=None):
 #   id=opc-pane@ReadAloudStore,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Saved readings and View sections retain exact parts and MP3s; passes append stable parts with optional since replies. Defaults bitrates and cache ceiling come from the shared models catalog. A lazy item/audio-size index avoids rescanning per synthesis and counts every voice variant; cache-use timestamps persist at most once a minute. Parts keep continuity and saved synthesis choices; explicit voiceId caches a variant beside the part. Short cues share this cache by text and synthesis voice.,
+#   comment=Saved readings and View sections retain exact parts and MP3s; passes append stable parts with optional since replies. Defaults bitrates and cache ceiling come from the shared models catalog. A lazy item/audio-size index avoids rescanning per synthesis and counts every voice variant; every use is recorded on the item's own file at the act. Parts keep continuity and saved synthesis choices; explicit voiceId caches a variant beside the part. Short cues share this cache by text and synthesis voice.,
 # ]
 class ReadAloudStore:
     def __init__(self, root=STATE_DIR, config=None, voice=None, clock=time.time):
@@ -633,7 +614,7 @@ class ReadAloudStore:
         os.replace(tmp, path)
         if self.items is not None:
             entry = self.items.setdefault(item["id"], {"audio": {}})
-            entry.update(usedAt=item.get("usedAt", 0), writtenAt=item.get("usedAt", 0))
+            entry["usedAt"] = item.get("usedAt", 0)
 
     def _ensure_index(self):
         """One disk inventory on first use; subsequent saves/syntheses update only the affected entry.
@@ -651,7 +632,7 @@ class ReadAloudStore:
                 slot = self._audio_slot(f, item["id"])
                 if slot is not None and f.is_file():
                     audio[slot] = f.stat().st_size
-            items[item["id"]] = {"usedAt": item.get("usedAt", 0), "writtenAt": item.get("usedAt", 0), "audio": audio}
+            items[item["id"]] = {"usedAt": item.get("usedAt", 0), "audio": audio}
             total += sum(audio.values())
         self.items, self.audio_bytes = items, total
 
@@ -919,18 +900,17 @@ class ReadAloudStore:
             return data, False, mp3_seconds(len(data), voice["output_format"])
 
     def _touch(self, ident):
-        """Always update the in-memory LRU; write a use-only timestamp at most once a minute per item."""
+        """Record this use on the item's own file every time it is used: a replay is a recorded fact, not a memo."""
         with self.lock:
             self._ensure_index()
             entry = self.items.get(ident)
             if entry is not None:
                 now = self.clock()
                 entry["usedAt"] = now
-                if now - entry["writtenAt"] >= TOUCH_SECONDS:
-                    item = self._read(ident)
-                    if item is not None:
-                        item["usedAt"] = now
-                        self._write(item)
+                item = self._read(ident)
+                if item is not None:
+                    item["usedAt"] = now
+                    self._write(item)
 
     def _prune(self, keep=None):
         """Indexed LRU eviction: no disk inventory after first use, and no sort while both ceilings fit."""

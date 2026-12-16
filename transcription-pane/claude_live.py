@@ -1,2601 +1,142 @@
-"""Registry authority beside native Claude history and retained Neon reads.
+"""Stateless Claude and Neon conversation and Manager authority for the App.
 
-ClaudeReader owns Claude conversation bodies and frozen native paths. Browser handles remain opaque.
-Only registered Manager authority can drive a turn; an ended registered Manager keeps read-only
-archived authority for Refine and revalidation.
+Every answer here is read at the moment of the request from the one owner of each fact: Room's
+recorded session row (``Room.session``: generation, process, close request, transcript path),
+the Claude host's control acts, the engine readers' conversation bodies (``agy_records`` for
+Neon), and native Claude JSONL through ``claude_reader``. Nothing is kept between requests: no
+follower, Hub snapshot, card map, per-session host state read, RAM status cache, retry loop,
+sleep, wall-clock deadline or filesystem guess lives here. A host call ends by its own answer or
+a transport error; a missing fact raises loudly by name.
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import inspect
 import json
 import math
-import os
-import re
 import secrets
-import socket
 import struct
+import sys
 import threading
 import time
-import uuid
-from functools import wraps
-from itertools import islice
-from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Mapping
-from contextlib import contextmanager, nullcontext
 from concurrent.futures import Future
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
 
-import sys
 import conversation_rows
 import item_keys
-from tool_diff import claude_diff, recorded_value
 
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
-from adapters import agy_transcript  # noqa: E402  (pure on-disk Neon reader; no host transcript bodies)
-# The host's own reconnect rule (stdlib only, never the host process): pane and host agree.
-from claude_headless.settlement import reconnect_blockers as host_reconnect_blockers  # noqa: E402
-from claude_headless.agy_delivery_evidence import result_frame  # noqa: E402
-from claude_headless import errors as host_errors  # noqa: E402
-from session_display import (host_row_fields, normalize_agy_record, execution_uuid, execution_backend,
-                             canonical_uuid, is_agy_execution, _agy_url_epoch,
-                             _label, _display_role, _lineage, _seat_role)  # noqa: E402
-from claude_headless.context import timestamp_seconds  # noqa: E402
-from claude_headless.host import list_program, list_recency  # noqa: E402
-from claude_headless.catalog.rules import (in_window as host_in_window, is_kept as host_is_kept,
-                                          LIST_WINDOW_DAYS)  # noqa: E402
-from claude_headless.client import HostNotSent, connect_host_socket, list_all  # noqa: E402
-from claude_headless.errors import (INVALID_LIST_CURSOR, OPERATION_FAILED, READER_UNAVAILABLE, UNKNOWN_METHOD,  # noqa: E402
+from claude_headless.client import HostNotSent, connect_host_socket  # noqa: E402
+from claude_headless.errors import (EVENT_NOT_RETAINED, EXECUTION_NOT_FOUND, INVALID_LIST_CURSOR,  # noqa: E402
+                                    OPERATION_FAILED, RAW_UNAVAILABLE, READER_UNAVAILABLE,
                                     decode_error, error_code, error_dict)
-from oc_backend import seat_busy  # noqa: E402
-from oc_agy import pages as agy_pages  # noqa: E402
-import seat_turn  # noqa: E402
-import session_card  # noqa: E402
-from universe import UniverseEvidence, session_key  # noqa: E402
+from claude_headless.host import SOCKET_PATH  # noqa: E402  (the host's one socket path; never composed here)
+from session_display import host_row_fields  # noqa: E402,F401  (re-exported for history_archive.py)
 
-from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, SOURCE_LIMIT,
-                           HANDLE_LIMIT, INDEX_FILES,
-                           INDEX_SUMMARY_BYTES, ReaderError, envelope, digest, check_from_seq,
-                           projection, result_projection, scalar, utf8_tail, open_contained,
-                           thinking_projection, HistoryBlocks, check_history_mode,
-                           attach_display_projection, project_host_waits, project_row_wake)
+from claude_reader import (BODY_LIMIT, PAGE_LIMIT, PAGE_EVENTS, HANDLE_LIMIT, UUID,  # noqa: E402
+                           ReaderError, envelope, HistoryBlocks, check_history_mode,
+                           check_from_seq, project_host_waits, project_row_wake)
 
-EVENT_NOT_RETAINED = getattr(host_errors, 'EVENT_NOT_RETAINED', 'event_not_retained')
-RAW_UNAVAILABLE = getattr(host_errors, 'RAW_UNAVAILABLE', 'raw_unavailable')
 # P2 rev 2.6 A5: callers take these host refusal codes as final — never treat as a gap or retry.
 FINAL_REFUSAL_CODES = frozenset(('account_mismatch', 'account_unknown', 'neon_gate_closed'))
 
-_SOURCE_LOSS_DIAGNOSTICS = frozenset((
-    'short-read', 'raw_reconciliation_gap', 'unsupported_frame',
-    'malformed_frame', 'unknown_frame', 'source-limit',
-    EVENT_NOT_RETAINED, RAW_UNAVAILABLE,
-))
+
+# ------------------------------------------------------------------ Room, read directly per request
+# Every helper below opens its own read-only Store for exactly one request and closes it in the
+# same call: there is no process-wide reader, no cached row and no second copy of a fact. A test
+# injects its own reader through ``ClaudeFacade(room=...)``.
+
+def _uuid_text(value):
+    """A canonical lowercase UUID string, or False: a request-id validator, never an identity guess."""
+    return isinstance(value, str) and UUID.fullmatch(value) is not None
 
 
-# ------------------------------------------------------------------ AppRoomHub RAM seam
-# The Manager App has exactly one engine store reader (transcription-pane/app_room_hub.py). Every
-# observer here consumes the frozen HubSnapshot it publishes: plain attribute/mapping reads of immutable
-# RAM, no lock, no callback into Hub SQLite. A snapshot that is not 'ready' is explicit unavailability.
+def room_session(session_id):
+    """One Room session envelope from one read-only store for exactly this request.
 
-def _app_hub():
-    """The Manager App's one AppRoomHub singleton (lazy: app_room_hub owns creation and set_hub)."""
-    from app_room_hub import get_hub
-    return get_hub()
-
-
-def _hub_attr(source, name, default=None):
-    """One field of a frozen snapshot (dataclass, mapping proxy or plain mapping)."""
-    if source is None:
-        return default
-    if isinstance(source, Mapping):
-        return source.get(name, default)
-    return getattr(source, name, default)
-
-
-def _hub_snapshot(hub):
-    """The currently published snapshot, or None when the Hub cannot answer (explicitly unavailable)."""
+    Returns ``Room.session``'s own answer unchanged: ``{'ok': True, 'data': {...}}`` or
+    ``{'ok': False, 'code': ..., 'message': ...}``. The store this call opened is closed before
+    it returns; an unreadable store is a loud 503 by name.
+    """
+    from engine.room import Room
+    from engine.store import Store, StoreError
     try:
-        return hub.snapshot()
-    except Exception:  # noqa: BLE001 — no snapshot is unavailable evidence, never a substitute read
-        return None
-
-
-def _snapshot_ready(snapshot) -> bool:
-    return _hub_attr(snapshot, 'status') == 'ready'
-
-
-def _snapshot_reasons(snapshot) -> tuple[str, ...]:
-    reasons = _hub_attr(snapshot, 'reasons') or ()
-    if isinstance(reasons, str):
-        reasons = (reasons,)
-    return tuple(str(reason) for reason in reasons if isinstance(reason, str) and reason.strip())
-
-
-def _snapshot_sessions(snapshot) -> Mapping:
-    sessions = _hub_attr(snapshot, 'sessions_by_id') or {}
-    return sessions if isinstance(sessions, Mapping) else {}
-
-
-def _snapshot_programs(snapshot) -> Mapping:
-    programs = _hub_attr(snapshot, 'programs_by_handle') or {}
-    return programs if isinstance(programs, Mapping) else {}
-
-
-def _snapshot_witness(snapshot):
-    """The store-identity witness the Hub read under (a replaced store is a fresh instance)."""
-    return _hub_attr(snapshot, 'witness')
-
-
-def _snapshot_cursor(snapshot) -> int | None:
-    cursor = _hub_attr(snapshot, 'cursor')
-    return cursor if type(cursor) is int and not isinstance(cursor, bool) else None
-
-
-def _plain(value):
-    """Mapping proxies to plain JSON-shaped values once per changed row (the App's own copies are mutable)."""
-    if isinstance(value, Mapping):
-        return {key: _plain(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
-    return value
-
-
-@dataclass(frozen=True)
-class _NoHubEvidence:
-    """Explicit unavailable evidence for seat_turn before the Hub has published its first snapshot."""
-    status: str = 'unavailable'
-    reasons: tuple = ('the AppRoomHub has published no snapshot',)
-    cursor: int = 0
-    witness: object = None
-    sessions_by_id: Mapping = field(default_factory=dict)
-
-    def watched_evidence(self, session):
-        return None
-
-
-# One reconnect may run the host's native launch preflight (auth status/version) before
-# it answers; this only lengthens this read's own observation, never a host deadline.
-RECONNECT_OBSERVER_BUDGET = 60.0
-
-# Between two laps of a required operation across a host gap: a host that accepts and then
-# drops a preflight read is not yet back, and this keeps that lap from spinning.
-HOST_GAP_PAUSE_SECONDS = 0.25
-
-# Host rows per App snapshot page; encoded rows also close a page at 4 MiB.
-HOST_INVENTORY_PAGE = 200
-LIST_PAGE_BYTES = 4 * 1024 * 1024
-LIST_LOG_SECONDS = 600
-LIST_CURSOR_SECONDS = 120
-
-# A fresh or reset mirror takes its first ``since`` from ``changes`` asked beyond the head, which
-# answers no rows, ``has_more`` false and the store's own version: complete through it ([ap:BQKQDF] items 43, 102).
-# A window or program core no Programs request asked for in this long is let go, with the rows only it held (looked
-# at once a minute); asked again, it is read whole through v1 once more.
-HELD_IDLE_SECONDS = 600.0
-HELD_SWEEP_SECONDS = 60.0
-SLOW_LAP_SECONDS = 30.0  # a follower lap at least this long says so in the log, with its own CPU time
-
-
-class _ListRows:
-    """Persistent hash trie: publishing a few changed rows never copies the week's map.
-
-    Nodes are tuples, leaves are immutable (key, value) pairs. A snapshot owns a root;
-    updating a row replaces only its hash path. Public rows themselves are never edited.
-    """
-    def __init__(self, root=()):
-        self.root = root
-
-    @staticmethod
-    def _hash(key):
-        return int.from_bytes(hashlib.sha256(key.encode()).digest(), 'big')
-
-    def get(self, key, default=None):
-        node, code = self.root, self._hash(key)
-        while node:
-            if len(node) == 2 and isinstance(node[0], str):
-                return node[1] if node[0] == key else default
-            node = node[code & 15]
-            code >>= 4
-        return default
-
-    def __getitem__(self, key):
-        value = self.get(key)
-        if value is None:
-            raise KeyError(key)
-        return value
-
-    def put(self, key, value):
-        def put(node, code, depth):
-            if not node:
-                return (key, value) if value is not None else ()
-            if len(node) == 2 and isinstance(node[0], str):
-                if node[0] == key:
-                    return (key, value) if value is not None else ()
-                if value is None:
-                    return node
-                branches = [()] * 16
-                old_code = self._hash(node[0]) >> (4 * depth)
-                branches[old_code & 15] = node
-                node = tuple(branches)
-            branches = list(node)
-            branches[code & 15] = put(node[code & 15], code >> 4, depth + 1)
-            return tuple(branches)
-        return _ListRows(put(self.root, self._hash(key), 0))
-
-    def items(self):
-        def walk(node):
-            if not node:
-                return
-            if len(node) == 2 and isinstance(node[0], str):
-                yield node
-            else:
-                for child in node:
-                    yield from walk(child)
-        return walk(self.root)
-
-
-@dataclass(frozen=True)
-class _ListSnapshot:
-    instance: str
-    seq: int
-    rows: _ListRows
-    records: _ListRows
-    members: dict
-    log: tuple
-    floor: int
-    host: dict
-    health: dict
-    cards: _ListRows = field(default_factory=_ListRows)
-    card_rev: int = 0
-    card_revs: _ListRows = field(default_factory=_ListRows)
-
-    @property
-    def version(self):
-        return f'{self.instance}.{self.seq}'
-
-    @property
-    def cards_version(self):
-        return f'{self.instance}.{self.card_rev}'
-
-
-LOOKUPS_IN_FLIGHT = 4  # the lookup lane's exact reads in flight across the App ([ap:Y1I5DT] W2.6)
-
-
-@dataclass
-class _LookupRead:
-    """One id's exact read in flight on the lookup lane; a second ask for the same id waits on it."""
-    done: threading.Event = field(default_factory=threading.Event)
-    row: dict | None = None
-    card: dict | None = None
-    error: Exception | None = None
-
-
-@dataclass(frozen=True)
-class _LookupRow:
-    """One row of the lookup table: the card/1 read through seat_turn.card, its projected record and display row
-    (None for OpenCode ids), read time, native version and whether transient native enrichment needs retry."""
-    card: dict
-    record: dict | None
-    row: dict | None
-    at: float
-    version: int
-    retry_native: bool = False
-
-
-def _card_version(record):
-    version = record.get('version') if isinstance(record, dict) else None
-    return version if type(version) is int else None
-
-
-def _row_newer(lookup, held, held_record=None):
-    """Compare native versions, letting a known equal-version lookup replace a recovered Room overlay.
-
-    A queued Room-unknown lookup cannot supersede a record whose Room lifecycle is already known.
-    Ordinary Claude, Neon and OpenCode cards retain their existing version ordering.
-    """
-    room_record = held_record if isinstance(held_record, dict) else lookup.record
-    room_known = isinstance(room_record, dict) and room_record.get('_room_state') not in (None, 'unknown')
-    lookup_unknown = 'room_unknown' in (lookup.card.get('unknown') or ())
-    if room_known and lookup_unknown:
-        return False
-    if held is None and held_record is None:
-        return True
-    version = _card_version(held)
-    if version is None:
-        version = _card_version(held_record)
-    recovered_equal = (room_known and version == lookup.version and isinstance(held, dict)
-                       and 'room_unknown' in (held.get('unknown') or ()) and not lookup_unknown)
-    return version is None or version < lookup.version or recovered_equal
-
-
-_BASE_SESSION_FIELDS = (
-    'cwd', 'workspace', 'first_launched_at', 'account', 'context_target',
-    'collection_threshold_seconds', 'collected_settled_age_seconds', 'durability',
-)
-_BASE_GENERATION_FIELDS = (
-    'run_dir', 'context_generation_started_at', 'choices',
-    'model', 'effort', 'actual_model', 'actual_effort',
-    'setting_control_pending', 'settings_mismatch', 'controls_effective',
-    'settings_unverified', 'settings_unverified_disclosure',
-    'setting_control_state', 'setting_control_block_reason', 'setting_control_disclosure',
-    'setting_control_request_id', 'pending_escalations', 'silence', 'silence_observation',
-    'quota_halt', 'last_quota_halt', 'last_retry', 'activity', 'stdout_eof',
-    'native_state_required', 'native_queued_turns', 'pending_native_requests',
-    'protocol_attention', 'incident_unpersisted', 'close_reason', 'reconnect_policy',
-)
-_STALE_CARD_CODES = frozenset(('read_unavailable', 'card1_missing', 'card_stale', 'card_pending'))
-
-
-def _valid_conductor_n(room_item) -> int | None:
-    """One Room item's Conductor number when it is a real registry number (never a bool or a stamp)."""
-    if not isinstance(room_item, dict):
-        return None
-    tenure = room_item.get('tenure')
-    for value in (room_item.get('conductor_n'),
-                  tenure.get('number') if isinstance(tenure, dict) else None):
-        if type(value) is int and 1 <= value <= 999:
-            return value
-    return None
-
-
-def _program_core(handle) -> str | None:
-    """The bare six-character core of one program handle, or None for anything else."""
-    found = re.fullmatch(r'\[ap:([A-Z0-9]{6})\]', handle.strip()) if isinstance(handle, str) else None
-    return found.group(1) if found else None
-
-
-def _card_to_record(card, base=None, *, now=None):
-    """Project one card/1 into the host record shape consumed by ClaudeFacade (P3 W2.1/W2.2).
-
-    Lifecycle phase, reasons and authority come strictly from card/1 and session_card (no shadow phase).
-    ``base`` (the follower's held summary record for the same execution, when present) supplies only
-    complementary generation-scoped host metadata not carried by card/1 and never overrides card/1 lifecycle
-    facts; card/1's own public account (never ``config_dir``), display, prompt drift and context displace any
-    stale base copies, and the retired window-learning fields are never carried.
-    """
-    if not isinstance(card, dict):
-        return None
-    unknown_codes = tuple(card.get('unknown') or ())
-    if 'not_found' in unknown_codes:
-        return None
-    execution = card.get('id')
-    if not isinstance(execution, str) or not execution:
-        return None
-
-    runtime = card.get('runtime')
-    backend = 'antigravity' if runtime == 'neon' else 'claude' if runtime == 'claude' else 'opencode'
-    generation = card.get('generation') if type(card.get('generation')) is int else None
-    base_dict = base if isinstance(base, dict) else {}
-    same_gen = bool(base_dict) and generation is not None and base_dict.get('generation') == generation
-
-    out = {}
-    for key in _BASE_SESSION_FIELDS:
-        if key in base_dict:
-            out[key] = deepcopy(base_dict[key])
-    if same_gen:
-        for key in _BASE_GENERATION_FIELDS:
-            if key in base_dict:
-                out[key] = deepcopy(base_dict[key])
-
-    # Single-carrier card/1 facts win over any stale base copy: public account (never config_dir), the display
-    # fields, the neutral prompt drift, and the one context payload. The retired window-learning fields never
-    # ride along, so a base record cannot resurrect them.
-    if isinstance(card.get('account'), dict):
-        out['account'] = {key: value for key, value in card['account'].items()
-                          if key in ('label', 'identity', 'epoch')}
-    if isinstance(card.get('display'), dict):
-        for key in ('cwd', 'actual_model', 'actual_effort', 'workflowy_ready'):
-            if card['display'].get(key) is not None:
-                out[key] = card['display'][key]
-    out['prompt_drift'] = session_card.prompt_drift_of(card)
-    out['context'] = deepcopy(card['context']) if isinstance(card.get('context'), dict) else None
-
-    identity = card.get('identity') if isinstance(card.get('identity'), dict) else {}
-    labels = dict(card.get('labels')) if isinstance(card.get('labels'), dict) else {}
-    card_title = labels.get('title').strip() if isinstance(labels.get('title'), str) and labels['title'].strip() else None
-    if isinstance(base_dict.get('label'), str) and base_dict['label'].strip():
-        if card_title is None or card_title == base_dict['label'].strip():
-            out['label'] = base_dict['label']
-
-    phase = session_card.phase(card)
-    reasons = session_card.phase_reasons(card)
-    writer = card.get('writer') if isinstance(card.get('writer'), dict) else {}
-    process = card.get('process') if isinstance(card.get('process'), dict) else {}
-    turn = card.get('turn') if isinstance(card.get('turn'), dict) else {}
-    episode = card.get('episode') if isinstance(card.get('episode'), dict) else {}
-    work = card.get('work') if isinstance(card.get('work'), dict) else {}
-    close = card.get('close') if isinstance(card.get('close'), dict) else {}
-    faults = [f for f in (card.get('faults') or ()) if isinstance(f, dict)]
-    forgotten = card.get('forgotten')
-    process_state = process.get('state', 'unknown')
-    process_ready = process.get('ready') is True
-    witness = process.get('witness') if isinstance(process.get('witness'), dict) else None
-    stale_writer = (bool(writer.get('stalled') or writer.get('behind'))
-                    or card.get('format') != session_card.FORMAT
-                    or any(code in _STALE_CARD_CODES for code in unknown_codes))
-
-    out['execution_id'] = execution
-    if backend == 'antigravity':
-        out['backend'] = 'antigravity'
-        host_uid = execution_uuid(execution) or out.get('host_uuid')
-        if host_uid:
-            out['host_uuid'] = host_uid
-            out['native_uuid'] = host_uid
-        out['native_session_id'] = card.get('native_id')
-    elif backend == 'claude':
-        native_uid = card.get('native_id') or execution_uuid(execution)
-        if native_uid:
-            out['native_uuid'] = native_uid
-    else:
-        out['backend'] = 'opencode'
-
-    if generation is not None:
-        out['generation'] = generation
-    for key in ('role', 'program', 'socket', 'parent', 'agent'):
-        if identity.get(key) is not None:
-            out[key] = identity[key]
-        else:
-            out.setdefault(key, None)
-    out['labels'] = labels
-    version = _card_version(card)
-    if version is not None:
-        out['version'] = version
-    out['phase'] = phase
-    out['reasons'] = reasons
-    # The same pure assessment Room serves (P3 W2.1; W1-F2 A2): turn, settlement and process availability,
-    # never a lifecycle verdict of this App's own.
-    assessment = session_card.assess(card)
-    out['turn_live'] = (assessment.get('work') or {}).get('turn_live')
-    out['settled'] = (assessment.get('work') or {}).get('settled')
-    out['process_kept'] = (assessment.get('lifecycle') or {}).get('process_kept')
-    out['lifecycle'] = assessment.get('lifecycle')
-    out['projected'] = True  # this row carries canonical card/1 facts, never raw host fields
-
-    out.pop('archived', None)
-    out.pop('exit_code', None)
-    if forgotten and not stale_writer:
-        out['archived'] = deepcopy(forgotten)
-        out['owner'] = 'gone'
-        out['ready'] = False
-        out['initialized'] = True
-        out['state'] = 'exited'
-        out['close_reason'] = None
-    elif stale_writer or process_state == 'unknown':
-        out['owner'] = 'unknown'
-        out['ready'] = False
-        out['initialized'] = False
-        out['state'] = 'unknown' if backend == 'antigravity' else 'ownership_unknown'
-    elif process_state == 'absent':
-        out['owner'] = 'gone'
-        out['ready'] = False
-        out['initialized'] = True
-        collected = ((close.get('decider') or {}).get('kind') == 'collector'
-                     or (same_gen and base_dict.get('close_reason') == 'collected'))
-        out['close_reason'] = 'collected' if collected else None
-        out['state'] = 'collected' if collected else 'exited'
-        if same_gen and base_dict.get('exit_code') is not None:
-            out['exit_code'] = base_dict['exit_code']
-    elif process_state == 'draining':
-        out['owner'] = 'draining'
-        out['ready'] = False
-        out['initialized'] = False
-        out['state'] = 'exited_draining'
-    elif process_state == 'starting':
-        out['owner'] = 'owned' if backend == 'antigravity' else 'host'
-        out['ready'] = False
-        out['initialized'] = False
-        out['state'] = 'starting'
-    else:
-        out['owner'] = 'owned' if backend == 'antigravity' else 'host'
-        out['ready'] = process_ready
-        out['initialized'] = process_ready
-        out['state'] = 'ready'
-        out['close_reason'] = None
-
-    if witness is not None:
-        out['process_witness'] = dict(witness)
-        if witness.get('pid') is not None:
-            out['pid'] = witness['pid']
-    if backend == 'claude' and (process.get('absence_proved') or witness is not None):
-        out.setdefault('reconnect_policy', 2)
-
-    turn_state = turn.get('state')
-    ep_state = episode.get('state')
-    out['own_turn'] = 'running' if turn_state == 'in_progress' else 'idle' if turn_state == 'idle' else 'unknown'
-    out['active_response'] = turn_state == 'in_progress'
-    out['primary_turn_open'] = ep_state == 'open'
-    out['busy'] = phase in ('starting', 'running')
-    wake = work.get('wake')
-    out['wake_pending'] = True if wake == 'pending' else False if wake == 'none' else None
-    out['fully_idle'] = work.get('native_idle')
-    out['native_retry_active'] = bool(work.get('retry'))
-    out['pending_recovery'] = bool(work.get('recovery'))
-    out['background_unsettled'] = bool(
-        work.get('coverage') == 'unknown' and not stale_writer and process_state != 'absent'
-    )
-
-    base_tasks = base_dict.get('background_tasks') if same_gen and isinstance(base_dict.get('background_tasks'), dict) else {}
-    running_tasks = {}
-    for task in work.get('tasks') or ():
-        if isinstance(task, dict) and task.get('state') == 'running' and task.get('id') is not None:
-            tid = str(task['id'])
-            running_tasks[tid] = dict(base_tasks[tid]) if isinstance(base_tasks.get(tid), dict) else {
-                'task_id': tid, 'status': 'running',
-            }
-    out['background_tasks'] = running_tasks
-
-    pending_count = work.get('pending_inputs') if type(work.get('pending_inputs')) is int else 0
-    if pending_count <= 0:
-        pending_list = []
-    elif (same_gen and isinstance(base_dict.get('pending_message_uuids'), list)
-          and len(base_dict['pending_message_uuids']) == pending_count):
-        pending_list = list(base_dict['pending_message_uuids'])
-    elif (same_gen and isinstance(base_dict.get('pending_inputs'), list)
-          and len(base_dict['pending_inputs']) == pending_count):
-        pending_list = list(base_dict['pending_inputs'])
-    else:
-        ep_in = episode.get('input')
-        pending_list = ([ep_in] if isinstance(ep_in, str) and ep_in else [])
-        while len(pending_list) < pending_count:
-            pending_list.append(f'pending-{len(pending_list)}')
-    out['pending_message_uuids'] = pending_list
-    if backend == 'antigravity':
-        out['pending_inputs'] = list(pending_list)
-    out['last_input_uuid'] = episode.get('input')
-
-    if backend == 'claude':
-        if turn_state == 'in_progress':
-            out['native_session_state'] = 'running'
-        elif work.get('native_idle') is True:
-            out['native_session_state'] = 'idle'
-        elif work.get('native_idle') is False:
-            out['native_session_state'] = 'running'
-
-    infra = next((f.get('detail') or 'infrastructure_error' for f in faults if f.get('code') == 'infrastructure_error'), None)
-    term = next((f.get('detail') or 'terminal_error' for f in faults if f.get('code') == 'terminal_error'), None)
-    if infra is not None:
-        out['infrastructure_error'] = infra
-    else:
-        out.pop('infrastructure_error', None)
-    if term is not None:
-        out['terminal_error'] = term
-    else:
-        out.pop('terminal_error', None)
-
-    boundary_at = (turn.get('boundary_at') or {}).get('at') if isinstance(turn.get('boundary_at'), dict) else None
-    settled_since = card.get('settled_since') if isinstance(card.get('settled_since'), dict) else None
-    settled_at = settled_since.get('at') if settled_since is not None else None
-    if type(boundary_at) in (int, float) and math.isfinite(boundary_at):
-        out['last_activity_at'] = boundary_at
-    elif 'last_activity_at' in base_dict:
-        out['last_activity_at'] = base_dict['last_activity_at']
-    elif type(settled_at) in (int, float) and math.isfinite(settled_at):
-        out['last_activity_at'] = settled_at
-    if type(settled_at) in (int, float) and math.isfinite(settled_at) and type(now) in (int, float):
-        out['settled_age_seconds'] = max(0.0, float(now) - float(settled_at))
-
-    if backend == 'antigravity':
-        if not out.get('cwd') and isinstance(out.get('workspace'), str):
-            out['cwd'] = out['workspace']
-        return normalize_agy_record(out)
-    return out
-
-
-# @beacon[
-#   id=opc-pane@session_projection,
-#   slice_labels=opc-pane,opc-session-lifecycle,
-#   kind=ast,
-#   comment=The Manager App's one projection of Room's session envelope: phase, turn_live, settled, process_kept and lifecycle read from Room.session's canonical answer, with activity gated by that truth so a resident process is never a live turn. No card, host record or local rule stands in when the envelope is unknown.,
-# ]
-def session_projection(data):
-    """Room's five facts from one Room session envelope, or all-unknown when there is none.
-
-    ``data`` is ``Room.session(id)["data"]`` (Room.sessions items carry the same keys). Canonical
-    unknown, stale or silent evidence stays unknown: this projection never falls through to a raw
-    host record, a host-published card or a locally derived one (W1-F2 A2, Lead correction).
-    """
-    blank = {'phase': 'unknown', 'turn_live': None, 'settled': None, 'process_kept': None,
-             'lifecycle': None, 'state': None, 'end_reason': None, 'projected': False}
-    if not isinstance(data, dict) or not data:
-        return blank
-    assessment = data.get('assessment') if isinstance(data.get('assessment'), dict) else {}
-    work = assessment.get('work') if isinstance(assessment.get('work'), dict) else {}
-    lifecycle = assessment.get('lifecycle') if isinstance(assessment.get('lifecycle'), dict) else None
-    phase = data.get('phase') or work.get('phase') or 'unknown'
-    if phase not in session_card.PHASES:
-        phase = 'unknown'
-    unknown = phase == 'unknown'
-    return {'phase': phase,
-            'turn_live': work.get('turn_live') if not unknown else None,
-            'settled': work.get('settled') if not unknown else None,
-            'process_kept': data.get('process_kept') if not unknown else None,
-            'lifecycle': lifecycle if not unknown else None,
-            'state': data.get('state'), 'end_reason': data.get('end_reason'), 'projected': True}
-
-
-def projected_activity(record, projection):
-    """The display activity gated by a projection: a closed canonical turn is idle, an unknown one unknown."""
+        store = Store.reader()
+    except StoreError as error:
+        raise ReaderError(503, 'read-failure', f'the engine store could not open: {error}') from error
     try:
-        observed = ClaudeFacade._activity(record)
-    except Exception:  # noqa: BLE001 — activity is display; its failure is an unknown, never a crash
-        observed = {'state': 'unknown'}
-    if projection.get('phase') == 'unknown' or projection.get('turn_live') is None:
-        return {**observed, 'state': 'unknown', 'tool': None, 'attempt': None}
-    if projection.get('turn_live') is not True:
-        return {**observed, 'state': 'idle', 'tool': None, 'attempt': None}
-    return observed
-
-
-def room_sessions(ids):
-    """Room's canonical session envelopes for these ids from the AppRoomHub's RAM snapshot, or {}.
-
-    The one accepted App source (W4-E P4): ONE read of the published immutable snapshot (its
-    ``sessions_by_id`` is native-prefixed ids to Room session data), never a per-id ``Room.session``
-    loop, never a Store reader and never a native fallback. No ready snapshot is unknown evidence,
-    never a guessed state.
-    """
-    wanted = [sid for sid in dict.fromkeys(ids or ()) if isinstance(sid, str) and sid]
-    if not wanted:
-        return {}
-    snapshot = _hub_snapshot(_app_hub())
-    if not _snapshot_ready(snapshot):
-        return {}
-    sessions = _snapshot_sessions(snapshot)
-    return {sid: _plain(sessions[sid]) for sid in wanted if sid in sessions}
-
-
-class _LapCardClient:
-    """Reader transport adapter passed to seat_turn.card/changes via ContextVar.
-
-    Records the last host error (seat_turn.card turns exceptions into unknown cards) and, on a follower lap,
-    replays the lap's already-drained Neon changes pages and quiet Claude changes envelopes so watched cards
-    cost zero extra host calls when quiet or when only Neon changed.
-    """
-
-    def __init__(self, read, *, lap_feed=None):
-        self._read = read
-        self._lap_feed = lap_feed or {}
-        self.last_error = None
-
-    def call(self, method, **params):
-        if method == 'antigravity' and params.get('operation') == 'changes':
-            feed = self._lap_feed.get('agy')
-            if feed is not None and params.get('since') == feed['from_version']:
-                wanted = set(params['ids']) if isinstance(params.get('ids'), list) else None
-                rows = [r for r in feed['rows']
-                        if isinstance(r, dict) and (wanted is None or r.get('execution_id') in wanted)]
-                answer = {'store': feed['to_store'], 'version': feed['to_version'],
-                          'rows': rows, 'has_more': False}
-                if feed.get('writer') is not None:
-                    answer['writer'] = feed['writer']
-                return answer
-        elif method == 'changes' and params.get('fields') == 'card':
-            feed = self._lap_feed.get('claude')
-            ids = params.get('ids')
-            if (feed is not None and params.get('since') == feed['from_version']
-                    and isinstance(ids, list) and not (set(ids) & feed['changed_ids'])):
-                answer = {'store': feed['to_store'], 'version': feed['to_version'],
-                          'rows': [], 'has_more': False}
-                if feed.get('writer') is not None:
-                    answer['writer'] = feed['writer']
-                return answer
-        try:
-            return self._read(method, **params)
-        except Exception as error:
-            self.last_error = error
-            raise
-
-
-# @beacon[
-#   id=opc-pane@ClaudeHostObserver,
-#   slice_labels=opc-pane,opc-manager,opc-host-callers,opc-programs,opc-room-api,
-#   kind=ast,
-#   comment=One shared Hub-snapshot list and card-map mirror: the AppRoomHub's immutable snapshot supplies session, program and placement facts while native host IPC supplies display enrichment, health and launch rows; projected records govern membership ordering and Manager successors; immutable snapshots serve every tab, and a snapshot that is not ready is explicit unavailability with the last visible rows retained only as unavailable.,
-# ]
-class ClaudeHostObserver:
-    """The App's single list and card-map owner (contracts [ap:FVLKUJ], [ap:Y1I5DT] W2.1/W2.6).
-
-    The condition protects demand, watched-card timestamps, wake receipts and cursor bookkeeping
-    only. Host reads, membership, labels and row builders never hold it or history_lock.
-    Published snapshots structurally share rows and cards; deltas inspect only the log tail.
-    """
-    def __init__(self, facade, hub=None):
-        self.facade, self.clock = facade, facade.clock
-        # The one AppRoomHub snapshot source: RAM-only reads, in-memory wakeups, never a SQLite facade.
-        self.hub = hub if hub is not None else _app_hub()
-        self._hub_ready = False
-        self._hub_reasons: tuple[str, ...] = ()
-        self._hub_wake = False
-        self._hub_snapshot_seen = None
-        self._hub_items_seen: dict[str, object] = {}
-        self._hub_unsubscribe = None
-        self.condition = threading.Condition()
-        self.follow_lock = threading.Lock()  # single writer, never acquired by a request
-        self.autostart, self.thread, self.closed = True, None, False
-        self.asked = {'Manager': self.clock(), 'week': self.clock()}
-        self.last_asked, self.completed, self.sleeping = -math.inf, 0, True
-        self.last_started = -math.inf
-        self.snapshot = None
-        self.instance, self.seq = secrets.token_hex(12), 0
-        self.rows, self.observed, self.evidence = {}, {}, {}
-        self.manager_ids, self.admitted = set(), frozenset()
-        self.manager_selection = set()
-        self.published_one_rows = frozenset()
-        self.host_store, self.host_version, self.process = None, None, None
-        self.agy_store, self.agy_version = None, None
-        self.room_store_id, self.room_cursor = None, None
-        self.room_coverage = {}
-        self._running_program_cores: set[str] = set()  # Hub programs running, refreshed with each snapshot
-        self._room_error: str | None = None            # the last concrete Hub unavailability, cleared by a ready lap
-        self._programs_error: str | None = None        # the last program read failure, cleared by a ready lap
-        self._enrichment_error: str | None = None      # the last native host enrichment failure, cleared by a clean pass
-        self._enrichment_retry_at: float = -math.inf   # one bounded refill retry a minute while that error stands
-        self._room_observed_at: float | None = None    # the last successful Hub observation behind the snapshot
-        self._room_items: dict[str, dict] = {}  # Hub session mirror and placement provenance
-        self.health, self.health_at = {}, -math.inf
-        self.loaded, self.programs, self.ids = set(), set(), set()
-        self.dirty, self.one_rows = set(), {}
-        self.members, self.signatures, self.successors = {}, {}, {}
-        self.names, self.places = {}, {}
-        self._places_complete = False
-        self.inputs, self.minute, self.activity_at = None, None, -math.inf
-        self.other_input, self.other_signature = None, ()
-        self.log, self.floor, self.encoded = (), 0, {}
-        self.cursors, self.orders = {}, {}
-        self.pinned_refs = set()
-        self.host = {'state': 'filling', 'since': self.clock(), 'answeredAt': None,
-                     'tookMs': None, 'rowsAsOf': None}
-        self.last_error = None
-        self._host_error = None
-        # The card map (P3 W2.1): card_wanted is demand (under self.condition); cards, card_cursor,
-        # card_rev and _cards_dirty are follower-only and published with each immutable _ListSnapshot.
-        self.card_wanted = {}
-        self.cards, self.card_cursor = {}, {}
-        self._card_recovery = set()  # watched Room overlays still awaiting a conclusive native read
-        self.card_rev, self._cards_dirty = 0, set()
-        # The lookup lane: one lock over its table (read by list/card answers, drained by the follower) and its reads
-        # in flight per id; at most LOOKUPS_IN_FLIGHT reads at once across the App.
-        self.lookup_lock = threading.Lock()
-        self.lookup_rows, self.lookup_reads = {}, {}
-        self.lookup_slots = threading.BoundedSemaphore(LOOKUPS_IN_FLIGHT)
-        self._subscribe_hub()
-
-    def _subscribe_hub(self):
-        """Register the one lightweight in-memory wakeup the Hub calls when it swaps a snapshot."""
-        subscribe = getattr(self.hub, 'on_snapshot', None)
-        if callable(subscribe):
-            self._hub_unsubscribe = subscribe(self._on_hub_snapshot)
-
-    def _on_hub_snapshot(self, snapshot):
-        """A Hub snapshot swap: flag the lap and wake this observer. Never read SQLite or build a row here."""
-        with self.condition:
-            self._hub_wake = True
-            self.condition.notify_all()
-
-    def _snapshot(self):
-        """The Hub's current immutable snapshot (None is explicit unavailability, never a fallback)."""
-        return _hub_snapshot(self.hub)
-
-    def _evidence(self):
-        """The frozen evidence passed to seat_turn so every App card/changes read stays in RAM."""
-        snapshot = self._snapshot()
-        return snapshot if snapshot is not None else _NoHubEvidence()
-
-    def watch_card(self, execution):
-        """Record that a tab has selected, opened or holds an unresolved receipt on ``execution`` (600 s window)."""
-        if not isinstance(execution, str) or not execution:
-            return
-        with self.condition:
-            now = self.clock()
-            self.card_wanted[execution] = self.last_asked = now
-            self._start()
-            self.condition.notify_all()
-
-    def card_for(self, execution):
-        """Return ``(card/1, base_record)`` from the follower's snapshot card map or lookup table (zero host
-        calls once watched). A known equal-version lookup supersedes a recovered Room overlay; current unknown
-        Room records still overlay request answers. Cold first touches run one bounded seat_turn.card lookup."""
-        self.watch_card(execution)
-        snapshot = self.snapshot
-        snap_card = snapshot.cards.get(execution) if snapshot is not None else None
-        base = snapshot.records.get(execution) if snapshot is not None else None
-        with self.lookup_lock:
-            entry = self.lookup_rows.get(execution)
-        if snap_card is not None or entry is not None:
-            if entry is not None and _row_newer(entry, snap_card, base):
-                base = base or entry.record
-                return self._room_card(execution, entry.card, record=base), base
-            base = base or (entry.record if entry is not None else None)
-            return self._room_card(execution, snap_card, record=base), base
-        card = self._lookup_card(execution)
-        snapshot = self.snapshot
-        base = snapshot.records.get(execution) if snapshot is not None else None
-        with self.lookup_lock:
-            entry = self.lookup_rows.get(execution)
-        if card is None:
-            return None, base
-        snap_card = snapshot.cards.get(execution) if snapshot is not None else None
-        if snap_card is not None and (entry is None or not _row_newer(entry, snap_card, base)):
-            return self._room_card(execution, snap_card, record=base), base
-        base = base or (entry.record if entry is not None else None)
-        return self._room_card(execution, card, record=base), base
-
-    def request_view(self, view):
-        with self.condition:
-            self.asked[view] = self.clock()
-            self.condition.notify_all()
-
-    def mark_dirty(self, execution):
-        with self.condition:
-            self.dirty.add(execution)
-
-    @staticmethod
-    def _refs(row):
-        refs = {row.get(k) for k in ('sessionRef', 'targetRef')}
-        refs.update(scope['scopeRef'] for scope in row.get('scopes', []))
-        successor = row.get('successor') or {}
-        refs.update(successor.get(k) for k in ('sessionRef', 'targetRef'))
-        refs.update(scope['scopeRef'] for scope in successor.get('scopes', []))
-        return refs - {None}
-
-    def pin(self, row):
-        refs = self._refs(row)
-        with self.facade.maps_lock:
-            self.pinned_refs.update(refs)
-            for ref in refs:
-                self.facade.evictable_handles.pop(ref, None)
-
-    def _prune_refs(self):
-        refs = set()
-        for _, row in self.snapshot.rows.items():
-            refs.update(self._refs(row))
-        with self.lookup_lock:
-            lookups = tuple(self.lookup_rows.values())
-        for entry in lookups:  # a lookup row is served before any snapshot holds it
-            if entry.row is not None:
-                refs.update(self._refs(entry.row))
-        now, orders_seen = self.clock(), set()
-        with self.condition:
-            self.cursors = {k: v for k, v in self.cursors.items() if now - v[0] <= LIST_CURSOR_SECONDS}
-            self.orders = {k: v for k, v in self.orders.items() if k[0] == self.snapshot.version}
-            cursors = tuple(self.cursors.values())
-        for used, snapshot, ordered, _, _ in cursors:
-            if now - used <= LIST_CURSOR_SECONDS and id(ordered) not in orders_seen:
-                orders_seen.add(id(ordered))
-                for row in ordered:
-                    refs.update(self._refs(row))
-        with self.facade.maps_lock:
-            for ref in self.pinned_refs - refs:
-                if ref in self.facade.handles:
-                    self.facade.evictable_handles[ref] = None
-            self.pinned_refs = refs
-            self.facade._trim_handles()
-
-    def close(self):
-        # The Hub owns its callback list for the process lifetime (on_snapshot has no unsubscribe).
-        self._hub_unsubscribe = None
-        with self.condition:
-            self.closed = True
-            self.condition.notify_all()
-
-    def _start(self):
-        if self.autostart and (self.thread is None or not self.thread.is_alive()):
-            self.thread = threading.Thread(target=self._run, daemon=True, name='claude-host-observer')
-            self.thread.start()
-
-    # @beacon[
-    #   id=opc-host-callers@ClaudeHostObserver._run,
-    #   slice_labels=opc-host-callers,
-    #   kind=ast,
-    #   comment=Run one list follower at most once a second while list or row demand is recent; sleep after 60 s without a request while held views retain their separate ten-minute lifetime.,
-    # ]
-    def _run(self):
-        while True:
-            with self.condition:
-                if self.closed:
-                    return
-                if self.clock() - self.last_asked > 60:
-                    self.sleeping = True
-                    self.condition.wait()
-                    continue
-                remaining = 1 - (time.monotonic() - self.last_started)
-                if remaining > 0:
-                    self.condition.wait(remaining)
-                    continue
-                self.sleeping, self.last_started = False, time.monotonic()
-            self.follow()
-
-    def _wake(self, view, *, wait=True):
-        with self.condition:
-            self.asked[view] = self.last_asked = self.clock()
-            before, slept = self.completed, self.sleeping
-            self._start()
-            self.condition.notify_all()
-            if not self.autostart or not wait:
-                return
-            unfilled = self.snapshot is None or view not in self.snapshot.members
-            deadline = time.monotonic() + (10 if unfilled else 2 if slept else 0)
-            while ((self.snapshot is None or view not in self.snapshot.members) or
-                   (slept and self.completed == before)):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self.condition.wait(remaining)
-                if self.completed != before and self.last_error is not None:
-                    break
-                if self.snapshot is not None and view in self.snapshot.members and view == 'Manager':
-                    break  # the Manager fill never waits behind the week
-
-    def _host_read(self, method, **params):
-        """One stored host read on the list's transport, names attached at build; no follower bookkeeping, so the
-        lookup lane reads through it directly."""
-        return self.facade._inventory_read(self.facade._source_client(), method, params, names=False)
-
-    def _read(self, method, **params):
-        """The follower's host read: its lap's host error and the list's answered-at timing."""
-        started = time.monotonic()
-        try:
-            result = self._host_read(method, **params)
-        except Exception as error:
-            self._host_error = error
-            raise
-        self.host = {**self.host, 'answeredAt': self.clock(), 'tookMs': (time.monotonic() - started) * 1000}
-        return result
-
-    def _manager(self, record):
-        if self.health.get('questions') != 1:
-            return record.get('role') == 'Manager' and record.get('execution_id') in self.manager_selection
-        days = self.health.get('list_window_days')
-        if type(days) not in (int, float) or not math.isfinite(days) or days <= 0:
-            days = LIST_WINDOW_DAYS
-        return record.get('role') == 'Manager' and host_in_window(record, self.clock() - days * 86400)
-
-    def _agy_enabled(self):
-        ops = self.health.get('antigravity_operations')
-        return (self.health.get('antigravity_manager') == 1
-                or (isinstance(ops, list) and 'changes' in ops and ('select' in ops or 'card' in ops)))
-
-    def _agy_select_one(self, execution):
-        if not self._agy_enabled():
-            return []
-        answer = self._read('antigravity', operation='select', by='execution_id', value=execution)
-        rows = answer.get('rows') if isinstance(answer, dict) else ()
-        return [normalize_agy_record(r) for r in (rows or ()) if isinstance(r, dict)]
-
-    @staticmethod
-    def _room_place(room_item) -> dict | None:
-        if not isinstance(room_item, Mapping):
-            return None
-        place = {}
-        prog = room_item.get('program')
-        if isinstance(prog, str) and re.fullmatch(r'\[ap:[A-Z0-9]{6}\]', prog.strip()):
-            place['program'] = prog.strip()
-        parent = room_item.get('parent')
-        if isinstance(parent, str) and parent:
-            place['parent'] = parent
-        n = _valid_conductor_n(room_item)
-        if n is not None:
-            place['conductor_n'] = n
-        tenure = room_item.get('tenure')
-        if room_item.get('is_conductor') is True or (
-                isinstance(tenure, dict) and tenure.get('role') == 'conductor'):
-            place['is_conductor'] = True
-        if isinstance(tenure, dict):
-            place['tenure'] = dict(tenure)
-        return place or None
-
-    def _apply_room_place(self, sid: str, room_item: dict) -> None:
-        """Apply Room placement only on the follower; exact request reads use a local place map."""
-        stored = _plain(room_item)
-        self._room_items[sid] = stored
-        place = self._room_place(stored)
-        if place:
-            self.places[sid] = place
-        else:
-            self.places.pop(sid, None)
-
-    def _is_room_provenance(self, execution: str) -> bool:
-        return execution in self._room_items or '_room_state' in (self.rows.get(execution) or {})
-
-    # @beacon[
-    #   id=opc-programs@ClaudeHostObserver._room_to_record,
-    #   slice_labels=opc-programs,
-    #   kind=ast,
-    #   comment=Pure Room inventory projection into the existing Claude and Neon display record; takes Room's promoted generation (a truthful 0 kept), public account, manager_session handle, display fields, neutral prompt drift and the one context payload as its only source, normalizes stamp codebook rows into host display roles, types a Conductor self-fork from Room's fork fields (fork labels, worker role, base number preserved) and never lets a non-Conductor's raw conductor role through, promotes a Room Conductor (never a fork) to the Conductor slot with its tenure and registry number, maps every lifecycle reading, and keeps closed resumable rows distinct from archived ended rows.,
-    # ]
-    @staticmethod
-    def _room_to_record(item: dict) -> dict:
-        """Synthesize host display roles and all five Room lifecycle readings, without native I/O."""
-        sid = item['id']
-        is_agy = is_agy_execution(sid)
-        uid = sid[4:] if is_agy else sid[3:]
-        raw_state = item.get('state')
-        rstate = raw_state if raw_state in ('starting', 'open', 'closed', 'ended') else 'unknown'
-        raw_phase = item.get('phase')
-        rphase = raw_phase if isinstance(raw_phase, str) and raw_phase else 'unknown'
-        created = (float(item['created']) if isinstance(item.get('created'), (int, float))
-                   and not isinstance(item.get('created'), bool) else None)
-        recency_raw = item.get('recency') if item.get('recency') is not None else item.get('created')
-        recency = (float(recency_raw) if isinstance(recency_raw, (int, float))
-                   and not isinstance(recency_raw, bool) else None)
-        title = item.get('title') or sid
-        # A Conductor's self-fork is typed by Room (fork_source), an explicit kind, or a fork lifetime class. It is
-        # never a Conductor slot: its labels keep the fork provenance and any raw wire conductor role is normalized.
-        fork_source = item.get('fork_source')
-        is_fork = (fork_source == 'conductor' or item.get('kind') == 'conductor_fork'
-                   or (item.get('kind') == 'fork' and item.get('lifetime_class') == 'conductor'))
-        excluded = (is_fork or item.get('kind') in ('fork', 'conductor_fork')
-                    or fork_source == 'conductor' or item.get('is_conductor') is False)
-        # Room's role can be a stamp row (IMPL.code, RECON_FALLBACK, MGR_TOOL.desk_report), not a host role.
-        # Keep only host vocabulary here; kind supplies the display fallback. A codebook CONDUCTOR stamp is a
-        # typed pre-sync Conductor and stays displayable, while the exact wire role 'conductor' never survives a
-        # non-Conductor or a fork.
-        raw_role = str(item.get('role') or '')
-        role = raw_role.lower()
-        display_roles = ('manager', 'conductor', 'worker', 'helper', 'base')
-        if role not in display_roles:
-            role = item.get('kind') if item.get('kind') in display_roles else 'worker'
-        if raw_role.strip() == 'conductor' and excluded:
-            role = 'worker'
-        # Room's promoted session facts are the only source here: a typed generation (a truthful 0 stays 0), the
-        # public account keys, the display fields, the neutral drift and the one context payload. A Room that
-        # predates those keys simply carries none of them.
-        raw_gen = item.get('generation')
-        gen = raw_gen if type(raw_gen) is int and not isinstance(raw_gen, bool) else 0
-        raw_acct = item.get('account')
-        acct = ({key: value for key, value in raw_acct.items()
-                 if key in ('label', 'identity', 'epoch')}
-                if isinstance(raw_acct, dict) else {})
-        out = {
-            'execution_id': sid, 'generation': gen, 'backend': 'antigravity' if is_agy else 'claude',
-            'native_uuid': uid, **({'host_uuid': uid} if is_agy else {}),
-            'role': 'Manager' if role == 'manager' else role,
-            'program': item.get('program'), 'socket': item.get('socket'), 'parent': item.get('parent'),
-            'title': title, 'label': title, 'cwd': None, 'first_launched_at': created,
-            'last_activity_at': recency,
-            'labels': {k: v for k, v in (
-                ('program', item.get('program')), ('socket', item.get('socket')),
-                ('parent_seat', item.get('parent')), ('kind', item.get('kind')), ('title', title))
-                if v is not None},
-            'account': acct, '_room_state': rstate,
-        }
-        manager_session = item.get('manager_session')
-        if isinstance(manager_session, str) and manager_session.strip():
-            out['labels']['manager_session'] = manager_session.strip()
-        if isinstance(item.get('display'), dict):
-            for key in ('cwd', 'actual_model', 'actual_effort', 'workflowy_ready'):
-                if item['display'].get(key) is not None:
-                    out[key] = item['display'][key]
-        out['prompt_drift'] = (list(item['prompt_drift'])
-                               if isinstance(item.get('prompt_drift'), (list, tuple)) else None)
-        out['context'] = deepcopy(item['context']) if isinstance(item.get('context'), dict) else None
-        if is_fork:
-            # Room's typed fork fields win over any host wire role: the row keeps the fork provenance and the
-            # base Conductor number below, and can never be read as a Conductor slot.
-            out['labels']['fork_source'] = 'conductor'
-            out['labels']['fork'] = True
-            out['role'] = 'worker'
-        tenure = item.get('tenure')
-        fork_source = item.get('fork_source')
-        is_cond = (item.get('is_conductor') is True or (
-            isinstance(tenure, dict) and tenure.get('role') == 'conductor')
-        ) and item.get('kind') not in ('fork', 'conductor_fork') and fork_source != 'conductor'
-        n = _valid_conductor_n(item)
-        if is_cond:
-            out['role'] = 'conductor'
-            out['labels']['kind'] = 'conductor'
-            out['_room_is_conductor'] = True
-            out['_room_tenure'] = dict(tenure) if isinstance(tenure, dict) else None
-            if n is not None:
-                out['labels']['conductor_n'] = n
-                out['labels']['registry_n'] = n
-                out['_room_conductor_n'] = n
-        elif n is not None:
-            # A non-Conductor keeps its own role and only learns which Conductor it belongs to.
-            out['labels']['conductor_n'] = n
-            out['_room_conductor_n'] = n
-        if rstate == 'ended':
-            out.update(owner='gone', ready=False, initialized=True, busy=False, active_response=False,
-                       own_turn='idle', state='exited', phase='gone')
-            if item.get('end_reason') in ('trimmed', 'forgotten', 'archived'):
-                out['archived'] = {'at': item.get('ended_at'), 'by': 'forget', 'decider': item.get('decider')}
-        elif rstate == 'closed':
-            collected = (item.get('decider') or {}).get('kind') == 'collector'
-            out.update(owner='gone', ready=False, initialized=True, busy=False, active_response=False,
-                       own_turn='idle', state='collected' if collected else 'exited',
-                       close_reason='collected' if collected else None,
-                       phase=rphase if rphase in ('done', 'attention') else 'done')
-        elif rstate == 'starting':
-            out.update(owner='owned' if is_agy else 'host', ready=False, initialized=False, busy=True,
-                       active_response=False, own_turn='unknown', state='starting', phase='starting')
-        elif rstate == 'open':
-            is_running = rphase in ('running', 'recovering')
-            is_busy = rphase in ('starting', 'running', 'recovering')
-            out.update(owner='owned' if is_agy else 'host', ready=True, initialized=True, busy=is_busy,
-                       active_response=is_running, own_turn='running' if is_running else 'idle',
-                       state='ready', phase=rphase)
-            if not is_agy:
-                out.update(primary_turn_open=is_running, native_session_state='busy' if is_running else 'idle')
-        else:
-            out.update(owner='unknown', ready=False, initialized=False, busy=False, active_response=False,
-                       own_turn='unknown', state='unknown' if is_agy else 'ownership_unknown', phase='unknown')
-        return out
-
-    # @beacon[
-    #   id=opc-programs@ClaudeHostObserver._merge_room_host,
-    #   slice_labels=opc-programs,
-    #   kind=ast,
-    #   comment=Pure native display enrichment beneath Room relationships and current lifecycle on every refresh; takes Room's typed generation, public account, manager_session handle, display fields, prompt drift and context as authoritative over a stale host record (a present-but-absent context clears the host copy), preserves native host roles instead of stamp codebook rows, clears stale lifecycle fields, retains fork provenance, never promotes a typed `conductor_fork` / `fork_source='conductor'` Room row, promotes a Room Conductor (never a fork) over a stale host wire role while propagating a non-Conductor's Conductor number, and mutates no input records or follower maps.,
-    # ]
-    def _merge_room_host(self, room_item: dict, host_rec: dict | None) -> dict:
-        """Room owns relationships and current lifecycle; native records retain host roles and display facts."""
-        base_room = self._room_to_record(room_item)
-        sid = base_room['execution_id']
-        is_agy, uid = is_agy_execution(sid), base_room['native_uuid']
-        if not isinstance(host_rec, dict):
-            return dict(base_room)
-        out = deepcopy(normalize_agy_record(host_rec))
-        out['execution_id'] = sid
-        out.setdefault('native_uuid', uid)
-        if is_agy:
-            out.setdefault('host_uuid', uid)
-        out['backend'] = base_room['backend']
-        if type(out.get('generation')) is not int:
-            out['generation'] = 0
-        # Room's promoted facts are authoritative over a stale or absent host record: a typed generation (never
-        # regressing a real >= 1 to 0, a truthful 0 kept), the public account keys, and — when the key is present
-        # at all — the neutral drift and the one context payload, so a card without context clears a stale host
-        # copy. A Room that predates those keys carries none and the host record stands.
-        raw_gen = room_item.get('generation')
-        if type(raw_gen) is int and not isinstance(raw_gen, bool):
-            out['generation'] = raw_gen
-        raw_acct = room_item.get('account')
-        if isinstance(raw_acct, dict):
-            out['account'] = {key: value for key, value in raw_acct.items()
-                              if key in ('label', 'identity', 'epoch')}
-        labels = dict(out.get('labels') or {})
-        was_fork = (labels.get('kind') == 'fork' or labels.get('fork') is True
-                    or host_rec.get('kind') == 'fork')
-        if 'program' in room_item:
-            prog = out['program'] = room_item['program']
-            labels.pop('program_core', None)
-            if prog is not None:
-                labels['program'] = prog
-            else:
-                labels.pop('program', None)
-        if 'parent' in room_item:
-            parent = out['parent'] = room_item['parent']
-            if parent is not None:
-                labels['parent_seat'] = parent
-            else:
-                for key in ('parent_seat', 'launched_by', 'conductor_id'):
-                    labels.pop(key, None)
-                out.pop('owning_conductor', None)
-        if 'socket' in room_item:
-            sock = out['socket'] = room_item['socket']
-            if sock is not None:
-                labels['socket'] = sock
-            else:
-                labels.pop('socket', None)
-        if not out.get('role'):
-            out['role'] = base_room['role']
-        if room_item.get('kind') is not None:
-            labels['kind'] = room_item['kind']
-        if was_fork and labels.get('kind') != 'warm':
-            labels['fork'] = True
-        if room_item.get('title') and not labels.get('title'):
-            labels['title'] = room_item['title']
-        out['labels'] = labels
-        raw_ms = room_item.get('manager_session')
-        if isinstance(raw_ms, str) and raw_ms.strip():
-            labels['manager_session'] = raw_ms.strip()
-        if isinstance(room_item.get('display'), dict):
-            for key in ('cwd', 'actual_model', 'actual_effort', 'workflowy_ready'):
-                if room_item['display'].get(key) is not None:
-                    out[key] = room_item['display'][key]
-        if 'prompt_drift' in room_item:
-            out['prompt_drift'] = (list(room_item['prompt_drift'])
-                                   if isinstance(room_item['prompt_drift'], (list, tuple)) else None)
-        if 'context' in room_item:
-            out['context'] = (deepcopy(room_item['context'])
-                              if isinstance(room_item['context'], dict) else None)
-        out['_room_state'] = base_room['_room_state']
-        lifecycle = ('owner', 'ready', 'initialized', 'busy', 'active_response', 'own_turn', 'state', 'phase')
-        out.update({key: base_room[key] for key in lifecycle})
-        for key in ('close_reason', 'archived', 'primary_turn_open', 'native_session_state'):
-            if key in base_room:
-                out[key] = base_room[key]
-            else:
-                out.pop(key, None)
-        # Room's Conductor identity governs; the native wire role (Neon's stamped 'worker') never wins over it, and a
-        # typed Conductor self-fork is never promoted whatever its native record says.
-        tenure = room_item.get('tenure')
-        room_fork_source = room_item.get('fork_source')
-        room_is_cond = (room_item.get('is_conductor') is True or (
-            isinstance(tenure, dict) and tenure.get('role') == 'conductor')
-        ) and room_item.get('kind') not in ('fork', 'conductor_fork') and room_fork_source != 'conductor'
-        n = _valid_conductor_n(room_item)
-        if room_is_cond and not was_fork and labels.get('fork_source') != 'conductor':
-            out['role'] = 'conductor'
-            labels['kind'] = 'conductor'
-            out['_room_is_conductor'] = True
-            out['_room_tenure'] = dict(tenure) if isinstance(tenure, dict) else None
-            if n is not None:
-                labels['conductor_n'] = n
-                labels['registry_n'] = n
-                out['_room_conductor_n'] = n
-        elif n is not None:
-            out['_room_conductor_n'] = n
-            labels.setdefault('conductor_n', n)
-        return out
-
-    # @beacon[
-    #   id=opc-programs@ClaudeHostObserver._room_card,
-    #   slice_labels=opc-programs,
-    #   kind=ast,
-    #   comment=Overlay current Room-unknown lifecycle onto card/1 while preserving its native version and store; after recovery replace missing or synthetic native facts with an honest version-zero room_only card, including request-local records without follower mutation.,
-    # ]
-    def _room_card(self, sid: str, card: dict | None, *, record: dict | None = None) -> dict | None:
-        """Keep unknown Room readings authoritative; recovered missing native facts become Room-only, not live."""
-        rec = record if isinstance(record, dict) else self.rows.get(sid)
-        if not isinstance(rec, dict) or '_room_state' not in rec:
-            return card
-        unknown = rec.get('_room_state') == 'unknown'
-        if not unknown and isinstance(card, dict) and 'room_unknown' not in (card.get('unknown') or ()):
-            return card
-        ver = (_card_version(card) or 0) if unknown else 0
-        if unknown and record is None:
-            ver = max(ver, _card_version(self.cards.get(sid)) or 0)
-        raw_store = card.get('store') if unknown and isinstance(card, dict) and isinstance(card.get('store'), dict) else None
-        store = (raw_store if raw_store and raw_store.get('kind') in session_card.STORE_KINDS else
-                 {'kind': 'engine', 'identity': self.room_store_id[0] if self.room_store_id else None})
-        prior_codes = [c for c in ((card.get('unknown') or ()) if unknown and isinstance(card, dict) else ())
-                       if isinstance(c, str) and c and c != 'not_found']
-        return session_card.unknown_card(
-            id=sid, runtime='neon' if is_agy_execution(sid) else 'claude',
-            native_id=rec.get('native_uuid'), generation=rec.get('generation'),
-            identity={k: rec.get(k) for k in ('role', 'program', 'socket', 'parent', 'agent')
-                      if rec.get(k) is not None},
-            labels=rec.get('labels') or {}, store=store, version=ver,
-            updated_at=rec.get('last_activity_at') or (card.get('updated_at') if isinstance(card, dict) else None),
-            codes=tuple(dict.fromkeys(prior_codes + ['room_unknown' if unknown else 'room_only'])))
-
-    def _hold(self, records, touched):
-        values = [normalize_agy_record(raw) for raw in records]
-        values = [value for value in values if isinstance(value, dict)
-                  and isinstance(value.get('execution_id'), str)]
-        for value in values:
-            execution = value['execution_id']
-            old = self.rows.get(execution)
-            changed = old is None or (old != value and self._bytes(old) != self._bytes(value))
-            self.rows[execution] = dict(value)
-            if value.get('role') == 'Manager':
-                self.manager_ids.add(execution)
-            else:
-                self.manager_ids.discard(execution)
-            self.observed[execution] = self.clock()
-            if changed:
-                touched.add(execution)
-        self._refresh_projections(values, touched)
-
-    # @beacon[
-    #   id=opc-programs@ClaudeHostObserver._refresh_projections,
-    #   slice_labels=opc-programs,opc-host-callers,
-    #   kind=ast,
-    #   comment=Reconcile held rows from the Hub snapshot's own session mirror (self._room_items) independently of host summary changes; only held IDs the mirror does not back are read through room_sessions (one RAM read of the same snapshot), and an injected reader keeps its own answers. Changed canonical facts replace universe evidence and dirty the served row without any host RPC or new host observation timestamp.,
-    # ]
-    def _refresh_projections(self, records, touched):
-        values = list(records)
-        if self.facade.room is room_sessions:
-            envelopes = {r['execution_id']: self._room_items[r['execution_id']] for r in values
-                         if r['execution_id'] in self._room_items}
-            missing = [r['execution_id'] for r in values if r['execution_id'] not in self._room_items]
-            if missing:
-                envelopes.update(self.facade._room_envelopes(missing))
-        else:
-            envelopes = self.facade._room_envelopes([r['execution_id'] for r in values]) if values else {}
-        for record, projection in zip(values, self.facade._universe_rows(values, envelopes=envelopes)):
-            execution = record['execution_id']
-            old = self.evidence.get(execution)
-            if old is None or self._bytes(old) != self._bytes(projection):
-                self.evidence[execution] = projection
-                touched.add(execution)
-
-    def _project_record(self, record):
-        """Join a held host record to its current canonical Room facts in one place."""
-        projection = self.evidence.get(record.get('execution_id')) or {}
-        return {**record, **{key: projection.get(key) for key in
-                            ('phase', 'turn_live', 'settled', 'process_kept', 'lifecycle', 'projected')}}
-
-    # @beacon[
-    #   id=opc-programs@ClaudeHostObserver._drain_lookups,
-    #   slice_labels=opc-programs,
-    #   kind=ast,
-    #   comment=Follower intake of newer lookup rows holds Room lifecycle and placement before card storage, enrolls transient cold native failures for recovery and clears recovery on real native cards. Known equal-version cards replace recovered Room overlays; obsolete Room-unknown lookups are ignored. Publishes with existing membership without host reads.,
-    # ]
-    def _drain_lookups(self, touched):
-        """Hold authoritative lookup rows, carry transient native retry intent and preserve Room overlays."""
-        with self.lookup_lock:
-            entries = dict(self.lookup_rows)
-        if not entries:
-            return set()
-        now = self.clock()
-        host_entries = set()
-        for execution, entry in entries.items():
-            if _row_newer(entry, self.cards.get(execution), self.rows.get(execution)):
-                if entry.record is not None:
-                    if ('room_only' in (entry.card.get('unknown') or ())
-                            or ('_room_state' in entry.record and execution not in self._room_items)):
-                        merged = dict(entry.record)
-                        if execution in self._room_items:
-                            merged = self._merge_room_host(self._room_items[execution], merged)
-                        else:
-                            place = self._room_place(merged)
-                            if place:
-                                self.places[execution] = place
-                            else:
-                                self.places.pop(execution, None)
-                    else:
-                        merged = _card_to_record(entry.card, base=self.rows.get(execution), now=entry.at)
-                        if merged is not None and execution in self._room_items:
-                            merged = self._merge_room_host(self._room_items[execution], merged)
-                    if merged is not None:
-                        self._hold([merged], touched)
-                        self.observed[execution] = entry.at
-                self._store_card(execution, entry.card)
-                if entry.retry_native:
-                    self._card_recovery.add(execution)
-                elif not {'room_only', 'room_unknown'} & set(entry.card.get('unknown') or ()):
-                    self._card_recovery.discard(execution)
-            if entry.row is not None:
-                self.one_rows[execution] = now
-                host_entries.add(execution)
-        touched.update(host_entries)  # this lap closes their view membership
-        old = self.snapshot
-        if old is None or old.instance != self.instance:
-            return set(entries)
-        self._build(host_entries, old.members, complete=False)
-        return set(entries)
-
-    def _state(self, state, **fields):
-        now = self.clock()
-        self.host = {**self.host, **fields, 'state': state,
-                     'since': self.host['since'] if self.host['state'] == state else now}
-        old = self.snapshot
-        if old is not None:
-            self.snapshot = _ListSnapshot(old.instance, old.seq, old.rows, old.records, old.members,
-                                          old.log, old.floor, dict(self.host), dict(self.health),
-                                          old.cards, old.card_rev, old.card_revs)
-        with self.condition:
-            self.condition.notify_all()
-
-    # ------------------------------------------------------------------ Hub snapshot mirror
-    def _hub_items(self, snapshot) -> dict[str, dict]:
-        """This observer's sessions (Claude and Neon only) from the Hub's immutable session map."""
-        out = {}
-        sessions = _snapshot_sessions(snapshot)
-        for sid, item in sessions.items():
-            if not isinstance(sid, str) or not isinstance(item, Mapping):
-                continue
-            backend = item.get('backend')
-            if backend in ('claude', 'antigravity') or sid.startswith(('cc-', 'agy-')):
-                out[sid] = item
-        return out
-
-    def _hub_coverage(self, snapshot) -> dict:
-        """Per-backend coverage when the Hub publishes it; a ready snapshot is current engine evidence."""
-        coverage = _hub_attr(snapshot, 'coverage')
-        if isinstance(coverage, Mapping):
-            return {str(backend): value for backend, value in coverage.items()}
-        state = 'ok' if _snapshot_ready(snapshot) else 'unknown'
-        return {'claude': state, 'antigravity': state}
-
-    def _hub_running_cores(self, snapshot) -> set[str]:
-        """Program handles the Hub publishes as running, as this App's six-character cores."""
-        cores = set()
-        for handle, item in _snapshot_programs(snapshot).items():
-            if not isinstance(item, Mapping) or item.get('status') != 'running':
-                continue
-            core = _program_core(handle) or _program_core(item.get('program'))
-            if core:
-                cores.add(core)
-        return cores
-
-    def _refresh_names(self, touched):
-        """Reuse the facade's launch names; a changed name revisits only rows carrying that native uuid."""
-        try:
-            names = self.facade.names.all() if self.facade.names is not None else {}
-        except Exception:
-            names = self.names
-        if names != self.names:
-            uuids = {k for k in set(names) | set(self.names) if names.get(k) != self.names.get(k)}
-            touched.update(k for k, r in self.rows.items() if r.get('native_uuid') in uuids)
-            self.names = dict(names)
-
-    def _host_health(self, now):
-        """The 10 s host IPC health reading: display evidence beside the Hub, never authority over it."""
-        if now - self.health_at < 10 and self.health:
-            return
-        try:
-            self.health = self._read('health')
-            self.process = json.dumps(
-                self.health.get('process_witness') or self.health.get('host_pid'), sort_keys=True)
-        except ReaderError:
-            self._host_error = None
-        self.health_at = now
-
-    def _native_summaries(self, views, agy_ids=()):
-        """Read native host summaries for these views as display enrichment; failures are disclosed, not fatal."""
-        host_by_id: dict[str, dict] = {}
-        enrichment_errors: list[str] = []
-        try:
-            for r in self._read('list', summary=True, role='Manager'):
-                if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
-                    host_by_id[r['execution_id']] = r
-        except ReaderError as error:
-            enrichment_errors.append(f'native host enrichment failed: {error}')
-            self._host_error = None
-        covered = {'Manager'}
-        settings = self.facade.universe.settings
-        for view in sorted(views - {'Manager'}, key=lambda v: ('all', 'month', 'week', 'live').index(v)):
-            if ((view == 'week' and covered & {'month', 'all'})
-                    or (view == 'month' and 'all' in covered)
-                    or (view == 'live' and covered & {'week', 'month', 'all'})):
-                continue
-            params = ({'live': True} if view == 'live' else {'all': True} if view == 'all' else
-                      {'window_days': settings.view_wide_window_days if view == 'month'
-                       else settings.view_window_days})
-            try:
-                for r in self._read('list', summary=True, **params):
-                    if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
-                        host_by_id[r['execution_id']] = r
-                covered.add(view)
-            except ReaderError as error:
-                enrichment_errors.append(f'native host enrichment failed: {error}')
-                self._host_error = None
-        if self._agy_enabled():
-            try:
-                for selected in agy_pages(lambda **cursor: self._read(
-                        'antigravity', operation='select', by='role', value='Manager', **cursor)):
-                    for r in selected.get('rows') or ():
-                        if isinstance(r, dict):
-                            norm = normalize_agy_record(r)
-                            if isinstance(norm.get('execution_id'), str):
-                                host_by_id[norm['execution_id']] = norm
-            except ReaderError as error:
-                enrichment_errors.append(f'native host enrichment failed: {error}')
-                self._host_error = None
-            for sid in sorted(agy_ids):
-                if sid in host_by_id:
-                    continue
-                try:
-                    for norm in self._agy_select_one(sid):
-                        if isinstance(norm.get('execution_id'), str):
-                            host_by_id[norm['execution_id']] = norm
-                except ReaderError as error:
-                    enrichment_errors.append(f'native host enrichment failed: {error}')
-                    self._host_error = None
-                    break
-        return host_by_id, enrichment_errors
-
-    def _native_by_id(self, ids):
-        """Native host summaries for these exact new ids: one Claude list read plus Neon selects."""
-        host_by_id, enrichment_errors = {}, []
-        wanted = [sid for sid in sorted(ids) if isinstance(sid, str) and sid]
-        cc = [sid for sid in wanted if not is_agy_execution(sid)]
-        if cc:
-            try:
-                for r in self._read('list', summary=True, execution_ids=cc):
-                    if isinstance(r, dict) and isinstance(r.get('execution_id'), str):
-                        host_by_id[r['execution_id']] = r
-            except ReaderError as error:
-                enrichment_errors.append(f'native host enrichment failed: {error}')
-                self._host_error = None
-        for sid in (sid for sid in wanted if is_agy_execution(sid)):
-            if not (self.health and self._agy_enabled()):
-                continue
-            try:
-                for norm in self._agy_select_one(sid):
-                    if isinstance(norm.get('execution_id'), str):
-                        host_by_id[norm['execution_id']] = norm
-            except ReaderError as error:
-                enrichment_errors.append(f'native host enrichment failed: {error}')
-                self._host_error = None
-                break
-        return host_by_id, enrichment_errors
-
-    def _drop_room_item(self, sid: str):
-        """A Hub session the index no longer holds (pruned or forgotten) leaves every held map and card."""
-        self.rows.pop(sid, None)
-        self._room_items.pop(sid, None)
-        self._hub_items_seen.pop(sid, None)
-        self.evidence.pop(sid, None)
-        self.observed.pop(sid, None)
-        self.signatures.pop(sid, None)
-        self.manager_ids.discard(sid)
-        self.manager_selection.discard(sid)
-        self.places.pop(sid, None)
-        self.one_rows.pop(sid, None)
-        with self.lookup_lock:
-            self.lookup_rows.pop(sid, None)
-        if self.cards.pop(sid, None) is not None:
-            self._cards_dirty.add(sid)
-
-    # @beacon[
-    #   id=opc-programs@ClaudeHostObserver._fill,
-    #   slice_labels=opc-programs,opc-room-api,opc-data-questions,
-    #   kind=ast,
-    #   comment=Rebuild the App's Claude and Neon inventory from one immutable AppRoomHub snapshot plus native host summary enrichment: validate nothing through Room drains or Store readers, merge Room relationships and lifecycle with host display facts, and commit placement, running-program cores, coverage and the read-your-own-writes cursor from the same frozen snapshot.,
-    # ]
-    def _fill(self, snapshot, touched, views, *, reset=False):
-        """Rebuild this observer's inventory from one HubSnapshot plus native host enrichment."""
-        self._state('filling')
-        if reset:
-            self.instance, self.seq, self.log, self.floor = secrets.token_hex(12), 0, (), 0
-            self.encoded = {}
-            self.card_rev = 0
-            self._cards_dirty = set(self.cards)
-        items = self._hub_items(snapshot)
-        self._hub_items_seen = dict(items)
-        agy_ids = [sid for sid in items if is_agy_execution(sid)]
-        host_by_id, enrichment_errors = self._native_summaries(views, agy_ids)
-        self._enrichment_error = '; '.join(dict.fromkeys(enrichment_errors)) or None
-        previous = set(self.rows)
-        self.rows, self._room_items, self.places = {}, {}, {}
-        self.observed, self.evidence, self.signatures = {}, {}, {}
-        self.manager_ids = set()
-        self.loaded, self.programs, self.ids = set(), set(), set()
-        self._places_complete = True
-        merged = []
-        for sid, item in items.items():
-            self._apply_room_place(sid, item)
-            merged.append(self._merge_room_host(self._room_items[sid], host_by_id.get(sid)))
-        self._hold(merged, touched)
-        for missing in set(self.one_rows) - set(self.rows):
-            self.one_rows.pop(missing, None)
-        self.manager_selection = {r['execution_id'] for r in merged if r.get('role') == 'Manager'}
-        self.loaded.update({'Manager', 'week', 'month', 'all', 'live'})
-        self.room_store_id = _snapshot_witness(snapshot)
-        self.room_cursor = _snapshot_cursor(snapshot)
-        self.room_coverage = self._hub_coverage(snapshot)
-        self._room_observed_at = float(self.clock())
-        self._room_error = None
-        self._programs_error = None
-        touched.update(previous)
-
-    def _apply_snapshot(self, snapshot, touched):
-        """Mirror one new Hub snapshot's changed sessions into held rows with no engine read at all."""
-        raw = self._hub_items(snapshot)
-        seen = self._hub_items_seen
-        added = [sid for sid in raw if sid not in seen]
-        changed = [sid for sid in raw if sid in seen and seen[sid] != raw[sid]]
-        for sid in [sid for sid in seen if sid not in raw]:
-            self._drop_room_item(sid)
-        self._hub_items_seen = dict(raw)
-        if not (added or changed):
-            self.room_cursor = _snapshot_cursor(snapshot)
-            self.room_coverage = self._hub_coverage(snapshot)
-            self._room_observed_at = float(self.clock())
-            return
-        host_by_id, enrichment_errors = self._native_by_id(added) if added else ({}, [])
-        if enrichment_errors:
-            self._enrichment_error = '; '.join(dict.fromkeys(
-                [e for e in (self._enrichment_error, *enrichment_errors) if e])) or None
-        for sid in (*added, *changed):
-            self._apply_room_place(sid, raw[sid])
-            base = self.rows.get(sid) if sid in changed else host_by_id.get(sid)
-            merged = self._merge_room_host(self._room_items[sid], base)
-            self._hold([merged], touched)
-            if merged.get('role') == 'Manager':
-                self.manager_selection.add(sid)
-            else:
-                self.manager_selection.discard(sid)
-        self.room_cursor = _snapshot_cursor(snapshot)
-        self.room_coverage = self._hub_coverage(snapshot)
-        self._room_observed_at = float(self.clock())
-
-    def _load_view(self, view, touched):
-        covered = ((view == 'week' and self.loaded & {'month', 'all'}) or
-                   (view == 'month' and 'all' in self.loaded) or
-                   (view == 'live' and self.loaded & {'week', 'month', 'all'}))
-        if covered:
-            self.loaded.add(view)
-            return
-        if view == 'Manager':
-            params = {'role': 'Manager'}
-        elif view == 'live':
-            params = {'live': True}
-        elif view == 'all':
-            params = {'all': True}
-        else:
-            settings = self.facade.universe.settings
-            params = {'window_days': settings.view_wide_window_days if view == 'month' else settings.view_window_days}
-        self._hold(self._read('list', summary=True, **params), touched)
-        self.loaded.add(view)
-
-    # @beacon[
-    #   id=opc-programs@ClaudeHostObserver._membership,
-    #   slice_labels=opc-programs,opc-room-api,
-    #   kind=ast,
-    #   comment=Close views over canonical projected evidence and Room program or exact session edges, admitting every running Room program's sessions into week whatever their age; commit coverage and signatures only after successful closure so failed reads retry unchanged demand. Canonical process retention and lifecycle govern live membership while unknown rows remain non-live; pins seals windows and native startup inventory keep their existing lanes.,
-    # ]
-    def _membership(self, views, touched, force, *, room_full_fill=False):
-        """Close program and parent edges from the Hub mirror without caching a failed read as covered."""
-        f, now = self.facade, self.clock()
-        pins = f.universe.membership()
-        # The sealed set comes from the Hub's frozen seal snapshot (or a caller-injected ledger) in RAM.
-        sealed = getattr(f.universe, '_sealed', None)
-        ledger = sealed() if callable(sealed) else f.universe.ledger()
-        with f.universe.lock:
-            other = f.universe._rows['opencode']
-            idle_cc, idle_oc = f.universe._idle['claude'], f.universe._idle['opencode']
-        settings = f.universe.settings
-        running_cores = set(self._running_program_cores) | {
-            core for item in self._room_items.values()
-            if isinstance(item, dict) and item.get('turn_live') is True
-            and (core := _program_core(item.get('program')))}
-        other_input = (id(other), int(now // 60))
-        if self.other_input != other_input:
-            # Activity timestamps moving inside the same window do not change
-            # membership. An OpenCode publication must not make us walk the week
-            # merely because a running session emitted another event.
-            by_key = {r['key']: (r.get('program'), r.get('parent_key'), bool(r.get('manager')), bool(r.get('live')),
-                      r.get('last_at', 0) >= (now - settings.view_window_days * 86400) * 1000,
-                      r.get('last_at', 0) >= (now - settings.view_wide_window_days * 86400) * 1000) for r in other}
-            self.other_signature = tuple(sorted(by_key.items()))
-            self.other_input = other_input
-        inputs = (frozenset(pins), frozenset(ledger), self.other_signature, id(idle_cc), id(idle_oc),
-                  frozenset(views), int(now // 60), self.health.get('list_window_days'),
-                  frozenset(running_cores))
-        changed = force or inputs != self.inputs
-        new_signatures = {}
-        for execution in touched:
-            r = self.evidence.get(execution)
-            if r is None:
-                changed = True
-                continue
-            signature = (r['program'], r['parent_key'], r['manager'], r['live'],
-                         r['last_at'] >= (now - settings.view_window_days * 86400) * 1000,
-                         r['last_at'] >= (now - settings.view_wide_window_days * 86400) * 1000,
-                          self._manager(self.rows[execution]), f._terminal(self._project_record(self.rows[execution])),
-                          r['program'] in running_cores)
-            changed |= signature != self.signatures.get(execution)
-            new_signatures[execution] = signature
-        if not changed:
-            if touched:
-                f.universe.publish('claude', self.evidence.values())
-            return self.members
-        pinned_ids = {key[len('session:claude:'):].split('/agent-', 1)[0] for key in pins
-                      if key.startswith('session:claude:')} | {
-                      key[len('session:antigravity:'):] for key in pins
-                      if key.startswith('session:antigravity:')}
-        window_views = views & {'week', 'month'}
-        candidates = {view: {k for k, row in self.rows.items() if host_in_window(row, now - (
-            settings.view_wide_window_days if view == 'month' else settings.view_window_days) * 86400)}
-                      for view in window_views}
-        wanted_ids = {view: set(pinned_ids) for view in window_views}
-        wanted_cores = {view: {key[len('program:'):] for key in pins if key.startswith('program:')}
-                        for view in window_views}
-        if 'week' in wanted_cores:
-            wanted_cores['week'].update(running_cores)
-        requested_ids = set(self.ids)
-        requested_programs = set(self.programs)
-        from universe import universe, unit_keys
-        while True:
-            selected, assignments = {}, {}
-            for view in window_views:
-                ids = candidates[view]
-                ids.update(k for k in wanted_ids[view] if k in self.rows)
-                ids.update(k for k, row in self.rows.items() if list_program(row) in wanted_cores[view])
-                evidence = tuple(self.evidence[k] for k in sorted(ids))
-                cc, oc = (*evidence, *idle_cc), (*other, *idle_oc)
-                assignments[view] = unit_keys((*cc, *oc))
-                selected[view] = universe(view, now * 1000, cc, oc, ledger, pins, settings=settings)
-                if view == 'week' and running_cores:
-                    selected[view] = selected[view] | {f'program:{core}' for core in running_cores}
-                wanted_cores[view].update(unit[len('program:'):] for unit in selected[view]
-                                          if unit.startswith('program:'))
-                wanted_ids[view].update(r['parent_key'].split(':', 1)[1] for r in evidence
-                    if (r.get('parent_key') or '').startswith(('claude:', 'antigravity:')) and
-                    assignments[view].get(r['key']) in selected[view])
-            cores = set().union(*wanted_cores.values()) if wanted_cores else set()
-            ids = set().union(*wanted_ids.values()) if wanted_ids else set()
-            missing_cores, missing_ids = cores - requested_programs, ids - requested_ids
-            if room_full_fill and (missing_cores or missing_ids):
-                # A full Hub _fill already mirrors every indexed claude and antigravity row, so all
-                # program members and parents for those backends are already held.
-                requested_programs.update(missing_cores)
-                requested_ids.update(missing_ids)
-                missing_cores, missing_ids = set(), set()
-            if not missing_cores and not missing_ids:
-                # New edges can name rows already held for a different view. Close
-                # them before stopping, but never let that wider view seed this one.
-                pending = any((wanted_ids[v] & self.rows.keys()) - candidates[v] or
-                              any(k not in candidates[v] and list_program(r) in wanted_cores[v]
-                                  for k, r in self.rows.items()) for v in window_views)
-                if not pending:
-                    break
-                continue
-            if not self._hub_ready:
-                raise ReaderError(502, 'read-failure', 'the AppRoomHub snapshot is unavailable')
-            fetched, covered_cores, covered_ids = [], set(), set()
-            for core in sorted(missing_cores):
-                handle = f'[ap:{core}]'
-                fetched.extend(item for item in self._room_items.values()
-                               if isinstance(item, dict) and item.get('program') == handle)
-                covered_cores.add(core)
-            for sid in sorted(missing_ids):
-                if not sid.startswith(('cc-', 'agy-')):
-                    covered_ids.add(sid)
-                    continue
-                item = self._room_items.get(sid)
-                if item is None:
-                    try:
-                        item = self.hub.session_lookup(sid)
-                    except Exception as error:  # noqa: BLE001 — the Hub is the only App engine reader
-                        raise ReaderError(502, 'read-failure',
-                                          f'AppRoomHub session lookup failed for {sid}') from error
-                    if item is not None:
-                        item = _plain(item)
-                if isinstance(item, Mapping):
-                    fetched.append(item)
-                covered_ids.add(sid)
-            requested_programs.update(covered_cores)
-            requested_ids.update(covered_ids)
-            seen_fetched = set()
-            for item in fetched:
-                sid = item.get('id')
-                if not isinstance(sid, str) or sid in seen_fetched:
-                    continue
-                seen_fetched.add(sid)
-                self._apply_room_place(sid, item)
-                self._hold([self._merge_room_host(item, self.rows.get(sid))], touched)
-        self.inputs = inputs
-        self.signatures.update(new_signatures)
-        self.programs = requested_programs
-        self.ids = requested_ids
-        members = {}
-        for view in views:
-            if view == 'Manager':
-                members[view] = frozenset(k for k in self.manager_ids if self._manager(self.rows[k]))
-            elif view == 'live':
-                members[view] = frozenset(k for k, r in self.rows.items()
-                                          if self.evidence[k].get('process_kept') is True
-                                          and r.get('_room_state') != 'unknown'
-                                          and not f._terminal(self._project_record(r)))
-            elif view == 'all':
-                members[view] = frozenset(self.rows)
-            else:
-                members[view] = frozenset(k for k in candidates[view]
-                                          if assignments[view].get(self.evidence[k]['key']) in selected[view])
-        self.members = members
-        f.universe.publish('claude', self.evidence.values())
-        # Drop rows retained solely by a view no longer asked for. Manager rows remain
-        # available to successors; full-list cursors still own their old immutable root.
-        kept = set().union(*members.values(), self.one_rows)
-        if 'all' not in views:
-            for execution in set(self.rows) - kept:
-                self.rows.pop(execution, None)
-                self.evidence.pop(execution, None)
-                self.observed.pop(execution, None)
-                self.signatures.pop(execution, None)
-                self.manager_ids.discard(execution)
-        self.loaded.intersection_update(views)
-        self.programs.intersection_update(cores)
-        self.ids.intersection_update(ids)
-        return members
-
-    @staticmethod
-    def _bytes(row):
-        def factual(value):
-            if isinstance(value, dict):
-                return {k: factual(v) for k, v in value.items() if k not in (
-                    'observedAt', 'settled_age_seconds', 'collected_settled_age_seconds',
-                    'duration', 'age_seconds', 'ageSeconds')}
-            if isinstance(value, list):
-                return [factual(v) for v in value]
-            return value
-        return json.dumps(factual(row), sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()
-
-    def _build(self, touched, members, *, complete):
-        f, now, old = self.facade, self.clock(), self.snapshot
-        root = old.rows if old is not None and old.instance == self.instance else _ListRows()
-        records = old.records if old is not None and old.instance == self.instance else _ListRows()
-        previous_members = old.members if old is not None and old.instance == self.instance else {}
-        same_members = (old is not None and old.instance == self.instance and
-                        members.keys() == old.members.keys() and
-                        all(ids is old.members[view] for view, ids in members.items()) and
-                        self.one_rows.keys() == self.published_one_rows)
-        previous_admitted = self.admitted if old is not None and old.instance == self.instance else frozenset()
-        admitted = (previous_admitted if same_members and not self.one_rows else
-                    frozenset().union(*members.values(), self.one_rows))
-        todo = (set(touched) if same_members else set(touched) | (admitted - previous_admitted)) & admitted
-        managers = [self._project_record(self.rows[k]) for k in self.manager_ids]
-        for record in managers:
-            if self.names.get(record.get('native_uuid')) and not record.get('label'):
-                record['label'] = self.names[record['native_uuid']]
-        successors = f._successors(managers)
-        todo.update(k for k in set(successors) | set(self.successors)
-                    if successors.get(k) != self.successors.get(k) and k in admitted)
-        self.successors = successors
-        if not self._places_complete and todo:
-            legacy_todo = [k for k in todo if k in self.rows and not self._is_room_provenance(k)]
-            if legacy_todo:
-                placed = f._placed([self.rows[k] for k in legacy_todo])
-                for execution in legacy_todo:
-                    self.places.pop(execution, None)
-                self.places.update(placed)
-        built, failed = self._display_rows([self.rows[k] for k in todo if k in self.rows], successors,
-                                           self.places, self.observed, now)
-        for execution in failed:
-            self.mark_dirty(execution)
-        changed = set()
-        for row in built:
-            execution = row['executionId']
-            records = records.put(execution, self._project_record(self.rows[execution]))
-            data = self._bytes(row)
-            if self.encoded.get(execution) != data or root.get(execution) is None:
-                root = root.put(execution, row)
-                self.encoded[execution] = data
-                changed.add(execution)
-        removed = frozenset() if same_members else previous_admitted - admitted
-        for execution in removed:
-            if execution not in self.one_rows:
-                root = root.put(execution, None)
-                records = records.put(execution, None)
-                self.encoded.pop(execution, None)
-        membership_changes = set()
-        if not same_members:
-            for view in set(members) | set(previous_members):
-                membership_changes.update(members.get(view, frozenset()) ^ previous_members.get(view, frozenset()))
-        entries = []
-        for execution in sorted(changed | removed | membership_changes):
-            before = frozenset(v for v, ids in previous_members.items() if execution in ids)
-            after = frozenset(v for v, ids in members.items() if execution in ids and root.get(execution) is not None)
-            self.seq += 1
-            entries.append((self.seq, now, execution, before, after))
-        log = self.log + tuple(entries)
-        expired = 0
-        while expired < len(log) and log[expired][1] < now - LIST_LOG_SECONDS:
-            self.floor = log[expired][0]
-            expired += 1
-        self.log = log[expired:]
-        cards = old.cards if old is not None and old.instance == self.instance else _ListRows()
-        card_revs = old.card_revs if old is not None and old.instance == self.instance else _ListRows()
-        cards_todo = set(self.cards) if (old is None or old.instance != self.instance) else set(self._cards_dirty)
-        self._cards_dirty.clear()
-        for sid in sorted(cards_todo):
-            current_card = self.cards.get(sid)
-            if current_card is None:
-                if cards.get(sid) is not None:
-                    cards = cards.put(sid, None)
-                    card_revs = card_revs.put(sid, None)
-                    self.card_rev += 1
-            else:
-                cards = cards.put(sid, current_card)
-                self.card_rev += 1
-                card_revs = card_revs.put(sid, self.card_rev)
-        if complete:
-            self.host = {**self.host, 'state': 'ok', 'since': now if self.host['state'] != 'ok' else self.host['since'],
-                         'rowsAsOf': now}
-        self.snapshot = _ListSnapshot(self.instance, self.seq, root, records, dict(members), self.log,
-                                      self.floor, dict(self.host), dict(self.health),
-                                      cards, self.card_rev, card_revs)
-        if old is None or old.version != self.snapshot.version:
-            with self.condition:
-                self.orders = {k: v for k, v in self.orders.items() if k[0] == self.snapshot.version}
-        self.admitted = admitted
-        self.published_one_rows = frozenset(self.one_rows)
-        with self.lookup_lock:  # a lookup row leaves once a published snapshot holds its id at its version or later
-            for execution in [k for k, entry in self.lookup_rows.items()
-                              if (entry.row is None or root.get(k) is not None)
-                              and cards.get(k) is not None
-                              and not _row_newer(entry, cards.get(k), records.get(k))]:
-                del self.lookup_rows[execution]
-        for row in built:
-            self.pin(row)
-        with self.condition:
-            self.condition.notify_all()
-
-    def _display_rows(self, records, successors, places, observed, now):
-        """The display rows of held records, shared by the follower's build and the lookup lane: names, the row
-        projection (no host or transcript read), observedAt, display labels and launch rows. Returns (rows, the ids
-        whose build failed); one damaged build never discards another row."""
-        f, built, failed = self.facade, [], []
-        for record in records:
-            execution = record.get('execution_id')
-            try:
-                record = self._project_record(record)
-                if self.names.get(record.get('native_uuid')) and not record.get('label'):
-                    record['label'] = self.names[record['native_uuid']]
-                row = f._list_row(record, successors.get(execution), places.get(execution))
-                row['observedAt'] = observed.get(execution, now)
-                built.append(row)
-            except Exception as error:
-                failed.append(execution)
-                print(f'Claude list row build failed for {execution}: {error}', file=sys.stderr, flush=True)
-        try:
-            if f.names is not None:
-                from claude_launch import apply_names
-                apply_names(built, self.names)
-            f.history.label_sessions(built)
-            if f.list_launch_rows is not None:
-                built = f.list_launch_rows.attach(built, 'executionId')
-        except Exception as error:
-            print(f'Claude list display labels unavailable: {error}', file=sys.stderr, flush=True)
-        for row in built:
-            attach_display_projection(row)
-        return built, failed
-
-    @staticmethod
-    def _card_signature(card):
-        """Canonical bytes of one card/1 ignoring benign tick_age_ms jitter while keeping writer.stalled/behind."""
-        if not isinstance(card, dict):
-            return b''
-        copy_card = dict(card)
-        writer = copy_card.get('writer')
-        if isinstance(writer, dict):
-            copy_card['writer'] = {k: v for k, v in writer.items() if k != 'tick_age_ms'}
-        return json.dumps(copy_card, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()
-
-    def _store_card(self, sid, card, *, force=False):
-        if not isinstance(card, dict):
-            return False
-        card = self._room_card(sid, card)
-        if (self.rows.get(sid) or {}).get('_room_state') == 'unknown':
-            force = True
-        old = self.cards.get(sid)
-        if old is not None and not force:
-            old_store = (old.get('store') or {}).get('identity')
-            new_store = (card.get('store') or {}).get('identity')
-            old_ver, new_ver = _card_version(old), _card_version(card)
-            if old_store == new_store and old_ver is not None and new_ver is not None and new_ver < old_ver:
-                return False
-        changed = old is None or self._card_signature(old) != self._card_signature(card)
-        self.cards[sid] = deepcopy(card)
-        if changed:
-            self._cards_dirty.add(sid)
-        return changed
-
-    def _overlay_unknown_cards(self, wanted_cards):
-        """Publish unknown cards even when native sync has no group or no matching host card."""
-        for sid in sorted(wanted_cards):
-            if (self.rows.get(sid) or {}).get('_room_state') == 'unknown':
-                self._store_card(sid, self._room_card(sid, self.cards.get(sid)), force=True)
-
-    # @beacon[
-    #   id=opc-programs@ClaudeHostObserver._sync_cards,
-    #   slice_labels=opc-programs,opc-host-callers,opc-pane,opc-room-api,
-    #   kind=ast,
-    #   comment=Maintain watched card/1 sessions through native changes and exact reads; retry recovered Room overlays across transient read failures or disabled Neon reads at unchanged native versions, settle confirmed native absence without hot polling, and overlay every current Room-unknown lifecycle.,
-    # ]
-    def _sync_cards(self, wanted_cards, lap_feed, *, evidence=None):
-        """Retry watched recovery until native facts or confirmed absence arrive; every App seat_turn
-        call carries the Hub's frozen evidence so the engine branch never opens a Store reader."""
-        evidence = evidence if evidence is not None else self._evidence()
-        recovering = self._card_recovery
-        recovering.intersection_update(wanted_cards)
-        for sid in list(self.cards):
-            if sid not in wanted_cards:
-                self.cards.pop(sid, None)
-                self._cards_dirty.add(sid)
-            elif ('room_unknown' in (self.cards[sid].get('unknown') or ())
-                  and (self.rows.get(sid) or {}).get('_room_state') != 'unknown'):
-                recovering.add(sid)
-                self.cards.pop(sid, None)
-                self._cards_dirty.add(sid)
-                # Native reads can be absent or fail. Clear the obsolete Room overlay either way,
-                # then replace this honest Room-only card with the exact native card on this lap.
-                self._store_card(sid, self._room_card(sid, None), force=True)
-        if lap_feed.get('refill_claude_reset'):
-            self.card_cursor.pop('claude', None)
-            for sid in [k for k in self.cards if seat_turn._store_of(k) == 'claude']:
-                self.cards.pop(sid, None)
-                self._cards_dirty.add(sid)
-        if lap_feed.get('refill_agy_reset'):
-            self.card_cursor.pop('antigravity', None)
-            for sid in [k for k in self.cards if seat_turn._store_of(k) == 'antigravity']:
-                self.cards.pop(sid, None)
-                self._cards_dirty.add(sid)
-        if not wanted_cards:
-            return
-        groups = {}
-        for sid in sorted(wanted_cards):
-            store_name = seat_turn._store_of(sid)
-            if store_name == 'antigravity' and self.health and not self._agy_enabled():
-                continue
-            groups.setdefault(store_name, []).append(sid)
-        if not groups:
-            self._overlay_unknown_cards(wanted_cards)
-            return
-
-        # Seed missing host cursors from this lap's drain start so we never scan from version 0.
-        if 'claude' in groups and 'claude' not in self.card_cursor:
-            cc_feed = lap_feed.get('claude')
-            if cc_feed is not None:
-                self.card_cursor['claude'] = {'store': cc_feed['from_store'], 'version': cc_feed['from_version']}
-            elif self.host_store is not None and self.host_version is not None:
-                self.card_cursor['claude'] = {'store': self.host_store, 'version': self.host_version}
-        if 'antigravity' in groups and 'antigravity' not in self.card_cursor:
-            agy_feed = lap_feed.get('agy')
-            if agy_feed is not None:
-                self.card_cursor['antigravity'] = {'store': agy_feed['from_store'], 'version': agy_feed['from_version']}
-            elif self.agy_store is not None and self.agy_version is not None:
-                self.card_cursor['antigravity'] = {'store': self.agy_store, 'version': self.agy_version}
-
-        # Only attach a lap feed when the card cursor matches its store identity.
-        usable_feed = {}
-        cc_feed = lap_feed.get('claude')
-        if (cc_feed is not None and (self.card_cursor.get('claude') or {}).get('store') == cc_feed['from_store']):
-            usable_feed['claude'] = cc_feed
-        agy_feed = lap_feed.get('agy')
-        if (agy_feed is not None and (self.card_cursor.get('antigravity') or {}).get('store') == agy_feed['from_store']):
-            usable_feed['agy'] = agy_feed
-
-        client = _LapCardClient(self._read, lap_feed=usable_feed)
-        token = seat_turn._reader_client.set(client)
-        try:
-            for store_name, store_ids in groups.items():
-                if store_name == 'engine' and 'engine' not in self.card_cursor:
-                    # Newly entering OpenCode ids read once via seat_turn.card before establishing the head cursor.
-                    seed_identity, seed_version = None, 0
-                    for sid in store_ids:
-                        if sid not in self.cards:
-                            card = seat_turn.card(sid, fresh_if_stale=False, room_evidence=evidence)
-                            if 'not_found' not in (card.get('unknown') or ()):
-                                self._store_card(sid, card, force=True)
-                            st = (card.get('store') or {}).get('identity')
-                            ver = _card_version(card)
-                            if st is not None:
-                                seed_identity = st
-                            if ver is not None and ver > seed_version:
-                                seed_version = ver
-                    if seed_identity is not None:
-                        self.card_cursor['engine'] = {'identity': seed_identity, 'version': seed_version}
-                if store_name == 'antigravity':
-                    # W1-F3 P7: no Neon host-summary changes poll; each watched card is read exactly.
-                    for sid in store_ids:
-                        card = seat_turn.card(sid, fresh_if_stale=False, room_evidence=evidence)
-                        if 'not_found' not in (card.get('unknown') or ()):
-                            self._store_card(sid, card, force=True)
-                            version = _card_version(card)
-                            if version is not None:
-                                store = card.get('store')
-                                self.card_cursor['antigravity'] = {
-                                    'store': store.get('identity') if isinstance(store, dict) else store,
-                                    'version': version}
-                        recovering.discard(sid)
-                    continue
-                client.last_error = None
-                sub_cursor = {store_name: dict(self.card_cursor[store_name])} if store_name in self.card_cursor else {}
-                # Call seat_turn.changes per store so it runs synchronously on this thread (ContextVar preserved).
-                answer = seat_turn.changes(sub_cursor, ids=store_ids, hold_s=0, room_evidence=evidence)
-                if client.last_error is not None and client.last_error is self._host_error:
-                    raise client.last_error
-                new_cursor = (answer.get('cursor') or {}).get(store_name)
-                if new_cursor:
-                    self.card_cursor[store_name] = new_cursor
-                store_reset = bool((answer.get('reset') or {}).get(store_name))
-                writer = (answer.get('writers') or {}).get(store_name)
-                returned_ids = set()
-                for card in answer.get('cards') or ():
-                    cid = card.get('id')
-                    if not isinstance(cid, str) or cid not in wanted_cards:
-                        continue
-                    returned_ids.add(cid)
-                    self._store_card(cid, card, force=store_reset)
-                    recovering.discard(cid)
-                if store_reset:
-                    for sid in store_ids:
-                        if sid not in returned_ids and sid in self.cards:
-                            self.cards.pop(sid, None)
-                            self._cards_dirty.add(sid)
-                if isinstance(writer, dict):
-                    for sid in store_ids:
-                        if sid not in returned_ids and sid in self.cards:
-                            refreshed = seat_turn._writer(self.cards[sid], writer)
-                            self._store_card(sid, refreshed, force=True)
-                with self.lookup_lock:
-                    in_flight = set(self.lookup_reads)
-                for sid in store_ids:
-                    if ((sid in recovering and sid not in returned_ids)
-                            or (sid not in self.cards and sid not in in_flight)):
-                        client.last_error = None
-                        card = seat_turn.card(sid, fresh_if_stale=False, room_evidence=evidence)
-                        if client.last_error is not None and client.last_error is self._host_error:
-                            raise client.last_error
-                        recovering.discard(sid)
-                        if 'not_found' in (card.get('unknown') or ()):
-                            continue
-                        self._store_card(sid, card, force=True)
-        finally:
-            seat_turn._reader_client.reset(token)
-        self._overlay_unknown_cards(wanted_cards)
-
-    # @beacon[
-    #   id=opc-pane@ClaudeHostObserver.follow,
-    #   slice_labels=opc-pane,opc-host-callers,opc-programs,opc-room-api,
-    #   kind=ast,
-    #   comment=One App observer lap over the AppRoomHub's immutable RAM snapshot: mirror changed sessions and programs, enrich rows with native host IPC (health, list summaries, launch rows) and rebuild membership and the exact ten-minute delta log from that snapshot, with no Room, Store or Meta reader. A snapshot that is not ready publishes explicit unavailable observation reasons and retains the last visible rows as unavailable, never as host or native authority.,
-    # ]
-    def follow(self):
-        """Consume the Hub's RAM snapshot and reconcile this observer's rows from it."""
-        with self.follow_lock:
-            started, now, cpu = time.monotonic(), self.clock(), time.thread_time()
-            self._host_error = None
-            self._places_complete = False
-            with self.condition:
-                views = {v for v, at in self.asked.items() if now - at <= HELD_IDLE_SECONDS}
-                views.add('Manager')
-                self.card_wanted = {k: at for k, at in self.card_wanted.items() if now - at <= HELD_IDLE_SECONDS}
-                wanted_cards = set(self.card_wanted)
-                touched, self.dirty = self.dirty, set()
-            try:
-                snapshot = self._snapshot()
-                if not _snapshot_ready(snapshot):
-                    self._hub_ready = False
-                    self._hub_reasons = _snapshot_reasons(snapshot) or (
-                        'the AppRoomHub has published no ready snapshot',)
-                    self._room_error = 'AppRoomHub unavailable: ' + '; '.join(self._hub_reasons)
-                    self._host_health(now)
-                    self._refresh_names(touched)
-                    self._state('unavailable')
-                    # With no rows ever published the 503 names the Hub's own reason; once rows exist they
-                    # are served with the explicit unavailable observation, never as fresh authority.
-                    self.last_error = (None if self.snapshot is not None else
-                                       ReaderError(503, 'discovering', self._room_error))
-                    self._hub_wake = False
-                    return
-                self._hub_ready = True
-                self._hub_reasons = ()
-                self._room_error = None
-                self._programs_error = None
-                self._places_complete = True
-                self._host_health(now)
-                self._refresh_names(touched)
-                witness = _snapshot_witness(snapshot)
-                reset_store = (self.room_store_id is not None and witness != self.room_store_id)
-                refill = (self.snapshot is None or (views - self.loaded) or reset_store)
-                if (not refill and self._enrichment_error is not None
-                        and now - self._enrichment_retry_at >= 60):
-                    refill = True
-                    self._enrichment_retry_at = now
-                swapped = snapshot is not self._hub_snapshot_seen
-                self._hub_snapshot_seen = snapshot
-                if refill:
-                    self._fill(snapshot, touched, views, reset=reset_store)
-                elif swapped:
-                    self._apply_snapshot(snapshot, touched)
-                force = refill
-                self._running_program_cores = self._hub_running_cores(snapshot)
-                drained_lookups = self._drain_lookups(touched)
-                wanted_cards.update(drained_lookups)
-                try:
-                    self._sync_cards(wanted_cards, {}, evidence=snapshot)
-                except ReaderError:
-                    self._host_error = None
-                    self._overlay_unknown_cards(wanted_cards)
-                if now - self.activity_at >= self.facade.universe.settings.universe_idle_scan_minutes * 60:
-                    if 'program_activity' in self.health.get('implemented', ()):
-                        try:
-                            answer = self._read('program_activity', since=(
-                                now - self.facade.universe.settings.idle_unsealed_days * 86400) * 1000)
-                            self.facade.universe.publish_idle('claude',
-                                {p['core']: p['last_at'] for p in answer['programs']}, answer['as_of'])
-                        except ReaderError:
-                            self._host_error = None  # optional evidence keeps its last good value
-                    self.activity_at = now
-                minute = int(now // 60)
-                periodic = self.minute != minute
-                if periodic:
-                    if self.facade.list_launch_rows is not None and self.snapshot is not None:
-                        missing = [k for k in self.admitted if self.snapshot.rows.get(k) is not None and
-                                   'launchRow' not in self.snapshot.rows.get(k)]
-                        found = self.facade.list_launch_rows.rows(missing)
-                        touched.update(found)
-                    self.minute = minute
-                    self.one_rows = {k: at for k, at in self.one_rows.items() if now - at <= HELD_IDLE_SECONDS}
-                members = self._membership(views, touched, force)
-                self._build(touched, members, complete=True)
-                self.last_error = None
-                if periodic:
-                    self._prune_refs()
-                self._hub_wake = False
-            except Exception as error:
-                with self.condition:
-                    self.dirty.update(touched)
-                if error is self._host_error:
-                    self.last_error = error
-                    self._state('not-answering')
-                else:
-                    self.last_error = ReaderError(502, 'read-failure', 'the App could not finish its Claude list follow')
-                print(f'Claude list follow failed: {error}', file=sys.stderr, flush=True)
-            finally:
-                with self.condition:
-                    self.completed += 1
-                    self.condition.notify_all()
-                wall = time.monotonic() - started
-                if wall >= SLOW_LAP_SECONDS:
-                    # Own CPU near wall: the lap's own work; far below it: waiting (GIL, host, a lock).
-                    print(f'Claude list follow lap took {wall:.1f} s (its own CPU {time.thread_time() - cpu:.1f} s; '
-                          f'{threading.active_count()} threads in the App)', file=sys.stderr, flush=True)
-
-    def host_status(self, snapshot):
-        host = dict(snapshot.host)
-        as_of, now = host.get('rowsAsOf'), self.clock()
-        reader_behind = host['state'] == 'ok' or (host['state'] == 'filling' and
-                                                self.last_error is not None and self.last_error is not self._host_error)
-        if (reader_behind and as_of is not None and now - self.last_asked <= 60 and now - as_of > 10):
-            host.update(state='stalled', since=as_of + 10)
-        return host
-
-    def _lookup_entry(self, execution):
-        """Read Room ownership and optional native facts, retaining retry intent only for transient native gaps."""
-        self.watch_card(execution)
-        with self.lookup_lock:
-            read = self.lookup_reads.get(execution)
-            first = read is None
-            if first:
-                read = self.lookup_reads[execution] = _LookupRead()
-        if not first:
-            read.done.wait()
-            if read.error is not None:
-                raise read.error
-            return read.row, read.card
-        try:
-            with self.lookup_slots:
-                store_name = seat_turn._store_of(execution)
-                evidence = self._evidence()
-                snapshot = self._snapshot()
-                room_item, room_sid_store = None, None
-                if store_name != 'engine':
-                    if _snapshot_ready(snapshot):
-                        room_item = _snapshot_sessions(snapshot).get(execution)
-                        if room_item is not None:
-                            room_item = _plain(room_item)
-                        room_sid_store = _snapshot_witness(snapshot)
-                    elif self.room_store_id is not None:
-                        raise ReaderError(502, 'read-failure', 'AppRoomHub unavailable')
-                retry_native = False
-                if store_name == 'antigravity' and self.health and not self._agy_enabled():
-                    if room_item is None:
-                        return None, None
-                    card = None
-                    retry_native = True
-                else:
-                    client = _LapCardClient(self._host_read)
-                    token = seat_turn._reader_client.set(client)
-                    try:
-                        card = seat_turn.card(execution, fresh_if_stale=False, room_evidence=evidence)
-                    finally:
-                        seat_turn._reader_client.reset(token)
-                    if client.last_error is not None:
-                        if room_item is None:
-                            raise client.last_error
-                        card = None
-                        retry_native = True
-                host_missing = not isinstance(card, dict) or 'not_found' in (card.get('unknown') or ())
-                if host_missing and room_item is None:
-                    return None, None
-                now = self.clock()
-                version = _card_version(card)
-                version = version if version is not None else 0
-                if store_name == 'engine':
-                    entry = _LookupRow(card, None, None, now, version)
-                else:
-                    snap = self.snapshot
-                    base = snap.records.get(execution) if snap is not None else None
-                    if host_missing:
-                        record = self._merge_room_host(room_item, base)
-                        codes = ('room_only', 'room_unknown') if record.get('_room_state') == 'unknown' else ('room_only',)
-                        card = session_card.unknown_card(
-                            id=execution, runtime='neon' if is_agy_execution(execution) else 'claude',
-                            native_id=record['native_uuid'], generation=record['generation'],
-                            identity={k: record.get(k) for k in ('role', 'program', 'socket', 'parent', 'agent')
-                                      if record.get(k) is not None},
-                            labels=record['labels'],
-                            store={'kind': 'engine', 'identity': room_sid_store[0] if room_sid_store else None},
-                            version=0, updated_at=record.get('last_activity_at'), codes=codes)
-                        version = 0
-                    else:
-                        record = _card_to_record(card, base=base, now=now)
-                        if record is None:
-                            return None, None
-                        if room_item is not None:
-                            record = self._merge_room_host(room_item, record)
-                            card = self._room_card(execution, card, record=record)
-                    place = self._room_place(room_item) if room_item is not None else self.places.get(execution)
-                    local_places = {execution: place} if place else {}
-                    built, _ = self._display_rows([record], self.successors, local_places, {execution: now}, now)
-                    if not built:
-                        raise ReaderError(502, 'read-failure', 'the App could not build the Claude row')
-                    entry = _LookupRow(card, record, built[0], now, version, retry_native=retry_native)
-                with self.lookup_lock:
-                    old = self.lookup_rows.get(execution)
-                    if old is None or not _row_newer(old, entry.card, entry.record):
-                        self.lookup_rows[execution] = entry
-                read.row, read.card = entry.row, entry.card
-        except Exception as error:
-            read.error = error
-            raise
-        finally:
-            with self.lookup_lock:
-                self.lookup_reads.pop(execution, None)
-            read.done.set()
-        return read.row, read.card
-
-    def _lookup_card(self, execution):
-        """Read one exact card/1 on the asking request through the bounded lookup lane; returns card or None."""
-        _, card = self._lookup_entry(execution)
-        return card
-
-    # @beacon[
-    #   id=opc-programs@ClaudeHostObserver.lookup,
-    #   slice_labels=opc-programs,opc-host-callers,opc-room-api,
-    #   kind=ast,
-    #   comment=Request-thread exact lookup through the AppRoomHub snapshot (and one exact native card); Room-only workers stay readable, transient native gaps carry follower retry intent and confirmed absence does not hot poll. Room unknown overlays card/1. Uses local placement and the bounded lookup table without writing follower rows or waiting on its lap.,
-    # ]
-    def lookup(self, execution):
-        """Read one Room-owned row with optional native enrichment and transient retry intent, without a lap wait."""
-        row, _ = self._lookup_entry(execution)
-        return row
-
-    def _exact(self, snapshot, execution):
-        """Prefer active Room-unknown snapshot rows; otherwise compare native card versions for one exact row."""
-        row = snapshot.rows.get(execution)
-        if row is not None and (snapshot.records.get(execution) or {}).get('_room_state') == 'unknown':
-            return row
-        with self.lookup_lock:
-            entry = self.lookup_rows.get(execution)
-        if (entry is None or entry.row is None
-                or (row is not None and not _row_newer(entry, snapshot.cards.get(execution), snapshot.records.get(execution)))):
-            return row
-        return entry.row
-
-    def _observation(self, snapshot):
-        """Honest endpoint observation: the Hub's status first, then host health and per-backend coverage."""
-        host_st = self.host_status(snapshot)
-        coverage = {}
-        for backend in ('claude', 'antigravity'):
-            entry = self.room_coverage.get(backend)
-            state = entry.get('state') if isinstance(entry, dict) else entry
-            coverage[backend] = str(state) if state else 'unknown'
-        observed = self._room_observed_at
-        if observed is None:
-            rows_as_of = snapshot.host.get('rowsAsOf') if isinstance(snapshot.host, dict) else None
-            observed = rows_as_of if rows_as_of is not None else self.clock()
-        if not self._hub_ready:
-            reasons = [reason for reason in self._hub_reasons if isinstance(reason, str) and reason.strip()]
-            if host_st.get('state') in ('stalled', 'not-answering', 'error'):
-                reasons.append(f"host: {host_st['state']}")
-            return {'status': 'unavailable', 'asOf': float(observed),
-                    'coverage': {'claude': 'unknown', 'antigravity': 'unknown'},
-                    'reasons': list(dict.fromkeys(reasons or ['the AppRoomHub snapshot is unavailable']))}
-        hub_reasons = list(_snapshot_reasons(snapshot))
-        reasons = [f'{backend}: {coverage[backend]}'
-                   for backend in ('claude', 'antigravity') if coverage[backend] != 'ok']
-        reasons.extend(hub_reasons)
-        room_errors = [e for e in (self._room_error, self._programs_error, self._enrichment_error)
-                       if isinstance(e, str) and e.strip()]
-        reasons.extend(room_errors)
-        if host_st.get('state') in ('stalled', 'not-answering', 'error'):
-            reasons.append(f"host: {host_st['state']}")
-        reasons = list(dict.fromkeys(r for r in reasons if isinstance(r, str) and r.strip()))
-        has_rows = next(iter(snapshot.records.items()), None) is not None
-        if (coverage['claude'] == 'ok' and coverage['antigravity'] == 'ok'
-                and not room_errors and not hub_reasons
-                and host_st.get('state') not in ('stalled', 'not-answering', 'error')):
-            status = 'current'
-        elif not has_rows and (room_errors or hub_reasons or (
-                coverage['claude'] in ('silent', 'unknown')
-                and coverage['antigravity'] in ('silent', 'unknown'))):
-            status = 'unknown'
-        else:
-            status = 'stale'
-        return {'status': status, 'asOf': float(observed), 'coverage': coverage, 'reasons': reasons}
-
-    def _envelope(self, snapshot, view, **fields):
-        settings = self.facade.universe.settings
-        window = (settings.view_window_days if view == 'week' else settings.view_wide_window_days
-                  if view == 'month' else snapshot.health.get('list_window_days') if view == 'Manager' else None)
-        load = snapshot.health.get('load')
-        return envelope(diagnostics=[], listWindowDays=window,
-                        hostLoad={k: load.get(k) for k in ('rows_behind_sets', 'loop_lag_ms_max_60s')}
-                        if isinstance(load, dict) else None,
-                        host=self.host_status(snapshot), observation=self._observation(snapshot), **fields)
-
-    def _full(self, snapshot, view, workspace, cursor=None):
-        observation = snapshot  # current host facts remain independent of a pinned row version
-        now = self.clock()
-        with self.condition:
-            self.cursors = {k: v for k, v in self.cursors.items() if now - v[0] <= LIST_CURSOR_SECONDS}
-            if cursor is not None:
-                held = self.cursors.get(cursor)
-                if held is None:
-                    raise ReaderError(409, 'stale', 'the App list cursor expired; reload at the next poll')
-                _, snapshot, ordered, position, filters = held
-                if filters != (view, workspace):
-                    raise ReaderError(400, 'schema', 'inventory cursor filter mismatch')
-                self.cursors[cursor] = (now, snapshot, ordered, position, filters)
-            else:
-                position = 0
-                key = (snapshot.version, view, workspace)
-                order = self.orders.get(key)
-                leader = order is None
-                if leader:
-                    order = Future()
-                    self.orders[key] = order
-                self.orders = {k: v for k, v in self.orders.items() if k[0] == snapshot.version}
-        if cursor is None:
-            if leader:
-                try:
-                    rows = [snapshot.rows.get(k) for k in snapshot.members.get(view, ())]
-                    rows = [r for r in rows if r is not None and (workspace is None or r.get('cwd') == workspace)]
-                    if view == 'Manager':
-                        ordered = tuple(sorted(rows, key=lambda r: r.get('createdAt') or 0, reverse=True))
-                    else:
-                        # Only full walks share this order computation. Deltas and
-                        # other views never wait on it or take the sorting thread's lane.
-                        raw = [dict(snapshot.records.get(r['executionId'])) for r in rows]
-                        raw.sort(key=lambda r: r['execution_id'])
-                        ordered = tuple(snapshot.rows.get(r['execution_id']) for r in self.facade._order_records(raw))
-                    order.set_result(ordered)
-                except BaseException as error:
-                    order.set_exception(error)
-                    raise
-            else:
-                ordered = order.result()
-        page, size = [], 2  # the encoded row array's brackets
-        while position < len(ordered) and len(page) < HOST_INVENTORY_PAGE:
-            row = ordered[position]
-            length = len(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode())
-            length += bool(page)  # the separator between encoded rows
-            if page and size + length > LIST_PAGE_BYTES:
-                break
-            page.append(row)
-            size += length
-            position += 1
-        more, next_cursor = position < len(ordered), None
-        if more:
-            next_cursor = secrets.token_urlsafe(24)
-            with self.condition:
-                self.cursors[next_cursor] = (now, snapshot, ordered, position, (view, workspace))
-        self.facade._operation.list_snapshot = snapshot
-        return self._envelope(observation, view, sessions=deepcopy(page), delta=False,
-                              hasMore=more, nextCursor=next_cursor,
-                              status='discovering' if more else 'complete',
-                              **({} if more else {'version': snapshot.version}))
-
-    # @beacon[
-    #   id=opc-pane@ClaudeHostObserver.answer,
-    #   slice_labels=opc-pane,opc-programs,
-    #   kind=ast,
-    #   comment=Snapshot-only list answers: since tokens directly address the ten-minute log and coalesce each changed id once into rows or removed. Full lists lazily order one version and pin 200-row or 4 MiB pages for 120 seconds; foreign expired or oversized deltas become full lists. A list answer never calls the host, builds a row or takes history_lock. An exact row watches its card and serves the newer of the snapshot's row and the versioned lookup table's; one missing from the snapshot is read by the lookup lane on this request via seat_turn.card, never waiting on the follower's lap.,
-    # ]
-    def answer(self, view, *, since=None, cursor=None, workspace=None, execution=None):
-        if since is not None:
-            match = re.fullmatch(r'([A-Za-z0-9_-]+)\.([0-9]+)', since)
-            if match is None:
-                raise ReaderError(400, 'schema', 'invalid App list version')
-            instance, seq = match[1], int(match[2])
-        if since is not None and (cursor is not None or view == 'live'):
-            raise ReaderError(400, 'schema', 'since is not a paged or live-list parameter')
-        if cursor is not None:
-            # Cursors bind their original filter, even when this view has since slept.
-            with self.condition:
-                held = self.cursors.get(cursor)
-                if held is not None and held[4] != (view, workspace):
-                    raise ReaderError(400, 'schema', 'inventory cursor filter mismatch')
-        if execution is None:
-            self._wake(view)
-        else:  # a row the snapshot lacks is the lookup lane's: no wait for a lap after a sleep
-            self.watch_card(execution)
-            held = self.snapshot
-            self._wake('Manager', wait=held is None or held.rows.get(execution) is not None)
-        snapshot = self.snapshot  # one immutable reference read; never wait for a refill
-        if (snapshot is None or (execution is None and view not in snapshot.members)) and self.last_error is not None:
-            raise self.last_error
-        if snapshot is None or (execution is None and cursor is None and view not in snapshot.members):
-            raise ReaderError(503, 'discovering', 'the App is still reading the Claude list')
-        if execution is not None:
-            if snapshot.rows.get(execution) is None:
-                found = self.lookup(execution)
-                snapshot = self.snapshot
-                row = self._exact(snapshot, execution) if found is not None else snapshot.rows.get(execution)
-            else:
-                row = self._exact(snapshot, execution)
-            return self._envelope(snapshot, view, sessions=deepcopy([row] if row else []), delta=False,
-                                  version=snapshot.version, hasMore=False, nextCursor=None, status='complete')
-        if cursor is not None:
-            return self._full(snapshot, view, workspace, cursor)
-        if since is not None and instance == snapshot.instance and snapshot.floor <= seq <= snapshot.seq:
-            # App seqs are contiguous, including membership events. The retained
-            # prefix's last seq is the floor: direct addressing, not a week-sized scan.
-            start = seq - snapshot.floor
-            changed = {}
-            for _, _, execution, before, after in snapshot.log[start:]:
-                if view in before or view in after:
-                    changed[execution] = view in after
-            rows, removed = [], []
-            for execution, present in changed.items():
-                row = snapshot.rows.get(execution) if present else None
-                if row is not None and (workspace is None or row.get('cwd') == workspace):
-                    rows.append(row)
-                else:
-                    removed.append(execution)
-            if len(rows) <= 500 and len(json.dumps(
-                    [rows, removed], ensure_ascii=False, separators=(',', ':')).encode()) <= LIST_PAGE_BYTES:
-                return self._envelope(snapshot, view, sessions=deepcopy(rows), removed=removed,
-                                      delta=True, version=snapshot.version,
-                                      hasMore=False, nextCursor=None, status='complete')
-        return self._full(snapshot, view, workspace)
-
-
-ClaudeList = ClaudeHostObserver  # the historical import name; one implementation, never a second observer
-
-
-# Replay diagnostic that is a receipt observation, not a damaged row.
-
-# Refine context reads whose sent prose is remembered (per frozen leaf) so the desktop's pinned
-# re-check after inference can tell a message that grew from one that was rewritten.
-CONTEXT_WITNESS_LIMIT = 64
-
-
-# @beacon[
-#   id=opc-pane@PaneHostClient,
-#   slice_labels=opc-pane,opc-host-callers,opc-programs,
-#   kind=ast,
-#   comment=Send one method and params packet on a fresh local socket with a per-call 12 s observer budget, labelled caller app in the host's counters with no browser-tab attribution; ReaderUnavailable is a host gap not an empty answer. Required controls keep their own connect wait and observer disconnect never changes native work. Claude content uses native JSONL rather than host conversation IPC.,
-# ]
+        return Room.over(store).session(session_id)
+    except StoreError as error:
+        raise ReaderError(503, 'read-failure', f'the engine store could not answer: {error}') from error
+    finally:
+        store.close()
+
+
+def room_open_managers():
+    """Room's unclosed Manager rows (``items``) for this request, from one store it closes itself."""
+    from engine.room import Room
+    from engine.store import Store, StoreError
+    try:
+        store = Store.reader()
+    except StoreError as error:
+        raise ReaderError(503, 'read-failure', f'the engine store could not open: {error}') from error
+    try:
+        answer = Room.over(store).open_sessions(role='manager', live=False)
+    except StoreError as error:
+        raise ReaderError(503, 'read-failure', f'the engine store could not answer: {error}') from error
+    finally:
+        store.close()
+    if not answer.get('ok'):
+        raise ReaderError(503, 'read-failure',
+                          f"Room.open_sessions(role='manager') answered {answer.get('code') or 'no envelope'}")
+    items = answer.get('items')
+    if not isinstance(items, list):
+        raise ReaderError(503, 'read-failure', 'Room.open_sessions(role=\'manager\') returned no items list')
+    return items
+
+
+# ------------------------------------------------------------------ host IPC
 class PaneHostClient:
-    """Read-only IPC on fresh sockets with per-call budgets; disconnect never changes native work."""
-    METHODS = frozenset(('list', 'session', 'state', 'raw', 'raw_frames', 'receipt', 'control_receipt',
-                         'incident', 'health', 'program_activity', 'changes', 'antigravity'))
+    """Read-only IPC on fresh sockets; a call ends by the host's own answer or a transport error.
+
+    There is no observer budget: the request's own connection is the only lifetime, and a host
+    that never answers keeps the connection open rather than being cancelled by a guess. Only
+    the transport's framing limit bounds a reply.
+    """
+
+    METHODS = frozenset(('list', 'session', 'state', 'raw', 'raw_frames', 'receipt',
+                         'control_receipt', 'health', 'program_activity', 'changes', 'antigravity'))
 
     def __init__(self, socket_path=None):
         self.socket_path = socket_path
 
     def _path(self):
-        return self.socket_path or '/tmp/opencode/cc-' + str(os.getuid()) + '/host.sock'
+        return self.socket_path or str(SOCKET_PATH)
 
-    def wait_for_host(self, *, deadline=None):
-        """Wait until the host accepts a connect; no byte is sent and no budget is spent.
-
-        Quiet: this is a pane thread, and the browser's own journal shows the pending intent.
-        Raises HostNotSent for a connect failure no wait can outlast, or past ``deadline``."""
-        connection, _ = connect_host_socket(self._path(), wait=True, deadline=deadline,
-                                            on_wait=lambda path, waited: None)
-        connection.close()
-
-    def call(self, method, *, reader_deadline=None, **params):
-        started = time.monotonic()
+    def call(self, method, **params):
         if method not in self.METHODS:
             raise ValueError('read-only pane host client')
         data = json.dumps({'method': method, 'params': params, 'caller': 'app'}).encode()  # P1 §5.1's label
-        # A call owns its budget, not this shared transport. It never reaches the host
-        # as a parameter and disconnects only this observer, never the CLI.
-        deadline = reader_deadline if reader_deadline is not None else time.monotonic() + 12
-        connection, _ = connect_host_socket(self._path(), timeout=12)
+        connection, _ = connect_host_socket(self._path())
         with connection:
             connection.sendall(struct.pack('!Q', len(data)) + data)
+
             def exact(length):
                 body = bytearray()
                 while len(body) < length:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError('host reader deadline')
-                    connection.settimeout(remaining)
                     chunk = connection.recv(min(65536, length - len(body)))
                     if not chunk:
                         raise ConnectionResetError('host reader disconnected')
                     body.extend(chunk)
                 return body
+
             size = struct.unpack('!Q', exact(8))[0]
             if size > 64 * 1024 * 1024:
                 raise ReaderError(413, 'response-limit', 'host IPC response exceeds transport limit')
@@ -2611,16 +152,15 @@ class PaneHostClient:
                 if err_obj['code'] in FINAL_REFUSAL_CODES:
                     raise ReaderError(409, 'refused', message, error=err_obj)
                 if err_obj['code'] == READER_UNAVAILABLE:
-                    # The host is up but its Reader is gone or full, and nothing ran (contract §6): the
-                    # gap a failed connect is (ClaudeFacade._call). Required callers wait it out in
-                    # _through_gap and run again receipt first; observers report it unavailable.
-                    raise HostGap(502, 'read-failure',
-                                  f'Claude host reader not answering; the host answered in {(time.monotonic() - started) * 1000:.0f} ms',
-                                  error=err_obj) from RuntimeError('ReaderUnavailable: ' + message)
+                    # The host is up but its Reader is gone or full, and nothing ran (contract §6).
+                    raise HostGap(502, 'read-failure', f'Claude host reader not answering: {message}',
+                                  error=err_obj)
                 if err_obj['code'] == EVENT_NOT_RETAINED:
                     raise ReaderError(409, 'stale-epoch', message, error=err_obj)
                 if err_obj['code'] == RAW_UNAVAILABLE:
                     raise ReaderError(502, 'read-failure', message, error=err_obj)
+                if err_obj['code'] == EXECUTION_NOT_FOUND:
+                    raise ReaderError(404, 'missing', message, error=err_obj)
                 if (legacy_type in ('ValueError', 'RuntimeError', 'QuestionRefused', 'SendBusy', 'LaunchRefused')
                         or (legacy_type is None and err_obj['code'] != OPERATION_FAILED)):
                     raise ReaderError(409, 'refused', message, error=err_obj)
@@ -2633,16 +173,14 @@ class PaneHostClient:
 #   id=opc-pane@PaneManagerClient,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Local send/begin-control transport: a failed connect is HostNotSent and may wait; once connected, caller IDs reconcile a lost observer reply without semantic retry or native cancellation.,
+#   comment=Local control transport for the host's own acts: begin_control, settings readback and Antigravity operations; a failed connect is HostNotSent and is reported not-sent, never retried here.,
 # ]
 class PaneManagerClient(PaneHostClient):
-    METHODS = frozenset(('send', 'steer', 'begin_control', 'reconnect', 'get_settings', 'resolve_incident', 'antigravity'))
+    METHODS = frozenset(('health', 'begin_control', 'get_settings', 'antigravity'))
 
 
 class HostGap(ReaderError):
-    """Nothing of this step reached the host: a required operation waits and runs again.
-
-    To every other caller it is the ordinary ReaderError it was before the gap had a name."""
+    """Nothing of this step reached the host: the App reports it not-sent and never retries on its own."""
 
 
 class HistoryRequestGone(Exception):
@@ -2658,14 +196,12 @@ class _SharedHistoryRead:
 class _OperationState(threading.local):
     """One thread's nested operation; no observer can reset another's state."""
     def __init__(self):
-        self.deadline, self.read_depth = None, 0
+        self.read_depth = 0
         self.start_check = None
         self.last_host_ms = None
-        self.list_timing = None
 
 
 def _operation_field(name):
-    # Preserve the existing offline inspection/deadline seams, backed only by TLS.
     return property(lambda self: getattr(self._operation, name),
                     lambda self, value: setattr(self._operation, name, value))
 
@@ -2674,17 +210,18 @@ def _operation_field(name):
 #   id=opc-pane@reader_operation,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Share a thread-local observer budget across nested native-history or control operations on their existing independent lanes; no row capability probe, replay retry or host-row publication remains.,
+#   comment=Share the existing per-thread operation owner across nested native-history or control operations on their existing independent lanes; no deadline, no retry and no host-row publication remains.,
 # ]
 def reader_operation(fn=None, *, lane='history'):
     """Observe on the existing lane, without coupling native history to a host conversation store."""
     if fn is None:
         return lambda operation: reader_operation(operation, lane=lane)
+
     @wraps(fn)
     def bounded(self, *args, **kwargs):
         lock = self.history_lock if lane == 'history' else self.control_lock if lane == 'control' else nullcontext()
         with lock:
-            previous, depth = self._deadline, self._read_depth
+            depth = self._read_depth
             if depth == 0 and lane != 'control':
                 check = self._operation.start_check
                 if check is not None and not check():
@@ -2692,14 +229,10 @@ def reader_operation(fn=None, *, lane='history'):
             self._read_depth = depth + 1
             if depth == 0:
                 self._operation.last_host_ms = None
-            if previous is None:
-                self._deadline = time.monotonic() + 12
             try:
                 return fn(self, *args, **kwargs)
-            except TimeoutError as error:
-                raise ReaderError(502, 'read-failure', 'the App did not answer in 12 s') from error
             finally:
-                self._deadline, self._read_depth = previous, depth
+                self._read_depth = depth
     return bounded
 
 
@@ -2707,10 +240,10 @@ def reader_operation(fn=None, *, lane='history'):
 #   id=opc-pane@control_operation,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Manager authority and commands serialize on their own reentrant control lane; the one operation wrapper supplies thread-local budgets without ever waiting for the history lane.,
+#   comment=Manager authority and commands serialize on their own reentrant control lane; the one operation wrapper supplies thread-local nesting without ever waiting for the history lane.,
 # ]
 def control_operation(fn):
-    """Use the existing operation owner, but never a history reader's lock or deadline."""
+    """Use the existing operation owner, but never a history reader's lock."""
     return reader_operation(fn, lane='control')
 
 
@@ -2745,8 +278,7 @@ def shared_history_read(fn):
             return deepcopy(value)
 
         def any_observer():
-            # A departed leader must not discard the same page a live waiter still
-            # requested. These are only nonblocking socket peeks, outside maps.
+            # A departed leader must not discard the same page a live waiter still requested.
             with self.maps_lock:
                 checks = tuple(entry.checks)
             return any(current is None or current() for current in checks)
@@ -2767,61 +299,63 @@ def shared_history_read(fn):
     return shared
 
 
+def _resume_session():
+    """U2-P5's one admitted resume act (Wave 18 Unit 2's ``oc_seat.resume_session``).
+
+    It is the only resume path for the App: it admits attested ``app:oc-manager-app`` under Dan
+    door 1 or 2 (I-13 act ``"resume"``), dispatches by the recorded engine, and writes the new
+    generation. It is absent from this base, so the import fails loudly by name rather than a
+    substitute path being invented.
+    """
+    from oc_seat import resume_session
+    return resume_session
+
+
+def _agy_epoch(state, total):
+    """A deterministic validator for one Neon read: the recorded path and the row count it read.
+
+    It is the read's own witness, not a file-system guess: a growing transcript changes it, and a
+    cursor bound to it refuses a different extent.
+    """
+    path = state.get('transcript_path')
+    return 'agyrec_' + hashlib.sha256(f'{path}@{total}'.encode('utf-8')).hexdigest()[:32]
+
+
 # @beacon[
 #   id=opc-pane@ClaudeFacade,
 #   slice_labels=opc-pane,opc-manager,
 #   kind=ast,
-#   comment=Keep independent inventory, history and control lanes and exact-generation Manager authority; Claude content and Refine read native JSONL only, while existing Neon stored reads and V1 exports remain available.,
+#   comment=Stateless Claude and Neon conversation authority: Room.session gives the recorded row (generation, process, close request, transcript path, context fields) on every request, the host accepts the control acts, and Claude native JSONL and agy_records give conversation bodies. No follower, card map, per-session host state read, status cache, deadline or retry survives.,
 # ]
 class ClaudeFacade:
-    _label = staticmethod(_label)
-    _display_role = staticmethod(_display_role)
-    _lineage = staticmethod(_lineage)
-    _seat_role = staticmethod(_seat_role)
-    _deadline = _operation_field('deadline')
     _read_depth = _operation_field('read_depth')
 
-    def __init__(self, history, host_client=None, *, command_client=None,
-                 summary_limit=INDEX_SUMMARY_BYTES, names=None, universe_state=None, spawn=None, clock=time.time,
-                 places=None, room=None):
+    def __init__(self, history, host_client=None, *, command_client=None, names=None,
+                 room=None, open_managers=None, resume=None, clock=time.time):
         self.history = self.reader = history
-        self.native_contexts = {}
         self._operation = _OperationState()
-        # Meta's answers for the tree (ids → {id: {program, conductor_n, parent}}: oc_meta.places, wired by
-        # server.main); None: the launch labels' own reading only.
-        self.places = places
-        # Room's session envelopes (ids → Room.session's canonical data). The default reads Room itself, so
-        # the App projects canonical truth with no server wiring; a test may inject a focused reader.
-        self.room = room if room is not None else room_sessions
+        # Room's own session envelope reader; the default reads the engine store for this request.
+        self.room = room if room is not None else room_session
+        self.open_managers = open_managers if open_managers is not None else room_open_managers
+        # U2-P5's one admitted resume act (Wave 18 Unit 2); injectable so its call is testable
+        # without the producer, and loud by name when it is absent.
+        self.resume = resume if resume is not None else (lambda *args, **kwargs: _resume_session()(*args, **kwargs))
         # Display-only names chosen at New Manager launch (claude_launch.SessionNames), or None.
         self.names = names
         self.client = host_client or PaneHostClient()
         self.command_client = command_client or host_client or PaneManagerClient()
-        # Inventory uses an independent transport, never another
-        # reader's deadline or the facade lock that Send/target validation uses.
-        self._source_owner = self.client
-        self.inventory_client = PaneHostClient() if host_client is None else self.client
-        self.universe = universe_state if universe_state is not None else UniverseEvidence()
         self.clock = clock
         # Lock order: control -> history (native validate_target only) -> maps.
-        # History never takes control; maps never covers IPC or a ClaudeReader call.
         self.history_lock = history.lock
         self.control_lock, self.maps_lock = threading.RLock(), threading.RLock()
-        self.lock = self.control_lock  # compatibility seam: the Send/target lane, not history
+        self.lock = self.control_lock  # the Send/target lane, not history
         self.handles, self.reverse = OrderedDict(), {}
         self.evictable_handles = OrderedDict()
         self.store_ref = secrets.token_urlsafe(24)
-        self.summary_limit = summary_limit
-        # Inventory snapshots by token: a cursor names its snapshot, never hashes every record.
-        self.native_inventories = OrderedDict()
-        # Open incident bodies by (execution, incident id) for the Manager panel; bounded.
-        self.incident_cache = OrderedDict()
         self._shared_reads = {}
-        self.list_launch_rows = None
-        self.claude_list = ClaudeList(self)
 
     def __getattr__(self, name):
-        # Compatibility for callers/tests using the original history inspection seams.
+        # The original history inspection seams remain reachable through the history reader.
         return getattr(self.history, name)
 
     @contextmanager
@@ -2834,6 +368,8 @@ class ClaudeFacade:
         finally:
             self._operation.start_check = previous
 
+    # ---- opaque response references (identity vocabulary, never a store of facts)
+
     def _ref(self, kind, identity):
         with self.maps_lock:
             key = (kind, identity)
@@ -2843,14 +379,13 @@ class ClaudeFacade:
                 self.reverse[key] = ref
                 self.handles[ref] = key
             self.handles.move_to_end(ref)
-            if ref not in self.claude_list.pinned_refs:
-                self.evictable_handles[ref] = None
-                self.evictable_handles.move_to_end(ref)
+            self.evictable_handles[ref] = None
+            self.evictable_handles.move_to_end(ref)
             self._trim_handles()
             return ref
 
     def _trim_handles(self):
-        """Trim only unpinned handles, under maps_lock; list-owned refs stay live."""
+        """Trim handles under maps_lock; a handle is a name for an identity, never a cached fact."""
         while len(self.evictable_handles) > HANDLE_LIMIT:
             old, _ = self.evictable_handles.popitem(last=False)
             key = self.handles.pop(old, None)
@@ -2861,7 +396,6 @@ class ClaudeFacade:
         with self.maps_lock:
             return ref in self.handles
 
-
     def _get_live(self, ref, kind):
         with self.maps_lock:
             value = self.handles.get(ref)
@@ -2869,39 +403,200 @@ class ClaudeFacade:
                 raise ReaderError(409, 'stale', 'host handle expired; reselect')
             if value[0] != kind:
                 raise ReaderError(400, 'schema', 'wrong host handle kind')
-            self.handles.move_to_end(ref)  # Actively observed targets remain live in the bounded LRU.
+            self.handles.move_to_end(ref)
             if ref in self.evictable_handles:
                 self.evictable_handles.move_to_end(ref)
             return value[1]
 
-    def _agy_session(self, execution, state, *, include_tool_bodies=False):
-        """Read one exact-generation Neon conversation from the shared pure on-disk adapter.
+    def _get_target(self, ref):
+        """Resolve a session-authority ref: a live target or an ended session's archived authority."""
+        with self.maps_lock:
+            value = self.handles.get(ref)
+            if value is None:
+                raise ReaderError(409, 'stale', 'host handle expired; reselect')
+            if value[0] not in ('target', 'archive'):
+                raise ReaderError(400, 'schema', 'wrong host handle kind')
+            self.handles.move_to_end(ref)
+            if ref in self.evictable_handles:
+                self.evictable_handles.move_to_end(ref)
+            return value[0], value[1]
 
-        Conversation, Refine and Inspect snapshots come from complete native file prefixes, never a
-        host ``events``/``tool_step`` page; ``state`` (the card map) is authority only.
-        """
-        try:
-            return agy_transcript.read_session(execution, record=state,
-                                               include_tool_bodies=include_tool_bodies)
-        except FileNotFoundError:
-            raise ReaderError(404, 'missing', 'registered Antigravity conversation unavailable') from None
-        except ValueError as error:
-            raise ReaderError(409, 'stale-epoch', 'native transcript changed; reselect') from error
-        except OSError as error:
-            raise ReaderError(502, 'read-failure', 'the native transcript could not be read') from error
+    # ---- Room's recorded row, read per request
+
+    def _record(self, execution):
+        """One Room session row, or a loud refusal naming what Room answered."""
+        answer = self.room(execution)
+        if not isinstance(answer, dict) or answer.get('ok') is not True:
+            code = answer.get('code') if isinstance(answer, dict) else None
+            message = answer.get('message') if isinstance(answer, dict) else None
+            if code == 'not_found':
+                raise ReaderError(404, 'no-session-row', f'no session row for {execution!r}')
+            raise ReaderError(503, 'read-failure',
+                              f'Room.session({execution!r}) answered {code or "no envelope"}'
+                              + (f': {message}' if isinstance(message, str) and message else ''))
+        data = answer.get('data')
+        if not isinstance(data, dict):
+            raise ReaderError(503, 'read-failure', f'Room.session({execution!r}) returned no session data')
+        return dict(data)
+
+    def _state(self, execution, generation):
+        """Room's recorded row for exactly this generation, else ``stale_generation``.
+
+        Room is the one owner of the row (generation, process, close request, transcript path);
+        the host owns only its acts. There is no per-session host state read: the host implements
+        no such verb, and a second reader of the same question is exactly what the architecture
+        forbids."""
+        row = self._record(execution)
+        current = row.get('generation')
+        if type(current) is not int or current != generation:
+            raise ReaderError(409, 'stale-generation', 'generation changed; reselect before acting')
+        state = dict(row)
+        state['execution_id'] = execution
+        state['generation'] = current
+        state['engine'] = row.get('engine')
+        state['role'] = row.get('role')
+        state['process'] = row.get('process')
+        state['transcript_path'] = row.get('transcript_path')
+        return state
+
+    def _authority_state(self, execution, generation, archived=False):
+        """State behind a target: live authority needs a live owner; archived authority is read-only.
+
+        Neither path needs a host answer: Room's recorded row and its transcript path are the whole
+        authority, so a live target is checked against the recorded process and an archived target
+        (Refine revalidation, a frozen pin) stays readable when no host runs."""
+        state = self._state(execution, generation)
+        if not archived and self._terminal(state):
+            raise ReaderError(409, 'exit', self._ended_message(state))
+        return state
+
+    def _authority(self, archived):
+        return 'archived' if archived else 'live'
+
+    # ---- capabilities and lifecycle, from recorded facts
+
+    @staticmethod
+    def _terminal(record):
+        """Ended, from Room's recorded facts: a close request, or a process read of gone."""
+        if not isinstance(record, dict):
+            return False
+        return record.get('close_requested_at') is not None or record.get('process') == 'gone'
+
+    @classmethod
+    def _capabilities(cls, record):
+        """What this recorded row permits right now, one rule per capability.
+
+        ``controls`` needs a live Claude/Neon process and no close request; ``reconnect`` is the
+        locked App rule (a Manager, engine claude or antigravity, not close-requested, process
+        gone); ``history`` and ``context`` need a recorded transcript path; ``subagents`` and
+        ``inspect`` are Claude-only surfaces."""
+        engine = record.get('engine')
+        process = record.get('process')
+        closed = record.get('close_requested_at') is not None
+        alive = process == 'alive' and not closed
+        manager = record.get('role') == 'Manager'
+        transcript = bool(record.get('transcript_path'))
+        return {'history': transcript,
+                'live': process in ('alive', 'gone'),
+                'context': transcript,
+                'inspect': engine == 'claude',
+                'nativeInput': bool(manager and alive),
+                'controls': bool(engine in ('claude', 'antigravity') and alive),
+                'subagents': engine == 'claude',
+                'reconnect': bool(manager and engine in ('claude', 'antigravity') and not closed
+                                  and process == 'gone')}
+
+    @classmethod
+    def _lifecycle_word(cls, record):
+        """The display word beside Room's recorded facts: live / pending / sleeping / ended."""
+        process = record.get('process')
+        closed = record.get('close_requested_at') is not None
+        if process == 'alive':
+            return 'pending' if closed else 'live'
+        if process == 'gone':
+            # A Manager that ended without a close request is asleep: Send reconnects it.
+            return 'sleeping' if record.get('role') == 'Manager' and not closed else 'ended'
+        return 'pending'
+
+    @classmethod
+    def _reconnect_blockers(cls, record):
+        """The locked App rule for Reconnect, as plain words ([] = it may reconnect)."""
+        if record.get('role') != 'Manager':
+            return ['only a registered Manager conversation is reconnected by the App.']
+        if record.get('engine') not in ('claude', 'antigravity'):
+            return ['this engine has no App reconnect act.']
+        if record.get('close_requested_at') is not None:
+            return ['it is closed; start a fresh Manager with New Manager.']
+        if record.get('process') == 'alive':
+            return ['it is still alive; reconnect is for a conversation whose process is gone.']
+        if record.get('process') != 'gone':
+            return ['its process is not known to be gone; reconnect withheld.']
+        return []
+
+    @classmethod
+    def _reconnectable(cls, record):
+        return not cls._reconnect_blockers(record)
+
+    def _successor_for(self, state):
+        """The newest live Manager in this workspace, from Room's open managers (display only)."""
+        if state.get('role') != 'Manager':
+            return None, True
+        rows = [row for row in self.open_managers()
+                if isinstance(row, dict) and row.get('id') != state.get('execution_id')
+                and row.get('process') == 'alive' and row.get('close_requested_at') is None
+                and (state.get('engine') == 'antigravity' or row.get('cwd') == state.get('cwd'))]
+        if not rows:
+            return None, True
+        best = max(rows, key=lambda row: row.get('started_at') if type(row.get('started_at')) in (int, float) else 0)
+        execution, generation = best.get('id'), best.get('generation')
+        title = self._recorded_title(best, execution)
+        return {'executionId': execution, 'generation': generation,
+                'uuid': self._recorded_native(best),
+                'title': title, 'name': title,
+                'cwd': best.get('cwd'),
+                'sessionRef': self._ref('session', (execution, generation)),
+                'source': 'host', 'role': 'Manager', 'state': 'ready', 'lifecycle': 'live',
+                'capabilities': self._capabilities(best),
+                'targetRef': self._ref('target', (execution, generation)),
+                'scopes': [{'label': 'main', 'scopeRef': self._ref('scope', (execution, generation, 'main'))}]}, True
+
+    @staticmethod
+    def _recorded_native(record):
+        """The session's own recorded native identity (the row's native_uuid or engine_session_id)."""
+        for key in ('native_uuid', 'engine_session_id'):
+            value = record.get(key)
+            if isinstance(value, str) and value:
+                return value
+        return None
+
+    def _recorded_title(self, state, execution):
+        """The chosen display name for this exact session id, else its recorded label or its id (display only)."""
+        if self.names is not None:
+            name = self.names.get(execution)
+            if name:
+                return name
+        label = state.get('label') if isinstance(state, dict) else None
+        if isinstance(label, str) and label.strip() and len(label.encode()) <= 4096:
+            return label.strip()
+        return execution
+
+    def _ended_message(self, state):
+        if self._lifecycle_word(state) not in ('ended', 'sleeping'):
+            return 'host session exited or ownership is unknown; reselect'
+        successor, _known = self._successor_for(state)
+        replacement = ('The live Manager is ' + successor['title'] + '.' if successor else
+                       'No live Manager in this workspace is ready yet; the list reads Room on every refresh.')
+        if self._lifecycle_word(state) == 'sleeping':
+            return 'This Manager is sleeping (reconnects on Send). ' + replacement
+        return 'This Manager has ended. ' + replacement + ' Send to it reconnects the conversation.'
+
+    # ---- host reads
 
     def _call(self, method, **params):
         try:
-            deadline = getattr(self, '_deadline', None)
-            if deadline is not None and time.monotonic() > deadline:
-                raise TimeoutError('pane observer deadline')
             started = time.monotonic()
-            value = self._client_call(self.client, method, deadline=deadline, **params)
+            value = self._client_call(self.client, method, **params)
             self._operation.last_host_ms = (time.monotonic() - started) * 1000
-            if deadline is not None and time.monotonic() > deadline:
-                raise TimeoutError('pane observer deadline')
-            if method in ('state', 'list') and self.names is not None:
-                self._attach_names(value)
             return value
         except ReaderError as error:
             code = error_code(error)
@@ -2914,10 +609,6 @@ class ClaudeFacade:
             raise
         except (HostNotSent, ConnectionError) as error:
             raise HostGap(502, 'read-failure', 'Claude host not answering; retained history is independent') from error
-        except TimeoutError as error:
-            raise ReaderError(502, 'read-failure', 'the App did not answer in 12 s' +
-                (f'; the host answered in {self._operation.last_host_ms:.0f} ms'
-                 if self._operation.last_host_ms is not None else '')) from error
         except (OSError, RuntimeError, ValueError, AttributeError) as error:
             code = error_code(error)
             err_obj = error_dict(error)
@@ -2929,77 +620,32 @@ class ClaudeFacade:
                                   error=err_obj) from error
             raise ReaderError(502, 'read-failure', 'the App could not read the Claude host response') from error
 
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._through_gap,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Required Send, steer, control and reconnect wait out a host gap on no lane and under no deadline, then run again whole with the same IDs and a fresh 12 s or 60 s observer, receipt first; only a step that sent nothing gets here, and a connect failure no wait can outlast answers not-sent.,
-    # ]
-    def _through_gap(self, operation):
-        """Run one required operation, waiting outside its lane and budget while nothing was sent.
-
-        ``operation`` opens its own control lane each lap: receipts, state and every other
-        Manager stay answerable during the wait, and its observer budget starts after it."""
-        while True:
-            try:
-                return operation()
-            except HostGap:
-                wait = getattr(self.command_client, 'wait_for_host', None)
-                if wait is None:
-                    raise
-            try:
-                wait()
-            except HostNotSent as error:
-                raise ReaderError(409, 'not-sent', 'the Claude host cannot be reached; nothing was sent') from error
-            time.sleep(HOST_GAP_PAUSE_SECONDS)
-
     @staticmethod
-    def _client_call(client, method, *, deadline=None, **params):
-        """Pass the observer budget only to our transport, never into an injected host's params."""
-        if getattr(client.call, '__func__', None) is PaneHostClient.call:
-            return client.call(method, reader_deadline=deadline, **params)
+    def _client_call(client, method, **params):
+        """Call the client's own ``call`` without passing any observer budget."""
         return client.call(method, **params)
 
     def _attach_names(self, value):
-        """Copy the launch name onto host records as `label` (display only, never identity)."""
-        try:
-            names = self.names.all()
-        except Exception:  # noqa: BLE001 - a name is cosmetic; never fail a read for it
-            return
+        """Copy the chosen display name onto a record as `label` (display only, never identity)."""
+        if self.names is None:
+            return value
+        names = self.names.all()
         for record in (value if isinstance(value, list) else [value]):
             if isinstance(record, dict) and not record.get('label') and names.get(record.get('native_uuid')):
                 record['label'] = names[record['native_uuid']]
+        return value
 
-    @classmethod
-    def _capabilities(cls, record=None):
-        if record and execution_backend(record.get('execution_id'), record) == 'antigravity':
-            ready_manager = bool(record.get('role') == 'Manager' and record.get('ready') is True
-                                 and record.get('owner') == 'owned' and record.get('state') == 'ready')
-            # Antigravity (Neon) decouples nativeInput and reconnect from runtime controls:
-            # controls stay false without revoking idle Send or explicit reconnect.
-            return {'history': True, 'live': True, 'context': True, 'inspect': False,
-                    'nativeInput': ready_manager, 'controls': False, 'subagents': False,
-                    'reconnect': bool(ready_manager or cls._reconnectable(record))}
-        manager = bool(record and record.get('role') == 'Manager' and record.get('initialized') is True
-                       and record.get('owner') in ('host', 'owned')
-                       and record.get('state') == 'ready')
-        # `reconnect` is Send's reconnect-on-demand authority: a registered Manager whose
-        # conversation has no live process (collected sleeping, or proved ended) can be
-        # woken by one Send; a writable Manager is already live. History, other roles and
-        # unproved ownership never carry it.
-        return {'history': True, 'live': True, 'context': True, 'inspect': True,
-                'nativeInput': manager, 'controls': manager, 'subagents': True,
-                'reconnect': bool(record and (manager or cls._reconnectable(record)))}
+    # ---- live state projection (host facts, with recorded Room facts beside them)
 
     def _live_state(self, record):
         # Observations, not guessed busy/idle. Reserve the activity evidence first; task
         # summaries keep bounded background tool inputs/start times, never expose prompts or
         # turn a dict registry into a detail-limit stub.
-        # Never requested settings as applied; unknown value shapes keep their handling.
-        record = normalize_agy_record(record)
+        record = dict(record)
         keys = ('backend', 'state', 'primary_turn_open', 'pending_message_uuids', 'background_tasks',
                 'owner', 'initialized', 'ready', 'durability', 'native_session_id', 'own_turn', 'phase',
-                'turn_live', 'settled', 'process_kept', 'projected',
+                'turn_live', 'settled', 'process_kept', 'projected', 'process', 'turn', 'shows',
+                'idle_since', 'tokens', 'context_tokens', 'context_window', 'context_at',
                 'fully_idle', 'wake_pending', 'active_response', 'terminal_error', 'reasons', 'choices',
                 'native_retry_active', 'last_retry', 'background_unsettled', 'pending_recovery',
                 'pending_escalations', 'silence', 'silence_observation', 'last_activity_at',
@@ -3047,7 +693,6 @@ class ClaudeFacade:
             else:
                 result[key] = value
                 used += size
-        execution = record.get('execution_id')
         result['activity'] = self._activity(record)
         wake = project_row_wake(result) or project_row_wake(record)
         if wake is not None:
@@ -3067,21 +712,19 @@ class ClaudeFacade:
         states = ('idle', 'thinking', 'writing', 'tool', 'retrying', 'permission', 'unknown')
         activity = {'state': 'unknown', 'thinkingTokens': None, 'tool': None,
                     'attempt': None, 'lastEventAt': None}
-        if execution_backend(record.get('execution_id'), record) == 'antigravity':
+        if record.get('engine') == 'antigravity':
             if record.get('owner') == 'owned' and record.get('state') == 'ready':
                 if (record.get('own_turn') == 'running' or record.get('active_response')
                         or record.get('phase') == 'running'):
                     activity['state'] = 'writing'
                 elif (record.get('own_turn') == 'idle' and not record.get('pending_message_uuids')
-                        and not record.get('pending_inputs') and not record.get('wake_pending')):
+                        and not record.get('wake_pending')):
                     activity['state'] = 'idle'
             stamp = record.get('last_activity_at') or record.get('recency') or record.get('updated_at')
             if type(stamp) in (int, float) and math.isfinite(stamp):
                 activity['lastEventAt'] = stamp
             return activity
         observed = record.get('activity')
-        if not isinstance(observed, dict) and idx and idx.status == 'complete':
-            observed = idx.activity.get(record.get('generation'))
         if isinstance(observed, dict):
             activity.update({k: observed.get(k) for k in activity})
         if activity['state'] not in states:
@@ -3100,17 +743,13 @@ class ClaudeFacade:
             retry = retry if isinstance(retry, dict) else {}
             attempt = retry.get('attempt')
             activity['attempt'] = attempt if type(attempt) is int and 0 <= attempt <= 2**53 - 1 else None
-        # A fresh initialized, verified and explicitly settled host is idle even
-        # before its first assistant stream. Missing fields never mean settled.
         if (not isinstance(record.get('activity'), dict) and activity['state'] == 'unknown' and
-                (idx is None or idx.status == 'complete') and
                 record.get('state') == 'ready' and record.get('initialized') is True and
                 record.get('owner') in ('host', 'owned') and record.get('pending_message_uuids') == [] and
                 record.get('setting_control_state') == 'applied' and
                 not any(record.get(k) for k in ('setting_control_pending', 'settings_mismatch',
                     'native_retry_active', 'background_unsettled', 'pending_recovery',
-                    'pending_escalations', 'protocol_attention', 'infrastructure_error', 'incident_unpersisted')) and
-                not (idx and any(g == record.get('generation') for g, _ in idx.permission_requests.copy()))):
+                    'pending_escalations', 'protocol_attention', 'infrastructure_error', 'incident_unpersisted'))):
             activity['state'] = 'idle'
         if activity['lastEventAt'] is None:
             stamp = record.get('last_activity_at')
@@ -3129,707 +768,45 @@ class ClaudeFacade:
             activity['attempt'] = None
         return activity
 
+    # ---- conversation addresses
 
-    def _placed(self, records):
-        """Meta's answers for these records, one batch ask an inventory (spec VXED27 §5 M13); {} without Meta or when
-        it cannot be read, so every lineage keeps its labels' reading."""
-        if self.places is None:
-            return {}
-        try:
-            return self.places([r.get('execution_id') for r in records if isinstance(r.get('execution_id'), str)]) or {}
-        except Exception:  # noqa: BLE001 — Meta unreadable: the labels' reading, never an empty tree
-            return {}
+    def live_address(self, session_id, agent=None):
+        """(sessionRef, scopeRef) for one exact recorded session id (cc-… or agy-…).
 
-    def _room_envelopes(self, ids):
-        """Room's canonical envelopes for these ids; {} when Room cannot answer (never a record substitute)."""
-        try:
-            return self.room(ids) or {}
-        except Exception:  # noqa: BLE001 — Room unreadable: every row keeps an honest unknown
-            return {}
-
-    def _inventory_record(self, record, successor=None, fields=None):
-        """Snapshot the shared display fields plus the facade's existing live augmentation."""
-        record = normalize_agy_record(record)
-        summary = {k: record[k] for k in (
-            'execution_id', 'native_uuid', 'host_uuid', 'backend', 'generation', 'role', 'cwd',
-            'createdAt', 'ready', 'durability', 'native_session_id', 'own_turn', 'phase',
-            'turn_live', 'settled', 'process_kept', 'projected',
-            'wake_pending', 'fully_idle', 'choices', 'context') if k in record}
-        summary.update(host_row_fields(record) if fields is None else fields)
-        summary.update(self._live_state(record))
-        summary['lifecycle'] = self._lifecycle_word(record)
-        last_context = self._row_context(record)
-        if last_context:
-            summary['lastContext'] = last_context  # the Manager gauges' figure (display only)
-        if record.get('archived'):
-            summary['trimmed'] = True  # a host tombstone: History's trim forgot it; its conversation is in 📦 History
-        if record.get('role') == 'Manager' and self._terminal(record):
-            summary['successor'] = successor
-            blocked = self._reconnect_blockers(record)
-            summary['reconnectBlocked'] = blocked[0] if blocked else None
-            summary['reconnectBlockers'] = blocked  # decided on the full record, not this summary
-        return summary
-
-    def _source_client(self):
-        """Preserve an injected/replaced adapter; only default IPC owns separate transports."""
-        if self.client is not self._source_owner:
-            return self.client
-        return self.inventory_client
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._inventory_call,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Exact host selectors for non-list consumers; the App list follower uses the same paged read transport. No history or control lane is held across these reads.,
-    # ]
-    def _inventory_call(self, method, *, all_records=False, **params):
-        """Exhaust the exact list selection without the facade lock; each page owns its existing 12 s budget.
-
-        Used by exact binding consumers, never by a list request."""
-        if all_records:
-            params['all'] = True
-        client = self._source_client()
-        return self._inventory_read(client, method, params)
-
-    def _inventory_read(self, client, method, params, *, names=True):
-        """One host read, with list pages exhausted and an existing 12 s deadline per page.
-
-        The follower keeps raw rows with names=False and attaches display names only
-        when it builds an admitted row. Exact non-list consumers retain names=True."""
-        try:
-            def call(method, **request):
-                started = time.monotonic()
-                try:
-                    value = self._client_call(client, method, deadline=started + 12, **request)
-                    self._operation.last_host_ms = (time.monotonic() - started) * 1000
-                    return value
-                finally:
-                    timing = self._operation.list_timing
-                    if timing is not None:
-                        timing['host_ms'] += (time.monotonic() - started) * 1000
-            value = list_all(call, **params) if method == 'list' else call(method, **params)
-            if method == 'list':
-                if not isinstance(value, list):
-                    raise ReaderError(502, 'read-failure', 'host inventory has an unexpected shape')
-                if names and self.names is not None:
-                    self._attach_names(value)
-            return value
-        except ReaderError:
-            raise
-        except (HostNotSent, ConnectionError) as error:
-            raise HostGap(502, 'read-failure', 'Claude host not answering; retained history is independent') from error
-        except TimeoutError as error:
-            raise ReaderError(502, 'read-failure', 'the App did not answer in 12 s') from error
-        except (OSError, RuntimeError, ValueError, AttributeError) as error:
-            raise ReaderError(502, 'read-failure', 'the App could not read the Claude host response') from error
-
-    def _universe_rows(self, records, *, envelopes=None):
-        """Project Room's five canonical facts onto universe-evidence rows.
-
-        ``envelopes`` are Room's session envelopes for these ids. ``live`` is list membership: the
-        canonical ``process_kept`` keeps a resident done row available (a process that is gone does
-        not), never the working verdict; ``turn_live`` is that verdict and is never inferred from a
-        host record when Room cannot answer. An unprojected row keeps the host's own kept rule for
-        membership only, so the list does not collapse while Room is unavailable.
-        """
-        rows = []
-        envelopes = envelopes or {}
-        for raw in records:
-            record = normalize_agy_record(raw)
-            eid = record.get('execution_id')
-            key = session_key(eid)
-            if key is None:
-                continue
-            labels = record.get('labels') if isinstance(record.get('labels'), dict) else {}
-            parent = record.get('parent') or labels.get('parent_seat')
-            parent_key = item_keys.antigravity_session(parent) if is_agy_execution(parent) else session_key(parent)
-            projection = session_projection(envelopes.get(eid))
-            kept = projection['process_kept']
-            rows.append({'key': key, 'program': list_program(record),
-                         'parent_key': parent_key,
-                         'manager': record.get('role') == 'Manager',
-                         'last_at': (list_recency(record) or 0) * 1000,
-                         'live': kept if isinstance(kept, bool) else None,
-                         'phase': projection['phase'], 'turn_live': projection['turn_live'],
-                         'settled': projection['settled'], 'process_kept': kept,
-                         'lifecycle': projection['lifecycle'], 'projected': True,
-                         'activity': projected_activity(record, projection)})
-        return rows
-
-    def live_address(self, uuid_value, agent=None, backend='claude'):
-        """(sessionRef, scopeRef) for a live conversation: Antigravity via host select, Claude via native transcript."""
-        if backend == 'antigravity':
-            if agent is not None or not canonical_uuid(uuid_value):
+        The row's own recorded engine decides where its content lives; a row without a recorded
+        generation, transcript or native identity answers None rather than a guessed address."""
+        answer = self.room(session_id)
+        if not isinstance(answer, dict) or answer.get('ok') is not True:
+            return None
+        row = answer.get('data') or {}
+        generation = row.get('generation')
+        if type(generation) is not int:
+            return None
+        if row.get('engine') == 'antigravity':
+            if agent is not None or not isinstance(row.get('transcript_path'), str):
                 return None
-            execution = 'agy-' + uuid_value
-            snap = getattr(self.claude_list, 'snapshot', None)
-            record = snap.records.get(execution) if snap is not None else None
-            if record is None:
-                try:
-                    answer = self._inventory_call('antigravity', operation='select', by='execution_id', value=execution)
-                    rows = answer.get('rows') if isinstance(answer, dict) else ()
-                    record = next((normalize_agy_record(r) for r in (rows or ())
-                                   if isinstance(r, dict) and r.get('execution_id') == execution), None)
-                except ReaderError:
-                    return None
-            if not isinstance(record, dict) or type(record.get('generation')) is not int:
+            return [self._ref('session', (session_id, generation)),
+                    self._ref('scope', (session_id, generation, 'main'))]
+        if row.get('engine') == 'claude':
+            native = self._recorded_native(row)
+            if not isinstance(native, str):
                 return None
-            generation = record['generation']
-            return [self._ref('session', (execution, generation)),
-                    self._ref('scope', (execution, generation, 'main'))]
-        return self.history.live_address(uuid_value, agent)
+            return self.history.live_address(native, agent)
+        return None
 
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade.sessions,
-    #   slice_labels=opc-pane,opc-programs,
-    #   kind=ast,
-    #   comment=Answer Claude and Antigravity host lists from the single follower's immutable snapshot and change log; no host list read row build or history lock occurs here. Exact one-row lookups support both cc- and agy- executions; the explicit native-history continuation retains its independent provenance and history lane.,
-    # ]
-    def sessions(self, cursor=None, storeRef=None, workspace=None, role=None, live=False, view='week',
-                 since=None, executionId=None, uuid=None):
-        """Snapshot lists and deltas; native history is an explicit separate continuation."""
-        if type(live) is not bool:
-            raise ReaderError(400, 'schema', 'live must be Boolean')
-        if live and storeRef not in (None, self.store_ref):
-            raise ReaderError(400, 'schema', 'live inventory requires the host store')
-        if role not in (None, 'Manager'):
-            raise ReaderError(400, 'schema', 'unsupported inventory role')
-        if not live and role is None and view not in ('week', 'month', 'all'):
-            raise ReaderError(400, 'schema', 'view must be week, month or all')
-        if since is not None and cursor is not None:
-            raise ReaderError(400, 'schema', 'since is not a full-list cursor parameter')
-        if executionId is not None and uuid is not None:
-            raise ReaderError(400, 'schema', 'one row needs executionId or uuid, not both')
-        execution = executionId
-        if uuid is not None:
-            if not canonical_uuid(uuid):
-                raise ReaderError(400, 'schema', 'one row needs an exact host execution or UUID')
-            snap = self.claude_list.snapshot
-            execution = ('agy-' + uuid if snap is not None and snap.rows.get('agy-' + uuid) is not None
-                         and snap.rows.get('cc-' + uuid) is None else 'cc-' + uuid)
-        elif execution is not None and execution_uuid(execution) is None:
-            raise ReaderError(400, 'schema', 'one row needs an exact host execution or UUID')
-        if cursor and self._has_live(cursor):
-            return self._native_sessions(cursor, storeRef, workspace, view)
-        if storeRef not in (None, self.store_ref) and execution is None:
-            if role == 'Manager':
-                reply = self.claude_list.answer('Manager', since=since)
-                return {**reply, 'sessions': [], 'hasMore': False, 'nextCursor': None,
-                        'version': self.claude_list.snapshot.version}
-            self.claude_list._wake(view)
-            snapshot = self.claude_list.snapshot
-            records = self._native_owners(snapshot, view) if snapshot is not None else []
-            native_cursor = self._native_inventory_cursor(('native', cursor, 0), secrets.token_urlsafe(12),
-                                                          records, (storeRef, workspace, 'view', view))
-            return self._native_sessions(native_cursor, storeRef, workspace, view)
-        selected = 'Manager' if role == 'Manager' else 'live' if live else view
-        reply = self.claude_list.answer(selected, since=since, cursor=cursor, workspace=workspace, execution=execution)
-        if (uuid is not None and execution == 'cc-' + uuid and not reply.get('sessions')
-                and self.claude_list._agy_enabled()):
-            agy_reply = self.claude_list.answer(selected, since=since, cursor=cursor, workspace=workspace,
-                                                execution='agy-' + uuid)
-            if agy_reply.get('sessions'):
-                reply = agy_reply
-        if (not reply['hasMore'] and not reply['delta'] and since is None and execution is None and
-                role is None and not live and storeRef is None):
-            snapshot = self._operation.list_snapshot
-            records = self._native_owners(snapshot, selected)
-            reply.update(hasMore=True, status='discovering',
-                         nextCursor=self._native_inventory_cursor(('native', None, 0), secrets.token_urlsafe(12),
-                                                                  records, (storeRef, workspace, 'view', view)))
-        return reply
-
-    @staticmethod
-    def _native_owners(snapshot, view):
-        """Only this view's host owners participate in the unchanged native seam."""
-        owners = []
-        for execution in snapshot.members.get(view, ()):
-            record, row = snapshot.records.get(execution), snapshot.rows.get(execution)
-            if record is not None and row is not None:
-                owners.append({**record, **{key: row[key] for key in ('title', 'displayRole', 'roleSource')
-                                            if key in row}})
-        return owners
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._list_row,
-    #   slice_labels=opc-pane,opc-programs,
-    #   kind=ast,
-    #   comment=Build one host display row (Claude or Antigravity) for the follower from the existing projection and App memory: stable session target and scope refs, actual backend on Antigravity rows, file epoch, activity, context and successor metadata. No host or transcript read; the follower batches display labels names and launch rows after this build. Claude content uses native JSONL rather than host conversation IPC.,
-    # ]
-    def _list_row(self, record, successor, placed):
-        """Build today's host row once, on the follower, including its stable observation refs."""
-        record = normalize_agy_record(record)
-        record['createdAt'] = next((float(record[k]) for k in (
-            'first_launched_at', 'context_generation_started_at', 'last_activity_at')
-            if type(record.get(k)) in (int, float) and math.isfinite(record[k]) and record[k] > 0), 0.0)
-        summary = self._inventory_record(record, successor, host_row_fields(record, placed))
-        execution, generation = record.get('execution_id'), record.get('generation')
-        if (not isinstance(execution, str)
-                or not (execution.startswith('cc-') or execution.startswith('agy-'))
-                or type(generation) is not int):
-            raise ValueError('host summary has no execution or generation')
-        is_agy = is_agy_execution(execution)
-        live_state = self._live_state(summary)
-        row = {'storeRef': self.store_ref,
-            'sessionRef': self._ref('session', (execution, generation)),
-            'targetRef': self._ref('archive' if self._terminal(summary) else 'target', (execution, generation)),
-            'uuid': summary['uuid'], 'title': summary['title'],
-            'cwd': summary['cwd'], 'status': summary.get('state', 'unknown'),
-            'fileEpoch': None,
-            'scopes': [{'label': 'main', 'scopeRef': self._ref('scope', (execution, generation, 'main'))}],
-            'source': 'host', 'role': summary['role'],
-            'executionId': execution, 'generation': generation,
-            'createdAt': summary.get('createdAt') or None,
-            'state': summary.get('state', 'unknown'), 'liveState': live_state,
-            'capabilities': self._capabilities(summary),
-            'lifecycle': summary['lifecycle'] if isinstance(summary.get('lifecycle'), str) else self._lifecycle_word(summary),
-            'historySeam': {'policy': 'independent-provenance',
-                'message': 'Prior native history is an explicit separate source boundary; only UUID+scope+exact content witnessed mirrors are hidden.'}}
-        if is_agy:
-            row['backend'] = 'antigravity'
-        if 'wait' in live_state:
-            row['wait'] = live_state['wait']
-        if 'wake' in live_state:
-            row['wake'] = live_state['wake']
-        for key in ('displayRole', 'roleSource', 'managerSession', 'lineage', 'socket', 'account', 'trimmed', 'successor', 'forkAt'):
-            if key in summary:
-                row[key] = summary[key]
-        for key in ('reconnectBlocked', 'lastContext'):
-            if summary.get(key):
-                row[key] = summary[key]
-        attach_display_projection(row)
-        self.claude_list.pin(row)
-        return row
-
-    @reader_operation(lane=None)
-    def _native_sessions(self, cursor, storeRef, workspace, view):
-        """Read native inventory on its independent history lane; managed Claude entries use this same source."""
-        filters = (storeRef, workspace, 'view', view)
-        with self.maps_lock:
-            _, native_cursor, _, snapshot, cursor_filters = self._get_live(cursor, 'inventory')
-            if cursor_filters != filters:
-                raise ReaderError(400, 'schema', 'inventory cursor filter mismatch')
-            records = self.native_inventories.get(snapshot)
-            if records is None:
-                raise ReaderError(409, 'stale', 'the native history list expired; reload it')
-        list_window_days = (self.universe.settings.view_window_days if view == 'week' else
-                            self.universe.settings.view_wide_window_days if view == 'month' else None)
-        native = self.history.sessions(cursor=native_cursor, storeRef=storeRef, workspace=workspace)
-        visible = []
-        owners = {r.get('native_uuid'): r for r in records}
-        for row in native['sessions']:
-            owner = owners.get(row['uuid'])
-            row.update(role=row.get('role', 'history'), executionId=None, generation=None,
-                       state='unmanaged-history', capabilities={**row['capabilities'], 'controls': False})
-            if row.get('parentUuid'):
-                if owner:
-                    with self.history_lock:
-                        _, child_path = self.history._get(row['sessionRef'], 'session')
-                        row.update(self.history._agent_labels(self.history._get(row['sessionRef'], 'session')[0],
-                            child_path, owner.get('title') or row['parentUuid']))
-                visible.append(row)
-                continue  # A child is neither its parent's native mirror nor its Send target.
-            if owner:
-                # Managed Claude history now reads this same native transcript directly.
-                # Its managed sidebar entry is the sole main-conversation entry.
-                continue
-            visible.append(row)
-        native['sessions'] = visible
-        if not cursor:
-            native['listWindowDays'] = list_window_days
-        if native['hasMore']:
-            native['nextCursor'] = self._native_inventory_cursor(('native', native['nextCursor'], 0), snapshot,
-                                                          records, filters)
-        return native
-
-    def _native_inventory_cursor(self, position, snapshot, records, filters):
-        """The retained native-history continuation, independent of host snapshot cursors."""
-        with self.maps_lock:
-            self.native_inventories[snapshot] = records
-            self.native_inventories.move_to_end(snapshot)
-            while len(self.native_inventories) > 8:
-                self.native_inventories.popitem(last=False)
-            return self._ref('inventory', (*position, snapshot, filters))
-
-    @reader_operation
-    def subagents(self, sessionRef, cursor=None):
-        with self.history_lock:
-            if not self._has_live(sessionRef):
-                return self.history.subagents(sessionRef, cursor)
-            execution, generation = self._get_live(sessionRef, 'session')
-            if is_agy_execution(execution):
-                return envelope(backend='antigravity', sessions=[], diagnostics=[],
-                                hasMore=False, nextCursor=None, status='complete')
-            record = self._state(execution, generation)
-            sid, path = self.history.transcript_path(record.get('native_uuid'), record.get('cwd'))
-            if sid is None:
-                return envelope(sessions=[], diagnostics=[], hasMore=False, nextCursor=None, status='no-transcript-yet')
-            parent = self.history._ref('session', (sid, path))
-            return self.history.subagents(parent, cursor, parent_title=record.get('title') or record.get('native_uuid'))
-
-
-    def _card_state(self, execution):
-        """Current session state projected from the follower's card map (P3 W2.2: no host state poll)."""
-        card, base = self.claude_list.card_for(execution)
-        if card is None:
-            return None
-        state = _card_to_record(card, base=base, now=self.clock())
-        if state is not None and self.names is not None:
-            self._attach_names(state)
-        return state
-
-    def _state(self, execution, generation):
-        state = self._card_state(execution)
-        if not isinstance(state, dict) or state.get('execution_id') != execution:
-            raise ReaderError(409, 'stale', 'registered host identity unavailable')
-        if state.get('generation') != generation:
-            raise ReaderError(409, 'stale-generation', 'host generation changed; reselect')
-        return state
-
-    @staticmethod
-    def _terminal(record):
-        """Terminal, read from Room's canonical lifecycle (or process_kept when only that is carried).
-
-        A display/target helper (archive instead of target, the successor note), never a liveness
-        or lifecycle verdict of its own: a missing projection is not terminal."""
-        if not isinstance(record, dict):
-            return False
-        lifecycle = record.get('lifecycle')
-        lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
-        if lifecycle.get('state') in ('closed', 'ended'):
-            return True
-        return record.get('process_kept') is False
-
-        # @beacon[
-    #   id=opc-pane@ClaudeFacade._reconnect_blockers,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=The pane offers reconnect exactly when the host that answered would accept it: a tombstone (trimmed into 📦 History) first, as the host's refuse_archived refuses it, then the host's own reconnect_blockers under that host's stamped policy; plain-words reasons with the way out.,
-    # ]
-    @classmethod
-    def _reconnect_blockers(cls, record):
-        """Plain-words reasons Send cannot reconnect this ended Manager ([] = it can).
-
-        The very function the host's ``reconnect`` enforces, under the policy stamped on the
-        record by the host that produced it, so the pane never offers what that host refuses."""
-        if record.get('role') != 'Manager' or not cls._terminal(record):
-            return ['only an ended registered Manager conversation is reconnected by Send.']
-        if record.get('archived'):
-            # The host's reconnect refuses a tombstone (refuse_archived); never offer it.
-            return ['it was trimmed into 📦 History, where its conversation is kept; start a fresh '
-                    'conversation with ＋ New Manager.']
-        if isinstance(record.get('reconnectBlockers'), list):
-            return list(record['reconnectBlockers'])  # an inventory summary carries the full record's verdict
-        if execution_backend(record.get('execution_id'), record) == 'antigravity':
-            execution = record.get('execution_id')
-            host_uid = record.get('host_uuid') or record.get('native_uuid')
-            if not (isinstance(execution, str) and isinstance(host_uid, str)
-                    and execution == 'agy-' + host_uid and canonical_uuid(host_uid)):
-                return ['its host identity is incomplete.']
-            if record.get('owner') != 'gone':
-                return ['native ownership is not proved gone; reconnect withheld.']
-            if not isinstance(record.get('native_session_id'), str) or not record['native_session_id'].strip():
-                return ['this Neon Manager has no recorded native conversation ID to resume.']
-            return []
-        execution, uuid_value = record.get('execution_id'), record.get('native_uuid')
-        if not (isinstance(execution, str) and isinstance(uuid_value, str)
-                and execution == 'cc-' + uuid_value and canonical_uuid(uuid_value)):
-            return ['its host identity is incomplete.']
-        if record.get('state') == 'collected' and record.get('owner') == 'gone':
-            record = {**record, 'state': 'exited'}  # a collected transport is a proved, settled exit
-        return host_reconnect_blockers(record)
-
-    @classmethod
-    def _reconnectable(cls, record):
-        """A registered Manager conversation a Send may wake (the host's own rule)."""
-        return not cls._reconnect_blockers(record)
-
-
-    @classmethod
-    def _lifecycle_word(cls, record):
-        """The display word beside Room's canonical facts: live / pending / sleeping / ended.
-
-        A pure mapping of the projected lifecycle state and the row's capabilities; it decides no
-        busy, waiting or working verdict (W1-F2 A2, Lead correction)."""
-        lifecycle = record.get('lifecycle') if isinstance(record.get('lifecycle'), dict) else {}
-        state = lifecycle.get('state')
-        if state in ('closed', 'ended') or record.get('process_kept') is False:
-            collected = (lifecycle.get('end_reason') == 'collected'
-                         or lifecycle.get('close_reason') == 'collected'
-                         or record.get('close_reason') == 'collected')
-            return 'sleeping' if collected and record.get('role') == 'Manager' and not record.get('archived') else 'ended'
-        if state == 'starting':
-            return 'pending'
-        return 'live' if cls._capabilities(record)['nativeInput'] else 'pending'
-
-    @classmethod
-    def _record_recency(cls, record):
-        """Best available launch/resume stamp: ordering and successor choice, never authority."""
-        cutoff = cls._host_generation_cutoff(record)
-        if cutoff is not None:
-            return cutoff
-        stamp = record.get('last_activity_at')
-        if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0:
-            return float(stamp)
-        return 0.0
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._row_context,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=The list row's slim lastContext (the /m strip's and the sidebar's Manager gauges): the ONE card/1.context / Room._session_data context payload for both Claude and Neon, measured occupancy over its reported window, or nothing at all when the state is unknown, pruned or unmeasured; never a host call, a learned window, a raw stream or a transcript read.,
-    # ]
-    def _row_context(self, record):
-        """{tokens, window, at} from single-carrier card/1.context / Room._session_data['context'], else None."""
-        ctx = record.get('context') if isinstance(record, dict) else None
-        if not isinstance(ctx, dict) or ctx.get('state') != 'measured':
-            return None
-        used = ctx.get('occupancy_tokens')
-        if type(used) is not int or isinstance(used, bool) or used < 0:
-            return None
-        window = ctx.get('window_tokens')
-        return {'tokens': used,
-                'window': window if type(window) is int and not isinstance(window, bool) and window > 0 else None,
-                'at': timestamp_seconds(ctx.get('measured_at'))}
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._order_records,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Order projected snapshot records lazily: writable Managers then canonical live turns and their launch ancestors before history. Raw native busy fields cannot revive ended or unknown work; no transcript scan or order pass on a delta.,
-    # ]
-    def _order_records(self, records):
-        """Current work and its launch ancestors before history; Managers keep their first-page place.
-
-        Each record gains `createdAt` (epoch seconds, display order only) for the pane."""
-        for record in records:
-            if isinstance(record, dict):
-                record['createdAt'] = next((float(record[k]) for k in (
-                    'first_launched_at', 'context_generation_started_at', 'last_activity_at')
-                    if type(record.get(k)) in (int, float) and math.isfinite(record[k]) and record[k] > 0), 0.0)
-        by_id = {r.get('execution_id'): r for r in records}
-        active, ancestors = set(), set()
-        for r in records:
-            if not self._terminal(r) and r.get('projected') is True and r.get('turn_live') is True:
-                active.add(r.get('execution_id'))
-        for execution in active:
-            seen, current = set(), by_id.get(execution)
-            while current and current.get('execution_id') not in seen:
-                seen.add(current.get('execution_id'))
-                lineage = self._lineage(current) or {}
-                parent = lineage.get('parentSeat') or lineage.get('conductorId')
-                if parent not in by_id:
-                    # Older launches stamp the program/Conductor number but not its id.
-                    parent = next((r.get('execution_id') for r in records
-                        if str(r.get('role')).lower() == 'conductor' and lineage.get('program') and
-                        (self._lineage(r) or {}).get('program') == lineage['program'] and
-                        (self._lineage(r) or {}).get('conductorN') == lineage.get('conductorN')), None)
-                if parent not in by_id or parent in seen:
-                    break
-                ancestors.add(parent)
-                current = by_id[parent]
-        def order(r):
-            execution = r.get('execution_id')
-            priority = 0 if self._capabilities(r)['nativeInput'] else 1 if execution in active else 2 if execution in ancestors else 3
-            recent = r.get('last_activity_at') if priority in (1, 2) else None
-            if type(recent) not in (int, float) or not math.isfinite(recent):
-                recent = r.get('createdAt') or 0.0
-            return priority, -recent
-        return sorted(records, key=order)
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._successors,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Ended Manager -> newest ready Manager in the same cwd as naming metadata for the pane row; it grants that row nothing and is never silently targeted.,
-    # ]
-    def _successors(self, records):
-        """Ended Manager execution_id -> its newest ready same-cwd Manager, as metadata.
-
-        The successor names the replacement row; it grants that row nothing and never
-        silently targets it. A candidate must itself be a ready, writable Manager."""
-        managers = [r for r in records if r.get('role') == 'Manager' and self._capabilities(r)['nativeInput']]
-        found = {}
-        for record in records:
-            if record.get('role') != 'Manager' or not self._terminal(record):
-                continue
-            best = None
-            record_backend = execution_backend(record.get('execution_id'), record)
-            for candidate in managers:
-                if (candidate.get('native_uuid') == record.get('native_uuid')
-                        or execution_backend(candidate.get('execution_id'), candidate) != record_backend):
-                    continue
-                if record_backend != 'antigravity' and candidate.get('cwd') != record.get('cwd'):
-                    continue
-                if best is None or self._record_recency(candidate) > self._record_recency(best):
-                    best = candidate
-            successor = None
-            if best is not None:
-                execution, generation = best.get('execution_id'), best.get('generation')
-                title = self._label(best, execution)
-                successor = {'executionId': execution, 'generation': generation, 'uuid': best.get('native_uuid'),
-                             'title': title, 'name': title, 'cwd': best.get('cwd'),
-                             'sessionRef': self._ref('session', (execution, generation)),
-                             # A usable row link even when that workspace's Manager is
-                             # beyond the currently mounted inventory page. These are
-                             # observation refs; the parent still validates before Send.
-                             'source': 'host', 'role': 'Manager', 'state': 'ready', 'lifecycle': 'live',
-                             'capabilities': self._capabilities(best),
-                             'targetRef': self._ref('target', (execution, generation)),
-                              'scopes': [{'label': 'main',
-                                          'scopeRef': self._ref('scope', (execution, generation, 'main'))}]}
-                if record_backend == 'antigravity':
-                    successor['backend'] = 'antigravity'
-                self.claude_list.pin(successor)
-            found[record.get('execution_id')] = successor
-        return found
-
-    def _successor_for(self, state):
-        """(successor, known) from the filled Manager snapshot, never another host list.
-
-        The last good snapshot remains known through a host gap. Only a Manager view
-        that has never filled cannot say yet (Conductor ruling [ap:XQDG8S]).
-        Conversation authority and the caller's generation checks are unchanged."""
-        if state.get('role') != 'Manager':
-            return None, True
-        snapshot = self.claude_list.snapshot
-        if snapshot is None or 'Manager' not in snapshot.members:
-            return None, False
-        execution = state.get('execution_id')
-        row = snapshot.rows.get(execution) if execution in snapshot.members['Manager'] else None
-        return deepcopy(row.get('successor')) if row is not None else None, True
-
-    def _ended_message(self, state):
-        if self._lifecycle_word(state) not in ('ended', 'sleeping') or state.get('role') != 'Manager':
-            return 'host session exited or ownership is unknown; reselect'
-        successor, known = self._successor_for(state)
-        replacement = ('The live Manager is ' + successor['title'] + '.' if successor else
-                       'No live Manager in this workspace is ready yet; the list refreshes automatically.' if known else
-                        'The App is still reading its Manager list, so the live Manager cannot be named yet; '
-                        'the list refreshes automatically.')
-        if state.get('archived'):
-            return 'This Manager was trimmed into 📦 History; Send cannot reconnect it. ' + replacement
-        if self._lifecycle_word(state) == 'sleeping':
-            return 'This Manager is sleeping (reconnects on Send). ' + replacement
-        return 'This Manager has ended. ' + replacement + ' Send to it reconnects the conversation.'
-
-    def _get_target(self, ref):
-        """Resolve a session-authority ref: a live Send/observation target or an ended
-        session's archived (read-only Refine/revalidation) authority."""
-        with self.maps_lock:
-            value = self.handles.get(ref)
-            if value is None:
-                raise ReaderError(409, 'stale', 'host handle expired; reselect')
-            if value[0] not in ('target', 'archive'):
-                raise ReaderError(400, 'schema', 'wrong host handle kind')
-            self.handles.move_to_end(ref)
-            if ref in self.evictable_handles:
-                self.evictable_handles.move_to_end(ref)
-            return value[0], value[1]
-
-    @staticmethod
-    def _authority(archived):
-        return 'archived' if archived else 'live'
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade._authority_state,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=Splits live target authority (a live owner is required) from an ended session's archived read-only Refine/revalidation authority; both stay bound to exact execution+generation.,
-    # ]
-    def _authority_state(self, execution, generation, archived=False):
-        """State behind a target: live authority needs a live owner; archived authority is
-        the ended session's read-only history, still bound to its exact generation."""
-        state = self._state(execution, generation)
-        if not archived and self._terminal(state):
-            raise ReaderError(409, 'exit', self._ended_message(state))
-        return state
-
-    def _target_state(self, execution, generation):
-        """Stable host target authority: exact execution/generation and a live owner.
-        The selection-time leaf is deliberately not part of it; transcript growth and
-        per-block partial->final swaps keep a target valid, an ended session does not."""
-        return self._authority_state(execution, generation)
-
-
-    @staticmethod
-    def _host_generation_cutoff(state):
-        """The exact start of a host session's current generation.
-
-        The record's own launch stamp when present; otherwise launch.json's mtime, written
-        just before the process starts and never rewritten. Never the run directory's
-        st_ctime (it moves when a new stream file is created) and never a previous
-        generation's transcript call: a resumed generation must not borrow the call it
-        resumed from. An unknown cutoff returns None and the caller refuses to guess.
-        """
-        stamp = state.get("context_generation_started_at") if isinstance(state, dict) else None
-        if type(stamp) in (int, float) and math.isfinite(stamp) and stamp > 0:
-            return float(stamp)
-        run_dir = state.get("run_dir") if isinstance(state, dict) else None
-        if not isinstance(run_dir, str) or not run_dir.startswith("/"):
-            return None
-        try:
-            created = os.stat(Path(run_dir) / "launch.json").st_mtime
-        except OSError:
-            return None
-        return float(created) if created > 0 else None
-
-    # @beacon[
-    #   id=opc-pane@ClaudeFacade.host_context_readout,
-    #   slice_labels=opc-pane,
-    #   kind=ast,
-    #   comment=The pane's contextReadout from the ONE card/1.context / Room._session_data context payload for both Claude and Neon: a measured call for the current generation, or an honest unknown carrying the recorded window, reason and source; never a host call, a learned window, a raw stream or a transcript read; rides the first events page.,
-    # ]
-    def _host_context_readout(self, state, generation):
-        """Single-carrier contextReadout from card/1.context / Room._session_data['context'] (Claude & Neon)."""
-        is_agy = execution_backend(state.get('execution_id'), state) == 'antigravity'
-        default_source = 'neon_host' if is_agy else 'claude_host'
-        ctx = state.get('context') if isinstance(state, dict) and isinstance(state.get('context'), dict) else None
-        raw_win = ctx.get('window_tokens') if ctx else None
-        window_tokens = raw_win if type(raw_win) is int and not isinstance(raw_win, bool) and raw_win > 0 else None
-        if (ctx is not None and ctx.get('state') == 'measured'
-                and type(ctx.get('occupancy_tokens')) is int and not isinstance(ctx.get('occupancy_tokens'), bool)
-                and (ctx.get('generation') is None or generation is None or ctx.get('generation') == generation)):
-            out = {
-                'state': 'measured',
-                'occupancy_tokens': ctx['occupancy_tokens'],
-                'window_tokens': window_tokens,
-                'measured_at': timestamp_seconds(ctx.get('measured_at')),
-                'model': ctx.get('model'),
-                'message_id': ctx.get('message_id'),
-                'source': ctx.get('source') or default_source,
-            }
-            if isinstance(ctx.get('planning_reference'), dict):
-                out['planning_reference'] = deepcopy(ctx['planning_reference'])
-            if isinstance(ctx.get('advisory'), dict):
-                out['advisory'] = deepcopy(ctx['advisory'])
-            return out
-        out = {
-            'state': 'unknown',
-            'occupancy_tokens': None,
-            'window_tokens': window_tokens,
-            'reason': (ctx.get('reason') if ctx and isinstance(ctx.get('reason'), str) and ctx.get('reason')
-                       else 'no measured model call in current generation'),
-            'source': (ctx.get('source') if ctx and isinstance(ctx.get('source'), str) and ctx.get('source')
-                       else default_source),
-        }
-        if ctx and isinstance(ctx.get('planning_reference'), dict):
-            out['planning_reference'] = deepcopy(ctx['planning_reference'])
-        if ctx and isinstance(ctx.get('advisory'), dict):
-            out['advisory'] = deepcopy(ctx['advisory'])
-        return out
+    # ---- native Claude and Neon conversation pages
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.events,
     #   slice_labels=opc-pane,opc-host-callers,
     #   kind=ast,
-    #   comment=Read Claude conversation pages only from native JSONL through ClaudeReader while retaining exact-generation host authority and native frozen cursors; a read addressed by targetRef (Refine's context and frozen pin) settles the native index first, viewer pages take one step; the existing Neon stored-events path is unchanged.,
+    #   comment=Read Claude conversation pages only from native JSONL through ClaudeReader while retaining Room's exact recorded generation as authority and native frozen cursors; a read addressed by targetRef settles the native index first, viewer pages take one step. Neon pages come from agy_records at the recorded transcript path.,
     # ]
     @shared_history_read
     @reader_operation
     def events(self, *, sessionRef=None, scopeRef=None, leafRef=None, fileEpoch=None,
                targetRef=None, cursor=None, fromSeq=None):
-        """Native Claude content and host control authority are independent sources."""
+        """Native Claude content and Room's control authority are independent sources."""
         ref = targetRef or sessionRef
         if not self._has_live(ref):
             return self.reader.events(sessionRef=sessionRef, scopeRef=scopeRef, leafRef=leafRef,
@@ -3846,48 +823,39 @@ class ClaudeFacade:
             ex, gen, scope = self._get_live(scopeRef, 'scope')
             if (ex, gen) != (execution, generation):
                 raise ReaderError(409, 'ambiguous', 'host scope/session mismatch')
-            state = self._state(execution, generation)
-            archived = self._terminal(state)
+            row = self._record(execution)
+            archived = self._terminal(row)
             targetRef = self._ref('archive' if archived else 'target', (execution, generation))
-        if is_agy_execution(execution):
-            return self._agy_events(execution=execution, generation=generation, scope=scope,
-                targetRef=targetRef, archived=archived, leafRef=leafRef, fileEpoch=fileEpoch,
-                cursor=cursor, fromSeq=fromSeq)
         state = self._authority_state(execution, generation, archived)
-        address = self.reader.live_address(execution_uuid(execution),
-                                           scope[6:] if scope.startswith('agent:') else None)
+        if state.get('engine') == 'antigravity':
+            return self._agy_events(execution=execution, generation=generation, scope=scope,
+                state=state, targetRef=targetRef, archived=archived, leafRef=leafRef, fileEpoch=fileEpoch,
+                cursor=cursor, fromSeq=fromSeq)
+        native = self._recorded_native(state)
+        address = self.reader.live_address(native, scope[6:] if scope.startswith('agent:') else None) if native else None
         if address is None:
             return envelope(**{**self._target_fields(targetRef, execution, generation, state, archived),
                 'events': [], 'branches': [], 'traces': [], 'diagnostics': [],
                 'status': 'no-transcript-yet', 'hasMore': False, 'nextCursor': None, 'deltaCursor': None,
                 'leafRef': None, 'fileEpoch': None, 'indexRevision': 0,
-                'contextReadout': self._host_context_readout(state, generation),
                 'rowSource': 'native-transcript', 'sourceComplete': False})
-        # A read addressed to the target (Refine's context, its frozen pin) settles the native
-        # index first; the conversation viewer's session/scope pages keep one step per read.
         page = self.reader.events(sessionRef=address[0], scopeRef=address[1], leafRef=leafRef,
                                   fileEpoch=fileEpoch, cursor=cursor, fromSeq=fromSeq,
                                   settle=addressed_to_target)
         native_target = page.get('targetRef')
-        self.native_contexts[execution] = (page.get('fileEpoch'), page.get('indexRevision', 0))
         fields = self._target_fields(targetRef, execution, generation, state, archived)
         result = {**page, **fields, 'nativeTargetRef': native_target, 'rowSource': 'native-transcript',
                   'sourceComplete': page.get('status') in ('complete', 'incomplete-tail'),
-                  'contextReadout': self._host_context_readout(state, generation),
                   'contextIdentity': native_target}
         result['targetInfo'] = self.target_info(result, state)
         return result
 
-
     ACTIVITY_LIMIT = 400
-
 
     @staticmethod
     def _limit_event(row, size):
         # The one substitution is conversation_rows.limit_row: identity, scope/time/model, star,
-        # receipt, runId and turnEnd all stay; only the bodies go. A row still over the page
-        # reserve without any body (a pathological diagnostic list, say) sheds repeated call and
-        # diagnostic identity here -- the page bound outranks it -- but keeps the row's own facts.
+        # receipt, runId and turnEnd all stay; only the bodies go.
         substituted = conversation_rows.limit_row(row, body_bytes=size, limit_bytes=PAGE_LIMIT)
         if len(json.dumps(substituted, ensure_ascii=False).encode()) > PAGE_LIMIT - 64 * 1024:
             result = {'status': 'response-limit', 'text': None, 'bodyBytes': size, 'limitBytes': PAGE_LIMIT,
@@ -3902,23 +870,46 @@ class ClaudeFacade:
         return substituted
 
     def summary_updates(self, args, result):
-        """Let the existing native handler join later tool results; Neon keeps its stored-page behavior."""
+        """Let the existing native handler join later tool results; native-transcript pages never do."""
         return result.get('source') == 'host' and result.get('rowSource') != 'native-transcript'
+
+    def _agy_transcript(self, state):
+        """One Neon conversation through the one Neon decoder at its recorded transcript path."""
+        from agy_records import AgyReadError, CopyUnavailableError, read_conversation
+        path = state.get('transcript_path')
+        engine_sid = state.get('engine_session_id')
+        host_sid = state.get('id')
+        if not isinstance(path, str) or not path or not isinstance(engine_sid, str) or not isinstance(host_sid, str):
+            raise ReaderError(409, 'copy-unavailable', 'this Neon session has no recorded transcript path')
+        try:
+            # The retained-original bodies Unit 3 writes beside ``run_dir`` are not built yet
+            # (Wave 18 Unit 3: agy_result_codec.retained_body); ``agy_records`` reads the
+            # committed transcript rows meanwhile and reports what it cannot verify.
+            return read_conversation(path, engine_session_id=engine_sid, host_session_id=host_sid,
+                                     retained=None, include_tool_bodies=True)
+        except CopyUnavailableError as error:
+            raise ReaderError(404, 'copy-unavailable', str(error)) from error
+        except AgyReadError as error:
+            raise ReaderError(502, 'read-failed', str(error)) from error
+
+    def _result_frame(self, text, native_session_id):
+        """Unit 3's one retained-result frame codec, or a loud absence by name."""
+        try:
+            from claude_headless.agy_result_codec import result_frame
+        except ImportError:
+            raise ReaderError(503, 'unavailable',
+                              'claude_headless.agy_result_codec is not installed (Wave 18 Unit 3 3l); '
+                              'the retained-result frame cannot be identified') from None
+        return result_frame(text, native_session_id)
 
     # @beacon[
     #   id=opc-manager@ClaudeFacade._agy_event,
     #   slice_labels=opc-manager,opc-pane,opc-conversation,
     #   kind=ast,
-    #   comment=Adapt one shared-adapter native row to the shared grammar: adapter calls become shared calls with agy-call refs and permanent keys through stamp_row; a positively identified injected BEGIN TOOL RESULT DATA frame gets empty text and toolResults=1 so desktop folds it cleanly like Claude tool-result records and phone hides it; thinking and orphanResults stay empty. Never reclassifies native types.,
+    #   comment=Adapt one agy_records row to the shared grammar: adapter calls become shared calls with agy-call refs and permanent keys through stamp_row; a positively identified injected BEGIN TOOL RESULT DATA frame gets empty text and toolResults=1; thinking and orphanResults stay empty. Never reclassifies native types.,
     # ]
     def _agy_event(self, execution, generation, epoch, row):
-        """Adapt adapter calls and exact injected frames, preserving row identity and permanent keys.
-
-        The native row owns kind and status. Only a whole codec frame in a SYSTEM_SDK meta row loses
-        its App text and sets toolResults=1 (folding away silently on desktop because its verified
-        original body rides on its originating tool call); unrelated metadata, thinking and
-        orphan-result shapes retain their existing rules.
-        """
+        """Adapt one agy_records row, preserving row identity and permanent keys."""
         raw_kind = row.get('kind')
         if raw_kind == 'meta':
             kind = 'metadata'
@@ -3932,7 +923,7 @@ class ClaudeFacade:
         origin_kind = row.get('native_type') if isinstance(row.get('native_type'), str) and row.get('native_type') else None
         is_injected_frame = (
             raw_kind == 'meta' and origin_kind == 'USER_INPUT' and row.get('native_source') == 'SYSTEM_SDK'
-            and result_frame(text, row.get('native_session_id')) is not None
+            and self._result_frame(text, row.get('native_session_id')) is not None
         )
         if is_injected_frame:
             text, text_bytes = '', 0
@@ -3982,22 +973,15 @@ class ClaudeFacade:
     #   id=opc-manager@ClaudeFacade._agy_events,
     #   slice_labels=opc-manager,opc-pane,opc-conversation,
     #   kind=ast,
-    #   comment=Page one complete on-disk native prefix projected by the shared adapter with the card map as authority only; one adapter row is one App event, UUIDs and seq are kept, tail-open walks backward from the newest rows, cursors are witness-epoch-bound and continuations byte-limited. eventUpdates stay empty: resident rows are not refreshed and later reads may show changed call enrichment.,
+    #   comment=Page one complete Neon conversation decoded by agy_records at its Room-recorded path; one row is one App event, UUIDs and seq are kept, tail-open walks backward from the newest rows, cursors are bound to the read's own extent witness and continuations byte-limited. eventUpdates stay empty.,
     # ]
-    def _agy_events(self, *, execution, generation, scope, targetRef, archived, leafRef, fileEpoch, cursor, fromSeq):
-        """Page shared-adapter rows one for one; authority comes from the card map, never host events.
-
-        Adapter seq, UUID and epoch-bound continuation rules are preserved. Tail-open walks the
-        newest rows directly; a later snapshot may show different retained-evidence call enrichment,
-        but resident rows receive no updates.
-        """
+    def _agy_events(self, *, execution, generation, scope, state, targetRef, archived, leafRef, fileEpoch, cursor, fromSeq):
+        """Page one Neon conversation from agy_records rows; authority is Room's recorded row."""
         if scope != 'main':
             raise ReaderError(400, 'schema', 'Antigravity conversations expose only the main scope')
-        state = (self._authority_state(execution, generation, archived)
-                 if targetRef else self._state(execution, generation))
-        snapshot = self._agy_session(execution, state)
+        snapshot = self._agy_transcript(state)
         rows = [row for row in snapshot.get('rows') or () if isinstance(row, dict)]
-        total = int(snapshot.get('total') if type(snapshot.get('total')) is int else len(rows))
+        total = int(snapshot.get('total_rows') if type(snapshot.get('total_rows')) is int else len(rows))
         mode, start = 'forward', 0
         cursor_epoch = None
         if cursor:
@@ -4012,7 +996,7 @@ class ClaudeFacade:
             if (ex, sc) != (execution, scope):
                 raise ReaderError(409, 'stale-epoch', 'host leaf identity changed')
             leaf_epoch, leaf_boundary = ep, count
-        epoch = _agy_url_epoch(snapshot.get('epoch'))
+        epoch = _agy_epoch(state, total)
         if fileEpoch is not None and fileEpoch != epoch:
             raise ReaderError(409, 'stale-epoch', 'host epoch changed; reselect')
         if cursor_epoch is not None and cursor_epoch != epoch:
@@ -4098,7 +1082,6 @@ class ClaudeFacade:
         )
         result['subagentActivity'] = []
         result['subagents'] = []
-        result['contextReadout'] = self._host_context_readout(state, generation)
         result['sourceProgress'] = {'indexedBytes': 0, 'indexedRecords': total,
                                     'sourceBytes': None, 'status': 'complete', 'kind': 'host-agy-stored'}
         if target:
@@ -4115,7 +1098,7 @@ class ClaudeFacade:
 
     @reader_operation(lane=None)
     def target_info(self, result, state=None):
-        """Add registry authority to this already-rendered native or Neon history page."""
+        """Add Room's authority to this already-rendered native or Neon history page."""
         ref = result.get('targetRef')
         if not self._has_live(ref):
             return None
@@ -4123,7 +1106,7 @@ class ClaudeFacade:
         archived = kind == 'archive'
         state = state if state is not None else self._authority_state(execution, generation, archived)
         fields = self._target_fields(ref, execution, generation, state, archived)
-        if is_agy_execution(execution):
+        if state.get('engine') == 'antigravity':
             epoch = result.get('fileEpoch')
             total = result.get('indexRevision') if type(result.get('indexRevision')) is int else 0
             return envelope(**{**fields, 'backend': 'antigravity',
@@ -4132,10 +1115,9 @@ class ClaudeFacade:
                 'leafUuid': canonical_leaf(result.get('events') or []), 'status': 'complete',
                 'contextIdentity': self._ref('context', (execution, generation, epoch, total, total))})
         leaf = result.get('leafRef')
-        with self.reader.lock:
-            leaf_uuid = self.reader._get(leaf, 'leaf')[3] if leaf is not None else None
+        leaf_uuid = self.reader._get(leaf, 'leaf')[3] if leaf is not None else None
         return envelope(**{**fields,
-            'backend': execution_backend(execution, state), 'sessionRef': result.get('sessionRef'),
+            'backend': state.get('engine'), 'sessionRef': result.get('sessionRef'),
             'scopeRef': result.get('scopeRef'), 'leafRef': result.get('leafRef'),
             'fileEpoch': result.get('fileEpoch'), 'indexRevision': result.get('indexRevision', 0),
             'leafUuid': leaf_uuid,
@@ -4143,20 +1125,16 @@ class ClaudeFacade:
             'sourceComplete': result.get('sourceComplete', True), 'status': result.get('status')})
 
     def _target_fields(self, ref, execution, generation, state, archived):
-        """A host target's session authority, from its registry state alone (no history field).
-
-        An archived target names its live successor; ``successorUnknown: true`` is added only when the host could not
-        say ([ap:BQKQDF] 116(a), _successor_for), so the browser never reads that as "no live Manager"."""
-        state = normalize_agy_record(state)
+        """A target's session authority, from Room's recorded row alone (no history field)."""
         cwd = state.get('cwd')
         cwd = cwd if isinstance(cwd, str) and len(cwd.encode()) <= 4096 else 'unknown'
         successor, known = self._successor_for(state) if archived else (None, True)
-        uid = execution_uuid(execution) or (execution[3:] if isinstance(execution, str) else None)
-        backend = execution_backend(execution, state)
+        uid = self._recorded_native(state)
+        backend = state.get('engine')
         fields = dict(targetRef=ref, storeRef=self.store_ref,
             sessionRef=self._ref('session', (execution, generation)),
             scopeRef=self._ref('scope', (execution, generation, 'main')), scope='main',
-            uuid=uid, title=self._label(state, execution), cwd=cwd,
+            uuid=uid, title=self._recorded_title(state, execution), cwd=cwd,
             source='host', role=state.get('role', 'unknown'), executionId=execution,
             generation=generation, state=state.get('state', 'unknown'), liveState=self._live_state(state),
             capabilities=self._capabilities(state), bindingRef=None,
@@ -4173,20 +1151,11 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.target_authority,
     #   slice_labels=opc-pane,opc-v2-toggle,
     #   kind=ast,
-    #   comment=Control-lane selection authority from the follower's card map (Claude or Antigravity) with zero host state calls and zero list scan, independent of the history lock; a targetRef keeps its kind, sessionRef+scopeRef or exact executionId mints the freshly proved targetRef/sessionRef/scopeRef kind on demand (used by /m on chip tap, Send readiness, Tune, and Interrupt), and Refine's separate history pin stays untouched.,
+    #   comment=Control-lane selection authority read from Room.session per request (Claude or Neon): a targetRef keeps its kind, while sessionRef+scopeRef or an exact executionId mint the targetRef/sessionRef/scopeRef kind on demand; zero list scan and zero cached card, and Refine's separate history pin stays untouched.,
     # ]
     @control_operation
     def target_authority(self, targetRef=None, sessionRef=None, scopeRef=None, executionId=None):
-        """Control-lane host authority, without taking the history lock or rendering a page.
-
-        The same exact execution, generation, role, capabilities and lifecycle that a history
-        read's targetInfo carries, from the follower's card map with zero host state polls;
-        leafRef, fileEpoch, leafUuid and contextIdentity are null. Send and selection therefore
-        never wait on a page of history, while Refine's frozen pin is still minted and checked
-        by the history reads (context, and events with leafRef+fileEpoch). Exact executionId
-        mints targetRef/sessionRef/scopeRef on demand under control_lock alone without a list
-        scan; a handle the facade does not own is a native history target whose history read
-        validates it, as before."""
+        """Control-lane authority from Room's recorded row, without taking the history lock."""
         has_target = targetRef is not None
         has_session = sessionRef is not None or scopeRef is not None
         has_exec = executionId is not None
@@ -4195,8 +1164,8 @@ class ClaudeFacade:
         if not (has_target or has_exec) and (sessionRef is None or scopeRef is None):
             raise ReaderError(400, 'schema', 'targetRef, executionId, or sessionRef with scopeRef, required')
         if has_exec:
-            if execution_uuid(executionId) is None:
-                raise ReaderError(400, 'schema', 'exact registered host executionId required')
+            if not isinstance(executionId, str) or not executionId:
+                raise ReaderError(400, 'schema', 'exact recorded session id required')
         elif not self._has_live(targetRef if targetRef is not None else sessionRef):
             raise ReaderError(409, 'history-target', 'not a host session handle; its history read validates it')
         with self.control_lock:
@@ -4206,13 +1175,12 @@ class ClaudeFacade:
                 state = self._authority_state(execution, generation, archived)
             elif has_exec:
                 execution = executionId
-                state = self._card_state(execution)
-                if not isinstance(state, dict) or state.get('execution_id') != execution:
-                    raise ReaderError(409, 'stale', 'registered host identity unavailable')
-                generation = state.get('generation')
+                row = self._record(execution)
+                generation = row.get('generation')
                 if type(generation) is not int or generation < 1:
                     raise ReaderError(409, 'stale', 'registered host identity unavailable')
-                archived = self._terminal(state)
+                archived = self._terminal(row)
+                state = row if archived else self._state(execution, generation)
                 targetRef = self._ref('archive' if archived else 'target', (execution, generation))
             else:
                 execution, generation = self._get_live(sessionRef, 'session')
@@ -4221,10 +1189,10 @@ class ClaudeFacade:
                     raise ReaderError(409, 'ambiguous', 'host scope/session mismatch')
                 if scope != 'main':
                     raise ReaderError(400, 'schema', 'only the main conversation can be targeted')
-                state = self._state(execution, generation)
+                state = self._authority_state(execution, generation, False)
                 archived = self._terminal(state)
                 targetRef = self._ref('archive' if archived else 'target', (execution, generation))
-            backend = execution_backend(execution, state)
+            backend = state.get('engine')
             info = envelope(**{**self._target_fields(targetRef, execution, generation, state, archived),
                                'backend': backend,
                                'leafRef': None, 'fileEpoch': None, 'leafUuid': None,
@@ -4233,61 +1201,11 @@ class ClaudeFacade:
                             status='authority', source='host', role=info['role'], executionId=execution,
                             generation=generation, liveState=info['liveState'], targetInfo=info)
 
-    def _manager_identity(self, targetRef, executionId, generation, *, recovery=False, mutation=False, action=None):
-        if (not isinstance(targetRef, str) or not 24 <= len(targetRef) <= 64 or
-                any(not (c.isascii() and (c.isalnum() or c in '_-')) for c in targetRef)):
-            raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
-        if recovery and not self._has_live(targetRef):
-            # A pane restart invalidates opaque view refs, not the independent host's receipts.
-            # Read-only reconciliation may use exact registry identity; it never adopts a writer.
-            if execution_uuid(executionId) is None:
-                raise ReaderError(409, 'target-mismatch', 'exact registered execution required')
-            execution, gen, archived = executionId, generation, False
-        elif self._has_live(targetRef):
-            kind, (execution, gen) = self._get_target(targetRef)
-            archived = kind == 'archive'
-        else:
-            raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
-        if execution != executionId or type(generation) is not int or generation < 1:
-            raise ReaderError(409, 'target-mismatch', 'exact registered execution and generation required')
-        uid = execution_uuid(execution)
-        is_agy = is_agy_execution(execution)
-        if uid is None:
-            raise ReaderError(409, 'view-only', 'only explicitly host-registered Manager sessions permit this operation')
-        state = self._card_state(execution)
-        state_uid = (state.get('host_uuid') or state.get('native_uuid')) if isinstance(state, dict) else None
-        if (not isinstance(state, dict) or state.get('execution_id') != execution
-                or state_uid != uid or state.get('role') != 'Manager'):
-            raise ReaderError(409, 'view-only', 'only explicitly host-registered Manager sessions permit this operation')
-        current = state.get('generation')
-        if (type(current) is not int or (not recovery and (gen != generation or current != generation))
-                or (recovery and not 1 <= generation <= current)):
-            raise ReaderError(409, 'generation', 'generation changed; reselect before mutation')
-        if mutation and archived:
-            # Archived authority is the ended session's read-only history: Refine and
-            # revalidation only, never Send or control.
-            raise ReaderError(409, 'exit', self._ended_message(state))
-        capabilities = self._capabilities(state)
-        if not recovery and not archived:
-            # Live authority, not a captured leaf: the exact session must still be owned
-            # and unexited, and mutations need the matching independent capability.
-            if self._terminal(state):
-                raise ReaderError(409, 'exit', self._ended_message(state))
-            if mutation:
-                if action == 'control':
-                    if not capabilities['controls']:
-                        raise ReaderError(409, 'refused', 'native runtime controls are unavailable for this Manager; Send remains independent')
-                elif not capabilities['nativeInput']:
-                    raise ReaderError(409, 'authority', 'Manager native input authority is unavailable; reselect')
-        backend = 'antigravity' if is_agy else 'claude'
-        return state, envelope(backend=backend, targetRef=targetRef, source='host', role='Manager',
-            executionId=execution, generation=generation, currentGeneration=current,
-            uuid=uid, capabilities=capabilities,
-            authority=self._authority(archived), archived=archived, lifecycle=self._lifecycle_word(state))
+    # ---- control acts
 
     def _command(self, method, **params):
         try:
-            return self._client_call(self.command_client, method, deadline=self._deadline, **params)
+            return self._client_call(self.command_client, method, **params)
         except ReaderError:
             raise
         except HostNotSent as error:
@@ -4297,323 +1215,146 @@ class ClaudeFacade:
         except (OSError, AttributeError) as error:
             raise ReaderError(502, 'uncertain', 'host reply unavailable; query the same receipt, never resend') from error
 
-    INCIDENTS_SHOWN = 20
-
-    def _open_incidents(self, state):
-        """The open escalations of this Manager, summarized for the panel (category, time, what happened)."""
-        shown = []
-        for incident in (state.get('pending_escalations') or [])[-self.INCIDENTS_SHOWN:]:
-            if not isinstance(incident, str):
-                continue
-            key = (state.get('execution_id'), incident)
-            with self.maps_lock:
-                body = self.incident_cache.get(key)
-            if body is None:
-                try:
-                    body = self._call('incident', execution_id=state.get('execution_id'), incident_id=incident)
-                except ReaderError:
-                    body = None  # a host that cannot answer still lists the id
-                if isinstance(body, dict):
-                    with self.maps_lock:
-                        self.incident_cache[key] = body
-                        while len(self.incident_cache) > 256:
-                            self.incident_cache.popitem(last=False)
-            body = body if isinstance(body, dict) else {}
-            detail = body.get('detail') if isinstance(body.get('detail'), dict) else {}
-            if body.get('category') == 'execution_model_mismatch' and detail.get('execution_model') == '<synthetic>':
-                continue  # A local diagnostic was never a positive execution-model witness.
-            what = next((detail[k] for k in ('disclosure', 'terminal_error', 'message', 'reason', 'error')
-                         if isinstance(detail.get(k), str) and detail[k].strip()), None)
-            if what is None and detail:
-                what = json.dumps(detail, ensure_ascii=False)
-            shown.append({'incidentId': incident, 'category': body.get('category') or 'unknown',
-                          'time': body.get('time') if type(body.get('time')) in (int, float) else None,
-                          'summary': what[:300] if isinstance(what, str) else None})
-        return shown
+    def _manager_identity(self, targetRef, executionId, generation, *, mutation=False, action=None):
+        """Room's exact Manager identity for one control act, with no cached record."""
+        if (not isinstance(targetRef, str) or not 24 <= len(targetRef) <= 64 or
+                any(not (c.isascii() and (c.isalnum() or c in '_-')) for c in targetRef)):
+            raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
+        if not self._has_live(targetRef):
+            raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
+        kind, (execution, gen) = self._get_target(targetRef)
+        archived = kind == 'archive'
+        if execution != executionId or type(generation) is not int or generation < 1:
+            raise ReaderError(409, 'target-mismatch', 'exact registered execution and generation required')
+        row = self._record(execution)
+        uid = self._recorded_native(row)
+        if uid is None:
+            raise ReaderError(409, 'view-only', 'only explicitly host-registered Manager sessions permit this operation')
+        current = row.get('generation')
+        if type(current) is not int or gen != generation or current != generation:
+            raise ReaderError(409, 'generation', 'generation changed; reselect before mutation')
+        if row.get('role') != 'Manager':
+            raise ReaderError(409, 'view-only', 'only explicitly host-registered Manager sessions permit this operation')
+        if mutation and archived:
+            raise ReaderError(409, 'exit', self._ended_message(row))
+        if mutation and (self._terminal(row) or row.get('process') != 'alive'):
+            raise ReaderError(409, 'exit', 'the recorded process is not alive; controls need a live Manager')
+        capabilities = self._capabilities(row)
+        if mutation and action == 'control' and not capabilities['controls']:
+            raise ReaderError(409, 'refused', 'native runtime controls are unavailable for this Manager; Send remains independent')
+        backend = row.get('engine')
+        return row, envelope(backend=backend, targetRef=targetRef, source='host', role='Manager',
+            executionId=execution, generation=generation, currentGeneration=current,
+            uuid=uid, capabilities=capabilities,
+            authority=self._authority(archived), archived=archived, lifecycle=self._lifecycle_word(row))
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.manager_operation,
     #   slice_labels=opc-pane,opc-manager,opc-host-callers,
     #   kind=ast,
-    #   comment=Own Manager state, Send, controls, reconnect and resolve-incident on the control lane without waiting for history; identity and state answers come from ClaudeHostObserver's (claude_list) card map with zero host state polls, while unresolved receipt/control-receipt queries remain exact Reader reads. Exact execution, generation and UUID/text bind one intent; required commands wait out a host gap outside lane and budget while final refusal codes (account_mismatch, account_unknown, neon_gate_closed) never retry.,
+    #   comment=One live Manager control act on the control lane: interrupt and effort go through the Claude host's begin_control for the press's exact recorded generation (a stale one refuses), and a model change is the one admitted U2-P5 resume with --model, never an in-place set. Room.session supplies identity on every request; nothing is cached and nothing is retried.,
     # ]
-    def manager_operation(self, action, targetRef, executionId, generation, **fields):
-        """One Manager operation; a required one waits out a host gap with its same IDs."""
-        def operation():
-            return self._manager_operation(action, targetRef, executionId, generation, **fields)
-        return self._through_gap(operation) if action in self.REQUIRED_ACTIONS else operation()
-
-    REQUIRED_ACTIONS = frozenset(('send', 'control', 'resolve-incident'))
+    def manager_operation(self, action, targetRef, executionId, generation, *, door=None, **fields):
+        """One Manager control act; the host itself is the only transport for it."""
+        return self._manager_operation(action, targetRef, executionId, generation, door=door, **fields)
 
     @control_operation
-    def _manager_operation(self, action, targetRef, executionId, generation, **fields):
-        """Keep identity, receipt reconciliation and one intent together on the control lane.
-
-        A Send's receipt carries the host's answer as distinct facts: ``accepted``, ``withheld``,
-        and ``uncertain`` (and for Antigravity, ``consumed``, ``responded``, ``completed``,
-        with ``acknowledged`` proved only by exact native user-input consumption, never an
-        assistant row). The browsers show each as it is; none is ever resent."""
-        recovery = action in ('receipt', 'control-receipt')
-        state, result = self._manager_identity(targetRef, executionId, generation, recovery=recovery,
-                                               mutation=action in ('send', 'control'), action=action)
-        is_agy = is_agy_execution(executionId)
-        if action == 'state':
-            return {**result, 'liveState': self._live_state(state),
-                    'openIncidents': [] if is_agy else self._open_incidents(state)}
-        if action == 'resolve-incident':
-            if is_agy:
-                raise ReaderError(409, 'refused', 'incident disposition is not supported for Neon Managers')
-            # Dan's disposition of one open incident (an escalation addressed to him) through the
-            # host's own resolve verb: recorded on the incident, never a Send or a native control.
-            incident, disposition = fields['incidentId'], fields['disposition']
-            if incident not in (state.get('pending_escalations') or []):
-                raise ReaderError(409, 'refused', 'that incident is no longer open for this Manager')
-            if not disposition.strip() or len(disposition) > 2000:
-                raise ReaderError(400, 'schema', 'a nonempty disposition of at most 2000 characters is required')
-            body = self._command('resolve_incident', execution_id=executionId, incident_id=incident,
-                                 disposition=disposition.strip())
-            with self.maps_lock:
-                self.incident_cache.pop((executionId, incident), None)
-            return {**result, 'status': 'resolved', 'incidentId': incident,
-                    'disposition': body.get('disposition') if isinstance(body, dict) else None}
-        if action == 'send':
-            mid = fields['messageUuid']
-            if not canonical_uuid(mid) or not isinstance(fields['original'], str) or not isinstance(fields['submitted'], str) or not fields['submitted']:
-                raise ReaderError(400, 'schema', 'canonical message UUID and exact original/nonempty submitted text required')
-            if is_agy:
-                if fields.get('steer') is True:
-                    raise ReaderError(409, 'refused', 'Neon Managers accept idle Send only; mid-turn steering is not supported, so your words stay in the draft')
-                value = self._call('antigravity', operation='receipt', execution_id=executionId, message_uuid=mid)
-                if value is not None:
-                    if value.get('original') != fields['original'] or value.get('submitted') != fields['submitted']:
-                        raise ReaderError(409, 'refused', 'message UUID already bound to different original/submission')
-                else:
-                    self.validate_target(targetRef)
-                    value = self._command('antigravity', operation='send', execution_id=executionId,
-                                          generation=generation, message_uuid=mid,
-                                          original=fields['original'], submitted=fields['submitted'],
-                                          only_if_idle=True)
-            else:
-                value = self._call('receipt', execution_id=executionId, message_uuid=mid)
-                if value is not None:
-                    if value.get('original') != fields['original'] or value.get('submitted') != fields['submitted']:
-                        raise ReaderError(409, 'refused', 'message UUID already bound to different original/submission')
-                else:
-                    self.validate_target(targetRef)
-                    # A steer goes to the busy Manager now: Claude Code queues it and hands it to the
-                    # model at its next tool step. Same receipt journal, never a resend.
-                    method = 'steer' if fields.get('steer') is True else 'send'
-                    try:
-                        value = self._command(method, execution_id=executionId, generation=generation,
-                            mid=mid, original=fields['original'], submitted=fields['submitted'])
-                    except ReaderError as error:
-                        if method == 'steer' and error_code(error) == UNKNOWN_METHOD:
-                            raise ReaderError(409, 'refused', 'this Claude host predates Send while the Manager '
-                                'is busy (its guarded restart enables it); nothing was sent') from error
-                        raise
-        elif action == 'receipt':
-            mid = fields['messageUuid']
-            if not canonical_uuid(mid):
-                raise ReaderError(400, 'schema', 'canonical message UUID required')
-            value = (self._call('antigravity', operation='receipt', execution_id=executionId, message_uuid=mid)
-                     if is_agy else self._call('receipt', execution_id=executionId, message_uuid=mid))
-        elif action == 'control':
-            if is_agy:
-                raise ReaderError(409, 'refused', 'native runtime controls are not supported for Neon Managers; idle Send remains available')
-            rid = fields['requestId']
-            if not canonical_uuid(rid):
-                raise ReaderError(400, 'schema', 'canonical request UUID required')
-            self.validate_target(targetRef)
-            operation = fields['operation']
-            if operation == 'get_settings':
-                # Read-only native readback (allowed busy): a matching applied model/effort clears
-                # a stale settings gate; nothing is set, sent or repeated.
-                value = self._command('get_settings', execution_id=executionId, generation=generation)
-                return {**result, 'settingsReadback': {k: value.get(k) for k in (
-                    'state', 'applied', 'model', 'effort', 'blocks_send', 'disclosure', 'gate', 'effective')
-                    if isinstance(value, dict) and k in value}}
-            params = ({'model': fields['model']} if operation == 'set_model' else
-                      {'effort': fields['effort']} if operation == 'apply_effort' else
-                      {'reason': fields.get('reason'), 'cancel_queued': True})
+    def _manager_operation(self, action, targetRef, executionId, generation, *, door=None, **fields):
+        """Keep identity and one intent together on the control lane."""
+        if action not in ('interrupt', 'apply_effort', 'resume_model'):
+            raise ReaderError(400, 'schema', 'Manager control is interrupt, apply_effort or resume_model')
+        state, result = self._manager_identity(targetRef, executionId, generation,
+                                               mutation=action in ('interrupt', 'apply_effort'),
+                                               action='control')
+        is_agy = state.get('engine') == 'antigravity'
+        if action == 'resume_model':
+            # A model change is a new generation through U2-P5's one admitted resume, never an
+            # in-place mutation of the running conversation.
+            self.resume(executionId, model=fields['model'], expect_generation=generation,
+                   live_replacement=False, attested_actor=True, door=door)
+            row = self._record(executionId)
+            return {**result, 'status': 'resumed', 'generation': row.get('generation'),
+                    'liveState': self._live_state(dict(row, execution_id=executionId,
+                                                       generation=row.get('generation'),
+                                                       engine=row.get('engine'), role=row.get('role'),
+                                                       process=row.get('process')))}
+        if is_agy:
+            raise ReaderError(409, 'refused',
+                              'native runtime controls are not supported for Neon Managers; idle Send remains available')
+        rid = fields['requestId']
+        if not _uuid_text(rid):
+            raise ReaderError(400, 'schema', 'canonical request UUID required')
+        if action == 'interrupt':
             value = self._command('begin_control', execution_id=executionId, generation=generation,
-                request_id=rid, operation=operation, authority='explicit pane Manager control', **params)
-        elif action == 'control-receipt':
-            if is_agy:
-                raise ReaderError(409, 'refused', 'native runtime controls are not supported for Neon Managers')
-            rid = fields['requestId']
-            if not canonical_uuid(rid):
-                raise ReaderError(400, 'schema', 'canonical request UUID required')
-            value = self._call('control_receipt', execution_id=executionId, request_id=rid)
+                request_id=rid, operation='interrupt',
+                authority='explicit pane Manager control', reason=fields.get('reason'), cancel_queued=True)
         else:
-            raise ReaderError(400, 'schema', 'unknown Manager operation')
-        if value is not None and (value.get('generation') != generation or
-                (action in ('send', 'receipt') and value.get('execution_id') != executionId)):
-            raise ReaderError(502 if action in ('send', 'control') else 409, 'receipt-mismatch',
-                'receipt does not match exact execution/generation; query only, never resend')
-        if action in ('send', 'receipt'):
-            if value is not None:
-                if is_agy:
-                    withheld = value.get('status') == 'not admitted' or value.get('withheld') is True
-                    consumed = value.get('consumed') is True
-                    completed = value.get('completed') is True
-                    consumption_unknown = (bool(value.get('consumption_unknown'))
-                                           or value.get('status') == 'consumption_unknown')
-                    # Distinct facts: durable admission is accepted, never consumption;
-                    # only exact native USER_INPUT consumption acknowledges input (never an assistant row).
-                    uncertain = not withheld and (
-                        consumption_unknown or value.get('status') == 'uncertain'
-                        or (not consumed and not completed and (
-                            state.get('owner') != 'owned' or value.get('responded') is True))
-                    )
-                    value = {
-                        **value,
-                        'accepted': value.get('durable') is True and value.get('accepted') is True and not withheld,
-                        'withheld': withheld,
-                        'uncertain': uncertain,
-                        'acknowledged': bool(consumed and not uncertain and not withheld),
-                    }
-                else:
-                    # Item 108: a withheld input never reached the agent (the host wrote nothing to it and never sends
-                    # it later), so it is neither accepted nor uncertain; an uncertain one may have reached it.
-                    withheld = value.get('status') == 'withheld' or value.get('withheld') is True
-                    value = {**value, 'accepted': value.get('durable') is True and not withheld, 'withheld': withheld,
-                             'uncertain': not withheld and (value.get('status') == 'uncertain' or
-                             (not value.get('completed') and bool(state.get('infrastructure_error') or
-                              state.get('state') == 'ownership_unknown')))}
-            return {**result, 'status': 'accepted' if action == 'send' else 'receipt', 'receipt': value}
+            value = self._command('begin_control', execution_id=executionId, generation=generation,
+                request_id=rid, operation='apply_effort', authority='explicit pane Manager control',
+                effort=fields['effort'])
         return {**result, 'controlReceipt': value}
 
     # @beacon[
     #   id=opc-pane@ClaudeFacade.reconnect,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=One control intent reconnects an ended registered Manager (Claude reconnect or Antigravity resume) by exact execution and expected old generation; a host gap is waited out first, outside lane and budget; only its own per-call observer budget is extended, ownership stays proved settled and at most one replacement precedes the pane's new Send.,
+    #   comment=One control intent reconnects a gone Manager through U2-P5's one admitted resume (oc_seat.resume_session with the press's expected generation, live_replacement=False, attested_actor and the verified door) only when Room records a Manager, engine claude or antigravity, no close request and process gone; zero cwd, effort, system prompt, wait, retry or substitute transport.,
     # ]
-    def reconnect(self, targetRef, executionId, generation):
-        """Reconnect with only this operation's extended observer budget, after any host gap.
-
-        The pane's Send path calls this first, then rebinds to the returned generation
-        and delivers one new journaled Send. Identity is exact (execution + expected old
-        generation, passed through to the host unchanged); the host reuses a live
-        generation for that expectation and launches at most one replacement, only when
-        the old owner is proved gone and its lock is free — a stale expectation whose
-        transport is already ended refuses instead of resuming behind the pane's back.
-        Ownership uncertainty, other roles and unregistered history all refuse;
-        reconnect is never a Send and never repeats an uncertain one."""
-        return self._through_gap(lambda: self._reconnect(targetRef, executionId, generation))
+    def reconnect(self, targetRef, executionId, generation, *, door):
+        """Reconnect a gone registered Manager through U2-P5's admitted resume act."""
+        return self._reconnect(targetRef, executionId, generation, door=door)
 
     @control_operation
-    def _reconnect(self, targetRef, executionId, generation):
-        """One reconnect attempt on the control lane."""
+    def _reconnect(self, targetRef, executionId, generation, *, door):
         if (not isinstance(targetRef, str) or not 24 <= len(targetRef) <= 64 or
                 any(not (c.isascii() and (c.isalnum() or c in '_-')) for c in targetRef)):
             raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
         if not self._has_live(targetRef):
             raise ReaderError(409, 'stale', 'host handle expired; reselect before reconnect')
         kind, (execution, expected) = self._get_target(targetRef)
-        if execution != executionId or type(generation) is not int or generation < 1 or expected != generation:
+        if execution != executionId or type(generation) is not int or generation < 1:
             raise ReaderError(409, 'target-mismatch', 'exact registered execution and expected generation required')
-        uid = execution_uuid(execution)
-        is_agy = is_agy_execution(execution)
-        if uid is None:
-            raise ReaderError(409, 'view-only', 'only explicitly host-registered Manager sessions reconnect')
-        # One reconnect may run the host's launch preflight before it answers: lengthen
-        # only this reader's observation window, never a host deadline.
-        deadline = getattr(self, '_deadline', None)
-        if deadline is not None:
-            self._deadline = deadline = max(deadline, time.monotonic() + RECONNECT_OBSERVER_BUDGET)
-        state = self._card_state(execution)
-        state_uid = (state.get('host_uuid') or state.get('native_uuid')) if isinstance(state, dict) else None
-        if (not isinstance(state, dict) or state.get('execution_id') != execution
-                or state_uid != uid or state.get('role') != 'Manager'):
-            raise ReaderError(409, 'view-only', 'only explicitly host-registered Manager sessions reconnect')
-        current = state.get('generation')
+        if expected != generation:
+            raise ReaderError(409, 'stale-generation', 'generation changed; reselect before reconnect')
+        row = self._record(execution)
+        current = row.get('generation')
+        if type(current) is not int or current != generation:
+            raise ReaderError(409, 'stale-generation', 'generation changed; reselect before reconnect')
+        blocked = self._reconnect_blockers(row)
+        if blocked:
+            raise ReaderError(409, 'refused', blocked[0])
+        self.resume(execution, expect_generation=generation, live_replacement=False,
+               attested_actor=True, door=door)
+        # A lost reply is not an uncertain Send: re-reading Room proves the commit (g + 1).
+        row = self._record(execution)
+        current = row.get('generation')
         if type(current) is not int or current < generation:
-            raise ReaderError(409, 'generation', 'generation changed; reselect before reconnect')
-        if self._terminal(state):
-            if is_agy and current != generation:
-                raise ReaderError(409, 'generation', 'generation changed; reselect before reconnect')
-            blocked = self._reconnect_blockers(state)
-            if blocked:
-                unproved = (state.get('state') == 'ownership_unknown'
-                            or state.get('owner') in ('unknown', 'draining')
-                            or (is_agy and state.get('owner') != 'gone'))
-                raise ReaderError(409, 'ownership' if unproved else 'refused', blocked[0])
-        elif not self._ownership_settled(state):
-            raise ReaderError(409, 'ownership', 'ownership is not proved settled; reconnect withheld')
-        try:
-            if is_agy:
-                # Reuse an already-live generation idempotently; resume only when ended and proved gone.
-                if not self._terminal(state):
-                    record = state
-                else:
-                    record = normalize_agy_record(
-                        self._client_call(self.command_client, 'antigravity', deadline=deadline,
-                                          operation='resume', execution_id=execution)
-                    )
-            else:
-                # The pane's ORIGINAL expected generation is what the host decides on: a live
-                # newer owner may be reused for it, while a stale generation whose transport is
-                # ended refuses rather than resuming a conversation the pane no longer knows.
-                record = self._client_call(self.command_client, 'reconnect', deadline=deadline,
-                                           execution_id=execution, generation=generation)
-        except ReaderError:
-            raise
-        except HostNotSent as error:
-            raise HostGap(409, 'not-sent', 'the Claude host cannot be reached; nothing was sent') from error
-        except (RuntimeError, ValueError) as error:
-            raise ReaderError(409, 'refused', str(error), error=error_dict(error)) from error
-        except (OSError, AttributeError) as error:
-            # A lost reconnect reply is not an uncertain Send: reconnect is idempotent.
-            raise ReaderError(502, 'reply-lost',
-                'host reconnect reply unavailable; reconnect is idempotent — re-read state or Send again') from error
-        record_uid = (record.get('host_uuid') or record.get('native_uuid')) if isinstance(record, dict) else None
-        if (not isinstance(record, dict) or record.get('execution_id') != execution
-                or record_uid != uid or record.get('role') != 'Manager'):
-            raise ReaderError(502, 'reply-mismatch', 'host reconnect answered a different session; re-read state')
-        current = record.get('generation')
-        if type(current) is not int or current < generation:
-            raise ReaderError(502, 'reply-mismatch', 'host reconnect answered an impossible generation; re-read state')
-        backend = 'antigravity' if is_agy else 'claude'
-        extra = ({'sessionRef': self._ref('session', (execution, current)),
-                  'scopeRef': self._ref('scope', (execution, current, 'main'))} if is_agy else {})
-        return envelope(backend=backend,
-            targetRef=self._ref('archive' if self._terminal(record) else 'target', (execution, current)),
+            raise ReaderError(502, 'reply-mismatch', 'the resume act answered no generation; re-read Room state')
+        return envelope(backend=row.get('engine'),
+            targetRef=self._ref('archive' if self._terminal(row) else 'target', (execution, current)),
             executionId=execution, previousGeneration=generation, generation=current,
-            uuid=uid, role='Manager', state=record.get('state', 'unknown'),
-            liveState=self._live_state(record), lifecycle=self._lifecycle_word(record),
-            capabilities=self._capabilities(record), **extra)
-
-    @classmethod
-    def _ownership_settled(cls, record):
-        """The old owner question is answered and no storage/protocol incident withholds it."""
-        return (record.get('state') != 'ownership_unknown' and record.get('owner') not in ('unknown', 'draining')
-                and not record.get('infrastructure_error') and not record.get('incident_unpersisted'))
+            uuid=self._recorded_native(row), role='Manager', state=row.get('state', 'unknown'),
+            liveState=self._live_state(row), lifecycle=self._lifecycle_word(row),
+            capabilities=self._capabilities(row))
 
     @control_operation
     def validate_target(self, targetRef):
         if not self._has_live(targetRef):
             return self.history.validate_target(targetRef)
         with self.control_lock:
-            # Authority only: exact execution/generation, live owner (or the ended session's
-            # archived read-only authority), no leaf/path freeze. Refine's frozen history is
-            # validated by its own context read and pinned path.
             kind, (execution, generation) = self._get_target(targetRef)
             archived = kind == 'archive'
             state = self._authority_state(execution, generation, archived)
-            if is_agy_execution(execution):
-                snapshot = self._agy_session(execution, state)
-                epoch = _agy_url_epoch(snapshot.get('epoch'))
-                total = int(snapshot.get('total') or len(snapshot.get('rows') or ()))
+            if state.get('engine') == 'antigravity':
+                snapshot = self._agy_transcript(state)
+                total = int(snapshot.get('total_rows') or len(snapshot.get('rows') or ()))
+                epoch = _agy_epoch(state, total)
                 return envelope(backend='antigravity', targetRef=targetRef, fileEpoch=epoch, indexRevision=total,
                                 executionId=execution, generation=generation, status='valid',
                                 authority=self._authority(archived), archived=archived,
                                 lifecycle=self._lifecycle_word(state),
                                 capabilities=self._capabilities(state))
-            # This is session authority, not a path read: use the observed epoch without
-            # probing rows (or draining history) on a Send/control validation path.
-            epoch, revision = self.native_contexts.get(execution, (None, 0))
-            return envelope(targetRef=targetRef, fileEpoch=epoch, indexRevision=revision,
+            return envelope(targetRef=targetRef, fileEpoch=None, indexRevision=0,
                             executionId=execution, generation=generation, status='valid',
                             authority=self._authority(archived), archived=archived,
                             lifecycle=self._lifecycle_word(state),
@@ -4623,14 +1364,14 @@ class ClaudeFacade:
     #   id=opc-host-callers@ClaudeFacade._agy_context,
     #   slice_labels=opc-host-callers,
     #   kind=ast,
-    #   comment=Acquire one complete on-disk native prefix through the shared adapter between two exact-generation checks against ClaudeList's card map (zero antigravity state or events calls) before selecting whole or budgeted Refine prose; no native wake and no conversation-length page cap.,
+    #   comment=Acquire one complete Neon conversation from agy_records between two exact-generation Room checks before selecting whole or budgeted Refine prose; no native wake and no conversation-length page cap.,
     # ]
-    def _agy_context(self, targetRef, targetRevision, execution, generation, archived, mode, budgetBytes, before):
-        """Exact-generation Antigravity Refine context from the shared adapter; admits only genuine prose."""
-        state = self._authority_state(execution, generation, archived)
-        snapshot = self._agy_session(execution, state)
+    def _agy_context(self, targetRef, targetRevision, execution, generation, state, archived, mode, budgetBytes, before):
+        """Exact-generation Neon Refine context from agy_records; admits only genuine prose."""
+        snapshot = self._agy_transcript(state)
         raw_rows = [row for row in snapshot.get('rows') or () if isinstance(row, dict)]
-        epoch, total = _agy_url_epoch(snapshot.get('epoch')), int(snapshot.get('total') or len(raw_rows))
+        total = int(snapshot.get('total_rows') or len(raw_rows))
+        epoch = _agy_epoch(state, total)
         self._authority_state(execution, generation, archived)
         boundary = len(raw_rows)
         history, exclusions = HistoryBlocks(mode, budgetBytes), []
@@ -4680,24 +1421,20 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Build Claude Refine context strictly through native JSONL with its frozen main path and exclusions; its target read and the native context read each settle the native index in-request (ClaudeReader._settle), so no timer or retry; preserve the existing exact-generation authority check before and after prose reading and the independent Neon stored-context branch.,
+    #   comment=Build Claude Refine context strictly through native JSONL with its frozen main path and exclusions; its target read and the native context read each settle the native index in-request, so no timer or retry; the exact recorded generation is checked before and after prose reading, and Neon prose comes from agy_records.,
     # ]
     @reader_operation
     def context(self, targetRef, targetRevision, budgetBytes=50 * 1024, historyMode='budgeted', before=None):
-        """Read native Refine prose and recheck its existing generation authority before publishing.
-
-        Both native reads here settle the index first (ClaudeReader._settle): a busy transcript's
-        prefix round finishes in bounded steps that its growth cannot restart.
-        """
+        """Read native Refine prose and recheck its exact recorded generation before publishing."""
         mode = check_history_mode(historyMode)
         if not self._has_live(targetRef):
             return self.reader.context(targetRef, targetRevision, budgetBytes, mode, before=before)
         kind, (execution, generation) = self._get_target(targetRef)
         archived = kind == 'archive'
-        if is_agy_execution(execution):
-            return self._agy_context(targetRef, targetRevision, execution, generation, archived,
-                                     mode, budgetBytes, before)
         state = self._authority_state(execution, generation, archived)
+        if state.get('engine') == 'antigravity':
+            return self._agy_context(targetRef, targetRevision, execution, generation, state, archived,
+                                     mode, budgetBytes, before)
         page = self.events(targetRef=targetRef)
         native_target = page.get('nativeTargetRef')
         if native_target is None:
@@ -4707,16 +1444,17 @@ class ClaudeFacade:
         return envelope(**{**result, **self._target_fields(targetRef, execution, generation, state, archived),
                            'rowSource': 'native-transcript', 'contextIdentity': native_target})
 
+    # ---- tool witnesses and snapshots
 
     def _agy_call(self, callRef, fileEpoch):
-        """Resolve one native call's fixed handle identity through the shared adapter snapshot."""
+        """Resolve one native call's fixed handle identity through the agy_records snapshot."""
         identity = self._get_live(callRef, 'agy-call')
         execution, generation, epoch, native, step, uid, block, callid = identity
         if fileEpoch != epoch:
             raise ReaderError(409, 'stale-epoch', 'host call epoch mismatch')
-        snapshot = self._agy_session(execution, self._state(execution, generation),
-                                     include_tool_bodies=True)
-        if _agy_url_epoch(snapshot.get('epoch')) != epoch:
+        state = self._state(execution, generation)
+        snapshot = self._agy_transcript(state)
+        if _agy_epoch(state, int(snapshot.get('total_rows') or 0)) != epoch:
             raise ReaderError(409, 'stale-epoch', 'host call epoch changed; reselect')
         row = next((row for row in snapshot.get('rows') or ()
                     if (row.get('native_session_id'), row.get('step_index')) == (native, step)), None)
@@ -4724,8 +1462,8 @@ class ClaudeFacade:
             raise ReaderError(404, 'missing', 'registered Antigravity tool step unavailable')
         if row.get('uuid') != uid or row['_tool_bodies'][block]['call']['id'] != callid:
             raise ReaderError(409, 'ambiguous', 'host call witness unavailable')
-        response = {**row['_tool_bodies'][block], 'uuid': row['uuid'], 'epoch': snapshot.get('epoch'),
-                    'recordSha256': row.get('recordSha256'), 'generation': row.get('generation'),
+        response = {**row['_tool_bodies'][block], 'uuid': row['uuid'], 'epoch': epoch,
+                    'generation': row.get('generation'),
                     'native_session_id': native, 'step_index': step, 'time': row.get('time')}
         return identity, response
 
@@ -4734,10 +1472,10 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.witness,
     #   slice_labels=opc-pane,opc-manager,
     #   kind=ast,
-    #   comment=Build Neon call witness identity from the shared adapter's tool-body snapshot and committed line digest; native Claude items already carry their JSONL identity, without host replay or row reads.,
+    #   comment=Build Neon call witness identity from agy_records' tool-body snapshot and committed line digest; native Claude items already carry their JSONL identity, without host replay or row reads.,
     # ]
     def witness(self, callRef, fileEpoch):
-        """Native Claude items carry JSONL identity; Neon witnesses use the shared adapter snapshot."""
+        """Native Claude items carry JSONL identity; Neon witnesses use agy_records' snapshot."""
         if not self._has_live(callRef):
             return None
         with self.maps_lock:
@@ -4752,7 +1490,7 @@ class ClaudeFacade:
                 'leafRef': self._ref('call-leaf', (execution, epoch, uid)),
                 'leafUuid': uid, 'recordUuid': uid,
                 'recordRef': self._ref('record', (execution, epoch, uid)),
-                'sessionUuid': execution[4:], 'scope': 'main', 'recordHash': response['recordSha256'],
+                'sessionUuid': execution[4:], 'scope': 'main', 'recordHash': response.get('recordSha256'),
                 'blockIndex': block, 'callId': callid, 'callRef': callRef, 'fileEpoch': epoch,
             }
             return envelope(identity=identity, callRef=callRef, fileEpoch=epoch, rowSource='host',
@@ -4765,11 +1503,11 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.snapshot,
     #   slice_labels=opc-pane,opc-manager,
     #   kind=ast,
-    #   comment=Read selected tool snapshots for Inspect, phone tool bars, stars and notes: Claude through the native JSONL reader, Neon through the shared adapter with canonical original input, committed or SHA-256-verified retained output and stored liveState. No Claude replay, raw-event or host row read remains.,
+    #   comment=Read selected tool snapshots for Inspect, phone tool bars, stars and notes: Claude through the native JSONL reader, Neon through agy_records with canonical original input, committed or SHA-256-verified retained output and stored liveState. No Claude replay, raw-event or host row read remains.,
     # ]
     @reader_operation
     def snapshot(self, callRef, fileEpoch):
-        """Use the native Claude reader or shared Neon adapter, preserving the selected call identity."""
+        """Use the native Claude reader or agy_records, preserving the selected call identity."""
         if not self._has_live(callRef):
             return self.reader.snapshot(callRef, fileEpoch)
         with self.maps_lock:
@@ -4792,7 +1530,6 @@ class ClaudeFacade:
 
         return self.reader.snapshot(callRef, fileEpoch)
 
-
     @reader_operation
     def artifact(self, artifactRef, callRef, fileEpoch):
         if self._has_live(callRef):
@@ -4801,6 +1538,5 @@ class ClaudeFacade:
 
 
 def canonical_leaf(rows):
-    from claude_reader import UUID
     uid = rows[-1]['uuid'] if rows else None
     return uid if isinstance(uid, str) and UUID.fullmatch(uid) else None
