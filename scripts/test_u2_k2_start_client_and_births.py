@@ -257,6 +257,10 @@ class _RealStartHost:
                 state_sessions.start(
                     tx,
                     core_row=core_row,
+                    caller_check=params.get("caller_check"),
+                    require_seat=params.get("require_seat"),
+                    attested_job_start=params.get("attested_job_start", False),
+                    env={} if params.get("attested_job_start") else None,
                     preflight=pre,
                     start_args=params.get("start_args"),
                     native_source=params.get("source_execution_id"),
@@ -273,6 +277,39 @@ class _RealStartHost:
 
 
 # ------------------------------------------------------------------ 1. Pooled DeepSeek walk, passed_over & notices
+
+
+def test_sessionless_meter_failure_writes_no_message(capsys):
+    store, _room = _make_full_store()
+    try:
+        emitted = oc_seat._send_pool_meter_notices(
+            store,
+            pool_read={"pools": {"go": {"standing": "not known", "reason": "meter unavailable"}}},
+            env={},
+        )
+        assert emitted == []
+        assert store.read("SELECT sender FROM messages") == []
+        assert "Pool meter read failed for go: meter unavailable" in capsys.readouterr().err
+    finally:
+        store.close()
+
+
+def test_attested_job_meter_failure_records_real_sender(tmp_path, monkeypatch):
+    from test_oc_standing_seat import _attest_unit
+
+    _attest_unit(monkeypatch, tmp_path, "oc-engine-daily.service")
+    store, _room = _make_full_store()
+    try:
+        emitted = oc_seat._send_pool_meter_notices(
+            store,
+            pool_read={"pools": {"go": {"standing": "not known", "reason": "meter unavailable"}}},
+            env={},
+            attested_job_start=True,
+        )
+        assert len(emitted) == 1
+        assert [row["sender"] for row in store.read("SELECT sender FROM messages")] == ["job:oc-engine-daily"]
+    finally:
+        store.close()
 
 
 def test_pooled_walk_records_pool_pool_read_prints_passed_over_and_sends_idempotent_meter_notice(

@@ -935,6 +935,12 @@ def _print_passed_over(
         print(f"passed over {rung}{pool_part}: {reason}{detail_part}", file=sys.stderr, flush=True)
 
 
+# @beacon[
+#   id=oc-seat@_send_pool_meter_notices,
+#   slice_labels=opc-allocator,opc-seat-lifecycle,
+#   kind=ast,
+#   comment=Send keyed pool-meter failures as the real session or attested job; sessionless CLI failures stay on stderr without creating a fabricated message sender.,
+# ]
 def _send_pool_meter_notices(
     store: Store,
     *,
@@ -945,7 +951,7 @@ def _send_pool_meter_notices(
     sent_keys: set[str] | None = None,
     now: float | None = None,
 ) -> list[str]:
-    """Send idempotent keyed `pool-meter:<pool>:<reason>` notices to `role:primary` on failed pool meter reads."""
+    """Report meter failures as the real caller, or on stderr when no session identity exists."""
     failures: list[tuple[str, str, str]] = []
     seen_local: set[str] = set()
 
@@ -979,7 +985,10 @@ def _send_pool_meter_notices(
         try:
             caller_id = identity.session_identity(env)
         except IdentityRefused:
-            caller_id = None
+            for _key, pool_name, reason_str in failures:
+                print(f"Pool meter read failed for {pool_name}: {reason_str} (passed over by choose_seat)",
+                      file=sys.stderr, flush=True)
+            return []
 
     emitted: list[str] = []
     with store.write("state") as tx:
@@ -1005,7 +1014,9 @@ def _send_pool_meter_notices(
                     key=key,
                     to="role:primary",
                     delivery="queue",
-                    system_sender="engine",
+                    attested_actor=True,
+                    act="notice",
+                    env=env,
                     now=now,
                 )
             if sent_keys is not None:
@@ -1372,6 +1383,12 @@ def _walk_choose_seat_and_start(
         return choice, res
 
 
+# @beacon[
+#   id=oc-seat@_start_engine_session,
+#   slice_labels=opc-seat-lifecycle,opc-claude-seats,
+#   kind=ast,
+#   comment=Create one session through its engine start owner; native launch and fork RPCs carry the I-3 identity-only caller check and required seat, mutually exclusive with attested job starts.,
+# ]
 def _start_engine_session(
     *,
     store: Store,
@@ -1422,7 +1439,7 @@ def _start_engine_session(
     check_in_s: int | None = None,
     now: float | None = None,
 ) -> str | dict[str, Any]:
-    """Execute Tx 1 session birth on the resolved engine and return the session id (or host reply dict for sealed_writer)."""
+    """Execute Tx1 birth with in-transaction caller authority, or return the sealed writer reply."""
     if type(sealed_writer) is not bool:
         raise oc_backend.SeatError(
             "❌ invalid_argument: sealed_writer must be bool",
@@ -1799,6 +1816,17 @@ def _start_engine_session(
                 code="invalid_argument",
             )
         rpc_params["attested_job_start"] = True
+    elif caller_id is not None:
+        identity_env = os.environ if env is None else env
+        identity_keys = (*identity.SESSION_ENV_VARS,
+                         "CC_CONTEXT_GENERATION", "CC_CONTEXT_BINDING",
+                         "AGY_CONTEXT_GENERATION", "AGY_CONTEXT_BINDING")
+        rpc_params["caller_check"] = {
+            "caller": caller_id,
+            "env": {key: identity_env[key] for key in identity_keys if key in identity_env},
+        }
+        if require_seat is not None:
+            rpc_params["require_seat"] = require_seat
     if fork_base is None and system_prompt is not None:
         eff_ps = prompt_source if prompt_source is not None else _resolve_prompt_source()
         if eff_ps is not None:
@@ -1907,7 +1935,7 @@ def _stop_session_engine(engine: str, sid: str, generation: int | None, *, host:
 #   id=oc-seat@dispatch_two_tx,
 #   slice_labels=opc-seat-lifecycle,opc-pane,
 #   kind=ast,
-#   comment=ONE admitted two-transaction start client across Claude, OpenCode, and Antigravity (I-3 session, listed job, or Dan-door App attestation + X11 admission + Tx 1 birth with optional until/check_in_s forwarding into start_args["until"] + Tx 2 M1/ring/X8 + optional delivery watch), plus the K2e sealed_writer=True one-shot Claude passthrough into extended Host.launch (forwarding sealed_writer, output_tokens, one_shot_user, start_key; skipping Tx 2 async M1; closing the row via attested sessions.request_close in finally).,
+#   comment=Admitted two-transaction dispatch across three engines with I-3 authority and X11 admission; standing binds read numbered history in Tx2, every Tx2 refusal closes then waits and stops its started engine, and sealed Claude writers retain their one-shot passthrough and final close.,
 # ]
 def dispatch_two_tx(
     *,
@@ -1965,7 +1993,7 @@ def dispatch_two_tx(
     until: float | None = None,
     check_in_s: int | None = None,
 ) -> dict[str, Any]:
-    """Two-transaction dispatch (or sealed one-shot Claude writer passthrough when sealed_writer=True)."""
+    """Dispatch with historical bind numbering and all-caller I-8 cleanup, or run a sealed Claude writer."""
     from engine.state import _write_modules_for, close_write_modules, seat_write_modules
 
     if delivery not in ("steer", "queue"):
@@ -2469,7 +2497,13 @@ def dispatch_two_tx(
         with store.write(tx2_modules) as tx:
             if seat_addr is not None:
                 holder_ans = room.seat(seat_addr, tx=tx)
-                cur_holder = (holder_ans.get("data") or {}).get("holder") if holder_ans.get("ok") else None
+                if not holder_ans["ok"]:
+                    raise StateRefused(holder_ans["code"], holder_ans["message"])
+                cur_holder = holder_ans["data"]["holder"]
+                history_ans = room.seat_latest_number(seat_addr, tx=tx)
+                if not history_ans["ok"]:
+                    raise StateRefused(history_ans["code"], history_ans["message"])
+                prior_number = history_ans["data"]["seat_number"]
                 seat_res = state_sessions.seat(
                     tx,
                     seat=seat_addr,
@@ -2485,7 +2519,7 @@ def dispatch_two_tx(
                     },
                     caller=caller_id,
                     env=env,
-                    number=1 if cur_holder is None else None,
+                    number=1 if prior_number is None else None,
                     catalog=catalog,
                     now=now,
                 )
@@ -2580,9 +2614,6 @@ def dispatch_two_tx(
                         door=door,
                         now=now,
                     )
-                    closed_ans = room.session(sid, tx=close_tx, live=False)
-                    if isinstance(closed_ans, dict) and closed_ans.get("ok") is True:
-                        close_gen = (closed_ans.get("data") or {}).get("generation")
                 elif attested_job_start:
                     state_sessions.request_close(
                         close_tx,
@@ -2599,8 +2630,12 @@ def dispatch_two_tx(
                         env=env,
                         now=now,
                     )
-            if attested_app_start:
-                _stop_session_engine(engine, sid, close_gen, host=host)
+                closed_ans = room.session(sid, tx=close_tx, live=False)
+                if not closed_ans["ok"]:
+                    raise StateRefused(closed_ans["code"], closed_ans["message"])
+                close_gen = closed_ans["data"]["generation"]
+            state_sessions.wait_for_no_passing(store, session=sid)
+            _stop_session_engine(engine, sid, close_gen, host=host)
         except (StateRefused, oc_backend.SeatError) as close_exc:
             if getattr(close_exc, "code", None) != "already_closed":
                 msg_txt = getattr(close_exc, "message", str(close_exc))
