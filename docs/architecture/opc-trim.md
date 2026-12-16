@@ -2,7 +2,7 @@
 
 **Beacon tags:** `opc-history`, `opc-trim`, `opc-stores`.
 **Related diagrams:** [engine stores](opc-engine-stores.md) (`opc-engine-stores`), [host persistence](opc-host-store.md) (`opc-host-store`), [Neon host](opc-neon-host.md) (`opc-neon-host`), [Workflowy archiving](opc-archive.md) (`opc-archive`), [delete guard](opc-delete-guard.md) (`opc-delete-guard`).
-**Status:** Drafted against locked Destination 2 contracts at `d2/part2 @ 51fe65433` (tree `2d81d715f86ea29a8df7520d7019a8fa7fcab99d`): Design `§9` `[ap:65LCBQ]` (*A purge*), F2 LOCK `[ap:ZY46P7]`, Unit 7 LOCK `[ap:Z2IMWS]` (`packet-u7k`), Unit 9 `9r-a` (`scripts/agy_records.py`), Dan `[ap:TNKX15]`, and Dan `[ap:HAOAN5]`. Pending `10d` final source-edge check against merged `d2/part2` tip.
+**Status:** Reconciled against joined `346e1db56` source (`scripts/engine/purge/{schema,fillers}.py`, `scripts/engine/dev_roots/schema.py`, `scripts/engine/snapshots/schema.py`, `scripts/engine/neon_gate/schema.py`, `scripts/agy_records.py`, `scripts/oc_history.py`, `scripts/history_trim.py`; Dan `[ap:TNKX15]`, `[ap:HAOAN5]`, and M-7848 / Desk D-713 keeping `purge_uses` and boot-id rules). Consumer-pending for `10d`: `O7`/`O8` history/trim client reconciliation.
 
 ## 1. F2 purge state machine and 5-level Neon lock order (`§3.9`)
 
@@ -63,6 +63,6 @@ flowchart TD
 
 ## 3. Store tables and retired paths
 
-- **F2 tables in `engine.sqlite3` (`purge` module + companion tables):** `purges`, `purge_uses`, `dev_roots`, `snapshots` (beside `neon_gate` in `neon_gate` module).
+- **F2 tables in `engine.sqlite3`:** `purge` module (`purges`, `purge_uses`, `history_captures`), plus companion modules `dev_roots` (`dev_roots`), `snapshots` (`snapshots`), and `neon_gate` (`neon_gate`).
 - **Pre-cutover Antigravity originals (`§7.4:186`):** existing pre-cutover `antigravity-agy-*.tar.gz` archives retain read-only files-only `os.link` restore (`_restore_antigravity_original`, readable not resumable, zero host rows) until they age out; post-C7 Neon sessions write zero `.tar.gz` originals and restore refuses `antigravity_not_archived`.
 - **Deleted mechanisms (`[ap:HAOAN5]`, `[ap:TNKX15]`, Unit 7 LOCK):** foreign-file quarantine folder and undo moves, host-assisted Neon native restore and `host.sqlite3` tombstones, 30-day file-time unnamed Neon sweeps, `history_host_prune.py`, `history_restore_proof.py`, `session_times` mtime/epoch-0 fallbacks, regex turn classifiers, and `history_trim.py` adapter class hierarchy (`ClaudeTrim`/`OpenCodeTrim`/`NeonTrim`).

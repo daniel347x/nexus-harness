@@ -1,50 +1,49 @@
-# Provider policy, live meters, ChatGPT/Grok acts (`R11`/`R18`/`R19`), and exact-id pricing
+# Provider policy, live meters, `proxy_exchanges` (`R11`), OpenRouter preflight, and exact-id pricing
 
 **Beacon tag:** `opc-provider-billing`.
 **Related diagrams:** [Claude seats](opc-claude-seats.md) (`opc-claude-seats`), [seat allocator](opc-allocator.md) (`opc-allocator`), [DeepSeek pool choice](opc-pool-choice.md) (`opc-pool-choice`), [usage store](opc-usage-store.md) (`opc-usage-store`), [Neon usage](opc-neon-usage.md) (`opc-neon-usage`), [proxy and plugins](opc-proxy-plugins.md) (`opc-proxy-plugins`).
-**Status:** Drafted against locked Destination 2 contracts at `d2/part2 @ 51fe65433` (tree `2d81d715f86ea29a8df7520d7019a8fa7fcab99d`): F1+F3 LOCK `[ap:8F4HCI]`, Unit 6 LOCK `[ap:HC042L]`, Unit 9 LOCK `[ap:NDZTU4]`, and Dan `[ap:V2O808]`/`[ap:IKW9NE]`/`[ap:HAOAN5]`/`[ap:IS1M0D]`. Pending `10d` final source-edge check against merged `d2/part2` tip.
+**Status:** Reconciled against joined `346e1db56` source (`scripts/engine/proxy/{schema,store}.py` H3 `f07634bdb`, `proxy/oc_payload_proxy.py`, `scripts/engine/alloc/fillers.py` A5 `e39ba7580`, `scripts/allocator_providers.py`, `config/allocator-providers.json`, `scripts/oc_seat_posture.py`, `[ap:95BZJ7]` & `[ap:HAOAN5]` removals). Consumer-pending for `10d`: `A3`/`A4` provider/ChatGPT/Grok adapter cleanup and retirement of legacy wake/readiness modules.
 
-All subscription meters read directly from their provider at the act with zero local meter cache, zero read-time renewal, and zero per-call OpenCode login-note plugin. ChatGPT wire attribution lives in the payload proxy's `R11` `proxy_exchanges` table (`wire_account_id = NULL` on non-ChatGPT routes per Dan `[ap:V2O808]`/`[ap:IKW9NE]`/`[ap:HAOAN5]`).
+All subscription meters read directly from their provider at the act with zero local meter cache, zero read-time renewal, and zero per-call OpenCode login-note plugin (`[ap:HAOAN5]`). Wire-level billing attribution lives in the payload proxy's `proxy_exchanges` table in `engine.sqlite3` (`Store.write("proxy")`, H3), with `wire_account_id = NULL` on non-attributed routes. Removed ChatGPT verification-turn machinery (`[ap:95BZJ7]`) does not exist.
 
-## 1. Live provider meters, `R11` proxy billing ledger, `R18`/`R19` acts, and exact-id catalog pricing
+## 1. Live provider meters, `proxy_exchanges` (`R11`), Desk D-368 OpenRouter gate, and exact-id pricing
 
 ```mermaid
 flowchart TB
     subgraph CONFIG["Static Provider & Pricing Authority"]
-        PROV["config/allocator-providers.json<br/>exact model_entry · call_families · background_work · routes<br/>(zero defaults/conversions · zero per-call login-note booleans)"]
-        PRICE["resolve_catalog_cost(model_id)<br/>exact-id pricing lookup ONLY<br/>(zero -fast stripping or dated-family proxies)"]
-        ENROLL["oc_subscriptions.enroll (R16)<br/>atomic write under registry directory lock<br/>(zero synthetic accounts or compat discovery)"]
+        PROV["config/allocator-providers.json + scripts/allocator_providers.py<br/>exact model_entry · call_families · background_work · pool_start_gate ·<br/>route_providers · extract_structured_refusal_code"]
+        PRICE["allocator_providers.resolve_catalog_cost(model_id)<br/>exact-id pricing lookup ONLY<br/>(zero -fast stripping or dated-family proxies)"]
+        ENROLL["oc_subscriptions.enroll (R16)<br/>atomic write under registry directory lock<br/>(A3/A4 adapter cleanup pending 10d)"]
     end
 
-    subgraph METERS["Direct Provider Meters (Read at the Act · Zero Cache / Wake / Flock)"]
-        CL_M["Claude: _read_claude_usage<br/>one in-memory token -> bound usage + profile<br/>(account.uuid / organization.uuid scope check;<br/>zero annual meter · zero quota_frames)"]
-        DS_M["DeepSeek 4 pools + Z.ai + Kimi (R17)<br/>oc_usage_{go,ollama,cmdcode,opendesign,zai,kimi}<br/>direct fetch via oc_usage_api.read_provider"]
-        GK_M["Grok meter + R19 refresh<br/>oc_usage_grok.refresh (oc.sh usage --provider grok --renew)<br/>dispatches one M1 session, reads durable OpenCode message record"]
+    subgraph METERS["Direct Provider Meters (Read at the Act · A3/A4 Cleanup Pending 10d)"]
+        CL_M["Claude: one in-memory token -> bound usage + profile<br/>(account.uuid / organization.uuid scope check;<br/>zero annual meter · zero quota_frames)"]
+        DS_M["DeepSeek 4 pools + Z.ai + Kimi (R17 pool_start_gate)<br/>oc_usage_{go,ollama,cmdcode,opendesign,zai,kimi}<br/>direct fetch via oc_usage_api"]
+        GK_M["Grok subscription meter (oc_usage_grok.py)<br/>(zero per-call non-ChatGPT login-note JSONL)"]
         AG_M["Antigravity (Neon): agy usage --json<br/>live meter read at act (opc-neon-usage.md)"]
-        OR_M["OpenRouter cash: DEFERRED / CLOSED at C7 ([ap:IS1M0D])<br/>cash_route_closed in force; optional post-C7 return"]
+        OR_M["OpenRouter cash: CLOSED at C7 (cash_route_closed [ap:IS1M0D])<br/>F3 X1 gate ready if reopened: read_openrouter_preflight +<br/>evaluate_openrouter_admission (5-step Desk D-368 check vs<br/>scripts/.oc_config.json openrouter_min_remaining_usd)"]
     end
 
-    subgraph PROXY_R11["ChatGPT R11 Proxy Ledger & R18 Account Switch"]
-        PX["Payload Proxy (Unit 3, oc-payload-proxy.service)<br/>writes one proxy_exchanges row per forwarded request"]
-        R11[("engine.sqlite3 · proxy module<br/>proxy_exchanges (R11)<br/>ChatGPT wire_account_id recorded;<br/>wire_account_id = NULL on non-ChatGPT routes")]
-        R18["oc_chatgpt_accounts.use_account (R18)<br/>dispatches one M1 session via U2-P5,<br/>reads durable OpenCode message record + provider.auth<br/>woken by event feed (reopen -> server.connected on close);<br/>honest 'not known' uncertainty contract (no unproved auto-switch-back)"]
+    subgraph PROXY_R11["Payload Proxy Ledger · H3 (engine/proxy/{schema,store}.py)"]
+        PX["oc-payload-proxy.service (proxy/oc_payload_proxy.py, :4097)<br/>strips inbound credential headers · unique e-<uuid4> exchange_id<br/>plain INSERT 'forwarded' -> CAS 'completed' | 'failed'"]
+        R11[("engine.sqlite3 · proxy module (v1)<br/>proxy_exchanges (13 cols · 3 proxy_* indexes)<br/>wire_account_kind: chatgpt_account_id | opencode_credential_id | NULL<br/>stream_outcome: normal_end | read_error | write_error | unknown<br/>pruned via scripts/.oc_config.json proxy_exchange_retention_days")]
     end
 
     subgraph DISP["Read-Only Displays & Usage Ledger"]
-        OUT["oc.sh posture · oc.sh usage · oc.sh chatgpt_accounts<br/>usage_db_login.py -> usage.sqlite (opc-usage-store.md)"]
+        OUT["Room.proxy_exchanges · Room.proxy_exchanges_by_account<br/>oc.sh posture · oc.sh usage · usage_db_login.py & usage_db_refusals.py<br/>-> usage.sqlite (opc-usage-store.md)"]
     end
 
     PROV --> METERS
     PROV --> PRICE
     ENROLL --> METERS
-    PX --> R11
-    R11 --> R18
+    PX -->|"Store.write('proxy')"| R11
     R11 --> OUT
     METERS --> OUT
     PRICE --> OUT
 ```
 
-## 2. Retired billing and readiness mechanisms (`[ap:HAOAN5]`, `[ap:V2O808]`, `[ap:IKW9NE]`, Unit 6 LOCK)
+## 2. Retired billing and readiness mechanisms (`[ap:95BZJ7]`, `[ap:HAOAN5]`, `[ap:V2O808]`, `[ap:IKW9NE]`)
 
-- **Deleted per-call non-ChatGPT login recording (`[ap:HAOAN5]` Item 6b):** the OpenCode per-call login-note plugin, its daily JSONL folder, and its provider booleans are deleted whole (`wire_account_id = NULL` / `not recorded` on non-ChatGPT routes; Grok keeps its subscription meter and `R19` `--renew`).
-- **Deleted Claude/ChatGPT/meter side machinery:** annual Claude meter and `setup-token` enrollment, `quota_frames`, `chatgpt_readiness.py`, `chatgpt-switch.sqlite3`, `oc_usage_wake.py`, derived bands, `defaults`/`conversions`, `oc_subscriptions.attach_pace`, and read-time meter renewals (`--wake`/`--refresh`).
+- **Removed per-call non-ChatGPT login recording (`[ap:HAOAN5]` Item 6b):** `plugins/billing-identity.ts` and its daily JSONL folder are deleted (`wire_account_id = NULL` on non-attributed routes).
+- **Removed ChatGPT verification turn & legacy switch stores (`[ap:95BZJ7]`):** no verification-turn dispatch on account switch; legacy readiness/wake scripts wait solely for `A3`/`A4` file deletion in `10d`.
+- **Removed Claude/meter side machinery:** annual Claude meter and `setup-token` enrollment, `quota_frames`, derived band tables, `oc_subscriptions.attach_pace`, and read-time meter renewals.
