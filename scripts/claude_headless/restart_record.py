@@ -191,6 +191,16 @@ class RestartRecord:
     ) -> dict[str, Any]:
         return record_error(self.store, operation_id, error, phase=phase, now=now)
 
+    def record_selection_answer(
+        self,
+        operation_id: str,
+        selection_answer: str,
+        *,
+        error: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        return record_selection_answer(self.store, operation_id, selection_answer, error=error, now=now)
+
     def record_successor_witness(
         self,
         operation_id: str,
@@ -339,6 +349,40 @@ def record_error(
 ) -> dict[str, Any]:
     """Record ``error`` and advance to ``phase`` (default ``failed_uncertain``) on one row."""
     return set_phase(host_store, operation_id, phase, error=str(error), now=now)
+
+
+def record_selection_answer(
+    host_store: Store,
+    operation_id: str,
+    selection_answer: str,
+    *,
+    error: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Record ``selection_answer`` (and optional ``error``) and ``updated_at`` in one immediate transaction."""
+    if not isinstance(selection_answer, str) or not selection_answer.strip():
+        raise ValueError("selection_answer must be a non-empty string")
+    ts = time.time() if now is None else float(now)
+    sets = ["selection_answer = ?", "updated_at = ?"]
+    params: list[Any] = [selection_answer.strip(), ts]
+    if error is not None:
+        sets.append("error = ?")
+        params.append(str(error))
+    params.append(operation_id)
+
+    with host_store.transaction() as db:
+        cur = db.execute(
+            f"UPDATE restart_operations SET {', '.join(sets)} WHERE operation_id = ?",
+            params,
+        )
+        if cur.rowcount != 1:
+            raise ValueError(f"unknown restart operation: {operation_id}")
+        row = db.execute(
+            "SELECT * FROM restart_operations WHERE operation_id = ?",
+            (operation_id,),
+        ).fetchone()
+    assert row is not None
+    return dict(row)
 
 
 def get_operation(host_store: Store, operation_id: str) -> dict[str, Any] | None:
@@ -673,6 +717,7 @@ def envelope(
         "target_commit": row["target_commit"],
         "warm_after_compact": bool(row.get("warm_after_compact")),
         "account_target": row.get("account_target"),
+        "selection_answer": row.get("selection_answer"),
         "old_host": _witness_dict(row, "old_host"),
         "old_host_drained": bool(row.get("old_host_drained")),
         "drained_streams": [
@@ -722,6 +767,14 @@ def warm_outcome_text(result: Mapping[str, Any]) -> str:
             lines.append(f"Compact store completed{commit_note}.")
         elif kind == "start":
             lines.append(f"Claude host started and ready{commit_note}{pid_note}.")
+        elif kind == "account":
+            acct = result.get("account_target") or "?"
+            ans = result.get("selection_answer")
+            ans_note = f" ({ans})" if ans else ""
+            drained_note = " · old host drained" if result.get("old_host_drained") else " · old host drain unrecorded"
+            lines.append(
+                f"Account-switch restart completed: account {acct}{ans_note} · host ready{commit_note}{pid_note}{drained_note}."
+            )
         else:
             drained_note = " · old host drained" if result.get("old_host_drained") else " · old host drain unrecorded"
             lines.append(f"Warm restart completed: host ready{commit_note}{pid_note}{drained_note}.")

@@ -1,10 +1,15 @@
-"""Claude host restart, plain-start, and offline compaction driver on restart_record (Unit 3 U3-P15).
+"""Claude host restart, plain-start, account-switch, and offline compaction driver on restart_record (Unit 3 U3-P15).
 
 Simple first-class lifecycle under ``<state_root>/restart.lock``:
 - ``start``: ``planned`` -> ``starting_new`` -> ``completed`` | ``failed_uncertain``.
 - ``warm``: live ``health`` witness once -> ``planned`` -> ``stopping_old`` (verified pidfd SIGTERM + kernel exit
   event + I-9 ``gone``) -> ``old_stopped`` -> ``starting_new`` (spawn ``serve`` with one ``ready`` pipe, record
   whole successor witness, block on one ``ready`` line with no deadline) -> ``completed`` | ``failed_uncertain``.
+- ``account``: exclusive ``account-transition.lock`` inside ``restart.lock`` -> pre-stop ``Room.login_selection``
+  CAS (optional ``--expected-active``) + fixed target verification via ``accounts.resolve_account`` + live
+  ``health`` witness -> ``planned`` -> ``stopping_old`` -> ``old_stopped`` -> single ``accounts.commit_selection``
+  recorded once as ``selection_answer`` -> unconditional ``starting_new`` (never leaving the shared host down on
+  ``selection_moved``) -> ``completed`` | ``aborted`` | ``failed_uncertain``.
 - ``compact``: live ``health`` witness once (or ``--host-already-stopped`` on ENOENT/ECONNREFUSED) ->
   [``stopping_old`` ->] ``old_stopped`` -> ``compacting`` (under non-blocking ``host.lock``:
   ``wal_checkpoint(TRUNCATE)``, ``VACUUM``, ``integrity_check`` == ``ok``, ``wal_checkpoint(TRUNCATE)``) ->
@@ -36,8 +41,11 @@ _SCRIPTS = str(Path(__file__).resolve().parents[1])
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
-from engine.state import process as _process_state
-from . import restart_record
+from engine.login import schema as _login_schema
+from engine.room import Room as _Room
+from engine.state import StateRefused as _StateRefused, process as _process_state
+from engine.store import Store as _EngineStore
+from . import accounts as _accounts, errors as _errors, restart_record
 from .close_task import open_verified_pidfd as _open_verified_pidfd
 from .host_start import _identity_from_file
 from .store import Store, private_dir
@@ -284,11 +292,82 @@ def _compact_host_store(
         os.close(host_lock_fd)
 
 
+def _default_selected_by() -> str:
+    """Return the I-3 caller session identity when uniquely set, else 'claude-restart'."""
+    from engine.identity import IdentityRefused, session_identity
+
+    try:
+        return session_identity()
+    except IdentityRefused:
+        return "claude-restart"
+
+
+def _read_current_selection(eng_store: Any) -> tuple[str | None, int]:
+    """Read current Claude login_selection once via Room; return ``(label_or_None, expected_version)``."""
+    _login_schema.ensure(eng_store)
+    sel = _Room(eng_store).login_selection()
+    if not isinstance(sel, Mapping) or sel.get("ok") is not True:
+        err = sel.get("error") if isinstance(sel, Mapping) and isinstance(sel.get("error"), Mapping) else {}
+        code = str(err.get("code") or (sel.get("code") if isinstance(sel, Mapping) else None) or "room_unreadable")
+        msg = str(
+            err.get("message")
+            or (sel.get("message") if isinstance(sel, Mapping) else None)
+            or "Room.login_selection failed"
+        )
+        raise RestartRefused(f"{code}: {msg}", code=code)
+    cur = sel.get("data")
+    if cur is None:
+        return (None, 0)
+    if not isinstance(cur, Mapping) or "label" not in cur or "version" not in cur:
+        raise RestartRefused("room_unreadable: invalid login_selection row", code="room_unreadable")
+    return (str(cur["label"]), int(cur["version"]))
+
+
+def _verify_account_target(
+    account_target: str,
+    *,
+    registry_file: str | os.PathLike[str] | None,
+    auth_reader: Callable[..., dict[str, Any]] | None,
+    profile_reader: Callable[..., dict[str, Any]] | None,
+    prepare_dir_fn: Callable[..., Any] | None,
+) -> dict[str, Any]:
+    """Verify fixed destination target once via enrollment registry + accounts.resolve_account and prepare dir."""
+    try:
+        registry = _accounts.read_registry(registry_file)
+    except (OSError, ValueError) as exc:
+        raise RestartRefused(f"registry_unreadable: {exc}", code="registry_unreadable") from exc
+    if account_target not in registry["emails"]:
+        raise RestartRefused(
+            f"not_enrolled: label {account_target!r} is not in the enrollment registry",
+            code="not_enrolled",
+        )
+    try:
+        target = _accounts.resolve_account(
+            account_target,
+            registry_file=registry_file,
+            auth_reader=auth_reader,
+            profile_reader=profile_reader,
+        )
+    except _StateRefused as exc:
+        raise RestartRefused(f"{exc.code}: {exc.message}", code=exc.code) from exc
+    except (ValueError, OSError) as exc:
+        code = _errors.error_code(exc) or "account_unverified"
+        raise RestartRefused(f"{code}: {exc}", code=code) from exc
+
+    if not _accounts.is_default_config_dir(target["config_dir"]):
+        prep = prepare_dir_fn if prepare_dir_fn is not None else _accounts.prepare_shared_directory
+        try:
+            prep(target["config_dir"], mirror_preferences=False)
+        except (ValueError, OSError) as exc:
+            raise RestartRefused(f"shared_directory_refused: {exc}", code="shared_directory_refused") from exc
+    return target
+
+
 # @beacon[
 #   id=opc@run_restart,
 #   slice_labels=opc-basic,opc-claude-restart,opc-host-core,
 #   kind=ast,
-#   comment=Sole Claude host lifecycle driver (start, warm, compact [--warm]) over restart_record.py under restart.lock: live health witness once, verified pidfd SIGTERM + kernel exit event + I-9 gone, host-stopped offline compaction under host.lock, single ready-pipe spawn with whole capture_witness committed before blocking ready read; crashed operations are simply rerun with no recovery machinery.,
+#   comment=Sole Claude host lifecycle driver (start, warm, account, compact [--warm]) over restart_record.py under restart.lock: for account holds exclusive account-transition.lock, checks pre-stop Room.login_selection CAS and accounts.resolve_account before stopping, commits login_selection once at old_stopped recording selection_answer, and unconditionally starts the replacement host so no selection outcome leaves the host down; verified pidfd SIGTERM + kernel exit + I-9 gone, offline compaction under host.lock, single ready-pipe spawn with whole capture_witness committed before blocking ready read.,
 # ]
 def run_restart(
     kind: str,
@@ -298,6 +377,15 @@ def run_restart(
     operation_id: str | None = None,
     warm_after_compact: bool = False,
     host_already_stopped: bool = False,
+    account_target: str | None = None,
+    expected_active: str | None = None,
+    engine_store: Any = None,
+    engine_db_path: str | os.PathLike[str] | None = None,
+    selected_by: str | None = None,
+    registry_file: str | os.PathLike[str] | None = None,
+    auth_reader: Callable[..., dict[str, Any]] | None = None,
+    profile_reader: Callable[..., dict[str, Any]] | None = None,
+    prepare_dir_fn: Callable[..., Any] | None = None,
     target_commit: str | None = None,
     health_fn: Callable[[], Mapping[str, Any]] | None = None,
     open_pidfd_fn: Callable[[int, int, str], tuple[str, int | None]] | None = None,
@@ -310,13 +398,22 @@ def run_restart(
     notice_fn: Callable[[str], None] | None = None,
     phase_hook: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Execute one ``start``, ``warm``, or ``compact`` host lifecycle operation under ``restart.lock``."""
-    if kind not in ("start", "warm", "compact"):
+    """Execute one ``start``, ``warm``, ``account``, or ``compact`` lifecycle operation under ``restart.lock``."""
+    if kind not in ("start", "warm", "account", "compact"):
         raise ValueError(f"unsupported lifecycle kind: {kind!r}")
     if warm_after_compact and kind != "compact":
         raise ValueError("warm_after_compact applies only to kind='compact'")
     if host_already_stopped and kind != "compact":
         raise ValueError("host_already_stopped applies only to kind='compact'")
+    if kind != "account" and (account_target is not None or expected_active is not None):
+        raise ValueError("account_target and expected_active apply only to kind='account'")
+    if kind == "account":
+        if not _accounts.valid_label(account_target):
+            raise ValueError(f"invalid_argument: account_target must be a valid account label, got {account_target!r}")
+        if expected_active is not None and not _accounts.valid_label(expected_active):
+            raise ValueError(f"invalid_argument: expected_active must be a valid account label, got {expected_active!r}")
+        if selected_by is not None and (not isinstance(selected_by, str) or not selected_by.strip()):
+            raise ValueError("invalid_argument: selected_by must be a non-empty string when provided")
 
     from .host import SOCKET_PATH, STATE_ROOT
 
@@ -340,14 +437,50 @@ def run_restart(
     except restart_record.RestartLockHeld as exc:
         raise RestartRefused(str(exc), code="restart_in_progress") from None
 
+    transition_ctx: Any = None
+    eng_store: Any = None
+    owns_engine_store = False
     try:
+        resolved_target: dict[str, Any] | None = None
+        expected_version: int | None = None
+        if kind == "account":
+            assert account_target is not None
+            try:
+                transition_ctx = _accounts.transition_lock(root=state_root, shared=False)
+                transition_ctx.__enter__()
+            except RuntimeError as exc:
+                transition_ctx = None
+                if _errors.error_code(exc) == _errors.TRANSITION_IN_PROGRESS:
+                    raise RestartRefused(str(exc), code=_errors.TRANSITION_IN_PROGRESS) from None
+                raise
+
+            if engine_store is not None:
+                eng_store = engine_store
+            else:
+                eng_store = _EngineStore.open(engine_db_path)
+                owns_engine_store = True
+
+            cur_label, expected_version = _read_current_selection(eng_store)
+            if expected_active is not None and cur_label != expected_active:
+                raise RestartRefused(
+                    f"selection_moved: expected active {expected_active!r}, currently {cur_label!r}",
+                    code="selection_moved",
+                )
+            resolved_target = _verify_account_target(
+                account_target,
+                registry_file=registry_file,
+                auth_reader=auth_reader,
+                profile_reader=profile_reader,
+                prepare_dir_fn=prepare_dir_fn,
+            )
+
         restart_record.ensure_schema(state_root)
         commit = _resolve_target_commit(target_commit)
         # Tolerated ([ap:HAOAN5], CQ-H1 [ap:8PB9FM]): no recorded fact names the C7 merge commit;
         # restarting onto a pre-C7 commit is a by-hand act, so target_commit is recorded without an ancestor check.
 
         old_witness: dict[str, Any] | None = None
-        if kind in ("warm", "compact"):
+        if kind in ("warm", "account", "compact"):
             try:
                 health = get_health()
             except Exception as exc:
@@ -368,6 +501,7 @@ def run_restart(
                 old_witness = _extract_old_witness(health)
 
         compaction_info: dict[str, Any] | None = None
+        selection_refusal: tuple[str, str] | None = None
         with Store(state_root) as store:
             restart_record.create_operation(
                 store,
@@ -375,13 +509,14 @@ def run_restart(
                 kind=kind,
                 target_commit=commit,
                 warm_after_compact=1 if warm_after_compact else 0,
+                account_target=account_target if kind == "account" else None,
                 old_host_witness=old_witness,
                 now=clock(),
             )
             if phase_hook is not None:
                 phase_hook("planned")
 
-            if kind in ("warm", "compact"):
+            if kind in ("warm", "account", "compact"):
                 if old_witness is not None:
                     restart_record.set_phase(store, op_id, "stopping_old", now=clock())
                     if phase_hook is not None:
@@ -436,6 +571,46 @@ def run_restart(
                 restart_record.set_phase(store, op_id, "old_stopped", now=clock())
                 if phase_hook is not None:
                     phase_hook("old_stopped")
+
+            if kind == "account":
+                assert resolved_target is not None
+                assert expected_version is not None
+                eff_selected_by = selected_by.strip() if isinstance(selected_by, str) else _default_selected_by()
+                try:
+                    commit_result = _accounts.commit_selection(
+                        resolved_target,
+                        expected_version,
+                        store=eng_store,
+                        selected_by=eff_selected_by,
+                        registry_file=registry_file,
+                        auth_reader=auth_reader,
+                        profile_reader=profile_reader,
+                        now=clock(),
+                    )
+                except _StateRefused as exc:
+                    refusal_msg = f"{exc.code}: {exc.message}"
+                    restart_record.record_selection_answer(
+                        store,
+                        op_id,
+                        exc.code,
+                        error=refusal_msg,
+                        now=clock(),
+                    )
+                    selection_refusal = (exc.code, refusal_msg)
+                except (OSError, ValueError) as exc:
+                    code = _errors.error_code(exc) or "selection_failed"
+                    refusal_msg = f"{code}: {exc}"
+                    restart_record.record_selection_answer(
+                        store,
+                        op_id,
+                        code,
+                        error=refusal_msg,
+                        now=clock(),
+                    )
+                    selection_refusal = (code, refusal_msg)
+                else:
+                    outcome = str(commit_result["outcome"])
+                    restart_record.record_selection_answer(store, op_id, outcome, now=clock())
 
             if kind == "compact":
                 compaction_info = _compact_host_store(
@@ -544,6 +719,23 @@ def run_restart(
                     report=restart_record.envelope(row, compaction=compaction_info, namespace=namespace),
                 )
 
+            if selection_refusal is not None:
+                refusal_code, refusal_msg = selection_refusal
+                row = restart_record.set_phase(store, op_id, "aborted", error=refusal_msg, now=clock())
+                if phase_hook is not None:
+                    phase_hook("aborted")
+                raise RestartRefused(
+                    refusal_msg,
+                    code=refusal_code,
+                    report=restart_record.envelope(
+                        row,
+                        drained_streams=restart_record.get_drained_streams(store, op_id),
+                        ready_record=ready_payload,
+                        compaction=compaction_info,
+                        namespace=namespace,
+                    ),
+                )
+
             row = restart_record.set_phase(store, op_id, "completed", now=clock())
             if phase_hook is not None:
                 phase_hook("completed")
@@ -555,7 +747,15 @@ def run_restart(
                 namespace=namespace,
             )
     finally:
-        lock_ctx.__exit__(None, None, None)
+        try:
+            if owns_engine_store and eng_store is not None:
+                eng_store.close()
+        finally:
+            try:
+                if transition_ctx is not None:
+                    transition_ctx.__exit__(None, None, None)
+            finally:
+                lock_ctx.__exit__(None, None, None)
 
 
 def start_host(**kwargs: Any) -> dict[str, Any]:
@@ -566,6 +766,21 @@ def start_host(**kwargs: Any) -> dict[str, Any]:
 def warm_restart(**kwargs: Any) -> dict[str, Any]:
     """Run a ``kind = 'warm'`` host restart synchronously through ``run_restart``."""
     return run_restart("warm", **kwargs)
+
+
+def account_switch_restart(
+    *,
+    account_target: str,
+    expected_active: str | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Run a ``kind = 'account'`` host restart switching Claude ``login_selection`` at ``old_stopped``."""
+    return run_restart(
+        "account",
+        account_target=account_target,
+        expected_active=expected_active,
+        **kwargs,
+    )
 
 
 def compact_store(*, warm: bool = False, host_already_stopped: bool = False, **kwargs: Any) -> dict[str, Any]:
@@ -614,6 +829,7 @@ def _operation_summary(row: Mapping[str, Any]) -> dict[str, Any]:
         "kind": str(row["kind"]),
         "warm_after_compact": bool(row.get("warm_after_compact")),
         "account_target": row.get("account_target"),
+        "selection_answer": row.get("selection_answer"),
         "commit": commit[:8] or None,
         "phase": str(row["phase"]),
         "old_host_drained": bool(row.get("old_host_drained")),
@@ -626,6 +842,8 @@ def _format_operation_line(summary: Mapping[str, Any]) -> str:
     kind = str(summary["kind"])
     if kind == "compact" and summary.get("warm_after_compact"):
         kind = "compact+warm"
+    elif kind == "account" and summary.get("account_target"):
+        kind = f"account:{summary['account_target']}"
     parts.append(kind)
     if summary.get("commit"):
         parts.append(f"→{summary['commit']}")
@@ -675,7 +893,7 @@ def _render_operations(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="claude_restart.sh",
-        description="Synchronous Claude host warm restart, offline store compaction, and operation status.",
+        description="Synchronous Claude host warm restart, account switch, offline store compaction, and operation status.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
@@ -693,7 +911,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--warm",
         action="store_true",
-        help="warm restart (default when no read-only or compact flag is given; with --compact-store, starts host after compaction)",
+        help="warm restart (default when no read-only, account, or compact flag is given; with --compact-store, starts host after compaction)",
+    )
+    parser.add_argument(
+        "--account",
+        metavar="LABEL",
+        dest="account",
+        default=None,
+        help="account-switch restart: commit login_selection to LABEL at old_stopped and start replacement host",
+    )
+    parser.add_argument(
+        "--expected-active",
+        metavar="LABEL",
+        dest="expected_active",
+        default=None,
+        help="with --account: CAS precondition refusing selection_moved before stopping if another login is active",
     )
     parser.add_argument(
         "--compact-store",
@@ -728,9 +960,26 @@ def validate_warm_options(parser: argparse.ArgumentParser, args: argparse.Namesp
     if args.status is not None and not args.status.strip():
         parser.error("--status needs an operation ID; an empty one starts nothing")
     if (args.status or args.operations) and any(
-        (args.warm, args.compact_store, args.host_already_stopped, args.operation_id)
+        (
+            args.warm,
+            args.compact_store,
+            args.host_already_stopped,
+            args.operation_id,
+            args.account is not None,
+            args.expected_active is not None,
+        )
     ):
-        parser.error("--status/--operations are read-only and cannot combine with restart/compact flags")
+        parser.error("--status/--operations are read-only and cannot combine with restart/compact/account flags")
+    if args.expected_active is not None and args.account is None:
+        parser.error("--expected-active requires --account")
+    if args.account is not None and (args.compact_store or args.host_already_stopped):
+        parser.error("--account cannot combine with --compact-store or --host-already-stopped")
+    if args.account is not None and not _accounts.valid_label(args.account.strip()):
+        parser.error(f"--account label must contain only lowercase letters, digits, or hyphens: {args.account!r}")
+    if args.expected_active is not None and not _accounts.valid_label(args.expected_active.strip()):
+        parser.error(
+            f"--expected-active label must contain only lowercase letters, digits, or hyphens: {args.expected_active!r}"
+        )
     if args.host_already_stopped and not args.compact_store:
         parser.error("--host-already-stopped requires --compact-store")
     if (args.all or args.json) and not args.operations:
@@ -741,7 +990,7 @@ def validate_warm_options(parser: argparse.ArgumentParser, args: argparse.Namesp
 #   id=opc@claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Synchronous CLI entry for warm restart, --compact-store [--warm] [--host-already-stopped], --status ID, and --operations over restart_record.py; zero recovery/abort/detached-worker/settlement paths.,
+#   comment=Synchronous CLI entry for warm restart, --account LABEL [--expected-active LABEL], --compact-store [--warm] [--host-already-stopped], --status ID, and --operations over restart_record.py; zero recovery/detached-worker/settlement paths.,
 # ]
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
@@ -768,7 +1017,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
             return ERROR_EXIT
 
-    kind = "compact" if args.compact_store else "warm"
+    if args.account is not None:
+        kind = "account"
+    elif args.compact_store:
+        kind = "compact"
+    else:
+        kind = "warm"
     try:
         report = run_restart(
             kind,
@@ -777,6 +1031,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             operation_id=args.operation_id,
             warm_after_compact=bool(args.compact_store and args.warm),
             host_already_stopped=bool(args.host_already_stopped),
+            account_target=args.account.strip() if args.account is not None else None,
+            expected_active=args.expected_active.strip() if args.expected_active is not None else None,
         )
     except RestartRefused as exc:
         print(f"REFUSED ({exc.code}): {exc}", file=sys.stderr)
