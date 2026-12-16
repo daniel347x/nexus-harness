@@ -33,12 +33,14 @@ if str(HERE) not in sys.path:
 from engine.msg.store import Mail  # noqa: E402
 from engine.store import Store  # noqa: E402
 import native_surface  # noqa: E402
+import oc_tripwire  # noqa: E402
 from published_source import stable_entry  # noqa: E402
 
 STATE = Path.home() / ".local/state/opencode-companion/upgrade-watch"
-UNIT_DIR = Path("/etc/systemd/system")
+SYSTEM_UNIT_DIR = Path("/etc/systemd/system")
 UNIT = "oc-upgrade-watch"
-UNITS = (f"{UNIT}.service", f"{UNIT}.timer")
+TIMER_UNIT = f"{UNIT}.timer"
+UNITS = (f"{UNIT}.service", TIMER_UNIT)
 SENDER = "job:oc-upgrade-watch"
 UPSTREAM = "anomalyco/opencode"
 ASSET = "opencode-linux-x64.tar.gz"
@@ -451,43 +453,111 @@ def unit_text(
     )
 
 
-def install_commands(unit_dir: Path = UNIT_DIR) -> list[list[str]]:
+def _resolve_timer_manager(
+    *,
+    unit_dir: Path | None = None,
+    registry_path: Path | None = None,
+    validate_template: bool = True,
+) -> tuple[str, Path]:
+    """Validate `oc-upgrade-watch.timer` against the ONE unit registry and return `(manager, unit_dir)`."""
+    try:
+        row = oc_tripwire.check_timer_registry_for_enable(
+            TIMER_UNIT,
+            registry_path=registry_path,
+        )
+    except OSError as exc:
+        raise ValueError(f"registry_unreadable: {exc}") from exc
+    manager = row["manager"]
+    if validate_template:
+        template_timer = HERE / "systemd" / TIMER_UNIT
+        try:
+            oc_tripwire.check_timer_registry_for_enable(
+                TIMER_UNIT,
+                manager=manager,
+                timer_path=template_timer,
+                registry_path=registry_path,
+            )
+        except OSError as exc:
+            raise ValueError(f"timer_template_unreadable: {exc}") from exc
+    if manager == "system":
+        eff_dir = SYSTEM_UNIT_DIR if unit_dir is None else Path(unit_dir)
+    elif manager == "user":
+        eff_dir = (Path.home() / ".config" / "systemd" / "user") if unit_dir is None else Path(unit_dir)
+    else:
+        raise ValueError(f"invalid_manager: {manager!r}; expected system or user")
+    target_timer = eff_dir / TIMER_UNIT
+    parts = target_timer.parts
+    for i in range(len(parts) - 1):
+        if parts[i] == "systemd" and parts[i + 1] in ("system", "user") and parts[i + 1] != manager:
+            raise ValueError(
+                f"timer_path_manager_mismatch: {TIMER_UNIT!r} declares manager={manager!r}, "
+                f"but {target_timer} implies manager={parts[i + 1]!r}"
+            )
+    return manager, eff_dir
+
+
+def _build_install_commands(manager: str, eff_dir: Path) -> list[list[str]]:
     commands: list[list[str]] = []
-    for name in UNITS:
-        target = unit_dir / name
-        commands += [
-            ["sudo", "-n", "tee", str(target)],
-            ["sudo", "-n", "chmod", "0644", str(target)],
+    if manager == "system":
+        for name in UNITS:
+            target = eff_dir / name
+            commands += [
+                ["sudo", "-n", "tee", str(target)],
+                ["sudo", "-n", "chmod", "0644", str(target)],
+            ]
+        return commands + [
+            ["sudo", "-n", "systemctl", "daemon-reload"],
+            ["sudo", "-n", "systemctl", "enable", "--now", TIMER_UNIT],
         ]
-    return commands + [
-        ["sudo", "-n", "systemctl", "daemon-reload"],
-        ["sudo", "-n", "systemctl", "enable", "--now", f"{UNIT}.timer"],
-    ]
+    if manager == "user":
+        commands.append(["mkdir", "-p", str(eff_dir)])
+        for name in UNITS:
+            target = eff_dir / name
+            commands += [
+                ["tee", str(target)],
+                ["chmod", "0644", str(target)],
+            ]
+        return commands + [
+            ["systemctl", "--user", "daemon-reload"],
+            ["systemctl", "--user", "enable", "--now", TIMER_UNIT],
+        ]
+    raise ValueError(f"invalid_manager: {manager!r}; expected system or user")
+
+
+def install_commands(
+    unit_dir: Path | None = None,
+    *,
+    registry_path: Path | None = None,
+) -> list[list[str]]:
+    manager, eff_dir = _resolve_timer_manager(unit_dir=unit_dir, registry_path=registry_path)
+    return _build_install_commands(manager, eff_dir)
 
 
 def install(
     *,
     dry_run: bool = False,
     runner: Callable[..., Any] | None = None,
-    unit_dir: Path = UNIT_DIR,
+    unit_dir: Path | None = None,
     user: str | None = None,
     home: str | None = None,
     base_posix_path: Sequence[str] | None = None,
+    registry_path: Path | None = None,
 ) -> int:
-    """Install `oc-upgrade-watch.{service,timer}` as systemd system units with User= and zero timeouts."""
+    """Install `oc-upgrade-watch.{service,timer}` via the ONE unit registry (X-12) with zero timeouts."""
+    manager, eff_dir = _resolve_timer_manager(unit_dir=unit_dir, registry_path=registry_path)
     texts = {
         name: unit_text(name, user=user, home=home, base_posix_path=base_posix_path)
         for name in UNITS
     }
-    commands = install_commands(unit_dir)
+    commands = _build_install_commands(manager, eff_dir)
     if dry_run:
         for name, text in texts.items():
-            print(f"# {unit_dir / name}\n{text}")
+            print(f"# {eff_dir / name}\n{text}")
         print("would run:\n" + "\n".join("  " + " ".join(c) for c in commands))
         return 0
     exec_fn = subprocess.run if runner is None else runner
     for command in commands:
-        name = Path(command[-1]).name if len(command) >= 3 and command[2] == "tee" else None
+        name = Path(command[-1]).name if len(command) >= 2 and command[-2] == "tee" else None
         done = exec_fn(command, input=texts[name] if name else None, capture_output=True, text=True)
         if done.returncode != 0:
             print(
@@ -499,24 +569,48 @@ def install(
     return 0
 
 
-def uninstall(*, runner: Callable[..., Any] | None = None, unit_dir: Path = UNIT_DIR) -> int:
+def uninstall(
+    *,
+    runner: Callable[..., Any] | None = None,
+    unit_dir: Path | None = None,
+    registry_path: Path | None = None,
+) -> int:
+    manager, eff_dir = _resolve_timer_manager(
+        unit_dir=unit_dir,
+        registry_path=registry_path,
+        validate_template=False,
+    )
     exec_fn = subprocess.run if runner is None else runner
-    commands = [
-        ["sudo", "-n", "systemctl", "disable", "--now", f"{UNIT}.timer"],
-        ["sudo", "-n", "rm", "-f", str(unit_dir / f"{UNIT}.service"), str(unit_dir / f"{UNIT}.timer")],
-        ["sudo", "-n", "systemctl", "daemon-reload"],
-    ]
+    if manager == "system":
+        commands = [
+            ["sudo", "-n", "systemctl", "disable", "--now", TIMER_UNIT],
+            ["sudo", "-n", "rm", "-f", str(eff_dir / f"{UNIT}.service"), str(eff_dir / TIMER_UNIT)],
+            ["sudo", "-n", "systemctl", "daemon-reload"],
+        ]
+    else:
+        commands = [
+            ["systemctl", "--user", "disable", "--now", TIMER_UNIT],
+            ["rm", "-f", str(eff_dir / f"{UNIT}.service"), str(eff_dir / TIMER_UNIT)],
+            ["systemctl", "--user", "daemon-reload"],
+        ]
     for command in commands:
         done = exec_fn(command, capture_output=True, text=True)
         if done.returncode != 0:
             print(done.stderr or done.stdout, file=sys.stderr)
             return 1
-    print("removed the weekly upgrade watch system units")
+    print(f"removed the weekly upgrade watch {manager} units")
     return 0
 
 
-def status(*, state_dir: Path = STATE, runner: Callable[..., Any] | None = None) -> int:
-    code, out, err = run(["systemctl", "status", f"{UNIT}.timer", "--no-pager"], runner=runner)
+def status(
+    *,
+    state_dir: Path = STATE,
+    runner: Callable[..., Any] | None = None,
+    registry_path: Path | None = None,
+) -> int:
+    manager, _ = _resolve_timer_manager(registry_path=registry_path, validate_template=False)
+    systemctl_cmd = ["systemctl"] if manager == "system" else ["systemctl", "--user"]
+    code, out, err = run([*systemctl_cmd, "status", TIMER_UNIT, "--no-pager"], runner=runner)
     print((out or err).strip())
     latest = state_dir / "latest.json"
     print(latest.read_text(encoding="utf-8").strip() if latest.exists() else "no report yet")
@@ -527,7 +621,7 @@ def status(*, state_dir: Path = STATE, runner: Callable[..., Any] | None = None)
 #   id=opc@upgrade_watch_main,
 #   slice_labels=opc-basic,opc-runtime-compat,
 #   kind=ast,
-#   comment=Weekly upgrade watch (job:oc-upgrade-watch): compares installed vs newest OpenCode/Claude Code and runs read-only oc_upgrade.sh --check --receipt-file with zero timeouts, zero stored-verdict reads, and zero swallows; alerts role:inbox via Mail.send act 2 and installs as a systemd system unit with User= and explicit Environment.,
+#   comment=Weekly upgrade watch (job:oc-upgrade-watch): compares installed vs newest OpenCode/Claude Code and runs read-only oc_upgrade.sh --check --receipt-file with zero timeouts, zero stored-verdict reads, and zero swallows; alerts role:inbox via Mail.send act 2 and routes install/uninstall/status systemd manager solely through X-12 oc_tripwire.check_timer_registry_for_enable.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
