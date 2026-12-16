@@ -11,10 +11,10 @@ verb and params objects. If exposed lazily, use call_mcp_tool with ServerName wo
 ToolName node (or the family) and Arguments containing that same verb and params object. Call
 describe before guessing a nested payload. Native tools and file windows have their own schemas.
 
-Your agy-UUID is a host identity. Pass it exactly to ordinary seat info/state/socket/close and,
-where your task permits helpers, as parent-seat. Never send it or a bare native conversation UUID to
-OpenCode's fuzzy resolver. Public native resume/load/fork is not implemented in this first release;
-an interrupted native history is retained, not silently replaced or replayed.
+Your agy-UUID is a host identity. Pass it exactly to ordinary seat info/state/socket/resume/close
+and, where your task permits helpers, as parent-seat. Never send it or a bare native conversation
+UUID to OpenCode's fuzzy resolver. Generation resume runs through `oc_seat.sh resume` (an
+interrupted native history is retained, not silently replaced or replayed).
 
 Use `oc.sh ring` (`oc.sh ring --on M-‹n›` / `oc.sh ring --at ‹TIME›`) as the sole wake for helpers
 or timers: arm your ring, record `oc.sh card --waiting --covers M-‹your input›`, and end your turn

@@ -16,13 +16,15 @@
 - **Every worker is started by a script, never an in-harness subagent** (no subagent inside a
   program). Each start prints the session id (`ses_…`/`cc-…`/`agy-…`) and first-input `M-‹n›`:
   - **Keyed return jobs:** `oc.sh step "[ap:P]" --return "[ap:R]" --jobs-file F` (immediate return,
-    zero `--max`, records rings automatically).
+    records rings automatically).
   - **Single worker / lead seat:** `bash {{OC_SEAT}} dispatch --agent ‹cast› --socket "[ap:S]"
     --program "[ap:PROG]" [--lead] --no-wait` (or `create`/`fork --base` on OpenCode; Claude lead
-    seats are fresh). Self-fork: `oc.sh seat fork --self [--override-context] --note '…'`.
+    seats are fresh). Self-fork: `oc.sh seat fork --self [--return "[ap:R]"] [--override-context]
+    --note '…'`.
   - **Quick workers / helpers:** `bash {{OC_SEAT}} quick --agent ‹quick› --socket "[ap:S]"
-    --program "[ap:PROG]" --no-wait`. Choose `quick-sol61-fast-‹level›` or ordinary
-    `quick-sol61-‹level›` explicitly by the week's load. Helper agents follow CAST [ap:DDXU5A] and
+    --program "[ap:PROG]" --no-wait`. Choose `quick-sol61-fast-‹level›` (2 times the Standard rate
+    in API pricing; subscription points unmeasured) or ordinary `quick-sol61-‹level›` explicitly by
+    the week's load. Helper agents follow CAST [ap:DDXU5A] and
     live `choose_seat` DeepSeek pools by room left at start (fixed-pool starts,
     including live proofs and tests, pass `--model`; allocator line closes other families).
   - **Next generation:** `bash {{OC_SEAT}} resume ‹id› [--model M] [--variant V] [--follow-up]`
