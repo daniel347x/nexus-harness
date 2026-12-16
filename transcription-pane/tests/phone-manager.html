@@ -120,7 +120,7 @@
       class Context{constructor(){this.state='running';this.destination={};this.audioWorklet={addModule:async()=>{}};}
         resume(){return Promise.resolve();}close(){this.state='closed';return Promise.resolve();}
         createMediaStreamSource(){return {connect(){},disconnect(){}};}createGain(){return {gain:{value:1},connect(){},disconnect(){}};}}
-      class Worklet{constructor(){this.port={postMessage:message=>{if(message==='flush')queueMicrotask(()=>this.port.onmessage?.({data:'done'}));}};fixture.audioWorklet=this;}connect(){}disconnect(){}}
+      class Worklet{constructor(){this.port={postMessage:message=>{if(message?.type==='flush')queueMicrotask(()=>this.port.onmessage?.({data:{type:'done',id:message.id}}));}};fixture.audioWorklet=this;}connect(){}disconnect(){}}
       window.AudioContext=Context;window.AudioWorkletNode=Worklet;
       class FixtureAudio{
         constructor(){this._src='';this.readyState=0;this.duration=3;this.currentTime=0;this.paused=true;this.error=null;this.playbackRate=1;this.defaultPlaybackRate=1;this.listeners={};fixture.ra.audios.push(this);}
