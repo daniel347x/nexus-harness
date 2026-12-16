@@ -99,12 +99,22 @@ def test_live_engine_sends_and_actuators_refused_against_memory_store(_no_claude
 
 
 def test_live_engine_calls_refused_for_host_neon_and_conductor(tmp_path, _no_claude_host_socket):
+    from claude_headless import antigravity, census
+
     assert oc_backend.host_socket() == Path(_no_claude_host_socket)
     assert "OC_CLAUDE_BACKEND" not in os.environ
 
     with pytest.raises(RuntimeError, match="Native quota is offline in tests"):
         oc_usage_neon._native_command()
-    assert Path(os.environ["OC_NEON_LOGIN_PATH"]).is_relative_to(tmp_path)
+    live_login = Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    assert census.neon_login_path().is_relative_to(tmp_path)
+    assert census.neon_login_path() != live_login
+    assert not census.neon_login_path().exists()
+    assert antigravity.login_account() == {
+        "identity": None,
+        "status": "not known",
+        "reason": "login_file_missing",
+    }
 
     with pytest.raises(oc_backend.SeatError):
         oc_backend.connect(wait=False)
