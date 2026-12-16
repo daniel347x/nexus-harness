@@ -41,6 +41,16 @@ class _FakeRoom:
         self._desk_error = desk_error
         self.seat_by_number_calls: list[tuple[str, int]] = []
 
+    def session(self, session_id: str, *, live: bool = False):
+        for row in (*self._open_sessions, *self._overlapping_sessions):
+            if row.get("id") == session_id:
+                return {"ok": True, "data": row}
+        return {
+            "ok": False,
+            "code": "not_found",
+            "error": {"code": "not_found", "message": f"session not found: {session_id}"},
+        }
+
     def open_sessions(self, *, engine=None, role=None, live=False):
         items = [
             s for s in self._open_sessions
