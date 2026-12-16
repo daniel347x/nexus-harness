@@ -1357,7 +1357,7 @@ def _default_start_daily_seat(
 #   id=oc-engine@daily,
 #   slice_labels=opc-engine,opc-addressing,opc-engine-check,
 #   kind=ast,
-#   comment=oc.sh engine daily (U4-P10 duty 4, Design §5.1 act 5): without --direct delegates to systemctl start oc-engine-daily.service so the unit attests job:oc-engine-daily; --direct enforces I-16 counted-session check and Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW]) via sessions.request_close on started_by_job='job:oc-engine-daily' + primary notice, then starts one session with parent=NULL and brief ending in stop --close (zero folder scan, lock file, or tripwire read).,
+#   comment=oc.sh engine daily (U4-P10 duty 4, Design §5.1 act 5): without --direct delegates to systemctl start oc-engine-daily.service so the unit attests job:oc-engine-daily; --direct reads open daily sessions solely via Room.open_sessions(live=False) for Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW]) via sessions.request_close + primary notice, delegates daily concurrency admission strictly to core I-16 sessions.start (zero private sessions SQL scan), and starts one session with parent=NULL and brief ending in stop --close.,
 # ]
 def daily(
     now: float | None = None,
@@ -1368,7 +1368,6 @@ def daily(
     run_systemctl: Callable[..., Any] | None = None,
     start_seat: Callable[..., dict[str, Any]] | None = None,
     close_engine: Callable[[Mapping[str, Any]], Any] | None = None,
-    read_proc: Callable[..., str] | None = None,
     env: Mapping[str, Any] | None = None,
     catalog: Mapping[str, Any] | None = None,
     run_root: Path | None = None,
@@ -1402,11 +1401,12 @@ def daily(
             return {"state": "failed", "code": done.returncode, "command": cmd, "reason": detail}
         return {"state": "delegated", "code": 0, "command": cmd, "reason": f"started {DAILY}.service"}
 
+    import oc_backend
     from engine.msg.store import Mail
-    from engine.state import close_write_modules, process as state_process, sessions as state_sessions
+    from engine.room import Room
+    from engine.state import StateRefused, close_write_modules, sessions as state_sessions
     from engine.store import Store
 
-    proc_oracle = state_process.read_process if read_proc is None else read_proc
     engine_closer = _stop_daily_session_engine if close_engine is None else close_engine
     eff_env = os.environ if env is None else env
 
@@ -1414,86 +1414,74 @@ def daily(
     target_store = Store.open() if owned else store
     cutoffs: list[dict[str, Any]] = []
     try:
-        # Inspect counted daily rows strictly from core `sessions` (zero folder scan, zero lock file).
-        rows = [
-            dict(r)
-            for r in target_store.read(
-                "SELECT * FROM sessions WHERE started_by_job = 'job:oc-engine-daily' ORDER BY started_at ASC, id ASC"
-            )
-        ]
-        for row in rows:
+        # Read open daily rows strictly via Room.open_sessions(live=False) for the 1-hour cutoff only;
+        # concurrency admission (open and close-requested-but-alive rows) is owned solely by core I-16 sessions.start.
+        room = Room.over(target_store)
+        open_ans = room.open_sessions(live=False)
+        if not isinstance(open_ans, Mapping) or open_ans.get("ok") is not True:
+            err_info = open_ans.get("error") if isinstance(open_ans, Mapping) else {}
+            return {
+                "state": "failed",
+                "code": 1,
+                "reason": str((err_info or {}).get("code") or "room_read_failed"),
+                "detail": str((err_info or {}).get("message") or "Room.open_sessions failed"),
+                "cutoffs": cutoffs,
+            }
+        open_daily = sorted(
+            (
+                dict(item)
+                for item in (open_ans.get("items") or ())
+                if item.get("started_by_job") == "job:oc-engine-daily"
+            ),
+            key=lambda r: (float(r["started_at"]) if r.get("started_at") is not None else 0.0, str(r.get("id") or "")),
+        )
+        for row in open_daily:
             sid = str(row["id"])
-            if row["close_requested_at"] is None:
-                started_at = float(row["started_at"])
-                age_s = ts - started_at
-                if age_s >= DAILY_CUTOFF_S:
-                    # Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW], D4-6): close via attested job:oc-engine-daily.
-                    with target_store.write(close_write_modules()) as tx:
-                        state_sessions.request_close(
-                            tx,
-                            session=sid,
-                            attested_actor=True,
-                            env=eff_env,
-                            now=ts,
-                        )
-                    stop_res = engine_closer(row)
-                    notice_row, _created = Mail(target_store, clock=lambda: ts).send(
-                        kind="notice",
-                        to="role:primary",
-                        key=f"daily-cutoff:{sid}",
-                        body=(
-                            f"oc-engine-daily one-hour cutoff ([ap:MGS0KW]): closed daily session {sid} "
-                            f"after {int(age_s)}s (started_by_job='job:oc-engine-daily'); "
-                            "run marked timed out and will be redone cleanly with no data loss."
-                        ),
-                        delivery="steer",
-                        wake="now",
-                        attested_actor=True,
-                        act="own_failure",
-                        env=eff_env,
-                        now=ts,
-                    )
-                    cutoffs.append(
-                        {
-                            "session": sid,
-                            "age_s": age_s,
-                            "notice_id": int(notice_row["id"]),
-                            "stop_result": stop_res,
-                        }
-                    )
-                    # If Claude/Neon process is still alive/not known after stop, it stays counted until gone.
-                    if row["engine"] in ("claude", "antigravity"):
-                        after_state = proc_oracle(row["pid"], row["pid_start"], row["boot_id"])
-                        if after_state in ("alive", "not known"):
-                            return {
-                                "state": "refused",
-                                "code": 1,
-                                "reason": "daily_session_counted",
-                                "session": sid,
-                                "process": after_state,
-                                "cutoffs": cutoffs,
-                            }
-                    continue
+            if row.get("started_at") is None:
                 return {
-                    "state": "refused",
+                    "state": "failed",
                     "code": 1,
-                    "reason": "daily_session_counted",
+                    "reason": "started_at_not_recorded",
                     "session": sid,
                     "cutoffs": cutoffs,
                 }
-
-            # Close already requested: still counted while Claude/Neon process reads alive or not known (D4-6).
-            if row["engine"] in ("claude", "antigravity"):
-                pstate = proc_oracle(row["pid"], row["pid_start"], row["boot_id"])
-                if pstate in ("alive", "not known"):
-                    return {
-                        "state": "refused",
-                        "code": 1,
-                        "reason": "daily_session_counted",
+            started_at = float(row["started_at"])
+            age_s = ts - started_at
+            if age_s >= DAILY_CUTOFF_S:
+                # Dan's 1-hour no-data-loss cutoff ([ap:MGS0KW], D4-6): close via attested job:oc-engine-daily.
+                with target_store.write(close_write_modules()) as tx:
+                    state_sessions.request_close(
+                        tx,
+                        session=sid,
+                        attested_actor=True,
+                        env=eff_env,
+                        now=ts,
+                    )
+                stop_res = engine_closer(row)
+                notice_row, _created = Mail(target_store, clock=lambda: ts).send(
+                    kind="notice",
+                    to="role:primary",
+                    key=f"daily-cutoff:{sid}",
+                    body=(
+                        f"oc-engine-daily one-hour cutoff ([ap:MGS0KW]): closed daily session {sid} "
+                        f"after {int(age_s)}s (started_by_job='job:oc-engine-daily'); "
+                        "run marked timed out and will be redone cleanly with no data loss."
+                    ),
+                    delivery="steer",
+                    wake="now",
+                    attested_actor=True,
+                    act="own_failure",
+                    env=eff_env,
+                    now=ts,
+                )
+                cutoffs.append(
+                    {
                         "session": sid,
-                        "process": pstate,
-                        "cutoffs": cutoffs,
+                        "age_s": age_s,
+                        "notice_id": int(notice_row["id"]),
+                        "stop_result": stop_res,
                     }
+                )
 
         run_id = datetime.fromtimestamp(ts, timezone.utc).strftime("DP-%Y%m%d-%H%M%S")
         folder = root / run_id
@@ -1502,14 +1490,25 @@ def daily(
         (folder / "brief.md").write_text(brief_text + "\n", encoding="utf-8")
 
         starter = _default_start_daily_seat if start_seat is None else start_seat
-        receipt = starter(
-            store=target_store,
-            run_id=run_id,
-            folder=folder,
-            brief_text=brief_text,
-            env=eff_env,
-            catalog=catalog,
-        )
+        try:
+            receipt = starter(
+                store=target_store,
+                run_id=run_id,
+                folder=folder,
+                brief_text=brief_text,
+                env=eff_env,
+                catalog=catalog,
+            )
+        except (StateRefused, oc_backend.SeatError) as exc:
+            code = getattr(exc, "code", None) or "start_refused"
+            detail = getattr(exc, "message", None) or str(exc)
+            return {
+                "state": "refused",
+                "code": 1,
+                "reason": str(code),
+                "detail": str(detail),
+                "cutoffs": cutoffs,
+            }
         return {
             "state": "started",
             "code": 0,
