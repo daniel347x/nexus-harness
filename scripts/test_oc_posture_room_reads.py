@@ -385,7 +385,7 @@ def test_posture_decides_nothing_and_has_no_band(tmp_path, monkeypatch):
     import oc_usage_api
 
     def fake_read_provider(name, **kwargs):
-        assert kwargs.get("wake") is False
+        assert "wake" not in kwargs and "force" not in kwargs
         if name == "kimi":
             return {"ok": True, "provider": "kimi", "windows": [{"id": "5h", "percent_used": 12.0}], "balances": []}
         raise RuntimeError("socket refused")
@@ -668,10 +668,27 @@ def test_statements_program_reads_room_seat_and_session_with_requested_model():
                     "program:[ap:PROG2]", 1, 0, 0,
                 ),
             )
+            tx.execute(
+                "INSERT INTO sessions "
+                "(id, engine, program, role, seat, holds_seat, covered_seq, close_requested_at, close_on_done) "
+                "VALUES ('ses_primary', 'opencode', NULL, 'manager', 'role:primary', 1, 0, NULL, 0)"
+            )
 
-        alloc.create_queue_entry(row={"queue_key": "[ap:PROG1]", "program": "[ap:PROG1]", "class": "critical", "care": "strict"})
-        alloc.create_queue_entry(row={"queue_key": "[ap:PROG2]", "program": "[ap:PROG2]", "class": "important", "care": "flexible"})
-        alloc.create_queue_entry(row={"queue_key": "[ap:PROG3]", "program": "[ap:PROG3]", "class": "background", "care": "open"})
+        alloc.create_queue_entry(
+            row={"queue_key": "[ap:PROG1]", "program": "[ap:PROG1]", "class": "critical", "care": "strict"},
+            caller="ses_primary",
+            env={},
+        )
+        alloc.create_queue_entry(
+            row={"queue_key": "[ap:PROG2]", "program": "[ap:PROG2]", "class": "important", "care": "flexible"},
+            caller="ses_primary",
+            env={},
+        )
+        alloc.create_queue_entry(
+            row={"queue_key": "[ap:PROG3]", "program": "[ap:PROG3]", "class": "background", "care": "open"},
+            caller="ses_primary",
+            env={},
+        )
 
         room = Room.over(store)
         p1 = stmts._program("[ap:PROG1]", room=room)

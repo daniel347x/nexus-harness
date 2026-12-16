@@ -844,7 +844,7 @@ def test_unreadable_or_refused_pool_passed_over_by_name_never_cached(tmp_path: P
 
         def live_read(name: str, **kwargs):
             calls.append(name)
-            assert kwargs.get("force") is True and kwargs.get("wake") is False
+            assert "force" not in kwargs and "wake" not in kwargs
             if name == "opencode-go":
                 if go_fails[0]:
                     raise RuntimeError("HTTP 429 rate limited")
