@@ -1,6 +1,7 @@
 """Real-ext4, real-SQLite & real-Git end-to-end tests for scripts/backup/engine.py (MasterSpec [ap:K22O85])."""
 from __future__ import annotations
 
+import ast
 import contextlib
 import dataclasses
 import hashlib
@@ -54,8 +55,14 @@ class _FixedClock:
         return self.dt.astimezone()
 
 
-def _ports(dt: datetime) -> BackupPorts:
-    return BackupPorts(_FakeSystemd(), vault.DefaultLibrarySettingsPort(), vault.DefaultSudoReadPort(), _FixedClock(dt))
+def _ports(dt: datetime, *, due_ring_port=None) -> BackupPorts:
+    return BackupPorts(
+        _FakeSystemd(),
+        vault.DefaultLibrarySettingsPort(),
+        vault.DefaultSudoReadPort(),
+        _FixedClock(dt),
+        due_ring_port=(due_ring_port if due_ring_port is not None else (lambda *a, **kw: [])),
+    )
 
 
 def _create_sqlite(db_path: Path, rows: list[tuple[int, str]]) -> None:
@@ -204,8 +211,15 @@ def _make_engine_fixture(tmp_path: Path, *, with_git: bool = False, with_library
         "ladder": {"15m": 2, "hourly": 2, "6h": 2, "daily": 2, "weekly": 2, "monthly": 2},
         "max_removals_per_run": 4,
         "shrink": {"limit": 0.3, "min_files": 5, "tree_min_bytes": 1024, "db_min_bytes": 1024},
-        "stale_minutes": {"15m": 45, "daily": 1560, "library": 1560, "library_weekly": 11520, "verify": 11520},
-        "busy_fail_minutes": {"default": 40, "daily": 60, "library": 180, "verify": 90},
+        "backup_due_s": {
+            "15m": 2700,
+            "1h": 9000,
+            "6h": 25200,
+            "daily": 93600,
+            "library-daily": 93600,
+            "library-weekly-transcripts": 691200,
+            "verify": 691200,
+        },
         "stage_reserve_bytes": 1024 * 1024,
         "gzip_workers": 2,
         "groups": groups,
@@ -631,11 +645,11 @@ def test_six_hour_lock_wait_seconds_selected_for_6h_and_waits_out_daily_overlap(
     assert "-6h" in entry["snapshot"]
 
 
-# ---------------------------------------------------------------- W2: Library catch-up under tier="library" ([ap:QUGRSG])
+# ---------------------------------------------------------------- W2 / U8-P9: Library catch-up lock ordering (no current-run.json)
 
 
 def test_library_catch_up_releases_tier_lock_and_runs_as_library(tmp_path, monkeypatch):
-    """W2: 1h --library-catch-up closes/releases its tier lock, then builds under run.lock tier=library with live current-run."""
+    """W2 + U8-P9: 1h --library-catch-up releases its tier lock before building under run.lock tier=library, writing zero current-run.json."""
     cat, _cfg, _home, local_root, state_dir, _dec = _make_engine_fixture(tmp_path, with_library=True)
     cat = dataclasses.replace(
         cat,
@@ -644,88 +658,45 @@ def test_library_catch_up_releases_tier_lock_and_runs_as_library(tmp_path, monke
     t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)  # 07:00 local: past 05:15, outside SyncBack's 08:45-09:15 window
     assert engine.library_due(cat, t0) is True
 
-    def current_run() -> dict:
-        return json.loads((local_root / "receipts" / "current-run.json").read_text(encoding="utf-8"))
-
-    acquisitions: list[tuple[str, float, dict | None]] = []
+    acquisitions: list[tuple[str, float]] = []
     locked_seen: dict[str, dict] = {}
     real_run_lock = vault.run_lock
 
     @contextlib.contextmanager
     def spy_lock(cat_, wait_seconds, tier):
-        try:
-            before: dict | None = current_run()
-        except FileNotFoundError:
-            before = None
-        acquisitions.append((tier, wait_seconds, before))
+        acquisitions.append((tier, wait_seconds))
         with real_run_lock(cat_, wait_seconds, tier) as lock:
             yield lock
 
-    def fake_library_locked(cat_, root_, started_, entry_, weekly_, dry_run_, ports_):
+    def fake_library_locked(cat_, root_, started_, entry_, weekly_, dry_run_, ports_, *, writer_unit="job:wsl-backup-library"):
         locked_seen["lock"] = json.loads((state_dir / "run.lock").read_text(encoding="utf-8"))
-        locked_seen["current"] = current_run()
+        locked_seen["writer_unit"] = writer_unit
         entry_.update(outcome="ok", finished_at=engine.iso(ports_.clock.utc_now()))
         return 0, entry_
 
-    published: list[tuple[str | None, str | None, str | None]] = []
-    real_publish = health.publish_health
-
-    def spy_publish(verdict, root_, **kwargs):
-        doc = json.loads((Path(root_) / "receipts" / "current-run.json").read_text(encoding="utf-8"))
-        published.append((verdict.published_by_tier, doc.get("state"), doc.get("tier")))
-        return real_publish(verdict, root_, **kwargs)
-
     monkeypatch.setattr(engine, "run_lock", spy_lock)
     monkeypatch.setattr(engine, "_library_locked", fake_library_locked)
-    monkeypatch.setattr(engine, "publish_health", spy_publish)
 
     code, entry = run_tier(cat, "1h", _ports(t0), library="catch-up")
     assert code == 0, entry
 
-    # (a) run.lock's holder names the Library build, never the 1h tier.
+    # (a) run.lock's holder names the Library build, and writer_unit preserves the calling 1h unit.
     assert locked_seen["lock"]["tier"] == "library"
     assert locked_seen["lock"]["pid"] == os.getpid()
-    # (b) current-run.json reports the live Library build, never "finished" underneath it.
-    assert locked_seen["current"]["state"] == "running"
-    assert locked_seen["current"]["tier"] == "library"
-
-    # W2 postcondition 1: the 1h lock was released, and its current-run.json closed, BEFORE Library work began.
-    assert [(tier, doc and doc.get("state"), doc and doc.get("tier")) for tier, _wait, doc in acquisitions] == [
-        ("1h", None, None),
-        ("library", "finished", "1h"),
-    ]
-    assert acquisitions[1][1] == 0  # catch-up waits 0 s: it never blocks behind a Library run
-
-    # (c) a concurrent 15m busy check at +45 min sees an expected skip and exit 0 (not the 40-min default failure).
-    holder = dict(locked_seen["lock"], started_at=engine.iso(t0))
-    skip_code, skip_entry = engine._busy_skip(
-        cat,
-        {"busy": True, "holder": holder},
-        {"snapshot": "20261209T1245Z-15m", "tier": "15m", "started_at": engine.iso(t0 + timedelta(minutes=45))},
-        local_root,
-        "probe 15m",
-        t0 + timedelta(minutes=45),
-    )
-    assert (skip_code, skip_entry["outcome"], skip_entry["expected"]) == (0, "skipped", True)
-    assert skip_entry["holder"]["tier"] == "library"
-
-    # (d) the post-Library health publish happens only after current-run.json is closed to "finished".
-    assert ("library", "finished", "library") in published
-    assert not [p for p in published if p[0] == "library" and p[1] != "finished"]
-
-    # The tier entry keeps the Library summary and the catch-up ran through run_library.
+    assert locked_seen["writer_unit"] == "job:wsl-backup-1h"
+    # (b) No current-run.json side file is ever written.
+    assert not (local_root / "receipts" / "current-run.json").exists()
+    # (c) The 1h lock was released before Library work acquired run.lock with wait 0.
+    assert acquisitions == [("1h", cat.daily_lock_wait_seconds), ("library", 0)]
     assert entry["library"]["outcome"] == "ok"
-    assert acquisitions[0][0] == "1h" and acquisitions[1][0] == "library"
 
 
 def test_library_catch_up_fast_path_when_not_due_writes_nothing(tmp_path, monkeypatch):
-    """W2: catch_up=True with library_due False takes no run.lock and touches no current-run.json."""
+    """W2 + U8-P9: catch_up=True with library_due False takes no run.lock and writes no receipt."""
     cat, _cfg, _home, local_root, _state, _dec = _make_engine_fixture(tmp_path, with_library=True)
     t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
     receipts = local_root / "receipts"
     receipts.mkdir(parents=True, exist_ok=True)
-    (receipts / "current-run.json").write_text(json.dumps({"state": "sentinel", "tier": "sentinel"}), encoding="utf-8")
-    before = (receipts / "current-run.json").read_bytes()
 
     calls: list[str] = []
 
@@ -739,19 +710,17 @@ def test_library_catch_up_fast_path_when_not_due_writes_nothing(tmp_path, monkey
 
     assert run_library(cat, _ports(t0), catch_up=True) == (0, None)
     assert calls == []
-    assert (receipts / "current-run.json").read_bytes() == before
+    assert not (receipts / "current-run.json").exists()
     assert not (receipts / "library-last-run.json").exists()
 
 
 def test_library_catch_up_clean_skip_when_library_already_holds_lock(tmp_path, monkeypatch):
-    """W2: catch-up waits 0 s and clean-skips (exit 0) when run.lock is already held as tier="library"."""
+    """W2 + U8-P9: catch-up waits 0 s and clean-skips (exit 0) when run.lock is already held."""
     cat, _cfg, _home, local_root, _state, _dec = _make_engine_fixture(tmp_path, with_library=True)
     t0 = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
     assert engine.library_due(cat, t0) is True
     receipts = local_root / "receipts"
     receipts.mkdir(parents=True, exist_ok=True)
-    (receipts / "current-run.json").write_text(json.dumps({"state": "sentinel", "tier": "sentinel"}), encoding="utf-8")
-    before = (receipts / "current-run.json").read_bytes()
     built: list[str] = []
 
     def fake_library_locked(*_args, **_kwargs):
@@ -772,20 +741,20 @@ def test_library_catch_up_clean_skip_when_library_already_holds_lock(tmp_path, m
     assert (code, entry["outcome"], entry["expected"]) == (0, "skipped", True)
     assert calls == [("library", 0)]
     assert built == []
-    assert (receipts / "current-run.json").read_bytes() == before
+    assert not (receipts / "current-run.json").exists()
 
 
 def test_run_tier_always_library_delegates_only_after_tier_lock_released(tmp_path, monkeypatch):
-    """W2: library="always" delegates to run_library after the tier's lock is released and its current-run.json closed."""
+    """W2 + U8-P9: library="always" delegates to run_library after the tier's lock is released, writing no current-run.json."""
     cat, _cfg, _home, local_root, _state, _dec = _make_engine_fixture(tmp_path)
     t0 = datetime(2026, 12, 9, 10, 0, tzinfo=timezone.utc)
     seen: dict[str, object] = {}
 
-    def fake_run_library(cat_, ports_, *, weekly=None, dry_run=False, catch_up=False):
+    def fake_run_library(cat_, ports_, *, weekly=None, dry_run=False, catch_up=False, writer_unit=None):
         with vault.run_lock(cat_, 0, "probe") as probe:
             seen["tier_lock_free"] = not probe["busy"]
         seen["catch_up"] = catch_up
-        seen["current_run"] = json.loads((cat_.local_root / "receipts" / "current-run.json").read_text(encoding="utf-8"))
+        seen["writer_unit"] = writer_unit
         return 0, {"set": "probe-library", "outcome": "ok"}
 
     monkeypatch.setattr(engine, "run_library", fake_run_library)
@@ -793,9 +762,139 @@ def test_run_tier_always_library_delegates_only_after_tier_lock_released(tmp_pat
     assert code == 0, entry
     assert seen["tier_lock_free"] is True
     assert seen["catch_up"] is False
-    assert seen["current_run"]["state"] == "finished"
-    assert seen["current_run"]["tier"] == "15m"
+    assert seen["writer_unit"] == "job:wsl-backup-15m"
+    assert not (local_root / "receipts" / "current-run.json").exists()
     assert entry["library"] == {"set": "probe-library", "outcome": "ok", "reason": None, "error": None}
+
+
+# ---------------------------------------------------------------- Unit 8 O7: clock-free _busy_skip, library_due, AST no-suppress/no-sqlite_master, X-12 gate
+
+
+def test_busy_skip_records_holder_never_failed_by_age(tmp_path):
+    """U8-P9: _busy_skip always records outcome=skipped, expected=True, exit 0 regardless of holder age."""
+    cat, _cfg, _home, local_root, _state, _dec = _make_engine_fixture(tmp_path)
+    t_old = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+    t_now = t_old + timedelta(hours=24)  # 24h old holder — never turned into 'failed' by age!
+    holder = {"pid": 9876, "tier": "15m", "started_at": engine.iso(t_old)}
+    entry = {"snapshot": "20261209T1000Z-15m", "tier": "15m", "started_at": engine.iso(t_now)}
+    code, out = engine._busy_skip(cat, {"busy": True, "holder": holder}, entry, local_root, "probe 15m", t_now)
+    assert code == 0
+    assert out["outcome"] == "skipped"
+    assert out["expected"] is True
+    assert out["error"] is None
+    assert out["holder"] == holder
+    assert "pid 9876" in out["reason"] and "15m" in out["reason"]
+    assert not (local_root / "receipts" / "current-run.json").exists()
+
+
+def test_library_due_syncback_predicate_and_calendar_date(tmp_path):
+    """U8-P9: library_due uses explicit SyncBack predicate, local calendar date, and raises on corrupt library-last-run.json."""
+    cat, _cfg, _home, local_root, _state, _dec = _make_engine_fixture(tmp_path, with_library=True)
+    local_tz = datetime.now().astimezone().tzinfo
+    assert local_tz is not None
+
+    # Before 05:15 local -> not due.
+    assert engine.library_due(cat, datetime(2026, 12, 9, 5, 14, tzinfo=local_tz)) is False
+    # Inside SyncBack window (08:45-09:15 local) -> not due (explicit SyncBackWindowError predicate).
+    assert engine.library_due(cat, datetime(2026, 12, 9, 8, 50, tzinfo=local_tz)) is False
+    # Outside SyncBack window, after 05:15 -> due.
+    t_ok = datetime(2026, 12, 9, 9, 20, tzinfo=local_tz)
+    assert engine.library_due(cat, t_ok) is True
+
+    # Missing library root marker -> False and recorded in named problems list.
+    bad_cat = dataclasses.replace(cat, library_root=tmp_path / "uninitialized-lib")
+    probs: list[str] = []
+    assert engine.library_due(bad_cat, t_ok, problems=probs) is False
+    assert len(probs) == 1 and "library_due:" in probs[0]
+
+    # Failed run on YESTERDAY's local calendar date -> still due today!
+    last_path = local_root / "receipts" / "library-last-run.json"
+    last_path.parent.mkdir(parents=True, exist_ok=True)
+    yesterday_failed = datetime(2026, 12, 8, 23, 55, tzinfo=local_tz).astimezone(timezone.utc)
+    last_path.write_text(json.dumps({"outcome": "failed", "started_at": engine.iso(yesterday_failed)}), encoding="utf-8")
+    assert engine.library_due(cat, t_ok) is True
+
+    # Failed run on TODAY's local calendar date -> not due today!
+    today_failed = datetime(2026, 12, 9, 5, 35, tzinfo=local_tz).astimezone(timezone.utc)
+    last_path.write_text(json.dumps({"outcome": "failed", "started_at": engine.iso(today_failed)}), encoding="utf-8")
+    assert engine.library_due(cat, t_ok) is False
+
+    # Corrupt library-last-run.json MUST raise loudly (never swallowed to {}).
+    last_path.write_text("{corrupt json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        engine.library_due(cat, t_ok)
+
+
+def test_no_suppress_and_no_sqlite_master_in_catalog_and_engine(tmp_path):
+    """U8-P9: zero contextlib.suppress and zero sqlite_master in catalog.py / engine.py; _probable_owner is 'unknown'; PRAGMA table_list scans rowid and WITHOUT ROWID tables."""
+    for rel in ("backup/catalog.py", "backup/engine.py"):
+        src_path = SCRIPTS_DIR / rel
+        text = src_path.read_text(encoding="utf-8")
+        assert "sqlite_master" not in text, f"forbidden sqlite_master in {rel}"
+        tree = ast.parse(text, filename=str(src_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "suppress":
+                raise AssertionError(f"forbidden .suppress in {rel}:{node.lineno}")
+            if isinstance(node, ast.Name) and node.id == "suppress":
+                raise AssertionError(f"forbidden suppress in {rel}:{node.lineno}")
+
+    assert engine._probable_owner("google-chrome-for-testing") == "unknown"
+    assert engine._probable_owner("anything") == "unknown"
+
+    # Prove sqlite_secret_counts works cleanly via PRAGMA table_list on both rowid and WITHOUT ROWID tables.
+    db_path = tmp_path / "scan.sqlite3"
+    con = sqlite3.connect(str(db_path))
+    try:
+        con.execute("CREATE TABLE normal_t (id INTEGER PRIMARY KEY, body TEXT)")
+        con.execute("INSERT INTO normal_t VALUES (1, 'contains_secret_token_abcdef123456')")
+        con.execute("CREATE TABLE kv_t (k TEXT PRIMARY KEY, v TEXT) WITHOUT ROWID")
+        con.execute("INSERT INTO kv_t VALUES ('k1', 'contains_secret_token_abcdef123456')")
+        con.commit()
+    finally:
+        con.close()
+    counts = engine.sqlite_secret_counts(db_path, [(b"secret_token_abcdef123456", "tok")], workers=1)
+    assert counts["normal_t"] == {"tok": 1}
+    assert counts["kv_t"] == {"tok": 1}
+
+
+def test_install_or_show_units_enforces_x12_registry_gate_and_no_history_coupling(tmp_path, monkeypatch):
+    """X-12 + U8-P9: install_or_show_units verifies every discovered timer against [[units]] and has zero history_capture_units coupling."""
+    src_text = (SCRIPTS_DIR / "backup" / "engine.py").read_text(encoding="utf-8")
+    assert "history_capture_units" not in src_text
+
+    # Real config/field_ownership.toml admits all 6 discovered wsl-backup-*.timer units.
+    _all_units, timers = engine.discover_units()
+    assert len(timers) == 6
+    matched = engine._verify_timers_in_unit_registry(timers)
+    assert set(matched) == set(timers)
+    assert all(row["manager"] == "system" and row["halt_class"] == "pause" for row in matched.values())
+
+    # Missing timer row refuses loudly before any sudo/install write!
+    bad_reg = tmp_path / "missing-unit.toml"
+    bad_reg.write_text(
+        '[[units]]\nunit = "wsl-backup-15m.service"\nowner_unit = "unit8"\nmanager = "system"\nclass = "timer_job"\ntimer = "wsl-backup-15m.timer"\nhalt_class = "pause"\n',
+        encoding="utf-8",
+    )
+    sudo_calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(engine, "_sudo_cmd", lambda *cmd, **kw: (sudo_calls.append(cmd), "")[1])
+    with pytest.raises(engine.GuardError, match="absent"):
+        engine.install_or_show_units({"user": "tester", "home": str(tmp_path)}, install=True, ownership_config=bad_reg)
+    assert sudo_calls == []
+
+    # Wrong manager refuses loudly before any sudo/install write!
+    wrong_mgr = tmp_path / "wrong-mgr.toml"
+    wrong_mgr.write_text(
+        "\n".join(
+            f'[[units]]\nunit = "{t.removesuffix(".timer")}.service"\nowner_unit = "unit8"\n'
+            f'manager = "{"user" if t == "wsl-backup-15m.timer" else "system"}"\n'
+            f'class = "timer_job"\ntimer = "{t}"\nhalt_class = "pause"\n'
+            for t in timers
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(engine.GuardError, match="manager='user'"):
+        engine.install_or_show_units({"user": "tester", "home": str(tmp_path)}, install=True, ownership_config=wrong_mgr)
+    assert sudo_calls == []
 
 
 # ---------------------------------------------------------------- WO1: missing_required is never a good copy ([ap:T5RPDX])
