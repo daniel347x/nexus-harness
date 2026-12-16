@@ -80,10 +80,13 @@ def test_grok_expired_or_rejected_token_returns_auth_needed_with_renew_hint_no_w
 
 
 def test_grok_refresh_fails_closed_when_check_in_s_absent_from_seat_roles_toml(tmp_path):
-    # Real repo config/seat_roles.toml currently omits "oc_usage_grok.refresh" (Desk D-469).
+    # Private seat_roles.toml omitting "oc_usage_grok.refresh" fails closed (zero code default).
+    missing_toml = tmp_path / "seat_roles_missing.toml"
+    missing_toml.write_text("[check_in_s]\nworker = 3600\n", encoding="utf-8")
     called = []
     with pytest.raises(api.ProviderError, match="grok_refresh_check_in_s_not_configured"):
         grok.refresh(
+            seat_roles_path=missing_toml,
             dispatch=lambda **kw: called.append(kw),
             fetch=lambda *a: pytest.fail("must not read when check_in_s missing"),
         )
@@ -95,6 +98,12 @@ def test_grok_refresh_fails_closed_when_check_in_s_absent_from_seat_roles_toml(t
     with pytest.raises(api.ProviderError, match="grok_refresh_check_in_s_not_configured"):
         grok.refresh(seat_roles_path=bad_toml, dispatch=lambda **kw: called.append(kw))
     assert called == []
+
+
+def test_grok_refresh_reads_declared_check_in_s_from_repo_seat_roles_toml():
+    # Desk D-922 / DR-20261216-124 declares [check_in_s]."oc_usage_grok.refresh" = 300 in config/seat_roles.toml.
+    value = grok._refresh_check_in_s()
+    assert type(value) is int and value == 300
 
 
 def test_grok_refresh_dispatches_one_rowed_worker_without_close_on_done_then_reads_live(tmp_path):

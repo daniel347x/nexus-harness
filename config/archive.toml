@@ -1,4 +1,6 @@
 # Sealed-program archival retention horizons in integer days (design §11.5 item 4 [ap:C8KTHG]).
-# Dan or the Manager writes each program kind's horizon here before C7; there is no code default.
+# Explicitly declared by Manager/Desk before C7 (Desk D-922 / DR-20261216-124); there is no code default.
 
 [archive_sealed_after_days]
+full = 1
+quick = 2
