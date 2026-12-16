@@ -179,7 +179,7 @@ def compose_manager(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Build the 4a oc.sh steer CLI parser (separate --rules/--writes/--asks; cut flags removed)."""
+    """Build the steer CLI for a new send or a standalone core mail resend."""
     ap = argparse.ArgumentParser(
         usage="oc.sh steer [program | --manager [T] | --sid S] --file F (--rules | --writes | --asks) [options]",
         description="Send one keyed steer or ask through Mail.send.",
@@ -194,7 +194,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Manager route: bare/current/inbox -> role:inbox, desk -> role:desk, primary -> role:primary, or session id",
     )
-    ap.add_argument("--file", required=True, help="UTF-8 steer text file ('-' = stdin)")
+    ap.add_argument("--file", help="UTF-8 steer text file ('-' = stdin); required for a new send")
 
     kind = ap.add_mutually_exclusive_group()
     kind.add_argument("--rules", action="store_true", help="ruling steer (kind='steer')")
@@ -232,8 +232,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tripwire", action="store_true", help="speak as attested Sentinel tripwire unit")
 
     ap.add_argument("--about", metavar="REF", default=None, help="structured message reference written to messages.ref (D4-12)")
-    # Accepted so pending-design flags refuse visibly by pending ID rather than looking cut or being dropped.
-    ap.add_argument("--resend", metavar="M-N", default=None, help="PENDING 2q: resend via oc.sh room mail resolve")
+    ap.add_argument("--resend", metavar="M-N", default=None, help="resolve not known mail through the Room resend producer")
     return ap
 
 
@@ -340,12 +339,6 @@ def _read_only_tx(store: Store) -> Any:
             return _Cursor(list(store.read(sql, args)))
 
     return _Tx()
-
-
-def _check_pending_flags(args: argparse.Namespace) -> str | None:
-    if getattr(args, "resend", None) is not None:
-        return "pending_2q: --resend routes through oc.sh room mail resolve (PENDING 2q)"
-    return None
 
 
 # @beacon[
@@ -729,10 +722,24 @@ def _run_impl(
         else:
             print(msg, file=sys.stderr)
 
-    pending = _check_pending_flags(args)
-    if pending is not None:
-        _err(f"REFUSED: {pending}")
-        return EXIT_CLI_REFUSED
+    if getattr(args, "resend", None) is not None:
+        import oc_room
+
+        owned_store = Store.open(create=False) if store is None else None
+        try:
+            room = Room.over(owned_store if owned_store is not None else store)
+            answer = oc_room.resolve_mail(room, args.resend, "resend", env=env)
+        except (StateRefused, IdentityRefused) as exc:
+            _err(f"REFUSED: {exc}")
+            return EXIT_ATTENTION
+        except ValueError as exc:
+            _err(f"REFUSED: invalid_argument: {exc}")
+            return EXIT_CLI_REFUSED
+        finally:
+            if owned_store is not None:
+                owned_store.close()
+        out(oc_room.present(answer, "mail"))
+        return 0
 
     if not (args.rules or args.writes or args.asks):
         _err("REFUSED: invalid_argument: one of --rules, --writes, or --asks is required")
@@ -1133,7 +1140,7 @@ def _run_impl(
 #   id=oc_steer@run,
 #   slice_labels=opc-basic,opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Single 4a+U4-P9+M2+M4 oc.sh steer execution path: rejects cut and remaining pending flags (--resend pending_2q, --manager NNN-x pending D4-24(b)) visibly, wires --about REF into messages.ref (D4-12) and --manager NNN via Room.seat_by_number('role:primary', int(NNN)), resolves caller by I-3, enforces --tripwire unconditionally (strictly job:oc-tripwire, --asks only, current role:primary only, <=8000 chars), supports kept --follow-up [ap:X] with --rules (composing follow-up [ap:X]:), pre-checks Room.message_by_key before capture, resolves target strictly by argument, validates --desk NNN and --allocator speaker flags against held I-3 seats and seat_number, enforces read-only manager_admission for Manager targets (S1 self-send admitted; core-closed Manager rows refused target_closed), runs G7 context guard via oc_ask.context_reading/context_guard on direct session targets, files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
+#   comment=Single 4a+U4-P9+M2+M4 oc.sh steer execution path: --resend calls oc_room.resolve_mail once and reports its Room state and returned reason without sending or waiting; keeps --manager NNN-x pending D4-24(b), wires --about REF into messages.ref (D4-12) and --manager NNN via Room.seat_by_number('role:primary', int(NNN)), resolves caller by I-3, enforces --tripwire unconditionally (strictly job:oc-tripwire, --asks only, current role:primary only, <=8000 chars), supports kept --follow-up [ap:X] with --rules (composing follow-up [ap:X]:), pre-checks Room.message_by_key before capture, resolves target strictly by argument, validates --desk NNN and --allocator speaker flags against held I-3 seats and seat_number, enforces read-only manager_admission for Manager targets (S1 self-send admitted; core-closed Manager rows refused target_closed), runs G7 context guard via oc_ask.context_reading/context_guard on direct session targets, files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer only for new sends when requested.,
 # ]
 def run(
     args: argparse.Namespace,
@@ -1145,7 +1152,7 @@ def run(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], Any] = time.sleep,
 ) -> int:
-    """Run one 4a+U4-P9 oc.sh steer command and return its CLI exit code."""
+    """Send one steer or resolve one not known message through Room; return its CLI exit code."""
     return _run_impl(args, store=store, env=env, capture=capture, freeze=freeze, clock=clock, sleep=sleep)
 
 

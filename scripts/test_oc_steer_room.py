@@ -963,7 +963,6 @@ def test_pending_flags_refuse_loudly_without_silent_drop(
         caller_env = _seed_session(store, "ses_pend_1")
         f = _write_text(tmp_path, "p.md", "Pending check.")
         cases = [
-            (["--manager", "--writes", "--resend", "M-1", "--file", str(f)], "pending_2q"),
             (["--manager", "420-a", "--writes", "--file", str(f)], "pending_d4_24"),
         ]
         for cli, expected_code in cases:
@@ -2896,7 +2895,7 @@ def test_manager_nnn_resolves_primary_by_seat_number_refusing_none(
         assert rc_zero == oc_steer.EXIT_CLI_REFUSED
         assert "invalid_argument" in capsys.readouterr().err
 
-        # 5. --manager NNN-x keeps exact pending refusal naming D4-24 (b); --resend stays pending_2q.
+        # 5. --manager NNN-x keeps exact pending refusal naming D4-24 (b).
         capsys.readouterr()
         rc_sub = oc_steer.run(
             oc_steer.build_parser().parse_args(
@@ -2909,15 +2908,104 @@ def test_manager_nnn_resolves_primary_by_seat_number_refusing_none(
         err_sub = capsys.readouterr().err
         assert "pending_d4_24" in err_sub and "D4-24 (b)" in err_sub
 
-        capsys.readouterr()
-        rc_resend = oc_steer.run(
-            oc_steer.build_parser().parse_args(
-                ["--manager", "--writes", "--resend", "M-1", "--file", str(f)]
-            ),
-            store=store,
-            env=cur_env,
-        )
-        assert rc_resend == oc_steer.EXIT_CLI_REFUSED
-        assert "pending_2q" in capsys.readouterr().err
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("sealed", [False, True])
+def test_steer_resend_uses_one_room_producer_without_send_or_wait(tmp_path, monkeypatch, capsys, sealed):
+    import oc_room
+
+    with _open_store(tmp_path) as store:
+        env = _seed_session(store, "ses_resend_sender")
+        _seed_program(store, "[ap:RESEND]", lifecycle="sealed" if sealed else "open")
+        mid = _seed_steer_resend_attempt(store)
+        calls, statements = [], []
+        producer = oc_room.resolve_mail
+
+        def resolve(room, target, action, *, env=None):
+            calls.append((target, action, env))
+            return producer(room, target, action, env=env)
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("Resend must not send, capture, freeze, sleep or wait for delivery")
+
+        monkeypatch.setattr(oc_room, "resolve_mail", resolve)
+        monkeypatch.setattr(Mail, "send", forbidden)
+        monkeypatch.setattr(oc_steer, "observe_message", forbidden)
+        args = oc_steer.build_parser().parse_args(["--resend", f"M-{mid}", "--wait", "--max", "60"])
+        store.db.set_trace_callback(statements.append)
+        assert oc_steer.run(args, store=store, env=env, capture=forbidden, freeze=forbidden, sleep=forbidden) == 0
+        store.db.set_trace_callback(None)
+        assert calls == [(f"M-{mid}", "resend", env)]
+        assert sum(sql.upper().startswith("BEGIN IMMEDIATE") for sql in statements) == 1
+        row = dict(store.read("SELECT * FROM messages WHERE id = ?", (mid,))[0])
+        state, why = ("returned", "sealed") if sealed else ("waiting", None)
+        assert row["state"] == state and row["returned_why"] == why and row["claims"] == 4
+        for field in (
+            "passed_to", "native_id", "generation", "claim_pid", "claim_start", "claim_boot",
+            "rang_on", "marked_at", "refused_at", "refused_why", "replied_at", "reply_error",
+        ):
+            assert row[field] is None, field
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 1
+        output = capsys.readouterr()
+        assert output.err == ""
+        assert output.out.strip() == f"M-{mid} · resend · {state} · returned why {why or 'none'}"
+
+
+def _seed_steer_resend_attempt(store, *, state="not known", engine="opencode"):
+    _seed_session(store, "resend_target", engine=engine, program="[ap:RESEND]", generation=1)
+    with store.write("state") as tx:
+        if engine == "claude":
+            tx.execute("UPDATE sessions SET row = 'RESEARCH.explain' WHERE id = 'resend_target'")
+        return tx.execute(
+            """INSERT INTO messages (
+                key, kind, sender, "to", body, wake, delivery, created_at, state, claims,
+                passed_to, native_id, generation, claim_pid, claim_start, claim_boot,
+                rang_on, marked_at, refused_at, refused_why, replied_at, reply_error
+            ) VALUES (
+                'resend-attempt', 'steer', 'ses_resend_sender', 'program:[ap:RESEND]',
+                'An uncertain steer.', 'now', 'steer', 100.0, ?, 4,
+                'resend_target', 'native-1', 1, 123, 456, 'private-boot',
+                'time', 101.0, 102.0, 'Earlier refusal', 103.0, 'Lost reply'
+            )""",
+            (state,),
+        ).lastrowid
+
+
+@pytest.mark.parametrize(
+    "case, code",
+    [
+        ("anonymous", "no_identity"), ("outsider", "no_authority"),
+        ("waiting", "invalid_state"), ("missing", "not_found"), ("bad_id", "invalid_argument"),
+        ("antigravity", "generation_held_neon_not_known"),
+        ("claude", "generation_held_to_subscription_room"),
+    ],
+)
+def test_steer_resend_preserves_named_core_refusals(tmp_path, capsys, case, code):
+    with _open_store(tmp_path) as store:
+        env = _seed_session(store, "ses_resend_sender")
+        other = _seed_session(store, "ses_resend_other")
+        _seed_program(store, "[ap:RESEND]")
+        mid = _seed_steer_resend_attempt(
+            store,
+            state="waiting" if case == "waiting" else "not known",
+            engine=case if case in ("antigravity", "claude") else "opencode",
+        )
+        before = dict(store.read("SELECT * FROM messages WHERE id = ?", (mid,))[0])
+        target = "bad" if case == "bad_id" else ("M-99999" if case == "missing" else f"M-{mid}")
+        caller = {} if case == "anonymous" else (other if case == "outsider" else env)
+        args = oc_steer.build_parser().parse_args(["--resend", target])
+        assert oc_steer.run(args, store=store, env=caller) != 0
+        output = capsys.readouterr()
+        assert output.out == "" and output.err.startswith(f"REFUSED: {code}: ")
+        assert dict(store.read("SELECT * FROM messages WHERE id = ?", (mid,))[0]) == before
+
+
+def test_steer_new_send_still_requires_file(tmp_path, capsys):
+    with _open_store(tmp_path) as store:
+        env = _seed_session(store, "ses_missing_body")
+        args = oc_steer.build_parser().parse_args(["--manager", "--writes"])
+        assert oc_steer.run(args, store=store, env=env) == oc_steer.EXIT_CLI_REFUSED
+        assert "--file must not be empty" in capsys.readouterr().err
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
