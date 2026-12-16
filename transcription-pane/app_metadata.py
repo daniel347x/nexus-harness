@@ -8,7 +8,6 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tomllib
@@ -27,6 +26,7 @@ from memory import ids as memory_ids
 import model_catalog
 import note_saves
 import marks
+import oc_standing
 import seat_roles
 import standing_agents
 import tool_diff
@@ -97,34 +97,10 @@ def _source(path: Path, read: Callable[[], Any]) -> Any:
         raise MetadataUnavailableError(str(path), str(error)) from error
 
 
-_HELD_KEYS = ("title", "dock", "template", "ladder", "row", "target", "grace")
-_ROLE_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
-
-
 def _declared_held_roles(path: Path) -> list[str]:
-    """The held role names in the static standing-role declarations, read from the TOML per call.
-
-    A role is held when it declares the full held shape and no adopt/elect rule; an adopted or elected
-    role's holder is read elsewhere. Anything else refuses to load rather than being guessed."""
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
-    roles = data.get("role")
-    if not isinstance(roles, dict) or not roles:
-        raise ValueError("standing_roles needs a [role.<name>] table")
-    held = []
-    for name, body in roles.items():
-        if not _ROLE_NAME.fullmatch(name):
-            raise ValueError(f"standing_roles role name {name!r} is not lowercase snake_case")
-        if not isinstance(body, dict):
-            raise ValueError(f"standing_roles [role.{name}] is not a table")
-        if "adopt" in body or "elect" in body:
-            continue
-        missing = [key for key in _HELD_KEYS if key not in body]
-        if missing:
-            raise ValueError(
-                f"standing_roles [role.{name}] declares no adopt/elect rule and is missing {', '.join(missing)}"
-            )
-        held.append(name)
-    return sorted(held)
+    """The recoverable standing role names in config/standing_roles.toml via oc_standing.load_standing_roles."""
+    roles = oc_standing.load_standing_roles(path)
+    return sorted(name for name, role in roles.items() if role.recoverable)
 
 
 def _pointers(path: Path) -> dict[str, dict[str, str]]:
@@ -164,11 +140,17 @@ def _standing(config: Path) -> list[dict[str, Any]]:
     return result
 
 
+def _providers(path: Path) -> dict[str, Any]:
+    """Read provider descriptors directly from disk per call, bypassing process-level LRU hits."""
+    allocator_providers.load_provider_data.cache_clear()
+    return allocator_providers.descriptor_dict(path=path)
+
+
 # @beacon[
 #   id=opc-pane@build_metadata,
 #   slice_labels=opc-app-surface,opc-pane,opc-marks,opc-programs,
 #   kind=ast,
-#   comment=Assemble the commit-pinned App metadata v1 payload from all twelve owning descriptor families; read and validate all backing configuration files directly per call (including config/seat_roles.toml via seat_roles.load_seat_roles and config/actors.toml via actors_vocab.load_actors_vocab for stamp_rows.roles), fail-closed with source-specific errors, and export only declarative JSON. Provider descriptors are read per call with no file-time cache witness and the commit read carries no wall-clock timeout.,
+#   comment=Assemble the commit-pinned App metadata v1 payload from all twelve owning descriptor families; read and validate all backing configuration files directly per call (including config/seat_roles.toml via seat_roles.load_seat_roles, config/actors.toml via actors_vocab.load_actors_vocab, and config/standing_roles.toml via oc_standing.load_standing_roles), fail-closed with source-specific errors, and export only declarative JSON. Provider descriptors are read per call with no file-time cache witness and the commit read carries no wall-clock timeout.,
 # ]
 def build_metadata(*, config_dir: Path | None = None, commit: str | None = None) -> dict[str, Any]:
     """Build all twelve families from their authorities; any unavailable source fails the whole payload."""
@@ -183,7 +165,7 @@ def build_metadata(*, config_dir: Path | None = None, commit: str | None = None)
         lambda: (model_catalog.app_metadata_projection() if config_dir is None
                  else model_catalog.app_metadata_projection(path=model_path)),
     )
-    providers = _source(provider_path, lambda: allocator_providers.descriptor_dict(path=provider_path))
+    providers = _source(provider_path, lambda: _providers(provider_path))
     seat_roles_doc = _source(seat_roles_path, lambda: seat_roles.load_seat_roles(path=seat_roles_path))
     actors_doc = _source(actors_path, lambda: actors_vocab.load_actors_vocab(path=actors_path))
     all_roles = list(seat_roles_doc["roles"]["all"])

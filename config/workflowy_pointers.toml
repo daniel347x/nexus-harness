@@ -7,6 +7,13 @@ name = "Allocator"
 dock_name = "🎛️ ALLOCATOR"
 history = "its Dock in 📄 View: each Allocator-NNN page with its ⏱️ wake records"
 
+[standing_agents.desk]
+dock = "[ap:S1GYXQ]"
+icon = "🛎️"
+name = "Desk"
+dock_name = "🖼️ DESK DECISION REPORTS"
+history = "its Dock in 📄 View: explained Desk decision reports"
+
 [standing_agents.inbox]
 dock = "5d596123"
 icon = "📥"
