@@ -3178,6 +3178,7 @@ def _run_opencode_self_fork(
     env: Mapping[str, Any] | None,
     config_path: Path | None,
     catalog: Mapping[str, Any] | None,
+    ring_to: str | None = None,
     provider_data_path: Path | str | None = None,
     openrouter_preflight_reader: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -3463,12 +3464,13 @@ def _run_opencode_self_fork(
             env=env,
         )
         m1_id = int(m1_row["id"])
+        eff_ring_to = ring_to if ring_to is not None else caller_id
         ring_row, _c2 = state_messages.send_message(
             tx,
             kind="ring",
             body=f"self-fork {new_id} finished M-{m1_id}",
-            key=f"ring:{caller_id}:{m1_id}",
-            to=caller_id,
+            key=f"ring:{eff_ring_to}:{m1_id}",
+            to=eff_ring_to,
             delivery="steer",
             sender=caller_id,
             wake=f"covered:{m1_id}",
@@ -3561,6 +3563,12 @@ def _start_self_fork(
             body = "\n".join(parts)
             m1_key = f"self-fork:{caller_id}:{uuid.uuid4().hex}"
 
+        ring_to: str | None = (
+            "role:primary"
+            if fork_role == "manager_fork" and caller_row.get("seat") == "role:primary"
+            else None
+        )
+
         if engine == "opencode":
             out = _run_opencode_self_fork(
                 store=target_store,
@@ -3575,6 +3583,7 @@ def _start_self_fork(
                 env=env,
                 config_path=config_path,
                 catalog=eff_catalog,
+                ring_to=ring_to,
                 provider_data_path=provider_data_path,
                 openrouter_preflight_reader=openrouter_preflight_reader,
             )
@@ -3637,6 +3646,7 @@ def _start_self_fork(
             host=host,
             fork_base=caller_id,
             override_context=override_context,
+            ring_to=ring_to,
             cwd=cwd,
         )
         out.setdefault("program", caller_row.get("program"))
@@ -3649,7 +3659,7 @@ def _start_self_fork(
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Manager self-fork (role=manager_fork) across Claude, Neon, and OpenCode: attests caller via I-3, enforces LOCKED R9 fork_context_limit + --override-context, forwards caller.pool and OpenRouter preflight on OpenCode with zero dead alloc widening, and surfaces Claude host parent_login_not_kept.,
+#   comment=Manager self-fork (role=manager_fork) across Claude, Neon, and OpenCode: attests caller via I-3, routes primary Manager covered: wake rings to role:primary so hand-overs never strand wakes, enforces LOCKED R9 fork_context_limit + --override-context, forwards caller.pool and OpenRouter preflight on OpenCode with zero dead alloc widening, and surfaces Claude host parent_login_not_kept.,
 # ]
 def start_manager_fork(
     *,

@@ -886,6 +886,11 @@ def test_f5_hooks_x1_birth_resume_base_x2_x3_x5_x6_x13(tmp_path: Path) -> None:
                 core_row=_core_row("ses-oc-mgr", engine="opencode", role="manager", seat="role:primary"),
                 now=1000.0,
             )
+            state_sessions.start(
+                tx,
+                core_row=_core_row("ses-oc-mgr-nonprim", engine="opencode", role="manager", seat=None),
+                now=1000.0,
+            )
             with pytest.raises(StateRefused) as bad_flags:
                 state_sessions.start(
                     tx,
@@ -904,12 +909,18 @@ def test_f5_hooks_x1_birth_resume_base_x2_x3_x5_x6_x13(tmp_path: Path) -> None:
         assert w1_dl["message"]["to"] == "role:inbox"
         assert w1_dl["message"]["key"] == "deadline:agy-w1:1"
 
+        agy_mgr_dl = room.deadline("agy-mgr")["data"]
+        assert agy_mgr_dl["deadline_n"] == 0 and agy_mgr_dl["deadline_id"] is None and agy_mgr_dl["message"] is None
         assert room.auto_resume_intent("agy-mgr")["data"]["auto_resume_on_mail"] == 0
         assert room.auto_resume_intent("agy-noar")["data"]["auto_resume_on_mail"] == 0
         oc_dl = room.deadline("ses-oc-mgr")["data"]
         assert oc_dl["auto_resume_on_mail"] == 0
-        assert oc_dl["message"]["sender"] == "ses-oc-mgr"
-        assert oc_dl["message"]["to"] == "role:inbox"
+        assert oc_dl["deadline_n"] == 0 and oc_dl["deadline_id"] is None and oc_dl["message"] is None
+        oc_nonprim_dl = room.deadline("ses-oc-mgr-nonprim")["data"]
+        assert oc_nonprim_dl["auto_resume_on_mail"] == 0
+        assert oc_nonprim_dl["deadline_n"] == 1
+        assert oc_nonprim_dl["message"]["sender"] == "ses-oc-mgr-nonprim"
+        assert oc_nonprim_dl["message"]["to"] == "role:primary"
 
         # Claude role='base' birth + real X3 work + resume monotonic deadline_n + base-gone supersession + X6 close.
         x1_hook = exts.get_hook("F5", "X1")
@@ -1054,7 +1065,7 @@ def test_f5_hooks_x1_birth_resume_base_x2_x3_x5_x6_x13(tmp_path: Path) -> None:
         assert (d_closed["state"], d_closed["returned_why"]) == ("returned", "session_closed")
         assert (g_closed["state"], g_closed["returned_why"]) == ("returned", "session_closed")
 
-        # X2 seating (case 4 role:primary) retains live deadline when already live, issues when none live.
+        # X2 seating: role:primary is exempt from automatic deadlines; non-primary seats issue when none live.
         with store.write(seat_write_modules()) as tx:
             _seed_session(tx, "ses-mgr-2", engine="opencode", role="manager")
             state_sessions.seat(
@@ -1073,9 +1084,31 @@ def test_f5_hooks_x1_birth_resume_base_x2_x3_x5_x6_x13(tmp_path: Path) -> None:
                 now=1080.0,
             )
         mgr2_dl = room.deadline("ses-mgr-2")["data"]
-        assert mgr2_dl["deadline_n"] == 1
-        assert mgr2_dl["message"]["sender"] == "ses-mgr-2"
-        assert mgr2_dl["message"]["to"] == "role:inbox"
+        assert mgr2_dl["deadline_n"] == 0 and mgr2_dl["deadline_id"] is None and mgr2_dl["message"] is None
+
+        with store.write(seat_write_modules()) as tx:
+            _seed_session(tx, "ses-desk-x2", engine="opencode", role="desk")
+            state_sessions.seat(
+                tx,
+                seat="role:desk",
+                session="ses-desk-x2",
+                expect_holder=None,
+                number=1,
+                first_input={
+                    "key": "first:desk-x2",
+                    "kind": "steer",
+                    "sender": "ses-mgr-2",
+                    "body": "boot desk",
+                    "delivery": "steer",
+                },
+                caller="ses-mgr-2",
+                env={},
+                now=1085.0,
+            )
+        desk_x2_dl = room.deadline("ses-desk-x2")["data"]
+        assert desk_x2_dl["deadline_n"] == 1
+        assert desk_x2_dl["message"]["sender"] == "ses-mgr-2"
+        assert desk_x2_dl["message"]["to"] == "role:primary"
 
         # X5 stop: waiting renews deadline; clean done with nothing owed returns deadline with why='covered';
         # close=True is a no-op (X6 already returned as session_closed).

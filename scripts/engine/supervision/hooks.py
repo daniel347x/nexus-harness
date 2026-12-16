@@ -96,7 +96,7 @@ def _birth_default_auto_resume(
 #   id=engine.supervision.hooks@build_f5_fillers,
 #   slice_labels=opc-engine,opc-mail,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=F5 CoreExtensions filler factory binding X1/X2/X3/X5/X6/X13/X19/X20 to BoundFillerContext (prefixes deadline:, base-gone:): monotonic deadlines and base-gone rings under CH-S senders, Desk D-711/M-208 auto_resume_on_mail birth intent, X1(phase='record') recovered_generations write after X20 admission, read-only Room-backed X20 recovery gate (CQ-K4) and X19 seat-cutoff gate (SW-1), and explicit no-op X13 accepting the core spool read_offset.,
+#   comment=F5 CoreExtensions filler factory binding X1/X2/X3/X5/X6/X13/X19/X20 to BoundFillerContext (prefixes deadline:, base-gone:): monotonic deadlines (exempting role=base and seat=role:primary from automatic check-in deadlines) and base-gone rings under CH-S senders, Desk D-711/M-208 auto_resume_on_mail birth intent, X1(phase='record') recovered_generations write after X20 admission, read-only Room-backed X20 recovery gate (CQ-K4) and X19 seat-cutoff gate (SW-1), and explicit no-op X13 accepting the core spool read_offset.,
 # ]
 def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
     """Build F5's 8 executable `CoreExtensions` hooks bound to `ctx`."""
@@ -181,6 +181,8 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
                         now=ts,
                     )
                 return None
+            if eff_seat == "role:primary":
+                return None
 
             eff_until = until_override if until_override is not None else (ts + check_in_seconds(role))
             to = reporting_seat_for(role, seat=eff_seat, started_by_job=started_by_job)
@@ -238,6 +240,8 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
                         now=ts,
                     )
                 return None
+            if eff_seat == "role:primary":
+                return None
 
             if state_sessions.owes_work(tx, session) and not Deadlines.has_live_deadline(tx, session):
                 eff_until = until_override if until_override is not None else (ts + check_in_seconds(role))
@@ -282,6 +286,9 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         ).fetchone()
         if srow is None or srow["role"] == "base":
             return None
+        if seat == "role:primary":
+            Deadlines._ensure_row(tx, session)
+            return None
         if Deadlines.has_live_deadline(tx, session):
             return None
 
@@ -312,6 +319,8 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         now: float,
     ) -> None:
         if message.get("sender") == "job:oc-base-warm" or root.get("sender") == "job:oc-base-warm":
+            return None
+        if session.get("seat") == "role:primary":
             return None
         sid = session["id"]
         if Deadlines.has_live_deadline(tx, sid):
@@ -354,6 +363,8 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
             return None
 
         if kind == "waiting" or owes_work:
+            if srow["seat"] == "role:primary":
+                return None
             ts = float(now)
             Deadlines._ensure_row(tx, caller)
             eff_until = ts + check_in_seconds(srow["role"])

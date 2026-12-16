@@ -36,4 +36,4 @@ template = ""
 ladder = ""
 row = "MANAGER"
 recoverable = false
-instructions = "Read Manager Sessions instructions `adee3c89` and renew your deadline with `oc.sh checkin`. `role:primary` is never auto-recovered by `job:oc-standing-recover`."
+instructions = "Read Manager Sessions instructions `adee3c89`. `role:primary` is never auto-recovered by `job:oc-standing-recover`."

@@ -1947,8 +1947,8 @@ async function openNewManager(here = false) {
   form.hidden = false;
   const focused = document.activeElement, focusDocument = form.ownerDocument, formFocused = focusDocument.activeElement;
   const busy = isClaudeManager() && state.claudeManager?.liveState ? claudeBusy(state.claudeManager.liveState) : '';
-  newManagerStatus(busy ? 'Note: '+state.claudeTarget.title+' is busy ('+busy+'). It keeps running; the new Manager is a separate conversation.' :
-    'A fresh conversation with today’s Manager prompt; its first message goes out when it is ready. The current Manager keeps running untouched.');
+  newManagerStatus(busy ? 'Note: '+state.claudeTarget.title+' is busy ('+busy+'). It keeps running; close the live primary Manager first before launching a new primary (or use ↳ Sub-session).' :
+    'A fresh primary Manager conversation with today’s Manager prompt; its first message goes out when it is ready. Close any live primary Manager first (or use ↳ Sub-session to run alongside it).');
   void loadFirstMessages(true).catch(e => newManagerStatus('Default first messages unavailable ('+e.message+'); a launch now sends none.', true));
   try {
     const d = await claudeRequest('/api/claude/launch-defaults');
@@ -2022,7 +2022,7 @@ async function newManagerRuntime() {
   if (nm('opencode-new-settings')) nm('opencode-new-settings').hidden=!openCode;
   if (!openCode) {
     applyNativeRuntimeChoices(runtime);
-    if (runtime === 'antigravity') newManagerStatus('Neon (Antigravity) · native Manager (idle Send; runtime controls off) · model choices confirmed at setup · the current Manager keeps running untouched.');
+    if (runtime === 'antigravity') newManagerStatus('Neon (Antigravity) · native Manager (idle Send; runtime controls off) · model choices confirmed at setup · close any live primary Manager first (or use ↳ Sub-session).');
     return true;
   }
   newManagerStatus('OpenCode launch uses POST /api/launch-manager with the runtime chosen here; model choices are not recorded in app metadata.');
@@ -2062,7 +2062,9 @@ async function launchNewManager(given={}) {
   const opening = given.opening ?? await newManagerOpening(name);
   if (opening) launch.opening = opening;
   const previous = state.claudeTarget?.title || null;
-  newManagerStatus('Launching ' + name + ' …' + (previous ? ' ' + previous + ' keeps running untouched.' : ''));
+  newManagerStatus('Launching ' + name + ' …' + (subSessionOf !== null
+    ? (previous ? ' ' + previous + ' keeps running untouched.' : '')
+    : ' Close any live primary Manager first — launching a new primary is refused (409 primary_already_seated) while a live primary holds role:primary.'));
   try {
     const body = {
       operationId,
