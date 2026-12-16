@@ -365,7 +365,7 @@ def test_openrouter_cash_rung_admitted_and_passed_over_when_refused(tmp_path: Pa
         assert protected.passed_over[0]["reason"] == "excluded_family"
 
         # 4. Still respects closed_pools (closed_families=['openrouter']).
-        _seed_program_policy(store, "[ap:P00009]", closed_families=["openrouter"])
+        _seed_policy(store, "[ap:P00009]", closed_families=["openrouter"])
         closed = posture.choose_seat("helper", "[ap:P00009]", None, None, None, True, room=room)
         assert closed.agent == "quick-haiku55-high"
         assert closed.passed_over[0]["reason"] == "pool_closed"
@@ -411,7 +411,7 @@ def test_explicit_openrouter_cash_admitted_with_openrouter_pool_and_respects_rul
         assert bare_choice.pool == "openrouter"
 
         # Explicit OpenRouter cash still respects closed_pools and excluded_families.
-        _seed_program_policy(store, "[ap:P00010]", closed_families=["openrouter"])
+        _seed_policy(store, "[ap:P00010]", closed_families=["openrouter"])
         with pytest.raises(posture.SeatChoiceError) as closed_exc:
             posture.choose_seat(
                 "helper",
