@@ -48,11 +48,13 @@ def _open_store() -> Store:
     store = Store.memory()
     schema.ensure(store)
     from engine.login import schema as login_schema
+    from engine.operations import schema as operations_schema
     from engine.purge import schema as purge_schema
     from engine.supervision import schema as supervision_schema
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
     login_schema.ensure(store)
+    operations_schema.ensure(store)
     return store
 
 
@@ -906,7 +908,11 @@ def test_start_x11_admission_all_three_engines_fails_closed_on_missing_catalog(t
     store = _open_store()
     try:
         mod_name = "_test_2c_sc_x11"
-        _register_filler_module(monkeypatch, mod_name, {"make_f1": lambda ctx: {"X1": lambda tx, **kw: None}})
+        _register_filler_module(
+            monkeypatch, mod_name,
+            {"make_f1": lambda ctx: {"X1": lambda tx, **kw: None},
+             "make_f8": lambda ctx: {"X7": lambda tx, **kw: None}},
+        )
         cfg = _write_ownership_toml(
             tmp_path,
             fillers_toml=(
@@ -914,6 +920,11 @@ def test_start_x11_admission_all_three_engines_fails_closed_on_missing_catalog(t
                 f'piece = "F1"\n'
                 f'factory = "{mod_name}:make_f1"\n'
                 f'interfaces = ["X1"]\n'
+                f'[[extension_fillers]]\n'
+                f'piece = "F8"\n'
+                f'factory = "{mod_name}:make_f8"\n'
+                f'interfaces = ["X7"]\n'
+                f'store_modules = []\n'
             ),
         )
         monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)

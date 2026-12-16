@@ -210,7 +210,7 @@ def _write_fake_cli(
         "        if sub == 'initialize':\n"
         "            body = {'account': {'email': email}, 'stored_login_organization_uuid': org_uuid}\n"
         "        elif sub == 'get_settings':\n"
-        "            body = {'applied': {'model': req_model, 'effort': 'high'}, 'errors': [], 'withheld': False, 'apiProvider': 'firstParty'}\n"
+        "            body = {'applied': {'model': req_model, 'effort': 'high', 'apiProvider': 'firstParty'}, 'errors': [], 'withheld': False, 'served_settings_state': 'ok', 'sources': [{'source': 'flagSettings'}]}\n"
         "        else:\n"
         "            body = {}\n"
         "        print(json.dumps({'type': 'control_response', 'response': {'subtype': 'success', 'request_id': rid, 'response': body}}), flush=True)\n"
@@ -253,9 +253,37 @@ class _LoopbackOAuthServer:
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
 
     def start(self, monkeypatch: pytest.MonkeyPatch) -> "_LoopbackOAuthServer":
+        import urllib.error
+        import urllib.request
+
         self.thread.start()
-        monkeypatch.setattr(accounts, "CLAUDE_PROFILE_URL", f"http://127.0.0.1:{self.port}/api/oauth/profile")
-        monkeypatch.setattr(accounts, "CLAUDE_USAGE_URL", f"http://127.0.0.1:{self.port}/api/oauth/usage")
+        profile_url = f"http://127.0.0.1:{self.port}/api/oauth/profile"
+        usage_url = f"http://127.0.0.1:{self.port}/api/oauth/usage"
+        monkeypatch.setattr(accounts, "CLAUDE_PROFILE_URL", profile_url)
+        monkeypatch.setattr(accounts, "CLAUDE_USAGE_URL", usage_url)
+        allowed = {profile_url, usage_url}
+
+        def loopback_get_json(url, headers):
+            # The suite-wide guard in conftest refuses live OAuth fetches; allow only this test server's
+            # exact loopback profile/usage URLs and refuse every other URL loudly.
+            if url not in allowed:
+                raise RuntimeError(f"live Claude OAuth refused in test: non-loopback URL {url!r}")
+            req = urllib.request.Request(url, headers=dict(headers), method="GET")
+            try:
+                with urllib.request.urlopen(req) as resp:
+                    body = resp.read()
+                    status = int(resp.status)
+            except urllib.error.HTTPError as err:
+                body = err.read()
+                status = int(err.code)
+            if not body:
+                return status, None
+            try:
+                return status, json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return status, None
+
+        monkeypatch.setattr(accounts, "_http_get_json", loopback_get_json)
         return self
 
     def stop(self) -> None:
