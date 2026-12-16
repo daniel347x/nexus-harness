@@ -1391,14 +1391,14 @@ def series_core(handle: str) -> str:
 #   id=oc-relay@require_program_hold,
 #   slice_labels=opc-addressing,opc-engine,
 #   kind=ast,
-#   comment=The shared retired-Conductor fence before a relay mutation (arm, resume, cancel, a leg start): one index-only Room.holds through conductor_fence for the series' program. A programless call and every non-Conductor caller pass at once, and a refusal exits 5 before any series or session write.,
+#   comment=The shared retired-Conductor fence before a relay mutation (arm, resume, cancel, a leg start): one index-only Room.holds through conductor_fence for the series' program (forwarding explicit Room/env when given). A programless call and every non-Conductor caller pass at once, and a refusal exits 5 before any series or session write.,
 # ]
-def require_program_hold(program) -> None:
+def require_program_hold(program, *, room: Room | None = None, env: Mapping[str, Any] | None = None) -> None:
     """Refuse a retired Conductor before a relay mutation; a programless or non-Conductor call returns at once."""
     if not program:
         return
     from conductor_fence import require_conductor_hold
-    require_conductor_hold(program)
+    require_conductor_hold(program, environ=env, room=room)
 
 
 def epoch(value):
@@ -2147,7 +2147,7 @@ class Runtime:
     #   id=oc-relay@Runtime.ensure_stage_back_ring,
     #   slice_labels=opc-relay-series,opc-mail,
     #   kind=ast,
-    #   comment=Retry rule (15-s15:74): checks Room.message_by_key for relay-back-ring:<series>:<stage>:attempt<k> and arms covered:BACK to program:[ap:P] via oc_ring.ring_on when absent.,
+    #   comment=Retry rule (15-s15:74): checks Room.message_by_key for oc_ring's waiter-namespaced key ring:<seat>:relay-back-ring:<series>:<stage>:attempt<k> and arms covered:BACK to program:[ap:P] via oc_ring.ring_on with key=relay-back-ring:... when absent.,
     # ]
     def ensure_stage_back_ring(
         self,
@@ -2160,12 +2160,14 @@ class Runtime:
     ) -> bool:
         """Complete a missing BACK ring by key; returns True iff this call newly armed the ring."""
         import oc_ring
+        from engine.msg import vocab
 
         store, room = self._store_and_room()
         canon_prog = canon_ap(program)
         seat = f"program:{canon_prog}"
-        ring_key = f"relay-back-ring:{series}:{stage_name}:attempt{attempt_num}"
-        existing = room.message_by_key(ring_key)
+        ring_key = _stage_back_ring_key(series, stage_name, attempt_num)
+        stored_key = vocab.namespace_key("ring", seat, ring_key)
+        existing = room.message_by_key(stored_key)
         if isinstance(existing, dict) and existing.get("ok") is True and isinstance(existing.get("data"), dict):
             return False
         res = oc_ring.ring_on(
@@ -2675,6 +2677,11 @@ def register_series_artifacts(state: dict, runtime: Runtime) -> None:
     runtime.register_dev_root(program=state["program"], kind="scratch", path=root)
 
 
+def _stage_back_ring_key(series: str, stage_name: str, attempt_num: int) -> str:
+    """Canonical caller key passed to `oc_ring.ring_on` for a stage BACK ring."""
+    return f"relay-back-ring:{series}:{stage_name}:attempt{attempt_num}"
+
+
 def _all_dev_roots(room: Room, program: str) -> list[dict[str, Any]]:
     """Page Room.dev_roots(program=...) to exhaustion."""
     rows: list[dict[str, Any]] = []
@@ -2685,9 +2692,12 @@ def _all_dev_roots(room: Room, program: str) -> list[dict[str, Any]]:
             err = (ans or {}).get("error") if isinstance(ans, dict) else {}
             raise RelayError(f"Room.dev_roots failed for {program}: {err}")
         rows.extend(ans.get("items") or [])
-        if not ans.get("more"):
+        if not ans.get("has_more"):
             break
-        cursor = ans.get("cursor")
+        next_cursor = ans.get("next_cursor")
+        if not next_cursor:
+            raise RelayError(f"Room.dev_roots signalled has_more without next_cursor for {program}")
+        cursor = str(next_cursor)
     return rows
 
 
@@ -3865,6 +3875,13 @@ def _step_audit_stage(store: RelayRun, runtime: Runtime, role: str) -> dict[str,
         store.writer.update_audit_slot(store.series, audit_id, slot_phase="done", finished_at=time.time())
         return {"state": "done"}
 
+    if state.get("cancel_requested"):
+        return {
+            "state": "terminal",
+            "code": finish(store, runtime, "cancelled", f"Series cancelled while {role} auditor was active"),
+            "series": store.series,
+        }
+
     detail = (
         "The finder has not committed finder-complete"
         if role == "finder"
@@ -4562,7 +4579,7 @@ def _evaluate_landed_leg(run: RelayRun, runtime: Runtime, state: dict, leg: dict
 #   id=oc-relay@step_series,
 #   slice_labels=opc-relay-series,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Explicit Conductor relay step act (15-s15:70-74): refuses format-1/2 series with legacy_format, attests program:[ap:P] seat hold, completes any missing BACK rings first, starts stages via choose_seat + dispatch_two_tx + CAS attach on M1.to, releases strictly on passed ring plus committed typed row, and sends at most one keyed BACK steer with zero polling.,
+#   comment=Explicit Conductor relay step act (15-s15:70-74): refuses format-1/2 series with legacy_format, attests program:[ap:P] seat hold, completes any missing BACK rings first, starts stages via choose_seat + dispatch_two_tx + CAS attach on M1.to, releases strictly on passed ring plus committed typed row, honors cancel_requested cleanly as cancelled when a ring passes without a hand-up, and sends at most one keyed BACK steer with zero polling.,
 # ]
 def step_series(run: RelayRun, runtime: Runtime) -> dict[str, Any]:
     """Advance a format-3 relay series by one explicit Conductor act (zero polling, zero daemon)."""
@@ -4691,6 +4708,14 @@ def step_series(run: RelayRun, runtime: Runtime) -> dict[str, Any]:
                     leg["back"]["phase"] = "landed"
                 save_leg(run, leg)
                 continue
+            state = run.read()
+            if state.get("cancel_requested"):
+                detail = f"Series cancelled while leg {leg['leg']} was active; no further BACK or start"
+                return {
+                    "state": "terminal",
+                    "code": finish(run, runtime, "cancelled", detail),
+                    "series": run.series,
+                }
             if back_mid is not None:
                 detail = f"Leg {leg['leg']} submitted no committed hand-up after BACK"
                 run.writer.mark_stage_failed(
@@ -4773,29 +4798,45 @@ def step(args, *, runtime: Runtime | None = None, store: Store | None = None,
     return int(result.get("code", 0))
 
 
-def _active_stage_message(state: dict) -> tuple[str, int] | None:
-    """Return `(stage_name, target_message_id)` for the currently active stage, or None."""
+def _active_stage_message(state: dict) -> tuple[str, int, str | None] | None:
+    """Return `(stage_name, target_message_id, back_ring_key)` for the currently active stage, or None.
+
+    When `back_message_id` is active, `back_ring_key` is the stage's canonical BACK ring key
+    (`relay-back-ring:<series>:<stage>:attempt<k>`, matching `ensure_stage_back_ring`). When M1 is
+    active, `back_ring_key` is `None` so `oc_ring.ring_on` uses `ring:<seat>:<m1_mid>` (matching
+    `dispatch_two_tx` without double-namespacing).
+    """
+    series = state["series"]
     phase = state.get("piece_check_phase") or {}
     if phase.get("active") and phase.get("current"):
         pc = next((c for c in state.get("piece_checks") or [] if c["id"] == phase["current"]), None)
         if pc and pc.get("phase") in ("running", "followup", "resolved"):
-            mid = pc.get("back_message_id") or pc.get("m1_message_id")
-            if mid is not None:
-                return f"piece_check:{pc['id']}", int(mid)
+            stage_name = f"piece_check:{pc['id']}"
+            attempt = int(pc.get("attempt_num") or 1)
+            if pc.get("back_message_id") is not None:
+                return stage_name, int(pc["back_message_id"]), _stage_back_ring_key(series, stage_name, attempt)
+            if pc.get("m1_message_id") is not None:
+                return stage_name, int(pc["m1_message_id"]), None
     if state.get("closing"):
         for role in ("finder", "adjudicator"):
             audit = (state.get("audit_progress") or {}).get(role)
             if audit and audit.get("phase") != "done":
-                mid = audit.get("back_message_id") or audit.get("m1_message_id")
-                if mid is not None:
-                    return f"audit:{role}:{audit['id']}", int(mid)
+                stage_name = f"audit:{role}:{audit['id']}"
+                attempt = int(audit.get("attempt_num") or 1)
+                if audit.get("back_message_id") is not None:
+                    return stage_name, int(audit["back_message_id"]), _stage_back_ring_key(series, stage_name, attempt)
+                if audit.get("m1_message_id") is not None:
+                    return stage_name, int(audit["m1_message_id"]), None
     legs = state.get("legs") or []
     if legs:
         leg = legs[-1]
         if leg.get("phase") in ("running", "back"):
-            mid = leg.get("back_message_id") or leg.get("m1_message_id")
-            if mid is not None:
-                return f"leg{leg['leg']}", int(mid)
+            stage_name = f"leg{leg['leg']}"
+            attempt = int(leg.get("attempt_num") or 1)
+            if leg.get("back_message_id") is not None:
+                return stage_name, int(leg["back_message_id"]), _stage_back_ring_key(series, stage_name, attempt)
+            if leg.get("m1_message_id") is not None:
+                return stage_name, int(leg["m1_message_id"]), None
     return None
 
 
@@ -4803,7 +4844,7 @@ def _active_stage_message(state: dict) -> tuple[str, int] | None:
 #   id=oc-relay@wait,
 #   slice_labels=opc-relay-series,opc-mail,
 #   kind=ast,
-#   comment=Records one seat-addressed oc_ring.ring_on ring on the active stage message for program:[ap:P] and exits immediately with zero polling or sleeping.,
+#   comment=Records one seat-addressed oc_ring.ring_on ring on the active stage message for program:[ap:P] using the stage's canonical BACK/M1 ring key (deduplicating onto ensure_stage_back_ring or dispatch_two_tx with zero duplicate ring rows) and exits immediately with zero polling or sleeping.,
 # ]
 def wait(args, *, store: Store | None = None, env: Mapping[str, Any] | None = None) -> int:
     """Record one seat-addressed ring on the active stage's M1/BACK message and exit immediately."""
@@ -4827,10 +4868,11 @@ def wait(args, *, store: Store | None = None, env: Mapping[str, Any] | None = No
             err = RelayError(f"no_active_stage: {run.series} has no active stage message; call relay step first")
             err.code = "no_active_stage"
             raise err
-        stage_name, target_mid = active
+        stage_name, target_mid, back_ring_key = active
         res = oc_ring.ring_on(
             run.store,
             target_mid,
+            key=back_ring_key,
             body=f"Relay wait ring on {run.series} ({stage_name})",
             env=env,
         )
@@ -4971,8 +5013,10 @@ def cancel(args, *, runtime: Runtime | None = None, store: Store | None = None,
         rt = runtime or Runtime(store=run.store, env=env)
         if rt.store is None:
             rt.store = run.store
+        if env is not None and rt.env is None:
+            rt.env = env
         state = run.read()
-        require_program_hold(state.get("program"))
+        require_program_hold(state.get("program"), room=Room.over(run.store), env=rt.env)
         run.writer.request_cancel(run.series)
         active_sids: list[str] = []
         for leg in state.get("legs") or []:

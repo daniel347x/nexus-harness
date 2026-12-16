@@ -16,6 +16,7 @@ import oc_relay as R
 import oc_seat
 import oc_seat_posture
 from engine.dev_roots.schema import ensure as ensure_dev_roots
+from engine.msg import vocab
 from engine.msg.store import Mail
 from engine.relay.schema import ensure as ensure_relay
 from engine.relay.store import RelayLegacyFormat, RelayStore
@@ -233,6 +234,17 @@ class _MemoryWorkflowyRuntime(R.Runtime):
         ap = f"[ap:DCK{self._seq:04d}]"
         self.notes[ap] = (topic, description)
         return ap
+
+    def replace_slots(self, handle: str, replacements: dict[str, str]) -> int:
+        name, old = self.notes[handle]
+        new = old
+        matched = 0
+        for token, value in replacements.items():
+            if token in new:
+                matched += new.count(token)
+                new = new.replace(token, value)
+        self.notes[handle] = (name, new)
+        return matched
 
 
 def _stub_opencode_leaf(monkeypatch):
@@ -466,7 +478,7 @@ def test_back_once_by_key_across_handoff(tmp_path, monkeypatch):
         assert isinstance(back_mid, int) and back_mid != m1_id
 
         back_key = f"relay-back:{SERIES}:leg1:attempt1"
-        back_ring_key = f"relay-back-ring:{SERIES}:leg1:attempt1"
+        back_ring_key = vocab.namespace_key("ring", seat, f"relay-back-ring:{SERIES}:leg1:attempt1")
         assert room.message_by_key(back_key)["data"]["id"] == back_mid
         assert room.message_by_key(back_key)["data"]["to"] == worker_sid
         back_ring = room.message_by_key(back_ring_key)["data"]
@@ -727,7 +739,7 @@ def test_back_without_ring_completed_by_next_step(tmp_path, monkeypatch):
         run.writer.record_stage_back(
             SERIES, stage_kind="leg", stage_key=1, attempt_num=1, back_message_id=back_mid, reason="missing_handup",
         )
-        back_ring_key = f"relay-back-ring:{SERIES}:leg1:attempt1"
+        back_ring_key = vocab.namespace_key("ring", seat, f"relay-back-ring:{SERIES}:leg1:attempt1")
         assert room.message_by_key(back_ring_key)["ok"] is False
 
         # Next step (even after Conductor handoff) completes the missing BACK ring FIRST without a second BACK steer.
@@ -764,3 +776,194 @@ def test_no_record_kind_or_activity_log_in_unit_8():
         assert "record_kind" not in text, f"record_kind found in {path}"
         assert "activity-YYYY-MM.jsonl" not in text, f"activity-YYYY-MM.jsonl found in {path}"
         assert "tx.event(" not in text, f"tx.event( found in {path}"
+
+
+# ------------------------------------------------------------------ Unit 8 Chain 1 Chunk C (WO-13, WO-15, WO-19)
+
+
+def test_cancel_requested_on_active_leg_back_and_audit_settles_cancelled(tmp_path, monkeypatch):
+    """WO-13: cancel() on active running leg, BACK leg, or active audit settles cleanly as 'cancelled'."""
+    seat = f"program:{PROGRAM}"
+    env = {"OPENCODE_SESSION_ID": COND1}
+
+    # Case 1: Active running leg cancelled before hand-up.
+    s1 = _open_full_store(tmp_path / "case1")
+    _seed_program_and_conductor(s1, cond_sid=COND1)
+    _seed_series(s1, tmp_path / "case1")
+    _stub_opencode_leaf(monkeypatch)
+    rt1 = _MemoryWorkflowyRuntime(s1, env=env)
+    with R.RelayRun(SERIES, store=s1) as run:
+        started = R.step_series(run, rt1)
+        m1_id = started["m1_message_id"]
+        assert R.cancel(argparse.Namespace(series=SERIES), runtime=rt1, store=s1, env=env) == 0
+        _mark_ring_passed(s1, seat=seat, target_mid=m1_id)
+        res = R.step_series(run, rt1)
+        final1 = run.read()
+    assert res["state"] == "terminal"
+    assert final1["state"] == "cancelled"
+    assert final1["outcome"]["reason"] == "cancelled"
+    assert final1["legs"][0]["phase"] != "failed"
+    s1.close()
+
+    # Case 2: Active BACK leg cancelled before hand-up.
+    s2 = _open_full_store(tmp_path / "case2")
+    _seed_program_and_conductor(s2, cond_sid=COND1)
+    _seed_series(s2, tmp_path / "case2")
+    _stub_opencode_leaf(monkeypatch)
+    rt2 = _MemoryWorkflowyRuntime(s2, env=env)
+    with R.RelayRun(SERIES, store=s2) as run:
+        started = R.step_series(run, rt2)
+        _mark_ring_passed(s2, seat=seat, target_mid=started["m1_message_id"])
+        back_res = R.step_series(run, rt2)
+        back_mid = back_res["back_message_id"]
+        assert R.cancel(argparse.Namespace(series=SERIES), runtime=rt2, store=s2, env=env) == 0
+        _mark_ring_passed(s2, seat=seat, target_mid=back_mid)
+        res = R.step_series(run, rt2)
+        final2 = run.read()
+    assert res["state"] == "terminal"
+    assert final2["state"] == "cancelled"
+    assert final2["outcome"]["reason"] == "cancelled"
+    assert final2["legs"][0]["phase"] != "failed"
+    s2.close()
+
+    # Case 3: Active audit stage (finder) cancelled before finder-complete.
+    s3 = _open_full_store(tmp_path / "case3")
+    _seed_program_and_conductor(s3, cond_sid=COND1)
+    wt = tmp_path / "case3" / "wt"
+    scratch = tmp_path / "case3" / "scratch"
+    scratch.mkdir(parents=True, exist_ok=True)
+    base_sha = _init_git_repo(wt)
+    digest = R.prompt_sha256(STANDING_PROMPT)
+    parsed = R.parse_piece_block(STANDING_PROMPT)
+    header = {
+        "program": PROGRAM, "unit": UNIT_AP, "series": 1, "leg": 1,
+        "role": "step-down implementer", "pieces": ["P1"],
+        "standing_prompt": {"ap": PROMPT_AP, "sha256": digest},
+        "clause": "[ap:CLAUSE]", "ruling": None,
+    }
+    RelayStore(s3).create_series(
+        SERIES,
+        program_ap=PROGRAM, unit_ap=UNIT_AP, series_num=1, clause_ap="[ap:CLAUSE]",
+        first_header=header, standing_prompt_ap=PROMPT_AP, standing_prompt_sha256=digest,
+        worktree_path=str(wt), scratch_path=str(scratch), branch="main",
+        base_sha=base_sha, head_sha=base_sha, credited_head_sha=base_sha, record_format=3,
+        options={
+            "worktree": str(wt), "scratch": str(scratch), "legs": 4, "round": False,
+            "audit": "split", "lump": None, "lump_with": None, "overlap": False, "then": "",
+        },
+        cast={
+            "step_down": [TEST_AGENT], "step_up": [], "piece_check": [],
+            "implementer": None, "finder": TEST_AGENT, "adjudicator": TEST_AGENT,
+        },
+        audit_sockets={"finder": "[ap:AFIND1]", "adjudicator": "[ap:AADJU1]"},
+        plan_series=parsed["series"], pieces=parsed["pieces"],
+        standing_lines=R.stored_standing(R.standing_lines(STANDING_PROMPT)),
+        initial_git={"status": "available", "detail": ""},
+        initial_leg={
+            "leg_num": 1, "socket_ap": LEG1_SOCK, "header": header,
+            "status": "prepared", "role": "step-down implementer",
+            "assigned_pieces": ["P1"], "base_sha": base_sha,
+        },
+    )
+    _stub_opencode_leaf(monkeypatch)
+    notes = {
+        LEG1_SOCK: ("Leg 1", "# Leg 1\n\n## Result\nDone."),
+        PROMPT_AP: ("Standing prompt", STANDING_PROMPT),
+        "[ap:AFIND1]": ("Finder", "base ‹relay:base› head ‹relay:head› pre ‹relay:prescreen›"),
+        "[ap:AADJU1]": ("Adjudicator", "base ‹relay:base› head ‹relay:head› pre ‹relay:prescreen›"),
+    }
+    rt3 = _MemoryWorkflowyRuntime(s3, env=env, notes=notes)
+    with R.RelayRun(SERIES, store=s3) as run:
+        leg_start = R.step_series(run, rt3)
+        head_sha = _commit_change(wt, "a.py", "x = 99\n")
+        run.writer.record_handup(
+            SERIES, 1, landing="done", confidence="high", flag="none",
+            head_sha=head_sha, base_sha=base_sha, leg_status="held", pieces_done=["P1"],
+        )
+        _mark_ring_passed(s3, seat=seat, target_mid=leg_start["m1_message_id"])
+        audit_start = R.step_series(run, rt3)
+        assert audit_start["state"] == "waiting"
+        assert audit_start["stage"] == "audit:finder:finder"
+        finder_mid = audit_start["m1_message_id"]
+
+        assert R.cancel(argparse.Namespace(series=SERIES), runtime=rt3, store=s3, env=env) == 0
+        _mark_ring_passed(s3, seat=seat, target_mid=finder_mid)
+        res = R.step_series(run, rt3)
+        final3 = run.read()
+    assert res["state"] == "terminal"
+    assert final3["state"] == "cancelled"
+    assert final3["outcome"]["reason"] == "cancelled"
+    assert final3["audit_progress"].get("partial") is None
+    s3.close()
+
+
+def test_relay_wait_deduplicates_m1_and_back_ring_keys(tmp_path, monkeypatch):
+    """WO-19: oc.sh relay wait during active M1 and active BACK leaves exactly ONE ring row in Room.rings."""
+    store = _open_full_store(tmp_path)
+    _seed_program_and_conductor(store, cond_sid=COND1)
+    _seed_series(store, tmp_path)
+    _stub_opencode_leaf(monkeypatch)
+    seat = f"program:{PROGRAM}"
+    env = {"OPENCODE_SESSION_ID": COND1}
+    room = Room.over(store)
+
+    rt = _MemoryWorkflowyRuntime(store, env=env)
+    with R.RelayRun(SERIES, store=store) as run:
+        started = R.step_series(run, rt)
+        m1_id = started["m1_message_id"]
+
+        # Active M1: calling relay wait deduplicates onto dispatch_two_tx's canonical ring:<seat>:<m1_id>.
+        buf1 = io.StringIO()
+        with redirect_stdout(buf1):
+            rc1 = R.wait(argparse.Namespace(series=SERIES, json=True), store=store, env=env)
+        assert rc1 == 0
+        wait1 = json.loads(buf1.getvalue())
+        assert wait1["ring"]["created"] is False
+        assert wait1["ring"]["key"] == f"ring:{seat}:{m1_id}"
+        m1_rings = [r for r in room.rings(waiter=seat)["items"] if r["wake"] == f"covered:{m1_id}"]
+        assert len(m1_rings) == 1
+
+        # Pass M1 ring with no hand-up -> step_series sends BACK + arms canonical BACK ring.
+        _mark_ring_passed(store, seat=seat, target_mid=m1_id)
+        back_res = R.step_series(run, rt)
+        back_mid = back_res["back_message_id"]
+
+        # Active BACK: calling relay wait deduplicates onto ensure_stage_back_ring's canonical BACK ring key.
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = R.wait(argparse.Namespace(series=SERIES, json=True), store=store, env=env)
+        assert rc2 == 0
+        wait2 = json.loads(buf2.getvalue())
+        expected_back_key = vocab.namespace_key("ring", seat, f"relay-back-ring:{SERIES}:leg1:attempt1")
+        assert wait2["ring"]["created"] is False
+        assert wait2["ring"]["key"] == expected_back_key
+        back_rings = [r for r in room.rings(waiter=seat)["items"] if r["wake"] == f"covered:{back_mid}"]
+        assert len(back_rings) == 1
+    store.close()
+
+
+def test_all_dev_roots_pages_has_more_and_next_cursor(tmp_path):
+    """WO-15 (relay hunk): _all_dev_roots pages Room.dev_roots via has_more/next_cursor and fails loudly on missing cursor."""
+    store = _open_full_store(tmp_path)
+    _seed_program_and_conductor(store, cond_sid=COND1)
+    with store.write("dev_roots") as tx:
+        for idx in range(205):
+            tx.execute(
+                "INSERT INTO dev_roots(root_path, program, kind, repo_path, state, created_by, created_at) "
+                "VALUES (?, ?, 'scratch', NULL, 'active', ?, '2026-12-15T00:00:00Z')",
+                (f"/tmp/relay-paging-test/root-{idx:04d}", PROGRAM, COND1),
+            )
+    room = Room.over(store)
+    rows = R._all_dev_roots(room, PROGRAM)
+    assert len(rows) == 205
+    assert rows[0]["root_path"] == "/tmp/relay-paging-test/root-0000"
+    assert rows[-1]["root_path"] == "/tmp/relay-paging-test/root-0204"
+
+    # Loud failure if has_more is True with missing next_cursor.
+    class _BrokenRoom:
+        def dev_roots(self, **_kwargs):
+            return {"ok": True, "items": [{"root_path": "/tmp/a"}], "has_more": True, "next_cursor": None}
+
+    with pytest.raises(R.RelayError, match="has_more without next_cursor"):
+        R._all_dev_roots(_BrokenRoom(), PROGRAM)  # type: ignore[arg-type]
+    store.close()
