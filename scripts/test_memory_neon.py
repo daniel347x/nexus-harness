@@ -172,3 +172,15 @@ def test_ordinary_neon_worker_does_not_gain_desk_write_authority():
         record_reader=lambda *args: {"labels": {"kind": "seat"}})
     assert details()["category"] == "other"
     assert oc_desk.caller_allowed("DK-own", caller_details=details) == "caller category other may not write Desk records"
+
+
+def test_only_the_desk_configuration_moves_to_neon():
+    cfg = json.loads((Path(__file__).resolve().parents[1] / "config/memory.json").read_text())
+    assert cfg["seats"]["desk"] == {
+        "agent": "quick-neon-xhigh", "model": "antigravity/gemini-4-neon",
+        "effort": "xhigh", "context_target": 0.6}
+    for kind in ("proxy", "claim_writer"):
+        assert cfg["seats"][kind]["agent"] == "quick-sol61-xhigh"
+        assert cfg["seats"][kind]["model"] == "openai/gpt-6.1-sol"
+    assert cfg["desk_reports"]["writer"] == "quick-sol61-xhigh"
+    assert cfg["seats"]["company_helper_agent"] == "quick-sol61-medium"

@@ -18,12 +18,14 @@ Memory seats accept a registered quick `agent` as well as the existing Claude
 `~/.config/opencode-companion/memory.json` overlay wins. The first crunch chose Grok 4.7
 for the Desk and proxy; it ended and its file was retired on 2026-12-13 (`8cd82b088`), so
 the committed defaults in `config/memory.json` apply. During the December 16
-crunch, the Desk, proxy, claim writer and Desk report writer use ordinary
-GPT-6.1 Sol at xhigh, and company-sensitive claim helpers use Sol at medium.
+crunch, the proxy, claim writer and Desk report writer use ordinary GPT-6.1 Sol
+at xhigh, and company-sensitive claim helpers use Sol at medium. The Desk alone
+uses native Neon xhigh, as Dan directed on December 16.
 Removing temporary memory choices returns to these committed defaults, or set a seat's `agent` to `null` in
 the user overlay to use its `model`. An explicit user `model` without an
 `agent` also replaces the temporary agent choice. The superseded no-GPT Desk
-and proxy check is removed for this freeze; the Neon background exclusion remains.
+and proxy check is removed for this freeze. The Neon background exclusion remains
+except for the exact `memory.desk` launcher.
 
 The December 16 `config/claude-crunch.json` selects ordinary Sol for the boom's
 sealed account writer and question selector at xhigh, and its answer checker
@@ -37,6 +39,11 @@ first-input recovery record stay together. Proxy follow-ups use the existing
 steer and cross-backend seat wait owners; caller authorization reads native
 metadata and still limits a Desk to its own run. Previous claim runs and daily
 passes use the shared `seat_turn` reader rather than a Claude-only status call.
+The native Desk branch preserves the same doctrine, run labels and exact first
+input while delegating launch, readiness and Send to the existing Antigravity
+host owner. Its preallocated `agy-` identity and input UUID also drive offer
+receipt recovery. The host's existing Neon start gate, account binding, quiet
+check and drain apply; memory settings never switch a login.
 CLI starts pick up pushed
 code immediately. The resident engine needs `oc.sh engine restart` to load
 OpenCode receipt reconciliation for an interrupted Desk offer.
@@ -306,9 +313,10 @@ It deletes those documents whole, refreshes the L2 `vectors/` cache, and checks
 - Settings: `config/memory.json`, overlaid by `~/.config/opencode-companion/memory.json`.
 
 The Desk, proxy, claim writer and engine daily seat use `memory.seats.start_seat`.
-It refuses Neon before launch even if a user settings overlay names it. Their helpers inherit the same
-background exclusion through the shared quick launcher. Existing non-Neon model and quota rules are unchanged;
-ingest embeddings and sealed note classification remain on their existing hosted and Claude routes.
+Only the `memory.desk` launcher is exempt from the Neon background exclusion.
+Other memory seats and their helpers retain that exclusion through the shared
+launch policy. Existing non-Neon model and quota rules are unchanged; embeddings
+and sealed note classification retain their configured shared routes.
 The Desk's automatic HTML writer is stamped `MGR_TOOL.desk_report`: it keeps report-writer fallback while
 excluding Neon. Ordinary program HTML reports retain `RESEARCH.explain` and their existing model choices.
 

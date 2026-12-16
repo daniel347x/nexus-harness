@@ -2561,8 +2561,10 @@ the architecture paragraph and the `SkyView:` line come from code, then runs `oc
 send-stamp row; exit 3 when the seat's context is full (start a fresh one).
 
 `background_seat_policy` enforces Dan's standing/background Neon exclusion independently of posture and editable or
-cached ladders for the inbox, allocator, watch, memory/Desk seats, automatic Desk report writers, engine daily pass,
+cached ladders for the inbox, allocator, watch, memory seats other than the Desk, automatic Desk report writers, engine daily pass,
 boom finder, sealed writers and background/tool-mode helpers; other model families remain subject only to their existing rules.
+The exact `memory.desk` launcher is exempt under Dan's December 16 instruction;
+its native Neon seat uses the existing host start gate, quiet check and drain.
 Boom gatherers and boom answerers (`MGR_TOOL.boom`, `oc_view.research`, `oc_view.answer`) and wall-clock optimizers,
 Towers and the scheduled once-over (`ANALYST.wallclock`, `ANALYST.tower`) are allowed on Neon again (Dan, 2026-12-11;
 both sides of the Tower may run on Neon), counted as host `job` sessions by `oc.sh neon_switch quiet`/`drain` and
