@@ -47,6 +47,7 @@ import uuid
 import anchor_ids
 import oc_export_layout as L
 import oc_export_manifest as M
+import oc_tripwire
 from oc_export_git import Busy, GitError, Repo
 from published_source import stable_entry
 from workflowy_invocation import tool_error, tool_error_code
@@ -1805,6 +1806,25 @@ def parse_time(text) -> float | None:
 
 # ============================================================================= the timer
 
+def _resolve_timer_manager(*, registry_path: Path | None = None) -> str:
+    row = oc_tripwire.check_timer_registry_for_enable(
+        f"{UNIT}.timer",
+        timer_path=HERE / "systemd" / f"{UNIT}.timer",
+        registry_path=registry_path,
+    )
+    return row["manager"]
+
+
+def _timer_unit_dir(manager: str, *, unit_dir: Path | None = None) -> Path:
+    if unit_dir is not None:
+        return Path(unit_dir)
+    if manager == "system":
+        return UNIT_DIR
+    if manager == "user":
+        return Path.home() / ".config" / "systemd" / "user"
+    raise ValueError(f"unsupported systemd manager {manager!r}")
+
+
 def render_units(user: str, home: str) -> dict[str, str]:
     launcher = str(stable_entry("scripts/oc.sh", origin=__file__)).replace("\\", "\\\\").replace('"', '\\"') \
         .replace("%", "%%").replace("$", "$$")
@@ -1820,11 +1840,45 @@ def sudo(*command, input_text=None) -> str:
     return done.stdout
 
 
-def timer_state() -> dict:
+def _run_systemctl(manager: str, *args: str) -> str:
+    if manager == "system":
+        return sudo("systemctl", *args)
+    if manager == "user":
+        done = subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+        if done.returncode != 0:
+            raise RuntimeError(f"systemctl --user {' '.join(args)}: {(done.stderr or done.stdout or '').strip()[:300]}")
+        return done.stdout
+    raise ValueError(f"unsupported systemd manager {manager!r}")
+
+
+def _write_user_unit(target: Path, content: str) -> None:
+    import tempfile
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content.encode("utf-8"))
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def timer_state(*, unit_dir: Path | None = None, registry_path: Path | None = None) -> dict:
+    manager = _resolve_timer_manager(registry_path=registry_path)
+    target_dir = _timer_unit_dir(manager, unit_dir=unit_dir)
+    prefix = ["systemctl"] if manager == "system" else ["systemctl", "--user"]
+
     def ask(*args):
-        done = subprocess.run(["systemctl", *args, f"{UNIT}.timer"], capture_output=True, text=True)
+        done = subprocess.run([*prefix, *args, f"{UNIT}.timer"], capture_output=True, text=True)
         return done.stdout.strip() or done.stderr.strip()
-    installed = (UNIT_DIR / f"{UNIT}.timer").exists()
+
+    installed = (target_dir / f"{UNIT}.timer").exists()
     return {"installed": installed, "enabled": ask("is-enabled") if installed else "not installed",
             "active": ask("is-active") if installed else "inactive"}
 
@@ -1833,29 +1887,51 @@ def timer_state() -> dict:
 #   id=oc-export@timer,
 #   slice_labels=opc-export,opc-runtime-code,
 #   kind=ast,
-#   comment=Installs export system units bound to the canonical stable_entry oc.sh path so each timer tick dispatches published origin/main; preserves reload, off-by-default install and on/off/status behavior.,
+#   comment=X-12 export timer installer: validates oc-export.timer via oc_tripwire.check_timer_registry_for_enable before writing, reloading, or enabling, derives system/user manager and default unit dir solely from its registry row, binds canonical stable_entry oc.sh, and preserves off-by-default --install plus --on/--off/--status.,
 # ]
-def timer(action: str) -> int:
+def timer(action: str, *, unit_dir: Path | None = None, registry_path: Path | None = None) -> int:
     import pwd
+    manager = _resolve_timer_manager(registry_path=registry_path)
+    target_dir = _timer_unit_dir(manager, unit_dir=unit_dir)
+    timer_unit = f"{UNIT}.timer"
     if action == "install":
-        if os.geteuid() == 0:
+        if manager == "system" and os.geteuid() == 0:
             raise RuntimeError("run --install as the user the export runs as (it uses sudo -n itself), not as root")
         user, home = pwd.getpwuid(os.getuid()).pw_name, str(Path.home())
         for name, content in render_units(user, home).items():
-            target = UNIT_DIR / name
-            current = target.read_text(encoding="utf-8") if target.exists() else None
+            target = target_dir / name
+            current = target.read_text(encoding="utf-8") if target.exists() and not target.is_symlink() else None
             if current != content:
-                sudo("tee", str(target), input_text=content)
-                sudo("chmod", "0644", str(target))
+                if manager == "system":
+                    sudo("tee", str(target), input_text=content)
+                    sudo("chmod", "0644", str(target))
+                else:
+                    _write_user_unit(target, content)
                 print(f"installed {target}")
-        sudo("systemctl", "daemon-reload")
+        timer_target = target_dir / timer_unit
+        if timer_target.exists():
+            oc_tripwire.check_timer_registry_for_enable(
+                timer_unit,
+                manager=manager,
+                timer_path=timer_target,
+                registry_path=registry_path,
+            )
+        _run_systemctl(manager, "daemon-reload")
         print("installed; the timer is OFF until `oc.sh export timer --on` (Dan's word)")
     elif action == "on":
-        sudo("systemctl", "enable", "--now", f"{UNIT}.timer")
+        timer_target = target_dir / timer_unit
+        if timer_target.exists():
+            oc_tripwire.check_timer_registry_for_enable(
+                timer_unit,
+                manager=manager,
+                timer_path=timer_target,
+                registry_path=registry_path,
+            )
+        _run_systemctl(manager, "enable", "--now", timer_unit)
     elif action == "off":
-        sudo("systemctl", "disable", "--now", f"{UNIT}.timer")
-    state = timer_state()
-    print(f"timer {UNIT}.timer: installed {'yes' if state['installed'] else 'no'} · enabled {state['enabled']} · "
+        _run_systemctl(manager, "disable", "--now", timer_unit)
+    state = timer_state(unit_dir=target_dir, registry_path=registry_path)
+    print(f"timer {timer_unit}: installed {'yes' if state['installed'] else 'no'} · enabled {state['enabled']} · "
           f"active {state['active']}")
     return 0
 

@@ -4,6 +4,7 @@ import gzip
 import json
 import socket
 import struct
+import subprocess
 import threading
 import time
 from datetime import date, timedelta
@@ -388,6 +389,84 @@ def test_install_renders_units_and_rewrites_only_changes(tmp_path, monkeypatch):
     assert not any(command[0] == "tee" for command in calls)
     v.uninstall(tmp_path, run=lambda *c, **k: (Path(c[-1]).unlink() if c[0] == "rm" else ""), out=lambda *_: None)
     assert not (tmp_path / "oc-vitals.timer").exists()
+
+
+def test_vitals_x12_registry_derives_user_manager_and_refuses_bad_registry(tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(v.Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.setattr(v, "LOG_DIR", tmp_path / "vitals-logs")
+
+    user_reg = tmp_path / "vitals-user.toml"
+    user_reg.write_text(
+        '[[units]]\nunit = "oc-vitals.service"\nowner_unit = "unit9"\n'
+        'manager = "user"\nclass = "timer_job"\ntimer = "oc-vitals.timer"\nhalt_class = "pause"\n',
+        encoding="utf-8",
+    )
+
+    calls = []
+
+    def fake_subprocess(argv, *, input=None, capture_output=False, text=False, **kwargs):
+        assert "timeout" not in kwargs
+        calls.append(tuple(argv))
+        if argv[0] == "tee":
+            Path(argv[1]).write_text(input or "", encoding="utf-8")
+        elif argv[0] == "rm":
+            Path(argv[-1]).unlink(missing_ok=True)
+        elif argv[:3] == ["systemctl", "--user", "is-enabled"]:
+            return subprocess.CompletedProcess(argv, 0, "enabled\n", "")
+        elif argv[:3] == ["systemctl", "--user", "is-active"]:
+            return subprocess.CompletedProcess(argv, 0, "active\n", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(v.subprocess, "run", fake_subprocess)
+
+    # Synthetic manager=user installs into ~/.config/systemd/user with zero sudo and systemctl --user.
+    assert v.install(out=lambda *_: None, registry_path=user_reg) == 0
+    user_dir = fake_home / ".config" / "systemd" / "user"
+    assert (user_dir / "oc-vitals.service").is_file() and (user_dir / "oc-vitals.timer").is_file()
+    assert all(c[0] != "sudo" for c in calls)
+    assert ("systemctl", "--user", "daemon-reload") in calls
+    assert ("systemctl", "--user", "enable", "--now", "oc-vitals.timer") in calls
+
+    calls.clear()
+    v.status(out=lambda *_: None, registry_path=user_reg)
+    assert ("systemctl", "--user", "is-enabled", "oc-vitals.timer") in calls
+    assert ("systemctl", "--user", "is-active", "oc-vitals.timer") in calls
+
+    calls.clear()
+    assert v.uninstall(out=lambda *_: None, registry_path=user_reg) == 0
+    assert ("systemctl", "--user", "disable", "--now", "oc-vitals.timer") in calls
+    assert ("systemctl", "--user", "daemon-reload") in calls
+    assert not (user_dir / "oc-vitals.timer").exists()
+
+    # Missing timer row, unreadable registry, and target-path mismatch refuse fail-closed.
+    calls.clear()
+    missing_reg = tmp_path / "vitals-missing.toml"
+    missing_reg.write_text(
+        '[[units]]\nunit = "oc-other.service"\nowner_unit = "unit9"\n'
+        'manager = "system"\nclass = "timer_job"\ntimer = "oc-other.timer"\nhalt_class = "pause"\n',
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "never-written"
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        v.install(out_dir, out=lambda *_: None, registry_path=missing_reg)
+    with pytest.raises(OSError):
+        v.status(out_dir, out=lambda *_: None, registry_path=tmp_path / "absent.toml")
+    assert not out_dir.exists() and calls == []
+
+    bad_dir = tmp_path / "systemd" / "user"
+    bad_dir.mkdir(parents=True)
+
+    def write_only(*command, input_text=None):
+        calls.append(command)
+        if command[0] == "tee":
+            Path(command[1]).write_text(input_text or "", encoding="utf-8")
+        return ""
+
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        v.install(bad_dir, run=write_only, out=lambda *_: None)
+    assert not any(c[0] == "systemctl" for c in calls)
 
 
 def test_claude_host_24h_capture_records_slow_steps_observer_and_fenced(tmp_path):

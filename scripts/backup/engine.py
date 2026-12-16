@@ -5540,46 +5540,36 @@ def _sudo_cmd(*command: str, input_text: str | None = None) -> str:
 def _verify_timers_in_unit_registry(
     timers: Sequence[str],
     *,
-    expected_manager: str = "system",
+    expected_manager: str | None = None,
     ownership_config: Path | None = None,
+    unit_source_dir: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Enforce X-12 enable-time gate: every timer to install/enable must be declared in [[units]] with matching manager."""
+    """Enforce X-12 enable-time gate via O9's single oc_tripwire.check_timer_registry_for_enable."""
+    import oc_tripwire
+
     reg_path = Path(ownership_config) if ownership_config is not None else DEFAULT_OWNERSHIP_CONFIG
-    try:
-        data = tomllib.loads(reg_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise GuardError(f"X-12 unit registry unreadable ({reg_path}): {error}") from error
-    raw_units = data.get("units")
-    if not isinstance(raw_units, list) or not raw_units:
-        raise GuardError(f"X-12 unit registry invalid ({reg_path}): missing non-empty [[units]] table")
-    by_timer: dict[str, dict[str, Any]] = {}
-    for idx, row in enumerate(raw_units):
-        if not isinstance(row, dict):
-            raise GuardError(f"X-12 unit registry invalid ({reg_path}): units[{idx}] must be a table")
-        timer_name = row.get("timer")
-        if isinstance(timer_name, str) and timer_name.strip():
-            by_timer[timer_name.strip()] = row
+    src_dir = Path(unit_source_dir) if unit_source_dir is not None else UNIT_SOURCE_DIR
     matched: dict[str, dict[str, Any]] = {}
     for timer in timers:
-        row = by_timer.get(timer)
-        if row is None:
-            raise GuardError(
-                f"X-12 unit registry refusal: timer {timer!r} is absent from {reg_path} [[units]]"
+        timer_tpl = src_dir / timer
+        try:
+            row = oc_tripwire.check_timer_registry_for_enable(
+                timer,
+                manager=expected_manager,
+                timer_path=timer_tpl if timer_tpl.exists() else None,
+                registry_path=reg_path,
             )
-        mgr = row.get("manager")
-        if mgr != expected_manager:
-            raise GuardError(
-                f"X-12 unit registry refusal: timer {timer!r} declares manager={mgr!r}, expected {expected_manager!r}"
-            )
+        except (OSError, ValueError) as error:
+            msg = str(error)
+            if "timer_not_in_registry" in msg:
+                raise GuardError(
+                    f"X-12 unit registry refusal: timer {timer!r} is absent from {reg_path} [[units]] ({msg})"
+                ) from error
+            raise GuardError(f"X-12 unit registry refusal ({reg_path}): {msg}") from error
         expected_service = timer.removesuffix(".timer") + ".service"
         if row.get("unit") != expected_service:
             raise GuardError(
                 f"X-12 unit registry refusal: timer {timer!r} pairs with unit={row.get('unit')!r}, expected {expected_service!r}"
-            )
-        halt_class = row.get("halt_class")
-        if halt_class not in ("pause", "run"):
-            raise GuardError(
-                f"X-12 unit registry refusal: timer {timer!r} has invalid halt_class={halt_class!r}"
             )
         matched[timer] = row
     return matched

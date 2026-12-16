@@ -1,0 +1,16 @@
+[Unit]
+Description=Usage database: load new model calls from every session (opencode-companion)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash @OC_SH@ usage_db build --since 2h
+ExecStopPost=/bin/bash @OC_SH@ engine stopped
+# Hung-run limit: measured 2026-12-15 from systemd user journal 2026-12-11T00:58:21Z..2026-12-15T11:09:42Z (0 system runs; 407 healthy user runs 2026-12-11T01:09:01Z..2026-12-15T10:56:33Z, longest 169.103 s at 2026-12-11T20:10:04Z inv 7f7cdfa81438; max(3600, ceil(2 * 169.103)) = 3600 s).
+# Approval: Dan [ap:ERSQ0A]; Manager-Session-417 M-6065/M-6069; Desk D-460/D-481/D-504.
+TimeoutStartSec=3600
+TimeoutStopSec=3600

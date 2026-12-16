@@ -354,6 +354,69 @@ def test_install_runs_commands_without_timeout(capsys):
     capsys.readouterr()
 
 
+def test_install_x12_registry_derives_user_manager_and_refuses_bad_registry(tmp_path, monkeypatch, capsys):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(O.Path, "home", classmethod(lambda cls: fake_home))
+
+    user_reg = tmp_path / "opt-user.toml"
+    user_reg.write_text(
+        '[[units]]\nunit = "oc-optimizer.service"\nowner_unit = "unit9"\n'
+        'manager = "user"\nclass = "timer_job"\ntimer = "oc-optimizer.timer"\nhalt_class = "pause"\n',
+        encoding="utf-8",
+    )
+    user_dir = fake_home / ".config" / "systemd" / "user"
+    cmds = O.install_commands(registry_path=user_reg)
+    assert all(c[0] != "sudo" for c in cmds)
+    assert cmds[0] == ["tee", str(user_dir / "oc-optimizer.service")]
+    assert cmds[-2] == ["systemctl", "--user", "daemon-reload"]
+    assert cmds[-1] == ["systemctl", "--user", "enable", "--now", "oc-optimizer.timer"]
+
+    seen_cmds = []
+
+    def fake_run(cmd, **kw):
+        assert "timeout" not in kw
+        seen_cmds.append((list(cmd), kw.get("input")))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    assert O.install(dry_run=True, registry_path=user_reg) == 0
+    assert "systemctl --user enable --now oc-optimizer.timer" in capsys.readouterr().out
+    assert O.install(run=fake_run, registry_path=user_reg) == 0
+    assert seen_cmds[0][0] == ["tee", str(user_dir / "oc-optimizer.service")]
+    assert "optimizer once-over" in (seen_cmds[0][1] or "")
+    assert seen_cmds[-2][0] == ["systemctl", "--user", "daemon-reload"]
+    assert seen_cmds[-1][0] == ["systemctl", "--user", "enable", "--now", "oc-optimizer.timer"]
+    capsys.readouterr()
+
+    # Missing timer row and unreadable registry refuse before any command runs.
+    seen_cmds.clear()
+    missing_reg = tmp_path / "opt-missing.toml"
+    missing_reg.write_text(
+        '[[units]]\nunit = "oc-other.service"\nowner_unit = "unit9"\n'
+        'manager = "system"\nclass = "timer_job"\ntimer = "oc-other.timer"\nhalt_class = "pause"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="timer_not_in_registry"):
+        O.install(run=fake_run, registry_path=missing_reg)
+    with pytest.raises(OSError):
+        O.install_commands(registry_path=tmp_path / "absent.toml")
+    assert seen_cmds == []
+
+    # Target-path mismatch (systemd/user against system registry) refuses before daemon-reload/enable.
+    bad_dir = tmp_path / "systemd" / "user"
+    bad_dir.mkdir(parents=True)
+
+    def write_runner(cmd, **kw):
+        seen_cmds.append((list(cmd), kw.get("input")))
+        if cmd[2] == "tee":
+            Path(cmd[-1]).write_text(kw.get("input") or "", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    with pytest.raises(ValueError, match="timer_path_manager_mismatch"):
+        O.install(run=write_runner, unit_dir=bad_dir)
+    assert not any("systemctl" in c[0] for c in seen_cmds)
+
+
 def test_no_runtime_dispatch_or_deleted_state_imports():
     source = Path(O.__file__).read_text(encoding="utf-8")
     for forbidden in (

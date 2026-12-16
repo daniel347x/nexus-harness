@@ -1,0 +1,10 @@
+[Unit]
+Description=Usage database: one quota reading of every subscription
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

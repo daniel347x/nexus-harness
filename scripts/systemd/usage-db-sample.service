@@ -1,0 +1,16 @@
+[Unit]
+Description=Usage database: one quota reading of every subscription (opencode-companion)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash @OC_SH@ usage_db sample
+ExecStopPost=/bin/bash @OC_SH@ engine stopped
+# Hung-run limit: measured 2026-12-15 from systemd user journal 2026-12-11T00:58:21Z..2026-12-15T11:09:42Z (0 system runs; 1204 healthy user runs 2026-12-11T01:01:56Z..2026-12-15T11:07:57Z, longest 84.471 s at 2026-12-11T19:40:49Z inv 98c453a7493f; max(3600, ceil(2 * 84.471)) = 3600 s).
+# Approval: Dan [ap:ERSQ0A]; Manager-Session-417 M-6065/M-6069; Desk D-460/D-481/D-504.
+TimeoutStartSec=3600
+TimeoutStopSec=3600

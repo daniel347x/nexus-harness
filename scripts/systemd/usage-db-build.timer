@@ -1,0 +1,10 @@
+[Unit]
+Description=Usage database: load new model calls from every session
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
