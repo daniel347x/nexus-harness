@@ -2032,7 +2032,7 @@ async function newManagerRuntime() {
 //   id=opc-pane@launchNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=New Manager launch closes the New Manager or ↳ box, mints one operationId, and sends one POST /api/launch-manager with the explicit engine and model/effort from the form or app metadata. On success it refreshes live Room state (GET /api/v2/managers and the returned session) and sends the opening message through one keyed POST /api/send to session:<id>; on refusal or failure the opening goes back to a Sendable place and live Room state refreshes; zero timers, polls, journals or client retry. given = {name, opening, form, managerSession} from ↳.,
+//   comment=New Manager launch closes the New Manager or ↳ box, mints one operationId, and sends one POST /api/launch-manager with the explicit engine and model/effort from the form or app metadata; when given.managerSession names a sub-session (NNN-x), includes subSessionOf (numeric NNN), name and opening in that POST so the server births role='manager_sub' with opening as M1 and skips a second /api/send. For ＋ New Manager, refreshes live Room state and sends the opening through one keyed POST /api/send to session:<id>; on refusal or failure the opening goes back to a Sendable place and live Room state refreshes; zero timers, polls, journals or client retry. given = {name, opening, form, managerSession} from ↳.,
 // ]
 async function launchNewManager(given={}) {
   const runtime = nm('manager-new-runtime')?.value || 'claude';
@@ -2044,6 +2044,8 @@ async function launchNewManager(given={}) {
   const name = String(given.name ?? nm('claude-new-name').value ?? '').trim();
   const model = openCode ? String(nm('opencode-new-model')?.value || '').trim() : (String(nm('claude-new-model')?.value || '').trim() || defaults.model || '');
   const effort = openCode ? String(nm('opencode-new-variant')?.value || '').trim() : (String(nm('claude-new-effort')?.value || '').trim() || defaults.effort || '');
+  const subMatch = typeof given.managerSession === 'string' ? /^(\d+)-[a-z]$/i.exec(given.managerSession.trim()) : null;
+  const subSessionOf = subMatch ? Number(subMatch[1]) : null;
   if (!name) { if (form) form.hidden=false; newManagerStatus('Type a name first, e.g. Manager-Session-183.', true); return false; }
   if (!openCode && !state.modelCatalog && !globalThis.opcModelDescriptors?.state?.models) { if (form) form.hidden=false; newManagerStatus('models not known: GET /api/app/metadata did not answer; nothing was launched.', true); return false; }
   if (!openCode && !model) { if (form) form.hidden=false; newManagerStatus('Nothing started: no model is typed and the model catalog answered no launch defaults · type the model and effort here, or Retry the catalog in Refine settings.', true); return false; }
@@ -2058,14 +2060,20 @@ async function launchNewManager(given={}) {
   const previous = state.claudeTarget?.title || null;
   newManagerStatus('Launching ' + name + ' …' + (previous ? ' ' + previous + ' keeps running untouched.' : ''));
   try {
-    const body = { operationId, engine: runtime, ...(model ? { model } : {}), ...(effort ? { effort } : {}) };
+    const body = {
+      operationId,
+      engine: runtime,
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+      ...(subSessionOf !== null ? { subSessionOf, ...(name ? { name } : {}), ...(opening ? { opening } : {}) } : {}),
+    };
     const data = await apiJson('/api/launch-manager', body);
     const sid = data.sid || data.session_id || data.session?.id || data.result?.sid || data.result?.session_id || data.id || null;
     launch.phase = 'waiting';
-    newManagerStatus(name + ' launched' + (sid ? ' · session ' + sid : ' · the reply named no session id; check Manager Sessions') + (opening ? ' · sending its first message' : '') + '. Your draft is kept.');
+    newManagerStatus(name + ' launched' + (sid ? ' · session ' + sid : ' · the reply named no session id; check Manager Sessions') + (opening && subSessionOf === null ? ' · sending its first message' : '') + '. Your draft is kept.');
     notifySessions({ type: 'host-launch' });
     await refreshRoomState(sid);
-    if (opening) {
+    if (opening && subSessionOf === null) {
       if (sid) await sendSessionOpening(sid, opening);
       else openingNotSent(opening, 'the launch reply named no session id');
     }
