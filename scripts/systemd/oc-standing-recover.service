@@ -1,0 +1,23 @@
+[Unit]
+Description=Standing seat recovery pass (opencode-companion oc.sh standing recover)
+Documentation=file:@REPO@/docs/REFERENCE.md
+After=local-fs.target
+ConditionPathExists=!/var/lib/oc-tripwire/halt.lock
+
+[Service]
+# Act 6 standing seat recovery job (Unit 8 U8-P4, Design §3.5 case 5 & §5.1 act 6):
+# sole recovery owner for role:inbox, role:desk, and role:allocator as kernel-attested job:oc-standing-recover.
+Type=oneshot
+User=@USER@
+Group=@USER@
+Environment=HOME=@HOME@
+Environment=PATH=@PATH@
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/bin/bash "@OC_SH@" standing recover
+ExecStopPost=/bin/bash "@OC_SH@" engine stopped
+# Hung-run limit: new at C7, 0 healthy systemd runs (a run reads three seats and makes at most three starts): 3600 s floor per Desk D-504; measured 2026-12-15.
+# Approval: Dan [ap:ERSQ0A]; Manager-Session-417 M-6065/M-6069; Desk D-460/D-481/D-504.
+TimeoutStartSec=3600
+TimeoutStopSec=3600
+Nice=10
+ProtectSystem=full

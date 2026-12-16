@@ -187,6 +187,18 @@ kind = "job"
 unit = "usage-db-backup.service"
 acts = ["own_failure"]
 
+[[non_session_actors]]
+id = "job:oc-standing-recover"
+kind = "job"
+unit = "oc-standing-recover.service"
+acts = ["own_failure", "notice", "standing_recover", "close"]
+
+[[non_session_actors]]
+id = "job:oc-check-in"
+kind = "job"
+unit = "oc-check-in.service"
+acts = ["own_failure", "notice"]
+
 [[units]]
 unit = "oc-optimizer.service"
 owner_unit = "unit9"
@@ -253,6 +265,22 @@ owner_unit = "unit9"
 manager = "system"
 class = "timer_job"
 timer = "usage-db-backup.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-standing-recover.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "oc-standing-recover.timer"
+halt_class = "pause"
+
+[[units]]
+unit = "oc-check-in.service"
+owner_unit = "unit8"
+manager = "system"
+class = "timer_job"
+timer = "oc-check-in.timer"
 halt_class = "pause"
 
 [[fields]]

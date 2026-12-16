@@ -6119,3 +6119,28 @@ class Room:
         if not rows:
             return self._answer(error=("not_found", f"program archive not found: {pid}"))
         return self._answer(data=dict(rows[0]))
+
+    # O1 standing seat latest-number reader (F8 N-1, U8-P4)
+    # @beacon[
+    #   id=engine-room@Room.seat_latest_number,
+    #   slice_labels=opc-room-api,opc-data-map,
+    #   kind=ast,
+    #   comment=Read a seat's largest recorded seat_number strictly via covering partial index idx_sessions_seat_seat_number (filtering seat_number IS NOT NULL so crashed starts return None), zero table lookup and zero scan.,
+    # ]
+    @_query
+    def seat_latest_number(self, seat: str, *, tx: Any = None) -> dict[str, Any]:
+        """Largest recorded seat_number for `seat` via covering index idx_sessions_seat_seat_number, or None."""
+        target = _non_empty_str(seat, "seat")
+        rows = self._sql_read(
+            "SELECT seat_number FROM sessions INDEXED BY idx_sessions_seat_seat_number "
+            "WHERE seat = ? AND seat IS NOT NULL AND seat_number IS NOT NULL "
+            "ORDER BY seat_number DESC LIMIT 1",
+            (target,),
+            tx=tx,
+        )
+        return self._answer(
+            data={
+                "seat": target,
+                "seat_number": int(rows[0]["seat_number"]) if rows else None,
+            }
+        )
