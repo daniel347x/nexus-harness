@@ -174,6 +174,14 @@ def test_install_writes_only_declared_engine_units(tmp_path: Path) -> None:
         "oc-infra-watch.timer",
         "oc-engine-daily.service",
         "oc-engine-daily.timer",
+        "oc-seat-cutoff.service",
+        "oc-seat-cutoff.timer",
+        "oc-access-heal.service",
+        "oc-access-heal.timer",
+        "oc-workflowy-tab.service",
+        "oc-workflowy-tab.timer",
+        "oc-windows-watch.service",
+        "oc-windows-watch.timer",
     )
     cmds = oc_engine.install_commands(unit_dir=tmp_path)
     joined = [" ".join(c) for c in cmds]
@@ -186,8 +194,15 @@ def test_install_writes_only_declared_engine_units(tmp_path: Path) -> None:
     assert written_targets == list(oc_engine.UNITS)
     assert ["sudo", "-n", "systemctl", "daemon-reload"] in cmds
     assert ["sudo", "-n", "systemctl", "enable", "oc-engine.service"] in cmds
-    assert ["sudo", "-n", "systemctl", "enable", "--now", "oc-infra-watch.timer"] in cmds
-    assert ["sudo", "-n", "systemctl", "enable", "--now", "oc-engine-daily.timer"] in cmds
+    for timer_name in (
+        "oc-infra-watch.timer",
+        "oc-engine-daily.timer",
+        "oc-seat-cutoff.timer",
+        "oc-access-heal.timer",
+        "oc-workflowy-tab.timer",
+        "oc-windows-watch.timer",
+    ):
+        assert ["sudo", "-n", "systemctl", "enable", "--now", timer_name] in cmds
 
 
 def test_unit_text_type_notify_watchdogsec_3600_restart_always_onfailure_and_explicit_start_stop_abort_deadlines() -> None:
@@ -209,7 +224,14 @@ def test_unit_text_type_notify_watchdogsec_3600_restart_always_onfailure_and_exp
 
 
 def test_timer_job_units_carry_per_run_deadline_with_measured_basis_and_own_hook() -> None:
-    for unit_name in ("oc-engine-daily.service", "oc-infra-watch.service"):
+    for unit_name in (
+        "oc-engine-daily.service",
+        "oc-infra-watch.service",
+        "oc-seat-cutoff.service",
+        "oc-access-heal.service",
+        "oc-workflowy-tab.service",
+        "oc-windows-watch.service",
+    ):
         text = oc_engine.unit_text(unit_name, user="daniel347x", home="/home/daniel347x", uid=1000)
         assert "Type=oneshot" in text
         assert "TimeoutStartSec=3600" in text
@@ -230,7 +252,16 @@ def test_infra_watch_unit_carries_its_one_hour_floor_beside_its_basis() -> None:
 
 
 def test_alert_and_watch_units_carry_xdg_runtime_dir_written_at_install() -> None:
-    for name in ("oc-engine.service", "oc-engine-alert.service", "oc-infra-watch.service", "oc-engine-daily.service"):
+    for name in (
+        "oc-engine.service",
+        "oc-engine-alert.service",
+        "oc-infra-watch.service",
+        "oc-engine-daily.service",
+        "oc-seat-cutoff.service",
+        "oc-access-heal.service",
+        "oc-workflowy-tab.service",
+        "oc-windows-watch.service",
+    ):
         raw = (oc_engine.HERE / "systemd" / name).read_text(encoding="utf-8")
         assert "Environment=XDG_RUNTIME_DIR=/run/user/@UID@" in raw
         rendered = oc_engine.unit_text(name, user="daniel347x", home="/home/daniel347x", uid=1042)
@@ -516,12 +547,18 @@ def test_infra_watch_reads_declared_list_only_each_on_its_owners_manager(tmp_pat
 
         res = oc_engine.infra_watch(store, read_unit=_reader, unit_notices=notices)
         assert res["ok"] is True
-        expected = [(u.name, u.manager == "user") for u in oc_engine.WATCHED_UNITS]
+        expected = [(u.name, u.manager == "user") for u in oc_engine.load_watched_units()]
         assert seen == expected
+        # Registry-driven [[units]] declarations: oc-phone-links, usage-db-sample, usage-db-backup are all system.
         assert ("oc-phone-links.service", False) in seen
-        assert ("usage-db-sample.timer", True) in seen
-        assert ("usage-db-backup.service", True) in seen
+        assert ("usage-db-sample.timer", False) in seen
+        assert ("usage-db-backup.service", False) in seen
         assert ("oc-engine.service", False) in seen
+        assert ("oc-seat-cutoff.timer", False) in seen
+        assert ("oc-access-heal.service", False) in seen
+        assert ("oc-workflowy-tab.service", False) in seen
+        assert ("oc-windows-watch.service", False) in seen
+        assert all(name not in oc_engine.SELF_INFRA_UNITS for name, _ in seen)
     finally:
         store.close()
 
@@ -764,8 +801,14 @@ def test_infra_watch_writes_no_all_clear_from_active_or_watchdog_timestamp_for_a
     store = _open_store(tmp_path)
     notices = _RecordingNotices()
     try:
-        units = tuple(u for u in oc_engine.WATCHED_UNITS if u.kind == "continuous_watchdog")
-        assert {u.name for u in units} == {"oc-engine.service", "oc-tripwire.service", "oc-memory-cap-watch.service"}
+        registry_watchdogs = {u.name for u in oc_engine.load_watched_units() if u.kind == "continuous_watchdog"}
+        assert "oc-engine.service" in registry_watchdogs
+        # Include Unit 8 watchdog daemons explicitly until O6/O9 land their [[units]] rows in config/field_ownership.toml.
+        units = (
+            oc_engine.WatchedUnit("oc-engine.service", "system", "continuous_watchdog"),
+            oc_engine.WatchedUnit("oc-tripwire.service", "system", "continuous_watchdog"),
+            oc_engine.WatchedUnit("oc-memory-cap-watch.service", "system", "continuous_watchdog"),
+        )
         res = oc_engine.infra_watch(
             store,
             units=units,

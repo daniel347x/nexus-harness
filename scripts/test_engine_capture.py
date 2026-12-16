@@ -316,7 +316,11 @@ def test_the_service_arms_its_capture_before_its_first_pass(monkeypatch: pytest.
         lambda **kw: order.append(("arm", kw["context"].__name__))
         or {"armed": True, "signal": "SIGUSR2", "spool": "/state/captures/keeper-7.spool", "python_view": True},
     )
-    monkeypatch.setattr(Keeper, "run", lambda self, **kw: order.append("run"))
+    monkeypatch.setattr(
+        Keeper,
+        "run_pass",
+        lambda self: order.append("run_pass") or {"pass": 1, "errors": [], "mail": {"did": []}},
+    )
     assert oc_engine.main(["run", "--passes", "1"]) == 0
-    assert order == [("arm", "capture_context"), "run"]
+    assert order == [("arm", "capture_context"), "run_pass"]
     assert capsys.readouterr().out.startswith("capture armed: SIGUSR2 → /state/captures/keeper-7.spool")
