@@ -415,6 +415,8 @@ class CleanEnvironmentTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
+        fake_home = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.stack.enter_context(patch.object(s, 'HOME', fake_home))
         self.stack.enter_context(patch.dict(os.environ, {**self.IDENTITY, **self.KEPT}, clear=True))
         # The one builder, stubbed: every service command runs on exactly this environment, and the start reports it.
         self.stack.enter_context(patch.object(s, 'service_built', return_value=service_env_module.Built(

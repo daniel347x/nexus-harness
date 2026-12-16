@@ -1,5 +1,5 @@
 [Unit]
-Description=Engine store retention (message bodies, proxy exchanges, refusals) (opencode-companion)
+Description=Engine and stream store retention (message bodies, proxy exchanges, refusals, stream epochs, stream native) (opencode-companion)
 Documentation=file:@REPO@/docs/REFERENCE.md
 After=local-fs.target
 ConditionPathExists=!/var/lib/oc-tripwire/halt.lock
@@ -10,7 +10,7 @@ User=@USER@
 Group=@USER@
 Environment=HOME=@HOME@
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/bin/bash "@OC_SH@" engine_retention
+ExecStart=/bin/bash "@OC_SH@" engine_retention --include-stream-stores
 ExecStopPost=/bin/bash "@OC_SH@" engine stopped
 # 2026-12-15: no measured runs yet; 3600 s floor; Dan [ap:ERSQ0A]
 TimeoutStartSec=3600

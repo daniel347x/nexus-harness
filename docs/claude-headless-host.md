@@ -276,7 +276,10 @@ one-shot Claude writers:
 
 `scripts/oc_claude_restart.py` (`oc.sh claude_restart`) and `scripts/claude_restart.sh`
 (`claude_headless.restart`) run synchronously under `<state_root>/restart.lock` with zero
-detached subprocesses, zero popups, and zero settlement loops:
+detached restart workers and zero settlement loops; on terminal restart outcomes
+(`DONE · FAILED · TIMED OUT · NOT RUN`, never on `--status`/`--operations`/`--close-covered`)
+the restart owner fires one non-blocking topmost Windows pop-up (`powershell.exe`
+`WScript.Shell.Popup`, skipped automatically under `OC_TEST_ISOLATION=1` / pytest):
 
 ```sh
 # Synchronous warm host restart (adopts live channel generations; answers from ready pipe):
