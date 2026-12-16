@@ -148,18 +148,18 @@ def load_strict_context_profile(
 #   id=oc-claude@evaluate_context_guard,
 #   slice_labels=opc-claude-seats,opc-basic,
 #   kind=ast,
-#   comment=Evaluate G7 send-time context guard (§3.7 item 5 / D4-23) over Room.session(S) columns and strict exact-ids config/context_profiles.json with role-aware precedence and zero defaults; any missing fill, model row, or role line reads not_known.,
+#   comment=Evaluate G7 from confirmed Room.session(S) model and context facts with strict exact-ids profiles and role-aware thresholds; a missing confirmed model reads not_known even when requested_model or context_target is present.,
 # ]
 def evaluate_context_guard(
     session_row: Mapping[str, Any],
     *,
     profiles_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
-    """Compute G7 guard verdict from first-class `Room.session(S)` facts and strict profile table."""
+    """Compute G7 from confirmed model and context facts; an unconfirmed request never supplies the model."""
     tokens = session_row.get("context_tokens")
     window = session_row.get("context_window")
     context_at = session_row.get("context_at")
-    model = session_row.get("model") or session_row.get("requested_model")
+    model = session_row.get("model")
     role = str(session_row.get("role") or "").strip().lower()
     context_target = _valid_fraction(session_row.get("context_target"))
 
@@ -176,6 +176,9 @@ def evaluate_context_guard(
         "land_by": None,
         "crossed_line": None,
     }
+
+    if not isinstance(model, str) or not model.strip():
+        return {**base, "state": "not_known", "reason": "confirmed model is not known"}
 
     if (
         isinstance(tokens, bool)
@@ -284,7 +287,7 @@ def _host_launch(*, host: Any = None, **params: Any) -> dict[str, Any]:
 #   id=oc-claude@start,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Public oc.sh claude start delegating strictly to Unit 2 U2-P5 admitted dispatch act (never invoking _host_launch or raw host launch directly).,
+#   comment=Public Claude start maps prompt, effort, and context_target to the real oc_seat.dispatch_two_tx body, variant, and target arguments, using one Store/Room and M1 key; admission and birth remain with U2-P5.,
 # ]
 def start(
     *,
@@ -299,10 +302,13 @@ def start(
     parent: str | None = None,
     context_target: float | None = None,
     agent: str | None = None,
+    store: Any = None,
+    room: Any = None,
+    m1_key: str | None = None,
     dispatcher: Callable[..., dict[str, Any]] | None = None,
     **extra: Any,
 ) -> dict[str, Any]:
-    """Delegate Claude start strictly through Unit 2's admitted U2-P5 dispatch act."""
+    """Map the public Claude arguments onto the real U2-P5 two-transaction dispatch act."""
     if context_target is not None:
         if _valid_fraction(context_target) is None:
             raise SeatError(
@@ -313,29 +319,32 @@ def start(
     if dispatcher is None:
         import oc_seat
 
-        target_fn = getattr(oc_seat, "dispatch_session", None) or getattr(oc_seat, "start_session", None)
-        if not callable(target_fn):
-            raise SeatError(
-                "u2_p5_unavailable: Unit 2 U2-P5 admitted dispatch act is not available in oc_seat",
-                EXIT_ERROR,
-                code="u2_p5_unavailable",
-            )
-        dispatcher = target_fn
-    return dispatcher(
-        engine="claude",
-        model=model,
-        effort=effort,
-        role=role,
-        cwd=cwd,
-        prompt=prompt,
-        system_prompt=system_prompt,
-        socket=socket,
-        program=program,
-        parent=parent,
-        context_target=context_target,
-        agent=agent,
-        **extra,
-    )
+        dispatcher = oc_seat.dispatch_two_tx
+    active_room, owned_store = _open_room(room, store)
+    active_store = store if store is not None else active_room.store
+    try:
+        return dispatcher(
+            store=active_store,
+            room=active_room,
+            engine="claude",
+            model=model,
+            requested_model=model,
+            variant=effort,
+            role=role,
+            cwd=cwd,
+            body=prompt,
+            m1_key=m1_key or f"claude-start:{uuid.uuid4().hex}",
+            system_prompt=system_prompt,
+            socket=socket,
+            program=program,
+            parent=parent,
+            target=context_target,
+            agent=agent,
+            **extra,
+        )
+    finally:
+        if owned_store is not None:
+            owned_store.close()
 
 
 # @beacon[
@@ -364,7 +373,7 @@ def status(execution_id: str, *, room: Any = None, store: Any = None) -> dict[st
 #   id=oc-claude@info,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Display one Claude session's Room.session(S) facts (and optional transcript tail strictly via sessions.transcript_path, never scanning ~/.claude/projects).,
+#   comment=Display Room.session(S) facts with confirmed model separate from an unconfirmed requested_model; optional transcript tail reads only sessions.transcript_path.,
 # ]
 def info(
     execution_id: str,
@@ -374,7 +383,7 @@ def info(
     store: Any = None,
     out: Callable[[str], Any] = print,
 ) -> dict[str, Any]:
-    """Print Room.session(eid) facts and optional bounded transcript tail from `sessions.transcript_path`."""
+    """Print confirmed facts, explicitly label an unconfirmed model request, and optionally tail the recorded transcript."""
     data = status(execution_id, room=room, store=store)
     eid = data["id"]
     bits = [
@@ -385,8 +394,10 @@ def info(
     ]
     if data.get("program"):
         bits.append(f"program={data['program']}")
-    if data.get("model") or data.get("requested_model"):
-        bits.append(f"model={data.get('model') or data.get('requested_model')}")
+    if data.get("model"):
+        bits.append(f"model={data['model']}")
+    elif data.get("requested_model"):
+        bits.append(f"requested_model={data['requested_model']}")
     if data.get("login"):
         bits.append(f"login={data['login']}")
     if data.get("engine_session_id"):
@@ -413,7 +424,7 @@ def info(
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Send one follow-up via Mail.send (wake='now') after enforcing G7 context-target guard over Room.session(S) and strict exact-ids config/context_profiles.json (override --force, exit EXIT_CONTEXT); resumes a gone unclosed session strictly through Unit 2 U2-P5.,
+#   comment=Enforce G7 on Room facts then send via real Mail; a gone session resumes through oc_seat.resume_session(sid, expect_generation) with the same Store/Room/host/env before the queued follow-up.,
 # ]
 def follow_up(
     execution_id: str,
@@ -425,12 +436,13 @@ def follow_up(
     room: Any = None,
     store: Any = None,
     mail: Any = None,
+    host: Any = None,
     resumer: Callable[..., dict[str, Any]] | None = None,
     env: Mapping[str, Any] | None = None,
     profiles_path: str | os.PathLike[str] | None = None,
     out: Callable[[str], Any] = print,
 ) -> dict[str, Any]:
-    """Enforce G7 context guard, resume gone sessions through U2-P5, and send one message via `Mail.send`."""
+    """Enforce G7, resume a gone session through the integrated U2-P5 interface, then send through Mail."""
     if not isinstance(prompt, str) or not prompt.strip():
         raise SeatError("follow-up prompt must be non-empty", EXIT_ERROR, code="invalid_argument")
     eid = exact_id(execution_id)
@@ -467,14 +479,11 @@ def follow_up(
             if resume_fn is None:
                 import oc_seat
 
-                resume_fn = getattr(oc_seat, "resume_session", None)
-                if not callable(resume_fn):
-                    raise SeatError(
-                        "u2_p5_unavailable: Unit 2 U2-P5 resume_session is not available in oc_seat",
-                        EXIT_ERROR,
-                        code="u2_p5_unavailable",
-                    )
-            resume_fn(session_id=eid, expect_generation=row.get("generation"))
+                resume_fn = oc_seat.resume_session
+            resume_fn(
+                sid=eid, expect_generation=row.get("generation"),
+                store=active_store, room=active_room, host=host, env=env,
+            )
             resumed = True
 
         msg_key = key or f"follow-up:{eid}:{uuid.uuid4().hex[:12]}"
@@ -503,10 +512,10 @@ def follow_up(
 #   id=oc-claude@wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Record an I-10 ring via Mail.send (kind='ring', wake='covered:<eid>') for the I-3 caller session with zero polling loop.,
+#   comment=Record an I-10 ring through real Mail for the I-3 caller: gone:<sid> for a Claude execution id or covered:<mid> for a numeric message id (also accepting M-<mid>); no polling.,
 # ]
 def wait(
-    execution_id: str,
+    execution_id: str | int,
     *,
     store: Any = None,
     mail: Any = None,
@@ -514,28 +523,37 @@ def wait(
     env: Mapping[str, Any] | None = None,
     out: Callable[[str], Any] = print,
 ) -> dict[str, Any]:
-    """Record an I-10 `covered:<eid>` ring for the current I-3 session caller."""
+    """Record a session-gone or message-covered ring for the current I-3 caller."""
     from engine import identity as engine_identity
     from engine.msg.store import Mail
     from engine.store import Store
 
-    eid = exact_id(execution_id)
+    raw = str(execution_id).strip()
+    message_number = raw.removeprefix("M-")
+    if message_number.isdigit() and int(message_number) > 0:
+        target = str(int(message_number))
+        wake = f"covered:{target}"
+        target_result = {"message_id": int(target)}
+    else:
+        target = exact_id(raw)
+        wake = f"gone:{target}"
+        target_result = {"execution_id": target}
     caller_sid = engine_identity.session_identity(os.environ if env is None else env)
     owned_store = Store.open() if (store is None and mail is None) else None
     active_mail = mail if mail is not None else Mail(store if store is not None else owned_store)
     try:
-        ring_key = key or f"wait:{caller_sid}:{eid}:{uuid.uuid4().hex[:12]}"
+        ring_key = key or f"wait:{caller_sid}:{target}:{uuid.uuid4().hex[:12]}"
         row, created = active_mail.send(
             kind="ring",
             to=caller_sid,
-            body=f"wait:{eid}",
-            wake=f"covered:{eid}",
+            body=f"wait:{target}",
+            wake=wake,
             delivery="queue",
             key=ring_key,
             env=env,
         )
-        out(f"🔔 ring M-{row['id']} recorded on {eid} for {caller_sid}")
-        return {"execution_id": eid, "ring": row, "created": created}
+        out(f"🔔 ring M-{row['id']} recorded on {target} for {caller_sid}")
+        return {**target_result, "ring": row, "created": created}
     finally:
         if owned_store is not None:
             owned_store.close()
@@ -566,7 +584,7 @@ def sessions_on_socket(socket: str, *, room: Any = None, store: Any = None) -> l
 #   id=oc-claude@cancel,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Run I-8 permanent close (sessions.request_close + host close_session) for one non-Manager Claude session under I-3 caller attestation without mid-turn busy refusal.,
+#   comment=Close a non-Manager Claude session under I-3 using composed X6 close modules, durable request_close, and the I-8 passing-message wait before host close_session receives the recorded integer generation.,
 # ]
 def cancel(
     execution_id: str,
@@ -578,7 +596,8 @@ def cancel(
     env: Mapping[str, Any] | None = None,
     out: Callable[[str], Any] = print,
 ) -> dict[str, Any]:
-    """Close one non-Manager Claude session by I-8 (interrupts mid-turn; never closes a Manager)."""
+    """Compose I-8 close and X6, wait for passing messages, then stop the recorded generation; never close a Manager."""
+    from engine.state import close_write_modules
     from engine.room import Room
     from engine.state import sessions as state_sessions
     from engine.store import Store
@@ -595,18 +614,16 @@ def cancel(
         row = ans["data"]
         if str(row.get("role") or "").lower() == "manager":
             raise SeatError(f"{eid} is a Manager session; cancel refuses Manager close", EXIT_ERROR, code="manager_refused")
-        with active_store.write("state") as tx:
+        with active_store.write(close_write_modules()) as tx:
             closed_row = state_sessions.request_close(tx, session=eid, by=by, env=env)
+        state_sessions.wait_for_no_passing(active_store, session=eid)
+        conn = host if host is not None else connect(wait=True)
+        stop_res = conn.call("close_session", session_id=eid, generation=row["generation"], reason="close")
+        out(f"🛑 {eid} closed" + (f" ({note.strip()})" if note.strip() else ""))
+        return {"execution_id": eid, "close": closed_row, "stop": stop_res}
     finally:
         if owned_store is not None:
             owned_store.close()
-
-    conn = host if host is not None else connect(wait=True)
-    generation = closed_row.get("generation") if isinstance(closed_row, Mapping) else row.get("generation")
-    stop_res = conn.call("close_session", session_id=eid, generation=generation, reason="close")
-    out(f"🛑 {eid} closed" + (f" ({note.strip()})" if note.strip() else ""))
-    return {"execution_id": eid, "close": closed_row, "stop": stop_res}
-
 
 def _add_prose_flag(parser: argparse.ArgumentParser, flag: str, *, help_text: str) -> None:
     name = flag.lstrip("-").replace("-", "_")
