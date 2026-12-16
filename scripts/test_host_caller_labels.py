@@ -94,3 +94,61 @@ def test_counters_keep_explicit_attribution_without_inference():
     health = meter.health()
     assert {k: v['count'] for k, v in health['verbs_by_caller'].items()} == {'(unlabelled)': 1, 'app': 1}
     assert health['verbs_by_operation']['antigravity.state']['count'] == 1
+
+
+def counted(packets, operations=('state', 'list', 'changes')):
+    meter = metrics.Metrics(operations=lambda: list(operations))
+
+    async def run():
+        for packet in packets:
+            meter.end(meter.begin(packet, peer_pid=42), 100, True)
+    asyncio.run(run())
+    return meter
+
+
+def test_counters_by_operation_and_by_caller_beside_the_verbs():
+    meter = counted([{'method': 'antigravity', 'params': {'operation': 'state'}, 'caller': 'oc_seat'},
+                     {'method': 'antigravity', 'params': {'operation': 'state'}, 'caller': 'oc_seat'},
+                     {'method': 'antigravity', 'params': {'operation': 'list'}, 'caller': 'oc_desk'},
+                     {'method': 'antigravity', 'params': {'operation': 'resolve'}, 'caller': 'Bad Label'},
+                     {'method': 'antigravity', 'params': {'operation': ['x']}},
+                     {'method': 'antigravity', 'params': []},
+                     {'method': 'health', 'params': {}}])
+    health = meter.health()
+    assert {k: v['count'] for k, v in health['verbs_by_operation'].items()} == {
+        'antigravity.state': 2, 'antigravity.list': 1, 'antigravity.(other)': 3, 'health': 1}
+    assert {k: v['count'] for k, v in health['verbs_by_caller'].items()} == {
+        'oc_seat': 2, 'oc_desk': 1, '(invalid)': 1, '(unlabelled)': 3}
+    rows = {row['verb']: row for row in health['verbs']['rows']}
+    assert rows['antigravity']['count'] == 6 and rows['health']['count'] == 1
+    assert all(set(entry) == set(rows['health']) for entry in [
+        *health['verbs_by_operation'].values(), *health['verbs_by_caller'].values()])
+    assert set(health) == {'verbs', 'verbs_by_operation', 'verbs_by_caller', 'slow_steps'}
+
+
+def test_each_map_holds_at_most_64_keys():
+    meter = counted([{'method': f'made-up-{i}', 'params': {}, 'caller': f'caller-{i}'} for i in range(100)])
+    by_operation, by_caller = meter.health()['verbs_by_operation'], meter.health()['verbs_by_caller']
+    for table in (by_operation, by_caller):
+        assert len(table) == 64 and table['(other)']['count'] == 100 - 63
+        assert sum(row['count'] for row in table.values()) == 100
+    assert len(meter.verbs.verbs) == 100
+
+
+def test_operations_are_checked_against_the_advertised_list_read_once():
+    asked = []
+
+    def advertised():
+        asked.append(1)
+        if len(asked) == 1:
+            raise RuntimeError('not ready yet')
+        return ['state']
+    meter = metrics.Metrics(operations=advertised)
+
+    async def run():
+        for _ in range(3):
+            meter.end(meter.begin({'method': 'antigravity', 'params': {'operation': 'state'}}), 1, True)
+    asyncio.run(run())
+    assert {k: v['count'] for k, v in meter.health()['verbs_by_operation'].items()} == {
+        'antigravity.(other)': 1, 'antigravity.state': 2}
+    assert len(asked) == 2
