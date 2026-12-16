@@ -141,9 +141,15 @@ NEW_D2_SYSTEM_UNITS = (
     "oc-wfsize.service",
     "oc-wfsize.timer",
     "engine-room.slice",
-    # Locked post-r13 Step-8 system units (§5.6:228, §6:126, §10:97, §15:52,270, §16:307-309,402) (15)
-    "oc-context-line.service",
-    "oc-context-line.timer",
+    # Locked post-r13 Step-8 & merged config/field_ownership.toml system units (21)
+    "oc-access-heal.service",
+    "oc-access-heal.timer",
+    "oc-opencode-restart.service",
+    "oc-opencode-restart.timer",
+    "oc-windows-watch.service",
+    "oc-windows-watch.timer",
+    "oc-workflowy-tab.service",
+    "oc-workflowy-tab.timer",
     "oc-seat-cutoff.service",
     "oc-seat-cutoff.timer",
     "oc-login-watch.service",

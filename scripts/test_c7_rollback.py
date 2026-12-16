@@ -5,6 +5,7 @@ zero live repositories, stores, systemd units, sudoers files, sockets, or daemon
 """
 from __future__ import annotations
 
+import ast
 import gzip
 import hashlib
 import json
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import tomllib
 
 import pytest
 
@@ -422,14 +424,21 @@ def test_c1_manifest_writer_generates_complete_verified_manifest_and_stages_scri
     assert user_units["usage-db-build.timer"]["present"] is False
 
     new_d2_names = [row["unit"] for row in data["new_d2_system_units"]]
-    assert len(new_d2_names) == 37
-    assert len(set(new_d2_names)) == 37
+    assert len(new_d2_names) == 43
+    assert len(set(new_d2_names)) == 43
     assert set(new_d2_names).isdisjoint(set(sys_units))
     for expected_new in (
         "oc-manager-app.service",
         "oc-boom.timer",
         "engine-room.slice",
-        "oc-context-line.timer",
+        "oc-access-heal.service",
+        "oc-access-heal.timer",
+        "oc-opencode-restart.service",
+        "oc-opencode-restart.timer",
+        "oc-windows-watch.service",
+        "oc-windows-watch.timer",
+        "oc-workflowy-tab.service",
+        "oc-workflowy-tab.timer",
         "oc-seat-cutoff.timer",
         "oc-login-watch.timer",
         "oc-session-recover.timer",
@@ -848,7 +857,8 @@ def _apply_simulated_c7_mutations(fx: dict) -> dict:
     for new_unit in (
         "oc-manager-app.service",
         "oc-boom.timer",
-        "oc-context-line.timer",
+        "oc-access-heal.timer",
+        "oc-opencode-restart.timer",
         "oc-seat-cutoff.timer",
         "engine-room.slice",
         "usage-db-sample.timer",
@@ -1284,7 +1294,10 @@ def test_c7_rollback_full_dry_run_on_copies(tmp_path: Path):
         "oc-manager-app.service",
         "oc-boom.timer",
         "oc-standing-recover.timer",
-        "oc-context-line.timer",
+        "oc-access-heal.timer",
+        "oc-opencode-restart.timer",
+        "oc-windows-watch.timer",
+        "oc-workflowy-tab.timer",
         "oc-seat-cutoff.timer",
         "oc-login-watch.timer",
         "oc-session-recover.timer",
@@ -1376,5 +1389,50 @@ def test_c7_rollback_full_dry_run_on_copies(tmp_path: Path):
     assert e_cmds[1][-2:] == ["call", "state"]
     assert e_cmds[2][-2:] == ["call", "health"]
     assert e_cmds[3][0] == "curl"
+
+
+def test_c1_manifest_covers_every_field_ownership_unit_and_drops_cut5():
+    """Programmatic registry set check (Conductor -058 CQ-1; no count pins).
+
+    Every [[units]] row (service and optional timer) and every [[non_session_actors]]
+    unit in config/field_ownership.toml must appear in PRE_C7_SYSTEM_UNITS or
+    NEW_D2_SYSTEM_UNITS so any later unit addition fails loudly before C7 step 1.
+    """
+    registry = tomllib.loads((REPO_ROOT / "config/field_ownership.toml").read_text(encoding="utf-8"))
+    registry_units: set[str] = set()
+    for row in registry.get("units", []):
+        registry_units.add(row["unit"])
+        if row.get("timer"):
+            registry_units.add(row["timer"])
+    for row in registry.get("non_session_actors", []):
+        if row.get("unit"):
+            registry_units.add(row["unit"])
+
+    mf_text = MANIFEST_SCRIPT.read_text(encoding="utf-8")
+    py_src = mf_text.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    consts: dict[str, object] = {}
+    for node in ast.parse(py_src).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name = node.targets[0].id
+            if name in ("PRE_C7_SYSTEM_UNITS", "NEW_D2_SYSTEM_UNITS"):
+                consts[name] = ast.literal_eval(node.value)
+
+    pre_sys_list = [unit for unit, _kind in consts["PRE_C7_SYSTEM_UNITS"]]
+    new_d2_list = list(consts["NEW_D2_SYSTEM_UNITS"])
+    pre_sys = set(pre_sys_list)
+    new_d2 = set(new_d2_list)
+
+    assert len(pre_sys_list) == len(pre_sys), "duplicate entry in PRE_C7_SYSTEM_UNITS"
+    assert len(new_d2_list) == len(new_d2), "duplicate entry in NEW_D2_SYSTEM_UNITS"
+    assert pre_sys.isdisjoint(new_d2), f"overlap between pre-C7 and new D2 units: {sorted(pre_sys & new_d2)}"
+
+    covered = pre_sys | new_d2
+    missing = registry_units - covered
+    assert not missing, f"config/field_ownership.toml units missing from c7_rollback_manifest.sh: {sorted(missing)}"
+
+    # Every NEW_D2_SYSTEM_UNITS entry must be registered in config/field_ownership.toml
+    # (or be the dedicated D2 slice engine-room.slice), preventing cut or nonexistent units.
+    extra_new = new_d2 - (registry_units | {"engine-room.slice"})
+    assert not extra_new, f"unregistered/cut units present in NEW_D2_SYSTEM_UNITS: {sorted(extra_new)}"
 
 
