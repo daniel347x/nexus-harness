@@ -1049,8 +1049,9 @@ def capture_keeper(
     why: str,
     *,
     read_unit: Callable[[str, bool], dict[str, Any]] | None = None,
+    **take_kwargs: Any,
 ) -> dict[str, Any]:
-    """Capture stacks from the live `oc-engine.service` MainPID via `engine.capture.take`."""
+    """Capture stacks from the live `oc-engine.service` MainPID via 8-step pidfd `engine.capture.take`."""
     from engine import capture
 
     reader = (lambda name, is_user: unit_state(name, user=is_user)) if read_unit is None else read_unit
@@ -1062,7 +1063,24 @@ def capture_keeper(
             if unit.get(k) is not None
         }
     }
-    return capture.take([("unit", unit.get("main_pid"))], why=why, facts=facts)
+    if "read_main_pid" not in take_kwargs and read_unit is not None:
+        def _read_main_pid() -> int:
+            obs = reader(f"{UNIT}.service", False)
+            if not obs.get("ok"):
+                raise capture.CaptureBindingError(
+                    capture.CAPTURE_NO_MAIN_PID,
+                    f"systemctl show {UNIT}.service failed: {obs.get('error') or 'unknown'}",
+                )
+            pid = obs.get("main_pid")
+            if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+                raise capture.CaptureBindingError(
+                    capture.CAPTURE_NO_MAIN_PID,
+                    f"{UNIT}.service has no live MainPID ({pid!r})",
+                )
+            return pid
+
+        take_kwargs["read_main_pid"] = _read_main_pid
+    return capture.take(why=why, facts=facts, **take_kwargs)
 
 
 # @beacon[
