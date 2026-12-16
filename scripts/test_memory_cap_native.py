@@ -164,7 +164,11 @@ def test_native_foreground_background_share_one_session_budget(tmp_path, backend
                 command = [binary, "--standalone", "run", "--format", "json", "--model", "fixture/fixture",
                            "Run the fixture's two shell calls once."]
             else:
-                env.update({"ANTHROPIC_BASE_URL": address, "ANTHROPIC_API_KEY": "local-fixture"})
+                env.update({
+                    "ANTHROPIC_BASE_URL": address,
+                    "ANTHROPIC_API_KEY": "local-fixture",
+                    "CC_CONTEXT_EXECUTION_ID": "cc-" + CLAUDE_ID,
+                })
                 launch.command_memory_environment(env, CLAUDE_ID, install=root)
                 command = [binary, "-p", "--setting-sources", "", "--strict-mcp-config", "--tools", "Bash",
                            "--allowedTools", "Bash", "--permission-mode", "dontAsk", "--model", "claude-haiku-4-5",
@@ -190,4 +194,4 @@ def test_native_foreground_background_share_one_session_budget(tmp_path, backend
             paths.append(Path(membership[3:]))
         assert paths[0] != paths[1] and paths[0].parent == paths[1].parent
         if backend == "claude":
-            assert paths[0].parent.name.endswith("claude_" + CLAUDE_ID.replace("-", "") + ".slice")
+            assert paths[0].parent.name.endswith(cap.session_slice_key("cc-" + CLAUDE_ID) + ".slice")
