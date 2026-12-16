@@ -219,17 +219,19 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--force-context", action="store_true", help="override G7 land-by context refusal")
     ap.add_argument("--under", metavar="AP", default=None, help="with --rules: delegation handle [ap:X]")
     ap.add_argument("--adds-file", metavar="F", default=None, help="with --rules: sender's own reading ('-' = stdin)")
-    ap.add_argument("--follow-up", metavar="AP", default=None, help="PENDING 4h: follow-up Anchor Point [ap:X]")
+    ap.add_argument(
+        "--follow-up",
+        metavar="AP",
+        default=None,
+        help="with --rules: Dan's follow-up Anchor Point [ap:X] (opens body with 'follow-up [ap:X]:')",
+    )
     ap.add_argument("--no-reminder", action="store_true", help="omit worker steers_received reminder")
     ap.add_argument("--desk", metavar="NNN", default=None, help="speak as Desk-NNN")
     ap.add_argument("--allocator", action="store_true", help="speak as Seat allocator")
     ap.add_argument("--tripwire", action="store_true", help="speak as attested Sentinel tripwire unit")
-    ap.add_argument("--note", action="store_true", help="PENDING 4h: record-only note")
-    ap.add_argument("--note-id", metavar="ID", default=None, help="stable id for --note (PENDING 4h)")
 
     # Accepted so pending-design flags refuse visibly by pending ID rather than looking cut or being dropped.
     ap.add_argument("--about", metavar="REF", default=None, help="PENDING D4-12: structured message reference")
-    ap.add_argument("--fallback-program", metavar="AP", default=None, help="PENDING D4-14: fallback program")
     ap.add_argument("--resend", metavar="M-N", default=None, help="PENDING 2q: resend via oc.sh room mail resolve")
     return ap
 
@@ -342,16 +344,8 @@ def _read_only_tx(store: Store) -> Any:
 def _check_pending_flags(args: argparse.Namespace) -> str | None:
     if getattr(args, "about", None) is not None:
         return "pending_d4_12: --about requires messages.ref (PENDING D4-12)"
-    if getattr(args, "fallback_program", None) is not None:
-        return "pending_d4_14: --fallback-program is PENDING D4-14"
     if getattr(args, "resend", None) is not None:
         return "pending_2q: --resend routes through oc.sh room mail resolve (PENDING 2q)"
-    if getattr(args, "note", False):
-        return "pending_4h: --note lands in checkpoint 4h (U4-P17, packet-u4k 11-s11-BVE3OL.md:103, :154)"
-    if getattr(args, "note_id", None) is not None:
-        return "pending_4h: --note-id lands in checkpoint 4h (U4-P17, packet-u4k 11-s11-BVE3OL.md:103, :154)"
-    if getattr(args, "follow_up", None) is not None:
-        return "pending_4h: --follow-up lands in checkpoint 4h (U4-P17, packet-u4k 11-s11-BVE3OL.md:103, :154)"
     return None
 
 
@@ -359,7 +353,7 @@ def _check_pending_flags(args: argparse.Namespace) -> str | None:
 #   id=oc-steer@manager_admission,
 #   slice_labels=opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Sole strictly read-only Manager-steer admission predicate (11-s11:103, S1 [ap:CGDE07], X-8 for oc_managers): evaluates (room, caller_id, target) over built Room + I-3 facts, permitting Manager self-sends with zero 'yourself' refusal, classifying manager_fork and attested units as non-Managers (keeping job:oc-tripwire 8000-char --asks cap), enforcing no_primary_holder / non_manager_rules / too_long / no_longer_current, and returning action='continue_closed_primary' rather than delivering to closed former primaries.,
+#   comment=Sole strictly read-only Manager-steer admission predicate (11-s11:103, S1 [ap:CGDE07], X-8 for oc_managers): evaluates (room, caller_id, target) over built Room + I-3 facts, permitting Manager self-sends with zero 'yourself' refusal, classifying manager_fork and attested units as non-Managers (keeping job:oc-tripwire 8000-char --asks cap), enforcing no_primary_holder / non_manager_rules / too_long / no_longer_current, and refusing target_closed on core-closed Manager rows (close_requested_at IS NOT NULL; D4-24 continuation cut by Dan [ap:CDRNX9]).,
 # ]
 def manager_admission(
     room: Room,
@@ -501,7 +495,14 @@ def manager_admission(
         status_line = f"status: current primary is {primary_id}"
         if target_row.get("close_requested_at") is None:
             return (True, None, status_line, None, "deliver", False)
-        return (True, None, status_line, None, "continue_closed_primary", False)
+        return (
+            False,
+            "target_closed",
+            f"session {target_row.get('id')} is closed; current primary is {primary_id}",
+            "current",
+            None,
+            False,
+        )
 
     # Non-primary session row (e.g. an open manager_fork listed by oc.sh managers before D4-24 sub-session schema).
     if is_tripwire:
@@ -514,20 +515,11 @@ def manager_admission(
             False,
         )
     if target_row.get("close_requested_at") is not None:
-        if not is_manager_caller:
-            return (
-                False,
-                "target_closed",
-                f"session {target_row.get('id')} is closed",
-                "current",
-                None,
-                False,
-            )
         return (
             False,
-            "pending_d4_24",
-            f"closed session {target_row.get('id')} requires D4-24 continuation contract",
-            None,
+            "target_closed",
+            f"session {target_row.get('id')} is closed",
+            "current",
             None,
             False,
         )
@@ -586,7 +578,7 @@ def _resolve_target(
             return (
                 None,
                 None,
-                "pending_d4_24: --manager NNN / NNN-x logical-representative lookup lands in 4h (D4-24); "
+                "pending_d4_24: --manager NNN / NNN-x indexed open/page-closed lookup lands in 4h (D4-24 (a)-(b)); "
                 "pass --manager inbox|desk|primary or --sid <session_id>",
             )
         try:
@@ -640,8 +632,12 @@ def _compose_body(
     caller_id: str,
     caller_sess: Mapping[str, Any] | None,
     under_ap: str | None,
+    follow_up_ap: str | None = None,
 ) -> str:
     body = close_relayed_ask(text)
+    if follow_up_ap is not None:
+        if not re.match(rf"^\s*follow-up\s+{re.escape(follow_up_ap)}\s*:", body, re.I):
+            body = f"follow-up {follow_up_ap}: {body}"
     if getattr(args, "tripwire", False):
         return compose(body, False, None, sender=TRIPWIRE_SENDER, reply=None, adds=adds_text)
     if getattr(args, "allocator", False):
@@ -739,6 +735,21 @@ def _run_impl(
             _err(f"REFUSED: invalid_argument: --under: {exc}")
             return EXIT_CLI_REFUSED
 
+    follow_up_ap: str | None = None
+    raw_follow_up = getattr(args, "follow_up", None)
+    if raw_follow_up is not None:
+        if not isinstance(raw_follow_up, str) or not raw_follow_up.strip():
+            _err("REFUSED: invalid_argument: --follow-up must not be empty")
+            return EXIT_CLI_REFUSED
+        if not args.rules:
+            _err("REFUSED: invalid_argument: --follow-up requires --rules")
+            return EXIT_CLI_REFUSED
+        try:
+            follow_up_ap = vocab.parse_record_ap(raw_follow_up.strip())
+        except vocab.InvalidEnvelope as exc:
+            _err(f"REFUSED: invalid_argument: --follow-up: {exc}")
+            return EXIT_CLI_REFUSED
+
     supersedes_id: int | None = None
     if getattr(args, "supersedes", None) is not None:
         try:
@@ -762,11 +773,26 @@ def _run_impl(
         _err("REFUSED: invalid_argument: program must not be empty")
         return EXIT_CLI_REFUSED
 
+    desk_number: int | None = None
     if getattr(args, "desk", None) is not None:
         raw_desk = str(args.desk).strip()
         if not (raw_desk.isascii() and raw_desk.isdigit()):
             _err(f"REFUSED: invalid_argument: --desk requires a number, got {args.desk!r}")
             return EXIT_CLI_REFUSED
+        desk_number = int(raw_desk)
+
+    speaker_flags = [
+        flag
+        for flag, active in (
+            ("--desk", desk_number is not None),
+            ("--allocator", bool(getattr(args, "allocator", False))),
+            ("--tripwire", bool(getattr(args, "tripwire", False))),
+        )
+        if active
+    ]
+    if len(speaker_flags) > 1:
+        _err(f"REFUSED: invalid_argument: speaker flags are mutually exclusive ({', '.join(speaker_flags)})")
+        return EXIT_CLI_REFUSED
 
     if text_override is None and (not isinstance(args.file, str) or not args.file.strip()):
         _err("REFUSED: invalid_argument: --file must not be empty")
@@ -801,13 +827,23 @@ def _run_impl(
     # 1. Resolve caller strictly by I-3 BEFORE any capture or write.
     attested_actor = False
     act: str | None = None
-    if getattr(args, "tripwire", False):
+    is_tripwire_flag = bool(getattr(args, "tripwire", False))
+    if is_tripwire_flag:
         try:
             unit_kind, bare_unit = identity.attested_unit(environ=env)
         except IdentityRefused as exc:
             _err(f"REFUSED: {exc.code}: {exc.message}")
             return EXIT_ATTENTION
         caller_id = f"{unit_kind}:{bare_unit}"
+        if caller_id != "job:oc-tripwire":
+            _err(
+                f"REFUSED: unauthorized_tripwire: --tripwire is restricted to job:oc-tripwire, "
+                f"got {caller_id!r}"
+            )
+            return EXIT_ATTENTION
+        if not args.asks:
+            _err("REFUSED: non_manager_rules: --tripwire requires --asks (refuses --rules and --writes)")
+            return EXIT_CLI_REFUSED
         attested_actor = True
         act = "notice"
     else:
@@ -858,6 +894,47 @@ def _run_impl(
             _err(f"REFUSED: {target_err}")
             return EXIT_CLI_REFUSED
 
+        # 3b. Read I-3 caller's session row and enforce held-seat speaker flags (--desk NNN, --allocator).
+        caller_sess: dict[str, Any] | None = None
+        if not attested_actor:
+            c_ans = room.session(caller_id, live=False)
+            if not c_ans["ok"]:
+                _err(f"REFUSED: {c_ans.get('code')}: {c_ans.get('message')}")
+                return EXIT_ATTENTION
+            caller_sess = c_ans["data"]
+
+        if desk_number is not None:
+            if (
+                caller_sess is None
+                or caller_sess.get("holds_seat") is not True
+                or caller_sess.get("seat") != "role:desk"
+                or type(caller_sess.get("seat_number")) is not int
+                or caller_sess["seat_number"] != desk_number
+            ):
+                held_seat = caller_sess.get("seat") if caller_sess is not None else None
+                held_flag = caller_sess.get("holds_seat") if caller_sess is not None else None
+                held_num = caller_sess.get("seat_number") if caller_sess is not None else None
+                _err(
+                    f"REFUSED: speaker_not_held: --desk {desk_number} requires caller {caller_id} to hold "
+                    f"role:desk with seat_number={desk_number} "
+                    f"(recorded: seat={held_seat!r}, holds_seat={held_flag!r}, seat_number={held_num!r})"
+                )
+                return EXIT_CLI_REFUSED
+
+        if getattr(args, "allocator", False):
+            if (
+                caller_sess is None
+                or caller_sess.get("holds_seat") is not True
+                or caller_sess.get("seat") != "role:allocator"
+            ):
+                held_seat = caller_sess.get("seat") if caller_sess is not None else None
+                held_flag = caller_sess.get("holds_seat") if caller_sess is not None else None
+                _err(
+                    f"REFUSED: speaker_not_held: --allocator requires caller {caller_id} to hold "
+                    f"role:allocator (recorded: seat={held_seat!r}, holds_seat={held_flag!r})"
+                )
+                return EXIT_CLI_REFUSED
+
         # 4. Kind and delivery: --asks always delivery='queue'; --queue sets delivery='queue' on every engine.
         if args.asks:
             kind = "ask"
@@ -866,20 +943,7 @@ def _run_impl(
             kind = "steer"
             delivery = "queue" if args.queue else "steer"
 
-        # 5. Single-session G7 context guard via oc_ask's one body (not known never refuses).
-        if target_sess is not None:
-            try:
-                oc_ask.context_guard(
-                    to,
-                    oc_ask.context_reading(session=target_sess),
-                    force=bool(getattr(args, "force_context", False)),
-                    out=out,
-                )
-            except oc_ask.Refused as exc:
-                _err(f"REFUSED: {exc}")
-                return EXIT_ATTENTION
-
-        # 6. Read message text and enforce read-only Manager-steer admission before capture or write.
+        # 5. Read message text and enforce read-only Manager-steer / --tripwire admission before G7, capture, or write.
         try:
             raw_text = text_override.strip() if text_override is not None else _read_text(args.file, "--file")
             if not raw_text:
@@ -889,10 +953,23 @@ def _run_impl(
             _err(f"REFUSED: invalid_argument: {exc}")
             return EXIT_CLI_REFUSED
 
+        if is_tripwire_flag:
+            if to != "role:primary" and target_sess is None:
+                _err(
+                    "REFUSED: tripwire_target_not_primary: --tripwire may address only role:primary "
+                    f"or the current role:primary holder, got {to!r}"
+                )
+                return EXIT_CLI_REFUSED
+            if len(raw_text) > TRIPWIRE_CAP:
+                _err(
+                    f"REFUSED: too_long: job:oc-tripwire steer exceeds {TRIPWIRE_CAP} chars ({len(raw_text)})"
+                )
+                return EXIT_CLI_REFUSED
+
         is_manager_target = to == "role:primary" or (
             target_sess is not None and target_sess.get("seat") == "role:primary"
         )
-        if is_manager_target:
+        if is_manager_target or is_tripwire_flag:
             admit_kind = "asks" if args.asks else ("rules" if args.rules else "writes")
             allowed, code, why, instead, action, _reopen = manager_admission(
                 room,
@@ -906,22 +983,23 @@ def _run_impl(
                 instead_suffix = f" (instead: {instead})" if instead else ""
                 _err(f"REFUSED: {code}: {why}{instead_suffix}")
                 return EXIT_ATTENTION if code == "no_primary_holder" else EXIT_CLI_REFUSED
-            if action == "continue_closed_primary":
-                _err(
-                    "REFUSED: pending_d4_24: continuation of closed former primary requires "
-                    "D4-24 (e) compound continuation-and-send contract"
-                )
-                return EXIT_CLI_REFUSED
             if why:
                 out(why)
 
-        caller_sess: dict[str, Any] | None = None
-        if not attested_actor:
-            c_ans = room.session(caller_id, live=False)
-            if not c_ans["ok"]:
-                _err(f"REFUSED: {c_ans.get('code')}: {c_ans.get('message')}")
+        # 6. Single-session G7 context guard via oc_ask's one body (not known never refuses).
+        if target_sess is not None:
+            try:
+                oc_ask.context_guard(
+                    to,
+                    oc_ask.context_reading(session=target_sess),
+                    force=bool(getattr(args, "force_context", False)),
+                    out=out,
+                )
+            except oc_ask.Refused as exc:
+                _err(f"REFUSED: {exc}")
+                for line in exc.after:
+                    _err(line)
                 return EXIT_ATTENTION
-            caller_sess = c_ans["data"]
 
         message = _compose_body(
             args,
@@ -930,6 +1008,7 @@ def _run_impl(
             caller_id=caller_id,
             caller_sess=caller_sess,
             under_ap=under_ap,
+            follow_up_ap=follow_up_ap,
         )
 
         if getattr(args, "dry_run", False):
@@ -993,7 +1072,7 @@ def _run_impl(
                 delivery=delivery,
                 record=record_ap,
                 supersedes=supersedes_id,
-                wake="now",
+                wake=None,
                 env=env,
                 attested_actor=attested_actor,
                 act=act,
@@ -1027,7 +1106,7 @@ def _run_impl(
 #   id=oc_steer@run,
 #   slice_labels=opc-basic,opc-mail,opc-addressing,
 #   kind=ast,
-#   comment=Single 4a+U4-P9+M2 oc.sh steer execution path: rejects cut and pending flags visibly, resolves caller by I-3, pre-checks Room.message_by_key before capture, resolves target strictly by argument, enforces read-only manager_admission for Manager targets (S1 self-send admitted; closed former primary refused pending_d4_24), files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
+#   comment=Single 4a+U4-P9+M2 oc.sh steer execution path: rejects cut and pending flags visibly, resolves caller by I-3, enforces --tripwire unconditionally (strictly job:oc-tripwire, --asks only, current role:primary only, <=8000 chars), supports kept --follow-up [ap:X] with --rules (composing follow-up [ap:X]:), pre-checks Room.message_by_key before capture, resolves target strictly by argument, validates --desk NNN and --allocator speaker flags against held I-3 seats and seat_number, enforces read-only manager_admission for Manager targets (S1 self-send admitted; core-closed Manager rows refused target_closed), runs G7 context guard via oc_ask.context_reading/context_guard on direct session targets, files --record under --socket or one locked home per target kind with zero fallthrough, commits one Mail.send row (wake=None so F6 X14 schedules role:inbox/role:desk; delivery='queue' for --asks or --queue on every engine), freezes newly committed (created=True) records loudly via node.freeze (EXIT_FREEZE_FAILED=6 on refusal/failure; skipped with orphan handle printed on created=False Window C), and runs the read-only state observer if requested.,
 # ]
 def run(
     args: argparse.Namespace,

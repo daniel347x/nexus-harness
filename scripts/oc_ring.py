@@ -4,11 +4,15 @@
 Builds Unit 4 checkpoint 4d (U4-P5 / I-10):
 - ``ring --on M-<n> [--note-file F] [--key K] [--json]``: arms one ``kind='ring'``
   message addressed to the I-3 caller's held seat (or session if unseated) with
-  ``wake='covered:<n>'`` and default key ``ring:<waiter>:<n>`` (matching
-  ``oc_seat.py``), refusing seat-addressed target messages through core ``Mail.send``.
+  ``wake='covered:<n>'`` and key ``ring:<waiter>:<n>`` (or waiter-namespaced
+  ``ring:<waiter>:<K>`` with ``--key K``, refusing ``key_envelope_mismatch`` if an
+  existing row disagrees on ``(kind, to, wake, delivery)``), refusing seat-addressed
+  target messages through core ``Mail.send``.
 - ``ring --at <time> [--note-file F] [--key K] [--json]``: arms one timer ring with
-  ``wake='at:<canonical>'`` and default key ``timer:<waiter>:<canonical>``, accepting
-  strictly positive relative ``+<N><s|m|h|d>``, ISO-8601, or positive epoch seconds.
+  ``wake='at:<canonical>'`` and key ``timer:<waiter>:<canonical>`` (or waiter-namespaced
+  ``timer:<waiter>:<K>`` with ``--key K``, verifying ``(kind, to, wake, delivery)``
+  parity on ``created=False``), accepting strictly positive relative ``+<N><s|m|h|d>``,
+  ISO-8601, or positive epoch seconds.
 - ``checkin [--until T] [--json]`` (accepted as ``argv[0] == 'checkin'`` for C1's
   ``oc.sh checkin`` alias and consumed directly by O1 standing seats): renews only the
   attested caller's own live deadline and stamps ``session_supervision.last_checkin_at``
@@ -174,6 +178,27 @@ def _validate_optional_body(body: str | None) -> str | None:
     return body
 
 
+def _verify_ring_parity(
+    msg: Mapping[str, Any],
+    *,
+    key: str,
+    expected_to: str,
+    expected_wake: str,
+    expected_delivery: str = "steer",
+    expected_kind: str = "ring",
+) -> None:
+    """Refuse loudly if a deduplicated (created=False) row disagrees on (kind, to, wake, delivery)."""
+    actual = (msg.get("kind"), msg.get("to"), msg.get("wake"), msg.get("delivery"))
+    expected = (expected_kind, expected_to, expected_wake, expected_delivery)
+    if actual != expected:
+        raise StateRefused(
+            "key_envelope_mismatch",
+            f"existing message M-{msg.get('id')} for key {key!r} has "
+            f"(kind={actual[0]!r}, to={actual[1]!r}, wake={actual[2]!r}, delivery={actual[3]!r}), "
+            f"expected (kind={expected[0]!r}, to={expected[1]!r}, wake={expected[2]!r}, delivery={expected[3]!r})",
+        )
+
+
 def ring_on(
     store: Store,
     message_id: int | str,
@@ -193,19 +218,29 @@ def ring_on(
     with store.write("state") as tx:
         caller_row = _attest_caller(tx, caller=caller, env=env)
         waiter = _waiter_for(caller_row)
-        eff_key = f"ring:{waiter}:{mid}" if norm_key is None else norm_key
+        eff_key = f"ring:{waiter}:{mid}" if norm_key is None else vocab.namespace_key("ring", waiter, norm_key)
+        expected_wake = f"covered:{mid}"
         eff_body = norm_body if norm_body is not None else f"Ring on M-{mid} for {waiter}"
         msg, created = Mail(store).send(
             kind="ring",
             delivery="steer",
             key=eff_key,
             to=waiter,
-            wake=f"covered:{mid}",
+            wake=expected_wake,
             body=eff_body,
             env=env,
             now=ts,
             tx=tx,
         )
+        if not created:
+            _verify_ring_parity(
+                msg,
+                key=eff_key,
+                expected_to=waiter,
+                expected_wake=expected_wake,
+                expected_delivery="steer",
+                expected_kind="ring",
+            )
 
     return {
         "id": int(msg["id"]),
@@ -238,19 +273,33 @@ def ring_at(
     with store.write("state") as tx:
         caller_row = _attest_caller(tx, caller=caller, env=env)
         waiter = _waiter_for(caller_row)
-        eff_key = f"timer:{waiter}:{canonical_time}" if norm_key is None else norm_key
+        eff_key = (
+            f"timer:{waiter}:{canonical_time}"
+            if norm_key is None
+            else vocab.namespace_key("timer", waiter, norm_key)
+        )
+        expected_wake = f"at:{canonical_time}"
         eff_body = norm_body if norm_body is not None else f"Timer ring at {canonical_time} for {waiter}"
         msg, created = Mail(store).send(
             kind="ring",
             delivery="steer",
             key=eff_key,
             to=waiter,
-            wake=f"at:{canonical_time}",
+            wake=expected_wake,
             body=eff_body,
             env=env,
             now=ts,
             tx=tx,
         )
+        if not created:
+            _verify_ring_parity(
+                msg,
+                key=eff_key,
+                expected_to=waiter,
+                expected_wake=expected_wake,
+                expected_delivery="steer",
+                expected_kind="ring",
+            )
 
     return {
         "id": int(msg["id"]),
@@ -329,7 +378,11 @@ def build_parser() -> argparse.ArgumentParser:
     target.add_argument("--on", metavar="M-<n>", help="Message id to ring when covered, gone, closed, or returned.")
     target.add_argument("--at", metavar="TIME", help="Timer due time (+<N><s|m|h|d>, ISO-8601, or epoch seconds).")
     parser.add_argument("--note-file", metavar="PATH", help="UTF-8 file ('-' for stdin) supplying the ring body.")
-    parser.add_argument("--key", metavar="KEY", help="Explicit idempotency key overriding the default ring/timer key.")
+    parser.add_argument(
+        "--key",
+        metavar="KEY",
+        help="Waiter-scoped idempotency key (namespaced as ring:<waiter>:<KEY> or timer:<waiter>:<KEY>).",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     return parser
 
@@ -352,7 +405,7 @@ def _err(msg: str) -> None:
 #   id=oc-ring@main,
 #   slice_labels=opc-mail,opc-engine,
 #   kind=ast,
-#   comment=CLI entry point for oc.sh ring (--on M-<n>, --at <time>) and oc.sh checkin (dispatched when argv[0] == 'checkin'): enforces I-3 caller attestation, strict time parsing, Mail.send ring creation, and Deadlines.checkin renewal.,
+#   comment=CLI entry point for oc.sh ring (--on M-<n>, --at <time>) and oc.sh checkin (dispatched when argv[0] == 'checkin'): enforces I-3 caller attestation, strict time parsing, waiter-namespaced --key K (ring:<waiter>:<K> / timer:<waiter>:<K>) with created=False (kind, to, wake, delivery) parity check (key_envelope_mismatch), Mail.send ring creation, and Deadlines.checkin renewal.,
 # ]
 def main(
     argv: list[str] | None = None,

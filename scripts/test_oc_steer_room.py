@@ -77,6 +77,12 @@ def _seed_session(
     generation: int | None = None,
     binding_secret: str | None = None,
     close_requested_at: float | None = None,
+    model: str | None = None,
+    requested_model: str | None = None,
+    context_tokens: int | None = None,
+    context_window: int | None = None,
+    context_at: float | None = None,
+    context_target: float | None = None,
 ) -> dict[str, str]:
     gen = generation
     bhash = None
@@ -95,16 +101,20 @@ def _seed_session(
         tx.execute(
             """INSERT INTO sessions (
                 id, engine, program, socket, parent, role,
+                model, requested_model,
                 generation, boot_id, binding_sha256, run_dir,
                 seat, seat_number, holds_seat, covered_seq,
+                context_tokens, context_window, context_at, context_target,
                 started_at, close_requested_at, program_kind, close_on_done
-            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1000.0, ?, ?, 0)""",
+            ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1000.0, ?, ?, 0)""",
             (
                 sid,
                 engine,
                 program,
                 socket,
                 role,
+                model,
+                requested_model,
                 gen,
                 boot_id,
                 bhash,
@@ -112,6 +122,10 @@ def _seed_session(
                 seat,
                 seat_number,
                 holds_seat,
+                context_tokens,
+                context_window,
+                context_at,
+                context_target,
                 close_requested_at,
                 "program" if program else "freestanding",
             ),
@@ -867,14 +881,15 @@ def test_no_shell_command_reply_string_written(tmp_path: Path) -> None:
             assert "reply with" not in text
             assert "oc.sh steer" not in text
 
-        # Live oc_steer sends across program, --manager, and --desk
-        for key, cli in (
-            ("s1", ["[ap:PRG58T]", "--rules", "--key", "s1", "--file", str(f)]),
-            ("s2", ["--manager", "inbox", "--asks", "--key", "s2", "--file", str(f)]),
-            ("s3", ["--manager", "primary", "--desk", "42", "--writes", "--key", "s3", "--file", str(f)]),
+        # Live oc_steer sends across program, --manager, and held --desk
+        desk_env = _seed_session(store, "cc-desk-42", engine="claude", role="standing", seat="role:desk", seat_number=42, holds_seat=1)
+        for key, cli, send_env, sender_id in (
+            ("s1", ["[ap:PRG58T]", "--rules", "--key", "s1", "--file", str(f)], caller_env, "cc-mgr-421"),
+            ("s2", ["--manager", "inbox", "--asks", "--key", "s2", "--file", str(f)], caller_env, "cc-mgr-421"),
+            ("s3", ["--manager", "primary", "--desk", "42", "--asks", "--key", "s3", "--file", str(f)], desk_env, "cc-desk-42"),
         ):
-            assert oc_steer.run(oc_steer.build_parser().parse_args(cli), store=store, env=caller_env) == 0
-            row = Room.over(store).message_by_key(f"steer:cc-mgr-421:{key}")["data"]
+            assert oc_steer.run(oc_steer.build_parser().parse_args(cli), store=store, env=send_env) == 0
+            row = Room.over(store).message_by_key(f"steer:{sender_id}:{key}")["data"]
             assert "reply with" not in (row["body"] or "")
             assert "oc.sh steer" not in (row["body"] or "")
     finally:
@@ -896,11 +911,18 @@ def test_cut_flags_rejected() -> None:
         ["--manager", "--writes", "--file", "x.md", "--queue-class", "urgent"],
         ["--manager", "--writes", "--file", "x.md", "--keep-hold"],
         ["--manager", "--writes", "--offer", "--file", "x.md"],
+        ["--manager", "--writes", "--note", "--file", "x.md"],
+        ["--manager", "--writes", "--note-id", "n1", "--file", "x.md"],
+        ["--manager", "--writes", "--fallback-program", "[ap:P12345]", "--file", "x.md"],
     ]
     for argv in cut_flag_cases:
         with pytest.raises(SystemExit) as exc:
             ap.parse_args(argv)
         assert exc.value.code == 2
+
+    src = Path(oc_steer.__file__).read_text(encoding="utf-8")
+    for token in ("--note", "--note-id", "--fallback-program", "continue_closed_primary"):
+        assert token not in src
 
 
 def test_oc_steer_does_not_refuse_self_send(tmp_path: Path) -> None:
@@ -942,9 +964,7 @@ def test_pending_flags_refuse_loudly_without_silent_drop(
         f = _write_text(tmp_path, "p.md", "Pending check.")
         cases = [
             (["--manager", "--writes", "--about", "DR-1", "--file", str(f)], "pending_d4_12"),
-            (["--manager", "--writes", "--fallback-program", "[ap:P12345]", "--file", str(f)], "pending_d4_14"),
             (["--manager", "--writes", "--resend", "M-1", "--file", str(f)], "pending_2q"),
-            (["--manager", "--note", "--note-id", "n1", "--file", str(f)], "pending_4h"),
             (["--manager", "420", "--writes", "--file", str(f)], "pending_d4_24"),
             (["--manager", "420-a", "--writes", "--file", str(f)], "pending_d4_24"),
         ]
@@ -1027,38 +1047,89 @@ def test_manager_empty_or_whitespace_refused_loudly(
         store.close()
 
 
-def test_pending_4h_follow_up_and_standalone_note_id_refused_loudly(
+def test_follow_up_validates_ap_requires_rules_and_composes_opening(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """WO 16 / F14: kept --follow-up [ap:X] validates AP handle, requires --rules, and composes follow-up [ap:X]:."""
     store = _open_store(tmp_path)
     try:
-        caller_env = _seed_session(store, "ses_pend4h", socket="[ap:SOCK4H]")
-        f = _write_text(tmp_path, "p4h.md", "Pending 4h flags.")
+        _seed_program(store, "[ap:PRGFLW]", notes_ap="[ap:NOTEFL]")
+        mgr_env = _seed_session(
+            store, "cc-mgr-445", engine="claude", role="manager", seat="role:primary", seat_number=445, holds_seat=1
+        )
+        f_plain = _write_text(tmp_path, "flw.md", '"Also add the missing regression test."')
+        f_prefixed = _write_text(tmp_path, "flw_pre.md", 'follow-up [ap:FLW001]: "Already opened."')
         captures: list[tuple[str, str]] = []
 
         def forbid_capture(parent: str, title: str, body: str) -> str:
             captures.append((parent, title))
-            raise AssertionError("must not capture on pending_4h refusal")
+            raise AssertionError("must not capture on invalid --follow-up")
 
-        cases = [
-            (["--manager", "--rules", "--follow-up", "[ap:FLW001]", "--record", "--file", str(f)], "--follow-up"),
-            (["--manager", "--writes", "--follow-up", "", "--file", str(f)], "--follow-up"),
-            (["--manager", "--writes", "--note-id", "n-standalone", "--record", "--file", str(f)], "--note-id"),
-            (["--manager", "--writes", "--note-id", "", "--file", str(f)], "--note-id"),
-        ]
-        for cli, flag_name in cases:
+        # 1. Empty or malformed AP handle refuses exit 2 (never pending_4h).
+        for bad_ap in ("", "   ", "not-an-ap", "deadbeef", "[ap:]"):
             capsys.readouterr()
-            args = oc_steer.build_parser().parse_args(cli)
-            rc = oc_steer.run(args, store=store, env=caller_env, capture=forbid_capture)
+            rc = oc_steer.run(
+                oc_steer.build_parser().parse_args(
+                    ["[ap:PRGFLW]", "--rules", "--follow-up", bad_ap, "--record", "--file", str(f_plain)]
+                ),
+                store=store,
+                env=mgr_env,
+                capture=forbid_capture,
+            )
             err = capsys.readouterr().err
             assert rc == 2
-            assert "pending_4h" in err
-            assert flag_name in err
-            assert "11-s11-BVE3OL.md:103" in err
+            assert "invalid_argument" in err
+            assert "--follow-up" in err
+            assert "pending_4h" not in err
+
+        # 2. Non---rules (--writes / --asks) refuses exit 2 (never pending_4h).
+        for non_rules in ("--writes", "--asks"):
+            capsys.readouterr()
+            rc = oc_steer.run(
+                oc_steer.build_parser().parse_args(
+                    ["[ap:PRGFLW]", non_rules, "--follow-up", "[ap:FLW001]", "--record", "--file", str(f_plain)]
+                ),
+                store=store,
+                env=mgr_env,
+                capture=forbid_capture,
+            )
+            err = capsys.readouterr().err
+            assert rc == 2
+            assert "--follow-up requires --rules" in err
+            assert "pending_4h" not in err
 
         assert captures == []
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+
+        # 3. Valid --rules --follow-up [ap:flw001] normalizes AP handle and composes follow-up [ap:FLW001]: opening.
+        rc_ok = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["[ap:PRGFLW]", "--rules", "--follow-up", "[ap:flw001]", "--key", "flw-ok", "--file", str(f_plain)]
+            ),
+            store=store,
+            env=mgr_env,
+        )
+        assert rc_ok == 0
+        row = Room.over(store).message_by_key("steer:cc-mgr-445:flw-ok")["data"]
+        assert row["kind"] == "steer"
+        assert row["to"] == "program:[ap:PRGFLW]"
+        assert row["body"] == (
+            'Dan rules: follow-up [ap:FLW001]: "Also add the missing regression test." (relayed by Manager-Session-445)'
+        )
+
+        # 4. Text already opening with follow-up [ap:FLW001]: is not double-prefixed.
+        rc_pre = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["[ap:PRGFLW]", "--rules", "--follow-up", "[ap:FLW001]", "--key", "flw-pre", "--file", str(f_prefixed)]
+            ),
+            store=store,
+            env=mgr_env,
+        )
+        assert rc_pre == 0
+        row_pre = Room.over(store).message_by_key("steer:cc-mgr-445:flw-pre")["data"]
+        assert row_pre["body"].count("follow-up [ap:FLW001]:") == 1
+        assert row_pre["body"].startswith('Dan rules: follow-up [ap:FLW001]: "Already opened."')
     finally:
         store.close()
 
@@ -1917,18 +1988,25 @@ def test_manager_admission_self_current_former_open_and_non_manager_rules(
             True, None, "status: current primary is cc-primary-cur", None, "deliver", False
         )
         assert oc_steer.manager_admission(room, "cc-primary-cur", "cc-primary-old-closed", kind="writes") == (
-            True, None, "status: current primary is cc-primary-cur", None, "continue_closed_primary", False
+            False,
+            "target_closed",
+            "session cc-primary-old-closed is closed; current primary is cc-primary-cur",
+            "current",
+            None,
+            False,
         )
 
-        # Live CLI to closed former primary refuses pending_d4_24 and NEVER writes a message to the closed row.
+        # Live CLI to closed former primary refuses target_closed (Dan [ap:CDRNX9] cut continuation) and writes nothing.
         capsys.readouterr()
         rc_closed = oc_steer.run(
             oc_steer.build_parser().parse_args(["--sid", "cc-primary-old-closed", "--writes", "--file", str(f_short)]),
             store=store,
             env=pri_env,
         )
+        err_closed = capsys.readouterr().err
         assert rc_closed == oc_steer.EXIT_CLI_REFUSED
-        assert "pending_d4_24" in capsys.readouterr().err
+        assert "target_closed" in err_closed
+        assert "pending_d4_24" not in err_closed
         assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
 
         # Live CLI from Manager to open former primary delivers and prints status naming current primary.
@@ -1947,11 +2025,11 @@ def test_manager_admission_self_current_former_open_and_non_manager_rules(
         store.close()
 
 
-def test_manager_admission_is_read_only_dry_run_never_starts_continuation_and_reads_no_workflowy_directory(
+def test_manager_admission_is_read_only_and_reads_no_workflowy_directory(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """11-s11:174: manager_admission works over Store.reader() with zero writes and dry-run never starts continuation."""
+    """11-s11:166 + Dan [ap:CDRNX9]: manager_admission works over Store.reader() with zero writes."""
     db_path = tmp_path / "u4_adm_ro.sqlite3"
     store = Store.open(db_path, create=True)
     state_schema.ensure(store)
@@ -1980,12 +2058,17 @@ def test_manager_admission_is_read_only_dry_run_never_starts_continuation_and_re
             True, None, None, None, "deliver", False
         )
         assert oc_steer.manager_admission(ro_room, "cc-pri-ro", "cc-pri-ro-closed") == (
-            True, None, "status: current primary is cc-pri-ro", None, "continue_closed_primary", False
+            False,
+            "target_closed",
+            "session cc-pri-ro-closed is closed; current primary is cc-pri-ro",
+            "current",
+            None,
+            False,
         )
     finally:
         reader.close()
 
-    # --dry-run on closed former primary refuses pending_d4_24 and writes zero rows.
+    # --dry-run on closed former primary refuses target_closed and writes zero rows.
     store2 = Store.open(db_path)
     try:
         f = _write_text(tmp_path, "dry.md", "Dry run check.")
@@ -1997,11 +2080,65 @@ def test_manager_admission_is_read_only_dry_run_never_starts_continuation_and_re
             store=store2,
             env=pri_env,
         )
+        err_dry = capsys.readouterr().err
         assert rc == oc_steer.EXIT_CLI_REFUSED
-        assert "pending_d4_24" in capsys.readouterr().err
+        assert "target_closed" in err_dry
+        assert "pending_d4_24" not in err_dry
         assert store2.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
     finally:
         store2.close()
+
+
+def test_manager_admission_refuses_target_closed_on_core_closed_manager_rows(
+    tmp_path: Path,
+) -> None:
+    """11-s11:166 + Dan [ap:CDRNX9]: every core-closed Manager row refuses target_closed for every caller."""
+    store = _open_store(tmp_path)
+    try:
+        _seed_session(
+            store, "cc-pri-cut", engine="claude", role="manager", seat="role:primary", seat_number=433, holds_seat=1
+        )
+        _seed_session(
+            store,
+            "cc-former-closed",
+            engine="claude",
+            role="manager",
+            seat="role:primary",
+            seat_number=432,
+            holds_seat=0,
+            close_requested_at=1600.0,
+        )
+        _seed_session(
+            store,
+            "cc-sub-closed",
+            engine="claude",
+            role="manager_fork",
+            close_requested_at=1601.0,
+        )
+        _seed_session(store, "ses_worker_cut", role="worker")
+        room = Room.over(store)
+
+        # Manager caller targeting core-closed former primary -> target_closed (instead='current')
+        assert oc_steer.manager_admission(room, "cc-pri-cut", "cc-former-closed", kind="writes") == (
+            False,
+            "target_closed",
+            "session cc-former-closed is closed; current primary is cc-pri-cut",
+            "current",
+            None,
+            False,
+        )
+        # Manager caller AND worker caller targeting core-closed non-primary -> target_closed (never pending_d4_24)
+        for caller in ("cc-pri-cut", "ses_worker_cut"):
+            assert oc_steer.manager_admission(room, caller, "cc-sub-closed", kind="asks") == (
+                False,
+                "target_closed",
+                "session cc-sub-closed is closed",
+                "current",
+                None,
+                False,
+            )
+    finally:
+        store.close()
 
 
 def test_manager_admission_takes_i3s_whole_caller_domain_attested_jobs_as_non_managers_and_the_tripwire_rule(
@@ -2107,5 +2244,496 @@ def test_manager_admission_is_the_callable_read_managers_calls(tmp_path: Path) -
         assert len(res_self) == 6 and res_self[0] is True and res_self[4] == "deliver"
         assert len(res_fork) == 6 and res_fork[0] is True and res_fork[4] == "deliver"
         assert len(res_fork_to_pri) == 6 and res_fork_to_pri[0] is True and res_fork_to_pri[4] == "deliver"
+    finally:
+        store.close()
+
+
+def test_steer_passes_wake_none_so_f6_x14_schedules_inbox_and_desk(tmp_path: Path) -> None:
+    """WO 13 / F11: oc_steer passes wake=None so F6 X14 schedules role:inbox/role:desk on 5m ticks and others get 'now'."""
+    import math
+    import time
+
+    src = Path(oc_steer.__file__).read_text(encoding="utf-8")
+    assert 'wake="now"' not in src
+    assert "wake='now'" not in src
+
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_x14_steer")
+        _seed_session(
+            store, "cc-x14-pri", engine="claude", role="manager", seat="role:primary", seat_number=435, holds_seat=1
+        )
+        _seed_session(store, "ses_x14_worker", role="worker")
+        _seed_program(store, "[ap:PRGS14]")
+        f = _write_text(tmp_path, "x14.md", "Scheduled steer wake check.")
+
+        for key, cli in (
+            ("s-bare", ["--manager", "--writes", "--key", "s-bare", "--file", str(f)]),
+            ("s-inb", ["--manager", "inbox", "--writes", "--key", "s-inb", "--file", str(f)]),
+            ("s-dsk", ["--manager", "desk", "--writes", "--key", "s-dsk", "--file", str(f)]),
+        ):
+            before = time.time()
+            rc = oc_steer.run(oc_steer.build_parser().parse_args(cli), store=store, env=caller_env)
+            after = time.time()
+            assert rc == 0
+            row = Room.over(store).message_by_key(f"steer:ses_x14_steer:{key}")["data"]
+            assert row["wake"].startswith("at:"), row
+            tick = int(row["wake"][3:])
+            assert tick % 300 == 0
+            lo = (int(math.floor(before)) // 300 + 1) * 300
+            hi = (int(math.floor(after)) // 300 + 1) * 300
+            assert lo <= tick <= hi
+
+        for key, cli in (
+            ("s-pri", ["--manager", "primary", "--asks", "--key", "s-pri", "--file", str(f)]),
+            ("s-prg", ["[ap:PRGS14]", "--writes", "--key", "s-prg", "--file", str(f)]),
+            ("s-sid", ["--sid", "ses_x14_worker", "--writes", "--key", "s-sid", "--file", str(f)]),
+        ):
+            rc = oc_steer.run(oc_steer.build_parser().parse_args(cli), store=store, env=caller_env)
+            assert rc == 0
+            row = Room.over(store).message_by_key(f"steer:ses_x14_steer:{key}")["data"]
+            assert row["wake"] == "now", row
+    finally:
+        store.close()
+
+
+def test_speak_as_desk_requires_hold_and_number_and_writes_no_reply_field(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WO 14 / F12 (11-s11:103,174): --desk NNN and --allocator require I-3 holds (+ matching seat_number), zero reply field."""
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store, "[ap:PRGD14]", notes_ap="[ap:NOTESD]")
+        worker_env = _seed_session(store, "ses_worker_f12", role="worker", socket="[ap:SOCKW1]")
+        former_desk_env = _seed_session(
+            store, "ses_desk_old", role="standing", seat="role:desk", seat_number=975, holds_seat=0, socket="[ap:SOCKD0]"
+        )
+        other_num_desk_env = _seed_session(
+            store, "ses_desk_976", role="standing", seat="role:desk", seat_number=976, holds_seat=1, socket="[ap:SOCKD1]"
+        )
+        pri_same_num_env = _seed_session(
+            store, "cc-pri-975", engine="claude", role="manager", seat="role:primary", seat_number=975, holds_seat=1
+        )
+        former_alloc_env = _seed_session(
+            store, "ses_alloc_old", role="standing", seat="role:allocator", seat_number=1, holds_seat=0
+        )
+        held_alloc_env = _seed_session(
+            store, "ses_alloc_cur", role="standing", seat="role:allocator", seat_number=2, holds_seat=1
+        )
+        f = _write_text(tmp_path, "desk_rule.md", "Proxy ruling on scope.")
+        captures: list[tuple[str, str]] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            raise AssertionError("must not capture on speaker_not_held refusal")
+
+        # 1. --desk 975 refused for worker, former desk 975 (holds_seat=0), desk 976 (wrong seat_number),
+        #    and primary 975 (wrong seat) — including --dry-run and --record.
+        for bad_env in (worker_env, former_desk_env, other_num_desk_env, pri_same_num_env):
+            for extra in (["--record"], ["--dry-run"]):
+                capsys.readouterr()
+                args = oc_steer.build_parser().parse_args(
+                    ["[ap:PRGD14]", "--desk", "975", "--rules", "--under", oc_steer.DESK_PERMISSION, *extra, "--file", str(f)]
+                )
+                rc = oc_steer.run(args, store=store, env=bad_env, capture=forbid_capture)
+                assert rc == oc_steer.EXIT_CLI_REFUSED
+                assert "speaker_not_held" in capsys.readouterr().err
+
+        # 2. --allocator refused for worker, former allocator (holds_seat=0), and role:desk holder.
+        for bad_env in (worker_env, former_alloc_env, other_num_desk_env):
+            capsys.readouterr()
+            args = oc_steer.build_parser().parse_args(
+                ["--manager", "inbox", "--allocator", "--writes", "--record", "--file", str(f)]
+            )
+            rc = oc_steer.run(args, store=store, env=bad_env, capture=forbid_capture)
+            assert rc == oc_steer.EXIT_CLI_REFUSED
+            assert "speaker_not_held" in capsys.readouterr().err
+
+        # 3. Mutually exclusive speaker flags refused before any store write.
+        capsys.readouterr()
+        rc_mix = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "inbox", "--desk", "976", "--allocator", "--writes", "--file", str(f)]
+            ),
+            store=store,
+            env=other_num_desk_env,
+            capture=forbid_capture,
+        )
+        assert rc_mix == oc_steer.EXIT_CLI_REFUSED
+        assert "mutually exclusive" in capsys.readouterr().err
+
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+
+        # 4. Held Desk-976 speaking as --desk 976 succeeds and writes Desk-976 label with ZERO reply field.
+        rc_ok_desk = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                [
+                    "[ap:PRGD14]",
+                    "--desk",
+                    "976",
+                    "--rules",
+                    "--under",
+                    oc_steer.DESK_PERMISSION,
+                    "--key",
+                    "desk-ok",
+                    "--file",
+                    str(f),
+                ]
+            ),
+            store=store,
+            env=other_num_desk_env,
+        )
+        assert rc_ok_desk == 0
+        desk_row = Room.over(store).message_by_key("steer:ses_desk_976:desk-ok")["data"]
+        assert desk_row["body"].startswith(f"Desk-976 rules, under {oc_steer.DESK_PERMISSION}: ")
+        assert "(from Desk-976, not Dan)" in desk_row["body"]
+        assert "reply with" not in desk_row["body"]
+        assert "oc.sh steer" not in desk_row["body"]
+
+        # 5. Held role:allocator speaking as --allocator succeeds with Seat allocator label and ZERO reply field.
+        rc_ok_alloc = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "inbox", "--allocator", "--writes", "--key", "alloc-ok", "--file", str(f)]
+            ),
+            store=store,
+            env=held_alloc_env,
+        )
+        assert rc_ok_alloc == 0
+        alloc_row = Room.over(store).message_by_key("steer:ses_alloc_cur:alloc-ok")["data"]
+        assert alloc_row["body"].startswith("Seat allocator writes: ")
+        assert "(from Seat allocator, not Dan)" in alloc_row["body"]
+        assert "reply with" not in alloc_row["body"]
+        assert "oc.sh steer" not in alloc_row["body"]
+    finally:
+        store.close()
+
+
+def test_tripwire_enforces_job_identity_primary_target_asks_only_and_cap_unconditionally(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WO 15 / F13: --tripwire strictly requires job:oc-tripwire, --asks, current role:primary, and <=8000 chars."""
+    store = _open_store(tmp_path)
+    try:
+        _seed_program(store, "[ap:PRGTW1]", notes_ap="[ap:NOTETW]")
+        _seed_session(
+            store, "cc-tw-pri-cur", engine="claude", role="manager", seat="role:primary", seat_number=440, holds_seat=1
+        )
+        _seed_session(
+            store, "cc-tw-pri-old", engine="claude", role="manager", seat="role:primary", seat_number=439, holds_seat=0
+        )
+        worker_env = _seed_session(store, "ses_tw_worker", role="worker", socket="[ap:SOCKTW]")
+        f_ok = _write_text(tmp_path, "tw_ok.md", "Tripwire halted agents.")
+        f_cap = _write_text(tmp_path, "tw_cap.md", "T" * oc_steer.TRIPWIRE_CAP)
+        f_over = _write_text(tmp_path, "tw_over.md", "T" * (oc_steer.TRIPWIRE_CAP + 1))
+        captures: list[tuple[str, str]] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append((parent, title))
+            raise AssertionError("must not capture on --tripwire refusal")
+
+        # 1. Attested unit OTHER than job:oc-tripwire MUST be refused even with valid --manager primary --asks.
+        _patch_attested_unit(monkeypatch, tmp_path, unit="oc-upgrade-watch.service", acts=["own_failure", "notice"])
+        capsys.readouterr()
+        rc_other = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "primary", "--tripwire", "--asks", "--file", str(f_ok)]
+            ),
+            store=store,
+            env={},
+            capture=forbid_capture,
+        )
+        assert rc_other == oc_steer.EXIT_ATTENTION
+        assert "unauthorized_tripwire" in capsys.readouterr().err
+
+        # 2. Ordinary session caller (not attested) MUST be refused.
+        _patch_attested_unit(
+            monkeypatch,
+            tmp_path,
+            unit="oc-tripwire.service",
+            acts=["own_failure", "notice"],
+            cgroup_text="0::/user.slice/user-1000.slice/session-1.scope\n",
+        )
+        capsys.readouterr()
+        rc_sess = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--manager", "primary", "--tripwire", "--asks", "--file", str(f_ok)]
+            ),
+            store=store,
+            env=worker_env,
+            capture=forbid_capture,
+        )
+        assert rc_sess == oc_steer.EXIT_ATTENTION
+        assert "not_attested" in capsys.readouterr().err
+
+        # Now attest strictly as job:oc-tripwire.
+        _patch_attested_unit(monkeypatch, tmp_path, unit="oc-tripwire.service", acts=["own_failure", "notice"])
+
+        # 3. --rules and --writes refused unconditionally, including on program and --sid targets.
+        for bad_cli in (
+            ["--manager", "primary", "--tripwire", "--rules", "--file", str(f_ok)],
+            ["--manager", "primary", "--tripwire", "--writes", "--file", str(f_ok)],
+            ["[ap:PRGTW1]", "--tripwire", "--rules", "--file", str(f_ok)],
+            ["[ap:PRGTW1]", "--tripwire", "--writes", "--file", str(f_ok)],
+            ["--sid", "ses_tw_worker", "--tripwire", "--writes", "--file", str(f_ok)],
+        ):
+            capsys.readouterr()
+            rc = oc_steer.run(
+                oc_steer.build_parser().parse_args(bad_cli),
+                store=store,
+                env={},
+                capture=forbid_capture,
+            )
+            assert rc == oc_steer.EXIT_CLI_REFUSED
+            assert "non_manager_rules" in capsys.readouterr().err
+
+        # 4. Non-primary targets (program, inbox, desk, worker --sid, former primary --sid) refused unconditionally.
+        for bad_target_cli, expected_code in (
+            (["[ap:PRGTW1]", "--tripwire", "--asks", "--record", "--file", str(f_ok)], "tripwire_target_not_primary"),
+            (["--manager", "--tripwire", "--asks", "--file", str(f_ok)], "tripwire_target_not_primary"),
+            (["--manager", "inbox", "--tripwire", "--asks", "--file", str(f_ok)], "tripwire_target_not_primary"),
+            (["--manager", "desk", "--tripwire", "--asks", "--file", str(f_ok)], "tripwire_target_not_primary"),
+            (["--sid", "ses_tw_worker", "--tripwire", "--asks", "--record", "--file", str(f_ok)], "no_longer_current"),
+            (["--sid", "cc-tw-pri-old", "--tripwire", "--asks", "--file", str(f_ok)], "no_longer_current"),
+        ):
+            capsys.readouterr()
+            rc = oc_steer.run(
+                oc_steer.build_parser().parse_args(bad_target_cli),
+                store=store,
+                env={},
+                capture=forbid_capture,
+            )
+            assert rc == oc_steer.EXIT_CLI_REFUSED
+            assert expected_code in capsys.readouterr().err
+
+        # 5. Over 8,000-char cap refused on both role:primary and current primary --sid.
+        for over_cli in (
+            ["--manager", "primary", "--tripwire", "--asks", "--file", str(f_over)],
+            ["--sid", "cc-tw-pri-cur", "--tripwire", "--asks", "--file", str(f_over)],
+        ):
+            capsys.readouterr()
+            rc = oc_steer.run(
+                oc_steer.build_parser().parse_args(over_cli),
+                store=store,
+                env={},
+                capture=forbid_capture,
+            )
+            assert rc == oc_steer.EXIT_CLI_REFUSED
+            assert "too_long" in capsys.readouterr().err
+
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+
+        # 6. Valid job:oc-tripwire --asks <= 8000 chars succeeds to role:primary AND to current primary --sid.
+        for key, ok_cli, expected_to in (
+            ("tw-seat", ["--manager", "primary", "--tripwire", "--asks", "--key", "tw-seat", "--file", str(f_cap)], "role:primary"),
+            ("tw-sid", ["--sid", "cc-tw-pri-cur", "--tripwire", "--asks", "--key", "tw-sid", "--file", str(f_ok)], "cc-tw-pri-cur"),
+        ):
+            rc_ok = oc_steer.run(oc_steer.build_parser().parse_args(ok_cli), store=store, env={})
+            assert rc_ok == 0
+            row = Room.over(store).message_by_key(f"steer:job:oc-tripwire:{key}")["data"]
+            assert row["sender"] == "job:oc-tripwire"
+            assert row["to"] == expected_to
+            assert row["kind"] == "ask"
+            assert row["delivery"] == "queue"
+            assert row["body"].startswith("Sentinel tripwire writes: ")
+    finally:
+        store.close()
+
+
+def test_steer_g7_refuses_past_land_by_unless_force_context_and_warns_at_handoff(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WO 17 / F15 (11-s11:174): oc_steer enforces G7 over real Room.session facts via oc_ask."""
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_g7_steer_caller")
+        _seed_session(
+            store,
+            "cc-steer-g7-full",
+            engine="claude",
+            role="worker",
+            socket="[ap:SOCKS7]",
+            model="claude-opus-5-5",
+            context_tokens=660_000,
+            context_window=1_000_000,
+            context_at=1797354000.0,
+        )
+        _seed_session(
+            store,
+            "cc-steer-g7-warn",
+            engine="claude",
+            role="worker",
+            model="claude-opus-5-5",
+            context_tokens=620_000,
+            context_window=1_000_000,
+            context_at=1797354000.0,
+        )
+        f = _write_text(tmp_path, "sg7.md", "Steer G7 test.")
+        captures: list[str] = []
+
+        def forbid_capture(parent: str, title: str, body: str) -> str:
+            captures.append(parent)
+            raise AssertionError("must not capture when G7 refuses")
+
+        # 1. Past land-by refuses exit 4 naming fill, context_at, line, and --force-context
+        capsys.readouterr()
+        rc_ref = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--sid", "cc-steer-g7-full", "--writes", "--record", "--file", str(f)]
+            ),
+            store=store,
+            env=caller_env,
+            capture=forbid_capture,
+        )
+        err_ref = capsys.readouterr().err
+        assert rc_ref == oc_steer.EXIT_ATTENTION
+        assert "context_past_land_by" in err_ref
+        assert "66%" in err_ref
+        assert "660,000 / 1,000,000" in err_ref
+        assert "2026-12-15T17:00:00Z" in err_ref
+        assert "65%" in err_ref
+        assert "--force-context" in err_ref
+        assert captures == []
+        assert store.read("SELECT COUNT(*) AS n FROM messages")[0]["n"] == 0
+
+        # 2. --force-context overrides refusal, warns once, and commits Mail.send
+        capsys.readouterr()
+        rc_force = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--sid", "cc-steer-g7-full", "--writes", "--force-context", "--key", "sg7-force", "--file", str(f)]
+            ),
+            store=store,
+            env=caller_env,
+        )
+        out_force = capsys.readouterr().out
+        assert rc_force == 0
+        assert out_force.count("⚠️") == 1
+        assert "66%" in out_force and "2026-12-15T17:00:00Z" in out_force and "--force-context" in out_force
+        assert Room.over(store).message_by_key("steer:ses_g7_steer_caller:sg7-force")["ok"] is True
+
+        # 3. At/past handoff warns once and commits
+        capsys.readouterr()
+        rc_warn = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--sid", "cc-steer-g7-warn", "--writes", "--key", "sg7-warn", "--file", str(f)]
+            ),
+            store=store,
+            env=caller_env,
+        )
+        out_warn = capsys.readouterr().out
+        assert rc_warn == 0
+        assert out_warn.count("⚠️") == 1
+        assert "62%" in out_warn and "2026-12-15T17:00:00Z" in out_warn and "60%" in out_warn
+        assert Room.over(store).message_by_key("steer:ses_g7_steer_caller:sg7-warn")["ok"] is True
+    finally:
+        store.close()
+
+
+def test_steer_g7_not_known_fill_sends_and_says_so(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """WO 17 / F15 (11-s11:174): not-known fill or profile sends anyway and prints what was not known."""
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_g7_nk_steer")
+        _seed_session(store, "ses_steer_no_fill", engine="opencode", model="openai/gpt-6.1-sol")
+        _seed_session(
+            store,
+            "agy-steer-no-prof",
+            engine="antigravity",
+            role="worker",
+            model="claude-opus-5-5-unlisted-regex-only",
+            context_tokens=900_000,
+            context_window=1_000_000,
+        )
+        f = _write_text(tmp_path, "snk.md", "Not known G7 steer.")
+
+        capsys.readouterr()
+        rc1 = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--sid", "ses_steer_no_fill", "--writes", "--key", "snk-1", "--file", str(f)]
+            ),
+            store=store,
+            env=caller_env,
+        )
+        out1 = capsys.readouterr().out
+        assert rc1 == 0
+        assert "not known" in out1 and "context_tokens" in out1
+        assert Room.over(store).message_by_key("steer:ses_g7_nk_steer:snk-1")["ok"] is True
+
+        capsys.readouterr()
+        rc2 = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--sid", "agy-steer-no-prof", "--writes", "--key", "snk-2", "--file", str(f)]
+            ),
+            store=store,
+            env=caller_env,
+        )
+        out2 = capsys.readouterr().out
+        assert rc2 == 0
+        assert "not known" in out2 and "context_profiles.json" in out2
+        assert Room.over(store).message_by_key("steer:ses_g7_nk_steer:snk-2")["ok"] is True
+    finally:
+        store.close()
+
+
+def test_steer_g7_calls_the_one_guard_body_in_oc_ask(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO 17 / F15 (11-s11:174): oc_steer delegates G7 directly to oc_ask.context_reading + oc_ask.context_guard."""
+    import oc_ask
+
+    store = _open_store(tmp_path)
+    try:
+        caller_env = _seed_session(store, "ses_g7_spy_caller")
+        _seed_session(
+            store,
+            "cc-steer-g7-spy",
+            engine="claude",
+            role="worker",
+            model="claude-opus-5-5",
+            context_tokens=500_000,
+            context_window=1_000_000,
+            context_at=1797354000.0,
+        )
+        f = _write_text(tmp_path, "sspy.md", "Spy G7 delegation.")
+
+        reading_calls: list[dict] = []
+        guard_calls: list[tuple[str, dict | None, bool]] = []
+        orig_reading = oc_ask.context_reading
+        orig_guard = oc_ask.context_guard
+
+        def spy_reading(*args, **kwargs):
+            reading_calls.append(dict(kwargs))
+            return orig_reading(*args, **kwargs)
+
+        def spy_guard(sid, reading, *, force=False, out=print):
+            guard_calls.append((sid, dict(reading) if isinstance(reading, dict) else reading, force))
+            return orig_guard(sid, reading, force=force, out=out)
+
+        monkeypatch.setattr(oc_ask, "context_reading", spy_reading)
+        monkeypatch.setattr(oc_ask, "context_guard", spy_guard)
+
+        rc = oc_steer.run(
+            oc_steer.build_parser().parse_args(
+                ["--sid", "cc-steer-g7-spy", "--writes", "--key", "spy-ok", "--file", str(f)]
+            ),
+            store=store,
+            env=caller_env,
+        )
+        assert rc == 0
+        assert len(reading_calls) == 1
+        assert reading_calls[0]["session"]["id"] == "cc-steer-g7-spy"
+        assert reading_calls[0]["session"]["context_tokens"] == 500_000
+        assert len(guard_calls) == 1
+        assert guard_calls[0][0] == "cc-steer-g7-spy"
+        assert guard_calls[0][1] is not None and guard_calls[0][1]["state"] == "ok"
     finally:
         store.close()

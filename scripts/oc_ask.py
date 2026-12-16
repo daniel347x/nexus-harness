@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 import time
 import uuid
@@ -19,6 +20,7 @@ from typing import Any, Callable, Mapping
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import anchor_ids  # noqa: E402
+import oc_claude  # noqa: E402
 from engine import identity  # noqa: E402
 from engine.identity import IdentityRefused  # noqa: E402
 from engine.msg import vocab  # noqa: E402
@@ -37,22 +39,6 @@ SPILL_HEAD = 4_000
 POLL = 2.0
 RECENT = 40
 EXIT_ATTENTION = 4
-
-CHECK_MODEL = "claude-haiku-5-5:xhigh"
-CHECK_SYSTEM = (
-    "You decide whether an AI agent has already answered a question it was asked, or is still working "
-    "toward the answer. You select; you never write or rewrite an answer."
-)
-CHECK_PROMPT = (
-    "An agent was asked the question below{raced}{notified}. Its replies since the question follow, "
-    "numbered, with what happened between them (a tool call, a notification). Has the agent finished "
-    "answering and moved on to other work, or is it still working on the answer (looking things up, asking "
-    "someone, saying it will report back)? Only when it has clearly finished, name the replies that make "
-    "up its answer. Reply with one JSON object and nothing else: `{{\"verdict\": \"waiting\"}}` or "
-    "`{{\"verdict\": \"answered\", \"messages\": [the numbers, in order]}}`."
-)
-CHECK_RACED = "; it reached the agent in the middle of other work"
-CHECK_NOTIFIED = "; since then a notification of other work has arrived"
 
 _HEADS = ("Dan's question (relayed by", "Question from ")
 
@@ -113,7 +99,7 @@ def _valid_fraction(value: Any) -> float | None:
 #   id=opc@ask_context_reading,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Single G7 context reading shared by oc_ask, oc_steer, and oc_engage: carries zero code-default windows or fractions and returns None whenever exact declared fill, window, handoff, and land-by facts are not known (D4-23 pending for profile table reads).,
+#   comment=Single G7 context reading shared by oc_ask and oc_steer: evaluates first-class Room.session columns (context_tokens, context_window, context_at, context_target, model/requested_model, role) read-only through oc_claude.evaluate_context_guard and strict exact-ids config/context_profiles.json with D4-23 (e) role-aware launch-target precedence and zero match regexes, fallback rows, or code defaults; returns structured not_known reason whenever any fill or profile line is missing.,
 # ]
 def context_reading(
     *,
@@ -121,37 +107,60 @@ def context_reading(
     messages: list[dict[str, Any]] | None = None,
     model: Mapping[str, Any] | None = None,
     session: Mapping[str, Any] | None = None,
+    profiles_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Return {'used', 'window', 'handoff', 'land_by'} only from complete explicit facts, else None.
+    """Return a G7 reading from explicit report facts or first-class Room.session facts.
 
-    Carries zero hardcoded default windows or fractions and makes zero host or engine guesses.
+    Reuses `oc_claude.evaluate_context_guard` read-only over `Room.session` and strict exact-ids
+    `config/context_profiles.json` with zero `match` regexes, zero `fallback: true`, and zero code defaults.
     """
-    _ = (messages, model, session)
-    if not isinstance(report, Mapping):
+    _ = (messages, model)
+    if isinstance(report, Mapping):
+        used = report.get("used")
+        window = report.get("window")
+        handoff = _valid_fraction(report.get("handoff"))
+        land_by = _valid_fraction(report.get("land_by"))
+        if (
+            isinstance(used, bool)
+            or not isinstance(used, int)
+            or used < 0
+            or isinstance(window, bool)
+            or not isinstance(window, int)
+            or window <= 0
+            or handoff is None
+            or land_by is None
+        ):
+            return None
+        res: dict[str, Any] = {"used": used, "window": window, "handoff": handoff, "land_by": land_by}
+        if "context_at" in report:
+            res["context_at"] = report.get("context_at")
+        return res
+
+    if not isinstance(session, Mapping):
         return None
-    used = report.get("used")
-    window = report.get("window")
-    handoff = _valid_fraction(report.get("handoff"))
-    land_by = _valid_fraction(report.get("land_by"))
-    if (
-        isinstance(used, bool)
-        or not isinstance(used, int)
-        or used < 0
-        or isinstance(window, bool)
-        or not isinstance(window, int)
-        or window <= 0
-        or handoff is None
-        or land_by is None
-    ):
-        return None
-    return {"used": used, "window": window, "handoff": handoff, "land_by": land_by}
+
+    ev = oc_claude.evaluate_context_guard(session, profiles_path=profiles_path)
+    window_out = ev["effective_window"] if ev["effective_window"] is not None else ev["context_window"]
+    return {
+        "state": ev["state"],
+        "reason": ev["reason"],
+        "used": ev["context_tokens"],
+        "window": window_out,
+        "context_at": ev["context_at"],
+        "handoff": ev["handoff"],
+        "land_by": ev["land_by"],
+        "fraction": ev["fraction"],
+        "crossed_line": ev["crossed_line"],
+        "model": ev["model"],
+        "role": ev["role"],
+    }
 
 
 # @beacon[
 #   id=oc_ask@context_guard,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Single G7 context guard called by both oc_ask and oc_steer: refuses at or past land-by unless force (--force-context), warns once at or past handoff, and never refuses when reading is None (not known).,
+#   comment=Single G7 context guard called by both oc_ask and oc_steer: refuses context_past_land_by (exit 4, naming fill, context_at, and line) unless force (--force-context), warns once at or past handoff, and when any required fact or profile line is not known sends anyway and prints explicitly what was not known.,
 # ]
 def context_guard(
     sid: str,
@@ -160,24 +169,57 @@ def context_guard(
     force: bool = False,
     out: Callable[[str], Any] = print,
 ) -> None:
-    """Enforce the G7 context guard; an unknown reading (None) never refuses."""
+    """Enforce the G7 context guard; a not-known reading never refuses and prints what was not known."""
     if reading is None:
+        out(f"context: {sid} reading is not known (sending anyway)")
         return
-    fraction = reading["used"] / reading["window"]
-    at = f"{sid} is at {fraction:.0%} of its window"
-    if fraction >= reading["land_by"] and not force:
+    if reading.get("state") == "not_known":
+        reason = reading.get("reason") or "context reading is not known"
+        out(f"context: {sid} not known ({reason}); sending anyway")
+        return
+    used = reading.get("used")
+    window = reading.get("window")
+    if (
+        isinstance(used, bool)
+        or not isinstance(used, int)
+        or used < 0
+        or isinstance(window, bool)
+        or not isinstance(window, int)
+        or window <= 0
+    ):
+        out(f"context: {sid} not known (context_tokens or context_window is not known); sending anyway")
+        return
+    fraction = used / window
+    handoff = _valid_fraction(reading.get("handoff"))
+    land_by = _valid_fraction(reading.get("land_by"))
+    if handoff is None and land_by is None:
+        reason = reading.get("reason") or "context threshold lines are not known"
+        out(f"context: {sid} not known ({reason}); sending anyway")
+        return
+    when = oc_claude._format_context_at(reading.get("context_at"))
+    at = f"{sid} is at {fraction:.0%} of its window ({used:,} / {window:,} tokens, context_at {when})"
+    if land_by is not None and fraction >= land_by and not force:
         raise Refused(
-            f"context_past_land_by: {at}, past its land-by line ({reading['land_by']:.0%})",
+            f"context_past_land_by: {at}, past its land-by line ({land_by:.0%})",
             after=[
                 "   An answer could be cut off mid-turn. Pass --force-context to send anyway.",
             ],
         )
-    if fraction >= reading["handoff"]:
-        suffix = ": --force-context sends anyway" if fraction >= reading["land_by"] else ": sending anyway"
+    if land_by is not None and fraction >= land_by:
+        line = handoff if handoff is not None else land_by
+        line_name = "handoff" if handoff is not None else "land-by"
         out(
-            f"⚠️ {at} ({reading['used']:,} of {reading['window']:,} tokens), at or past its handoff line "
-            f"({reading['handoff']:.0%}){suffix}"
+            f"⚠️ {at}, at or past its {line_name} line ({line:.0%}): --force-context sends anyway"
         )
+        return
+    if handoff is not None and fraction >= handoff:
+        missing = "; land-by line is not known" if land_by is None else ""
+        out(f"⚠️ {at}, at or past its handoff line ({handoff:.0%}){missing}: sending anyway")
+        return
+    if handoff is None:
+        out(f"context: {sid} handoff line is not known (land-by {land_by:.0%}); sending anyway")
+    elif land_by is None:
+        out(f"context: {sid} land-by line is not known (handoff {handoff:.0%}); sending anyway")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -246,17 +288,6 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="AP",
         default=None,
         help="explicit Anchor Point parent [ap:X] for the Q&A record",
-    )
-    ap.add_argument(
-        "--check-answer",
-        action="store_true",
-        help="PENDING D4-15: optional conversation review (refused in 4a until Unit 9 reader lands)",
-    )
-    ap.add_argument(
-        "--check-model",
-        metavar="MODEL[:EFFORT]",
-        default=None,
-        help="PENDING 4h (D4-15): model selection for --check-answer (refused in 4a until Unit 9 reader lands)",
     )
     return ap
 
@@ -481,7 +512,7 @@ def _resolve_target(
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,opc-addressing,opc-mail,
 #   kind=ast,
-#   comment=Send one kind='ask' message through Mail.send with delivery='queue' on every engine after I-3 caller resolution and Room.message_by_key pre-check, or re-attach read-only via --wait-on using 2b Room.message / Room.message_by_key / Room.messages(supersedes=...).,
+#   comment=Send one kind='ask' message through Mail.send with delivery='queue' and wake=None (so F6 X14 schedules role:inbox/role:desk and core defaults other targets to 'now') after I-3 caller resolution and Room.message_by_key pre-check, or re-attach read-only via --wait-on using 2b Room.message / Room.message_by_key / Room.messages(supersedes=...).,
 # ]
 def ask(
     a: argparse.Namespace,
@@ -494,14 +525,6 @@ def ask(
     out: Callable[[str], Any] = print,
 ) -> int:
     """Send one ask through Mail.send (always delivery='queue') or observe an existing ask with --wait-on."""
-    if getattr(a, "check_answer", False):
-        raise Refused("pending_d4_15: --check-answer requires Unit 9 conversation reader (PENDING D4-15)")
-    if getattr(a, "check_model", None) is not None:
-        raise Refused(
-            "pending_4h: --check-model (paired with --check-answer, PENDING D4-15) lands in checkpoint 4h "
-            "(U4-P17, packet-u4k 11-s11-BVE3OL.md:27, :104, :154)"
-        )
-
     wait_on_id: int | None = None
     if a.wait_on is not None:
         if not isinstance(a.wait_on, str) or not a.wait_on.strip():
@@ -622,7 +645,7 @@ def ask(
                 to=to,
                 delivery="queue",
                 record=record_ap,
-                wake="now",
+                wake=None,
                 env=env,
             )
         except (StateRefused, vocab.MailError) as err:
