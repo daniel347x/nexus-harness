@@ -5,16 +5,17 @@ Reads strictly from Room, opencode_records, and dated tap logs with zero folder 
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import asdict
 from datetime import date, datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 import re
 import time
-import tomllib
 from typing import Any, Callable
 
 import anchor_ids
+import oc_standing
 import opencode_records
 from usage_db_login import record_unscoped_authorizations
 from usage_db_store import (
@@ -33,7 +34,7 @@ from usage_db_turns import capped, class_of, edited_paths, tool_classes, waits_o
 TAP = Path.home() / ".local/state/opencode-companion/openai-usage"
 NOT_PERSISTED = "Historical account is not recorded"
 DISCOVERY_MARK_KEY = "ingest:discovery_mark"
-STANDING_ROLES_PATH = Path(__file__).resolve().parent.parent / "config" / "standing_roles.toml"
+STANDING_ROLES_PATH = oc_standing.STANDING_ROLES_PATH
 
 _TAP_DATED_RE = re.compile(r"openai-usage-(\d{4}-\d{2}-\d{2})\.jsonl\Z")
 _GENERIC_OWNERS = frozenset({"program", "manager", "standing"})
@@ -209,16 +210,13 @@ def normalize_lane_key(owner: str) -> str:
 
 
 def standing_roles(*, path: Path | None = None) -> dict[str, dict[str, Any]]:
-    """Read held standing role declarations directly from config/standing_roles.toml (loud on unreadable TOML)."""
+    """Read recoverable standing role declarations through oc_standing.load_standing_roles."""
     target = STANDING_ROLES_PATH if path is None else Path(path)
-    raw = tomllib.loads(target.read_text(encoding="utf-8"))
-    roles = raw.get("role")
-    if not isinstance(roles, dict):
-        raise ValueError(f"{target}: missing [role] table")
+    roles = oc_standing.load_standing_roles(target)
     return {
-        name: dict(entry)
-        for name, entry in roles.items()
-        if isinstance(entry, dict) and "adopt" not in entry and "elect" not in entry
+        name: asdict(role)
+        for name, role in roles.items()
+        if role.recoverable
     }
 
 

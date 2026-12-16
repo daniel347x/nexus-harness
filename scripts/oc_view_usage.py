@@ -9,10 +9,12 @@ from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+import re
 import sqlite3
 import time
 
 from allocator_providers import call_families, subscription_family_display
+import anchor_ids
 from oc_running import program_handle
 from usage_db_quota import default_db
 from usage_db_sources import birth_lane_owner, lane_display_name, normalize_lane_key
@@ -35,11 +37,19 @@ def _spend_family(provider, *, split_other: bool = False) -> str:
     return call_families().get(provider) or (f"provider:{provider}" if split_other and provider else "other")
 
 
+_BARE_CORE_RE = re.compile(r"[A-Za-z0-9]{6}", re.ASCII)
+
+
 def _program(root, stamp):
     for candidate in (root, stamp):
-        handle = program_handle(candidate)
-        if handle:
-            return handle
+        text = str(candidate or "").strip()
+        if not text:
+            continue
+        parsed = anchor_ids.try_parse_handle(text)
+        if parsed is not None and parsed.kind == "ap":
+            return parsed.canonical
+        if _BARE_CORE_RE.fullmatch(text):
+            return f"[ap:{text.upper()}]"
     return None
 
 
@@ -49,11 +59,10 @@ def _lane(call):
         return "managers"
     if root.startswith("job:manager:"):
         return "forks"
-    owner = birth_lane_owner(call.get("accounting_owner"))
-    if owner is None and root.startswith("lane:"):
+    if root.startswith("lane:"):
         owner = birth_lane_owner(root.removeprefix("lane:"))
-    if owner:
-        return normalize_lane_key(owner)
+        if owner:
+            return normalize_lane_key(owner)
     if root.startswith("job:manager-label:"):
         socket = root.split(":", 3)[-1]
         if socket in STANDING_ROOTS:
@@ -74,7 +83,8 @@ def _read_spend(conn: sqlite3.Connection, start: float, end: float) -> list[dict
     sql = (
         "SELECT c.session_id, c.timestamp, c.provider, c.billing_account, c.api_proxy_usd, "
         "c.glm_credits, c.calls, c.unpriced_calls, "
-        "s.program_root, s.stamp_program, s.seat_role, s.stamp_launcher, s.accounting_owner "
+        "s.program_root, s.stamp_program, s.seat_role, s.stamp_launcher, "
+        "s.attribution_kind, s.attribution_source, s.attribution "
         "FROM ("
         "  SELECT session_id, provider, billing_account, max(timestamp) AS timestamp, "
         "         sum(api_proxy_usd) AS api_proxy_usd, sum(glm_credits) AS glm_credits, "

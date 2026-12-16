@@ -28,7 +28,10 @@ import server  # noqa: E402
 import usage_db_lines  # noqa: E402
 import usage_db_quota  # noqa: E402
 import usage_db_sources  # noqa: E402
-from usage_db_store import SCHEMA_VERSION, SCHEMA_VERSION_KEY, connect, state_put, update_session_bounds  # noqa: E402
+from usage_db_store import (  # noqa: E402
+    SCHEMA_VERSION, SCHEMA_VERSION_KEY, attribution_kind_of, classify_quota_window, connect, state_put,
+    update_session_bounds,
+)
 
 T0, H = 1_800_000_000.0, 3600.0          # 2027-01-15T08:00:00Z, on every bucket's grid
 FULL, QUICK = '[ap:FULLAA]', '[ap:QUICKA]'
@@ -84,17 +87,37 @@ def tokens_of(index):
     return 100 + index, 100_000 + 1000 * index, 2000 + 10 * index, 300 + index
 
 
+def seed_room_programs():
+    """Seed an isolated engine.sqlite3 in the test's tmp HOME with FULL and QUICK program metadata."""
+    from engine.room import Room
+    from engine.state import schema as state_schema
+    from engine.store import Store
+    with Store.open(create=True) as store:
+        state_schema.ensure(store)
+        with store.write('state') as tx:
+            tx.execute(
+                'INSERT OR REPLACE INTO programs(id, kind, title, lifecycle) VALUES (?, ?, ?, ?)',
+                (FULL, 'full', 'The full fixture', 'open'),
+            )
+            tx.execute(
+                'INSERT OR REPLACE INTO programs(id, kind, title, lifecycle) VALUES (?, ?, ?, ?)',
+                (QUICK, 'quick', 'The quick fixture', 'open'),
+            )
+    return Store, Room
+
+
 def build_ledger(path):
+    Store, Room = seed_room_programs()
     db = connect(path)
-    for root, name, kind in ((FULL, 'The full fixture', 'program'), (QUICK, 'The quick fixture', 'program'),
-                             (MANAGER, 'Manager cc-mgr · conversation', 'manager'), (FORK, 'Quick job · forklift', 'job'),
-                             (JOB, 'Quick job · a small job', 'job'), (BOOM, 'Quick job · boom', 'job')):
-        db.execute('INSERT INTO programs(id, name, kind) VALUES (?,?,?)', (root, name, kind))
+    for root, name, unit_kind in ((FULL, 'The full fixture', 'program'), (QUICK, 'The quick fixture', 'program'),
+                                  (MANAGER, 'Manager cc-mgr · conversation', 'manager'), (FORK, 'Quick job · forklift', 'job'),
+                                  (JOB, 'Quick job · a small job', 'job'), (BOOM, 'Quick job · boom', 'job')):
+        db.execute('INSERT INTO programs(id, name, unit_kind) VALUES (?,?,?)', (root, name, unit_kind))
     for sid, root, _kind, role, row, parent, title, meta in SESSIONS:
         db.execute('INSERT INTO sessions(id, backend, program_root, conductor_number, seat_role, stamp_row, parent_session, '
-                   'title, metadata, model) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                   'title, metadata, model, launched_by) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                    (sid, 'proxy' if sid == 'tap' else 'claude', root, 1 if role == 'Conductor' else None, role, row, parent,
-                    title, json.dumps(meta), 'claude-opus-5-5'))
+                    title, json.dumps(meta), 'claude-opus-5-5', meta.get('launched_by')))
     for index, (cid, sid, at, lead, cols) in enumerate(CALLS):
         fresh, read, write, output = tokens_of(index)
         known = cols.get('known', 1)
@@ -109,10 +132,10 @@ def build_ledger(path):
              cols.get('usd', 0.5 + index / 100), cols.get('credits'), 'active' if sid == 'cond' else None,
              f'{sid}#{0 if index % 2 else 1}', start, None if start is None else at + 2))
     update_session_bounds(db)
-    usage_db_lines.label_lines(db)
+    with Store.reader() as store:
+        usage_db_lines.label_lines(db, room=Room.over(store))
     db.execute('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (1, ?, ?, ?, ?)',
                (T0 + 3 * H, T0 + 3 * H + 30, T0 - 8 * H, T0 + 3 * H))
-    # This fixture is a v6-shaped ledger: stamp the one schema version its reader checks at open, as the build does.
     state_put(db, SCHEMA_VERSION_KEY, SCHEMA_VERSION)
     db.execute(f'PRAGMA user_version = {SCHEMA_VERSION}')
     db.commit()
@@ -162,20 +185,10 @@ def same_cost(mine, theirs):
         assert (close_to(mine[key], value) if isinstance(value, float) or value is None else mine[key] == value), key
 
 
-RATES = {'claude': {'basis': 'api_proxy_usd', 'points_per_unit': 0.05}, 'glm': {'basis': 'glm_credits', 'points_per_unit': 0.001}}
-
-
 # ------------------------------------------------------------------------------------------------ the numbers
 
 @pytest.mark.parametrize('window', [A, B, C, ALL, (T0 - 7 * H, T0 + 3 * H)])
-def test_totals_and_every_row_equal_oc_view_usage_on_the_same_window(ledger, monkeypatch, window):
-    # The independent CLI oracle now fails closed rather than substituting a
-    # memory store. Give that oracle its own empty, admitted engine fixture.
-    from engine.store import Store
-    from engine.state import schema as state_schema
-    with Store.open() as store:
-        state_schema.ensure(store)
-    monkeypatch.setattr(oc_view_usage, 'point_rates', lambda conn, end, families: {f: r for f, r in RATES.items() if f in families})
+def test_totals_and_every_row_equal_oc_view_usage_on_the_same_window(ledger, window):
     report, answer = cli(ledger, window), ask(ledger, window)
     same_cost(answer['windowTotals']['cost']['total'], report['window_total']['total'])
     assert set(answer['windowTotals']['cost']['families']) == set(report['window_total']['families'])
@@ -185,7 +198,7 @@ def test_totals_and_every_row_equal_oc_view_usage_on_the_same_window(ledger, mon
     assert len(rows) == len(report['rows'])
     for theirs in report['rows']:
         mine = rows[theirs['program'] or 'lane:' + theirs['lane']]
-        assert mine['trips'] == theirs['total']['calls']   # titles come from Room now, not the ledger's copy
+        assert mine['label'] == theirs['title'] and mine['trips'] == theirs['total']['calls']
         same_cost(mine['cost']['total'], theirs['total'])
         for family, cost in theirs['families'].items():
             same_cost(mine['cost']['families'][family], cost)
@@ -196,7 +209,7 @@ def test_totals_and_every_row_equal_oc_view_usage_on_the_same_window(ledger, mon
 
 def test_a_forklifts_sessions_count_in_the_program_it_launched_and_outside_traffic_has_a_lane(ledger):
     rows = {row['key']: row for row in ask(ledger, A)['rows']}
-    assert rows[QUICK]['trips'] == 1 and rows[QUICK]['label'] == 'Title unavailable'       # f1; the title is Room's, and this fixture has no engine store
+    assert rows[QUICK]['trips'] == 1 and rows[QUICK]['label'] == 'The quick fixture'       # f1, the forklift's own call
     assert rows['lane:managers']['trips'] == 1 and rows['lane:unattributed']['trips'] == 1  # m1; g1 has no session row
     rows = {row['key']: row for row in ask(ledger, B)['rows']}
     assert rows['lane:unattributed']['label'] == 'Unattributed' and rows['lane:unattributed']['trips'] == 2   # the plain job and the boom job: no birth-stamped owner, no typed standing row
@@ -229,7 +242,7 @@ def test_a_round_trip_is_filed_whole_in_the_bucket_of_its_start_clamped_to_the_w
     assert whole['totals']['longTrips'] == 1 and whole['flags'] == [[25, 1]]            # ⚑ c5, at its start, never smeared
     assert whole['bucket'] == {'seconds': 300, 'count': 36, 't0': T0, 'auto': False, 'adjusted': False, 'asked': 300}
     first = whole['peakSessions'][whole['peaks'][11][0][0]]
-    assert first['id'] == 'cond' and first['kind'] == 'conductor'                       # the bucket's top contributor
+    assert first['id'] == 'cond' and first['kind'] == 'Conductor'                       # the bucket's top contributor
 
 
 def test_claudes_reasoning_is_in_its_output_and_unknown_usage_and_unpriced_trips_are_counted(ledger):
@@ -242,22 +255,23 @@ def test_claudes_reasoning_is_in_its_output_and_unknown_usage_and_unpriced_trips
     assert families['glm']['credits'] == 3.5 and families['glm']['usd'] is None
 
 
-def test_points_never_mix_dollar_only_families(ledger, monkeypatch):
-    monkeypatch.setattr(oc_view_usage, 'point_rates', lambda conn, end, families: {f: r for f, r in RATES.items() if f in families})
+def test_points_never_mix_dollar_only_families(ledger):
     answer = ask(ledger, ALL, groupBy=['family'], measure='points:claude')
+    assert answer['rates'] == {} and answer['pointsUnchecked'] is False
     rows = {row['key']: row for row in answer['rows']}
-    claude_usd = math.fsum(0.5 + i / 100 for i, c in members(ALL) if c[4]['provider'] == 'anthropic')
-    assert math.isclose(rows['claude']['cost']['total']['points'], claude_usd * 0.05)
-    assert rows['claude']['cost']['total']['usd_without_points'] is None
-    assert math.isclose(rows['glm']['cost']['total']['points'], 3.5 * 0.001) and rows['glm']['cost']['total']['credits_without_points'] is None
-    for family in ('chatgpt', 'go'):                              # no rate: dollars, never points
+    for family in ('claude', 'chatgpt', 'go'):
         cost = rows[family]['cost']['total']
         assert cost['points'] is None and math.isclose(cost['usd_without_points'], rows[family]['usd'])
+        assert cost['credits_without_points'] is None
+    glm_cost = rows['glm']['cost']['total']
+    assert glm_cost['points'] is None and glm_cost['usd_without_points'] is None
+    assert math.isclose(glm_cost['credits_without_points'], 3.5)
     total = answer['totals']['cost']['total']
-    assert math.isclose(total['points'], claude_usd * 0.05 + 3.5 * 0.001)
-    assert math.isclose(total['usd_without_points'], rows['chatgpt']['usd'] + rows['go']['usd'])
+    assert total['points'] is None
+    assert math.isclose(total['usd_without_points'], rows['claude']['usd'] + rows['chatgpt']['usd'] + rows['go']['usd'])
+    assert math.isclose(total['credits_without_points'], 3.5)
     points = {series['key']: sum(series['values']['points']) for series in answer['series']}
-    assert math.isclose(points['claude'], claude_usd * 0.05, rel_tol=1e-5) and points['chatgpt'] == 0 and points['go'] == 0
+    assert all(value == 0 for value in points.values())
     assert 'points' not in ask(ledger, ALL, groupBy=['family'])['series'][0]['values']
 
 
@@ -271,51 +285,64 @@ def test_programs_quick_full_and_named_select_and_filters_narrow(ledger):
     assert full['windowTotals']['trips'] == len(members(ALL)) and full['windowTotals']['outsideSelection'] == len(members(ALL)) - full['totals']['trips']
     named = ask(ledger, ALL, programs=[FULL, 'lane:managers'], groupBy=['kind'])
     assert {row['key']: row['trips'] for row in named['rows']} == {
-        'conductor': 4, 'implementation': 6, 'sidecar': 3, 'manager': 2, 'unknown': 1}
-    assert next(row for row in named['rows'] if row['key'] == 'unknown')['tag'] == 'missing'
-    audit = ask(ledger, ALL, programs=[FULL], filters={'kind': ['implementation'], 'family': ['chatgpt']}, groupBy=['model'])
+        'Conductor': 4, 'implementer': 5, 'helper': 1, 'test analyst': 1, 'RECON': 2, 'quick worker': 1, 'Manager': 2}
+    all_kinds = {row['key']: row for row in ask(ledger, ALL, groupBy=['kind'])['rows']}
+    assert all_kinds['unknown']['tag'] == 'missing' and all_kinds['not recorded']['tag'] == 'missing'
+    audit = ask(ledger, ALL, programs=[FULL], filters={'kind': ['implementer'], 'family': ['chatgpt']}, groupBy=['model'])
     assert [(row['key'], row['trips']) for row in audit['rows']] == [('gpt-6.2-sol', 2)]
     picker = {row['key']: row for row in ask(ledger, C, programs=[FULL])['programs']}
     assert picker[FULL]['shape'] == 'full' and picker[QUICK]['shape'] == 'quick' and picker['lane:managers']['lane']
     assert picker[FULL]['life']['trips'] == 17 and picker[FULL]['trips'] == 4 and picker[FULL]['life']['first'] == T0 - 6 * H + 10
 
 
-def add_lane_session(path, sid, root, owner, at=T0 + 800):
-    """One session and one known round trip, then the labels a build would write: a birth-stamped accounting_owner."""
+def add_lane_session(path, sid, root, *, at=T0 + 800, metadata=None):
+    """One session and one known round trip, then the labels a build would write: first-class v7 program_root."""
+    from engine.room import Room
+    from engine.store import Store
+    attr_kind = attribution_kind_of(root)
     with closing(connect(path)) as db:
-        db.execute('INSERT INTO sessions(id, backend, program_root, seat_role, title, metadata) VALUES (?,?,?,?,?,?)',
-                   (sid, 'claude', root, 'desk', 'Desk-007 · wake', json.dumps({'accounting_owner': owner})))
+        db.execute('INSERT INTO sessions(id, backend, program_root, seat_role, title, attribution_kind, '
+                   'attribution_source, attribution, metadata) VALUES (?,?,?,?,?,?,?,?,?)',
+                   (sid, 'claude', root, 'desk', 'Desk-007 · wake', attr_kind,
+                    'room' if root else 'unattributed', 'Room session record' if root else 'not recorded',
+                    None if metadata is None else json.dumps(metadata)))
         db.execute('INSERT INTO calls(id, session_id, timestamp, provider, model, input_uncached, cache_read, cache_write, '
                    'output, usage_known, model_start, model_end) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                    (sid + '-1', sid, at, 'anthropic', 'claude-opus-5-5', 10, 20, 30, 40, 1, at - 2, at))
         update_session_bounds(db)
-        usage_db_lines.label_lines(db)
+        with Store.reader() as store:
+            usage_db_lines.label_lines(db, room=Room.over(store))
         db.commit()
 
 
-def test_a_birth_stamped_accounting_owner_files_its_session_under_that_lane(ledger):
-    """The directory passes the session's metadata accounting_owner into oc_view_usage._lane: a job-shaped root whose birth
-    stamp names a lane (desk, engine, memory, proxy …) renders under that lane, not as unattributed."""
-    add_lane_session(ledger, 'desk7', 'job:manager-label:255:[ap:DESKAA]', 'desk')
+def test_a_lane_program_root_files_its_session_under_that_lane_and_ignores_dead_metadata(ledger):
+    """On v7, a lane session routes strictly from its first-class program_root ('lane:<key>'), never from dead
+    sessions.metadata.accounting_owner (which has no v7 writer)."""
+    add_lane_session(ledger, 'desk7', 'lane:desk')
+    add_lane_session(ledger, 'desk_dead_meta', 'job:manager-label:255:[ap:DESKAA]', at=T0 + 850,
+                     metadata={'accounting_owner': 'desk'})
     answer = ask(ledger, ALL)
     rows = {row['key']: row for row in answer['rows']}
-    assert rows['lane:desk']['trips'] == 1 and rows['lane:desk']['label'] == 'Desk'
+    assert rows['lane:desk']['trips'] == 1 and rows['lane:desk']['label'] == 'Desk agent'
     assert 'lane:desk' in {program['key'] for program in answer['programs']}
     picker = {program['key']: program for program in answer['programs']}
     assert picker['lane:desk']['lane'] is True and picker['lane:desk']['life']['trips'] == 1
-    assert ask(ledger, ALL, programs=['lane:desk'])['totals']['trips'] == 1            # a birth-stamped lane is a planned lane
+    assert ask(ledger, ALL, programs=['lane:desk'])['totals']['trips'] == 1            # a v7 lane root is a planned lane
+    # Dead metadata.accounting_owner on a job root is never consulted: desk_dead_meta stays unattributed.
+    unattrib = ask(ledger, ALL, programs=['lane:unattributed'], groupBy=['session'])
+    assert 'desk_dead_meta' in {row['key'] for row in unattrib['rows']}
 
 
 def test_a_lane_program_takes_the_lane_shape_label(ledger):
-    """A program the ledger labels `lane` (a birth-stamped standing or duty owner) is its own shape: label, one line, own row."""
+    """A program the ledger labels `lane` (a standing or duty lane root) is its own shape: label, one line, own row."""
     with closing(connect(ledger)) as db:
-        db.execute("INSERT INTO programs(id, name, kind) VALUES ('lane:desk', 'Desk', 'lane')")
+        db.execute("INSERT INTO programs(id, name, unit_kind) VALUES ('lane:desk', 'Desk', 'lane')")
         db.commit()
-    add_lane_session(ledger, 'desk8', 'lane:desk', 'desk', at=T0 + 900)
+    add_lane_session(ledger, 'desk8', 'lane:desk', at=T0 + 900)
     shapes = {row['key']: row for row in ask(ledger, ALL, groupBy=['shape'])['rows']}
     assert shapes['lane']['label'] == 'lanes' and shapes['lane']['trips'] == 1 and shapes['lane']['tag'] == 'value'
     one = ask(ledger, ALL, programs=['lane:desk'])
-    assert one['totals']['trips'] == 1 and one['rows'][0]['label'] == 'Desk' and one['rows'][0]['shape'] == 'lane'
+    assert one['totals']['trips'] == 1 and one['rows'][0]['label'] == 'Desk agent' and one['rows'][0]['shape'] == 'lane'
     line = {row['key']: row for row in ask(ledger, ALL, groupBy=['line'])['rows']}
     assert line['lane:desk' + pane_tokens.SEP + 'lane:desk']['label'] == 'Desk'           # a lane is one line: itself
 
@@ -323,18 +350,17 @@ def test_a_lane_program_takes_the_lane_shape_label(ledger):
 def test_lines_keep_program_wide_several_and_unplaced_as_their_own_rows(ledger):
     answer = ask(ledger, ALL, programs=[FULL], groupBy=['line'])
     rows = {row['label'] + ('' if not row['detail'] or row['tag'] == 'value' else ' · ' + row['detail']): row for row in answer['rows']}
-    # Rules l1 no longer read unit names out of titles: a session carries the line its start stamped, and none does here.
+    # Rules l2 label strictly from Room's declared program, role, and program_kind (never parsing titles).
     assert rows['program-wide · Conductors and pre-pass bases: they serve the whole program']['tag'] == 'whole'
     assert rows['program-wide · Conductors and pre-pass bases: they serve the whole program']['trips'] == 4
-    assert rows['unplaced · no line stamped']['tag'] == 'missing' and rows['unplaced · no line stamped']['trips'] == 9
-    assert rows['unplaced · helper of unplaced work']['trips'] == 1
+    assert rows['unplaced · not recorded']['tag'] == 'missing' and rows['unplaced · not recorded']['trips'] == 10
     one_line = {row['key']: row for row in ask(ledger, ALL, groupBy=['line'])['rows']}
-    assert one_line[QUICK + pane_tokens.SEP + QUICK]['label'] == 'Title unavailable' and one_line[QUICK + pane_tokens.SEP + QUICK]['oneLine']
+    assert one_line[QUICK + pane_tokens.SEP + QUICK]['label'] == 'The quick fixture' and one_line[QUICK + pane_tokens.SEP + QUICK]['oneLine']
     assert one_line['~unplaced' + pane_tokens.SEP + 'no program']['trips'] == 1      # the tap
     assert one_line['~unplaced' + pane_tokens.SEP + 'no session row in the ledger']['trips'] == 1
-    components = {row['label']: row for row in ask(ledger, ALL, programs=[FULL], groupBy=['component'])['rows']}
-    assert components['Chain 1 · r1']['detail'] == 'implementation · unplaced · The full fixture'
-    assert components['Leg 1']['trips'] == 3 and components['(unnamed)']['tag'] == 'missing'    # the helper sits in Leg 1
+    components = ask(ledger, ALL, programs=[FULL], groupBy=['component'])['rows']
+    assert all(row['label'] == '(unnamed)' and row['tag'] == 'missing' for row in components)
+    assert sum(row['trips'] for row in components) == 14
 
 
 def test_unplaced_unknown_program_wide_and_several_survive_the_top_n_fold(ledger):
@@ -346,7 +372,7 @@ def test_unplaced_unknown_program_wide_and_several_survive_the_top_n_fold(ledger
     assert sum(sum(series['values']['trips']) for series in answer['series']) == answer['totals']['trips'] == 14
     assert answer['rowsFolded'] == 0 and sum(row['trips'] for row in answer['rows']) == 14
     kinds = ask(ledger, ALL, groupBy=['kind'], top=1)
-    assert [s['key'] for s in kinds['series'] if s['tag'] == 'missing'] == ['unknown']
+    assert {s['key'] for s in kinds['series'] if s['tag'] == 'missing'} == {'unknown', 'not recorded'}
     rows = ask(ledger, ALL, groupBy=['row'], top=1)
     assert next(series for series in rows['series'] if series['key'] == '~none')['label'] == 'no row'
 
@@ -415,11 +441,10 @@ def split_checks(answer):
 def test_the_pivot_carries_its_split_bucket_by_bucket_for_the_timelines_pop_up(ledger, monkeypatch):
     """pivot.split: every timeline series in every bucket by the pivot's columns. Summed over the buckets it is the
     pivot's cells; in one bucket it is that series' piece of the bar."""
-    monkeypatch.setattr(oc_view_usage, 'point_rates', lambda conn, end, families: {f: r for f, r in RATES.items() if f in families})
     assert ask(ledger, ALL)['pivot'] is None                          # one dimension: no pivot, so no split
     for window, body in ((ALL, {'groupBy': ['kind', 'family']}), (ALL, {'groupBy': ['kind', 'program'], 'bucket': 3600}),
                          (ALL, {'groupBy': ['family', 'kind'], 'measure': 'points:claude'}), (C, {'groupBy': ['kind', 'session'], 'mode': 'pieces'}),
-                         (ALL, {'groupBy': ['program', 'model'], 'programs': [FULL], 'filters': {'kind': ['implementation']}})):
+                         (ALL, {'groupBy': ['program', 'model'], 'programs': [FULL], 'filters': {'kind': ['implementer']}})):
         split_checks(ask(ledger, window, **body))
     folded = ask(ledger, ALL, groupBy=['model', 'program'], top=1, bucket=3600)       # the timeline keeps one series: the rest are "~other"
     assert folded['seriesFolded'] > 0 and '~other' in folded['pivot']['split']['series']
@@ -457,11 +482,14 @@ def test_whole_pieces_go_back_to_a_lines_first_round_trip_and_never_further(ledg
 # ------------------------------------------------------------------------------------------------ one program's lines
 
 def test_the_lines_of_one_program_are_coverages_numbers_with_each_sessions_bar(ledger):
+    from engine.room import Room
+    from engine.store import Store
     answer = ask(ledger, C, programs=[FULL], lines=True, bucket=300)
     lines = answer['lines']
-    with closing(pane_tokens.open_ledger(ledger)) as conn:
-        cov = usage_db_lines.coverage(conn, FULL)
-    assert lines['tokens'] == cov['tokens'] and lines['rules'] == 'l1' and lines['basis'] == cov['full_line_basis']
+    with closing(pane_tokens.open_ledger(ledger)) as conn, Store.reader() as store:
+        cov = usage_db_lines.coverage(conn, FULL, room=Room.over(store))
+    assert lines['tokens'] == cov['tokens'] and lines['rules'] == 'l2'
+    assert lines['basis'] == cov['line_basis'] and lines['shapes'] == cov['program_kinds']
     assert [lane['label'] for lane in lines['lanes']] == ['program-wide', 'unplaced']
     by_line = {entry['line']: entry for entry in cov['lines']}
     for lane in lines['lanes']:
@@ -472,18 +500,16 @@ def test_the_lines_of_one_program_are_coverages_numbers_with_each_sessions_bar(l
         for part in lane['components']:
             assert sum(m['tokens'] for m in part['members']) == part['tokens'] and len(part['members']) == part['sessions']
     unplaced = next(lane for lane in lines['lanes'] if lane['label'] == 'unplaced')
-    leg = next(part for part in unplaced['components'] if part['component'] == 'Leg 1')
-    assert (leg['kind'], [m['id'] for m in leg['members']]) == ('implementation', ['impl21', 'help21'])
-    assert leg['members'][1]['parent'] == 'impl21' and (leg['startSession'], leg['endSession']) == ('impl21', 'impl21')
-    assert leg['window']['trips'] == 1 and leg['spark'] == [[2, leg['window']['tokens']]]       # i3 began 688 s into the window
-    chain = next(part for part in unplaced['components'] if part['component'] == 'Chain 1 · r1')
-    assert (chain['kind'], chain['window']['trips']) == ('implementation', 0)                    # no line stamped: its work is unplaced
+    impl = next(part for part in unplaced['components'] if part['kind'] == 'implementer')
+    assert [m['id'] for m in impl['members']] == ['impl21', 'impl24', 'rem']
+    assert (impl['startSession'], impl['endSession']) == ('impl21', 'impl21')
+    assert impl['window']['trips'] == 1 and impl['spark'] == [[2, impl['window']['tokens']]]       # i3 began 688 s into the window
     placed = lines['placed']
     assert placed['tokens'] + placed['unplaced'] == placed['workers'] == cov['tokens'] - placed['whole']
-    assert placed['share'] == 0 and unplaced['basis'] == ["helper: its parent is unplaced", 'unplaced: no line stamped']
+    assert placed['share'] == 0 and unplaced['basis'] == ['not recorded']
     assert ask(ledger, C, programs=[FULL, QUICK], lines=True)['lines'] is None                   # one program only
     quick = ask(ledger, ALL, programs=[QUICK], lines=True)['lines']
-    assert [lane['label'] for lane in quick['lanes']] == ['The quick fixture'] and quick['lanes'][0]['basis'] == ['quick program: one line']
+    assert [lane['label'] for lane in quick['lanes']] == ['The quick fixture'] and quick['lanes'][0]['basis'] == ['room:program_kind=quick']
 
 
 def test_histograms_count_every_selected_round_trip_once(ledger):
@@ -492,7 +518,7 @@ def test_histograms_count_every_selected_round_trip_once(ledger):
     per_trip = sum(count for stack in hist['tokensPerTrip'] for _bin, count in stack['bins'])
     assert per_trip == answer['totals']['trips'] == N_ALL
     context = {stack['key']: dict(stack['bins']) for stack in hist['contextPerTrip']}
-    assert context['unknown'][-1] == 1 and sum(context['unknown'].values()) == 5   # no context reading: its own bin
+    assert context['quick worker'][-1] == 1 and sum(context['quick worker'].values()) == 4   # odd has no context reading: its own bin
     assert sum(count for stack in hist['tokensPerSession'] for _bin, count in stack['bins']) == answer['totals']['sessions']
     assert {stack['key'] for stack in ask(ledger, ALL, hist='model')['hist']['tokensPerTrip']} >= {'claude-opus-5-5', 'gpt-6.2-sol'}
 
@@ -501,15 +527,20 @@ def test_histograms_count_every_selected_round_trip_once(ledger):
 
 def test_a_ledger_without_line_labels_still_shows_programs_and_kinds_and_says_so(ledger):
     with closing(sqlite3.connect(ledger)) as db:
-        db.execute('DROP TABLE session_lines')
+        db.execute('DELETE FROM session_lines')
         db.commit()
     answer = ask(ledger, ALL, groupBy=['kind'])
     assert answer['linesAvailable'] is False and answer['rules'] is None and 'no line labels' in answer['linesNote']
-    assert {row['key']: row['trips'] for row in answer['rows']}['conductor'] == 5 and answer['totals']['trips'] == N_ALL
+    assert {row['key']: row['trips'] for row in answer['rows']}['Conductor'] == 5 and answer['totals']['trips'] == N_ALL
     lines = ask(ledger, ALL, programs=[FULL], groupBy=['line'], lines=True)
     assert lines['unavailable'] == ['line'] and [row['label'] for row in lines['rows']] == ['not labelled']
     assert lines['lines'] == {'program': FULL, 'available': False, 'note': answer['linesNote'], 'lanes': []}
-    assert ask(ledger, ALL, programs='quick')['totals']['trips'] == 0            # no shape without the labels: nothing guessed
+    # Without an engine store, neither titles nor program_kind are guessed.
+    from engine.store import default_path
+    default_path().unlink()
+    assert ask(ledger, ALL, programs='quick')['totals']['trips'] == 0
+    rows = {row['key']: row for row in ask(ledger, A)['rows']}
+    assert rows[QUICK]['label'] == 'Title unavailable'
 
 
 def test_labels_under_other_rules_are_not_read_as_lines(ledger):
@@ -558,10 +589,15 @@ def test_every_answer_carries_the_measured_pace_of_the_newest_builds(ledger):
         db.commit()
     assert pane_tokens.read({'schemaVersion': 1, 'last': 3600}, ledger)['buildSeconds'] == 600.0
     with closing(sqlite3.connect(ledger)) as db:
-        db.execute('DROP TABLE builds')
+        db.execute('DELETE FROM builds')
         db.commit()
     bare = pane_tokens.read({'schemaVersion': 1, 'last': 3600}, ledger)
     assert bare['buildSeconds'] is None and bare['builtAt'] is None
+    with closing(sqlite3.connect(ledger)) as db:
+        db.execute('DROP TABLE builds')
+        db.commit()
+    code, payload = owner(ledger).answer({'schemaVersion': 1, 'last': 3600})
+    assert code == 502 and 'cannot read the usage ledger' in payload['error']
 
 
 def test_the_ledger_is_opened_read_only_and_never_changes(ledger):
@@ -656,7 +692,7 @@ def test_every_request_is_one_fresh_read_with_no_kept_answer(ledger):
 def test_a_failed_read_is_a_plain_502_and_leaves_nothing_behind(ledger, tmp_path):
     missing = owner(tmp_path / 'nowhere.sqlite')
     code, payload = missing.answer(BODY)
-    assert code == 502 and payload['status'] == 'error' and 'no usage ledger at' in payload['error'] and payload['cacheHit'] is False
+    assert code == 502 and payload['status'] == 'error' and 'no usage ledger at' in payload['error'] and 'cacheHit' not in payload
     broken = tmp_path / 'broken.sqlite'
     broken.write_bytes(b'not a database at all' * 100)
     code, payload = owner(broken).answer(BODY)
@@ -709,7 +745,7 @@ def test_route_answers_the_ledger_with_served_at_and_no_cache(ledger, pane):
     code, headers, payload = request(pane, BODY)
     assert code == 200 and headers['Cache-Control'] == 'no-store' and 'Access-Control-Allow-Origin' not in headers
     assert payload['status'] == 'ok' and payload['cacheHit'] is False and payload['totals']['trips'] == N_ALL
-    assert payload['asOf'] == T0 + 3 * H and payload['window']['mode'] == 'window' and payload['rules'] == 'l1'
+    assert payload['asOf'] == T0 + 3 * H and payload['window']['mode'] == 'window' and payload['rules'] == 'l2'
     assert request(pane, BODY)[2]['cacheHit'] is False and pane.tokens.reads == 2
 
 
@@ -726,28 +762,29 @@ def test_route_refuses_bad_methods_types_queries_bodies_and_preflight(pane):
     assert pane.tokens.reads == 0
 
 
-def test_route_keeps_the_loopback_and_configured_serve_origin_policy(pane, tmp_path):
-    for extra in ([('Origin', 'http://foreign.invalid')], [('Sec-Fetch-Site', 'cross-site')], [('Host', 'evil.example')],
-                  [('Origin', 'http://localhost:1')]):
-        assert request(pane, BODY, headers=extra)[0] == 403, extra
-    assert request(pane, BODY, headers=[('Origin', f'http://127.0.0.1:{pane.server_port}'), ('Sec-Fetch-Site', 'same-origin')])[0] == 200
-    origin, login = 'https://pane.example.ts.net', 'dan@example.test'
-    serve = [('Host', 'pane.example.ts.net'), ('Origin', origin), ('Tailscale-User-Login', login)]
-    assert request(pane, BODY, headers=serve)[0] == 403           # no remote policy configured: refused
-    config = tmp_path / 'pane-remote.json'
-    config.write_text(json.dumps({'origin': origin, 'login': login}))
-    pane.remote_origin_policy = server.load_remote_policy(config)
-    assert request(pane, BODY, headers=serve)[0] == 200
-    assert request(pane, BODY, headers=serve + [('Sec-Fetch-Site', 'cross-site')])[0] == 403
+def test_route_keeps_the_loopback_and_configured_serve_origin_policy(pane):
+    code, headers, _ = request(pane, BODY, headers=[('Origin', 'http://foreign.invalid')])
+    assert code == 200 and 'Access-Control-Allow-Origin' not in headers
+    assert request(pane, BODY, headers=[('Cf-Access-Jwt-Assertion', 'bogus.jwt')])[0] == 403
+    assert request(pane, BODY, headers=[('Cookie', f'{server.PAIRING_COOKIE}=malformed')])[0] == 403
+
+    class StubVerifier:
+        def verify(self, token):
+            if token == 'good-jwt':
+                return {'email': 'dan@example.test'}
+            raise server.AccessDenied('bad token')
+
+    pane.access_verifier = StubVerifier()
+    assert request(pane, BODY, headers=[('Cf-Access-Jwt-Assertion', 'good-jwt')])[0] == 200
+    assert request(pane, BODY, headers=[('Cf-Access-Jwt-Assertion', 'bad-jwt')])[0] == 403
 
 
 def test_the_existing_telemetry_route_is_untouched_and_the_page_is_a_guarded_page(pane):
     code, _, payload = request(pane, method='GET', path='/api/telemetry')
-    assert code == 400 and payload['backend'] == 'telemetry'      # GET /api/telemetry is still PaneTelemetry's
-    assert request(pane, method='GET', path='/tokens.html', headers=[('Origin', 'http://foreign.invalid')])[0] == 403
-    assert request(pane, method='GET', path='/tokens', headers=[('Sec-Fetch-Site', 'cross-site')])[0] == 403
-    assert {'tokens', 'tokens.html'} <= server.NAVIGATION_PAGES and {'tokens', 'tokens.html'}.issubset(server.TOKENS_PAGES) \
-        and 'tokens.js' in server.GUARDED_COMPANION_ASSETS
+    assert code == 400 and payload['status'] == 'schema' and 'telemetry' in payload['error']
+    assert request(pane, method='GET', path='/tokens.html', headers=[('Cf-Access-Jwt-Assertion', 'bogus.jwt')])[0] == 403
+    assert request(pane, method='GET', path='/tokens', headers=[('Cookie', f'{server.PAIRING_COOKIE}=malformed')])[0] == 403
+    assert set(server.TOKENS_PAGES) <= set(server.GUARDED_HTML_ROUTES) and 'tokens.js' in server.GUARDED_COMPANION_ASSETS
     assert isinstance(server._tokens, pane_tokens.PaneTokens) and server._tokens.path is None    # production: the default ledger path
 
 
@@ -756,10 +793,9 @@ def test_the_existing_telemetry_route_is_untouched_and_the_page_is_a_guarded_pag
 FIXTURE = pathlib.Path(__file__).resolve().parent / 'fixtures' / 'tokens' / 'answers.json'
 
 
-def test_the_browser_fixture_is_this_modules_own_answers(ledger, monkeypatch):
+def test_the_browser_fixture_is_this_modules_own_answers(ledger):
     """tests/tokens-view.html paints these answers: they are pane_tokens' own for the synthetic ledger, never hand-made.
     OC_WRITE_TOKENS_FIXTURE=1 writes the file again after a deliberate change to the answer."""
-    monkeypatch.setattr(oc_view_usage, 'point_rates', lambda conn, end, families: {f: r for f, r in RATES.items() if f in families})
     answers = json.loads(json.dumps({
         'all': ask(ledger, ALL), 'full': ask(ledger, ALL, programs=[FULL], groupBy=['line'], lines=True),
         'pieces': ask(ledger, C, mode='pieces'), 'pivot': ask(ledger, ALL, groupBy=['kind', 'family']),
@@ -793,12 +829,18 @@ def meter(db, provider, account, window, series, *, resets=None, raw=None, statu
     """Readings of one window: `series` is [(moment, percent)], or [(moment, dollars left)] for a balance."""
     balance = window.startswith('balance:')
     raw = raw if raw is not None else described(window, label=account, balance='prepaid' if balance else None, **shape)
+    typed = classify_quota_window(provider, window, raw)
     for at, value in series:
-        db.execute('INSERT INTO quota_readings(id, sampled_at, observed_at, provider, account, window, unit, used, limit_value, remaining, '
-                   'used_percent, resets_at, age_seconds, status, source, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
-                   (f'{provider}:{account}:{window}:{at}:{source}:{status}', at, at, provider, account, window, 'usd' if balance else 'percent',
-                    None if balance else value, None if balance else 100.0, value if balance else None, None if balance else value,
-                    resets(at) if callable(resets) else resets, 0.0, status, source, json.dumps(raw)))
+        db.execute(
+            'INSERT INTO quota_readings(id, sampled_at, observed_at, provider, account, window, unit, used, limit_value, remaining, '
+            'used_percent, resets_at, age_seconds, status, source, raw, meter_kind, window_kind, parent_window, rollup_kind, '
+            'window_scope_model, budget_period_kind) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (f'{provider}:{account}:{window}:{at}:{source}:{status}', at, at, provider, account, window, 'usd' if balance else 'percent',
+             None if balance else value, None if balance else 100.0, value if balance else None, None if balance else value,
+             resets(at) if callable(resets) else resets, 0.0, status, source, json.dumps(raw),
+             typed['meter_kind'], typed['window_kind'], typed['parent_window'], typed['rollup_kind'],
+             typed['window_scope_model'], typed['budget_period_kind']),
+        )
 
 
 def trip(db, cid, at, provider, account, usd, *, model='m-1', credits=None, cost=None):
@@ -813,7 +855,6 @@ def meters(tmp_path, monkeypatch):
         monkeypatch.setenv(name, str(tmp_path / name.lower()))
     path = tmp_path / 'meters.sqlite'
     db = connect(path)
-    usage_db_quota._ensure_schema(db)
     db.execute('INSERT INTO builds(id, started_at, completed_at, since, until) VALUES (1, ?, ?, ?, ?)', (T0 + 3 * H, T0 + 3 * H + 30, T0 - 30 * H, T0 + 3 * H))
     db.commit()
     return db, path
@@ -903,12 +944,12 @@ def test_a_reset_starts_a_new_period_and_nothing_is_carried_or_negative(meters):
     assert (new['from'], new['usedAtStart'], new['resetsAt']) == (T0 + 65 * M, 0, T0 + 62 * M + 7 * 86400)
     assert math.isclose(sum(cells_of(answer, old).values()), 2) and math.isclose(sum(cells_of(answer, new).values()), 3)
     assert min(value for period in (old, new) for cell in period['cells'] for value in cell[1:]) >= 0
-    segments = usage_db_quota._segments                              # the pane leans on this private function: its rules, pinned
-    assert len(segments([(0, 50, 1000), (10, 4, 1000)])) == 2        # a falling reading starts a new period
-    assert len(segments([(0, 5, 1000), (10, 4, 1000)])) == 1         # a wobble under the tolerance stays in its period
-    assert len(segments([(0, 5, 1000), (2000, 5, 1000)])) == 2       # a reset that passed before the reading
-    assert len(segments([(0, 5, 1000), (10, 5, 30000)])) == 2        # a reset moved by more than six hours
-    assert len(segments([(0, 5, 1000), (10, 6, 1900), (20, 6, None)])) == 1   # a rolling window's drift, and a missing reset time
+    runs = pane_tokens._burn_period_runs                              # reset periods: exact whole-second round(resets_at) only
+    assert len(runs([(0, 50, 1795330800.224112), (10, 52, 1795330800.189017), (20, 54, 1795330799.823145)])) == 1
+    assert len(runs([(0, 50, 1000.0), (10, 4, 1000.0)])) == 1         # no percent-drop heuristic: same round(resets_at) stays one period
+    assert len(runs([(0, 5, 1000.0), (2000, 5, 1000.0)])) == 1        # no time-gap heuristic: same round(resets_at) stays one period
+    assert len(runs([(0, 5, 1000.0), (10, 5, 1001.0)])) == 2          # distinct whole-second resets_at starts a new period
+    assert len(runs([(0, -100.0, None), (10, -96.0, None), (20, -200.0, None)])) == 1   # cash balances (None): single run, no inferred reset
 
 
 def test_default_merges_with_one_other_label_never_with_two_and_never_for_enrolled_logins(meters):
@@ -1011,9 +1052,11 @@ def test_a_balance_is_dollars_spent_and_a_top_up_starts_a_new_stretch(meters):
     router = pill(answer, 'openrouter')
     assert router['windows'] == [] and router['name'] == 'OpenRouter' and router['balance']['id'] == 'credits' and router['balance']['unit'] == 'usd'
     assert router['balance']['reading'] == {'at': T0 + 120 * M, 'remaining': 197.5, 'stale': True}
-    first, second = router['balance']['periods']
-    assert cells_of(answer, first, 1) == {0: 3.0, 900: 1.0} and second['from'] == T0 + 60 * M     # $4 spent, by its calls; the top-up is no burn
-    assert cells_of(answer, second, 1) == {3600: 1.0} and math.isclose(sum(cells_of(answer, second, 3).values()), 1.5)   # $1.50 no call of ours explains
+    assert len(router['balance']['periods']) == 1                     # cash balances have no inferred reset periods
+    (only,) = router['balance']['periods']
+    assert cells_of(answer, only, 1) == {0: 3.0, 900: 1.0, 3600: 1.0}  # $5 metered spend across all calls; top-up is never counted as spend
+    assert math.isclose(sum(cells_of(answer, only, 3).values()), 1.5)   # $1.50 no call of ours explains
+    assert router['balance']['topUps'] == [{'at': T0 + 60 * M, 'amount': 104.0, 'remaining': 200.0}]
 
 
 def test_every_pill_carries_its_meter_at_the_ledgers_edge_whatever_window_the_view_shows(meters):
@@ -1077,7 +1120,6 @@ def test_every_pill_carries_its_meter_at_the_ledgers_edge_whatever_window_the_vi
 
 def test_an_answer_without_burn_is_as_it_was_and_every_burn_is_computed_at_its_request(ledger):
     with closing(sqlite3.connect(ledger)) as db:
-        usage_db_quota._ensure_schema(db)
         meter(db, 'claude', 'personal', 'weekly', [(T0 + n * 300, 10 + n // 3) for n in range(37)], resets=T0 + 100 * H, origin='enrolled')
         db.commit()
     plain, burning = ask(ledger, ALL), ask(ledger, ALL, burn=True)
@@ -1111,7 +1153,6 @@ def add_meters(path):
         return [(at, [value for since, value in changes if since <= at][-1]) for at in grid if keep(at)]
     start = T0 - 26 * H
     with closing(sqlite3.connect(path)) as db:
-        usage_db_quota._ensure_schema(db)
         week = dict(resets=T0 + 96 * H, origin='enrolled')
         meter(db, 'claude', 'personal', 'weekly', sampled([(start, 18), (T0 - 5 * H, 19), (T0 - 4 * H, 20)] + [(T0 + 600 * n, 20 + n) for n in range(1, 7)]
                                                            + [(T0 + 2 * H + 1800, 27)]), **week)
@@ -1132,10 +1173,9 @@ def add_meters(path):
     return path
 
 
-def test_the_browser_burn_fixture_is_this_modules_own_answers(ledger, monkeypatch):
+def test_the_browser_burn_fixture_is_this_modules_own_answers(ledger):
     """tests/tokens-view.html paints the ribbon, the shade and the strip from these: pane_tokens' own answers for the
     synthetic ledger with add_meters' readings, never hand-made. OC_WRITE_TOKENS_FIXTURE=1 writes the file again."""
-    monkeypatch.setattr(oc_view_usage, 'point_rates', lambda conn, end, families: {f: r for f, r in RATES.items() if f in families})
     add_meters(ledger)
     day, fine = ask(ledger, ALL, bucket=900, burn=True), ask(ledger, ALL, burn=True)
     assert fine['bucket']['seconds'] == 30 and fine['burn'] == day['burn']               # the burn is the grid's, whatever the bars' bucket
@@ -1146,7 +1186,8 @@ def test_the_browser_burn_fixture_is_this_modules_own_answers(ledger, monkeypatc
     by = {p['key']: p for p in day['burn']['pills']}
     assert by['go']['noMeter'] == {'since': T0 - 72 * H} and by['grok']['windows'][0]['reading']['stale'] is True
     assert [w['id'] for w in by['glm']['windows']] == ['5h', 'weekly'] and len(by['glm']['windows'][0]['periods']) == 2
-    assert by['glm']['labels'] == ['default', 'main'] and len(by['openrouter']['balance']['periods']) == 2
+    assert by['glm']['labels'] == ['default', 'main'] and len(by['openrouter']['balance']['periods']) == 1
+    assert by['openrouter']['balance']['topUps'] == [{'at': T0 + 2 * H + 1800, 'amount': 101.5, 'remaining': 400.0}]
     assert day['burn']['unmatched'] == [{'provider': 'openai', 'account': 'work', 'trips': 0, 'usd': 0.0}][:0]   # every login's calls carry its label here
     assert day['burn']['edge'] == wide['burn']['edge'] == T0 + 3 * H             # the line under each pill: the meter at the edge,
     assert {p['key']: p['now'] for p in wide['burn']['pills']} == {p['key']: p['now'] for p in day['burn']['pills']}   # the same in both views
@@ -1166,9 +1207,9 @@ INBOX19, INBOX18, ALLOC, HELPJOB, QUIET, ANCIENT = 'ses_inbox19', 'ses_inbox18',
 OLD_PROGRAM, ANCIENT_PROGRAM = '[ap:OLDPRG]', '[ap:ANCNTP]'
 # (id, root, program kind, seat role, stamp row, title): what a Running list holds beside programs
 RUNNING_SESSIONS = [
-    (INBOX19, 'job:manager-label:255:[ap:INBX19]', 'job', 'inbox agent', 'MGR_TOOL.inbox', '▸ ⚡ quick worker · Inbox-019'),
-    (INBOX18, 'job:manager-label:255:[ap:INBX18]', 'job', 'inbox agent', 'MGR_TOOL.inbox', '▸ ⚡ quick worker · Inbox-018'),
-    (ALLOC, 'job:manager-label:255:[ap:ALLC13]', 'job', 'allocator', 'MGR_TOOL.allocator', '▸ ⚡ quick worker · Allocator-013'),
+    (INBOX19, 'lane:inbox', 'lane', 'inbox agent', 'MGR_TOOL.inbox', '▸ ⚡ quick worker · Inbox-019'),
+    (INBOX18, 'lane:inbox', 'lane', 'inbox agent', 'MGR_TOOL.inbox', '▸ ⚡ quick worker · Inbox-018'),
+    (ALLOC, 'lane:allocator', 'lane', 'allocator', 'MGR_TOOL.allocator', '▸ ⚡ quick worker · Allocator-013'),
     (HELPJOB, 'job:manager-label:255:[ap:HLPJOB]', 'job', 'helper', 'HELPER.Implementer', '▸ ⚡ quick helper · [ap:HLPJOB] · helper · a sweep'),
     (QUIET, 'job:manager-label:255:[ap:QUIETJ]', 'job', 'quick worker', None, '▸ ⚡ quick worker · a job gone quiet'),
     (ANCIENT, 'job:manager-label:200:[ap:ANCNTJ]', 'job', 'quick worker', None, '▸ ⚡ quick worker · long ago'),
@@ -1186,15 +1227,17 @@ RUNNING_AT = {cid: (len(CALLS) + n, sid, at) for n, (cid, sid, at) in enumerate(
 
 def add_running(path):
     """What a Running list shows beside the two programs: two inbox agents and an allocator (standing agents, each its own
-    quick worker), a quick job's helper, a job with no round trip since 30 hours before the window, another ten days
+    lane root), a quick job's helper, a job with no round trip since 30 hours before the window, another ten days
     ago, and two programs last heard two and twenty days ago. Labelled and bounded again, as a build does."""
+    from engine.room import Room
+    from engine.store import Store
     db = connect(path)
-    for sid, root, kind, role, row, title in RUNNING_SESSIONS:
-        db.execute('INSERT OR IGNORE INTO programs(id, name, kind) VALUES (?,?,?)', (root, title, kind))
+    for sid, root, unit_kind, role, row, title in RUNNING_SESSIONS:
+        db.execute('INSERT OR IGNORE INTO programs(id, name, unit_kind) VALUES (?,?,?)', (root, title, unit_kind))
         db.execute('INSERT INTO sessions(id, backend, program_root, conductor_number, seat_role, stamp_row, parent_session, title, '
-                   'metadata, model) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                   'attribution_kind, attribution_source, attribution, model) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                    (sid, 'opencode' if sid.startswith('ses_') else 'claude', root, 1 if role == 'Conductor' else None, role, row, None,
-                    title, '{}', 'claude-opus-5-5'))
+                    title, attribution_kind_of(root), 'room', 'Room session record', 'claude-opus-5-5'))
     for cid, (index, sid, at) in RUNNING_AT.items():
         fresh, read, write, output = tokens_of(index)
         db.execute('INSERT INTO calls(id, session_id, timestamp, provider, model, thinking_level, billing_account, input_uncached, '
@@ -1203,7 +1246,8 @@ def add_running(path):
                    (cid, sid, at, 'anthropic', 'claude-opus-5-5', 'max', 'personal', fresh, read, write, output, None,
                     fresh + read + write, 1, 1, 0.25, at - 5, at + 2))
     update_session_bounds(db)
-    usage_db_lines.label_lines(db)
+    with Store.reader() as store:
+        usage_db_lines.label_lines(db, room=Room.over(store))
     db.commit()
     db.close()
     return path
@@ -1279,7 +1323,8 @@ def test_gauges_give_the_sessions_outside_a_program_one_by_one_with_the_ledgers_
     assert by[HELPJOB] == ('lane:unattributed', None, 'helper') and by['job'] == ('lane:unattributed', None, 'quick worker')
     assert by['cc-fork1'] == (QUICK, 'forklift', 'fork / forklift') and by['mgr'] == ('lane:managers', None, 'Manager')
     assert by['ghost'] == ('lane:unattributed', None, 'unknown')                         # round trips with no session row at all
-    assert g['standing'] == {'lane:allocator': 'Allocator agent', 'lane:inbox': 'Inbox agent'}
+    assert g['standing'] == {
+        'lane:allocator': 'Allocator agent', 'lane:desk': 'Desk agent', 'lane:inbox': 'Inbox agent'}
     assert 'claude-fable-5-2' in {g['models'][part[0]]['key'] for part in g['sessions']['mgr']['models']}   # the Manager's own model
     assert g['sessions'][INBOX19]['tokens'] == running_tokens('k1', 'k2') and g['sessions'][INBOX19]['cells'] == [
         [0, running_tokens('k1')], [2, running_tokens('k2')]]
@@ -1314,7 +1359,8 @@ def test_gauges_tell_no_tokens_in_the_range_from_what_the_ledger_does_not_hold(l
 def test_standing_lanes_are_the_registered_held_roles(ledger, monkeypatch):
     """gauges.standing is usage_db_sources.standing_roles() through lane_title: the declarations file, never the frozen
     pre-cutover socket map and never a title. A new held role appears with no code change here."""
-    assert gauges(ledger)['gauges']['standing'] == {'lane:allocator': 'Allocator agent', 'lane:inbox': 'Inbox agent'}
+    assert gauges(ledger)['gauges']['standing'] == {
+        'lane:allocator': 'Allocator agent', 'lane:desk': 'Desk agent', 'lane:inbox': 'Inbox agent'}
 
     class Held:
         title, how, row = 'Memory', 'held', 'MGR_TOOL.memory'
@@ -1344,9 +1390,11 @@ def test_gauges_take_a_window_and_a_bucket_only_and_are_one_fresh_read(ledger, p
     assert tokens.answer({**body, 'bucket': 900})[1]['bucket']['count'] == 12 and tokens.reads == 3
     assert tokens.answer(BODY)[1]['totals']['trips'] == N_ALL and tokens.reads == 4      # a view beside it is as it always was
     assert hashlib.sha256(ledger.read_bytes()).hexdigest() == before
-    code, _, payload = request(pane, body)                                              # through the route, behind its guard
+    code, _, payload = request(pane, body)                                              # through the route, behind its door guard
     assert code == 200 and payload['gauges']['programs'][FULL]['tokens'] == first['gauges']['programs'][FULL]['tokens']
-    assert request(pane, body, headers=[('Origin', 'http://foreign.invalid')])[0] == 403
+    assert request(pane, body, headers=[('Cf-Access-Jwt-Assertion', 'bogus.jwt')])[0] == 403
+    code, headers, _ = request(pane, body, headers=[('Origin', 'http://foreign.invalid')])
+    assert code == 200 and 'Access-Control-Allow-Origin' not in headers
     code, _, payload = request(pane, {**body, 'filters': {'kind': ['audit']}})
     assert code == 400 and 'gauges takes a window and a bucket only' in payload['error']
 

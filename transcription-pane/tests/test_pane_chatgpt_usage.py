@@ -28,21 +28,11 @@ import server  # noqa: E402
 
 
 class AppMetadataRolesTests(unittest.TestCase):
-    _STANDING_FIXTURE = (
-        '[role.allocator]\n'
-        'title = "Allocator"\ndock = "[ap:5HJ140]"\ntemplate = "[ap:S9M5VD]"\n'
-        'ladder = "allocator_agent"\nrow = "MGR_TOOL.allocator"\ntarget = "role:allocator"\ngrace = 300\n'
-        '[role.inbox]\n'
-        'title = "Inbox"\ndock = "5d596123"\ntemplate = "[ap:MUYUJ9]"\n'
-        'ladder = "inbox_agent"\nrow = "MGR_TOOL.inbox"\ntarget = "role:inbox"\ngrace = 300\n'
-    )
-
     def _copy_config(self, dest: Path, *, omit: str | None = None) -> None:
-        for name in ("models.json", "allocator-providers.json", "seat_roles.toml",
-                     "actors.toml", "workflowy_pointers.toml", "native_surface.toml"):
+        for name in ("models.json", "allocator-providers.json", "seat_roles.toml", "actors.toml",
+                     "standing_roles.toml", "workflowy_pointers.toml", "native_surface.toml"):
             if name != omit:
                 (dest / name).write_bytes((app_metadata.REPO / "config" / name).read_bytes())
-        (dest / "standing_roles.toml").write_text(self._STANDING_FIXTURE, encoding="utf-8")
 
     def test_build_metadata_projects_roles_from_seat_roles_and_actors_and_fails_closed(self):
         with tempfile.TemporaryDirectory() as td:

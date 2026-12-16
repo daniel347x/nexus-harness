@@ -59,8 +59,8 @@ def test_metadata_descriptors_are_fresh_and_never_construct_a_mark_store(monkeyp
 
 
 @pytest.mark.parametrize('filename', [
-    'models.json', 'allocator-providers.json', 'stamp_rows.json', 'standing_roles.toml',
-    'workflowy_pointers.toml', 'native_surface.toml',
+    'models.json', 'allocator-providers.json', 'seat_roles.toml', 'actors.toml',
+    'standing_roles.toml', 'workflowy_pointers.toml', 'native_surface.toml',
 ])
 @pytest.mark.parametrize('damage', ['missing', 'corrupt', 'invalid'])
 def test_metadata_sources_fail_closed_after_a_warm_read(tmp_path, filename, damage):
@@ -68,8 +68,8 @@ def test_metadata_sources_fail_closed_after_a_warm_read(tmp_path, filename, dama
 
     config = tmp_path / 'config'
     config.mkdir()
-    for name in ('models.json', 'allocator-providers.json', 'stamp_rows.json', 'standing_roles.toml',
-                 'workflowy_pointers.toml', 'native_surface.toml'):
+    for name in ('models.json', 'allocator-providers.json', 'seat_roles.toml', 'actors.toml',
+                 'standing_roles.toml', 'workflowy_pointers.toml', 'native_surface.toml'):
         (config / name).write_bytes((app_metadata.REPO / 'config' / name).read_bytes())
     before = app_metadata.build_metadata(config_dir=config, commit='a' * 40)
     source = config / filename
