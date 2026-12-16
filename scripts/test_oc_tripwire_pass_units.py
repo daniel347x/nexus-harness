@@ -13,6 +13,8 @@ touches under /var/lib/oc-tripwire or /etc.
 from __future__ import annotations
 
 import ast
+import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -23,6 +25,8 @@ import subprocess
 import sys
 import threading
 from typing import Any
+import urllib.error
+import urllib.request
 
 import pytest
 
@@ -247,6 +251,8 @@ def _fake_systemctl_factory(
         log.append((scope, args))
         if args[:3] == ("show", "-p", "ControlGroup"):
             unit = args[-1]
+            if (scope, "ControlGroup", unit) in fails:
+                return subprocess.CompletedProcess(list(args), 1, "", f"ControlGroup failed for {unit}")
             return subprocess.CompletedProcess(list(args), 0, cg_map.get((scope, unit), "") + "\n", "")
         if args[:3] == ("show", "-p", "LoadState,ActiveState"):
             unit = args[-1]
@@ -396,7 +402,7 @@ def test_freeze_targets_slice_and_zone_cwd_fd_only(tmp_path: Path) -> None:
         boot_id_path=fp.boot_id_path,
         run_systemctl=run_sys,
         host_peer_fn=lambda _c: (200, None),
-        opencode_pid_fn=lambda _c: (None, "not running"),
+        opencode_pid_fn=lambda _c: (None, "not_running"),
         pidfd_open_fn=fp.pidfd_open,
         pidfd_send_signal_fn=fp.pidfd_send_signal,
         close_fd_fn=fp.close_fd,
@@ -497,7 +503,7 @@ def test_pidfd_opened_before_any_read(tmp_path: Path, monkeypatch: pytest.Monkey
         boot_id_path=fp.boot_id_path,
         run_systemctl=run_sys,
         host_peer_fn=lambda _c: (800, None),
-        opencode_pid_fn=lambda _c: (None, "off"),
+        opencode_pid_fn=lambda _c: (None, "not_running"),
         pidfd_open_fn=_traced_open,
         pidfd_send_signal_fn=_traced_sig,
         close_fd_fn=fp.close_fd,
@@ -547,7 +553,7 @@ def test_crash_mid_freeze_resume_conts_planned_witnesses(tmp_path: Path) -> None
         registry_path=reg,
         run_systemctl=run_sys,
         host_peer_fn=lambda _c: (900, None),
-        opencode_pid_fn=lambda _c: (None, "off"),
+        opencode_pid_fn=lambda _c: (None, "not_running"),
         notify_cmd_fn=lambda _c, iid, kind: {"ok": True, "message_id": 10, "key": f"{kind}:{iid}"},
         peers_cmd_fn=lambda _c: [],
         pidfd_open_fn=fp.pidfd_open,
@@ -578,7 +584,7 @@ def test_crash_mid_freeze_resume_conts_planned_witnesses(tmp_path: Path) -> None
         registry_path=reg,
         run_systemctl=run_sys,
         host_peer_fn=lambda _c: (900, None),
-        opencode_pid_fn=lambda _c: (None, "off"),
+        opencode_pid_fn=lambda _c: (None, "not_running"),
         notify_cmd_fn=lambda _c, _iid, kind: {"ok": True, "message_id": 11, "key": f"{kind}:{_iid}"},
         peers_cmd_fn=lambda _c: [],
         pidfd_open_fn=fp.pidfd_open,
@@ -901,7 +907,7 @@ def test_per_scope_freeze_pass1_and_pass2_leaves_new_recovery_scopes_unfrozen(tm
         run_systemctl=run_sys,
         run_user_fn=_run_user_interrupt,
         host_peer_fn=lambda _c: (500, None),
-        opencode_pid_fn=lambda _c: (None, "off"),
+        opencode_pid_fn=lambda _c: (None, "not_running"),
         notify_cmd_fn=_notify,
         peers_cmd_fn=lambda _c: [],
         pidfd_open_fn=fp.pidfd_open,
@@ -964,7 +970,7 @@ def test_host_and_its_children_never_stopped(tmp_path: Path) -> None:
         boot_id_path=fp.boot_id_path,
         run_systemctl=run_sys,
         host_peer_fn=lambda _c: (1000, None),
-        opencode_pid_fn=lambda _c: (None, "off"),
+        opencode_pid_fn=lambda _c: (None, "not_running"),
         pidfd_open_fn=fp.pidfd_open,
         pidfd_send_signal_fn=fp.pidfd_send_signal,
         close_fd_fn=fp.close_fd,
@@ -993,7 +999,7 @@ def test_zone_skipped_when_host_peer_unreadable(tmp_path: Path) -> None:
         registry_path=reg,
         run_systemctl=run_sys,
         host_peer_fn=lambda _c: (None, "ECONNREFUSED host.sock"),
-        opencode_pid_fn=lambda _c: (None, "off"),
+        opencode_pid_fn=lambda _c: (None, "not_running"),
         notify_cmd_fn=lambda _c, iid, kind: {"ok": True, "message_id": 1, "key": f"{kind}:{iid}"},
         peers_cmd_fn=lambda _c: [],
         pidfd_open_fn=fp.pidfd_open,
@@ -1846,7 +1852,7 @@ def test_resume_serialized_after_trip_interrupt_phase(tmp_path: Path) -> None:
         run_systemctl=run_sys,
         run_user_fn=_run_user_interrupt,
         host_peer_fn=lambda _c: (500, None),
-        opencode_pid_fn=lambda _c: (None, "off"),
+        opencode_pid_fn=lambda _c: (None, "not_running"),
         notify_cmd_fn=_notify,
         peers_cmd_fn=lambda _c: [],
         pidfd_open_fn=fp.pidfd_open,
@@ -1918,7 +1924,7 @@ def test_rule_b_spares_all_registry_units_pause_and_run_both_managers(tmp_path: 
         boot_id_path=fp.boot_id_path,
         run_systemctl=run_sys,
         host_peer_fn=lambda _c: (500, None),
-        opencode_pid_fn=lambda _c: (None, "off"),
+        opencode_pid_fn=lambda _c: (None, "not_running"),
         pidfd_open_fn=fp.pidfd_open,
         pidfd_send_signal_fn=fp.pidfd_send_signal,
         close_fd_fn=fp.close_fd,
@@ -2276,3 +2282,464 @@ def test_oc_tripwire_ast_closure_and_no_removed_extras() -> None:
     assert isinstance(calls[0].func.value, ast.Name) and calls[0].func.value.id == "signal"
 
     assert not (SCRIPTS_DIR / "oc_tripwire_mcp.py").exists()
+
+
+# ------------------------------------------------------------------------------ WO-3 & WO-7 (Unit 8 Chain 1 Chunk B)
+
+
+def test_wo3_stop_zone_fails_closed_on_cgroup_errors_and_discloses_in_notice(tmp_path: Path) -> None:
+    zone = tmp_path / "zone"
+    zone.mkdir()
+    reg = _make_registry(tmp_path)
+    cfg = _make_cfg(tmp_path, folders=[str(zone)], registry_path=str(reg))
+
+    fp = _FakeProc(tmp_path)
+    fp.add_proc(500, uid=_CURRENT_UID, ppid=1, cwd=tmp_path)
+    fp.add_proc(501, uid=_CURRENT_UID, ppid=1, cwd=zone)
+
+    # (a) Unreadable registry -> stop_zone fails closed without signalling, disclosed in trip notice.
+    run_sys, _ = _fake_systemctl_factory()
+    missing_reg = tmp_path / "missing_registry.toml"
+    res_reg = tw.stop_zone(
+        cfg,
+        [str(zone)],
+        own_pids={os.getpid()},
+        registry_path=missing_reg,
+        proc_root=fp.root,
+        boot_id_path=fp.boot_id_path,
+        run_systemctl=run_sys,
+        host_peer_fn=lambda _c: (500, None),
+        opencode_pid_fn=lambda _c: (None, "not_running"),
+        pidfd_open_fn=fp.pidfd_open,
+        pidfd_send_signal_fn=fp.pidfd_send_signal,
+        close_fd_fn=fp.close_fd,
+        read_fdinfo_pid_fn=fp.read_fdinfo_pid,
+    )
+    assert res_reg["status"] == "not known"
+    assert res_reg["skipped"] is True
+    assert res_reg["witnesses"] == []
+    assert any("registry_unreadable" in e for e in res_reg["cgroup_errors"])
+    assert fp.events == [] and fp.signals == []
+
+    inc_reg = _seed_halted_incident(cfg, "INC-WO3-REG", write_halt_lock=False)
+    inc_reg["phases"]["stop_zone"] = res_reg
+    _, _, notice_reg = tw.compose_messages(cfg, inc_reg)
+    assert "spared-process exclusions could not be read" in notice_reg
+    assert "registry_unreadable" in notice_reg
+    assert "Claude host's identity could not be read" not in notice_reg
+
+    # (b) systemctl show ControlGroup error -> stop_zone fails closed without signalling, disclosed in trip notice.
+    run_sys_fail, _ = _fake_systemctl_factory(fail_calls={("system", "ControlGroup", "oc-engine.service")})
+    res_cg = tw.stop_zone(
+        cfg,
+        [str(zone)],
+        own_pids={os.getpid()},
+        registry_path=reg,
+        proc_root=fp.root,
+        boot_id_path=fp.boot_id_path,
+        run_systemctl=run_sys_fail,
+        host_peer_fn=lambda _c: (500, None),
+        opencode_pid_fn=lambda _c: (None, "not_running"),
+        pidfd_open_fn=fp.pidfd_open,
+        pidfd_send_signal_fn=fp.pidfd_send_signal,
+        close_fd_fn=fp.close_fd,
+        read_fdinfo_pid_fn=fp.read_fdinfo_pid,
+    )
+    assert res_cg["status"] == "not known"
+    assert res_cg["skipped"] is True
+    assert res_cg["witnesses"] == []
+    assert any("system:oc-engine.service" in e for e in res_cg["cgroup_errors"])
+    assert fp.events == [] and fp.signals == []
+
+    inc_cg = _seed_halted_incident(cfg, "INC-WO3-CG", write_halt_lock=False)
+    inc_cg["phases"]["stop_zone"] = res_cg
+    _, _, notice_cg = tw.compose_messages(cfg, inc_cg)
+    assert "spared-process exclusions could not be read" in notice_cg
+    assert "system:oc-engine.service" in notice_cg
+    assert "Claude host's identity could not be read" not in notice_cg
+
+
+def test_wo3_read_opencode_pid_econnrefused_vs_unreadable_fails_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    zone = tmp_path / "zone"
+    zone.mkdir()
+    reg = _make_registry(tmp_path)
+    svc_json = tmp_path / "opencode_service.json"
+    svc_json.write_text(json.dumps({"password": "secret-test-password"}), encoding="utf-8")
+    cfg = _make_cfg(
+        tmp_path,
+        folders=[str(zone)],
+        registry_path=str(reg),
+        opencode_service_json=str(svc_json),
+        opencode_base="http://127.0.0.1:4096",
+    )
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    # 1. Valid PID response -> (pid, 'ok')
+    monkeypatch.setattr(urllib.request, "urlopen", lambda _rq: _FakeResp(json.dumps({"pid": 6123}).encode("utf-8")))
+    assert tw.read_opencode_server_pid(cfg) == (6123, "ok")
+
+    # 2. ConnectionRefusedError (wrapped in URLError and direct) -> (None, 'not_running')
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda _rq: (_ for _ in ()).throw(urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused"))),
+    )
+    assert tw.read_opencode_server_pid(cfg) == (None, "not_running")
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda _rq: (_ for _ in ()).throw(ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")),
+    )
+    assert tw.read_opencode_server_pid(cfg) == (None, "not_running")
+
+    # 3. Auth/HTTP error, malformed JSON, invalid PID, non-ECONNREFUSED OSError, and unreadable password -> 'not known (...)'
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda _rq: (_ for _ in ()).throw(urllib.error.HTTPError(cfg.opencode_base + "/api/info", 401, "Unauthorized", {}, io.BytesIO(b""))),
+    )
+    pid_401, st_401 = tw.read_opencode_server_pid(cfg)
+    assert pid_401 is None and st_401.startswith("not known (") and "401" in st_401
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda _rq: _FakeResp(b"{not-json"))
+    pid_bad_json, st_bad_json = tw.read_opencode_server_pid(cfg)
+    assert pid_bad_json is None and st_bad_json.startswith("not known (")
+
+    for bad_payload in ({"pid": "abc"}, {"pid": True}, {"pid": 0}, [123]):
+        monkeypatch.setattr(urllib.request, "urlopen", lambda _rq, p=bad_payload: _FakeResp(json.dumps(p).encode("utf-8")))
+        pid_bad, st_bad = tw.read_opencode_server_pid(cfg)
+        assert pid_bad is None and st_bad.startswith("not known (")
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda _rq: (_ for _ in ()).throw(urllib.error.URLError(OSError(errno.EHOSTUNREACH, "No route to host"))),
+    )
+    pid_unreach, st_unreach = tw.read_opencode_server_pid(cfg)
+    assert pid_unreach is None and st_unreach.startswith("not known (")
+
+    cfg_no_pw = _make_cfg(
+        tmp_path,
+        folders=[str(zone)],
+        registry_path=str(reg),
+        opencode_service_json=str(tmp_path / "absent-pw.json"),
+    )
+    pid_pw, st_pw = tw.read_opencode_server_pid(cfg_no_pw)
+    assert pid_pw is None and st_pw.startswith("not known (") and "password" in st_pw
+
+    # 4. stop_zone behavior: ECONNREFUSED allows rule (b); HTTP/auth/invalid-PID fails closed and discloses in notice.
+    fp = _FakeProc(tmp_path)
+    fp.add_proc(500, uid=_CURRENT_UID, ppid=1, cwd=tmp_path)
+    fp.add_proc(501, uid=_CURRENT_UID, ppid=1, cwd=zone)
+    run_sys, _ = _fake_systemctl_factory()
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda _rq: (_ for _ in ()).throw(urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused"))),
+    )
+    res_not_running = tw.stop_zone(
+        cfg,
+        [str(zone)],
+        own_pids={os.getpid()},
+        registry_path=reg,
+        proc_root=fp.root,
+        boot_id_path=fp.boot_id_path,
+        run_systemctl=run_sys,
+        host_peer_fn=lambda _c: (500, None),
+        pidfd_open_fn=fp.pidfd_open,
+        pidfd_send_signal_fn=fp.pidfd_send_signal,
+        close_fd_fn=fp.close_fd,
+        read_fdinfo_pid_fn=fp.read_fdinfo_pid,
+    )
+    assert res_not_running["status"] == "done" and res_not_running["skipped"] is False
+    assert res_not_running["opencode_server_pid_status"] == "not_running"
+    assert fp.signals == [(501, signal.SIGSTOP)]
+
+    for fault_name, setup_fn in (
+        (
+            "http_401",
+            lambda: monkeypatch.setattr(
+                urllib.request,
+                "urlopen",
+                lambda _rq: (_ for _ in ()).throw(
+                    urllib.error.HTTPError(cfg.opencode_base + "/api/info", 401, "Unauthorized", {}, io.BytesIO(b""))
+                ),
+            ),
+        ),
+        (
+            "invalid_pid",
+            lambda: monkeypatch.setattr(urllib.request, "urlopen", lambda _rq: _FakeResp(b'{"pid": -5}')),
+        ),
+    ):
+        fp.events.clear()
+        fp.signals.clear()
+        setup_fn()
+        res_fail = tw.stop_zone(
+            cfg,
+            [str(zone)],
+            own_pids={os.getpid()},
+            registry_path=reg,
+            proc_root=fp.root,
+            boot_id_path=fp.boot_id_path,
+            run_systemctl=run_sys,
+            host_peer_fn=lambda _c: (500, None),
+            pidfd_open_fn=fp.pidfd_open,
+            pidfd_send_signal_fn=fp.pidfd_send_signal,
+            close_fd_fn=fp.close_fd,
+            read_fdinfo_pid_fn=fp.read_fdinfo_pid,
+        )
+        assert res_fail["status"] == "not known", fault_name
+        assert res_fail["skipped"] is True, fault_name
+        assert res_fail["witnesses"] == [], fault_name
+        assert res_fail["opencode_server_pid_status"].startswith("not known ("), fault_name
+        assert fp.events == [] and fp.signals == [], fault_name
+
+        inc = _seed_halted_incident(cfg, f"INC-WO3-{fault_name}", write_halt_lock=False)
+        inc["phases"]["stop_zone"] = res_fail
+        _, _, body = tw.compose_messages(cfg, inc)
+        assert "spared-process exclusions could not be read" in body
+        assert res_fail["opencode_server_pid_status"] in body
+        assert "Claude host's identity could not be read" not in body
+
+
+def test_wo7_resume_gates_outcome_and_halt_lock_on_release_phases(tmp_path: Path) -> None:
+    def _paused_payload() -> dict[str, Any]:
+        return {
+            "status": "done",
+            "stopped": [{"unit": "oc-archive-daily.timer", "manager": "system", "status": "stopped"}],
+            "frozen": [{"unit": "oc-archive-daily.service", "manager": "system", "status": "frozen"}],
+            "pass_units_frozen": [{"unit": "oc-pass-55-1.service", "manager": "user", "status": "frozen"}],
+            "planned_timers": [],
+            "planned_services": [],
+            "planned_pass_units": [],
+            "not_found": [],
+            "errors": [],
+        }
+
+    # --- Case 1: thaw_scopes fails -> stops at 'thawed', halt.lock stays, no resume-outcome; retry completes remaining phases.
+    d1 = tmp_path / "case_thaw"
+    zone1 = d1 / "zone"
+    zone1.mkdir(parents=True)
+    reg1 = _make_registry(d1)
+    cfg1 = _make_cfg(d1, folders=[str(zone1)], registry_path=str(reg1))
+    cg1 = _FakeCgroupRoot(d1)
+    scope1 = cg1.add_scope("s1", "oc-mem-t1.scope", [9101])
+    # Replace cgroup.freeze with a directory so write_text fails with EISDIR (OSError -> 'not known').
+    (scope1 / "cgroup.freeze").unlink()
+    (scope1 / "cgroup.freeze").mkdir()
+    (scope1 / "cgroup.events").write_text("frozen 1\n", encoding="utf-8")
+    fp1 = _FakeProc(d1)
+    fp1.add_proc(9102, uid=_CURRENT_UID, ppid=1, cwd=zone1, start_ticks=9102)
+
+    _seed_halted_incident(
+        cfg1,
+        "INC-WO7-THAW",
+        witnesses=[{"pid": 9102, "pid_start": 9102, "boot_id": _TEST_BOOT_ID, "matched_path": str(zone1), "status": "stopped"}],
+        scopes=[{"scope": str(scope1), "name": "oc-mem-t1.scope", "pids": [9101], "status": "frozen"}],
+        paused=_paused_payload(),
+    )
+    notifies1: list[str] = []
+    run_sys1, sys_calls1 = _fake_systemctl_factory()
+    w1 = tw.Watcher(
+        cfg1,
+        cgroup_root=cg1.root,
+        proc_root=fp1.root,
+        boot_id_path=fp1.boot_id_path,
+        registry_path=reg1,
+        run_systemctl=run_sys1,
+        notify_cmd_fn=lambda _c, iid, kind: (notifies1.append(kind), {"ok": True, "message_id": 1, "key": f"{kind}:{iid}"})[1],
+        peers_cmd_fn=lambda _c: [],
+        pidfd_open_fn=fp1.pidfd_open,
+        pidfd_send_signal_fn=fp1.pidfd_send_signal,
+        close_fd_fn=fp1.close_fd,
+        read_fdinfo_pid_fn=fp1.read_fdinfo_pid,
+        on_freeze_write=cg1.on_freeze_write,
+    )
+    try:
+        req1a = tw.enqueue_resume_request(cfg1, force=True, incident_id="INC-WO7-THAW")
+        res1a = w1.resume_requested(os.path.join(cfg1.state_dir, "resume", f"{req1a}.json"))
+        assert res1a["status"] == "stopped" and res1a["phase"] == "thawed"
+        assert os.path.exists(cfg1.halt_lock_path)
+        assert notifies1 == ["resume-intent"]
+        assert sys_calls1 == []
+        assert fp1.signals == [(9102, signal.SIGCONT)]
+        inc1a = tw.read_json_strict(Path(cfg1.state_dir) / "incidents" / "INC-WO7-THAW.json")
+        assert inc1a["status"] == "stopped" and inc1a["stopped_at_phase"] == "thawed"
+        assert inc1a["resume_phases"]["thawed"]["status"] == "not known"
+        assert inc1a["resume_phases"]["units_thawed"]["status"] == "pending"
+        assert inc1a["resume_phases"]["timers_restored"]["status"] == "pending"
+        assert inc1a["resume_phases"]["outcomes_reported"]["status"] == "pending"
+
+        # Clear fault and retry -> does NOT re-send resume-intent or SIGCONT; finishes thawed -> units -> timers -> outcome -> unlink.
+        (scope1 / "cgroup.freeze").rmdir()
+        (scope1 / "cgroup.freeze").write_text("1\n", encoding="utf-8")
+        req1b = tw.enqueue_resume_request(cfg1, force=True, incident_id="INC-WO7-THAW")
+        res1b = w1.resume_requested(os.path.join(cfg1.state_dir, "resume", f"{req1b}.json"))
+        assert res1b["status"] == "resumed"
+        assert not os.path.exists(cfg1.halt_lock_path)
+        assert notifies1 == ["resume-intent", "resume-outcome"]
+        assert fp1.signals == [(9102, signal.SIGCONT)]
+        assert cg1.writes == [("oc-mem-t1.scope", "0")]
+        assert sys_calls1 == [
+            ("user", ("thaw", "oc-pass-55-1.service")),
+            ("system", ("thaw", "oc-archive-daily.service")),
+            ("system", ("start", "oc-archive-daily.timer")),
+        ]
+    finally:
+        w1.close()
+
+    # --- Case 2: thaw_pass_units fails -> stops at 'units_thawed'; retry skips already-done 'thawed'.
+    d2 = tmp_path / "case_units"
+    zone2 = d2 / "zone"
+    zone2.mkdir(parents=True)
+    reg2 = _make_registry(d2)
+    cfg2 = _make_cfg(d2, folders=[str(zone2)], registry_path=str(reg2))
+    cg2 = _FakeCgroupRoot(d2)
+    scope2 = cg2.add_scope("s2", "oc-mem-t2.scope", [9201])
+    (scope2 / "cgroup.freeze").write_text("1\n", encoding="utf-8")
+    (scope2 / "cgroup.events").write_text("frozen 1\n", encoding="utf-8")
+    fp2 = _FakeProc(d2)
+
+    _seed_halted_incident(
+        cfg2,
+        "INC-WO7-UNITS",
+        scopes=[{"scope": str(scope2), "name": "oc-mem-t2.scope", "pids": [9201], "status": "frozen"}],
+        paused=_paused_payload(),
+    )
+    notifies2: list[str] = []
+    fails2: set[tuple[str, str, str]] = {("user", "thaw", "oc-pass-55-1.service")}
+    run_sys2, sys_calls2 = _fake_systemctl_factory(fail_calls=fails2)
+    w2 = tw.Watcher(
+        cfg2,
+        cgroup_root=cg2.root,
+        proc_root=fp2.root,
+        boot_id_path=fp2.boot_id_path,
+        registry_path=reg2,
+        run_systemctl=run_sys2,
+        notify_cmd_fn=lambda _c, iid, kind: (notifies2.append(kind), {"ok": True, "message_id": 2, "key": f"{kind}:{iid}"})[1],
+        peers_cmd_fn=lambda _c: [],
+        on_freeze_write=cg2.on_freeze_write,
+    )
+    try:
+        req2a = tw.enqueue_resume_request(cfg2, force=True, incident_id="INC-WO7-UNITS")
+        res2a = w2.resume_requested(os.path.join(cfg2.state_dir, "resume", f"{req2a}.json"))
+        assert res2a["status"] == "stopped" and res2a["phase"] == "units_thawed"
+        assert os.path.exists(cfg2.halt_lock_path)
+        assert notifies2 == ["resume-intent"]
+        assert cg2.writes == [("oc-mem-t2.scope", "0")]
+        assert sys_calls2 == [("user", ("thaw", "oc-pass-55-1.service"))]
+        inc2a = tw.read_json_strict(Path(cfg2.state_dir) / "incidents" / "INC-WO7-UNITS.json")
+        assert inc2a["status"] == "stopped" and inc2a["stopped_at_phase"] == "units_thawed"
+        assert inc2a["resume_phases"]["thawed"]["status"] == "done"
+        assert inc2a["resume_phases"]["units_thawed"]["status"] == "not known"
+        assert inc2a["resume_phases"]["timers_restored"]["status"] == "pending"
+
+        # Clear fault and retry -> 'thawed' is NOT re-run; only units_thawed -> timers_restored -> outcome -> unlink run.
+        fails2.clear()
+        sys_calls2.clear()
+        req2b = tw.enqueue_resume_request(cfg2, force=True, incident_id="INC-WO7-UNITS")
+        res2b = w2.resume_requested(os.path.join(cfg2.state_dir, "resume", f"{req2b}.json"))
+        assert res2b["status"] == "resumed"
+        assert not os.path.exists(cfg2.halt_lock_path)
+        assert notifies2 == ["resume-intent", "resume-outcome"]
+        assert cg2.writes == [("oc-mem-t2.scope", "0")]
+        assert sys_calls2 == [
+            ("user", ("thaw", "oc-pass-55-1.service")),
+            ("system", ("thaw", "oc-archive-daily.service")),
+            ("system", ("start", "oc-archive-daily.timer")),
+        ]
+    finally:
+        w2.close()
+
+    # --- Case 3: restore_timers fails (service thaw, then timer start) -> stops at 'timers_restored'; retry runs ONLY timers_restored.
+    d3 = tmp_path / "case_timers"
+    zone3 = d3 / "zone"
+    zone3.mkdir(parents=True)
+    reg3 = _make_registry(d3)
+    cfg3 = _make_cfg(d3, folders=[str(zone3)], registry_path=str(reg3))
+    cg3 = _FakeCgroupRoot(d3)
+    scope3 = cg3.add_scope("s3", "oc-mem-t3.scope", [9301])
+    (scope3 / "cgroup.freeze").write_text("1\n", encoding="utf-8")
+    (scope3 / "cgroup.events").write_text("frozen 1\n", encoding="utf-8")
+    fp3 = _FakeProc(d3)
+
+    _seed_halted_incident(
+        cfg3,
+        "INC-WO7-TIMERS",
+        scopes=[{"scope": str(scope3), "name": "oc-mem-t3.scope", "pids": [9301], "status": "frozen"}],
+        paused=_paused_payload(),
+    )
+    notifies3: list[str] = []
+    fails3: set[tuple[str, str, str]] = {("system", "thaw", "oc-archive-daily.service")}
+    run_sys3, sys_calls3 = _fake_systemctl_factory(fail_calls=fails3)
+    w3 = tw.Watcher(
+        cfg3,
+        cgroup_root=cg3.root,
+        proc_root=fp3.root,
+        boot_id_path=fp3.boot_id_path,
+        registry_path=reg3,
+        run_systemctl=run_sys3,
+        notify_cmd_fn=lambda _c, iid, kind: (notifies3.append(kind), {"ok": True, "message_id": 3, "key": f"{kind}:{iid}"})[1],
+        peers_cmd_fn=lambda _c: [],
+        on_freeze_write=cg3.on_freeze_write,
+    )
+    try:
+        req3a = tw.enqueue_resume_request(cfg3, force=True, incident_id="INC-WO7-TIMERS")
+        res3a = w3.resume_requested(os.path.join(cfg3.state_dir, "resume", f"{req3a}.json"))
+        assert res3a["status"] == "stopped" and res3a["phase"] == "timers_restored"
+        assert os.path.exists(cfg3.halt_lock_path)
+        assert notifies3 == ["resume-intent"]
+        inc3a = tw.read_json_strict(Path(cfg3.state_dir) / "incidents" / "INC-WO7-TIMERS.json")
+        assert inc3a["status"] == "stopped" and inc3a["stopped_at_phase"] == "timers_restored"
+        assert inc3a["resume_phases"]["thawed"]["status"] == "done"
+        assert inc3a["resume_phases"]["units_thawed"]["status"] == "done"
+        assert inc3a["resume_phases"]["timers_restored"]["status"] == "not known"
+        assert inc3a["resume_phases"]["outcomes_reported"]["status"] == "pending"
+
+        # Service thaw clears, timer start fails -> still stops at 'timers_restored' without re-running thawed or units_thawed.
+        fails3.clear()
+        fails3.add(("system", "start", "oc-archive-daily.timer"))
+        sys_calls3.clear()
+        req3b = tw.enqueue_resume_request(cfg3, force=True, incident_id="INC-WO7-TIMERS")
+        res3b = w3.resume_requested(os.path.join(cfg3.state_dir, "resume", f"{req3b}.json"))
+        assert res3b["status"] == "stopped" and res3b["phase"] == "timers_restored"
+        assert os.path.exists(cfg3.halt_lock_path)
+        assert notifies3 == ["resume-intent"]
+        assert cg3.writes == [("oc-mem-t3.scope", "0")]
+        assert sys_calls3 == [
+            ("system", ("thaw", "oc-archive-daily.service")),
+            ("system", ("start", "oc-archive-daily.timer")),
+        ]
+
+        # All faults cleared -> ONLY timers_restored runs, then resume-outcome, then halt.lock unlink.
+        fails3.clear()
+        sys_calls3.clear()
+        req3c = tw.enqueue_resume_request(cfg3, force=True, incident_id="INC-WO7-TIMERS")
+        res3c = w3.resume_requested(os.path.join(cfg3.state_dir, "resume", f"{req3c}.json"))
+        assert res3c["status"] == "resumed"
+        assert not os.path.exists(cfg3.halt_lock_path)
+        assert notifies3 == ["resume-intent", "resume-outcome"]
+        assert cg3.writes == [("oc-mem-t3.scope", "0")]
+        assert sys_calls3 == [
+            ("system", ("thaw", "oc-archive-daily.service")),
+            ("system", ("start", "oc-archive-daily.timer")),
+        ]
+    finally:
+        w3.close()

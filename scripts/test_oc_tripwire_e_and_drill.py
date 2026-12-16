@@ -615,3 +615,87 @@ def test_drill_ast_has_no_legacy_seams_or_raw_kill() -> None:
     )
     for tok in forbidden_tokens:
         assert tok not in src, f'Forbidden legacy token {tok!r} still present in oc_tripwire_drill.py'
+
+
+def test_wo9_drill_watcher_skips_freeze_and_thaw_scopes_never_touches_sys_fs_cgroup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WO-9: cfg.drill=True skips freeze_scopes/thaw_scopes and never reads or writes /sys/fs/cgroup."""
+    zone = tmp_path / 'zone'
+    zone.mkdir()
+    (zone / tw.SENTINEL_NAME).write_text(tw.SENTINEL_TEXT, encoding='utf-8')
+    cfg = _make_cfg(tmp_path, linux_folders=[zone], drill_mode=True)
+    cfg.interrupt_turns = False
+
+    # Guard against ANY live popup or ANY call into freeze_scopes / thaw_scopes or /sys/fs/cgroup access.
+    monkeypatch.setattr(tw, 'popup', lambda _cfg, _title, _text, **_kw: 'skipped (test)')
+    monkeypatch.setattr(
+        tw,
+        'freeze_scopes',
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError('drill watcher must never call freeze_scopes')),
+    )
+    monkeypatch.setattr(
+        tw,
+        'thaw_scopes',
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError('drill watcher must never call thaw_scopes')),
+    )
+
+    real_iterdir = Path.iterdir
+    real_write_text = Path.write_text
+    real_read_text = Path.read_text
+
+    def _forbid_cgroup_path(p: Path) -> None:
+        if str(p).startswith('/sys/fs/cgroup'):
+            raise AssertionError(f'drill watcher must never touch production cgroup path: {p}')
+
+    monkeypatch.setattr(Path, 'iterdir', lambda self: (_forbid_cgroup_path(self), real_iterdir(self))[1])
+    monkeypatch.setattr(Path, 'write_text', lambda self, *a, **k: (_forbid_cgroup_path(self), real_write_text(self, *a, **k))[1])
+    monkeypatch.setattr(Path, 'read_text', lambda self, *a, **k: (_forbid_cgroup_path(self), real_read_text(self, *a, **k))[1])
+
+    # Minimal synthetic /proc so stop_zone runs cleanly without scanning live /proc.
+    proc_root = tmp_path / 'proc'
+    proc_root.mkdir()
+    (proc_root / 'self' / 'fdinfo').mkdir(parents=True)
+    boot_id_path = tmp_path / 'boot_id'
+    boot_id_path.write_text('11111111-2222-3333-4444-555555555555\n', encoding='utf-8')
+
+    def _fake_sys(_cfg: tw.Config, _scope: str, *args: str) -> subprocess.CompletedProcess:
+        if args[:3] == ('show', '-p', 'ControlGroup'):
+            return _cp(stdout='\n')
+        return _cp(stdout='')
+
+    w = tw.Watcher(
+        cfg,
+        proc_root=proc_root,
+        boot_id_path=boot_id_path,
+        run_systemctl=_fake_sys,
+        host_peer_fn=lambda _c: (500, None),
+        opencode_pid_fn=lambda _c: (None, 'not_running'),
+    )
+    try:
+        assert w.cgroup_root == Path('/sys/fs/cgroup')
+        inc = w.trip([w.trip_entry(cfg.sentinel(str(zone)), 'deleted', 1797292800.0)])
+        assert inc is not None
+        assert not os.path.exists(cfg.halt_lock_path)
+
+        f1 = inc['phases']['freeze_scopes_1']
+        f2 = inc['phases']['freeze_scopes_2']
+        for phase in (f1, f2):
+            assert phase['status'] == 'done'
+            assert phase['drill'] is True
+            assert phase['scopes'] == []
+            assert phase['errors'] == []
+
+        req_id = tw.enqueue_resume_request(cfg, force=True, incident_id=inc['id'], requester='drill-test')
+        resp = w.resume_requested(os.path.join(cfg.state_dir, 'resume', f'{req_id}.json'))
+        assert resp['status'] == 'resumed'
+
+        inc_after = tw.read_json_strict(inc['record_path'])
+        thawed = inc_after['resume_phases']['thawed']
+        assert thawed['status'] == 'done'
+        assert thawed['drill'] is True
+        assert thawed['scopes'] == []
+        assert thawed['errors'] == []
+    finally:
+        w.close()
