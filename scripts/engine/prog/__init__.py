@@ -15,7 +15,7 @@ from .boom import (
     Boom,
     BoomConflictError,
     BoomError,
-    BoomNotMigrated,
+    BoomWakeSignalError,
     OperationConflictError,
 )
 from .boom import SCHEMA_NAME as BOOM_SCHEMA_NAME
@@ -39,7 +39,7 @@ __all__ = [
     "Boom",
     "BoomConflictError",
     "BoomError",
-    "BoomNotMigrated",
+    "BoomWakeSignalError",
     "CARDS_SCHEMA_NAME",
     "EXTENDED_KINDS",
     "MIN_READER_VERSION",

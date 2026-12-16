@@ -19,14 +19,14 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 from typing import Any, Mapping, Sequence
 import uuid
 
-from ..store import ProgError, ProgNotMigrated, RetentionStep, Store, Tx
+from ..store import ProgError, RetentionStep, Store, Tx
 
 SCHEMA_NAME = "prog.boom"
-MIGRATED_KEY = "migrated_v2_at"
 OWNER_START_GRACE_S = 30.0
 MAX_PUBLISH_RETRIES = 2
 STEP_SCAN_LIMIT = 8
@@ -207,26 +207,231 @@ BOOM_INDEX_DDL: tuple[str, ...] = (
     """CREATE INDEX IF NOT EXISTS prog_boom_accounts_published_run
     ON prog_boom_accounts(program_uuid, published_run_id) WHERE published_run_id IS NOT NULL""",
 )
-BOOM_SCHEMA: list = [BOOM_DDL, BOOM_INDEX_DDL]
+
+_BOOM_RUNS_V3_COLUMNS = (
+    "run_id, program_uuid, program, account_key, is_standing, record_id, "
+    "request_sha256, mode, kind, route, state, no_generation, publish_retries, "
+    "config_model, config_effort, config_policy, refresh, full_owed, "
+    "owner_pid, owner_start, owner_boot_id, attempt_key, "
+    "gatherer_session, gatherer_socket, gatherer_state, gatherer_completed_at, "
+    "manifest_path, manifest_sha256, manifest_bytes, "
+    "writer_kind, writer_model, writer_effort, writer_seconds, actual_tokens, "
+    "writer_state, writer_completed_at, generation_path, generation_sha256, "
+    "publication_state, published_at, failed_stage, error_code, error_detail, "
+    "coverage_status, is_partial, coverage_detail_json, detail_json, detail_dropped_at, "
+    "quota_refused, retry_eligible_at, caller_session, caller_runtime, "
+    "started_at, updated_at, finished_at, version"
+)
+
+_BOOM_RUNS_V3_SQL = """CREATE TABLE {name} (
+    run_id TEXT PRIMARY KEY CHECK(length(trim(run_id)) > 0),
+    program_uuid TEXT NOT NULL{program_fk},
+    program TEXT NOT NULL CHECK(length(trim(program)) > 0),
+    account_key TEXT NOT NULL CHECK(length(trim(account_key)) > 0),
+    is_standing INTEGER NOT NULL CHECK(is_standing IN (0, 1)),
+    record_id TEXT NULL,
+    request_sha256 TEXT NOT NULL CHECK(length(trim(request_sha256)) > 0),
+    mode TEXT NOT NULL CHECK(mode IN ('summary', 'tools')),
+    kind TEXT NOT NULL CHECK(kind IN ('probe', 'focus', 'delta', 'full')),
+    route TEXT NULL CHECK(route IS NULL OR route IN ('direct', 'gathered')),
+    state TEXT NOT NULL CHECK(state IN (
+        'queued', 'launching', 'probing', 'gathering', 'gathered', 'rendering',
+        'summarizing', 'generated', 'publishing', 'ready', 'failed', 'cancelled'
+    )),
+    no_generation INTEGER NOT NULL DEFAULT 0 CHECK(no_generation IN (0, 1)),
+    publish_retries INTEGER NOT NULL DEFAULT 0 CHECK(publish_retries >= 0),
+    config_model TEXT NOT NULL,
+    config_effort TEXT NOT NULL,
+    config_policy TEXT NOT NULL,
+    refresh INTEGER NOT NULL DEFAULT 0 CHECK(refresh IN (0, 1)),
+    full_owed INTEGER NOT NULL DEFAULT 0 CHECK(full_owed IN (0, 1)),
+    owner_pid INTEGER NULL,
+    owner_start TEXT NULL,
+    owner_boot_id TEXT NULL,
+    attempt_key TEXT NULL,
+    gatherer_session TEXT NULL,
+    gatherer_socket TEXT NULL,
+    gatherer_state TEXT NOT NULL DEFAULT 'none' CHECK(gatherer_state IN ('none', 'running', 'completed', 'failed', 'skipped')),
+    gatherer_completed_at REAL NULL,
+    manifest_path TEXT NULL,
+    manifest_sha256 TEXT NULL,
+    manifest_bytes INTEGER NULL,
+    writer_kind TEXT NOT NULL DEFAULT 'none' CHECK(writer_kind IN ('none', 'sealed_opencode', 'sealed_claude', 'tool_answerer')),
+    writer_model TEXT NULL,
+    writer_effort TEXT NULL,
+    writer_seconds REAL NULL,
+    actual_tokens INTEGER NULL,
+    writer_state TEXT NOT NULL DEFAULT 'none' CHECK(writer_state IN ('none', 'running', 'completed', 'failed', 'skipped')),
+    writer_completed_at REAL NULL,
+    generation_path TEXT NULL,
+    generation_sha256 TEXT NULL,
+    publication_state TEXT NOT NULL DEFAULT 'pending' CHECK(publication_state IN ('pending', 'published', 'not_needed', 'failed', 'superseded')),
+    published_at REAL NULL,
+    failed_stage TEXT NULL CHECK(failed_stage IS NULL OR failed_stage IN ('launch', 'probe', 'gatherer', 'render', 'writer', 'publication', 'owner')),
+    error_code TEXT NULL,
+    error_detail TEXT NULL,
+    coverage_status TEXT NOT NULL DEFAULT 'unknown' CHECK(coverage_status IN ('complete', 'partial', 'unknown')),
+    is_partial INTEGER NOT NULL DEFAULT 0 CHECK(is_partial IN (0, 1)),
+    coverage_detail_json TEXT NULL CHECK(coverage_detail_json IS NULL OR json_valid(coverage_detail_json)),
+    detail_json TEXT NOT NULL DEFAULT '{{}}' CHECK(json_valid(detail_json)),
+    detail_dropped_at REAL NULL,
+    quota_refused INTEGER NOT NULL DEFAULT 0 CHECK(quota_refused IN (0, 1)),
+    retry_eligible_at REAL NULL,
+    caller_session TEXT NULL,
+    caller_runtime TEXT NULL,
+    started_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    finished_at REAL NULL,
+    version INTEGER NOT NULL DEFAULT 1 CHECK(version >= 1),
+    CHECK(
+        (state IN ('queued', 'ready', 'failed', 'cancelled')
+         OR (owner_pid IS NOT NULL AND owner_start IS NOT NULL AND owner_boot_id IS NOT NULL))
+        AND (state != 'queued'
+             OR (owner_pid IS NULL AND owner_start IS NULL AND owner_boot_id IS NULL))
+    )
+)"""
+
+# Step 3 (Destination 2 breaking step, floors 3/3): FK-safe side-table rebuild of prog_boom_runs under
+# PRAGMA foreign_keys=ON with zero ALTER TABLE RENAME: fails pre-C7 non-terminal null-owner rows
+# (failed_stage='owner', error_code='cutover', preserving writer_state/publication_state/generation_sha256
+# and all pre-C7 terminal null-owner history), adds 'queued', attempt_key, detail_dropped_at, drops
+# no_chinese, and installs the working-states-only owner CHECK and retention indexes.
+BOOM_V3_DDL: tuple[str, ...] = (
+    """CREATE TABLE prog_boom_operations_v3_bak (
+    operation_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    program TEXT NOT NULL,
+    request_sha256 TEXT NOT NULL,
+    created_at REAL NOT NULL
+)""",
+    "INSERT INTO prog_boom_operations_v3_bak(operation_id, run_id, program, request_sha256, created_at) "
+    "SELECT operation_id, run_id, program, request_sha256, created_at FROM prog_boom_operations",
+    "DELETE FROM prog_boom_operations",
+    """CREATE TABLE prog_boom_waiters_v3_bak (
+    run_id TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    start_token TEXT NOT NULL,
+    boot_id TEXT NOT NULL,
+    registered_at REAL NOT NULL,
+    PRIMARY KEY (run_id, pid, start_token, boot_id)
+)""",
+    "INSERT INTO prog_boom_waiters_v3_bak(run_id, pid, start_token, boot_id, registered_at) "
+    "SELECT run_id, pid, start_token, boot_id, registered_at FROM prog_boom_waiters",
+    "DELETE FROM prog_boom_waiters",
+    """CREATE TABLE prog_boom_accounts_refs_v3_bak (
+    program_uuid TEXT NOT NULL,
+    account_key TEXT NOT NULL,
+    published_run_id TEXT NULL,
+    last_attempt_run_id TEXT NULL,
+    PRIMARY KEY (program_uuid, account_key)
+)""",
+    "INSERT INTO prog_boom_accounts_refs_v3_bak(program_uuid, account_key, published_run_id, last_attempt_run_id) "
+    "SELECT program_uuid, account_key, published_run_id, last_attempt_run_id FROM prog_boom_accounts",
+    "UPDATE prog_boom_accounts SET published_run_id = NULL, last_attempt_run_id = NULL",
+    _BOOM_RUNS_V3_SQL.format(name="prog_boom_runs_v3_bak", program_fk=""),
+    f"""INSERT INTO prog_boom_runs_v3_bak ({_BOOM_RUNS_V3_COLUMNS})
+SELECT
+    run_id, program_uuid, program, account_key, is_standing, record_id,
+    request_sha256, mode, kind, route,
+    CASE WHEN state NOT IN ('queued', 'ready', 'failed', 'cancelled')
+              AND (owner_pid IS NULL OR owner_start IS NULL OR owner_boot_id IS NULL)
+         THEN 'failed' ELSE state END,
+    no_generation, publish_retries,
+    config_model, config_effort, config_policy, refresh, full_owed,
+    owner_pid, owner_start, owner_boot_id, NULL,
+    gatherer_session, gatherer_socket, gatherer_state, gatherer_completed_at,
+    manifest_path, manifest_sha256, manifest_bytes,
+    writer_kind, writer_model, writer_effort, writer_seconds, actual_tokens,
+    writer_state, writer_completed_at, generation_path, generation_sha256,
+    publication_state, published_at,
+    CASE WHEN state NOT IN ('queued', 'ready', 'failed', 'cancelled')
+              AND (owner_pid IS NULL OR owner_start IS NULL OR owner_boot_id IS NULL)
+         THEN 'owner' ELSE failed_stage END,
+    CASE WHEN state NOT IN ('queued', 'ready', 'failed', 'cancelled')
+              AND (owner_pid IS NULL OR owner_start IS NULL OR owner_boot_id IS NULL)
+         THEN 'cutover' ELSE error_code END,
+    CASE WHEN state NOT IN ('queued', 'ready', 'failed', 'cancelled')
+              AND (owner_pid IS NULL OR owner_start IS NULL OR owner_boot_id IS NULL)
+         THEN 'Pre-C7 non-terminal Boom run with null owner failed at prog.boom v3 cutover.' ELSE error_detail END,
+    coverage_status, is_partial, coverage_detail_json, detail_json, NULL,
+    quota_refused, retry_eligible_at, caller_session, caller_runtime,
+    started_at, updated_at,
+    CASE WHEN state NOT IN ('queued', 'ready', 'failed', 'cancelled')
+              AND (owner_pid IS NULL OR owner_start IS NULL OR owner_boot_id IS NULL)
+         THEN COALESCE(finished_at, updated_at) ELSE finished_at END,
+    CASE WHEN state NOT IN ('queued', 'ready', 'failed', 'cancelled')
+              AND (owner_pid IS NULL OR owner_start IS NULL OR owner_boot_id IS NULL)
+         THEN version + 1 ELSE version END
+FROM prog_boom_runs""",
+    "DROP TABLE prog_boom_runs",
+    _BOOM_RUNS_V3_SQL.format(
+        name="prog_boom_runs",
+        program_fk=" REFERENCES prog_boom_programs(program_uuid)",
+    ),
+    f"INSERT INTO prog_boom_runs ({_BOOM_RUNS_V3_COLUMNS}) "
+    f"SELECT {_BOOM_RUNS_V3_COLUMNS} FROM prog_boom_runs_v3_bak",
+    """CREATE INDEX IF NOT EXISTS prog_boom_runs_program_started
+    ON prog_boom_runs(program_uuid, started_at DESC)""",
+    """CREATE INDEX IF NOT EXISTS prog_boom_runs_account_state
+    ON prog_boom_runs(program_uuid, account_key, state)""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS prog_boom_runs_one_active
+    ON prog_boom_runs(program_uuid, account_key, config_model, config_effort, config_policy)
+    WHERE state NOT IN ('ready', 'failed', 'cancelled')""",
+    """CREATE INDEX IF NOT EXISTS prog_boom_runs_account_started
+    ON prog_boom_runs(program_uuid, account_key, started_at DESC, run_id DESC)""",
+    """CREATE INDEX IF NOT EXISTS prog_boom_runs_account_published
+    ON prog_boom_runs(program_uuid, account_key, published_at DESC, run_id DESC)
+    WHERE publication_state = 'published'""",
+    """CREATE INDEX IF NOT EXISTS prog_boom_runs_detail_retention
+    ON prog_boom_runs(finished_at, run_id)
+    WHERE state IN ('ready', 'failed', 'cancelled')
+      AND detail_dropped_at IS NULL
+      AND finished_at IS NOT NULL""",
+    """UPDATE prog_boom_accounts
+    SET published_run_id = (
+            SELECT r.published_run_id FROM prog_boom_accounts_refs_v3_bak r
+            WHERE r.program_uuid = prog_boom_accounts.program_uuid
+              AND r.account_key = prog_boom_accounts.account_key
+        ),
+        last_attempt_run_id = (
+            SELECT r.last_attempt_run_id FROM prog_boom_accounts_refs_v3_bak r
+            WHERE r.program_uuid = prog_boom_accounts.program_uuid
+              AND r.account_key = prog_boom_accounts.account_key
+        )
+    WHERE EXISTS (
+        SELECT 1 FROM prog_boom_accounts_refs_v3_bak r
+        WHERE r.program_uuid = prog_boom_accounts.program_uuid
+          AND r.account_key = prog_boom_accounts.account_key
+    )""",
+    "INSERT INTO prog_boom_operations(operation_id, run_id, program, request_sha256, created_at) "
+    "SELECT operation_id, run_id, program, request_sha256, created_at FROM prog_boom_operations_v3_bak",
+    "INSERT INTO prog_boom_waiters(run_id, pid, start_token, boot_id, registered_at) "
+    "SELECT run_id, pid, start_token, boot_id, registered_at FROM prog_boom_waiters_v3_bak",
+    "DROP TABLE prog_boom_runs_v3_bak",
+    "DROP TABLE prog_boom_accounts_refs_v3_bak",
+    "DROP TABLE prog_boom_waiters_v3_bak",
+    "DROP TABLE prog_boom_operations_v3_bak",
+)
+
+BOOM_SCHEMA: list = [BOOM_DDL, BOOM_INDEX_DDL, BOOM_V3_DDL]
 
 __all__ = [
-    "AliasConflictError", "BOOM_SCHEMA", "Boom", "BoomAnswerError", "BoomConflictError", "BoomError", "BoomNotMigrated",
-    "FAILED_COOLDOWN_SECONDS", "FAILED_STAGES", "IDLE_SWEEP_SECONDS", "MAX_PUBLISH_RETRIES", "MIGRATED_KEY",
-    "OC_SH", "OWNER_START_GRACE_S", "OperationConflictError", "PRUNE_BATCH_LIMIT", "RUN_RETENTION_SECONDS",
-    "SCHEMA_NAME", "STEP_SCAN_LIMIT", "TERMINAL_STATES", "TOUCH_DEBOUNCE_SECONDS", "request_sha256",
-    "read_question_record", "verify_question_record",
+    "AliasConflictError", "BOOM_SCHEMA", "Boom", "BoomAnswerError", "BoomConflictError", "BoomError",
+    "BoomWakeSignalError", "FAILED_COOLDOWN_SECONDS", "FAILED_STAGES", "IDLE_SWEEP_SECONDS",
+    "MAX_PUBLISH_RETRIES", "OC_SH", "OWNER_START_GRACE_S", "OperationConflictError", "PRUNE_BATCH_LIMIT",
+    "RUN_RETENTION_SECONDS", "SCHEMA_NAME", "STEP_SCAN_LIMIT", "TERMINAL_STATES", "TOUCH_DEBOUNCE_SECONDS",
+    "request_sha256", "read_question_record", "verify_question_record",
 ]
 
 
 class BoomError(ProgError):
-    """The base domain error for every ``W4-C`` Boom operation, said plainly."""
+    """The base domain error for every Boom operation, said plainly."""
 
 
-class BoomNotMigrated(ProgNotMigrated, BoomError):
-    """Boom state is not migrated yet (``prog_boom_meta['migrated_v2_at']`` unset): every writer refuses with zero
-    side effects, never an empty answer (CLI exit 75, Manager App HTTP 503)."""
+class BoomWakeSignalError(BoomError, OSError):
+    """Post-COMMIT touch of 0-byte ``boom.wake`` failed with ``OSError``; the SQLite terminal row stands."""
 
-    code = "boom_not_migrated"
+    code = "boom_wake_signal_failed"
 
 
 class BoomAnswerError(BoomError):
@@ -333,25 +538,6 @@ def _dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _store_of(target: Any) -> Any:
-    """The Store behind a ``Boom`` instance, or the store/reader itself (``Boom.is_migrated(store)`` support)."""
-    inner = getattr(target, "store", None)
-    return inner if inner is not None and hasattr(inner, "read") else target
-
-
-def _migrated_stamp(target: Any) -> float | None:
-    store = _store_of(target)
-    if not store.table_exists("prog_boom_meta"):
-        return None
-    rows = store.read("SELECT value FROM prog_boom_meta WHERE key = ?", (MIGRATED_KEY,))
-    if not rows:
-        return None
-    try:
-        return float(rows[0]["value"])
-    except (TypeError, ValueError):
-        return None
-
-
 # @beacon[
 #   id=prog-boom@Boom,
 #   slice_labels=opc-boom,opc-engine,
@@ -375,36 +561,39 @@ class Boom:
         self._boot_id: str | None = None
         self._boot_read = False
 
-    # ------------------------------------------------------------------ contract gate & schema
+    # ------------------------------------------------------------------ schema
+
+    @classmethod
+    def ensure_with_report(cls, store: Store) -> dict[str, int]:
+        """Apply ``prog.boom`` through breaking step 3 (floors 3/3) and report any C7 cutover cohort count."""
+        cutover_failed = 0
+        info = store.read("PRAGMA table_info(prog_boom_runs)")
+        cols = {str(row["name"]) for row in info}
+        if cols and "detail_dropped_at" not in cols:
+            rows = store.read(
+                "SELECT COUNT(*) AS n FROM prog_boom_runs "
+                "WHERE state NOT IN ('queued', 'ready', 'failed', 'cancelled') "
+                "AND (owner_pid IS NULL OR owner_start IS NULL OR owner_boot_id IS NULL)"
+            )
+            cutover_failed = int(rows[0]["n"]) if rows else 0
+        version = store.schema(
+            SCHEMA_NAME,
+            BOOM_SCHEMA,
+            min_writer_version=3,
+            min_reader_version=3,
+        )
+        if cutover_failed > 0:
+            print(
+                f"prog.boom v3 cutover: failed {cutover_failed} pre-C7 non-terminal null-owner run(s) "
+                "(failed_stage='owner', error_code='cutover')",
+                file=sys.stderr,
+            )
+        return {"version": version, "cutover_failed_null_owner_runs": cutover_failed}
 
     @classmethod
     def ensure(cls, store: Store) -> int:
-        """Apply ``prog.boom`` through the additive answer-index step; return version ``2``."""
-        return store.schema(SCHEMA_NAME, BOOM_SCHEMA)
-
-    def is_migrated(store_or_self: Any) -> bool:  # noqa: N805 — dual instance/class call by design
-        """Whether ``prog_boom_meta['migrated_v2_at']`` is present and readable (a missing table answers False)."""
-        return _migrated_stamp(store_or_self) is not None
-
-    def require_migrated(store_or_self: Any) -> float:  # noqa: N805 — dual instance/class call by design
-        """The cutover stamp, or ``BoomNotMigrated`` when the gate is unset (readers and writers alike)."""
-        stamp = _migrated_stamp(store_or_self)
-        if stamp is None:
-            raise BoomNotMigrated("Boom SQLite migration pending (prog_boom_meta['migrated_v2_at'] unset)")
-        return stamp
-
-    def mark_migrated(self, *, at: float | None = None, tx: Tx | None = None) -> float:
-        """Stamp or re-stamp the cutover gate (used by ``boom_migrate.py`` inside its single cutover tx)."""
-        stamp = float(self.clock() if at is None else at)
-        sql = ("INSERT INTO prog_boom_meta(key, value, updated_at) VALUES (?, ?, ?) "
-               "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at")
-        args = (MIGRATED_KEY, str(float(stamp)), stamp)
-        if tx is not None:
-            tx.execute(sql, args)
-        else:
-            with self.store.write("prog") as cur:
-                cur.execute(sql, args)
-        return stamp
+        """Apply ``prog.boom`` through breaking step 3 (floors 3/3); return version ``3``."""
+        return cls.ensure_with_report(store)["version"]
 
     # ------------------------------------------------------------------ answer reads (metadata first, disk afterwards)
 
@@ -455,7 +644,6 @@ class Boom:
     @staticmethod
     def read_account_meta(store: Any, program: str | None, key: str) -> dict:
         """Resolve an answer with three indexed key arms; safe inside a SQLite snapshot or Hub I/O lock."""
-        Boom.require_migrated(store)
         programs = ([Boom._answer_program(store, program)] if program is not None else
                     [row["program_uuid"] for row in store.read("SELECT program_uuid FROM prog_boom_programs")])
         matches: dict[tuple[str, str], dict] = {}
@@ -518,7 +706,6 @@ class Boom:
     def read_account_entry(store: Any, program_uuid: str, account_key: str, *,
                            verify_blobs: bool = True, root: Path | None = None) -> dict | None:
         """Read an account row, release SQLite, then verify its published body/cut; never fabricate ready text."""
-        Boom.require_migrated(store)
         rows = store.read("SELECT * FROM prog_boom_accounts WHERE program_uuid = ? AND account_key = ?",
                           (program_uuid, account_key))
         if not rows:
@@ -537,15 +724,13 @@ class Boom:
 
     @staticmethod
     def read_program_accounts(store: Any, program_uuid: str) -> list[dict]:
-        """SQLite-only account rows for one program, with the same fail-closed migration gate."""
-        Boom.require_migrated(store)
+        """SQLite-only account rows for one program."""
         return [dict(row) for row in store.read("SELECT * FROM prog_boom_accounts WHERE program_uuid = ?",
                                                (program_uuid,))]
 
     @staticmethod
     def read_run(store: Any, run_id: str) -> dict | None:
         """SQLite-only run by primary key, preserving all typed columns and diagnostic detail."""
-        Boom.require_migrated(store)
         rows = store.read("SELECT * FROM prog_boom_runs WHERE run_id = ?", (run_id,))
         return dict(rows[0]) if rows else None
 
@@ -553,7 +738,6 @@ class Boom:
     def list_recent_runs(store: Any, program_uuid: str, account_key: str | None = None, *,
                          limit: int = 20) -> list[dict]:
         """SQLite-only recent runs in total publication order for one program or account."""
-        Boom.require_migrated(store)
         where, args = "program_uuid = ?", [program_uuid]
         if account_key is not None:
             where += " AND account_key = ?"
@@ -565,7 +749,6 @@ class Boom:
     @staticmethod
     def account_published_run(store: Any, program_uuid: str, account_key: str) -> str | None:
         """SQLite-only published run identity for the cached-operation binding path."""
-        Boom.require_migrated(store)
         rows = store.read("SELECT published_run_id FROM prog_boom_accounts WHERE program_uuid = ? AND account_key = ?",
                           (program_uuid, account_key))
         return rows[0]["published_run_id"] if rows else None
@@ -573,16 +756,15 @@ class Boom:
     @staticmethod
     def has_recoverable_publish(store: Any, program_uuid: str, account_key: str, *,
                                 config_model: str, config_effort: str, config_policy: str,
-                                no_chinese: bool = False, refresh: bool = False) -> str | None:
+                                refresh: bool = False) -> str | None:
         """SQLite-only kind of the newest unpublished completed generation compatible with this request."""
-        Boom.require_migrated(store)
         sql = ("SELECT kind FROM prog_boom_runs WHERE program_uuid = ? AND account_key = ? "
                "AND writer_state = 'completed' AND publication_state = 'pending' "
                "AND generation_sha256 IS NOT NULL AND state IN ('failed','generated','publishing') ")
         args: list[Any] = [program_uuid, account_key]
         if not refresh:
-            sql += "AND config_model = ? AND config_effort = ? AND config_policy = ? AND (no_chinese = 1 OR ? = 0) "
-            args.extend([config_model, config_effort, config_policy, int(no_chinese)])
+            sql += "AND config_model = ? AND config_effort = ? AND config_policy = ? "
+            args.extend([config_model, config_effort, config_policy])
         rows = store.read(sql + "ORDER BY started_at DESC, run_id DESC LIMIT 1", tuple(args))
         return rows[0]["kind"] if rows else None
 
@@ -596,11 +778,8 @@ class Boom:
     # ]
     def register_program(self, program_uuid: str, program: str, *, aliases: Sequence[str] = (),
                          gathering_sha256: str | None = None, gathering_at: float | None = None,
-                         now: float | None = None, tx: Tx | None = None,
-                         _allow_unmigrated: bool = False) -> dict:
+                         now: float | None = None, tx: Tx | None = None) -> dict:
         """Upsert one program and all its aliases; a program-string change cascades in the same transaction."""
-        if not _allow_unmigrated:
-            self.require_migrated()
         ts = float(self.clock() if now is None else now)
         puuid = (program_uuid or "").strip().lower()
         prog = (program or "").strip()
@@ -673,7 +852,6 @@ class Boom:
                   detail: Mapping[str, Any] | None = None, run_id: str | None = None,
                   now: float | None = None) -> dict:
         """Claim a new run, join the live one, recover an unpublished generation, or report a cooldown."""
-        self.require_migrated()
         ts = float(self.clock() if now is None else now)
         puuid = (program_uuid or "").strip().lower()
         prog = (program or "").strip()
@@ -849,7 +1027,6 @@ class Boom:
         now: float | None = None,
     ) -> dict:
         """Durably bind an ``operation_id`` to an existing run (e.g. a cached ready answer) in one tx."""
-        self.require_migrated()
         op_id = (operation_id or "").strip()
         rid = (run_id or "").strip()
         puuid = (program_uuid or "").strip().lower()
@@ -892,7 +1069,6 @@ class Boom:
         With ``replace_dead=True``, also allows attaching to any non-terminal, unpublished run whose owner witness
         is NULL, identical, or proven dead via ``proc_witness.witness_matches`` (never clobbering another live owner).
         """
-        self.require_migrated()
         ts = float(self.clock() if now is None else now)
         pid_int = int(pid)
         start_str = str(start_token)
@@ -946,7 +1122,6 @@ class Boom:
         """Mark one run failed; a late older attempt never overwrites a newer published or attempted account."""
         if failed_stage not in FAILED_STAGES:
             raise BoomError(f"unknown failed_stage {failed_stage!r}")
-        self.require_migrated()
         ts = float(self.clock() if now is None else now)
         retry_at = ts + FAILED_COOLDOWN_SECONDS if set_cooldown else None
         with self.store.write("prog") as tx:
@@ -1009,7 +1184,6 @@ class Boom:
                      detail_patch: Mapping[str, Any] | None = None, expect_version: int | None = None,
                      now: float | None = None) -> dict:
         """CAS-update one run's stage columns; terminal runs answer ``already_terminal`` and never move."""
-        self.require_migrated()
         ts = float(self.clock() if now is None else now)
         supplied = {
             "state": state, "route": route, "kind": kind, "gatherer_state": gatherer_state,
@@ -1068,7 +1242,6 @@ class Boom:
                              detail_patch: Mapping[str, Any] | None = None,
                              now: float | None = None) -> dict:
         """Commit a clean no-generation outcome (probe/unchanged delta): ready + not_needed, terminal-monotonically."""
-        self.require_migrated()
         ts = float(self.clock() if now is None else now)
         with self.store.write("prog") as tx:
             run = self._fetch(tx, "SELECT * FROM prog_boom_runs WHERE run_id = ?", (run_id,))
@@ -1140,7 +1313,6 @@ class Boom:
                         account_detail_patch: Mapping[str, Any] | None = None,
                         now: float | None = None) -> dict:
         """Commit publication: a late older run is superseded cleanly; otherwise run + account move together."""
-        self.require_migrated()
         ts = float(self.clock() if now is None else now)
         with self.store.write("prog") as tx:
             run = self._fetch(tx, "SELECT * FROM prog_boom_runs WHERE run_id = ?", (run_id,))
@@ -1225,7 +1397,6 @@ class Boom:
     # ]
     def touch(self, program_uuid: str, account_key: str, *, at: float | None = None) -> bool:
         """Debounced (1 h) ``last_used_at`` bump for a non-standing account; a standing account is never touched."""
-        self.require_migrated()
         ts = float(self.clock() if at is None else at)
         puuid = (program_uuid or "").strip().lower()
         rows = self.store.read(
@@ -1254,7 +1425,6 @@ class Boom:
     def register_waiter(self, run_id: str, pid: int, start_token: str, boot_id: str, *,
                         now: float | None = None) -> bool:
         """Record (idempotently) one live waiter witness for a run."""
-        self.require_migrated()
         ts = float(self.clock() if now is None else now)
         with self.store.write("prog") as tx:
             tx.execute(
@@ -1264,7 +1434,6 @@ class Boom:
 
     def unregister_waiter(self, run_id: str, pid: int, start_token: str, boot_id: str) -> bool:
         """Remove one waiter witness; → whether a row was removed."""
-        self.require_migrated()
         with self.store.write("prog") as tx:
             cursor = tx.execute(
                 "DELETE FROM prog_boom_waiters WHERE run_id=? AND pid=? AND start_token=? AND boot_id=?",
@@ -1279,8 +1448,6 @@ class Boom:
     # ]
     def step(self, now: float | None = None) -> dict:
         """One bounded owner/publication recovery pass (SQLite + proc_witness only)."""
-        if not self.is_migrated():
-            return {"did": [], "errors": []}
         ts = float(self.clock() if now is None else now)
         current_boot = self._current_boot_id()
         did: list[str] = []
@@ -1385,8 +1552,6 @@ class Boom:
     # ]
     def prune_runs_step(self, now: float, after: tuple[float, str] | None = None) -> RetentionStep:
         """Delete one batch of old terminal runs (FK- and waiter-safe), enqueueing their scratch directories."""
-        if not self.is_migrated():
-            return RetentionStep(examined=0, deleted=0, cursor=None, exhausted=True)
         cutoff = float(now) - RUN_RETENTION_SECONDS
         current_boot = self._current_boot_id()
         sql = ("SELECT * FROM prog_boom_runs r WHERE r.state IN ('ready','failed','cancelled') "
@@ -1446,8 +1611,6 @@ class Boom:
     # ]
     def sweep_idle_blobs(self, now: float | None = None) -> dict:
         """Enqueue idle, non-standing account bodies and idle program gathering blobs for off-keeper reclaim."""
-        if not self.is_migrated():
-            return {"done": True, "did": [], "errors": []}
         ts = float(self.clock() if now is None else now)
         cutoff = ts - IDLE_SWEEP_SECONDS
         root = self._resolved_root()
@@ -1516,7 +1679,6 @@ class Boom:
     def reclaim_step(self, *, limit: int = 32, budget_s: float = 10.0, root: Path | None = None,
                      scratch: Path | None = None, now: float | None = None) -> dict:
         """Off-keeper disk reclamation, question durability first, strictly confined to the two content roots."""
-        self.require_migrated()
         ts = float(self.clock() if now is None else now)
         current_boot = self._current_boot_id()
         conf_root = Path(root or self._resolved_root()).resolve()
