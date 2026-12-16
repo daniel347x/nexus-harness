@@ -35,7 +35,9 @@ memory doctrine installed through the public instruction-entry API before its
 first input. Native session and input ids, run metadata and the existing
 first-input recovery record stay together. Proxy follow-ups use the existing
 steer and cross-backend seat wait owners; caller authorization reads native
-metadata and still limits a Desk to its own run. CLI starts pick up pushed
+metadata and still limits a Desk to its own run. Previous claim runs and daily
+passes use the shared `seat_turn` reader rather than a Claude-only status call.
+CLI starts pick up pushed
 code immediately. The resident engine needs `oc.sh engine restart` to load
 OpenCode receipt reconciliation for an interrupted Desk offer.
 For an isolated run, `OC_MEMORY_CONFIG=/absolute/overlay.json` selects another

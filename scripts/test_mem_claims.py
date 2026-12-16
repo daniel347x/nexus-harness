@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 
 import pytest
+import seat_turn
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -578,7 +579,7 @@ def test_refused_run_never_writes_prelaunch_session_and_next_run_recovers(env, m
     assert failed["state"] == "failed" and failed["session"] is None
 
     monkeypatch.setattr(claims, "_now", lambda: NOW + timedelta(days=1))
-    monkeypatch.setattr(oc_claude, "status", lambda eid: pytest.fail(f"must not query status for {eid}"))
+    monkeypatch.setattr(seat_turn, "turn_end", lambda eid: pytest.fail(f"must not query status for {eid}"))
     monkeypatch.setattr(seats, "start_seat", real_start_seat)
     calls = []
     fake_launcher(monkeypatch, calls)
@@ -615,7 +616,7 @@ def test_non_running_previous_run_skips_status_even_with_legacy_session(env, mon
                 "CW-20261202-110000",
                 finished_at_ms=int((NOW - timedelta(days=1)).timestamp() * 1000) + 2000,
             )
-    monkeypatch.setattr(oc_claude, "status", lambda eid: pytest.fail(f"must not query status for {prior_state} {eid}"))
+    monkeypatch.setattr(seat_turn, "turn_end", lambda eid: pytest.fail(f"must not query status for {prior_state} {eid}"))
     calls = []
     fake_launcher(monkeypatch, calls)
     assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=True), env.cfg) == 0
@@ -637,7 +638,7 @@ def test_finished_today_exits_at_once_without_status_or_ingest(env, monkeypatch,
                                 summary={"until": int((NOW - timedelta(hours=23, minutes=30)).timestamp() * 1000)})
         claims_store.update_run("CW-20261201-123000", finished_at_ms=int(
             (NOW - timedelta(hours=23, minutes=15)).timestamp() * 1000))
-    monkeypatch.setattr(oc_claude, "status", lambda eid: pytest.fail("a finished day asks the host nothing"))
+    monkeypatch.setattr(seat_turn, "turn_end", lambda eid: pytest.fail("a finished day asks the shared reader nothing"))
     monkeypatch.setattr(claims, "_ingest", lambda *_: pytest.fail("a finished day must skip ingest"))
     assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=False), env.cfg) == 0
     assert "already finished today" in capsys.readouterr().out
@@ -662,20 +663,26 @@ def test_finished_today_exits_at_once_without_status_or_ingest(env, monkeypatch,
     assert len(calls) == 2
 
 
-def test_running_under_an_hour_exits_zero_without_ingest_or_new_run(env, monkeypatch, capsys):
-    import oc_claude
+@pytest.mark.parametrize(("session", "turn"), [
+    ("cc-busy", seat_turn.TurnEnd("done", owner="host")),
+    ("ses_busy", seat_turn.TurnEnd("running")),
+    ("ses_waiting", seat_turn.TurnEnd("waiting")),
+])
+def test_running_under_an_hour_exits_zero_without_ingest_or_new_run(env, monkeypatch, capsys, session, turn):
 
     run_config(env)
-    running_run(env, started=NOW - timedelta(minutes=59), session="cc-busy")
-    monkeypatch.setattr(oc_claude, "status", lambda eid: {"owner": "host", "busy": False})
+    running_run(env, started=NOW - timedelta(minutes=59), session=session)
+    seen = []
+    monkeypatch.setattr(seat_turn, "turn_end", lambda eid: seen.append(eid) or turn)
     monkeypatch.setattr(claims, "_ingest", lambda *_: pytest.fail("a working run must skip ingest"))
     closes, notices = fake_close_and_notice(monkeypatch)
     assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=False), env.cfg) == 0
     assert "still working, 59 minutes in" in capsys.readouterr().out
     assert len(claims._previous_runs(env.cfg)) == 1 and not closes and not notices
+    assert seen == [session]
 
 
-@pytest.mark.parametrize("gone", ["owner", "not_found"])
+@pytest.mark.parametrize("gone", ["owner", "not_found", "opencode"])
 def test_running_status_error_holds_and_gone_session_is_failed_noticed_and_redone(env, monkeypatch, capsys, gone):
     import oc_claude
     from claude_headless.errors import EXECUTION_NOT_FOUND
@@ -689,9 +696,9 @@ def test_running_status_error_holds_and_gone_session_is_failed_noticed_and_redon
 
     def broken_status(eid):
         seen.append(eid)
-        raise SeatError("the Claude host did not answer")
+        return seat_turn.TurnEnd("unknown", reasons=("the shared reader did not answer",))
 
-    monkeypatch.setattr(oc_claude, "status", broken_status)
+    monkeypatch.setattr(seat_turn, "turn_end", broken_status)
     closes, notices = fake_close_and_notice(monkeypatch)
     assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=False), env.cfg) == 3
     assert seen == ["cc-live-run"]
@@ -701,10 +708,12 @@ def test_running_status_error_holds_and_gone_session_is_failed_noticed_and_redon
     # The host's own answer that the session is gone: failed, one notice, a new run over the same days.
     def gone_status(eid):
         if gone == "owner":
-            return {"owner": "gone", "busy": False}
+            return seat_turn.TurnEnd("done", owner="gone")
+        if gone == "opencode":
+            return seat_turn.TurnEnd("gone")
         raise SeatError(f"no Claude session {eid} on the host", code=EXECUTION_NOT_FOUND)
 
-    monkeypatch.setattr(oc_claude, "status", gone_status)
+    monkeypatch.setattr(seat_turn, "turn_end", gone_status)
     calls = []
     fake_launcher(monkeypatch, calls)
     assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=True), env.cfg) == 0
@@ -725,7 +734,7 @@ def test_running_past_the_hour_is_closed_failed_noticed_and_its_days_redone(env,
         claims_store.create_run("CW-20261129-123000", state="finished", started_at_ms=t_3d, summary={"until": t_3d})
         claims_store.update_run("CW-20261129-123000", finished_at_ms=t_3d + 1000)
     running_run(env, started=NOW - timedelta(minutes=61))
-    monkeypatch.setattr(oc_claude, "status", lambda eid: {"owner": "host", "busy": True})
+    monkeypatch.setattr(seat_turn, "turn_end", lambda eid: seat_turn.TurnEnd("running", owner="host"))
     closes, notices = fake_close_and_notice(monkeypatch)
     calls = []
     fake_launcher(monkeypatch, calls)
@@ -746,7 +755,7 @@ def test_refused_close_starts_nothing_and_marks_nothing(env, monkeypatch, capsys
 
     run_config(env)
     running_run(env, started=NOW - timedelta(hours=2))
-    monkeypatch.setattr(oc_claude, "status", lambda eid: {"owner": "host", "busy": True})
+    monkeypatch.setattr(seat_turn, "turn_end", lambda eid: seat_turn.TurnEnd("running", owner="host"))
     closes, notices = fake_close_and_notice(monkeypatch, refused=True)
     monkeypatch.setattr(claims, "_ingest", lambda *_: pytest.fail("a refused close must start nothing"))
     assert claims.cmd_claims_run(Namespace(store=env.db, since=None, no_wait=True, json=False), env.cfg) == 3

@@ -2534,8 +2534,8 @@ def daily_brief(run: str, folder: Path, now: float, memory: dict, previous: dict
 
 
 def _seat_busy(session: str) -> bool:
-    import oc_claude
-    return bool(oc_claude.status(session)["busy"])
+    import seat_turn
+    return bool(seat_turn.turn_end(session).live)
 
 
 # @beacon[
@@ -2547,7 +2547,7 @@ def _seat_busy(session: str) -> bool:
 def daily(now: float | None = None, *, dry_run: bool = False, start_seat=None, busy=None) -> dict:
     """One daily pass → {state (started · dry run · skipped · halted · busy · failed), code, reason, run, folder,
     session, brief (a dry run's)}. ``start_seat`` and ``busy`` (tests) stand in for memory.seats.start_seat and the
-    previous seat's busy reading (oc_claude.status)."""
+    previous seat's busy reading (seat_turn.turn_end)."""
     now = time.time() if now is None else now
     root, previous = daily_dir(), last_daily()
     if dry_run:

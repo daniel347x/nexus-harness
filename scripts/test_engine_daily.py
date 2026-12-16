@@ -16,6 +16,7 @@ import shutil
 import subprocess
 
 import pytest
+import seat_turn
 
 import oc_engine
 from memory.seats import start_seat as DESK_LAUNCHER   # the real one, before the fixture fences it off
@@ -40,7 +41,7 @@ def no_model(monkeypatch, tmp_path):
 
     def refuse(*a, **k):
         pytest.fail("the daily pass reached a model or sent a message")
-    for module, name in ((oc_claude, "start"), (oc_claude, "status"), (oc_seat, "start_quick"), (seats, "start_seat"),
+    for module, name in ((oc_claude, "start"), (seat_turn, "turn_end"), (oc_seat, "start_quick"), (seats, "start_seat"),
                          (oc_steer, "run_manager"), (oc_engine, "send")):
         monkeypatch.setattr(module, name, refuse)
     monkeypatch.setenv("OC_TRIPWIRE_STATE", str(tmp_path / "tripwire-state.json"))
@@ -165,6 +166,16 @@ def test_the_pass_may_fix_documentation_but_never_a_script(no_model):
 
 
 # ---------------------------------------------------------------------------------------------- a run, on record
+
+@pytest.mark.parametrize(("phase", "busy"), [
+    ("starting", True), ("running", True), ("waiting", True), ("recovering", True),
+    ("done", False), ("attention", False), ("gone", False), ("unknown", False),
+])
+def test_previous_daily_seat_uses_the_shared_reader(monkeypatch, phase, busy):
+    seen = []
+    monkeypatch.setattr(seat_turn, "turn_end", lambda sid: seen.append(sid) or seat_turn.TurnEnd(phase))
+    assert oc_engine._seat_busy("ses_previous_daily") is busy
+    assert seen == ["ses_previous_daily"]
 
 def test_a_run_starts_one_seat_records_it_and_a_previous_pass_still_working_starts_nothing(no_model, capsys):
     seat = Launcher()

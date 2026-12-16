@@ -698,7 +698,7 @@ def _summary(data) -> str:
 
 
 def _start_run(args, cfg):
-    import oc_claude
+    import seat_turn
     from claude_headless.errors import EXECUTION_NOT_FOUND
     from oc_backend import SeatError
 
@@ -717,8 +717,11 @@ def _start_run(args, cfg):
         return 0, None
     if previous and previous[0].get("state") == "running" and previous[0].get("session"):
         run, session = previous[0]["run"], previous[0]["session"]
-        try:   # the Claude host's own record: its owner is gone, or it has no such session at all
-            alive = oc_claude.status(session)["owner"] != "gone"
+        try:   # The shared reader retains native ownership where available and covers OpenCode too.
+            turn = seat_turn.turn_end(session)
+            if turn.live is None:
+                raise SeatError("; ".join(turn.reasons) or "claim-writer session state is unknown")
+            alive = turn.owner != "gone" if turn.owner is not None else turn.live
         except SeatError as error:
             if error.code != EXECUTION_NOT_FOUND:
                 _emit(args, {"error": str(error)}, f"Claim-writer status failed: {error}")
@@ -731,7 +734,6 @@ def _start_run(args, cfg):
                   f"Claim writer {session} ({run}) is still working, {minutes} minutes in; no new run started.")
             return 0, None
         if alive:
-            import seat_turn
             from engine.meta.holds import decider
             closed = seat_turn.close(session, decider("dan", "M-6903 claims one-hour cutoff"), force=True)
             if not closed["ok"]:
@@ -830,7 +832,7 @@ def _start_run(args, cfg):
 #   id=memory-claims@cmd_claims_run,
 #   slice_labels=opc-memory,opc-addressing,
 #   kind=ast,
-#   comment=The hourly oc-mem-claims timer's entry (any caller may run it): under claims/run.lock it exits 0 at once when a run already finished this claims day (from 12:30 UTC; an explicit --since always runs); when the newest run is running it asks the Claude host whether that session is alive, waits while under an hour, closes it through seat_turn.close past the one-hour cutoff, marks a closed or gone run failed with one role:primary notice through oc_engine.send, then starts. The default window anchors on the newest finished run only, so a cut-off run's days are redone. Ingests levels one and two, creates the run row before launching the configured frontier seat, records session_id only after seats.start_seat returns, and reports a refused start (SeatError) as exit three, which the engine check tells the Manager.,
+#   comment=The hourly oc-mem-claims timer's entry (any caller may run it): under claims/run.lock it exits 0 at once when a run already finished this claims day (from 12:30 UTC; an explicit --since always runs); when the newest run is running it reads the existing cross-backend seat_turn verdict, retaining native ownership when present and holding an unknown reading, waits while under an hour, closes it through seat_turn.close past the one-hour cutoff, marks a closed or gone run failed with one role:primary notice through oc_engine.send, then starts. The default window anchors on the newest finished run only, so a cut-off run's days are redone. Ingests levels one and two, creates the run row before launching the configured frontier seat, records session_id only after seats.start_seat returns, and reports a refused start (SeatError) as exit three, which the engine check tells the Manager.,
 # ]
 def cmd_claims_run(args, cfg) -> int:
     """One run at a time, and one finished run a claims day; no caller restriction and no vector prerequisite."""
