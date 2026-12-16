@@ -1149,7 +1149,7 @@ class ModelSelection(unittest.TestCase):
         self.assertEqual(oc_quick.SOL_MODELS,
                          {"standard": "openai/gpt-6.1-sol", "fast": "openai/gpt-6.1-sol-fast"})
         self.assertEqual(oc_quick.select_models(),
-                         ("quick-sol61-fast-xhigh", "anthropic/claude-opus-5-5", "xhigh"))
+                          ("quick-sol61-fast-xhigh", "openai/gpt-6.1-sol", "xhigh"))
         self.assertEqual(oc_quick.select_models(conductor_speed="fast"),
                          ("quick-sol61-fast-xhigh", "openai/gpt-6.1-sol-fast", "xhigh"))
         self.assertEqual(oc_quick.select_models(model="openai/gpt-6.1-sol")[1:], ("openai/gpt-6.1-sol", "xhigh"))
@@ -1200,7 +1200,7 @@ class ModelSelection(unittest.TestCase):
         for model in ("gpt-6.1-sol-fast", "gpt-6.2-sol-fast"):      # the restored default and the retained replay alias
             self.assertEqual(cfg["providers"]["openai"]["models"][model]["limit"],
                              {"context": 872000, "input": 872000, "output": 128000})
-        self.assertEqual(cfg["model"], "anthropic/claude-haiku-5-5#high")
+        self.assertEqual(cfg["model"], "openai/gpt-6.1-sol#high")
         self.assertEqual(oc_common.context_profile("gpt-6.1-sol-fast"), oc_common.context_profile("gpt-6.1-sol"))
         self.assertEqual(oc_common.context_profile("gpt-6.2-sol-fast"), oc_common.context_profile("gpt-6.2-sol"))
         self.assertEqual(oc_common.context_profile("gpt-6.2-sol-fast")["window"], 872000)  # retained harness cap

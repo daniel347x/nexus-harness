@@ -237,12 +237,12 @@ description = "The CONDUCTOR: the agent every conductor session runs as (oc_laun
 mode = "subagent"
 backend = "opencode"
 install_in_opencode = true
-model = "openrouter/deepseek/deepseek-v4.1-flash-1017"
+model = "openrouter/deepseek/deepseek-v4.1-flash-1214"
 effort = "max"
 permission_profile = "worker"
 body_template = "cast_worker"
 status = "active"
-description = "DeepSeek V4.1 Flash (the 1017 build, DeepSeek-V4.1-Flash-1017) via OpenRouter — 1,048,576-token window, reasoning effort max (catalog variants low|high|max; the provider default is high; max by Dan's ruling, Manager-Session-104 — cheap and fast enough that max is the default). Fast, cheap reconnaissance/implementation worker added Session-020 as a speed alternative to qwen3-max / kimi-k3. Upstream routing pinned in opencode.json (providers.openrouter.models[\"deepseek/deepseek-v4.1-flash-1017\"].body.provider — order together, modal, novita, deepseek; fallbacks allowed; Fireworks ignored)."
+description = "DeepSeek V4.1 Flash 1214, released December 14, 2026, via OpenRouter — 1,048,576-token window, reasoning effort max. An outage and refusal fallback after the four subscription pools; never in company-facing programs. Upstream routing in opencode.json prefers Together and Modal, allows fallbacks and ignores Fireworks. The dated id pins the December build rather than the older rolling alias."
 
 [agents.ds41cmdcode-flash]
 mode = "subagent"
@@ -270,23 +270,23 @@ description = "DeepSeek V4.1 Flash on Dan's OpenCode Go plan (provider opencode-
 mode = "subagent"
 backend = "opencode"
 install_in_opencode = true
-model = "ollama-cloud/deepseek-v4.1-flash"
+model = "ollama-cloud/deepseek-v4.1-flash:1214"
 effort = "max"
 permission_profile = "worker"
 body_template = "cast_worker"
 status = "active"
-description = "DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash on Dan's Ollama Cloud Max (provider ollama-cloud, proxy route ollama) — 1,048,576-token window, reasoning effort max. $100 a month buys $300 of usage, one monthly window, 10 concurrent requests. List price $0.15 input / $0.003 cache read / $0.60 output per M off-peak, double weekdays 12:00-18:00 UTC. Ollama's own balance meter feeds oc.sh usage. Capacity retries for up to 150 seconds; account limits pass at once. Live helper pool, chosen with Go, Command Code and Open Design by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool."
+description = "DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash 1214 on Dan's Ollama Cloud Max, pinned to the December 14 tag (provider ollama-cloud, proxy route ollama) — 1,048,576-token window, reasoning effort max. $100 a month buys $300 of usage, one monthly window, 10 concurrent requests. List price $0.15 input / $0.003 cache read / $0.60 output per M off-peak, double weekdays 12:00-18:00 UTC. Ollama's own balance meter feeds oc.sh usage. Capacity retries for up to 150 seconds; account limits pass at once. Live helper pool, chosen with Go, Command Code and Open Design by room left at start (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool."
 
 [agents.ds41opendesign-flash]
 mode = "subagent"
 backend = "opencode"
 install_in_opencode = true
-model = "opendesign/deepseek-v4.1-flash"
+model = "opendesign/deepseek-v4.1-flash-1214"
 effort = "max"
 permission_profile = "worker"
 body_template = "cast_worker"
 status = "active"
-description = "DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash on Dan's Open Design Go Max (provider opendesign, Chat Completions through proxy route opendesign) — 1,048,000-token context, 65,536-token output limit, reasoning effort max. $200 monthly list; the live funding meter reads a 750,000-credit weekly Coding Plan and separate subscription wallet. Published $0.30 input / $0.006 cache read / $1.20 output per M drains Coding Plan credits at 0.5 times those rates. oc.sh usage reads funding windows; the monthly $600 ledger allowance remains an estimate. Capacity retries for up to 150 seconds; account limits pass at once. Live tool-using helper pool, chosen with Go, Ollama and Command Code by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool."
+description = "DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash 1214 on Dan's Open Design Go Max (provider opendesign, Chat Completions through proxy route opendesign) — 1,048,000-token context, the provider's 32,000-token output limit, reasoning effort max. $200 monthly list; the live funding meter reads a 750,000-credit weekly Coding Plan and separate subscription wallet. Published $0.30 input / $0.006 cache read / $1.20 output per M drains Coding Plan credits at 0.5 times those rates. oc.sh usage reads funding windows; the monthly $600 ledger allowance remains an estimate. Capacity retries for up to 150 seconds; account limits pass at once. Live tool-using helper pool, chosen with Go, Ollama and Command Code by room left at start (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool."
 
 [agents.fable51]
 mode = "subagent"
@@ -829,12 +829,12 @@ description = "[NOT FOR USE: Dan, Manager-Session-330: \"We're not going to be u
 mode = "subagent"
 backend = "opencode"
 install_in_opencode = true
-model = "openrouter/deepseek/deepseek-v4.1-flash-1017"
+model = "openrouter/deepseek/deepseek-v4.1-flash-1214"
 effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek V4.1 Flash (1017 build) via OpenRouter, metered: an outage and refusal fallback after the four subscription pools quick-ds41go-flash (Go), quick-ds41ollama-flash (Ollama), quick-ds41cmdcode-flash (Command Code) and quick-ds41opendesign-flash (Open Design), which helpers choose by room left at start. Fixed subscription pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin one. CAST [ap:DDXU5A] owns the full order. Claude Haiku (quick-haiku55-high) is the exception for company-facing programs (rule:no_chinese), where no Chinese model may run. Dan may name another helper for a program. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek V4.1 Flash 1214, released December 14, 2026, via OpenRouter, metered: an outage and refusal fallback after the four subscription pools quick-ds41go-flash (Go), quick-ds41ollama-flash (Ollama), quick-ds41cmdcode-flash (Command Code) and quick-ds41opendesign-flash (Open Design), which helpers choose by room left at start. Upstream routing prefers Together and Modal, allows fallbacks and ignores Fireworks. Fixed subscription pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin one. Never in company-facing programs (no Chinese model). CAST [ap:DDXU5A] owns the full helper order. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
 
 [agents.quick-ds41cmdcode-flash]
 mode = "subagent"
@@ -862,23 +862,23 @@ description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek V4.1 Flash on Dan's
 mode = "subagent"
 backend = "opencode"
 install_in_opencode = true
-model = "ollama-cloud/deepseek-v4.1-flash"
+model = "ollama-cloud/deepseek-v4.1-flash:1214"
 effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash on Dan's Ollama Cloud Max (provider ollama-cloud, proxy route ollama) — 1,048,576-token window, reasoning effort max. $100 a month buys $300 of usage, one monthly window, 10 concurrent requests. List price $0.15 input / $0.003 cache read / $0.60 output per M off-peak, double weekdays 12:00-18:00 UTC. Ollama's own balance meter feeds oc.sh usage. Capacity retries for up to 150 seconds; account limits pass at once. Live helper pool, chosen with Go, Command Code and Open Design by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash 1214 on Dan's Ollama Cloud Max, pinned to the December 14 tag (provider ollama-cloud, proxy route ollama) — 1,048,576-token window, reasoning effort max. $100 a month buys $300 of usage, one monthly window, 10 concurrent requests. List price $0.15 input / $0.003 cache read / $0.60 output per M off-peak, double weekdays 12:00-18:00 UTC. Ollama's own balance meter feeds oc.sh usage. Capacity retries for up to 150 seconds; account limits pass at once. Live helper pool, chosen with Go, Command Code and Open Design by room left at start (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
 
 [agents.quick-ds41opendesign-flash]
 mode = "subagent"
 backend = "opencode"
 install_in_opencode = true
-model = "opendesign/deepseek-v4.1-flash"
+model = "opendesign/deepseek-v4.1-flash-1214"
 effort = "max"
 permission_profile = "worker"
 body_template = "quick_worker"
 status = "active"
-description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash on Dan's Open Design Go Max (provider opendesign, Chat Completions through proxy route opendesign) — 1,048,000-token context, 65,536-token output limit, reasoning effort max. $200 monthly list; the live funding meter reads a 750,000-credit weekly Coding Plan and separate subscription wallet. Published $0.30 input / $0.006 cache read / $1.20 output per M drains Coding Plan credits at 0.5 times those rates. oc.sh usage reads funding windows; the monthly $600 ledger allowance remains an estimate. Capacity retries for up to 150 seconds; account limits pass at once. Live tool-using helper pool, chosen with Go, Ollama and Command Code by room left at start, not only on outages (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
+description = "[QUICK HELPER · THINKING LEVEL MAX] DeepSeek (Chinese model): never in restricted/company-facing programs (rule:no_chinese). DeepSeek V4.1 Flash 1214 on Dan's Open Design Go Max (provider opendesign, Chat Completions through proxy route opendesign) — 1,048,000-token context, the provider's 32,000-token output limit, reasoning effort max. $200 monthly list; the live funding meter reads a 750,000-credit weekly Coding Plan and separate subscription wallet. Published $0.30 input / $0.006 cache read / $1.20 output per M drains Coding Plan credits at 0.5 times those rates. oc.sh usage reads funding windows; the monthly $600 ledger allowance remains an estimate. Capacity retries for up to 150 seconds; account limits pass at once. Live tool-using helper pool, chosen with Go, Ollama and Command Code by room left at start (CAST [ap:DDXU5A]). Fixed-pool starts, including live proofs and tests, pass --model, or the program closes the other DeepSeek families; an agent name alone does not pin a pool. Started only by oc_seat quick in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md)."
 
 [agents.quick-fable51-high]
 mode = "subagent"

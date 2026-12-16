@@ -92,8 +92,8 @@ from oc_common import (QUICK_PAGE, Workflowy, ap_core, normalize_session_id, oc_
 ROOT_TAGS = ["prog-root", "sift-programs--expand", "sift-sessions--suppress", "curated--suppress", "meta-meta--suppress"]
 ROUTES = ("fork", "fresh", "scouted")
 SOL_MODELS = {"standard": "openai/gpt-6.1-sol", "fast": "openai/gpt-6.1-sol-fast"}
-# The Conductor defaults to Claude (it reliably stays awake in a background wait); a Sol Conductor is opt-in.
-DEFAULT_MODEL, DEFAULT_VARIANT, DEFAULT_WORKER = "anthropic/claude-opus-5-5", "xhigh", "quick-sol61-fast-xhigh"
+# Reserve Claude for Managers and their own forks during the December 16 freeze.
+DEFAULT_MODEL, DEFAULT_VARIANT, DEFAULT_WORKER = "openai/gpt-6.1-sol", "xhigh", "quick-sol61-fast-xhigh"
 SOL_CONDUCTOR_VARIANT = "xhigh"
 RULE = "=" * 96
 
@@ -105,13 +105,14 @@ RULE = "=" * 96
 #   id=oc-quick@select_models,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve independent quick-program speed and thinking flags to persisted worker agents and a Conductor model; omitted selectors use Claude Opus 5.5 xhigh and GPT-6.1 Sol Fast xhigh while explicit agents and fork inheritance stay unchanged.,
+#   comment=Resolve independent quick-program speed and thinking flags to persisted worker agents and a Conductor model; omitted selectors use ordinary GPT-6.1 Sol xhigh for the Conductor during the Claude freeze and GPT-6.1 Sol Fast xhigh for the worker while explicit agents and fork inheritance stay unchanged.,
 # ]
 def select_models(*, worker=None, worker_speed=None, worker_thinking=None, model=None,
                   conductor_speed=None, variant=None) -> tuple[str, str, str]:
     """Resolve before I/O, retaining launcher fallbacks for omitted selectors, not choosing a speed policy.
 
     Named agents persist both worker dimensions for scouted starts and continuations.
+    The omitted Conductor model is ordinary Sol during the Claude freeze.
     """
     if worker and (worker_speed or worker_thinking):
         raise ValueError("--worker cannot be combined with --worker-speed / --worker-thinking; choose one form")

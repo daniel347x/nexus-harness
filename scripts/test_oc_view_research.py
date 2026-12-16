@@ -907,7 +907,7 @@ def test_the_company_facing_ladder_orders_grok_then_haiku_and_falls_back_to_it(t
     assert not any(not research.non_chinese_model(launch["model"]) for launch in seats.launches)
     assert result["investigator"]["fallback"] is True and result["investigator"]["noChinese"] is True
     assert "no Chinese model" in research.investigator_line(result["investigator"])
-    assert "Start a helper only as quick-haiku55-high" in wf.prompt
+    assert "Start a helper only as quick-sol61-medium" in wf.prompt
     assert "may follow the harness's current CAST rules" not in wf.prompt
 
 

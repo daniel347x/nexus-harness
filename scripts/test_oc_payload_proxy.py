@@ -737,6 +737,11 @@ def test_new_plan_config_limits_and_zdr_are_model_scoped():
     assert model["limit"] == {"context": 1048000, "output": 65536}
     assert model["cost"] == {"input": 0.30, "output": 1.20, "cache": {"read": 0.006}}
     assert model["capabilities"]["tools"] is True  # OpenCode 2.3 takes a Boolean, not {"supported": true}
+    december = providers["opendesign"]["models"]["deepseek-v4.1-flash-1214"]
+    assert december["limit"] == {"context": 1048000, "output": 32000}
+    assert december["cost"] == model["cost"] and december["capabilities"] == model["capabilities"]
+    routing = providers["openrouter"]["models"]["deepseek/deepseek-v4.1-flash-1214"]["body"]["provider"]
+    assert routing == {"order": ["together", "modal"], "allow_fallbacks": True, "ignore": ["fireworks"]}
 
 
 def test_backoff_schedule_and_retry_after():

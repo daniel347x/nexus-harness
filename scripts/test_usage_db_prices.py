@@ -87,6 +87,9 @@ def test_peak_multipliers_are_data_for_actual_calls(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("provider,model,expected", [
     ("openrouter", "deepseek/deepseek-v4.1-flash-1017", 0.036 + 0.010 + 0.036 + 0.50),
+    ("openrouter", "deepseek/deepseek-v4.1-flash-1214", 0.036 + 0.010 + 0.036 + 0.50),
+    ("ollama-cloud", "deepseek-v4.1-flash:1214", 0.30 + 0.006 + 0.30 + 1.20),
+    ("opendesign", "deepseek-v4.1-flash-1214", 0.15 + 0.003 + 0.15 + 0.60),
     ("anthropic", "claude-haiku-5-5", 0.10 + 0.01 + 0.125 + 0.50),
     ("anthropic", "claude-sonnet-5-5", 2 + 0.10 + 2.5 + 10),
 ])

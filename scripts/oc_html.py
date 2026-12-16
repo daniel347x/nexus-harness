@@ -63,7 +63,7 @@ NAME_CHARS = 60
 TRIGGERS = ('stop', 'wave', 'discretion', 'request', 'desk')
 TAG = 'prog-html'
 TITLE = '🖼️ HTML report · '
-WRITER_AGENT = 'quick-opus55-xhigh'   # CAST default; seat quick resolves RESEARCH.explain through the program overlay
+WRITER_AGENT = 'quick-sol61-xhigh'   # Claude freeze; seat quick still resolves the allocator's prose writer policy
 FIRST = '**HTML report** · '
 AP = re.compile(r'\[ap:([A-Za-z0-9]{6})\]')
 # The door's report read pages through Room.reports: a full page means more exist, so it grows until a short page —

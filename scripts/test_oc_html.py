@@ -248,7 +248,7 @@ def test_open_on_a_live_home_makes_the_page_its_folder_and_the_card_line(world):
     quick = 'programs/2026/11/quick/28--PROGAA--a-scratch-program/artifacts/RPT001'
     assert lines == ['🖼️ report [ap:RPT001] · The design · being written',
                      f"folder   {world['repo'].path / quick}", f"address  {ADDRESS.format('RPT001')}",
-                     f'start    bash {H.stable_entry("scripts/oc_seat.sh", origin=H.__file__)} quick --agent quick-opus55-xhigh --socket "[ap:RPT001]" '
+                      f'start    bash {H.stable_entry("scripts/oc_seat.sh", origin=H.__file__)} quick --agent quick-sol61-xhigh --socket "[ap:RPT001]" '
                      '--kind seat --program "[ap:PROGAA]" --no-map --row RESEARCH.explain --no-wait',
                      f'land     bash {H.stable_entry("scripts/oc.sh", origin=H.__file__)} html land "[ap:RPT001]"']
     tree = world['tree']

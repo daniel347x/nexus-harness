@@ -71,8 +71,14 @@ catalog's window is wrong for the plan (as for the ChatGPT plan's 872K), and per
 needs them (OpenRouter's upstream order, GLM's pinned effort).
 
 Command Code's `x-cmd-zdr: 1` is a model header on `deepseek/deepseek-v4.1-flash` only, never `-fast`.
-Open Design uses `@ai-sdk/openai-compatible` on `/opendesign/v1`, not CC Switch, with context 1,048,000 and
-output 65,536. That config output limit is the guard; the proxy adds no output clamp.
+Open Design uses `@ai-sdk/openai-compatible` on `/opendesign/v1`, not CC Switch, with context 1,048,000.
+The selected December 14 build, `deepseek-v4.1-flash-1214`, has the provider's 32,000-token output limit;
+the retained older model entry has output 65,536. The proxy adds no output clamp.
+
+The DeepSeek cast and quick agents pin Ollama's `deepseek-v4.1-flash:1214` and OpenRouter's
+`deepseek/deepseek-v4.1-flash-1214`. Go and Command Code retain their existing rolling ids, which their
+provider catalogs identify as the December 14 build. OpenRouter prefers Together and Modal, keeps
+fallbacks enabled and still ignores Fireworks.
 
 Then:
 
