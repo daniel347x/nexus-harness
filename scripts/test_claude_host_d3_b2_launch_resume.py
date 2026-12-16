@@ -60,6 +60,8 @@ def _bind_fillers(
     parts = [
         "message_key_families = []\n",
         f'[[extension_fillers]]\npiece = "F1"\nfactory = "{name}:make_f1"\ninterfaces = {f1_ifaces}\nstore_modules = []\n',
+        '[[extension_fillers]]\npiece = "F4"\nfactory = "engine.app.fillers:build_f4_fillers"\n'
+        'interfaces = ["X14"]\nstore_modules = []\n',
     ]
     if x12 is not None:
         mod.make_f2 = lambda ctx: {"X12": x12}

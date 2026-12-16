@@ -21,6 +21,7 @@ _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
+import _test_u3_host_fixture
 import claude_host
 import oc_backend
 import oc_claude_restart
@@ -568,7 +569,9 @@ def test_claude_host_call_allowlist_and_direct_route_refused() -> None:
     assert claude_host.cmd_call("antigravity", {"operation": "quota_read"}, client_factory=_FakeClient)["method"] == "antigravity"
     assert [m for m, _ in seen] == ["health", "drain", "antigravity"]
 
-    for forbidden in ("launch", "resume", "send", "close_session", "sync_switch", "interrupt_all", "quota"):
+    assert claude_host.cmd_call("interrupt_all", {}, client_factory=_FakeClient)["method"] == "interrupt_all"
+
+    for forbidden in ("launch", "resume", "send", "close_session", "sync_switch", "quota"):
         with pytest.raises(ValueError) as exc_info:
             claude_host.cmd_call(forbidden, {}, client_factory=_FakeClient)
         assert getattr(exc_info.value, "code", None) == "direct_route_refused"
@@ -681,8 +684,7 @@ def test_oc_claude_restart_close_covered_closes_only_covered_claude_host_session
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Standalone --close-covered closes open claude/antigravity sessions with owes_work=False via real oc_seat.cmd_close."""
-    eng = EngineStore.open(tmp_path / "engine.sqlite3")
-    state_schema.ensure(eng)
+    eng = _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
     room = Room.over(eng)
     binding_secret = "c4-caller-secret"
     binding_sha = hashlib.sha256(binding_secret.encode("utf-8")).hexdigest()

@@ -15,28 +15,14 @@ _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
+import _test_u3_host_fixture
 from claude_headless import adoption, antigravity, channels, host as host_mod
-from engine.state import process as proc_mod, schema as state_schema, sessions as session_writers
+from engine.state import process as proc_mod, sessions as session_writers
 from engine.store import Store as EngineStore
 
 
 def _open_engine(tmp_path: Path) -> EngineStore:
-    store = EngineStore.open(tmp_path / "engine.sqlite3")
-    state_schema.ensure(store)
-    from engine.login import schema as login_schema
-    from engine.neon_gate import schema as neon_gate_schema
-    from engine.purge import schema as purge_schema
-    from engine.supervision import schema as supervision_schema
-    purge_schema.ensure(store)
-    supervision_schema.ensure(store)
-    login_schema.ensure(store)
-    neon_gate_schema.ensure(store)
-    with store.write("neon_gate") as tx:
-        tx.execute(
-            "INSERT INTO neon_gate (id, state, set_at, set_by, version) "
-            "VALUES (1, 'open', '2026-12-15T00:00:00Z', 'cc-test-seed', 1)"
-        )
-    return store
+    return _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
 
 
 def _fake_scope_spawner(cgroup_root: Path):
@@ -105,7 +91,7 @@ def test_attach_and_adoption_by_i9_witness_no_owner_lock_probe(tmp_path):
         assert chk["g_state"] == "gone"
 
         # Adoption also judges strictly by I-9 read_process, never probing owner.lock.
-        with eng.write("state") as tx:
+        with eng.write(_test_u3_host_fixture.start_write_modules()) as tx:
             session_writers.start(
                 tx,
                 core_row={
@@ -365,7 +351,7 @@ def test_unobserved_end_resumes_on_new_boot_id_refuses_same_boot(tmp_path):
     session_dir = tmp_path / "host" / "antigravity" / uid
     session_dir.mkdir(parents=True)
     (session_dir / "system-prompt.txt").write_text("", encoding="utf-8")
-    with eng.write("state") as tx:
+    with eng.write(_test_u3_host_fixture.start_write_modules()) as tx:
         session_writers.start(
             tx,
             core_row={

@@ -17,35 +17,18 @@ _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
+import _test_u3_host_fixture
 from claude_headless import antigravity, close_task, host as host_mod
-from engine import identity
-from engine.state import messages, process as proc_mod, schema as state_schema, sessions as session_writers
+from engine.state import messages, process as proc_mod, sessions as session_writers
 from engine.store import Store as EngineStore
 
 
 def _bind_f1_x1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str = "_test_u3_state_f1") -> None:
-    mod = types.ModuleType(name)
-    mod.make_f1 = lambda ctx: {"X1": lambda tx, **kw: None}
-    monkeypatch.setitem(sys.modules, name, mod)
-    cfg = tmp_path / f"{name}.toml"
-    cfg.write_text(
-        'message_key_families = []\n\n'
-        f'[[extension_fillers]]\npiece = "F1"\nfactory = "{name}:make_f1"\ninterfaces = ["X1"]\n',
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
+    _test_u3_host_fixture.bind_f1_and_f4_ownership(tmp_path, monkeypatch, name=name)
 
 
 def _open_engine(tmp_path: Path) -> EngineStore:
-    store = EngineStore.open(tmp_path / "engine.sqlite3")
-    state_schema.ensure(store)
-    from engine.login import schema as login_schema
-    from engine.purge import schema as purge_schema
-    from engine.supervision import schema as supervision_schema
-    purge_schema.ensure(store)
-    supervision_schema.ensure(store)
-    login_schema.ensure(store)
-    return store
+    return _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
 
 
 def _fake_claude_script(tmp_path: Path, *, applied_model: str = "claude-opus-4-6") -> Path:
@@ -506,7 +489,7 @@ def test_neon_post_drain_run_scope_clear_preserves_scope_on_close(tmp_path):
     try:
         scope_g1 = "/engine-room.slice/oc-neon-s1-g1.scope"
         g1_spool = str(tmp_path / "g1" / "stdout.bin")
-        with eng.write("state") as tx:
+        with eng.write(_test_u3_host_fixture.start_write_modules()) as tx:
             session_writers.start(
                 tx,
                 core_row={

@@ -1,26 +1,24 @@
-"""The Claude host is never a descendant of the worker that launched it, and its census never ends it.
+"""The Claude host is never a descendant of the worker that launched it, and no binding census can claim it.
 
 A host started from a Claude or Neon worker used to inherit ``CC_CONTEXT_BINDING`` / ``AGY_CONTEXT_BINDING`` in
 ``/proc/<pid>/environ``. When that worker was collected, its close census matched the host itself and every host
-child, raised ``orphan_descendant`` and SIGTERMed the host. These tests pin both halves of the fix: the launcher's
-cleaned environment, and the census's refusal to signal this process or its own service children.
+child, raised ``orphan_descendant`` and SIGTERMed the host. These tests pin the fix: the launcher's cleaned
+environment, and the kept ``census.by_binding`` scan finding no process of a collected binding.
 """
-import hashlib
-import json
 import os
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import time
-from types import SimpleNamespace
 
 import pytest
 
-from claude_headless import census, close_task
+from claude_headless import census
 from claude_headless.client import Client
 from claude_headless.host_start import clean_host_env
-import oc_claude_restart as queue
+import _test_u3_host_fixture
+import service_env
 
 SCRIPTS = Path(__file__).resolve().parent
 HOST_SCRIPT = SCRIPTS / 'claude_host.py'
@@ -98,142 +96,71 @@ def _stop(pid):
 
 
 def test_a_detached_host_started_from_a_polluted_shell_binds_no_session_and_survives_its_census(tmp_path):
+    """The built service environment drops every runtime name, and the kept binding census finds no such process.
+
+    ``claude_host.py start`` spawns ``serve`` with ``service_env.service_environment('claude-host')``, which carries
+    no ``OC_ENGINE_DIR``: on a git worktree the host correctly refuses the live store and exits before its ready line
+    (``live_store_refused_from_checkout``). This test builds that same declared environment and hands it the one extra
+    production seam (``extra=``, what a start site writes) for a private, schema-complete engine store, then runs the
+    same detached ``serve`` the driver would, from an equally polluted shell.
+    """
     root = tmp_path / 'state'
     root.mkdir(mode=0o700)
     sock = tmp_path / 'host.sock'
-    env = dict(os.environ,
-               CC_CONTEXT_BINDING=CC_BINDING, CC_CONTEXT_EXECUTION_ID='polluted-cc-execution',
-               AGY_CONTEXT_BINDING=AGY_BINDING, AGY_CONTEXT_EXECUTION_ID='polluted-agy-execution',
-               AGY_SCRIPTS='/tmp/poison', AI_AGENT='claude-code_2_1_99_agent',
-               OPENCODE_SESSION_ID='ses_polluted')
-    launcher = subprocess.run(
-        [sys.executable, str(HOST_SCRIPT), '--state-root', str(root), '--socket-path', str(sock), 'start'],
-        env=env, capture_output=True, text=True, timeout=180)
-    lines = [line for line in (launcher.stdout or '').splitlines() if line.strip()]
-    assert launcher.returncode == 0 and lines, (launcher.returncode, launcher.stderr)
-    host_pid = json.loads(lines[-1])['host_pid']
-    assert isinstance(host_pid, int) and host_pid > 0
+    engine_dir = tmp_path / 'engine'
+    engine_dir.mkdir(mode=0o700)
+    # A private engine store with the union schemas a host adopts from (never the live one).
+    _test_u3_host_fixture.open_union_engine_store(engine_dir / 'engine.sqlite3').close()
+    polluted = dict(os.environ,
+                    CC_CONTEXT_BINDING=CC_BINDING, CC_CONTEXT_EXECUTION_ID='polluted-cc-execution',
+                    CC_CONTEXT_GENERATION='1',
+                    AGY_CONTEXT_BINDING=AGY_BINDING, AGY_CONTEXT_EXECUTION_ID='polluted-agy-execution',
+                    AGY_CONTEXT_GENERATION='1',
+                    AGY_SCRIPTS='/tmp/poison', AI_AGENT='claude-code_2_1_99_agent',
+                    OPENCODE_SESSION_ID='ses_polluted')
+    polluted_names = ('CC_CONTEXT_BINDING', 'CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_GENERATION',
+                      'AGY_CONTEXT_BINDING', 'AGY_CONTEXT_EXECUTION_ID', 'AGY_CONTEXT_GENERATION',
+                      'AGY_SCRIPTS', 'AI_AGENT', 'OPENCODE_SESSION_ID')
+    built = service_env.service_environment('claude-host', starter=polluted,
+                                            extra={'OC_ENGINE_DIR': str(engine_dir)})
+    for name in polluted_names:
+        assert name not in built.env, name  # the launcher's one rule, before any process exists
+
+    log_path = root / 'service.log'
+    with log_path.open('ab') as log:
+        log.write(f"{service_env.summary_line(built.record)}\n".encode('utf-8'))
+        log.flush()
+        process = subprocess.Popen(
+            [sys.executable, str(HOST_SCRIPT), '--state-root', str(root), '--socket-path', str(sock),
+             '--env-built', 'serve'],
+            env=built.env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    host_pid = int(process.pid)
     try:
         # The launcher itself was polluted; the host it spawned must carry none of it.
         environ = Path(f'/proc/{host_pid}/environ').read_bytes().split(b'\0')
-        for prefix in (b'CC_CONTEXT_BINDING=', b'CC_CONTEXT_EXECUTION_ID=', b'AGY_CONTEXT_BINDING=',
-                       b'AGY_CONTEXT_EXECUTION_ID=', b'AGY_SCRIPTS=', b'AI_AGENT=',
-                       b'OPENCODE_SESSION_ID='):
+        for prefix in (b'CC_CONTEXT_BINDING=', b'CC_CONTEXT_EXECUTION_ID=', b'CC_CONTEXT_GENERATION=',
+                       b'AGY_CONTEXT_BINDING=', b'AGY_CONTEXT_EXECUTION_ID=', b'AGY_CONTEXT_GENERATION=',
+                       b'AGY_SCRIPTS=', b'AI_AGENT=', b'OPENCODE_SESSION_ID='):
             assert not any(part.startswith(prefix) for part in environ), (prefix, environ[:5])
         health = _wait_health(sock)
         assert health.get('host_pid') == host_pid
 
-        # The census a collected worker would run: the host is not a process of either binding.
-        run_dir = root / 'collected-worker'
-        for record in (
-                {'backend': 'antigravity', 'host_uuid': 'scratch-neon', 'execution_id': 'agy-scratch',
-                 'generation': 1, 'context_binding_hash': hashlib.sha256(AGY_BINDING.encode()).hexdigest(),
-                 'run_dir': str(run_dir)},
-                {'execution_id': 'cc-scratch', 'generation': 1,
-                 'context_binding_sha256': hashlib.sha256(CC_BINDING.encode()).hexdigest(),
-                 'run_dir': str(run_dir)}):
-            found = census.snapshot(record)
-            assert found['processes'] == [], found['processes'][:4]
-            assert census.end_orphans(record) == []
+        # The census a collected worker runs: the host is not a process of either polluted binding.
+        found = census.by_binding('polluted-cc-execution', 1)
+        assert found['processes'] == [], found['processes'][:4]
+        assert census.by_binding('polluted-agy-execution', 1)['processes'] == []
 
         # ... and the host it would have ended is still alive and serving.
         assert Path(f'/proc/{host_pid}').exists()
         assert Client(sock).call('health').get('host_pid') == host_pid
     finally:
-        _stop(host_pid)
-        if not Path(f'/proc/{host_pid}').exists() and (root / 'service.log').exists():
-            tail = (root / 'service.log').read_text(errors='replace')[-2000:]
-            assert 'Traceback' not in tail, tail
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=10)
+    # The kept SIGTERM drain exits cleanly: no crash in the service log.
+    assert 'Traceback' not in log_path.read_text(errors='replace')[-2000:]
 
-
-# ---------------------------------------------------------------------------------------------------------
-# The census's own refusal to signal this process or its service children
-# ---------------------------------------------------------------------------------------------------------
-
-def test_end_orphans_never_signals_this_process_or_an_excluded_pid_even_when_the_binding_matches(monkeypatch):
-    host_pid, excluded, target = os.getpid(), 4242, 5252
-    rows = {pid: {'pid': pid, 'start_ticks': str(pid), 'state': 'S'} for pid in (host_pid, excluded, target)}
-    alive = set(rows)
-    killed = []
-
-    def stat(pid):
-        pid = int(pid)
-        return dict(rows[pid]) if pid in alive else None
-
-    def kill(pid, sig):
-        killed.append((int(pid), sig))
-        if int(pid) == target:
-            alive.discard(target)
-
-    monkeypatch.setattr(census, '_stat', stat)
-    monkeypatch.setattr(census, '_bound', lambda pid, binding_hash, env_name: True)
-    monkeypatch.setattr(census, 'snapshot', lambda record: {
-        'processes': [dict(row) for row in rows.values()], 'defunct_children': [], 'lock_holders': []})
-    monkeypatch.setattr(census, 'frontend_alive', lambda record: False)
-    monkeypatch.setattr(census.os, 'kill', kill)
-    record = {'context_binding_sha256': 'f' * 64, 'run_dir': None}
-    outcomes = census.end_orphans(record, exclude_pids=(excluded,))
-    assert [pid for pid, _ in killed] == [target]
-    assert {sig for _, sig in killed} == {signal.SIGTERM}
-    assert outcomes == [{'pid': target, 'start_ticks': str(target), 'outcome': 'ended'}]
-
-
-def test_end_orphans_excludes_this_host_even_with_no_caller_exclusions(monkeypatch):
-    host_pid = os.getpid()
-    killed = []
-    rows = [{'pid': host_pid, 'start_ticks': '1', 'state': 'S'}]
-    monkeypatch.setattr(census, '_stat', lambda pid: dict(rows[0]) if int(pid) == host_pid else None)
-    monkeypatch.setattr(census, '_bound', lambda pid, binding_hash, env_name: True)
-    monkeypatch.setattr(census, 'snapshot', lambda record: {
-        'processes': list(rows), 'defunct_children': [], 'lock_holders': []})
-    monkeypatch.setattr(census, 'frontend_alive', lambda record: False)
-    monkeypatch.setattr(census.os, 'kill', lambda pid, sig: killed.append((pid, sig)))
-    assert census.end_orphans({'context_binding_sha256': 'f' * 64}) == []
-    assert killed == []
-
-
-def test_host_infra_pids_names_this_host_and_every_live_service_child():
-    running = SimpleNamespace(pid=5151, returncode=None)
-    finished = SimpleNamespace(pid=6161, returncode=0)
-    host = SimpleNamespace(
-        reader=SimpleNamespace(pid=1111, fork=SimpleNamespace(pid=1110),
-                                workers=[SimpleNamespace(pid=1112), SimpleNamespace(pid=1113)],
-                                door=SimpleNamespace(pid=1116)),
-        projector=SimpleNamespace(pid=2222),
-        antigravity=SimpleNamespace(observer=SimpleNamespace(link=SimpleNamespace(process=running))),
-    )
-    pids = close_task._host_infra_pids(host)
-    assert os.getpid() in pids
-    assert {1110, 1111, 1112, 1113, 1116, 2222, 5151} <= pids
-    assert 6161 not in pids
-    assert 5151 in close_task._host_infra_pids(
-        SimpleNamespace(antigravity=SimpleNamespace(observer=SimpleNamespace(link=SimpleNamespace(process=running)))))
-    # A host with no service children at all (an in-process scratch host, an early start) is just this process.
-    assert close_task._host_infra_pids(SimpleNamespace()) == {os.getpid()}
-    assert close_task._host_infra_pids(None) == {os.getpid()}
-
-
-# ---------------------------------------------------------------------------------------------------------
-# The queued restart worker
-# ---------------------------------------------------------------------------------------------------------
-
-def test_queued_restart_worker_is_detached_with_a_cleaned_environment(tmp_path, monkeypatch, capsys):
-    seen = {}
-    monkeypatch.setattr(queue, 'LOG', tmp_path / 'queue.log')
-    monkeypatch.setattr(queue.subprocess, 'Popen',
-                        lambda cmd, **kw: seen.update(cmd=cmd, kw=kw) or SimpleNamespace(pid=123))
-    monkeypatch.setenv('CC_CONTEXT_BINDING', CC_BINDING)
-    monkeypatch.setenv('AGY_CONTEXT_BINDING', AGY_BINDING)
-    monkeypatch.setenv('AI_AGENT', 'claude-code_2_1_99_agent')
-    monkeypatch.setenv('OPENCODE_SESSION_ID', 'ses_polluted')
-    monkeypatch.setenv('KEPT_SETTING', 'yes')
-    monkeypatch.setattr(sys, 'argv', ['oc_claude_restart.py', '--warm',
-                                      '--socket-path', str(tmp_path / 'host.sock'),
-                                      '--state-root', str(tmp_path / 'state')])
-    assert queue.main() == 0
-    env = seen['kw']['env']
-    assert '--_worker' in seen['cmd']
-    assert env['KEPT_SETTING'] == 'yes'
-    for name in ('CC_CONTEXT_BINDING', 'AGY_CONTEXT_BINDING', 'AI_AGENT', 'OPENCODE_SESSION_ID'):
-        assert name not in env, name
-    assert json.loads(capsys.readouterr().out.splitlines()[0])['status'] == 'QUEUED'

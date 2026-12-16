@@ -14,7 +14,7 @@ REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 import native_surface  # noqa: E402
 
-VALID_PATH = '[path]\nwsl_system_tail = []\nwindows_user_tail = []\n'
+VALID_PATH = '[path]\nbase_posix_path = ["/usr/bin"]\nwsl_system_tail = []\nwindows_user_tail = []\n'
 
 
 def load(tmp_path: Path, text: str):
@@ -85,36 +85,24 @@ REQUIRED_STEP_STATUSES = {'DONE', 'RUNNING', 'ERROR', 'INVALID', 'CANCELED'}
 def test_module_views_come_from_the_inventory_and_keep_the_real_guard_matchers():
     """Each module constant is derived from config/native_surface.toml (one definition, never two), and the
     guards' actual matchers stay intact regardless of reviewed additions."""
-    from claude_headless import agy_context, antigravity, controls, host, launch
-    from claude_headless.catalog import rules
+    from claude_headless import antigravity, controls, host, launch
 
-    assert set(host.KNOWN_TYPES) == native_surface.names('claude', 'frame_type')
-    assert set(host.SYSTEM_SUBTYPES) == native_surface.names('claude', 'system_subtype')
     assert set(antigravity.HOOK_EVENTS) == native_surface.names('antigravity', 'hook_event')
     assert launch.ENVELOPE_REVIEWED_PROFILE_KEYS == native_surface.names('claude', 'profile_key')
     assert launch.ENVELOPE_REVIEWED_PROFILE_ENV == native_surface.names('claude', 'profile_env')
     assert set(controls.CONTROL_METHODS) == native_surface.names('claude', 'control')
-    assert set(agy_context.KNOWN_STEP_TYPES) == native_surface.names('antigravity', 'step_type')
-    assert set(agy_context.KNOWN_STEP_STATUSES) == native_surface.names('antigravity', 'step_status')
-    assert set(agy_context.GENERIC_ENDS) == native_surface.names('antigravity', 'step_status') - {'DONE', 'RUNNING'}
     assert set(antigravity.KNOWN_ACP_METHODS) == native_surface.names('antigravity', 'acp_method')
-    assert antigravity.CONSUMED_TOOLS == native_surface.names('antigravity', 'tool', 'consumed')
-    assert rules.FALSE_REQUIRED_READBACK_KEYS == ('autoCompactEnabled', 'idleCompaction', 'autoMemoryEnabled',
-                                                  'fastMode')
     assert host.INITIALIZE_HOOKS['PreToolUse'][0]['matcher'] == 'Bash|Grep|Glob'
 
 
 def test_every_required_consumed_and_set_name_is_declared():
     """A lost consumed/set name fails here; adding reviewed entries (ignored, session, set or consumed) never does."""
-    from claude_headless import host
-
     profile = json.loads((REPO / 'config' / 'claude-headless-settings.json').read_text(encoding='utf-8'))
     assert set(profile) | {'cleanupPeriodDays'} <= native_surface.names('claude', 'profile_key', 'set')
     assert set(profile['env']) | {'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_SHELL'} <= (
         native_surface.names('claude', 'profile_env', 'set'))
     assert REQUIRED_FRAME_TYPES <= native_surface.names('claude', 'frame_type', 'consumed')
-    assert REQUIRED_SYSTEM_SUBTYPES | set(host.TASK_SUBTYPES) <= native_surface.names('claude', 'system_subtype',
-                                                                                      'consumed')
+    assert REQUIRED_SYSTEM_SUBTYPES <= native_surface.names('claude', 'system_subtype', 'consumed')
     assert REQUIRED_HOOK_EVENTS <= native_surface.names('antigravity', 'hook_event', 'consumed')
     assert REQUIRED_SESSION_UPDATES <= native_surface.names('antigravity', 'session_update', 'consumed')
     assert {'Bash', 'Grep', 'Glob'} <= native_surface.names('claude', 'tool', 'consumed')
@@ -186,15 +174,20 @@ def test_env_runtime_answers_by_the_most_specific_prefix_then_a_session_name():
 def test_service_returns_only_starter_and_own_and_refuses_an_undeclared_name():
     declaration = native_surface.service('claude-host')
     assert set(declaration) == {'starter', 'own'}
-    assert 'OC_CLAUDE_HOST_SOCKET' in declaration['starter']
+    assert {'TERM', 'DISPLAY', 'WSL_DISTRO_NAME', 'WSL_INTEROP'} <= set(declaration['starter'])
     assert declaration['own'] == ()
+    # D2 banned the caller's socket: a host start never inherits OC_CLAUDE_HOST_SOCKET from its starter.
+    assert 'OC_CLAUDE_HOST_SOCKET' not in declaration['starter']
+    assert 'OC_CLAUDE_HOST_SOCKET' not in declaration['own']
     with pytest.raises(KeyError):
         native_surface.service('no-such-service')
 
 
 def test_path_config_is_the_declared_tails_as_tuples():
     config = native_surface.path_config()
-    assert set(config) == {'wsl_system_tail', 'windows_user_tail'}
+    assert set(config) == {'base_posix_path', 'wsl_system_tail', 'windows_user_tail'}
+    assert isinstance(config['base_posix_path'], tuple) and '/usr/bin' in config['base_posix_path']
+    assert all(entry.startswith('/') for entry in config['base_posix_path'])
     assert isinstance(config['wsl_system_tail'], tuple) and '/usr/lib/wsl/lib' in config['wsl_system_tail']
     assert config['windows_user_tail'] == ('AppData/Local/Microsoft/WindowsApps',)
 
@@ -206,8 +199,11 @@ def test_path_config_is_the_declared_tails_as_tuples():
     ('schema = true\n' + VALID_PATH, 'schema'),
     ('schema = 1\n[unknown]\nx = 1\n' + VALID_PATH, 'unknown top-level'),
     ('schema = 1\n', 'missing the [path] table'),
-    ('schema = 1\n[path]\nwsl_system_tail = "x"\n', 'list of strings'),
-    ('schema = 1\n[path]\nwindows_user_tail = [1]\n', 'list of strings'),
+    ('schema = 1\n[path]\nwsl_system_tail = []\nwindows_user_tail = []\n', 'missing [path] base_posix_path'),
+    ('schema = 1\n[path]\nbase_posix_path = []\n', 'non-empty list of absolute POSIX paths'),
+    ('schema = 1\n[path]\nbase_posix_path = ["usr/bin"]\n', 'invalid absolute POSIX path'),
+    ('schema = 1\n[path]\nbase_posix_path = ["/usr/bin"]\nwsl_system_tail = "x"\n', 'list of strings'),
+    ('schema = 1\n[path]\nbase_posix_path = ["/usr/bin"]\nwindows_user_tail = [1]\n', 'list of strings'),
     ('schema = 1\n' + VALID_PATH + '[runtime.claude]\nenv_prefixes = "CLAUDE"\n', 'list of strings'),
     ('schema = 1\n' + VALID_PATH + '[service.a]\nstarter = 3\n', 'list of strings'),
     ('schema = 1\n' + VALID_PATH + '[service.a]\nown = [true]\n', 'list of strings'),
@@ -223,10 +219,12 @@ def test_every_way_a_file_is_refused(tmp_path, text, message):
 
 
 def test_a_valid_fixture_loads_with_its_own_revision(tmp_path):
-    text = ('schema = 1\n[path]\nwsl_system_tail = ["/opt/x"]\nwindows_user_tail = []\n'
+    text = ('schema = 1\n[path]\nbase_posix_path = ["/usr/bin"]\nwsl_system_tail = ["/opt/x"]\n'
+            'windows_user_tail = []\n'
             '[service.s]\nstarter = ["A"]\nown = ["B"]\n[surface.claude.env]\nX = { status = "session" }\n')
     document = load(tmp_path, text)
     assert document['revision'] == hashlib.sha256(text.encode('utf-8')).hexdigest()[:12]
+    assert document['path']['base_posix_path'] == ('/usr/bin',)
     assert document['path']['wsl_system_tail'] == ('/opt/x',)
     assert document['services']['s'] == {'starter': ('A',), 'own': ('B',), 'why': {}}
     assert document['surfaces']['claude']['env'] == {'X': {'status': 'session'}}

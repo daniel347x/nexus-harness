@@ -18,24 +18,16 @@ _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
+import _test_u3_host_fixture
 from claude_headless import antigravity, channels, client as client_mod, host as host_mod
 from engine import identity
 from engine.identity import INIT_CGROUP_NS
-from engine.state import messages, schema as state_schema, sessions as session_writers
+from engine.state import messages, sessions as session_writers
 from engine.store import Store as EngineStore
 
 
 def _open_engine(tmp_path: Path) -> EngineStore:
-    store = EngineStore.open(tmp_path / "engine.sqlite3")
-    state_schema.ensure(store)
-    from engine.neon_gate import schema as neon_gate_schema
-    neon_gate_schema.ensure(store)
-    with store.write("neon_gate") as tx:
-        tx.execute(
-            "INSERT INTO neon_gate (id, state, set_at, set_by, version) "
-            "VALUES (1, 'open', '2026-12-15T00:00:00Z', 'cc-test-seed', 1)"
-        )
-    return store
+    return _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
 
 
 def _fake_claude_script(tmp_path: Path, *, applied_model: str = "claude-opus-4-6") -> Path:
@@ -146,6 +138,8 @@ def _bind_ownership_with_f1_f5(
         "message_key_families = []\n\n"
         f'[[extension_fillers]]\npiece = "F1"\nfactory = "{name}:make_f1"\ninterfaces = ["X1"]\nstore_modules = []\n\n'
         f'[[extension_fillers]]\npiece = "F5"\nfactory = "{name}:make_f5"\ninterfaces = ["X20"]\nstore_modules = []\n\n'
+        '[[extension_fillers]]\npiece = "F4"\nfactory = "engine.app.fillers:build_f4_fillers"\n'
+        'interfaces = ["X14"]\nstore_modules = []\n\n'
         f'[[non_session_actors]]\nid = {json.dumps(actor_id)}\nkind = "job"\nunit = {json.dumps(unit)}\nacts = [{acts_toml}]\n',
         encoding="utf-8",
     )

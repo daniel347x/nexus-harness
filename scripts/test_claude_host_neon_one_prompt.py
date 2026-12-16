@@ -16,28 +16,14 @@ _SCRIPTS = str(Path(__file__).resolve().parent)
 if _SCRIPTS not in sys.path:
     sys.path.insert(0, _SCRIPTS)
 
+import _test_u3_host_fixture
 from claude_headless import antigravity, census, channels, host as host_mod
-from engine.state import messages, schema as state_schema, sessions as session_writers
+from engine.state import messages, sessions as session_writers
 from engine.store import Store as EngineStore
 
 
 def _open_engine(tmp_path: Path) -> EngineStore:
-    store = EngineStore.open(tmp_path / "engine.sqlite3")
-    state_schema.ensure(store)
-    from engine.login import schema as login_schema
-    from engine.neon_gate import schema as neon_gate_schema
-    from engine.purge import schema as purge_schema
-    from engine.supervision import schema as supervision_schema
-    purge_schema.ensure(store)
-    supervision_schema.ensure(store)
-    login_schema.ensure(store)
-    neon_gate_schema.ensure(store)
-    with store.write("neon_gate") as tx:
-        tx.execute(
-            "INSERT INTO neon_gate (id, state, set_at, set_by, version) "
-            "VALUES (1, 'open', '2026-12-15T00:00:00Z', 'cc-test-seed', 1)"
-        )
-    return store
+    return _test_u3_host_fixture.open_union_engine_store(tmp_path / "engine.sqlite3")
 
 
 def _plain_spawner(argv, *, scope_unit, cwd, env, stdin, stdout, stderr, pass_fds=()):
@@ -65,7 +51,7 @@ def _seed_sender(tx) -> None:
                 "program": None,
                 "socket": None,
                 "parent": None,
-                "role": "worker",
+                "role": "manager",
                 "model": None,
                 "requested_model": "gpt-6",
                 "generation": None,
@@ -96,7 +82,7 @@ def _seed_passing(
     body: str = "hello",
     delivery: str = "steer",
 ) -> int:
-    with eng.write("state") as tx:
+    with eng.write(_test_u3_host_fixture.start_write_modules()) as tx:
         _seed_sender(tx)
         msg, _ = messages.insert_message(
             tx,
@@ -173,7 +159,7 @@ def test_reply_recorded_on_row_by_native_id_and_generation(tmp_path):
 
             w = {"pid": os.getpid(), "pid_start": 1, "boot_id": "boot-r1"}
             # Seed an unrelated row in generation=2 with the same native_id to verify generation pinning!
-            with eng.write("state") as tx:
+            with eng.write(_test_u3_host_fixture.start_write_modules()) as tx:
                 _seed_sender(tx)
                 m_other, _ = messages.insert_message(
                     tx, key="other-gen", kind="steer", sender="ses_sender", to=exec_id, body="old", delivery="steer"

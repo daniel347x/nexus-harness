@@ -3,6 +3,7 @@
 Offline: an in-process host on a private socket, no session launched. Waits here are fixture budgets.
 """
 import asyncio
+import json
 import os
 import time
 
@@ -12,10 +13,7 @@ from claude_headless import metrics as metrics_module
 from claude_headless.client import Client
 from claude_headless.host import Host
 from claude_headless.metrics import BUCKETS_MS, Metrics, StepRecorder, VerbCounters, bucket_p, render
-
-
-async def auth():
-    return {'loggedIn': True, 'authMethod': 'claude.ai', 'apiProvider': 'firstParty', 'subscriptionType': 'max'}
+import _test_u3_host_fixture
 
 
 def builder(run_dir, **kwargs):
@@ -30,7 +28,9 @@ async def until(predicate):
 
 
 async def serving_host(tmp_path):
-    host = Host(tmp_path / 'state', tmp_path / 'host.sock', launch_builder=builder, auth_check=auth)
+    # A private, schema-complete union store: a host adopts from `engine.sqlite3`, never from the live one.
+    store = _test_u3_host_fixture.open_union_engine_store()
+    host = Host(tmp_path / 'state', tmp_path / 'host.sock', engine_store=store, launch_builder=builder)
     serving = asyncio.create_task(host.serve())
     await until(lambda: host.socket_path.exists())
     return host, serving
@@ -40,6 +40,7 @@ async def stop(host, serving):
     serving.cancel()
     await asyncio.gather(serving, return_exceptions=True)
     host.store.db.close()
+    host.engine_store.db.close()
     os.close(host.host_lock)
 
 
@@ -129,12 +130,13 @@ def test_step_recorder_unavailable_never_raises(monkeypatch):
 
 
 def test_host_health_carries_verbs_and_a_named_slow_step(tmp_path, monkeypatch):
-    from claude_headless.catalog import v1 as catalog_v1  # list answers from the Catalog (line A; [ap:BQKQDF] 68)
-    real = catalog_v1.list_v1
+    from claude_headless.antigravity import Runtime  # drain is a kept host verb's own handler
 
-    def slow_list(*args, **kwargs):
-        time.sleep(.06)  # one list answer holding the thread for about 60 ms
-        return real(*args, **kwargs)
+    real = Runtime.drain
+
+    async def slow_drain(self, **kwargs):
+        time.sleep(.06)  # one drain answer holding the thread for about 60 ms
+        return await real(self, **kwargs)
 
     async def run():
         host, serving = await serving_host(tmp_path)
@@ -144,9 +146,9 @@ def test_host_health_carries_verbs_and_a_named_slow_step(tmp_path, monkeypatch):
             first = await client.acall('health')
             assert first['verbs']['rows'] == [] and first['slow_steps']['available'] is True
             for _ in range(3):
-                await client.acall('list', all=True)
-            monkeypatch.setattr(catalog_v1, 'list_v1', slow_list)
-            await client.acall('list', all=True)
+                await client.acall('drain')
+            monkeypatch.setattr(Runtime, 'drain', slow_drain)
+            await client.acall('drain')
             with pytest.raises(Exception):
                 await client.acall('no-such-verb')
             return await client.acall('health')
@@ -155,14 +157,14 @@ def test_host_health_carries_verbs_and_a_named_slow_step(tmp_path, monkeypatch):
     health = asyncio.run(run())
     rows = {row['verb']: row for row in health['verbs']['rows']}
     assert rows['health']['count'] == 1 and rows['health']['reply_max_bytes'] > 1000
-    assert rows['list']['count'] == 4 and rows['list']['max_ms'] >= 55 and rows['list']['errors'] == 0
+    assert rows['drain']['count'] == 4 and rows['drain']['max_ms'] >= 55 and rows['drain']['errors'] == 0
     assert rows['no-such-verb']['errors'] == 1
     steps = health['slow_steps']
-    stalls = [entry for entry in steps['recent'] if entry.get('verb') == 'list']
+    stalls = [entry for entry in steps['recent'] if entry.get('verb') == 'drain']
     assert stalls and stalls[-1]['step'] == 'Host.connection' and stalls[-1]['ms'] >= 55, steps['recent']
     assert steps['busy_fraction'] is not None and steps['stalls'] >= 1
     text = render(health)
-    assert 'verb' in text and 'list' in text and 'Host.connection [list]' in text
+    assert 'verb' in text and 'drain' in text and 'Host.connection [drain]' in text
 
 
 def test_render_for_a_host_without_metrics():
@@ -170,6 +172,7 @@ def test_render_for_a_host_without_metrics():
 
 
 def test_oc_claude_health_prints_the_table(monkeypatch, capsys):
+    """``health`` prints the whole JSON document; the table is ``metrics.render`` of that same document."""
     import oc_claude
     metrics = Metrics()
 
@@ -184,10 +187,16 @@ def test_oc_claude_health_prints_the_table(monkeypatch, capsys):
     connection.health = health
     monkeypatch.setattr(oc_claude, 'connect', lambda **kwargs: connection)
     assert oc_claude.main(['health']) == 0
-    out = capsys.readouterr().out
-    assert 'pid 7' in out and 'list' in out and '1,234' in out
+    printed = json.loads(capsys.readouterr().out)
+    assert printed['host_pid'] == 7
+    list_row = {row['verb']: row for row in printed['verbs']['rows']}['list']
+    assert list_row['count'] == 1 and list_row['reply_total_bytes'] == 1234
+    assert 'slow_steps' in printed
+    # --json is the same document, and the table a human wants is the renderer's view of it.
     assert oc_claude.main(['health', '--json']) == 0
-    assert '"verbs"' in capsys.readouterr().out
+    assert json.loads(capsys.readouterr().out) == printed
+    text = render(health)
+    assert 'pid 7' in text and 'list' in text and '1,234' in text
 
 
 def test_the_table_shows_the_readers_hand_offs(monkeypatch, capsys):
