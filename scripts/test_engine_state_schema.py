@@ -744,7 +744,8 @@ def test_field_rows_name_each_column_once():
     # + Unit 4 4c-f5's phone-links + Unit 3 3l's login-watch + Unit 3 3k's session-recover
     # + Unit 2 F4's mem-ingest & mem-claims notice act + Unit 2 owed-2's usage-db-sample & usage-db-backup
     # + Unit 3 H3's oc-payload-proxy + Unit 7 chunk 2's oc-archive-daily archive_target act
-    # (23 landed actors; oc-tripwire carries interrupt_all).
+    # + Unit 8 O1's oc-standing-recover & oc-check-in
+    # (25 landed actors; oc-tripwire carries interrupt_all).
     expected_actors = {
         "oc-boom.service": ("job:oc-boom", ["own_failure", "notice"]),
         "oc-allocator-loop.service": ("job:oc-allocator-loop", ["own_failure"]),
@@ -769,14 +770,17 @@ def test_field_rows_name_each_column_once():
         "usage-db-sample.service": ("job:usage-db-sample", ["own_failure"]),
         "usage-db-backup.service": ("job:usage-db-backup", ["own_failure"]),
         "oc-payload-proxy.service": ("job:oc-payload-proxy", []),
+        "oc-standing-recover.service": ("job:oc-standing-recover", ["own_failure", "notice", "standing_recover", "close"]),
+        "oc-check-in.service": ("job:oc-check-in", ["own_failure", "notice"]),
     }
     raw_actors = data.get("non_session_actors")
-    assert isinstance(raw_actors, list) and len(raw_actors) == 23
+    assert isinstance(raw_actors, list) and len(raw_actors) == 25
     loaded_actors = load_non_session_actors(DEFAULT_OWNERSHIP_CONFIG)
-    assert len(loaded_actors) == 23
+    assert len(loaded_actors) == 25
     assert {u: (row["id"], row["acts"]) for u, row in loaded_actors.items()} == expected_actors
     assert {u for u, row in loaded_actors.items() if "close" in row["acts"]} == {
         "oc-engine-daily.service", "oc-mem-claims.service", "oc-optimizer.service",
+        "oc-standing-recover.service",
     }
 
     fields = data.get("fields")

@@ -1549,6 +1549,7 @@ def test_every_core_read_uses_an_index_never_table_scan(monkeypatch: pytest.Monk
             room.programs(limit=1, cursor=p_res["next_cursor"], live=False)
             room.seat("program:[ap:IDX001]")
             room.seat_by_number("program:[ap:IDX001]", 1)
+            room.seat_latest_number("program:[ap:IDX001]")
             room.seat_holders()
             room.seat_holders(prefix="program:")
             room.app_pairing("pair-idx-1")
