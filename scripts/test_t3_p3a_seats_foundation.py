@@ -50,7 +50,7 @@ def test_at_t3_06_seat_roles_bare_python3_I_stdlib_and_api():
     assert proc.returncode == 0, f"Bare python3 -I seat_roles check failed: {proc.stderr}"
 
     seat_roles = importlib.import_module("seat_roles")
-    assert seat_roles.all_seat_roles() == ("manager", "conductor", "worker", "helper", "base", "standing", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork")
+    assert seat_roles.all_seat_roles() == ("manager", "manager_sub", "conductor", "worker", "helper", "base", "standing", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork")
     assert seat_roles.concurrency_capped_roles() == ("worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor", "manager_fork")
     assert seat_roles.launchable_roles() == ("conductor", "worker", "helper", "base", "desk-run", "desk-explain", "desk-grill", "relay-leg", "relay-auditor")
     assert "manager_fork" not in seat_roles.launchable_roles()
