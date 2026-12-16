@@ -990,10 +990,20 @@ def reports_payload(room: Room, *, home_program: str | None, program: str | None
     return {"ok": True, "available": True, "count": len(items), "items": items}
 
 
+# @beacon[
+#   id=opc-v2@managers_payload,
+#   slice_labels=opc-v2,opc-v2-reader,opc-manager,
+#   kind=ast,
+#   comment=GET /api/v2/managers reads the primary holder and open Managers from Room; primary_seat_number is the held primary's recorded seat_number or, only with no holder, Room.seat_latest_number for closed-primary sub-session starts. Display names never choose parent identity.,
+# ]
 def managers_payload(room: Room) -> dict[str, Any]:
-    """`GET /api/v2/managers`: the primary seat's holder and every open manager session beside it."""
+    """Open Managers and Room's exact primary seat number, retaining closed-primary sub-session starts."""
     seat = answer_data(room.seat("role:primary"), "Room.seat")
     primary = seat.get("holder")
+    primary_seat_number = seat.get("seat_number") if seat.get("status") == "held" else None
+    if seat.get("status") == "no_holder":
+        latest = answer_data(room.seat_latest_number("role:primary"), "Room.seat_latest_number")
+        primary_seat_number = latest["seat_number"]
     sessions = answer_items(room.open_sessions(role="manager"), "Room.open_sessions")
     names = marks_bridge.read_global_marks(marks_bridge.USE_DEFAULT_ENGINE_DB, room=room).get("sessions") or {}
     managers: list[dict[str, Any]] = []
@@ -1023,7 +1033,9 @@ def managers_payload(room: Room) -> dict[str, Any]:
             "display_name": entry["display_name"],
         })
     managers.sort(key=lambda item: (not item["is_primary"], -(float(item.get("recency") or 0)), item["id"]))
-    return {"ok": True, "available": True, "rev": _fingerprint(managers), "managers": managers}
+    return {"ok": True, "available": True,
+            "rev": _fingerprint({"managers": managers, "primary_seat_number": primary_seat_number}),
+            "managers": managers, "primary_seat_number": primary_seat_number}
 
 
 def _turn_preview(text: str) -> tuple[str, str]:

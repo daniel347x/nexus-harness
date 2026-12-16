@@ -2032,7 +2032,7 @@ async function newManagerRuntime() {
 //   id=opc-pane@launchNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=New Manager launch closes the New Manager or ↳ box, mints one operationId, and sends one POST /api/launch-manager with the explicit engine and model/effort from the form or app metadata; when given.managerSession names a sub-session (NNN-x), includes subSessionOf (numeric NNN), name and opening in that POST so the server births role='manager_sub' with opening as M1 and skips a second /api/send. For ＋ New Manager, refreshes live Room state and sends the opening through one keyed POST /api/send to session:<id>; on refusal or failure the opening goes back to a Sendable place and live Room state refreshes; zero timers, polls, journals or client retry. given = {name, opening, form, managerSession} from ↳.,
+//   comment=New Manager launch closes the New Manager or ↳ box and sends one POST /api/launch-manager with explicit engine/model/effort; ↳ carries the form's captured Room primary seat_number as given.subSessionOf, never digits parsed from a display name or suggested managerSession. Its opening travels as M1 with no duplicate Send; ＋ sends its opening through one keyed POST /api/send. Refusals keep the opening Sendable and refresh live Room state; no timer, journal or client retry.,
 // ]
 async function launchNewManager(given={}) {
   const runtime = nm('manager-new-runtime')?.value || 'claude';
@@ -2044,8 +2044,12 @@ async function launchNewManager(given={}) {
   const name = String(given.name ?? nm('claude-new-name').value ?? '').trim();
   const model = openCode ? String(nm('opencode-new-model')?.value || '').trim() : (String(nm('claude-new-model')?.value || '').trim() || defaults.model || '');
   const effort = openCode ? String(nm('opencode-new-variant')?.value || '').trim() : (String(nm('claude-new-effort')?.value || '').trim() || defaults.effort || '');
-  const subMatch = typeof given.managerSession === 'string' ? /^(\d+)-[a-z]$/i.exec(given.managerSession.trim()) : null;
-  const subSessionOf = subMatch ? Number(subMatch[1]) : null;
+  const subSessionOf = given.subSessionOf ?? null;
+  if ((given.managerSession || subSessionOf !== null) && (!Number.isInteger(subSessionOf) || subSessionOf <= 0)) {
+    if (form) form.hidden=false;
+    newManagerStatus('Room reports no primary seat number: open ↳ Sub-session again; nothing was launched.', true);
+    return false;
+  }
   if (!name) { if (form) form.hidden=false; newManagerStatus('Type a name first, e.g. Manager-Session-183.', true); return false; }
   if (!openCode && !state.modelCatalog && !globalThis.opcModelDescriptors?.state?.models) { if (form) form.hidden=false; newManagerStatus('models not known: GET /api/app/metadata did not answer; nothing was launched.', true); return false; }
   if (!openCode && !model) { if (form) form.hidden=false; newManagerStatus('Nothing started: no model is typed and the model catalog answered no launch defaults · type the model and effort here, or Retry the catalog in Refine settings.', true); return false; }
@@ -2143,35 +2147,41 @@ function firstOpening(text, added, sub = false) {
 //   id=opc-pane@openNewSub,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=↳ Sub-session: names the next sub-session of the newest primary in the sidebar's Manager Sessions (manager-order.js nextSub) and opens its first-message box, the saved default with number and letter filled in, and the reason's own box (focused, with Refine, After ---, ⋯ and RA&S: refineAdded), under ＋ New Manager's own runtime/model/thinking controls (moved into the box; default Native Claude, so a crisis sub-session can be OpenCode/GPT with the Claude host down); reopening keeps Dan's text and choices. An empty or new-name check from before the first-message read does not replace words typed during that read, or move the caret that edit chose. Late defaults leave a newer parent or form-document focus and any open Reply/note editor alone. Untouched opening still fills as before; the focus goes to the reason's box (a page without it: the end of the opening). here = opened from the conversation's top row, the box under that row (placeNewBox).,
+//   comment=↳ Sub-session reads GET /api/v2/managers and binds its form to primary_seat_number from Room, including a closed latest primary; manager-order.js nextSub only suggests a display letter. Missing Room metadata is visible with no title fallback. The saved first message and reason retain typed edits and focus across late reads; the shared runtime/model/thinking controls and crisis OpenCode path stay available.,
 // ]
 async function openNewSub(here = false) {
   const form = nm('claude-new-sub-form'); if (!form || state.backend !== 'claude') return;
-  let names = [];
-  try { names = $('claude-sessions-frame')?.contentWindow?.opcSidebar?.managerNames?.() || []; } catch (_) { /* no list yet */ }
-  const next = managerOrder()?.nextSub?.(names);
+  const previousName = form.dataset.name;
+  const box = nm('claude-new-sub-text'), before = box.value;
+  form.dataset.name = ''; form.dataset.managerSession = ''; form.dataset.subSessionOf = '';
   if (nm('claude-new-manager-form')) nm('claude-new-manager-form').hidden = true;
   placeNewBox('claude-new-sub-choices-slot', here);
   form.hidden = false;
   const focused = document.activeElement, focusDocument = form.ownerDocument, formFocused = focusDocument.activeElement;
-  if (!next) {
-    nm('claude-new-sub-title').textContent = 'New sub-session'; form.dataset.name = ''; form.dataset.managerSession = '';
-    return newManagerStatus(names.some(n => managerOrder()?.parse?.(...n)) ? 'The newest Manager-Session has no letter left after z.' :
-      'No numbered Manager-Session in the list yet: nothing to start a sub-session of.', true);
+  let data;
+  try { data = await apiJson('/api/v2/managers'); }
+  catch (e) { return newManagerStatus('Sub-session primary read failed: '+apiErrorText(e), true); }
+  const subSessionOf = data.primary_seat_number;
+  if (!Number.isInteger(subSessionOf) || subSessionOf <= 0) {
+    nm('claude-new-sub-title').textContent = 'New sub-session';
+    return newManagerStatus('Room reports no primary seat number: nothing to start a sub-session of.', true);
   }
+  const names = data.managers.map(row => [row.manager_session, row.title, row.display_name]);
+  const suggestion = managerOrder()?.nextSub?.([...names, ['Manager-Session-'+subSessionOf]]);
+  if (!suggestion) return newManagerStatus('No suggested sub-session letter is available; check manager-order.js and the listed names.', true);
+  const number = String(subSessionOf).padStart(3, '0'), id = number+'-'+suggestion.letter;
+  const next = {id, parent:'Manager-Session-'+number, name:'Manager-Session-'+id};
   nm('claude-new-sub-title').textContent = 'Sub-session '+next.id+' of '+next.parent;
-  const box = nm('claude-new-sub-text');
-  const fillOpening = form.dataset.name !== next.name || !box.value.trim();
+  const fillOpening = previousName !== next.name || !box.value.trim();
   let keptNewerOpening = false;
   if (fillOpening) {
-    const before = box.value;
     try {
       const opening = managerOrder().opening((await loadFirstMessages()).subSession, next.name);
       if (box.value === before) box.value = opening; else keptNewerOpening = true;
     }
     catch (e) { return newManagerStatus('Sub-session first message unavailable: '+e.message, true); }
   }
-  form.dataset.name = next.name; form.dataset.managerSession = next.id || '';
+  form.dataset.name = next.name; form.dataset.managerSession = next.id; form.dataset.subSessionOf = String(subSessionOf);
   if (!keptNewerOpening && !windowOverBox() && document.activeElement === focused && focusDocument.activeElement === formFocused) {
     // Dan dictates the reason into its own box (a page without it: at the end of the first message, as before).
     const words = nm('claude-new-sub-added') || box;
@@ -2185,15 +2195,16 @@ async function openNewSub(here = false) {
 //   id=opc-pane@launchNewSub,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Launches the named sub-session through New Manager's selected runtime with this box as the synchronous close/refusal-reopen owner; its first message is the (editable) opening with the reason from its own box after the colon (firstOpening; an empty reason box: the opening exactly as before). The launch keeps that text while waiting and hands it back to a Sendable place on refusal without replacing Dan's other draft; an accepted launch empties both boxes, a refusal keeps them.,
+//   comment=Launches the named sub-session with the form's captured Room primary seat number through New Manager's selected runtime; the editable opening and reason travel together. Acceptance clears both boxes and captured metadata; refusal reopens them without replacing Dan's other draft.,
 // ]
 async function launchNewSub() {
   const form = nm('claude-new-sub-form'), name = form?.dataset?.name, managerSession = form?.dataset?.managerSession || undefined, reason = nm('claude-new-sub-added');
   const text = firstOpening(nm('claude-new-sub-text')?.value || '', reason?.value || '', true);
   if (!name) return newManagerStatus('Open ↳ Sub-session again: no sub-session is named yet.', true);
   if (!text.trim()) return newManagerStatus('The first message is empty; nothing was started.', true);
-  if (await launchNewManager({name, opening:text, form, managerSession}) && form.hidden) {
-    nm('claude-new-sub-text').value = ''; form.dataset.name = ''; form.dataset.managerSession = '';
+  const subSessionOf = Number(form.dataset.subSessionOf);
+  if (await launchNewManager({name, opening:text, form, managerSession, subSessionOf}) && form.hidden) {
+    nm('claude-new-sub-text').value = ''; form.dataset.name = ''; form.dataset.managerSession = ''; form.dataset.subSessionOf = '';
     if (reason) { reason.value = ''; addedAlt.delete('sub'); paintAdded('sub'); }
   }
 }

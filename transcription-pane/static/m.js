@@ -1935,24 +1935,36 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneOpenNewSub,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone ↳ New sub-session opening names the newest primary's next letter from Room's state.managers (manager-order.js nextSub), fills its saved default opening from /api/claude/first-messages, shares ＋ New Manager's runtime/model/thinking controls, and mounts the reason box on the shared composer.,
+  //   comment=Phone ↳ New sub-session reads GET /api/v2/managers and binds the form to Room's exact primary_seat_number, including the closed latest primary, without title parsing. manager-order.js only suggests a display letter. The saved default, shared runtime/model/thinking controls and reason composer remain the same; missing Room metadata is visible.,
   // ]
   async function phoneOpenNewSub() {
     setMoreMenu(false); setChatMenu(false); setNewForm(false); placeChoices('sub-choices-slot'); setSubForm(true); subStatus(''); showRuntimePanels();
     notice('',false,'new-status');
-    const order=globalThis.opcManagerOrder, names=state.managers.map(managerNames), next=order?.nextSub?.(names), form=$('sub-form');
-    if (!next) {
-      text($('sub-title'),'New sub-session'); form.dataset.name=''; form.dataset.managerSession='';
-      return subStatus(names.some(n=>order?.parse?.(...n)) ? 'The newest Manager-Session has no letter left after z.' :
-        'No numbered Manager-Session in the list yet: nothing to start a sub-session of.',true);
+    const order=globalThis.opcManagerOrder, form=$('sub-form'), previousName=form.dataset.name;
+    const box=$('sub-text'), before=box.value;
+    form.dataset.name=''; form.dataset.managerSession=''; form.dataset.subSessionOf='';
+    let data;
+    try { data=await apiJson('/api/v2/managers'); }
+    catch (e) { return subStatus('Sub-session primary read failed: '+e.message,true); }
+    const subSessionOf=data.primary_seat_number;
+    if (!Number.isInteger(subSessionOf) || subSessionOf <= 0) {
+      text($('sub-title'),'New sub-session');
+      return subStatus('Room reports no primary seat number: nothing to start a sub-session of.',true);
     }
+    const names=data.managers.map(row=>[row.manager_session,row.title,row.display_name]);
+    const suggestion=order?.nextSub?.([...names,['Manager-Session-'+subSessionOf]]);
+    if (!suggestion) return subStatus('No suggested sub-session letter is available; check manager-order.js and the listed names.',true);
+    const number=String(subSessionOf).padStart(3,'0'), id=number+'-'+suggestion.letter;
+    const next={id,parent:'Manager-Session-'+number,name:'Manager-Session-'+id};
     text($('sub-title'),'Sub-session '+next.id+' of '+next.parent);
-    const box=$('sub-text');
-    if (form.dataset.name !== next.name || !box.value.trim()) {
-      try { box.value=order.opening((await loadFirstMessages()).subSession,next.name); }
+    if (previousName !== next.name || !box.value.trim()) {
+      try {
+        const opening=order.opening((await loadFirstMessages()).subSession,next.name);
+        if (box.value === before) box.value=opening;
+      }
       catch (e) { return subStatus('Sub-session first message unavailable: '+e.message,true); }
     }
-    form.dataset.name=next.name; form.dataset.managerSession=next.id || '';
+    form.dataset.name=next.name; form.dataset.managerSession=next.id; form.dataset.subSessionOf=String(subSessionOf);
     if ($('sub-status').dataset.error !== 'true')
       subStatus('Say the reason in its own box (Refine, After --- and RA&S work there as in the text box), choose the runtime, model and thinking, then Send: it starts '+next.name+' with the first message and your reason after it.');
     const words=$('sub-added') || box;
@@ -1971,7 +1983,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=New Manager and ↳ New sub-session on the locked Destination 2 route: one POST /api/launch-manager with the composer's retained send id as operationId and the explicit engine/model/effort from the form or app metadata catalog; for ↳ (subSessionOf N from NNN-x), includes subSessionOf, name and opening so the server births role='manager_sub' with opening as M1 and skips a duplicate /api/send; for ＋ New Manager, sends the opening via one keyed POST /api/send to session:<sid>; then live Room reads (GET /api/v2/managers and GET /api/v2/sessions/<sid>). No launch journal, watch timer, second launch or automatic retry.,
+  //   comment=New Manager and ↳ New sub-session send one POST /api/launch-manager with retained operationId and explicit engine/model/effort. ↳ uses only the captured Room primary seat number in given.subSessionOf (or the open form), never a parsed display title or managerSession, and sends its opening as M1 with no duplicate /api/send. ＋ sends its opening once to session:<sid>. Live Room reads follow; no launch journal, watch timer or automatic retry.,
   // ]
   async function phoneLaunchManager(given={}) {
     const isSub=!!given.sub;
@@ -1980,14 +1992,12 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const label=isSub ? 'New sub-session' : 'New Manager';
     const runtime=given.runtime || newRuntime();
     const name=String(given.name ?? (isSub ? $('sub-form')?.dataset?.name : $('new-name').value) ?? '').trim();
-    const managerSession=String(('managerSession' in given ? given.managerSession : (isSub ? $('sub-form') : $('new-form'))?.dataset?.managerSession) || '').trim();
-    const subMatch=managerSession ? /^(\d+)-[a-z]$/i.exec(managerSession) : null;
-    const subSessionOf=subMatch ? Number(subMatch[1]) : null;
+    const subSessionOf=isSub ? ('subSessionOf' in given ? given.subSessionOf : Number($('sub-form')?.dataset?.subSessionOf)) : null;
     const defaults=runtime === 'opencode' ? {model:null,effort:null} : phoneLaunchDefaults(runtime);
     const model=String(given.model ?? $('new-model').value ?? '').trim() || defaults.model || '';
     const effort=String(given.effort ?? $('new-effort').value ?? '').trim() || defaults.effort || '';
     if (!globalThis.crypto?.randomUUID) { sayStatus('This browser cannot allocate an operation id; nothing was launched.',true); throw new Error('operation id unavailable'); }
-    if (isSub && (!name || subSessionOf === null)) { sayStatus('Open ↳ New sub-session again: no sub-session is named yet.',true); throw new Error('no sub-session named'); }
+    if (isSub && (!name || !Number.isInteger(subSessionOf) || subSessionOf <= 0)) { sayStatus('Room reports no primary seat number: open ↳ New sub-session again; nothing was launched.',true); throw new Error('no primary seat number'); }
     if (runtime !== 'opencode' && !model) { sayStatus('Nothing started: no model is typed and the model catalog (/api/app/metadata) gave no launch default · type the model and thinking, or Retry the catalog in Refine setup.',true); throw new Error('no model'); }
     if (runtime !== 'opencode' && !effort) { sayStatus('Nothing started: no thinking level is chosen and the model catalog gave no default.',true); throw new Error('no effort'); }
     const operationId=typeof given.sendId === 'string' && given.sendId ? given.sendId : crypto.randomUUID();
@@ -2036,7 +2046,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     }
     if (isSub && $('sub-form')) {
       if ($('sub-text')) $('sub-text').value='';
-      $('sub-form').dataset.name=''; $('sub-form').dataset.managerSession='';
+      $('sub-form').dataset.name=''; $('sub-form').dataset.managerSession=''; $('sub-form').dataset.subSessionOf='';
     }
     state.launch={...state.launch,sid,phase:'waiting'}; renderNewManager();
     let openingError=null;
@@ -2074,7 +2084,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const managerSession=String(form?.dataset?.managerSession || '').trim() || undefined;
     const template=sub ? ($('sub-text')?.value || '') : null, defaults=runtime === 'opencode' ? null : phoneLaunchDefaults(runtime);
     return {launch:true,title:name,name,sub,runtime,opening:template,defaultOpening:!sub && $('new-opening')?.checked !== false,
-      ...(managerSession ? {managerSession} : {}),
+      ...(managerSession ? {managerSession} : {}), ...(sub ? {subSessionOf:Number(form?.dataset?.subSessionOf)} : {}),
       openingSendId:crypto.randomUUID(),manager:capturedManager(),
       ...(runtime === 'opencode' ? {} : {model:$('new-model').value.trim() || defaults?.model || '',effort:$('new-effort').value || defaults?.effort || ''})};
   }
