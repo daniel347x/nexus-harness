@@ -863,7 +863,7 @@ def _is_descendant_of_scope(pid: int, ppid: int, scope_pid: int, *, proc_root: P
 # ----------------------------------------------------------------------------------------------- run as the user
 
 def user_env(cfg: Config, *, extra_env: dict[str, str] | None = None) -> dict[str, str]:
-    """Minimal user environment; reads ONLY /run/WSL/1_interop (zero ambient env fallback or glob)."""
+    """Minimal user environment (zero ambient interop env read or /run/WSL glob)."""
     env = {
         'HOME': cfg.home,
         'USER': cfg.user,
@@ -874,8 +874,6 @@ def user_env(cfg: Config, *, extra_env: dict[str, str] | None = None) -> dict[st
         'DBUS_SESSION_BUS_ADDRESS': f'unix:path=/run/user/{cfg.uid}/bus',
         'PYTHONDONTWRITEBYTECODE': '1',
     }
-    if os.path.exists(WSL_INIT_INTEROP):
-        env['WSL_INTEROP'] = WSL_INIT_INTEROP
     if extra_env:
         env.update(extra_env)
     return env
@@ -1385,7 +1383,7 @@ def interrupt_turns(
 #   id=oc-tripwire@pause_timers,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Reads ONLY the pinned ONE unit registry (config/field_ownership.toml, X-12; zero DEFAULT_TIMERS, zero MAIL_UNITS, zero runtime list-unit-files scan), queries LoadState+ActiveState via systemctl show (recording LoadState=not-found by name, never inactive), stops halt_class=='pause' .timers and freezes running matching .services across both system and user managers plus transient ordinary oc-pass-[0-9]* units (sparing oc-pass-recovery-*).,
+#   comment=Reads ONLY the pinned ONE unit registry (config/field_ownership.toml, X-12; zero hand lists or runtime list-unit-files scans), queries LoadState+ActiveState via systemctl show (recording LoadState=not-found by name, never inactive), stops halt_class=='pause' .timers and freezes running matching .services across both system and user managers plus transient ordinary oc-pass-[0-9]* units (sparing oc-pass-recovery-*).,
 # ]
 def pause_timers(
     cfg: Config,
@@ -1670,7 +1668,7 @@ def interrupted_sessions_from_incident(incident: dict[str, Any]) -> dict[str, li
 #   id=oc-tripwire@compose_messages,
 #   slice_labels=opc-tripwire,
 #   kind=ast,
-#   comment=Formats popup and Manager trip notice from the durable incident WAL: quotes DAN_WORDS verbatim, names Route (a) halted CLI commands (--halt-recovery fork/forklift, backup status/list/restore, seat close, resume --kill-pid/--force, mode off; zero --kill-culprits), states per-scope freeze and X-13 mail gating, and includes plain (b)-skipped text when host SO_PEERCRED failed.,
+#   comment=Formats popup and Manager trip notice from the durable incident WAL: quotes DAN_WORDS verbatim, names Route (a) halted CLI commands (--halt-recovery fork/forklift, backup status/list/restore, seat close, resume --kill-pid/--force, mode off), states per-scope freeze and X-13 mail gating, and includes plain (b)-skipped text when host SO_PEERCRED failed.,
 # ]
 def compose_messages(cfg: Config, incident: dict[str, Any]) -> tuple[str, str, str]:
     """→ (popup title, popup text, Manager trip notice Markdown)."""
@@ -1914,11 +1912,11 @@ def compose_resume_outcome(cfg: Config, incident: dict[str, Any]) -> str:
     return '\n'.join(lines)
 
 
-def popup(cfg: Config, title: str, text: str) -> str:
-    """Topmost Windows message box through powershell.exe using /run/WSL/1_interop only; skipped if interop absent."""
+def popup(cfg: Config, title: str, text: str, *, interop_path: str = WSL_INIT_INTEROP) -> str:
+    """Topmost Windows message box through powershell.exe gated strictly on /run/WSL/1_interop; skipped if absent."""
+    if not os.path.exists(interop_path):
+        return f'skipped ({interop_path} absent)'
     env = user_env(cfg)
-    if 'WSL_INTEROP' not in env:
-        return f'skipped ({WSL_INIT_INTEROP} absent)'
     t = text.replace("'", "''")[:1500]
     tt = title.replace("'", "''")[:120]
     ps = f"[void](New-Object -ComObject WScript.Shell).Popup('{t}', 0, '{tt}', 0x1000 + 0x30)"
@@ -3393,6 +3391,12 @@ def write_windows_config(cfg: Config) -> str | None:
     return path
 
 
+# @beacon[
+#   id=oc-tripwire@deploy_windows,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=Copies scripts/windows/oc_tripwire_watch.ps1 to C:\ProgramData\oc-tripwire\, writes config.json carrying pipe=oc-tripwire-e-<user> (zero state.json), and runs -Install as cfg.uid.,
+# ]
 def deploy_windows(cfg: Config, *, register: bool = True) -> list[str]:
     if not cfg.windows_folders:
         return ['no windows_folders: the E: side is not deployed']
@@ -3410,19 +3414,240 @@ def deploy_windows(cfg: Config, *, register: bool = True) -> list[str]:
     return out
 
 
+def _norm_win_path(path: str) -> str:
+    p = path.strip()
+    if len(p) > 3 and p.endswith('\\'):
+        p = p.rstrip('\\')
+    return p
+
+
+def _build_pipe_query_ps(pipe_name: str) -> str:
+    """PowerShell named-pipe status client per Conductor -053 ruling:
+    lists \\\\.\\pipe\\ without connecting for 'not armed', else connects once with Connect(0) (zero wait)."""
+    safe = pipe_name.replace("'", "''")
+    return (
+        f"$name = '{safe}'; "
+        "$full = '\\\\.\\pipe\\' + $name; "
+        "$pipes = [System.IO.Directory]::GetFiles('\\\\.\\pipe\\'); "
+        "if (-not ($pipes -contains $full)) { [Console]::Out.WriteLine('{\"status\":\"not_armed\"}'); exit 0 }; "
+        "$pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $name, [System.IO.Pipes.PipeDirection]::In); "
+        "try { "
+        "$pipe.Connect(0); "
+        "$reader = New-Object System.IO.StreamReader($pipe, [System.Text.Encoding]::UTF8); "
+        "$line = $reader.ReadLine(); "
+        "if ($null -eq $line -or $line.Trim() -eq '') { throw 'empty pipe reply' }; "
+        "[Console]::Out.WriteLine($line) "
+        "} finally { $pipe.Dispose() }"
+    )
+
+
+def _parse_schtasks_csv(text: str) -> dict[str, str]:
+    reader = csv.DictReader(io.StringIO(text.strip()))
+    row = next(reader, None)
+    if row is None:
+        raise ValueError('schtasks CSV output contained no rows')
+    missing = [k for k in ('Status', 'Last Run Time', 'Last Result') if k not in row]
+    if missing:
+        raise ValueError(f'schtasks CSV missing columns: {", ".join(missing)}')
+    return {
+        'status': (row['Status'] or '').strip(),
+        'last_run_time': (row['Last Run Time'] or '').strip(),
+        'last_result': (row['Last Result'] or '').strip(),
+    }
+
+
+# @beacon[
+#   id=oc-tripwire@windows_status,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=Queries the E: watcher's own armed state via named pipe \\.\pipe\oc-tripwire-e-<user> (pipe-namespace check -> not armed; single Connect(0) error/parse failure -> not known), schtasks /V /FO CSV (Status, Last Run Time, Last Result), and each E: sentinel's existence; zero state.json or heartbeat age check.,
+# ]
 def windows_status(
     cfg: Config,
     *,
     run_cmd: Callable[[list[str]], subprocess.CompletedProcess] | None = None,
 ) -> tuple[bool, list[str]]:
-    """Placeholder until C3; replaced immediately in C3 with named-pipe + schtasks /V /FO CSV client."""
-    _ = run_cmd
+    """Query the E: watcher's named pipe, Task Scheduler record, and E: sentinel existence (zero state.json)."""
     if not cfg.windows_folders:
         return True, []
-    return False, ['E: watcher (Windows): pending C3']
+
+    runner = (
+        run_cmd
+        if run_cmd is not None
+        else (lambda argv: subprocess.run(argv, capture_output=True, text=True))
+    )
+
+    pipe_state = 'not known'
+    pipe_pid: int | None = None
+    pipe_error: str | None = None
+    armed_set: set[str] = set()
+
+    ps_argv = [cfg.powershell, '-NoProfile', '-NonInteractive', '-Command', _build_pipe_query_ps(cfg.pipe_name)]
+    try:
+        pr = runner(ps_argv)
+    except (OSError, subprocess.SubprocessError) as err:
+        pipe_error = str(err)
+    else:
+        if pr.returncode != 0:
+            pipe_error = crop((pr.stderr or pr.stdout).strip(), 300) or f'exit {pr.returncode}'
+        else:
+            raw_line = pr.stdout.strip()
+            try:
+                payload = json.loads(raw_line)
+            except ValueError as err:
+                pipe_error = f'malformed pipe JSON ({err}): {crop(raw_line, 120)}'
+            else:
+                if isinstance(payload, dict) and payload.get('status') == 'not_armed':
+                    pipe_state = 'not_armed'
+                elif (
+                    isinstance(payload, dict)
+                    and not isinstance(payload.get('pid'), bool)
+                    and isinstance(payload.get('pid'), int)
+                    and payload['pid'] > 0
+                    and isinstance(payload.get('armed'), list)
+                    and all(isinstance(x, str) for x in payload['armed'])
+                ):
+                    pipe_state = 'armed'
+                    pipe_pid = payload['pid']
+                    armed_set = {_norm_win_path(x) for x in payload['armed']}
+                else:
+                    pipe_error = f'unexpected pipe payload shape: {crop(repr(payload), 160)}'
+
+    task_ok = True
+    task_summary = ''
+    if not cfg.drill:
+        st_argv = ['schtasks.exe', '/Query', '/TN', cfg.windows_task, '/V', '/FO', 'CSV']
+        try:
+            sr = runner(st_argv)
+        except (OSError, subprocess.SubprocessError) as err:
+            task_ok = False
+            task_summary = f' · task not known ({err})'
+        else:
+            if sr.returncode != 0:
+                task_ok = False
+                err_txt = crop((sr.stderr or sr.stdout).strip(), 200) or f'exit {sr.returncode}'
+                task_summary = f' · task not known ({err_txt})'
+            else:
+                try:
+                    tinfo = _parse_schtasks_csv(sr.stdout)
+                except ValueError as err:
+                    task_ok = False
+                    task_summary = f' · task not known ({err})'
+                else:
+                    task_summary = (
+                        f" · task {tinfo['status']} (last run {tinfo['last_run_time']}, "
+                        f"last result {tinfo['last_result']})"
+                    )
+
+    if pipe_state == 'armed':
+        head_state = f'armed, pid {pipe_pid} (pipe \\\\.\\pipe\\{cfg.pipe_name})'
+    elif pipe_state == 'not_armed':
+        head_state = f'not armed (no pipe \\\\.\\pipe\\{cfg.pipe_name})'
+    else:
+        head_state = f'not known ({pipe_error})'
+
+    lines = [f'E: watcher (Windows): {head_state}{task_summary}']
+    ok = (pipe_state == 'armed') and task_ok
+    for folder in cfg.windows_folders:
+        s = cfg.sentinel(folder)
+        present = os.path.exists(s)
+        if pipe_state == 'armed':
+            folder_armed = _norm_win_path(win(folder)) in armed_set
+            wlabel = 'armed' if folder_armed else 'not armed'
+        elif pipe_state == 'not_armed':
+            folder_armed = False
+            wlabel = 'not armed'
+        else:
+            folder_armed = False
+            wlabel = 'not known'
+        ok = ok and present and folder_armed
+        mark = '✅' if present and folder_armed else '⚠️ '
+        lines.append(f"  {mark} {'present' if present else 'MISSING'} · {wlabel} · {s}")
+    return ok, lines
 
 
-# ----------------------------------------------------------------------------------------------- place & status
+# ----------------------------------------------------------------------------------------------- place, kernel watches & status
+
+_FDINFO_INOTIFY_RE = re.compile(
+    r'^inotify\s+wd:(\d+)\s+ino:([0-9a-fA-F]+)\s+sdev:([0-9a-fA-F]+)(?:.*\bmask:([0-9a-fA-F]+))?'
+)
+
+
+def kernel_dev_for_stat(st: os.stat_result) -> int:
+    """Encode st_dev as Linux kernel fdinfo inotify sdev: (major << 20) | minor."""
+    return (os.major(st.st_dev) << 20) | os.minor(st.st_dev)
+
+
+def _stat_watch_key(path: str | Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_ino, kernel_dev_for_stat(st))
+
+
+def read_linux_watches(pid: int, *, proc_root: str | Path = '/proc') -> list[dict[str, int]]:
+    """Read live Linux inotify watches from /proc/<pid>/fdinfo/*; raises OSError if fdinfo cannot be read."""
+    fdinfo_dir = Path(proc_root) / str(pid) / 'fdinfo'
+    watches: list[dict[str, int]] = []
+    for entry in sorted(os.listdir(fdinfo_dir)):
+        if not entry.isdigit():
+            continue
+        try:
+            text = (fdinfo_dir / entry).read_text(encoding='utf-8', errors='replace')
+        except FileNotFoundError:
+            continue
+        for line in text.splitlines():
+            m = _FDINFO_INOTIFY_RE.match(line.strip())
+            if m:
+                watches.append({
+                    'wd': int(m.group(1)),
+                    'ino': int(m.group(2), 16),
+                    'sdev': int(m.group(3), 16),
+                    'mask': int(m.group(4), 16) if m.group(4) else 0,
+                })
+    return watches
+
+
+def _query_linux_watches(
+    cfg: Config,
+    watcher_pid: int,
+    *,
+    proc_root: Path,
+    linux_watches_fn: Callable[[int], list[dict[str, int]]] | None = None,
+    run_cmd: Callable[[list[str]], subprocess.CompletedProcess] | None = None,
+) -> tuple[list[dict[str, int]] | None, str | None]:
+    if linux_watches_fn is not None:
+        try:
+            return linux_watches_fn(watcher_pid), None
+        except OSError as err:
+            return None, str(err)
+    try:
+        return read_linux_watches(watcher_pid, proc_root=proc_root), None
+    except PermissionError:
+        runner = (
+            run_cmd
+            if run_cmd is not None
+            else (lambda argv: subprocess.run(argv, capture_output=True, text=True))
+        )
+        cmd = [
+            'sudo', '-n', '/usr/bin/python3', '-I', cfg.trip_script,
+            '--config', cfg.path, '_linux-watches', '--pid', str(watcher_pid),
+        ]
+        try:
+            r = runner(cmd)
+        except (OSError, subprocess.SubprocessError) as err:
+            return None, str(err)
+        if r.returncode != 0:
+            return None, crop((r.stderr or r.stdout).strip(), 200) or f'exit {r.returncode}'
+        try:
+            data = json.loads(r.stdout)
+            return list(data.get('watches') or []), None
+        except ValueError as err:
+            return None, f'invalid JSON from _linux-watches: {err}'
+    except OSError as err:
+        return None, str(err)
+
 
 def place(cfg: Config) -> list[str]:
     out = []
@@ -3443,10 +3668,212 @@ def place(cfg: Config) -> list[str]:
     return out
 
 
-def status(cfg: Config) -> int:
-    """Placeholder until C3; replaced immediately in C3 with closure SHA-256 + fdinfo + E: pipe status."""
-    _ = cfg
-    return 1
+# @beacon[
+#   id=oc-tripwire@status,
+#   slice_labels=opc-tripwire,
+#   kind=ast,
+#   comment=Honest OS-backed status (no sidecar status files): verifies systemd is-active + MainPID I-9 liveness, pinned closure SHA-256 of every commits/<C>/ file against published snapshot C + python3 -I import + published commit match, live Linux /proc/<pid>/fdinfo inotify watches, both-side sentinel presence, E: named-pipe + schtasks status, and halt.lock; exits 0 only when all checks pass.,
+# ]
+def status(
+    cfg: Config,
+    *,
+    install_dir: str | Path = INSTALL_DIR,
+    proc_root: str | Path = '/proc',
+    boot_id_path: str | Path = Path('/proc/sys/kernel/random/boot_id'),
+    source_root: str | Path | None = None,
+    run_systemctl: Callable[..., subprocess.CompletedProcess] | None = None,
+    run_cmd: Callable[[list[str]], subprocess.CompletedProcess] | None = None,
+    linux_watches_fn: Callable[[int], list[dict[str, int]]] | None = None,
+) -> int:
+    proc_path = Path(proc_root)
+    boot_path = Path(boot_id_path)
+    inst_dir = Path(install_dir)
+
+    ok = True
+    service_state = 'drill'
+    watcher_pid = 0
+    proc_state = 'not known'
+
+    if not cfg.drill:
+        try:
+            r_act = systemctl(cfg, 'system', 'is-active', 'oc-tripwire.service', run_systemctl=run_systemctl)
+            service_state = r_act.stdout.strip() or f'not known (exit {r_act.returncode})'
+        except (OSError, subprocess.SubprocessError) as err:
+            service_state = f'not known ({err})'
+        if service_state != 'active':
+            ok = False
+
+        try:
+            r_pid = systemctl(
+                cfg, 'system', 'show', '-p', 'MainPID', '--value', 'oc-tripwire.service',
+                run_systemctl=run_systemctl,
+            )
+            main_pid_str = r_pid.stdout.strip() if r_pid.returncode == 0 else ''
+        except (OSError, subprocess.SubprocessError):
+            main_pid_str = ''
+        watcher_pid = int(main_pid_str) if main_pid_str.isdigit() else 0
+
+        if watcher_pid > 0:
+            wit = capture_witness(watcher_pid, proc=proc_path, boot_id_path=boot_path)
+            if wit is not None:
+                proc_state = read_process(wit['pid'], wit['pid_start'], wit['boot_id'], proc=proc_path, boot_id_path=boot_path)
+            else:
+                proc_state = 'gone' if not (proc_path / str(watcher_pid) / 'stat').exists() else 'not known'
+        else:
+            proc_state = 'gone'
+        if proc_state != 'alive':
+            ok = False
+
+    print(f'Sentinel tripwire · mode {cfg.mode.upper()} (config {cfg.path}) · service {service_state}')
+    print(f'Linux watcher: pid {watcher_pid or "none"} · process {proc_state}')
+
+    # Verify pinned closure SHA-256, isolated python3 -I import, and published snapshot commit match
+    if not cfg.drill:
+        if watcher_pid > 0:
+            cmdline: list[str] = []
+            cmdline_err: str | None = None
+            try:
+                raw_cmd = (proc_path / str(watcher_pid) / 'cmdline').read_bytes()
+                cmdline = [part.decode('utf-8', 'surrogateescape') for part in raw_cmd.split(b'\0') if part]
+            except OSError as err:
+                cmdline_err = str(err)
+
+            if cmdline_err is not None:
+                print(f'Linux watcher closure: not known (cannot read cmdline: {cmdline_err})')
+                ok = False
+            else:
+                if HERE not in sys.path:
+                    sys.path.insert(0, HERE)
+                from published_source import commit_from_cmdline, identity_from_file, latest_published_root
+
+                commit = commit_from_cmdline(cmdline)
+                if not commit:
+                    print(f'Linux watcher closure: pid {watcher_pid} cmdline names no commit-addressed install')
+                    ok = False
+                else:
+                    commit_dir = inst_dir / 'commits' / commit
+                    try:
+                        pub_root = Path(source_root) if source_root is not None else latest_published_root(__file__)
+                    except Exception as err:  # noqa: BLE001
+                        print(f'Published snapshot: not known ({err})')
+                        pub_root = None
+                        ok = False
+
+                    if pub_root is not None:
+                        pub_ident = identity_from_file(pub_root)
+                        if pub_ident is not None and pub_ident.get('commit') != commit:
+                            print(
+                                f"Published snapshot commit mismatch: running {commit}, "
+                                f"published snapshot is {pub_ident.get('commit')}"
+                            )
+                            ok = False
+                        elif pub_ident is not None:
+                            print(f'Published snapshot: commit {commit} matches')
+
+                    for rel_dst, rel_src in CLOSURE_FILES:
+                        installed_file = commit_dir / rel_dst
+                        try:
+                            inst_sha = file_sha256(installed_file)
+                        except OSError as err:
+                            print(f'Linux closure file {installed_file}: not known ({err})')
+                            ok = False
+                            continue
+                        if pub_root is not None:
+                            src_file = pub_root / rel_src
+                            try:
+                                pub_sha = file_sha256(src_file)
+                            except OSError as err:
+                                print(f'Published source file {src_file}: not known ({err})')
+                                ok = False
+                                continue
+                            if inst_sha != pub_sha:
+                                print(f'Closure SHA mismatch on {rel_dst}: installed {inst_sha} != published {pub_sha}')
+                                ok = False
+                            else:
+                                print(f'Linux closure file: {installed_file} · sha256 {inst_sha} (matches C)')
+                        else:
+                            print(f'Linux closure file: {installed_file} · sha256 {inst_sha}')
+
+                    imp_ok, imp_msg = verify_closure_isolated_import(commit_dir)
+                    if not imp_ok:
+                        print(f'Linux closure python3 -I import: FAILED ({imp_msg})')
+                        ok = False
+                    else:
+                        print(f'Linux closure python3 -I import: ok ({commit_dir})')
+        else:
+            print('Linux watcher closure: oc-tripwire.service reports no MainPID')
+            ok = False
+
+    # Linux kernel inotify watches from /proc/<MainPID>/fdinfo
+    watch_keys: set[tuple[int, int]] = set()
+    watches_known = False
+    if watcher_pid > 0:
+        wlist, werr = _query_linux_watches(
+            cfg,
+            watcher_pid,
+            proc_root=proc_path,
+            linux_watches_fn=linux_watches_fn,
+            run_cmd=run_cmd,
+        )
+        if werr is not None or wlist is None:
+            print(f'Linux kernel watches: not known ({werr})')
+            ok = False
+        else:
+            watch_keys = {(w['ino'], w['sdev']) for w in wlist}
+            watches_known = True
+            print(f'Linux kernel watches: {len(wlist)} inotify watch(es) read from /proc/{watcher_pid}/fdinfo')
+    elif not cfg.drill:
+        print('Linux kernel watches: not armed (no watcher MainPID)')
+        if cfg.folders:
+            ok = False
+
+    for folder in cfg.folders:
+        s = cfg.sentinel(folder)
+        present = os.path.exists(s)
+        if watches_known:
+            fk = _stat_watch_key(folder)
+            sk = _stat_watch_key(s) if present else None
+            folder_watched = fk is not None and fk in watch_keys
+            sentinel_watched = sk is not None and sk in watch_keys
+            armed = folder_watched and sentinel_watched
+            wlabel = 'armed' if armed else 'not armed'
+        else:
+            armed = False
+            wlabel = 'not known' if watcher_pid > 0 else 'not armed'
+        ok = ok and present and armed
+        mark = '✅' if present and armed else '⚠️ '
+        print(f"  {mark} {'present' if present else 'MISSING'} · {wlabel} · {s}")
+
+    # Windows watcher file SHA-256 + E: named-pipe & Task Scheduler status
+    ps1 = os.path.join(cfg.windows_dir, WINDOWS_SCRIPT)
+    if cfg.windows_folders or os.path.exists(ps1):
+        try:
+            ps1_sha = file_sha256(ps1)
+            print(f'Windows watcher file: {ps1} · sha256 {ps1_sha}')
+        except OSError as err:
+            print(f'Windows watcher file: {ps1} · not known ({err})')
+            if cfg.windows_folders:
+                ok = False
+
+    w_ok, w_lines = windows_status(cfg, run_cmd=run_cmd)
+    for line in w_lines:
+        print(line)
+    ok = ok and w_ok
+
+    # Halt status from halt.lock ONLY (zero state.json)
+    hl_state, hl_iid, hl_meta = read_halt_lock_file(cfg.halt_lock_path)
+    if hl_state == 'active':
+        since = (hl_meta or {}).get('since') or 'not recorded'
+        rec = (hl_meta or {}).get('record') or 'not recorded'
+        print(f'⛔ HALT IN FORCE: incident {hl_iid} since {since} · record {rec}')
+        print('   resume: oc.sh tripwire resume [--kill-pid P ...] [--force]  (see the record first)')
+        ok = False
+    elif hl_state == 'unreadable':
+        print(f'⛔ HALT LOCK UNREADABLE (fail-closed): {cfg.halt_lock_path}')
+        ok = False
+
+    print('All sentinels present and armed.' if ok else 'Not every check passed (see above).')
+    return 0 if ok else 1
 
 
 # ----------------------------------------------------------------------------------------------- install & closure
@@ -3911,12 +4338,6 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         Watcher(cfg).run()
     return 0
-
-
-def read_linux_watches(pid: int, *, proc_root: str | Path = '/proc') -> list[dict[str, int]]:
-    """Placeholder until C3; replaced immediately in C3 with /proc/<pid>/fdinfo parser."""
-    _ = (pid, proc_root)
-    return []
 
 
 if __name__ == '__main__':
