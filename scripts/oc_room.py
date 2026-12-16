@@ -2375,10 +2375,10 @@ def _format_cutover(answer: dict) -> str:
 #   id=oc-room@main,
 #   slice_labels=opc-room-api,opc-basic,opc-mail,
 #   kind=ast,
-#   comment=CLI entry point for Destination 2 oc.sh room: opens strict Room.open for reads and Store.open(create=False) for I-3 attested writes (only cutover --apply creates via apply_7a); isolates relay roots, session, and cutover --apply; routes core program/session/seat/mail/allocator/export-mirrors and retained subsystem verbs with typed exits (2 invalid_argument, 3 auth/identity refusal, 4 conflict/store_missing, 5 unknown_coverage/not_known, 75 stale_build).,
+#   comment=CLI entry point for Destination 2 oc.sh room: opens strict Room.open for reads and Store.open(create=False) for I-3 attested writes including mail resolve (only cutover --apply creates via apply_7a); isolates relay roots, session, and cutover --apply; uses the current Mail error vocabulary without retired CutoverBlocked or MailNotLive imports and propagates core resolution refusals through typed JSON/text exits (2 invalid_argument, 3 auth/identity refusal, 4 conflict/store_missing, 5 unknown_coverage/not_known, 75 stale_build).,
 # ]
 def main(argv=None, *, env=None, wf_factory=None) -> int:
-    """Parse arguments, open strict read-only Room or existing writable Store, dispatch once, and emit JSON/text."""
+    """Dispatch once through Room or an existing writable Store, using current Mail errors and typed JSON/text."""
     argv = list(sys.argv[1:] if argv is None else argv)
     room, verb, as_json = None, "room", "--json" in argv
     try:
@@ -2468,7 +2468,7 @@ def main(argv=None, *, env=None, wf_factory=None) -> int:
     from engine.identity import IdentityRefused
     from engine.mark import MarkConflictError, MarkMigrationPendingError, MarkNotFoundError
     from engine.msg import (
-        CutoverBlocked, InvalidEnvelope, InvalidRecipient, InvalidTransition, MailNotLive, UnauthorizedAction,
+        InvalidEnvelope, InvalidRecipient, InvalidTransition, UnauthorizedAction,
     )
     from engine.prog import ProgConflict, ProgNotFound
     from engine.relay.store import RelayConflict, RelayInvalidRecord, RelayNotFound, RelayNotMigrated, RelayOwnerAlive
@@ -2502,16 +2502,12 @@ def main(argv=None, *, env=None, wf_factory=None) -> int:
         answer = _failure("not_found", str(error))
     except ProgConflict as error:
         answer = _failure("conflict", str(error))
-    except CutoverBlocked as error:
-        answer = _failure("cutover_blocked", str(error))
     except MarkMigrationPendingError as error:
         answer = _failure("mark_migration_pending", str(error))
     except MarkConflictError as error:
         answer = _failure("conflict", str(error))
     except MarkNotFoundError as error:
         answer = _failure("not_found", str(error))
-    except MailNotLive as error:
-        answer = _failure("mail_not_live", str(error))
     except (ValueError, InvalidRecipient, InvalidEnvelope) as error:
         answer = _failure("invalid_argument", str(error))
     except UnauthorizedAction as error:
