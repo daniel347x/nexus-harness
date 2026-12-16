@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Explicit protected export and archival deletion of one sealed program root (U7-P4).
+"""Explicit protected export, archival deletion, and receipt recording for one sealed program root (U7-P4).
 
     oc.sh archive_sealed "[ap:P]" [--apply]
+    oc.sh archive_sealed "[ap:P]" --record-receipt FILE [--apply]
 
-Dry run by default. Attests role:primary via aligned I-3, checks Room.program(P).lifecycle
-== "sealed", zero active Room.marks(kind="keep", subject="program:[ap:P]"), and zero open
-sessions in Room.open_sessions(program=P, live=False) (including OpenCode process ==
-"not known"), runs a non-deduplicated cache refresh, distinguishes positive archived=True
-(already_archived, exit 0) from unreadable (source_not_found, exit 1) and transient
-(source_transient_error, exit 1), exports verified using -retry-N without overwriting kept
-files, verifies a witness non-deduplicated refresh + comparable() check, and deletes strictly
-via oc_freeze.archive_delete with unconditional verified_export.
+Dry run by default. Attests role:primary via aligned I-3 (or kernel-attested job:oc-archive-daily
+for confirmed_delete), checks Room.program(P).lifecycle == "sealed", zero active
+Room.marks(kind="keep", subject="program:[ap:P]"), and zero open sessions in
+Room.open_sessions(program=P, live=False) (including OpenCode process == "not known"), runs a
+non-deduplicated cache refresh, distinguishes positive archived=True (already_archived, exit 0)
+from unreadable (source_not_found, exit 1) and transient (source_transient_error, exit 1),
+exports verified using -retry-N without overwriting kept files, verifies a witness
+non-deduplicated refresh + comparable() check, deletes strictly via oc_freeze.archive_delete with
+unconditional verified_export, and records operations.program_archives (basis='confirmed_delete')
+in one short Store transaction outside SQLite I/O. With --record-receipt FILE, verifies FILE via
+nexus_adapter.read_archive_export and hashes its bytes outside SQLite, then writes
+operations.program_archives (basis='operator_observed') on --apply.
 
 Also exports the shared verified-export and comparison helpers consumed by oc_carry_forward.
 """
@@ -19,6 +24,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import defaultdict
+import hashlib
 import html
 import json
 import os
@@ -48,6 +54,7 @@ __all__ = [
     "newest_modified",
     "parent_id",
     "read_export_file",
+    "record_sealed_receipt",
     "records_of",
     "retry_path",
     "title_of",
@@ -231,11 +238,11 @@ async def _witness_records(wf: Any, root_id: str, *, library_dir: str | Path | N
 # -----------------------------------------------------------------------------
 
 
-def _check_room_sealed_and_unkept(prog_handle: str, *, room: Any = None) -> dict[str, Any]:
+def _check_room_sealed_and_unkept(prog_handle: str, *, room: Any = None, store: Any = None) -> dict[str, Any]:
     from engine.room import Room
 
-    opened = Room.open() if room is None else None
-    active = opened if opened is not None else room
+    opened = Room.open() if (room is None and store is None) else None
+    active = room if room is not None else (Room.over(store) if store is not None else opened)
     try:
         prog_ans = active.program(prog_handle, live=False)
         if not isinstance(prog_ans, dict) or prog_ans.get("ok") is not True or prog_ans.get("error"):
@@ -345,6 +352,94 @@ def _check_room_sealed_and_unkept(prog_handle: str, *, room: Any = None) -> dict
 
 
 # -----------------------------------------------------------------------------
+# Writable Store opener and operations.program_archives publication (F8 §11:88)
+# -----------------------------------------------------------------------------
+
+
+def _open_writable_store(store: Any = None, room: Any = None) -> tuple[Any, Any]:
+    """Return (writable_store, opened_store_to_close) without writing through a read-only Store."""
+    from engine.store import Store
+
+    opened_store = None
+    active_store = store
+    if active_store is not None and getattr(active_store, "read_only", False):
+        store_path = getattr(active_store, "path", None)
+        opened_store = Store.open(store_path) if store_path is not None else Store.open()
+        active_store = opened_store
+    if active_store is None and room is not None:
+        room_store = getattr(room, "store", None)
+        if room_store is not None:
+            if getattr(room_store, "read_only", False):
+                room_path = getattr(room_store, "path", None)
+                opened_store = Store.open(room_path) if room_path is not None else Store.open()
+                active_store = opened_store
+            else:
+                active_store = room_store
+    if active_store is None:
+        opened_store = Store.open()
+        active_store = opened_store
+    return active_store, opened_store
+
+
+def _attest_unit_archive_actor(env: Mapping[str, Any] | None, *, act: str) -> str:
+    from engine import identity
+    from engine.identity import IdentityRefused
+
+    try:
+        unit_kind, bare_unit = identity.attested_unit(environ=env)
+        actors = identity.load_non_session_actors()
+    except IdentityRefused as error:
+        raise SealedArchiveRefused(error.code, error.message) from None
+    actor_row = actors.get(f"{bare_unit}.service")
+    if actor_row is None or act not in actor_row["acts"]:
+        raise SealedArchiveRefused(
+            "act_not_listed",
+            f"{unit_kind}:{bare_unit} does not list act {act!r} in config/field_ownership.toml",
+        )
+    return f"{unit_kind}:{bare_unit}"
+
+
+def _record_program_archive_row(
+    *,
+    store: Any,
+    room: Any,
+    program: str,
+    archive_path: str,
+    archive_sha256: str,
+    basis: str,
+    attested_actor: bool = False,
+    act: str | None = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Record one verified whole-program archive row in operations.program_archives in one short tx."""
+    from engine.operations import schema as operations_schema
+    from engine.operations.store import record_program_archive
+    from engine.state import StateRefused
+
+    active_store, opened_store = _open_writable_store(store, room)
+    try:
+        operations_schema.ensure(active_store)
+        try:
+            return record_program_archive(
+                active_store,
+                program=program,
+                archive_path=archive_path,
+                archive_sha256=archive_sha256,
+                basis=basis,
+                attested_actor=attested_actor,
+                act=act,
+                env=env,
+                now=now,
+            )
+        except StateRefused as error:
+            raise SealedArchiveRefused(error.code, error.message) from None
+    finally:
+        if opened_store is not None:
+            opened_store.close()
+
+
+# -----------------------------------------------------------------------------
 # Explicit sealed-root protected export & archive_delete
 # -----------------------------------------------------------------------------
 
@@ -353,7 +448,7 @@ def _check_room_sealed_and_unkept(prog_handle: str, *, room: Any = None) -> dict
 #   id=oc-archive-sealed@export_sealed_root,
 #   slice_labels=opc-archive,opc-history,
 #   kind=ast,
-#   comment=Explicit protected export and deletion of one sealed program root: attests role:primary via aligned I-3 (or receives attested daily-job actor), enforces Room.program lifecycle=='sealed', zero active Room.marks(kind='keep'), and zero unclosed sessions in Room.open_sessions(program=P, live=False) fail-closed (including OpenCode process=='not known', paging if paginated) without any private lock, runs non-deduplicated cache.refresh + oc_seal_status.read_root (positive archived=True exits 0 as already_archived with zero CH-P-16 echo; unreadable refuses source_not_found; transient refuses source_transient_error), checks NEXUS freeze register pins/register integrity, computes canonical <stem>.json directly before retry_path (-retry-1/-retry-2) without overwriting kept files, runs witness cache.refresh + comparable() check, and deletes strictly via oc_freeze.archive_delete keeping the verified file on refusal or lost reply.,
+#   comment=Explicit protected export and deletion of one sealed program root: attests role:primary via aligned I-3 (or attested daily-job actor), enforces Room.program lifecycle=='sealed', zero active Room.marks(kind='keep'), and zero unclosed sessions in Room.open_sessions(program=P, live=False) fail-closed (including OpenCode process=='not known', paging if paginated) without any private lock, runs non-deduplicated cache.refresh + oc_seal_status.read_root (positive archived=True exits 0 as already_archived with zero CH-P-16 echo and zero store writes; unreadable refuses source_not_found; transient refuses source_transient_error), checks NEXUS freeze register pins/register integrity, computes canonical <stem>.json directly before retry_path (-retry-1/-retry-2) without overwriting kept files, runs witness cache.refresh + comparable() check, deletes strictly via oc_freeze.archive_delete keeping the verified file on refusal or lost reply, then outside SQLite hashes local_path and records operations.program_archives (basis='confirmed_delete') in one short Store transaction.,
 # ]
 async def export_sealed_root(
     wf: Any,
@@ -365,15 +460,24 @@ async def export_sealed_root(
     env: Mapping[str, Any] | None = None,
     library_dir: str | Path | None = None,
     actor: str | None = None,
+    attested_actor: bool = False,
+    archive_act: str | None = None,
+    now: float | None = None,
 ) -> dict[str, Any]:
     """Archive one explicitly named sealed program root fail-closed."""
     prog_handle, core = _canonical_program(program)
-    who = (
-        actor
-        if actor is not None
-        else cut.attest_caller(required_seats=("role:primary",), store=store, env=env)
-    )
-    pdata = _check_room_sealed_and_unkept(prog_handle, room=room)
+    eff_act = (archive_act or "archive_program") if attested_actor else None
+    if actor is not None:
+        who = actor
+    elif attested_actor:
+        who = _attest_unit_archive_actor(env, act=eff_act or "archive_program")
+    else:
+        who = cut.attest_caller(
+            required_seats=("role:primary",),
+            store=(store if store is not None else getattr(room, "store", None)),
+            env=env,
+        )
+    pdata = _check_room_sealed_and_unkept(prog_handle, room=room, store=store)
 
     await cut.cache_refresh(wf)
     root = await status.read_root(wf, prog_handle)
@@ -500,6 +604,19 @@ async def export_sealed_root(
             )
 
         outcome = "archived"
+        archive_sha256 = hashlib.sha256(local_path.read_bytes()).hexdigest()
+        archive_row = _record_program_archive_row(
+            store=store,
+            room=room,
+            program=prog_handle,
+            archive_path=str(local_path),
+            archive_sha256=archive_sha256,
+            basis="confirmed_delete",
+            attested_actor=attested_actor,
+            act=eff_act,
+            env=env,
+            now=now,
+        )
         from workflowy_read import archive_states
 
         states = await archive_states(wf)
@@ -514,6 +631,8 @@ async def export_sealed_root(
             "nodes": ack["node_count"],
             "bytes_written": ack.get("bytes_written"),
             "nodes_sha256": ack.get("nodes_sha256"),
+            "archive_sha256": archive_sha256,
+            "program_archive": archive_row,
             "archive_states": states,
             "by": who,
         }
@@ -521,6 +640,80 @@ async def export_sealed_root(
         if installed and outcome not in ("archived", "exported_not_deleted"):
             local_path.unlink(missing_ok=True)
         raise
+
+
+# @beacon[
+#   id=oc-archive-sealed@record_sealed_receipt,
+#   slice_labels=opc-archive,opc-history,
+#   kind=ast,
+#   comment=Explicit primary receipt recording (oc.sh archive_sealed [ap:P] --record-receipt FILE [--apply]): attests role:primary via aligned I-3, checks Room.program lifecycle=='sealed', zero active keep marks, and zero open sessions, translates FILE via nexus_adapter.windows_to_wsl, verifies it via nexus_adapter.read_archive_export and hashes its bytes strictly outside SQLite, and writes operations.program_archives (basis='operator_observed') in one short Store transaction on --apply (idempotent on exact repeat, refuses already_archived on conflict, zero CH-P-16 read_root check).,
+# ]
+def record_sealed_receipt(
+    program: str,
+    receipt_file: str | Path,
+    *,
+    apply: bool = False,
+    room: Any = None,
+    store: Any = None,
+    env: Mapping[str, Any] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Verify an existing export file outside SQLite and record basis='operator_observed' in program_archives."""
+    prog_handle, core = _canonical_program(program)
+    if not isinstance(receipt_file, (str, os.PathLike)) or not str(os.fspath(receipt_file)).strip():
+        raise SealedArchiveRefused("invalid_argument", f"receipt_file must be a non-empty path, got {receipt_file!r}")
+
+    who = cut.attest_caller(
+        required_seats=("role:primary",),
+        store=(store if store is not None else getattr(room, "store", None)),
+        env=env,
+    )
+    _check_room_sealed_and_unkept(prog_handle, room=room, store=store)
+
+    local_path = nexus_adapter.windows_to_wsl(receipt_file)
+    try:
+        exported = nexus_adapter.read_archive_export(local_path)
+    except nexus_adapter.NexusAdapterError as error:
+        raise SealedArchiveRefused(error.code, error.message) from None
+    try:
+        archive_sha256 = hashlib.sha256(local_path.read_bytes()).hexdigest()
+    except OSError as error:
+        raise SealedArchiveRefused("unreadable", f"cannot read {local_path}: {error}") from None
+
+    if not apply:
+        return {
+            "outcome": "would_record_receipt",
+            "program": prog_handle,
+            "core": core,
+            "local_file": str(local_path),
+            "archive_sha256": archive_sha256,
+            "nodes": exported.node_count,
+            "basis": "operator_observed",
+            "by": who,
+        }
+
+    row = _record_program_archive_row(
+        store=store,
+        room=room,
+        program=prog_handle,
+        archive_path=str(local_path),
+        archive_sha256=archive_sha256,
+        basis="operator_observed",
+        attested_actor=False,
+        env=env,
+        now=now,
+    )
+    return {
+        "outcome": "recorded_receipt",
+        "program": prog_handle,
+        "core": core,
+        "local_file": str(local_path),
+        "archive_sha256": archive_sha256,
+        "nodes": exported.node_count,
+        "basis": "operator_observed",
+        "program_archive": row,
+        "by": who,
+    }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -532,6 +725,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("program", help="sealed program handle [ap:CORE]")
     parser.add_argument("--apply", action="store_true", help="export verified and delete (default: dry run)")
     parser.add_argument("--library-dir", type=Path, default=None, help="explicit ManagerLibrary directory")
+    parser.add_argument(
+        "--record-receipt",
+        type=str,
+        default=None,
+        metavar="FILE",
+        help="verify an existing export file and record operator_observed in operations.program_archives",
+    )
     args = parser.parse_args(argv)
 
     async def _run():
@@ -541,7 +741,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return await export_sealed_root(wf, args.program, apply=args.apply, library_dir=args.library_dir)
 
     try:
-        result = asyncio.run(_run())
+        if args.record_receipt is not None:
+            result = record_sealed_receipt(args.program, args.record_receipt, apply=args.apply)
+        else:
+            result = asyncio.run(_run())
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         return 0
     except (SealedArchiveRefused, Hold, cut.CutRefused, ValueError, RuntimeError, OSError) as error:
