@@ -329,8 +329,7 @@ class Directory:
         labels = ('l.line, l.line_basis, l.serves, l.kind, l.component'
                   if self.lines_ok else 'NULL, NULL, NULL, NULL, NULL')
         sql = (f'SELECT s.id, s.backend, s.program_root, s.stamp_program, p.unit_kind, p.name, s.seat_role, s.title, '
-               f's.parent_session, s.stamp_launcher, s.first_call, s.last_call, s.model, {row}, {labels}, '
-               "json_extract(s.metadata, '$.accounting_owner') "
+               f's.parent_session, s.stamp_launcher, s.first_call, s.last_call, s.model, {row}, {labels} '
                'FROM sessions s LEFT JOIN programs p ON p.id = s.program_root '
                'LEFT JOIN session_rows_read r ON r.session_id = s.id '
                + ('LEFT JOIN session_lines l ON l.session_id = s.id' if self.lines_ok else ''))
@@ -342,15 +341,14 @@ class Directory:
         resolved = []
         ap_handles = set()
         for (sid, backend, root, stamp_program, unit_kind, pname, role, title, parent, launcher, first, last, model,
-             code, line, basis, serves, kind, component, owner) in raw:
+             code, line, basis, serves, kind, component) in raw:
             program = usage._program(root, stamp_program)
             via = None
             if not program and (fork := usage._fork_id(root)) in self.links:
                 program, via = self.links[fork], 'forklift'
                 self.attached += 1
             if not program:
-                program = 'lane:' + usage._lane({'program_root': root, 'stamp_launcher': launcher,
-                                                 'accounting_owner': owner})
+                program = 'lane:' + usage._lane({'program_root': root, 'stamp_launcher': launcher})
             if not self.lines_ok:
                 raw_role = (role or '').strip()
                 kind = raw_role if raw_role and raw_role != lines.NOT_RECORDED else lines.NOT_RECORDED

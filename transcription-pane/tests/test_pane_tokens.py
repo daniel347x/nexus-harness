@@ -29,7 +29,8 @@ import usage_db_lines  # noqa: E402
 import usage_db_quota  # noqa: E402
 import usage_db_sources  # noqa: E402
 from usage_db_store import (  # noqa: E402
-    SCHEMA_VERSION, SCHEMA_VERSION_KEY, classify_quota_window, connect, state_put, update_session_bounds,
+    SCHEMA_VERSION, SCHEMA_VERSION_KEY, attribution_kind_of, classify_quota_window, connect, state_put,
+    update_session_bounds,
 )
 
 T0, H = 1_800_000_000.0, 3600.0          # 2027-01-15T08:00:00Z, on every bucket's grid
@@ -294,13 +295,17 @@ def test_programs_quick_full_and_named_select_and_filters_narrow(ledger):
     assert picker[FULL]['life']['trips'] == 17 and picker[FULL]['trips'] == 4 and picker[FULL]['life']['first'] == T0 - 6 * H + 10
 
 
-def add_lane_session(path, sid, root, owner, at=T0 + 800):
-    """One session and one known round trip, then the labels a build would write: a birth-stamped accounting_owner."""
+def add_lane_session(path, sid, root, *, at=T0 + 800, metadata=None):
+    """One session and one known round trip, then the labels a build would write: first-class v7 program_root."""
     from engine.room import Room
     from engine.store import Store
+    attr_kind = attribution_kind_of(root)
     with closing(connect(path)) as db:
-        db.execute('INSERT INTO sessions(id, backend, program_root, seat_role, title, metadata) VALUES (?,?,?,?,?,?)',
-                   (sid, 'claude', root, 'desk', 'Desk-007 · wake', json.dumps({'accounting_owner': owner})))
+        db.execute('INSERT INTO sessions(id, backend, program_root, seat_role, title, attribution_kind, '
+                   'attribution_source, attribution, metadata) VALUES (?,?,?,?,?,?,?,?,?)',
+                   (sid, 'claude', root, 'desk', 'Desk-007 · wake', attr_kind,
+                    'room' if root else 'unattributed', 'Room session record' if root else 'not recorded',
+                    None if metadata is None else json.dumps(metadata)))
         db.execute('INSERT INTO calls(id, session_id, timestamp, provider, model, input_uncached, cache_read, cache_write, '
                    'output, usage_known, model_start, model_end) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                    (sid + '-1', sid, at, 'anthropic', 'claude-opus-5-5', 10, 20, 30, 40, 1, at - 2, at))
@@ -310,25 +315,30 @@ def add_lane_session(path, sid, root, owner, at=T0 + 800):
         db.commit()
 
 
-def test_a_birth_stamped_accounting_owner_files_its_session_under_that_lane(ledger):
-    """The directory passes the session's metadata accounting_owner into oc_view_usage._lane: a job-shaped root whose birth
-    stamp names a lane (desk, engine, memory, proxy …) renders under that lane, not as unattributed."""
-    add_lane_session(ledger, 'desk7', 'job:manager-label:255:[ap:DESKAA]', 'desk')
+def test_a_lane_program_root_files_its_session_under_that_lane_and_ignores_dead_metadata(ledger):
+    """On v7, a lane session routes strictly from its first-class program_root ('lane:<key>'), never from dead
+    sessions.metadata.accounting_owner (which has no v7 writer)."""
+    add_lane_session(ledger, 'desk7', 'lane:desk')
+    add_lane_session(ledger, 'desk_dead_meta', 'job:manager-label:255:[ap:DESKAA]', at=T0 + 850,
+                     metadata={'accounting_owner': 'desk'})
     answer = ask(ledger, ALL)
     rows = {row['key']: row for row in answer['rows']}
     assert rows['lane:desk']['trips'] == 1 and rows['lane:desk']['label'] == 'Desk agent'
     assert 'lane:desk' in {program['key'] for program in answer['programs']}
     picker = {program['key']: program for program in answer['programs']}
     assert picker['lane:desk']['lane'] is True and picker['lane:desk']['life']['trips'] == 1
-    assert ask(ledger, ALL, programs=['lane:desk'])['totals']['trips'] == 1            # a birth-stamped lane is a planned lane
+    assert ask(ledger, ALL, programs=['lane:desk'])['totals']['trips'] == 1            # a v7 lane root is a planned lane
+    # Dead metadata.accounting_owner on a job root is never consulted: desk_dead_meta stays unattributed.
+    unattrib = ask(ledger, ALL, programs=['lane:unattributed'], groupBy=['session'])
+    assert 'desk_dead_meta' in {row['key'] for row in unattrib['rows']}
 
 
 def test_a_lane_program_takes_the_lane_shape_label(ledger):
-    """A program the ledger labels `lane` (a birth-stamped standing or duty owner) is its own shape: label, one line, own row."""
+    """A program the ledger labels `lane` (a standing or duty lane root) is its own shape: label, one line, own row."""
     with closing(connect(ledger)) as db:
         db.execute("INSERT INTO programs(id, name, unit_kind) VALUES ('lane:desk', 'Desk', 'lane')")
         db.commit()
-    add_lane_session(ledger, 'desk8', 'lane:desk', 'desk', at=T0 + 900)
+    add_lane_session(ledger, 'desk8', 'lane:desk', at=T0 + 900)
     shapes = {row['key']: row for row in ask(ledger, ALL, groupBy=['shape'])['rows']}
     assert shapes['lane']['label'] == 'lanes' and shapes['lane']['trips'] == 1 and shapes['lane']['tag'] == 'value'
     one = ask(ledger, ALL, programs=['lane:desk'])
@@ -1197,9 +1207,9 @@ INBOX19, INBOX18, ALLOC, HELPJOB, QUIET, ANCIENT = 'ses_inbox19', 'ses_inbox18',
 OLD_PROGRAM, ANCIENT_PROGRAM = '[ap:OLDPRG]', '[ap:ANCNTP]'
 # (id, root, program kind, seat role, stamp row, title): what a Running list holds beside programs
 RUNNING_SESSIONS = [
-    (INBOX19, 'job:manager-label:255:[ap:INBX19]', 'job', 'inbox agent', 'MGR_TOOL.inbox', '▸ ⚡ quick worker · Inbox-019'),
-    (INBOX18, 'job:manager-label:255:[ap:INBX18]', 'job', 'inbox agent', 'MGR_TOOL.inbox', '▸ ⚡ quick worker · Inbox-018'),
-    (ALLOC, 'job:manager-label:255:[ap:ALLC13]', 'job', 'allocator', 'MGR_TOOL.allocator', '▸ ⚡ quick worker · Allocator-013'),
+    (INBOX19, 'lane:inbox', 'lane', 'inbox agent', 'MGR_TOOL.inbox', '▸ ⚡ quick worker · Inbox-019'),
+    (INBOX18, 'lane:inbox', 'lane', 'inbox agent', 'MGR_TOOL.inbox', '▸ ⚡ quick worker · Inbox-018'),
+    (ALLOC, 'lane:allocator', 'lane', 'allocator', 'MGR_TOOL.allocator', '▸ ⚡ quick worker · Allocator-013'),
     (HELPJOB, 'job:manager-label:255:[ap:HLPJOB]', 'job', 'helper', 'HELPER.Implementer', '▸ ⚡ quick helper · [ap:HLPJOB] · helper · a sweep'),
     (QUIET, 'job:manager-label:255:[ap:QUIETJ]', 'job', 'quick worker', None, '▸ ⚡ quick worker · a job gone quiet'),
     (ANCIENT, 'job:manager-label:200:[ap:ANCNTJ]', 'job', 'quick worker', None, '▸ ⚡ quick worker · long ago'),
@@ -1217,19 +1227,17 @@ RUNNING_AT = {cid: (len(CALLS) + n, sid, at) for n, (cid, sid, at) in enumerate(
 
 def add_running(path):
     """What a Running list shows beside the two programs: two inbox agents and an allocator (standing agents, each its own
-    quick worker), a quick job's helper, a job with no round trip since 30 hours before the window, another ten days
+    lane root), a quick job's helper, a job with no round trip since 30 hours before the window, another ten days
     ago, and two programs last heard two and twenty days ago. Labelled and bounded again, as a build does."""
     from engine.room import Room
     from engine.store import Store
-    owners = {INBOX19: 'standing:inbox', INBOX18: 'standing:inbox', ALLOC: 'standing:allocator'}
     db = connect(path)
     for sid, root, unit_kind, role, row, title in RUNNING_SESSIONS:
         db.execute('INSERT OR IGNORE INTO programs(id, name, unit_kind) VALUES (?,?,?)', (root, title, unit_kind))
-        meta = {'accounting_owner': owners[sid]} if sid in owners else {}
         db.execute('INSERT INTO sessions(id, backend, program_root, conductor_number, seat_role, stamp_row, parent_session, title, '
-                   'metadata, model) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                   'attribution_kind, attribution_source, attribution, model) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
                    (sid, 'opencode' if sid.startswith('ses_') else 'claude', root, 1 if role == 'Conductor' else None, role, row, None,
-                    title, json.dumps(meta), 'claude-opus-5-5'))
+                    title, attribution_kind_of(root), 'room', 'Room session record', 'claude-opus-5-5'))
     for cid, (index, sid, at) in RUNNING_AT.items():
         fresh, read, write, output = tokens_of(index)
         db.execute('INSERT INTO calls(id, session_id, timestamp, provider, model, thinking_level, billing_account, input_uncached, '
