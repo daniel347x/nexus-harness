@@ -42,6 +42,8 @@ MANAGER_SESSIONS_DOCK = 'adee3c89-5cf4-4c77-8887-a7c08b28f5cf'
 # oc_archive_cut.SCRY_DIR; do not import its Workflowy client/planner to stat files.
 SCRY_DIR = Path('/mnt/c/tmp')
 CLAUDE_TASK_OUTPUT_ROOT = Path('/tmp/claude-1000')
+OPENCODE_NATIVE_DIR_REL = Path('.local/share/opencode')
+OPENCODE_DB_NAME = 'opencode.db'
 UTC = timezone.utc
 RESULT_RE = re.compile(r'^measure-\d{8}T\d{6}\.\d{6}Z\.json$')
 LOG_RE = re.compile(r'^workflowy-mcp-server-(\d+)\.log$')
@@ -93,7 +95,7 @@ METHODS = {
     'cache': 'Manifest-named base snapshot parsed once and classified by iterative parent ancestry using locked Room.programs(include_sealed=True, live=False) + leading_ap; journals are stat-only, not replayed.',
     'downloads': 'Daemon local log start-to-first-end refresh cycles include joins, waits, publication and result sending, not standalone HTTP downloads.',
     'archive': 'Stat-only admission of immediate non-hidden regular JSON files, with all other regular files counted recursively.',
-    'watch': 'Recursive regular-file lstat totals without symlink following for 24 fixed locations (including archive daily/carry/cuts.jsonl/measure); totals sum top-level rows, excluding subsets marked included_in.',
+    'watch': 'Recursive regular-file lstat totals without symlink following for 23 fixed locations (including archive daily/carry/cuts.jsonl/measure); totals sum top-level rows, excluding subsets marked included_in.',
     'trimming': 'Read-only WAL-aware SQLite page/freelist and dbstat per-table measurements for engine.sqlite3, archive.sqlite3 (claude/opencode/antigravity), and remaining host.sqlite3 tables, plus recursive lstat sizes of the Claude, OpenCode, and Antigravity native stores.',
 }
 
@@ -626,16 +628,21 @@ def measure_archive(runtime):
     return result
 
 
-def owner_paths():
+def opencode_native_paths(home=None) -> tuple[Path, Path]:
+    """Return OpenCode's native store root and DB path under home (stat-only; never opened)."""
+    root = (Path(home) if home is not None else Path.home()) / OPENCODE_NATIVE_DIR_REL
+    return root, root / OPENCODE_DB_NAME
+
+
+def owner_paths(home=None):
     # These modules define paths at import, but start no owner/service or writer.
     from claude_headless import host
-    import oc_search
-    import oc_telemetry
-    return Path(host.STATE_ROOT), Path(oc_search.DB), Path(oc_telemetry.CACHE_DIR)
+    _, opencode_db = opencode_native_paths(home)
+    return Path(host.STATE_ROOT), opencode_db
 
 
 def measure_watch(settings, runtime, owners, *, home=None):
-    host, db, telemetry = owners
+    host, db = owners
     home_dir = Path(home) if home is not None else Path.home()
     state = home_dir / '.local/state/opencode-companion'
     history, measure_dir = Path(settings.archive_path), Path(settings.measure_dir)
@@ -687,10 +694,9 @@ def measure_watch(settings, runtime, owners, *, home=None):
     row = add('host_store', 'claude_headless.host.STATE_ROOT', [host])
     row['parts'] = {name: walk_files([host / name]) for name in ('host.sqlite3', 'host.sqlite3-wal')}
     add('claude_projects', 'Claude Code native transcripts/tool-results', [home_dir / '.claude/projects'])
-    row = add('opencode_db', 'oc_search.DB', [db, Path(str(db) + '-wal'), Path(str(db) + '-shm')])
+    row = add('opencode_db', 'OpenCode native store', [db, Path(str(db) + '-wal'), Path(str(db) + '-shm')])
     row['parts'] = {suffix or 'main': walk_files([Path(str(db) + suffix)]) for suffix in ('', '-wal', '-shm')}
     add('opencode_tool_output', 'OpenCode tool-output', [db.parent / 'tool-output'])
-    add('telemetry', 'oc_telemetry.CACHE_DIR', [telemetry])
     # proxy/stream_observation.py: usage_dir default, not a second usage writer.
     from usage_db_sources import tap_files
     add('openai_usage_log', 'proxy.stream_observation usage_dir default', tap_files(state))
@@ -911,8 +917,7 @@ def measure_trimming(settings, host_root, *, engine_path=None, opencode_db=None,
     archive_path = Path(settings.archive_path)
     host_path = Path(host_root) / 'host.sqlite3'
     if opencode_db is None:
-        import oc_search
-        opencode_root = Path(oc_search.DB).parent
+        opencode_root, _ = opencode_native_paths(home_dir)
     else:
         opencode_root = Path(opencode_db).parent
 
@@ -1000,7 +1005,7 @@ def summary_line(result, path):
 #   id=opc-archive@oc_archive.measure,
 #   slice_labels=opc-basic,opc-archive,
 #   kind=ast,
-#   comment=Read-only storage and cache census with per-section costs: Room-backed manifest base cache, daemon refresh cycles, archive files, 24-row disk watch (including archive daily/carry/cuts.jsonl/measure), and dbstat retained-store/native-store trimming measurements; zero subprocess timeouts, zero source mutations.,
+#   comment=Read-only storage and cache census with per-section costs: Room-backed manifest base cache, daemon refresh cycles, archive files, 23-row disk watch (including archive daily/carry/cuts.jsonl/measure), and dbstat retained-store/native-store trimming measurements; zero subprocess timeouts, zero source mutations.,
 # ]
 def measure(settings=None, *, runtime_dir=None, now=None, room=None, engine_path=None, home=None) -> dict:
     """Measure original local sources without writing (SQLite's read index excepted).
@@ -1031,7 +1036,7 @@ def measure(settings=None, *, runtime_dir=None, now=None, room=None, engine_path
             raise ValueError('git HEAD was empty')
     except (OSError, subprocess.SubprocessError, ValueError) as error:
         problems.append({'section': 'code', 'status': 'unreadable', 'detail': short(error)})
-    owners = owner_paths()
+    owners = owner_paths(home=home)
     result = {'schema': RESULT_SCHEMA, 'version': RESULT_VERSION, 'measured_at': iso(now),
               'finished_at': None, 'line': None, 'code': code,
               'zone': {'name': local.tzname(), 'utc_offset_seconds': int(local.utcoffset().total_seconds())},
@@ -1059,7 +1064,7 @@ def measure(settings=None, *, runtime_dir=None, now=None, room=None, engine_path
         if part['status'] != 'ok':
             problems.append({'section': 'trimming.' + key, 'status': part['status'], 'detail': part['detail']})
     problems.append({'section': 'archive.memory', 'status': 'not_observed', 'detail': result['archive']['memory']['detail']})
-    # At most 2 code + 5 section + 24 row + 4 part + 1 memory problems = 36;
+    # At most 2 code + 5 section + 23 row + 4 part + 1 memory problems = 35;
     # the fixed vocabulary fits the <=40 contract without dropping any problem.
     result['line'] = summary_line(result, None)
     result['finished_at'] = iso(datetime.now(UTC))
