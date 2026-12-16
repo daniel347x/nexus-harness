@@ -378,27 +378,16 @@ def _preview_batch_items(room: Room, store: Any, from_messages: Sequence[int]) -
 
         out: list[dict[str, Any]] = []
         for root_id, src_id in expanded:
-            done_rows = snap.read(
-                "SELECT 1 FROM desk_run_items INDEXED BY desk_run_items_root_source "
-                "WHERE root_message_id = ? AND source_message_id = ? AND state = 'done' LIMIT 1",
-                (root_id, src_id),
-            )
-            if done_rows:
+            status = _room_ok(room.desk_item_status(root_id, src_id, tx=snap))["data"]
+            if status["done"]:
                 continue
-            open_item = _room_ok(room.desk_open_item_for_root(root_id, tx=snap))["data"]
-            if open_item is not None:
-                raise StateRefused("item_claimed", f"root M-{root_id} is already open in Desk run {open_item['run_id']}")
-            rel_rows = snap.read(
-                "SELECT run_id FROM desk_run_items INDEXED BY desk_run_items_root_released "
-                "WHERE root_message_id = ? AND state = 'released' ORDER BY run_id DESC LIMIT 1",
-                (root_id,),
-            )
-            prior_rel = rel_rows[0]["run_id"] if rel_rows else None
+            if status["open_run_id"] is not None:
+                raise StateRefused("item_claimed", f"root M-{root_id} is already open in Desk run {status['open_run_id']}")
             root_msg = _room_ok(room.message(root_id, tx=snap))["data"]
             out.append({
                 "root_message_id": root_id,
                 "source_message_id": src_id,
-                "prior_released_run_id": prior_rel,
+                "prior_released_run_id": status["prior_released_run_id"],
                 "root_message": root_msg,
                 "program": _program_from_message(root_msg),
             })
@@ -1390,6 +1379,9 @@ def cmd_status(
                 s_res = room.session(holder, live=False)
                 if s_res.get("ok") and isinstance(s_res.get("data"), Mapping):
                     covered_seq = int(s_res["data"].get("covered_seq") or 0)
+            released_limit = 200 if args.released_limit is None else args.released_limit
+            released_cursor = args.released_cursor
+
             with d.store.read_snapshot() as snap:
                 if holder:
                     cover_bound = d.dispatcher_cover_bound(holder, tx=snap)
@@ -1420,12 +1412,8 @@ def cmd_status(
                             else [(src_id, src_id)]
                         )
                         for root_id, s_id in pairs:
-                            existing_item = snap.read(
-                                "SELECT state FROM desk_run_items INDEXED BY desk_run_items_root_source "
-                                "WHERE root_message_id = ? AND source_message_id = ? AND state IN ('open', 'done') LIMIT 1",
-                                (root_id, s_id),
-                            )
-                            if not existing_item:
+                            item_status = _room_ok(room.desk_item_status(root_id, s_id, tx=snap))["data"]
+                            if not item_status["done"] and not item_status["open_for_source"]:
                                 uncovered_items.append({
                                     "message_id": int(m_row["id"]),
                                     "root_message_id": root_id,
@@ -1433,28 +1421,12 @@ def cmd_status(
                                     "passed_seq": m_row.get("passed_seq"),
                                 })
 
-                rel_rows = snap.read(
-                    "SELECT root_message_id, source_message_id, run_id FROM desk_run_items "
-                    "INDEXED BY desk_run_items_root_released "
-                    "WHERE state = 'released' ORDER BY root_message_id ASC, run_id DESC"
+                rel_page = _room_ok(
+                    room.desk_released_roots(limit=released_limit, cursor=released_cursor, tx=snap)
                 )
-                seen_rel: set[int] = set()
-                for row in rel_rows:
-                    rid = int(row["root_message_id"])
-                    if rid in seen_rel:
-                        continue
-                    seen_rel.add(rid)
-                    active_or_done = snap.read(
-                        "SELECT 1 FROM desk_run_items INDEXED BY desk_run_items_root_source "
-                        "WHERE root_message_id = ? AND source_message_id = ? AND state IN ('open', 'done') LIMIT 1",
-                        (rid, int(row["source_message_id"])),
-                    )
-                    if not active_or_done:
-                        released_roots.append({
-                            "root_message_id": rid,
-                            "source_message_id": int(row["source_message_id"]),
-                            "prior_released_run_id": row["run_id"],
-                        })
+                released_roots = rel_page["items"]
+                released_has_more = bool(rel_page["has_more"])
+                released_next_cursor = rel_page["next_cursor"]
     except (StateRefused, DeskError) as err:
         return _emit_refusal(getattr(err, "code", "desk_error"), getattr(err, "message", str(err)), args)
 
@@ -1464,6 +1436,8 @@ def cmd_status(
         "open_runs": runs_view,
         "uncovered_items": uncovered_items,
         "released_roots": released_roots,
+        "released_has_more": released_has_more,
+        "released_next_cursor": released_next_cursor,
         "explanations_owed": [
             {"ruling_id": r["ruling_id"], "outcome": r["outcome"], "written_at_ms": r["written_at_ms"]}
             for r in owed
@@ -1474,8 +1448,9 @@ def cmd_status(
     else:
         print(
             f"Desk status · holder={holder or 'none'} · open_runs={len(runs_view)} · "
-            f"uncovered={len(uncovered_items)} · released={len(released_roots)} · "
-            f"explanations_owed={len(owed)}"
+            f"uncovered={len(uncovered_items)} · released={len(released_roots)}"
+            + ("+" if released_has_more else "")
+            + f" · explanations_owed={len(owed)}"
         )
     return 0
 
@@ -2186,6 +2161,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     status = commands.add_parser("status")
     status.add_argument("--run", default=None)
+    status.add_argument("--released-limit", type=int, default=200)
+    status.add_argument("--released-cursor", default=None)
 
     cards = commands.add_parser("cards")
     cards.add_argument("--open", action="store_true")

@@ -2021,6 +2021,7 @@ class Desk:
                 + (f" (revises {eff_revises})" if eff_revises else "")
             )
             sorted_pairs = sorted(pairs)
+            req_kind = "primary_revision" if eff_revises is not None else "primary_relay"
 
             # Key-first idempotence check BEFORE custody mutations.
             existing_res = room.message_by_key(full_key, tx=tx)
@@ -2029,16 +2030,15 @@ class Desk:
                 ex_relays = _exhaust_relays_for_message(room, int(existing_msg["id"]), tx=tx)
                 ex_pairs = sorted((int(r["root_message_id"]), int(r["source_message_id"])) for r in ex_relays)
                 expected_kind_set = {r["transfer_kind"] for r in ex_relays}
-                req_kind = "primary_revision" if (eff_revises and ex_relays and ex_relays[0]["from_seat"] == "role:desk") else "primary_relay"
                 if (
                     existing_msg["to"] != "role:desk"
                     or existing_msg["body"] != eff_body
                     or ex_pairs != sorted_pairs
-                    or (len(expected_kind_set) == 1 and req_kind not in expected_kind_set and eff_revises is None)
+                    or expected_kind_set != {req_kind}
                 ):
                     raise StateRefused(
                         "relay_key_mismatch",
-                        f"key {full_key!r} already committed with different targets or body",
+                        f"key {full_key!r} already committed with different targets, transfer_kind, or body",
                     )
                 return {
                     "relay_message_id": int(existing_msg["id"]),
@@ -2082,7 +2082,7 @@ class Desk:
                             "revises_root_mismatch",
                             f"prior ruling {eff_revises} is for M-{prior_ruling['root_message_id']}, not M-{root_id}",
                         )
-                    validated.append((root_id, source_id, "role:primary", "primary_relay"))
+                    validated.append((root_id, source_id, "role:primary", req_kind))
                 elif custodian == "role:desk" and prior_ruling is not None:
                     if prior_ruling["root_message_id"] != root_id:
                         raise StateRefused(

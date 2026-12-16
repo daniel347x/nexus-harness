@@ -915,7 +915,7 @@ def _project_report(row: sqlite3.Row) -> dict[str, Any]:
 #   id=engine-room@Room,
 #   slice_labels=opc-room-api,opc-data-map,opc-engine,
 #   kind=ast,
-#   comment=Strictly read-only query authority over core state tables (47 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_answer_for/answers_for, recovery_work, halt_recovery_session), Desk v4 bounded readers (8 F6 operational + 6 kept Desk readers), F5 supervision readers (deadline, auto_resume_intent, recovered_generation, unit_notice), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
+#   comment=Strictly read-only query authority over core state tables (47 non-secret sessions cols, programs, messages, cutover), core-hook readers (open_state_watch, active_answer_for/answers_for, recovery_work, halt_recovery_session), Desk v4 bounded readers (10 F6 operational incl. desk_released_roots/desk_item_status + 6 kept Desk readers), F5 supervision readers (deadline, auto_resume_intent, recovered_generation, unit_notice), off-tx live display reads, and cleaned retained subsystems. Checks Store.check_reader_floors on every call (unlisted-schema StoreError propagates; StaleBuildError returns unknown_coverage), enforces index-bounded queries with zero table scans, refuses unknown_coverage on absent tables with zero _has_table/sqlite_master probes, and never writes or synthesizes defaults.,
 # ]
 class Room:
     """One strictly read-only query path over engine.sqlite3 (I-4)."""
@@ -3669,6 +3669,112 @@ class Room:
             items=[dict(r) for r in page],
             more=more,
             cursor=_cursor("desk_items_for_source", [int(page[-1]["root_message_id"]), page[-1]["run_id"]]) if more else None,
+        )
+
+    @_query
+    def desk_released_roots(
+        self,
+        *,
+        limit: int = 200,
+        cursor: str | None = None,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Paged currently-released roots (newest row released, no open/done item) via declared desk_run_items indexes."""
+        lim = self._desk_limit(limit)
+        after_root = self._id_cursor("desk_released_roots", cursor)
+        clauses = [
+            "r.state = 'released'",
+            (
+                "NOT EXISTS ("
+                "SELECT 1 FROM desk_run_items o INDEXED BY desk_run_items_open_root "
+                "WHERE o.root_message_id = r.root_message_id AND o.state = 'open'"
+                ")"
+            ),
+            (
+                "NOT EXISTS ("
+                "SELECT 1 FROM desk_run_items d INDEXED BY desk_run_items_root_source "
+                "WHERE d.root_message_id = r.root_message_id "
+                "AND d.source_message_id = r.source_message_id "
+                "AND d.state IN ('open', 'done')"
+                ")"
+            ),
+            (
+                "NOT EXISTS ("
+                "SELECT 1 FROM desk_run_items newer INDEXED BY desk_run_items_root_source "
+                "WHERE newer.root_message_id = r.root_message_id "
+                "AND newer.run_id > r.run_id"
+                ")"
+            ),
+        ]
+        args: list[Any] = []
+        if after_root is not None:
+            clauses.insert(1, "r.root_message_id > ?")
+            args.append(after_root)
+        rows = self._sql_read(
+            "SELECT r.root_message_id, r.source_message_id, r.run_id AS prior_released_run_id "
+            "FROM desk_run_items r INDEXED BY desk_run_items_root_released "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY r.root_message_id ASC LIMIT ?",
+            (*args, lim + 1),
+            tx=tx,
+        )
+        more, page = len(rows) > lim, rows[:lim]
+        items = [
+            {
+                "root_message_id": int(r["root_message_id"]),
+                "source_message_id": int(r["source_message_id"]),
+                "prior_released_run_id": r["prior_released_run_id"],
+            }
+            for r in page
+        ]
+        return self._answer(
+            items=items,
+            more=more,
+            cursor=_cursor("desk_released_roots", int(page[-1]["root_message_id"])) if more else None,
+        )
+
+    @_query
+    def desk_item_status(
+        self,
+        root_id: int | str,
+        source_id: int | str,
+        *,
+        tx: Any = None,
+    ) -> dict[str, Any]:
+        """Single (root_id, source_id) Desk run-item status via declared desk_run_items indexes."""
+        rid = _parse_message_id(root_id)
+        sid = _parse_message_id(source_id)
+        rows = self._sql_read(
+            "SELECT "
+            "EXISTS("
+            "SELECT 1 FROM desk_run_items INDEXED BY desk_run_items_root_source "
+            "WHERE root_message_id = ? AND source_message_id = ? AND state = 'done'"
+            ") AS is_done, "
+            "EXISTS("
+            "SELECT 1 FROM desk_run_items INDEXED BY desk_run_items_root_source "
+            "WHERE root_message_id = ? AND source_message_id = ? AND state = 'open'"
+            ") AS is_open_for_source, "
+            "("
+            "SELECT run_id FROM desk_run_items INDEXED BY desk_run_items_open_root "
+            "WHERE root_message_id = ? AND state = 'open' LIMIT 1"
+            ") AS open_run_id, "
+            "("
+            "SELECT run_id FROM desk_run_items INDEXED BY desk_run_items_root_released "
+            "WHERE root_message_id = ? AND state = 'released' ORDER BY run_id DESC LIMIT 1"
+            ") AS prior_released_run_id",
+            (rid, sid, rid, sid, rid, rid),
+            tx=tx,
+        )
+        row = rows[0]
+        return self._answer(
+            data={
+                "root_message_id": rid,
+                "source_message_id": sid,
+                "done": bool(row["is_done"]),
+                "open_for_source": bool(row["is_open_for_source"]),
+                "open_run_id": row["open_run_id"],
+                "prior_released_run_id": row["prior_released_run_id"],
+            }
         )
 
     @_query
