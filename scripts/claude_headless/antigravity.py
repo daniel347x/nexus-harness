@@ -1803,7 +1803,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.launch,
     #   slice_labels=opc-neon-host,opc-session-lifecycle,
     #   kind=ast,
-    #   comment=D-3/B2/U1/F3 Neon generation-1 launch: requires canonical antigravity/<native> model (translated once via oc_backend.native_model_arg) and canonical effort (zero xhigh default), creates session_dir/workspace when cwd omitted, writes immutable system-prompt.txt directly under session_dir (sessions.run_dir), enforces fail-closed neon_gate.require_open inside BEGIN IMMEDIATE before sessions.start under start_write_modules(), spawns in transient scope with pre-exec vs post-spawn close_failed_start distinction, and runs synchronous setup_acp by default (auto_setup=True; setup failure stops child and closes failed start with before_process_ran=False under close_write_modules()).,
+    #   comment=D-3/B2/U1/F3/O1 Neon generation-1 launch: requires canonical antigravity/<native> model (translated once via oc_backend.native_model_arg) and canonical effort (zero xhigh default), enforces kernel-attested job peer when attested_job_start=True (forwarding attested_peer into sessions.start instead of attested_job_start), creates session_dir/workspace when cwd omitted, writes immutable system-prompt.txt directly under session_dir (sessions.run_dir), enforces fail-closed neon_gate.require_open inside BEGIN IMMEDIATE before sessions.start under start_write_modules(), spawns in transient scope with pre-exec vs post-spawn close_failed_start distinction, and runs synchronous setup_acp by default (auto_setup=True; setup failure stops child and closes failed start with before_process_ran=False under close_write_modules()).,
     # ]
     async def launch(
         self,
@@ -1831,6 +1831,8 @@ class Runtime:
         start_args: Mapping[str, Any] | None = None,
         catalog: Mapping[str, Any] | None = None,
         auto_setup: bool = True,
+        attested_job_start: bool = False,
+        attested_peer: str | None = None,
         _origin_op: str = "launch",
         _source_engine_session_id: str | None = None,
         _native_source: str | None = None,
@@ -1844,6 +1846,17 @@ class Runtime:
 
         if self.host.stopping:
             raise SendBusy("host_exiting", "host is exiting; Neon launch refused")
+        if attested_job_start:
+            if (
+                not isinstance(attested_peer, str)
+                or not attested_peer.startswith("job:")
+                or len(attested_peer) <= 4
+                or attested_peer != attested_peer.strip()
+            ):
+                raise SendBusy(
+                    "not_attested",
+                    "attested_job_start=True requires kernel-attested job peer via SO_PEERPIDFD",
+                )
         raw_id = execution_id or native_uuid or str(uuid.uuid4())
         sid = _session_key(raw_id)
         exec_id = _execution_id_for(sid)
@@ -1917,6 +1930,7 @@ class Runtime:
                     start_args=start_args,
                     native_source=_native_source,
                     catalog=eff_catalog,
+                    attested_peer=attested_peer if attested_job_start else None,
                 )
 
             scope_unit = neon_scope_unit_name(sid, 1)
@@ -2725,7 +2739,7 @@ class Runtime:
     #   id=opc-neon-host@Runtime.dispatch,
     #   slice_labels=opc-neon-host,opc-host-core,
     #   kind=ast,
-    #   comment=Dispatch strictly surviving Neon operations (launch, fork, resume, load, send, close, drain, quota_read, neon_gate): forbids IPC auto_setup/attested_peer/private keys and resume/load caller cwd/system_prompt, forwards CH-R attested_peer strictly on operation='resume', and answers every cut operation unknown_method.,
+    #   comment=Dispatch strictly surviving Neon operations (launch, fork, resume, load, send, close, drain, quota_read, neon_gate): forbids IPC auto_setup/attested_peer/private keys and resume/load caller cwd/system_prompt, forwards socket-attested attested_peer strictly on operation='launch' and operation='resume', and answers every cut operation unknown_method.,
     # ]
     async def dispatch(self, *, operation: str, attested_peer: str | None = None, **params: Any) -> Any:
         """Route Neon IPC operations strictly to surviving handlers; cut operations answer unknown_method."""
@@ -2746,7 +2760,7 @@ class Runtime:
                     f"IPC antigravity({operation}) forbids parameters: {', '.join(bad_attach)}",
                 )
         if operation == "launch":
-            return await self.launch(**params)
+            return await self.launch(**params, attested_peer=attested_peer)
         if operation == "fork":
             return await self.fork(**params)
         if operation == "resume":
