@@ -366,10 +366,10 @@ def _record_f1_session_columns(
 #   id=engine-login@build_fillers,
 #   slice_labels=opc-claude-seats,opc-program-core,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=Builds F1's bound core extension fillers (X1 seat cap 50 / Manager fork limit 12 / fork context limit / D5 bound-profile quota admission / sessions.{row,context_target,login,login_dir,login_scope}; X3 one-input claim gate for held subscription-room rows; X4 unconditional initialize account.email + stored_login_organization_uuid check and send hold; X13 keyed claude-refusal notice to role:inbox; X15 resolve_not_known hold for held subscription-room rows).,
+#   comment=Builds F1's bound core extension fillers (X1 seat cap 50 / Manager fork limit 12 / fork context limit / D5 bound-profile quota admission / sessions.{row,context_target,login,login_dir,login_scope}; X3 one-input claim gate for held subscription-room rows; X4 unconditional initialize account.email + stored_login_organization_uuid check and send hold; X13 exact-spool-offset claude-refusal notice with native rate_limit_info to role:inbox; X15 resolve_not_known hold for held subscription-room rows).,
 # ]
 def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
-    """Build F1's bound `X1`, `X3`, `X4`, `X13`, and `X15` extension fillers."""
+    """Build F1's bound fillers, including X13 notices keyed by real spool offsets with rate-limit details."""
     _ = ctx
 
     def x1_hook(
@@ -522,6 +522,7 @@ def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
         session: str,
         role: str | None = None,
         generation: int,
+        read_offset: int | None = None,
         context_tokens: int | None = None,
         context_window: int | None = None,
         context_at: float | None = None,
@@ -530,13 +531,17 @@ def build_fillers(ctx: BoundFillerContext) -> dict[str, Any]:
         owes_work: bool = False,
         now: float | None = None,
     ) -> dict[str, Any] | None:
+        """Emit a keyed refusal notice using a real spool offset and the native rate-limit details."""
         _ = (role, context_tokens, context_window, context_at, neon_replies, owes_work)
         if not isinstance(wire_refusal, Mapping) or not wire_refusal:
             return None
-        offset = wire_refusal.get("offset")
-        if offset is None:
-            offset = wire_refusal.get("event", 0)
+        offset = read_offset if read_offset is not None else wire_refusal.get("offset")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise StateRefused("invalid_argument", "wire refusal requires a real non-negative integer spool offset")
         summary = str(wire_refusal.get("summary") or wire_refusal.get("reason") or "Claude wire refusal").strip()
+        rate_limit_info = wire_refusal.get("rate_limit_info")
+        if isinstance(rate_limit_info, Mapping) and rate_limit_info:
+            summary += "; rate_limit_info: " + json.dumps(dict(rate_limit_info), ensure_ascii=False)
         key = f"claude-refusal:{session}:{generation}:{offset}"
         existing = tx.execute("SELECT id FROM messages WHERE key = ? LIMIT 1", (key,)).fetchone()
         if existing is not None:

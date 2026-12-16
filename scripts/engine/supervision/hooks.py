@@ -96,7 +96,7 @@ def _birth_default_auto_resume(
 #   id=engine.supervision.hooks@build_f5_fillers,
 #   slice_labels=opc-engine,opc-mail,opc-seat-lifecycle,
 #   kind=ast,
-#   comment=F5 CoreExtensions filler factory binding X1/X2/X3/X5/X6/X13/X19/X20 to BoundFillerContext (prefixes deadline:, base-gone:): monotonic deadlines and base-gone rings under CH-S senders, Desk D-711/M-208 auto_resume_on_mail birth intent, X1(phase='record') recovered_generations write after X20 admission, read-only Room-backed X20 recovery gate (CQ-K4) and X19 seat-cutoff gate (SW-1), and explicit no-op X13.,
+#   comment=F5 CoreExtensions filler factory binding X1/X2/X3/X5/X6/X13/X19/X20 to BoundFillerContext (prefixes deadline:, base-gone:): monotonic deadlines and base-gone rings under CH-S senders, Desk D-711/M-208 auto_resume_on_mail birth intent, X1(phase='record') recovered_generations write after X20 admission, read-only Room-backed X20 recovery gate (CQ-K4) and X19 seat-cutoff gate (SW-1), and explicit no-op X13 accepting the core spool read_offset.,
 # ]
 def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
     """Build F5's 8 executable `CoreExtensions` hooks bound to `ctx`."""
@@ -417,6 +417,7 @@ def build_f5_fillers(ctx: BoundFillerContext) -> dict[str, Callable[..., Any]]:
         wire_refusal: Mapping[str, Any] | None,
         owes_work: bool,
         now: float,
+        read_offset: int | None = None,
     ) -> None:
         """Explicit no-op: X13 returns nothing from a completed Claude call (Design §3.15:38)."""
         return None
