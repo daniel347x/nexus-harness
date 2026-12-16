@@ -1188,10 +1188,13 @@
         const qs = new URLSearchParams({ limit: '500' });
         if (state.engine === 'opencode') {
           // OpenCode views keep no saved position: always read whole conversation.
+          qs.set('rev', String(state.rev));
         } else if (state.engine === 'claude' && state.readPosition) {
-          qs.set('after_uuid', String(state.readPosition));
+          qs.set('position', String(state.readPosition));
+          qs.set('rev', String(state.rev));
         } else if (state.engine === 'antigravity' && state.readPosition !== null && state.readPosition !== undefined) {
-          qs.set('after_step_index', String(state.readPosition));
+          qs.set('position', String(state.readPosition));
+          qs.set('rev', String(state.rev));
         } else {
           qs.set('after_seq', String(state.lastSeq));
           qs.set('rev', String(state.rev));
@@ -1234,7 +1237,7 @@
         const didReset = Boolean(data.reset) || (state.resetEpoch !== null && respEpoch !== state.resetEpoch);
         const isWholeReplace = didReset || respEngine === 'opencode' || data.whole === true;
         state.resetEpoch = respEpoch;
-        if (data.changed !== false || isWholeReplace) {
+        if (data.changed !== false) {
           state.rev = Number(data.rev || 0);
           paintHeader(data.session, Number(data.turn_count || (data.turns ? data.turns.length : 0)), Object.prototype.hasOwnProperty.call(data, 'context') ? data.context : data.session?.context, respCopy);
           let mutated = false;

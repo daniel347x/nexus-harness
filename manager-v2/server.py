@@ -268,7 +268,8 @@ def _sessions_route(handler: Any, tail: str, query: dict[str, str]) -> None:
         _json(handler, 200, payload)
         return
     if len(parts) == 2 and parts[1] == "turns":
-        position = query.get("position") or query.get("after") or None
+        raw_position = query.get("position")
+        position = raw_position if raw_position not in (None, "") else None
         rev = _int_field(query, "rev", None)
         after_seq = _int_field(query, "after_seq", None)
         with _request_room(handler) as room:

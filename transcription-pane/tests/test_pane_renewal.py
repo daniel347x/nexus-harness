@@ -122,3 +122,52 @@ def test_a_paste_whose_flow_fails_answers_failed_by_name_and_removes_the_attempt
     assert failed['phase'] == 'failed' and failed['error'].startswith('the stored login is not the expected Max')
     with pytest.raises(claude_renewal.ReaderError, match='no longer waiting'):
         renewals.request(request('paste', code='wrong'))
+
+
+def test_accounts_status_exposes_advance_renewal_warning_thresholds_for_ui(tmp_path):
+    """WO-10: GET /api/claude/accounts carries both advance warning thresholds for static/claude-renewal.js."""
+    import json
+    import claude_accounts
+
+    class StoreStub:
+        def close(self):
+            pass
+
+    class RoomStub:
+        def __init__(self):
+            self.store = StoreStub()
+
+        def login_watch_health(self):
+            return {'ok': True, 'data': {'status': 'ready', 'accounts': [
+                {'label': 'personal', 'status': 'ready', 'checked_at': '2027-01-15T07:00:00Z',
+                 'login_expires_at': '2027-01-15T12:00:00Z', 'detail': None},
+            ]}}
+
+        def login_signins(self):
+            return {'ok': True, 'data': {'signins': [
+                {'label': 'personal', 'signed_in_at': '2027-01-01T00:00:00Z'},
+            ]}}
+
+        def open_sessions(self):
+            return {'ok': True, 'items': []}
+
+    cfg = tmp_path / '.oc_config.json'
+    cfg.write_text(json.dumps({
+        'claude_login_warn_lead_s': 86400,
+        'claude_signin_reminder_days': 7,
+    }), encoding='utf-8')
+    status = claude_accounts.AccountSwitch(
+        core_status=lambda: {'selected': {'label': 'personal', 'epoch': 1}, 'accounts': [{'label': 'personal'}]},
+        room=lambda: RoomStub(),
+        config_path=cfg,
+    ).status()
+    assert status['claude_login_warn_lead_s'] == 86400
+    assert status['claude_signin_reminder_days'] == 7
+
+    missing_status = claude_accounts.AccountSwitch(
+        core_status=lambda: {'selected': {'label': 'personal', 'epoch': 1}, 'accounts': [{'label': 'personal'}]},
+        room=lambda: RoomStub(),
+        config_path=tmp_path / 'absent.json',
+    ).status()
+    assert missing_status['claude_login_warn_lead_s'] is None
+    assert missing_status['claude_signin_reminder_days'] is None

@@ -13,6 +13,8 @@ the request that asks for it, and a read that fails answers by name.
 """
 from __future__ import annotations
 
+import json
+import math
 import re
 import subprocess
 import sys
@@ -30,9 +32,35 @@ if str(SCRIPTS) not in sys.path:
 from claude_headless.accounts import (  # noqa: E402
     enrolled_entries, read_registry, resolve_account, valid_label,
 )
+from engine.login import fillers as login_fillers  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import StateRefused  # noqa: E402
 from engine.store import Store  # noqa: E402
+
+
+def _positive_number(raw):
+    """Fail-closed positive finite number parser matching scripts/oc_login_watch.py (None when absent/invalid)."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return raw if type(raw) is int else val
+
+
+def _read_warning_thresholds(config_path=None):
+    """Read Dan's tracked advance-warning thresholds from scripts/.oc_config.json (zero fabricated defaults)."""
+    path = login_fillers.DEFAULT_OC_CONFIG_PATH if config_path is None else Path(config_path)
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {'claude_login_warn_lead_s': None, 'claude_signin_reminder_days': None}
+    if not isinstance(data, dict):
+        return {'claude_login_warn_lead_s': None, 'claude_signin_reminder_days': None}
+    return {
+        'claude_login_warn_lead_s': _positive_number(data.get('claude_login_warn_lead_s')),
+        'claude_signin_reminder_days': _positive_number(data.get('claude_signin_reminder_days')),
+    }
 
 
 def account_labels():
@@ -139,7 +167,7 @@ def _login_projection(label, overall, health_rows, signins):
 #   id=opc-pane@public_status,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Project the core selector and each enrolled label's public identity and recorded login row for the browser: addresses and plans only, never a folder path, token or native diagnostic; the login row is Room.login_watch_health's 4-state status, checked_at, raw login_expires_at and detail plus Room.login_signins' signed_in_at, with the registry's own not_recorded/unknown deciding absent rows.,
+#   comment=Project the core selector, each enrolled label's public identity and recorded login row, and Dan's optional positive-number warning thresholds (claude_login_warn_lead_s, claude_signin_reminder_days; None when absent/invalid) for the browser: addresses and plans only, never a folder path, token or native diagnostic; the login row is Room.login_watch_health's 4-state status, checked_at, raw login_expires_at and detail plus Room.login_signins' signed_in_at, with the registry's own not_recorded/unknown deciding absent rows.,
 # ]
 def public_status(payload):
     """Project per-label identity and login facts beside the selector, without private fields."""
@@ -212,8 +240,13 @@ def public_status(payload):
         identity = {**matching['identity'], **identity}   # the folder's plan fills in for the selector's email
     selected_public = {'label': selected_label, 'epoch': epoch, 'identity': identity,
                        'signed_in_at': matching['login']['signed_in_at'] if matching else None}
-    return {'selected': selected_public, 'default_for_new_work': selected_public, 'accounts': accounts,
-            'login_overall': overall}
+    out = {'selected': selected_public, 'default_for_new_work': selected_public, 'accounts': accounts,
+           'login_overall': overall}
+    if 'claude_login_warn_lead_s' in payload:
+        out['claude_login_warn_lead_s'] = _positive_number(payload.get('claude_login_warn_lead_s'))
+    if 'claude_signin_reminder_days' in payload:
+        out['claude_signin_reminder_days'] = _positive_number(payload.get('claude_signin_reminder_days'))
+    return out
 
 
 def _room_result(room, name):
@@ -279,12 +312,14 @@ def _commit_default(label):
 class AccountSwitch:
     """Account reads, the new-work default, and Unit 3's full restart; every answer is read at the request."""
 
-    def __init__(self, *, core_status=None, room=None, use_selection=None, run_restart=None, clock=None):
+    def __init__(self, *, core_status=None, room=None, use_selection=None, run_restart=None, clock=None,
+                 config_path=None):
         self.core_status = core_status or _core_status
         self.room = room or Room.open
         self.use_selection = use_selection or _commit_default
         self.run_restart = run_restart or self._run_restart
         self.clock = clock or time.time
+        self.config_path = config_path
 
     def status(self):
         """The selector and every enrolled label, read from the core now."""
@@ -302,8 +337,9 @@ class AccountSwitch:
         except Exception as error:  # noqa: BLE001 - an unreadable core is answered by name at the route
             raise AccountError(503, 'unavailable',
                                f'the account rows could not be read: {type(error).__name__}: {error}') from None
+        thresholds = _read_warning_thresholds(self.config_path)
         body = public_status({'selected': core.get('selected'), 'accounts': core.get('accounts'),
-                              'logins': health, 'signins': signins})
+                              'logins': health, 'signins': signins, **thresholds})
         if body is None:
             raise AccountError(503, 'unavailable', 'the Claude account selector named no account')
         return {'schemaVersion': SCHEMA_VERSION, 'backend': BACKEND, 'status': 'ready', 'available': True,

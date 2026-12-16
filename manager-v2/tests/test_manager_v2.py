@@ -56,7 +56,7 @@ def _ensure_store(*, cards: bool = False, marks: bool = True, desk: bool = False
     from engine.state import schema as state_schema
     from engine.store import Store
 
-    with Store.open(_engine_path()) as store:
+    with Store.open(_engine_path(), create=True) as store:
         state_schema.ensure(store)
         purge_schema.ensure(store)
         if marks:
@@ -74,7 +74,7 @@ def _ensure_store(*, cards: bool = False, marks: bool = True, desk: bool = False
 def _write_state(sql: str, args: tuple = ()) -> None:
     from engine.store import Store
 
-    with Store.open(_engine_path()) as store:
+    with Store.open(_engine_path(), create=True) as store:
         with store.write("state") as tx:
             tx.execute(sql, args)
 
@@ -82,17 +82,9 @@ def _write_state(sql: str, args: tuple = ()) -> None:
 def _write_prog(sql: str, args: tuple = ()) -> None:
     from engine.store import Store
 
-    with Store.open(_engine_path()) as store:
+    with Store.open(_engine_path(), create=True) as store:
         with store.write("prog") as tx:
             tx.execute(sql, args)
-
-
-def _mark_migrated() -> None:
-    store = marks_bridge._open_mark_store(marks_bridge.USE_DEFAULT_ENGINE_DB)
-    try:
-        store.mark_migrated_for_test(ts=0)
-    finally:
-        store.close()
 
 
 from contextlib import contextmanager
@@ -266,7 +258,6 @@ def test_v2_asset_never_escapes_the_static_folder():
 
 def test_marks_read_room_and_write_markstore(tmp_path):
     _ensure_store()
-    _mark_migrated()
     _write_state("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
                  "VALUES (?, 'claude', 'manager', 0, 0, 0)", (CLAUDE_SID,))
 
@@ -300,7 +291,6 @@ def test_marks_read_room_and_write_markstore(tmp_path):
 
 def test_marks_post_turn_note_uses_the_reader_capture(tmp_path):
     _ensure_store()
-    _mark_migrated()
     transcript = _transcript(tmp_path / "claude.jsonl", _claude_records())
     _claude_session(transcript)
     subject = f"turn:{CLAUDE_SID}@msg_1"
@@ -324,7 +314,6 @@ def test_marks_post_turn_note_uses_the_reader_capture(tmp_path):
 
 def test_programs_payload_lists_open_sessions_and_program_marks(tmp_path):
     _ensure_store(cards=True)
-    _mark_migrated()
     _write_state("INSERT INTO programs (id, title, lifecycle) VALUES ('[ap:ABC123]', 'Alpha', 'open')")
     _write_state("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done, program, "
                  "started_at) VALUES (?, 'claude', 'worker', 0, 0, 0, '[ap:ABC123]', ?)",
@@ -359,7 +348,6 @@ def test_programs_payload_lists_open_sessions_and_program_marks(tmp_path):
 
 def test_rounds_scope_all_lists_one_session_per_item(tmp_path):
     _ensure_store()
-    _mark_migrated()
     transcript = _transcript(tmp_path / "claude.jsonl", _claude_records())
     _claude_session(transcript)
     store = marks_bridge._open_mark_store(marks_bridge.USE_DEFAULT_ENGINE_DB)
@@ -639,3 +627,105 @@ def test_unrowed_archived_meta_invents_no_runtime_native_id_or_state(tmp_path, m
     assert meta["state"] is None
     assert meta["is_manager"] is None
     assert meta["copy"] == "historical"
+
+
+# --------------------------------------------------------------------------- WO-15 read-position protocol
+
+
+def test_claude_route_position_param_unchanged_and_409_reset(tmp_path):
+    _ensure_store()
+    transcript = _transcript(tmp_path / "claude.jsonl", _claude_records())
+    _claude_session(transcript)
+
+    initial = FakeHandler()
+    assert v2server.dispatch(initial, f"/api/v2/sessions/{CLAUDE_SID}/turns", "limit=500&after_seq=-1&rev=0") is True
+    _kind, code, body = initial.answer
+    assert code == 200 and body["changed"] is True and body["reset"] is True
+    assert body["position"] == "a-3" and body["turn_count"] == 3
+
+    # Unchanged incremental poll with canonical position + rev returns changed: False.
+    unchanged = FakeHandler()
+    assert v2server.dispatch(
+        unchanged, f"/api/v2/sessions/{CLAUDE_SID}/turns", f"limit=500&position=a-3&rev={body['rev']}"
+    ) is True
+    _kind, code, same = unchanged.answer
+    assert code == 200 and same["changed"] is False
+    assert same["turns"] == [] and same["position"] == "a-3" and same["turn_count"] == 3
+
+    # Incremental poll from an earlier record returns only affected/newer turns with reset: False.
+    delta = FakeHandler()
+    assert v2server.dispatch(
+        delta, f"/api/v2/sessions/{CLAUDE_SID}/turns", f"limit=500&position=a-1&rev={body['rev']}"
+    ) is True
+    _kind, code, delta_body = delta.answer
+    assert code == 200 and delta_body["changed"] is True and delta_body["reset"] is False
+    assert [t["subject"] for t in delta_body["turns"]] == [
+        f"turn:{CLAUDE_SID}@msg_1", f"turn:{CLAUDE_SID}@msg_2"
+    ]
+
+    # Vanished position answers 409 position_unknown; positionless recovery answers reset: True.
+    missing = FakeHandler()
+    assert v2server.dispatch(
+        missing, f"/api/v2/sessions/{CLAUDE_SID}/turns", f"limit=500&position=vanished-uuid&rev={body['rev']}"
+    ) is True
+    _kind, code, err_body = missing.answer
+    assert code == 409 and err_body["status"] == "position_unknown"
+
+    recovery = FakeHandler()
+    assert v2server.dispatch(recovery, f"/api/v2/sessions/{CLAUDE_SID}/turns", "limit=500&after_seq=-1&rev=0") is True
+    _kind, code, rec_body = recovery.answer
+    assert code == 200 and rec_body["changed"] is True and rec_body["reset"] is True
+    assert len(rec_body["turns"]) == 3
+
+
+def test_neon_and_opencode_route_position_and_rev_protocol(tmp_path, monkeypatch):
+    _ensure_store()
+    records = [
+        {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT",
+         "created_at": "2026-12-15T10:00:00Z", "content": [{"text": "hi"}]},
+        {"step_index": 1, "type": "GENERIC", "source": "MODEL", "status": "DONE",
+         "created_at": "2026-12-15T10:00:01Z", "content": [{"text": "first"}]},
+        {"step_index": 2, "type": "GENERIC", "source": "MODEL", "status": "DONE",
+         "created_at": "2026-12-15T10:00:02Z", "content": [{"text": "second"}]},
+    ]
+    transcript = _transcript(tmp_path / "neon.jsonl", records)
+    _neon_session(transcript)
+
+    # position=0 is valid (must not be treated as falsy/None) and returns steps 1 and 2.
+    after_zero = FakeHandler()
+    assert v2server.dispatch(after_zero, f"/api/v2/sessions/{NEON_SID}/turns", "limit=500&position=0&rev=1") is True
+    _kind, code, body = after_zero.answer
+    assert code == 200 and body["changed"] is True and body["reset"] is False
+    assert [t["seq"] for t in body["turns"]] == [1, 2] and body["position"] == 2
+
+    # Unchanged Neon poll at position=2 answers changed: False.
+    unchanged = FakeHandler()
+    assert v2server.dispatch(
+        unchanged, f"/api/v2/sessions/{NEON_SID}/turns", f"limit=500&position=2&rev={body['rev']}"
+    ) is True
+    _kind, code, same = unchanged.answer
+    assert code == 200 and same["changed"] is False and same["turns"] == [] and same["position"] == 2
+
+    # OpenCode whole-read poll with matching rev returns changed: False.
+    oc_sid = "ses_positiontest01"
+    _write_state(
+        "INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "
+        "VALUES (?, 'opencode', 'worker', 0, 0, 0)",
+        (oc_sid,),
+    )
+    monkeypatch.setattr(reader.opencode_records, "read_conversation", lambda _sid, **_kw: {
+        "messages": [
+            {"id": "msg_u", "type": "user", "time": {"created": 1_800_000_000_000}, "text": "q"},
+            {"id": "msg_a", "type": "assistant", "time": {"created": 1_800_000_001_000, "completed": 1_800_000_002_000},
+             "content": [{"type": "text", "text": "a"}]},
+        ]
+    })
+    first_oc = FakeHandler()
+    assert v2server.dispatch(first_oc, f"/api/v2/sessions/{oc_sid}/turns", "limit=500&rev=0") is True
+    _kind, code, oc1 = first_oc.answer
+    assert code == 200 and oc1["changed"] is True and oc1["reset"] is True and oc1["position"] is None
+
+    second_oc = FakeHandler()
+    assert v2server.dispatch(second_oc, f"/api/v2/sessions/{oc_sid}/turns", f"limit=500&rev={oc1['rev']}") is True
+    _kind, code, oc2 = second_oc.answer
+    assert code == 200 and oc2["changed"] is False and oc2["turns"] == []
