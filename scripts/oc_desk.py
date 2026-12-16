@@ -376,28 +376,18 @@ def _preview_batch_items(room: Room, store: Any, from_messages: Sequence[int]) -
                 seen[root_id] = s_id
                 expanded.append((root_id, s_id))
 
-        done_by_source: dict[int, set[int]] = {}
         out: list[dict[str, Any]] = []
         for root_id, src_id in expanded:
-            done_roots = done_by_source.get(src_id)
-            if done_roots is None:
-                done_items = _exhaust_room_pages(
-                    room.desk_items_for_source, src_id, state="done", limit=200, tx=snap
-                )
-                done_roots = {int(row["root_message_id"]) for row in done_items}
-                done_by_source[src_id] = done_roots
-            if root_id in done_roots:
+            status = _room_ok(room.desk_item_status(root_id, src_id, tx=snap))["data"]
+            if status["done"]:
                 continue
-            open_item = _room_ok(room.desk_open_item_for_root(root_id, tx=snap))["data"]
-            if open_item is not None:
-                raise StateRefused("item_claimed", f"root M-{root_id} is already open in Desk run {open_item['run_id']}")
-            rel_page = _room_ok(room.desk_released_items(root_id=root_id, limit=1, tx=snap))
-            prior_rel = rel_page["items"][0]["run_id"] if rel_page["items"] else None
+            if status["open_run_id"] is not None:
+                raise StateRefused("item_claimed", f"root M-{root_id} is already open in Desk run {status['open_run_id']}")
             root_msg = _room_ok(room.message(root_id, tx=snap))["data"]
             out.append({
                 "root_message_id": root_id,
                 "source_message_id": src_id,
-                "prior_released_run_id": prior_rel,
+                "prior_released_run_id": status["prior_released_run_id"],
                 "root_message": root_msg,
                 "program": _program_from_message(root_msg),
             })
@@ -1389,24 +1379,10 @@ def cmd_status(
                 s_res = room.session(holder, live=False)
                 if s_res.get("ok") and isinstance(s_res.get("data"), Mapping):
                     covered_seq = int(s_res["data"].get("covered_seq") or 0)
-            raw_rel_limit = getattr(args, "released_limit", None)
-            released_limit = 200 if raw_rel_limit is None else raw_rel_limit
-            released_cursor = getattr(args, "released_cursor", None)
-            explicit_rel_page = raw_rel_limit is not None or released_cursor is not None
-            released_has_more = False
-            released_next_cursor: str | None = None
+            released_limit = 200 if args.released_limit is None else args.released_limit
+            released_cursor = args.released_cursor
 
             with d.store.read_snapshot() as snap:
-                source_items_cache: dict[int, list[dict[str, Any]]] = {}
-
-                def _active_or_done_roots(src_id: int) -> set[int]:
-                    rows = source_items_cache.get(src_id)
-                    if rows is None:
-                        rows = _exhaust_room_pages(room.desk_items_for_source, src_id, limit=200, tx=snap)
-                        source_items_cache[src_id] = rows
-                    return {int(row["root_message_id"]) for row in rows if row["state"] in ("open", "done")}
-
-                seen_rel: set[int] = set()
                 if holder:
                     cover_bound = d.dispatcher_cover_bound(holder, tx=snap)
                     passed_msgs = _exhaust_room_pages(
@@ -1435,51 +1411,22 @@ def cmd_status(
                             if relays
                             else [(src_id, src_id)]
                         )
-                        active_or_done = _active_or_done_roots(src_id)
                         for root_id, s_id in pairs:
-                            if root_id not in active_or_done:
+                            item_status = _room_ok(room.desk_item_status(root_id, s_id, tx=snap))["data"]
+                            if not item_status["done"] and not item_status["open_for_source"]:
                                 uncovered_items.append({
                                     "message_id": int(m_row["id"]),
                                     "root_message_id": root_id,
                                     "source_message_id": s_id,
                                     "passed_seq": m_row.get("passed_seq"),
                                 })
-                                if not explicit_rel_page and root_id not in seen_rel:
-                                    open_item = _room_ok(room.desk_open_item_for_root(root_id, tx=snap))["data"]
-                                    if open_item is None:
-                                        rel_one = _room_ok(
-                                            room.desk_released_items(root_id=root_id, limit=1, tx=snap)
-                                        )
-                                        if rel_one["items"]:
-                                            seen_rel.add(root_id)
-                                            released_roots.append({
-                                                "root_message_id": root_id,
-                                                "source_message_id": s_id,
-                                                "prior_released_run_id": rel_one["items"][0]["run_id"],
-                                            })
 
                 rel_page = _room_ok(
-                    room.desk_released_items(limit=released_limit, cursor=released_cursor, tx=snap)
+                    room.desk_released_roots(limit=released_limit, cursor=released_cursor, tx=snap)
                 )
+                released_roots = rel_page["items"]
                 released_has_more = bool(rel_page["has_more"])
                 released_next_cursor = rel_page["next_cursor"]
-                for row in rel_page["items"]:
-                    rid = int(row["root_message_id"])
-                    if rid in seen_rel:
-                        continue
-                    seen_rel.add(rid)
-                    src_id = int(row["source_message_id"])
-                    if rid in _active_or_done_roots(src_id):
-                        continue
-                    open_item = _room_ok(room.desk_open_item_for_root(rid, tx=snap))["data"]
-                    if open_item is not None:
-                        continue
-                    released_roots.append({
-                        "root_message_id": rid,
-                        "source_message_id": src_id,
-                        "prior_released_run_id": row["run_id"],
-                    })
-                released_roots.sort(key=lambda item: item["root_message_id"])
     except (StateRefused, DeskError) as err:
         return _emit_refusal(getattr(err, "code", "desk_error"), getattr(err, "message", str(err)), args)
 
@@ -2214,7 +2161,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     status = commands.add_parser("status")
     status.add_argument("--run", default=None)
-    status.add_argument("--released-limit", type=int, default=None)
+    status.add_argument("--released-limit", type=int, default=200)
     status.add_argument("--released-cursor", default=None)
 
     cards = commands.add_parser("cards")
