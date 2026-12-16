@@ -21,6 +21,7 @@ import oc_client
 import oc_desk
 import oc_seat
 import seat_roles
+from engine import identity
 from engine.desk import (
     CARDS_OR_SHOWN_SQL,
     DESK_SCHEMA,
@@ -39,6 +40,8 @@ from engine.state import (
     BoundFillerContext,
     FillerLoadError,
     StateRefused,
+    VALID_EXTENSION_INTERFACES,
+    cutover,
     messages as state_messages,
     programs as state_programs,
     schema as state_schema,
@@ -92,8 +95,14 @@ def _make_cfg(tmp_path: Path, store_path: Path, *, desk_page: str | None = "[ap:
 def _open_world(tmp_path: Path) -> tuple[Store, Room, Desk, dict[str, Any]]:
     store_path = tmp_path / "engine.sqlite3"
     store = Store.open(store_path)
-    state_schema.ensure(store)
-    desk_schema.ensure(store)
+    exts = identity.load_extension_fillers()
+    required_schemas = {"state", "desk"}
+    for iface in VALID_EXTENSION_INTERFACES:
+        for piece, _hook in exts.hooks_for(iface):
+            required_schemas.update(exts.store_modules_for(piece, iface))
+    for schema_name, ensure_fn in cutover.KEPT_SCHEMA_ENSURERS:
+        if schema_name in required_schemas:
+            ensure_fn(store)
     with store.write("state") as tx:
         for sid, role, seat, holds, prog in (
             ("ses_primary", "manager", "role:primary", 1, None),

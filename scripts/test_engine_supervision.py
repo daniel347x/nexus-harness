@@ -76,6 +76,8 @@ def _seed_session(
     close_requested_at: float | None = None,
     stopped_at: float | None = None,
     covered_seq: int = 0,
+    cwd: str | None = None,
+    effort: str | None = None,
 ) -> None:
     if engine == "opencode":
         generation = None
@@ -84,6 +86,8 @@ def _seed_session(
         pid_start = None
         boot_id = None
         binding_sha = None
+        cwd = None
+        effort = None
     else:
         binding_sha = hashlib.sha256(binding.encode("utf-8")).hexdigest() if binding else None
     tx.execute(
@@ -96,7 +100,8 @@ def _seed_session(
             context_tokens, context_window, context_at,
             started_at, started_by_job, close_requested_at, close_requested_by,
             engine_session_id, program_kind, transcript_path, run_dir, run_scope,
-            drained_generation, close_on_done, label, excluded_families, prompt_source
+            drained_generation, close_on_done, label, excluded_families, prompt_source,
+            cwd, effort
         ) VALUES (
             ?, ?, ?, NULL, NULL, ?,
             ?, ?, NULL, NULL,
@@ -106,7 +111,8 @@ def _seed_session(
             NULL, NULL, NULL,
             ?, ?, ?, NULL,
             NULL, ?, NULL, NULL, NULL,
-            ?, ?, NULL, '[]', NULL
+            ?, ?, NULL, '[]', NULL,
+            ?, ?
         )""",
         (
             sid,
@@ -132,6 +138,8 @@ def _seed_session(
             "program" if program is not None else "freestanding",
             drained_generation,
             close_on_done,
+            cwd,
+            effort,
         ),
     )
 
@@ -146,6 +154,8 @@ def _core_row(
     close_on_done: int = 0,
     binding: str = "bind-tok",
     started_at: float = 1000.0,
+    cwd: str | None = None,
+    effort: str | None = None,
 ) -> dict[str, Any]:
     row: dict[str, Any] = {
         "id": sid,
@@ -165,6 +175,10 @@ def _core_row(
         row["boot_id"] = "boot-sup-1"
         row["binding_sha256"] = hashlib.sha256(binding.encode("utf-8")).hexdigest()
         row["run_dir"] = "/tmp/run-sup"
+        if cwd is not None:
+            row["cwd"] = cwd
+        if effort is not None:
+            row["effort"] = effort
     return row
 
 
@@ -796,20 +810,26 @@ def test_f5_hooks_x1_birth_resume_base_x2_x3_x5_x6_x13(tmp_path: Path) -> None:
         assert exts.get_hook("F5", iface) is not None
         assert exts.store_modules_for("F5", iface) == frozenset({"supervision"})
 
+    work_dir = tmp_path / "cwd"
+    work_dir.mkdir()
     store = _open_store(tmp_path)
     try:
         # X1 birth via real sessions.start: Neon worker (default auto_resume=1), Neon manager primary (0),
         # explicit --no-auto-resume, conflicting flags refused, OpenCode case-4 manager bootstrap (sender=sid).
         with store.write(start_write_modules()) as tx:
-            state_sessions.start(tx, core_row=_core_row("agy-w1", role="worker"), now=1000.0)
             state_sessions.start(
                 tx,
-                core_row=_core_row("agy-mgr", role="manager", seat="role:primary"),
+                core_row=_core_row("agy-w1", role="worker", cwd=str(work_dir), effort="high"),
                 now=1000.0,
             )
             state_sessions.start(
                 tx,
-                core_row=_core_row("agy-noar", role="conductor"),
+                core_row=_core_row("agy-mgr", role="manager", seat="role:primary", cwd=str(work_dir), effort="high"),
+                now=1000.0,
+            )
+            state_sessions.start(
+                tx,
+                core_row=_core_row("agy-noar", role="conductor", cwd=str(work_dir), effort="high"),
                 start_args={"no_auto_resume": True},
                 now=1000.0,
             )
@@ -821,7 +841,7 @@ def test_f5_hooks_x1_birth_resume_base_x2_x3_x5_x6_x13(tmp_path: Path) -> None:
             with pytest.raises(StateRefused) as bad_flags:
                 state_sessions.start(
                     tx,
-                    core_row=_core_row("agy-conflict", role="worker"),
+                    core_row=_core_row("agy-conflict", role="worker", cwd=str(work_dir), effort="high"),
                     start_args={"auto_resume": True, "no_auto_resume": True},
                     now=1000.0,
                 )
@@ -1160,11 +1180,13 @@ def test_x19_seat_cutoff_cohort_a_with_real_f5_filler(
 
 
 def test_x20_and_x1_automatic_recovery_gate_one_crash_bound_and_manual_resume(tmp_path: Path) -> None:
+    work_dir = tmp_path / "cwd"
+    work_dir.mkdir()
     store = _open_store(tmp_path)
     try:
         with store.write(("state", "supervision")) as tx:
             # 1. auto_resume_on_mail = 0 -> refused auto_resume_not_enabled.
-            _seed_session(tx, "agy-off", role="manager", drained_generation=1)
+            _seed_session(tx, "agy-off", role="manager", drained_generation=1, cwd=str(work_dir), effort="high")
             tx.execute("INSERT INTO session_supervision VALUES ('agy-off', 0, NULL, NULL, 0, NULL)")
             m_off, _ = state_messages.insert_message(
                 tx, key="k-off", kind="steer", sender="claude-host", to="agy-off",
@@ -1176,7 +1198,7 @@ def test_x20_and_x1_automatic_recovery_gate_one_crash_bound_and_manual_resume(tm
             )
 
             # 2. auto_resume_on_mail = NULL -> refused auto_resume_not_enabled.
-            _seed_session(tx, "agy-null", role="worker", drained_generation=1)
+            _seed_session(tx, "agy-null", role="worker", drained_generation=1, cwd=str(work_dir), effort="high")
             tx.execute("INSERT INTO session_supervision VALUES ('agy-null', 0, NULL, NULL, NULL, NULL)")
             m_null, _ = state_messages.insert_message(
                 tx, key="k-null", kind="steer", sender="claude-host", to="agy-null",
@@ -1188,7 +1210,7 @@ def test_x20_and_x1_automatic_recovery_gate_one_crash_bound_and_manual_resume(tm
             )
 
             # 3. Absent session_supervision row -> refused auto_resume_not_enabled.
-            _seed_session(tx, "agy-absent", role="worker", drained_generation=1)
+            _seed_session(tx, "agy-absent", role="worker", drained_generation=1, cwd=str(work_dir), effort="high")
             m_abs, _ = state_messages.insert_message(
                 tx, key="k-abs", kind="steer", sender="claude-host", to="agy-absent",
                 body="work", delivery="steer", wake="now", now=1000.0,
@@ -1199,7 +1221,7 @@ def test_x20_and_x1_automatic_recovery_gate_one_crash_bound_and_manual_resume(tm
             )
 
             # 4. auto_resume_on_mail = 1 -> admitted once, writes recovered_generations(S, 2, 1), second crash refused!
-            _seed_session(tx, "agy-ok", role="worker", drained_generation=1)
+            _seed_session(tx, "agy-ok", role="worker", drained_generation=1, cwd=str(work_dir), effort="high")
             tx.execute("INSERT INTO session_supervision VALUES ('agy-ok', 0, NULL, NULL, 1, NULL)")
             m_ok, _ = state_messages.insert_message(
                 tx, key="k-ok", kind="steer", sender="claude-host", to="agy-ok",
