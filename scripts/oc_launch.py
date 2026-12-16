@@ -247,6 +247,12 @@ def _close_if_owned(store: Store, owned: bool) -> None:
         store.close()
 
 
+# @beacon[
+#   id=oc-launch@_close_unseated_session,
+#   slice_labels=opc-seat-lifecycle,opc-claude-seats,
+#   kind=ast,
+#   comment=Close a refused Conductor through the composed X6 transaction, read its generation, wait for passing messages, and delegate engine stop to oc_seat; close and stop failures are reported rather than swallowed.,
+# ]
 def _close_unseated_session(
     store: Store,
     *,
@@ -256,35 +262,31 @@ def _close_unseated_session(
     env: Mapping[str, Any] | None,
     host: Any = None,
 ) -> None:
-    """Close a freshly started Conductor session via Core I-8 when seating fails."""
-    generation: int | None = None
+    """Complete composed I-8 cleanup after refused seating, surfacing close or engine-stop errors."""
+    from engine.state import close_write_modules
+
     try:
         room = Room.over(store)
-        with store.write("state") as tx:
+        with store.write(close_write_modules()) as tx:
             state_sessions.request_close(tx, session=session_id, by=caller_id, env=env)
             closed_ans = room.session(session_id, tx=tx, live=False)
-            if isinstance(closed_ans, dict) and closed_ans.get("ok") is True:
-                generation = closed_ans["data"]["generation"]
+            if not closed_ans["ok"]:
+                raise StateRefused(closed_ans["code"], closed_ans["message"])
+            generation = closed_ans["data"]["generation"]
         state_sessions.wait_for_no_passing(store, session=session_id)
-    except (StateRefused, StoreError):
-        pass
-    if engine == "opencode":
-        try:
-            oc_client.oc_interrupt(session_id)
-        except Exception:  # noqa: BLE001 — best-effort cleanup after refused seating
-            pass
-    elif engine == "claude" and generation is not None and not isinstance(generation, bool):
-        try:
-            conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-            conn.call("close_session", session_id=session_id, generation=generation)
-        except Exception:  # noqa: BLE001 — best-effort cleanup after refused seating
-            pass
-    elif engine == "antigravity" and generation is not None and not isinstance(generation, bool):
-        try:
-            conn = host if host is not None else oc_backend.connect(require_seats=False, wait=True)
-            conn.call("antigravity", operation="close", session_id=session_id, generation=generation)
-        except Exception:  # noqa: BLE001 — best-effort cleanup after refused seating
-            pass
+    except (StateRefused, StoreError) as exc:
+        code = getattr(exc, "code", "close_failed")
+        raise oc_backend.SeatError(
+            f"❌ {code}: close of unseated session {session_id} failed: {exc}",
+            oc_backend.EXIT_ERROR, code=code,
+        ) from exc
+    try:
+        oc_seat._stop_session_engine(engine, session_id, generation, host=host)
+    except Exception as exc:  # noqa: BLE001 — the durable close does not imply the engine stopped
+        raise oc_backend.SeatError(
+            f"❌ engine_stop_failed: stop of unseated session {session_id} failed: {exc}",
+            oc_backend.EXIT_ERROR, code="engine_stop_failed",
+        ) from exc
 
 
 def _start_conductor_no_input(

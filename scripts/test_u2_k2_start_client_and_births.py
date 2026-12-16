@@ -312,6 +312,71 @@ def test_attested_job_meter_failure_records_real_sender(tmp_path, monkeypatch):
         store.close()
 
 
+@pytest.mark.parametrize("engine", ["opencode", "claude", "antigravity"])
+@pytest.mark.parametrize("stop_fails", [False, True], ids=["stop succeeds", "stop fails loudly"])
+def test_unseated_conductor_composed_close_and_engine_stop(tmp_path, monkeypatch, engine, stop_fails):
+    import oc_launch
+    from test_oc_standing_seat import _seed_session_row
+
+    store, room = _make_full_store(tmp_path / "cleanup.sqlite3")
+    try:
+        env = _seed_primary_and_programs(store)
+        _seed_session_row(store, "unseated-conductor", engine=engine, role="conductor", program="[ap:K2OPEN]")
+        with store.write("state") as tx:
+            tx.execute("UPDATE sessions SET parent='ses_primary' WHERE id='unseated-conductor'")
+        modules = state_pkg.close_write_modules()
+        assert {"purge", "operations", "state"}.issubset(modules)
+        events = []
+        real_wait = state_sessions.wait_for_no_passing
+
+        def wait(active_store, *, session):
+            assert room.session(session, live=False)["data"]["close_requested_at"] is not None
+            real_wait(active_store, session=session)
+            events.append("waited")
+
+        monkeypatch.setattr(state_sessions, "wait_for_no_passing", wait)
+
+        def stop(stopped_engine, sid, generation, **kw):
+            assert events == ["waited"]
+            assert (stopped_engine, sid, generation) == (
+                engine, "unseated-conductor", None if engine == "opencode" else 1,
+            )
+            events.append("stop attempted")
+            if stop_fails:
+                raise RuntimeError("The injected native engine stop failed")
+
+        monkeypatch.setattr(oc_seat, "_stop_session_engine", stop)
+        if stop_fails:
+            with pytest.raises(oc_backend.SeatError, match="The injected native engine stop failed") as exc:
+                oc_launch._close_unseated_session(
+                    store, session_id="unseated-conductor", engine=engine, caller_id="ses_primary", env=env,
+                )
+            assert exc.value.code == "engine_stop_failed"
+        else:
+            oc_launch._close_unseated_session(
+                store, session_id="unseated-conductor", engine=engine, caller_id="ses_primary", env=env,
+            )
+        assert events == ["waited", "stop attempted"]
+        assert room.session("unseated-conductor", live=False)["data"]["close_requested_by"] == "ses_primary"
+    finally:
+        store.close()
+
+
+def test_unseated_conductor_close_refusal_is_not_swallowed():
+    import oc_launch
+
+    store, _room = _make_full_store()
+    try:
+        env = _seed_primary_and_programs(store)
+        with pytest.raises(oc_backend.SeatError, match="missing-session") as exc:
+            oc_launch._close_unseated_session(
+                store, session_id="missing-session", engine="claude", caller_id="ses_primary", env=env,
+            )
+        assert exc.value.code == "no_session_row"
+    finally:
+        store.close()
+
+
 def test_pooled_walk_records_pool_pool_read_prints_passed_over_and_sends_idempotent_meter_notice(
     tmp_path: Path, monkeypatch, capsys
 ):
