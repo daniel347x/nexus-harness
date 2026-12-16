@@ -123,3 +123,106 @@ def test_workflowy_http_fails_closed_under_conftest_and_reads_declared_endpoint(
     client = oc_common.WorkflowyHTTP(config_path=cfg_file)
     assert client._config_path == cfg_file
     assert workflowy_endpoint.endpoint(client._config_path) == ("http://127.0.0.1:19876/mcp", "tok-c3-proof")
+
+
+def test_u2_p8_retired_symbols_and_dead_imports_are_gone():
+    tree = ast.parse(Path(__file__).with_name("oc_common.py").read_text(encoding="utf-8"))
+    retired_symbols = {
+        "sessions_by_id",
+        "children_of",
+        "resolve_sid_prefix",
+        "_shared_prefix",
+        "match_session_id",
+        "resolve_session_id",
+        "resolve_sid",
+        "pick_workers",
+        "all_tenures",
+        "primary_manager_session",
+        "claude_live_checker",
+        "quick_policy",
+        "policy_maps",
+        "newest_session_row",
+        "judge_manager_session",
+        "newest_manager_session",
+        "verify_manager_session",
+        "sub_session_pages",
+        "live_page_ids",
+        "live_sub_sessions",
+        "sub_session_refusal",
+        "caller_is_manager",
+        "guard_sub_sessions",
+        "MANAGER_SESSIONS_DOCK",
+        "CONFIG_SOURCE",
+        "STAMP_CHECK_TIMEOUT_S",
+        "SUB_SESSIONS_CONTAINER",
+        "_SUB_PAGE_LABEL",
+    }
+    dead_modules = {
+        "oc_managers",
+        "oc_doorbell",
+        "oc_claude_view",
+        "transport_routes",
+        "engine.meta",
+        "engine.room",
+    }
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not any(alias.name == m or alias.name.startswith(f"{m}.") for m in dead_modules), alias.name
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert not any(mod == m or mod.startswith(f"{m}.") for m in dead_modules), mod
+            if mod == "engine":
+                assert not any(alias.name in {"meta", "room"} for alias in node.names)
+        elif isinstance(node, ast.alias):
+            assert node.name not in retired_symbols
+            assert node.asname not in retired_symbols
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            assert node.name not in retired_symbols
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            assert node.id not in retired_symbols
+
+    import oc_common
+
+    for name in sorted(retired_symbols):
+        assert name not in oc_common.__all__, f"{name} remained in oc_common.__all__"
+        assert not hasattr(oc_common, name), f"{name} remained on oc_common"
+
+
+def test_surviving_oc_common_helpers_work_under_ordinary_conftest(tmp_path):
+    import argparse
+    import re
+    import oc_common
+
+    client = oc_common.WorkflowyHTTP(config_path=tmp_path / "opencode.json")
+    assert isinstance(client, oc_common.Workflowy)
+
+    text_file = tmp_path / "note.txt"
+    text_file.write_text("  hello world  \n", encoding="utf-8")
+    assert oc_common.read_text_source(str(text_file)) == "hello world"
+
+    parser = argparse.ArgumentParser(prog="probe")
+    oc_common.prose_flag(parser, "--note", help="body")
+    assert parser.parse_args(["--note", "inline"]).note == "inline"
+    assert parser.parse_args(["--note-file", str(text_file)]).note == "hello world"
+
+    session = {"time": {"created": 1000}}
+    messages = [
+        {"type": "assistant", "time": {"created": 900}},
+        {"type": "user", "time": {"created": 1100}},
+        {"type": "assistant", "time": {"created": 1200}},
+    ]
+    own, inherited = oc_common.split_session_turns(session, messages)
+    assert len(own) == 1 and own[0]["time"]["created"] == 1200
+    assert len(inherited) == 1 and inherited[0]["time"]["created"] == 900
+
+    assert oc_common.ap_core("[ap:k8fsev]") == "K8FSEV"
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", oc_common.today())
+    assert oc_common.cap_line(3) == "+3 more · --all"
+    assert oc_common.cap_list([1, 2, 3, 4], 2) == ([1, 2], "+2 more · --all")
+    assert oc_common.extract_yaml_block("```yaml\npolicy:\n  mode: full\n```\n", "policy") == {
+        "policy": {"mode": "full"}
+    }
+    profile = oc_common.context_profile("gpt-6")
+    assert isinstance(profile, dict) and ("land_by" in profile or "handoff" in profile)

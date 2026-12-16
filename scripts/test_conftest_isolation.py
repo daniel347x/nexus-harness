@@ -63,7 +63,10 @@ def test_live_engine_store_openers_refused_and_private_dir_active(tmp_path, monk
     del conftest._LIVE_ENGINE_STORE_OPENS[before:]
 
     assert stand_in.stat().st_size == 0
-    assert sorted(p.name for p in stand_in.parent.iterdir()) == ["engine.sqlite3"]
+    stand_in_files = {p.name for p in stand_in.parent.iterdir()}
+    assert "engine.sqlite3" in stand_in_files
+    assert stand_in_files <= {"engine.sqlite3", "engine.sqlite3.maintenance.lock"}
+    assert not any(name.endswith(("-wal", "-shm")) for name in stand_in_files)
 
     swallowed_before = len(conftest._LIVE_ENGINE_STORE_OPENS)
     try:
@@ -74,7 +77,7 @@ def test_live_engine_store_openers_refused_and_private_dir_active(tmp_path, monk
         conftest._fail_on_live_engine_store_opens(swallowed_before)
     assert conftest._LIVE_ENGINE_STORE_OPENS[swallowed_before:] == []
 
-    with stores.Store.open(tmp_path / "private" / "engine.sqlite3") as private_store:
+    with stores.Store.open(tmp_path / "private" / "engine.sqlite3", create=True) as private_store:
         assert private_store.read("SELECT 1")[0][0] == 1
     with stores.Store.memory() as memory_store:
         assert memory_store.read("SELECT 1")[0][0] == 1
@@ -396,3 +399,63 @@ def test_private_archive_cut_ledger_isolates_default_path_under_tmp_path(tmp_pat
     assert len(rows) == 1
     assert rows[0]["cut_id"] == "conftest-guard-proof"
     assert isinstance(rows[0].get("at"), str) and rows[0]["at"]
+
+
+def test_retired_base_warm_dir_and_frontdoor_are_absent():
+    assert "OC_BASE_WARM_DIR" not in os.environ
+    assert not hasattr(conftest, "_private_base_warm_dir")
+    assert "OC_BASE_WARM_DIR" not in Path(conftest.__file__).read_text(encoding="utf-8")
+    assert not (Path(__file__).resolve().parent / "claude_headless" / "frontdoor.py").exists()
+    assert "test_claude_frontdoor_door.py" not in conftest.EXCLUSIVE
+
+
+def test_clear_caller_session_env_strips_inherited_runtime_vars(tmp_path):
+    probe_file = tmp_path / "test_caller_env_probe.py"
+    probe_file.write_text(
+        textwrap.dedent(
+            """\
+            import os
+
+
+            def test_caller_session_env_is_cleared():
+                for name in (
+                    "CLAUDE_CODE_SESSION_ID",
+                    "CC_CONTEXT_EXECUTION_ID",
+                    "OPENCODE_SESSION_ID",
+                    "AGY_EXECUTION_ID",
+                ):
+                    assert name not in os.environ, f"{name} leaked into test environment"
+                assert os.environ.get("OC_CONFTEST_UNRELATED_SENTINEL") == "kept"
+            """
+        ),
+        encoding="utf-8",
+    )
+    env = _clean_pytest_subprocess_env()
+    env.update(
+        {
+            "CLAUDE_CODE_SESSION_ID": "cc-caller-leak",
+            "CC_CONTEXT_EXECUTION_ID": "cc-caller-leak",
+            "OPENCODE_SESSION_ID": "ses_caller_leak",
+            "AGY_EXECUTION_ID": "agy-caller-leak",
+            "OC_CONFTEST_UNRELATED_SENTINEL": "kept",
+        }
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "conftest",
+            f"--basetemp={tmp_path / 'caller-env-basetemp'}",
+            str(probe_file),
+        ],
+        cwd=str(tmp_path),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, f"caller-env subprocess failed:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
