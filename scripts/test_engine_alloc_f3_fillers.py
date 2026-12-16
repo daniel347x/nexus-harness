@@ -57,6 +57,7 @@ from engine.desk import schema as desk_schema  # noqa: E402
 from engine.login import schema as login_schema  # noqa: E402
 from engine.mark import schema as mark_schema  # noqa: E402
 from engine.neon_gate import schema as neon_gate_schema, set_gate as set_neon_gate  # noqa: E402
+from engine.operations import schema as operations_schema  # noqa: E402
 from engine.purge import schema as purge_schema  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import (  # noqa: E402
@@ -81,6 +82,7 @@ def _make_full_store(*, include_neon_gate: bool = True) -> Store:
     store = Store.memory()
     state_schema.ensure(store)
     alloc_schema.ensure(store)
+    operations_schema.ensure(store)
     purge_schema.ensure(store)
     supervision_schema.ensure(store)
     login_schema.ensure(store)

@@ -66,7 +66,7 @@ def test_write_takes_one_module():
     assert MODULES == (
         "engine", "state", "seats", "desk", "alloc", "mark", "prog", "relay", "warm",
         "optimizer", "purge", "supervision", "operations", "dev_roots", "snapshots",
-        "login", "app", "refusals", "neon_gate",
+        "login", "app", "refusals", "neon_gate", "proxy",
     )
     assert ALLOWED_MODULE_PAIRS == frozenset({
         ("alloc", "state"),
@@ -405,7 +405,7 @@ def test_unknown_schema_name_refused(tmp_path):
 def test_retired_names_admitted_until_cutover(tmp_path):
     retired_entries = {name: ver for name, (ver, status) in SCHEMA_CODE_VERSIONS.items() if status == "retired"}
     assert len(retired_entries) == 23
-    # Both 12-12 w4e fixture schemas are admitted retired until 7c drops them; login, app, refusals, operations & neon_gate landed (kept), proxy arrives later.
+    # Both 12-12 w4e fixture schemas are admitted retired until 7c drops them; login, app, refusals, operations, neon_gate & proxy landed (kept).
     assert retired_entries["desk.w4e_fixture"] == 1
     assert retired_entries["mark.w4e_fixture"] == 1
     assert SCHEMA_CODE_VERSIONS["login"] == (1, "kept")
@@ -413,7 +413,7 @@ def test_retired_names_admitted_until_cutover(tmp_path):
     assert SCHEMA_CODE_VERSIONS["refusals"] == (1, "kept")
     assert SCHEMA_CODE_VERSIONS["operations"] == (1, "kept")
     assert SCHEMA_CODE_VERSIONS["neon_gate"] == (1, "kept")
-    assert "proxy" not in SCHEMA_CODE_VERSIONS
+    assert SCHEMA_CODE_VERSIONS["proxy"] == (1, "kept")
 
     path = tmp_path / "retired.sqlite3"
     with Store.open(path) as store:
@@ -433,8 +433,8 @@ def test_retired_names_admitted_until_cutover(tmp_path):
     with Store.reader(path, raise_on_stale=True) as reader:
         assert reader.read("SELECT value FROM mark_meta WHERE key='ok'")[0][0] == "1"
 
-    # Unlisted schema names (such as unmerged proxy or unknown fixtures) are still refused loudly.
-    for unlisted in ("proxy", "desk.unlisted_fixture"):
+    # Unlisted schema names (such as unknown fixtures) are still refused loudly.
+    for unlisted in ("unlisted.future", "desk.unlisted_fixture"):
         ex_path = tmp_path / f"{unlisted}.sqlite3"
         with Store.open(ex_path):
             pass
@@ -448,9 +448,9 @@ def test_retired_names_admitted_until_cutover(tmp_path):
 
 def test_cutover_7a_runs_each_kept_schema(tmp_path):
     """P1 pending check activated in 2h: cutover.apply_7a runs every kept schema built on this branch
-    (21 non-engine kept schemas incl. state v5, desk v4, optimizer v1, supervision v1, purge v1,
-    dev_roots v1, snapshots v1, login v1, app v1, refusals v1, operations v1, neon_gate v1, plus engine v11)
-    idempotently with zero baton tables. Unbuilt locked schema (proxy) registers in its merge."""
+    (22 non-engine kept schemas incl. state v5, desk v4, optimizer v1, supervision v1, purge v1,
+    dev_roots v1, snapshots v1, login v1, app v1, refusals v1, operations v1, neon_gate v1, proxy v1,
+    plus engine v11) idempotently with zero baton tables."""
     from engine.state import cutover
 
     path = tmp_path / "cutover_7a.sqlite3"
@@ -461,11 +461,11 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
         "state", "seats.forks", "desk", "alloc", "mark",
         "prog.records", "prog.boom", "prog.cards", "prog.reports",
         "relay", "warm", "optimizer", "supervision", "purge", "dev_roots", "snapshots",
-        "login", "app", "refusals", "operations", "neon_gate",
+        "login", "app", "refusals", "operations", "neon_gate", "proxy",
     }
     expected_kept = {k: v for k, (v, status) in SCHEMA_CODE_VERSIONS.items() if status == "kept"}
     assert set(first["kept_schemas"]) == expected_non_engine_kept == set(expected_kept) - {"engine"}
-    assert len(first["kept_schemas"]) == 21
+    assert len(first["kept_schemas"]) == 22
     assert first["engine_version"] == expected_kept["engine"] == 11
     assert first["engine_floors"] == [11, 10]
     for name in first["kept_schemas"]:
@@ -492,6 +492,7 @@ def test_cutover_7a_runs_each_kept_schema(tmp_path):
         assert rows["refusals"][0] == 1
         assert rows["operations"] == (1, 1, 1)
         assert rows["neon_gate"][0] == 1
+        assert rows["proxy"][0] == 1
         for baton in cutover.BATON_TABLES:
             assert not reader.table_exists(baton)
 
@@ -519,6 +520,7 @@ def test_kept_schema_steps_name_no_baton_table():
         "refusals": ("engine.refusals.schema", "REFUSALS_SCHEMA"),
         "operations": ("engine.operations.schema", "OPERATIONS_SCHEMA"),
         "neon_gate": ("engine.neon_gate.schema", "NEON_GATE_SCHEMA"),
+        "proxy": ("engine.proxy.schema", "PROXY_SCHEMA"),
     }
     kept_declared = {k for k, (_, status) in SCHEMA_CODE_VERSIONS.items() if status == "kept"}
     assert set(kept_on_branch) | {"warm"} == kept_declared

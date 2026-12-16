@@ -13,7 +13,9 @@ import pytest
 import oc_engine
 import seat_roles
 from engine import identity
+from engine.alloc import schema as alloc_schema
 from engine.msg.worker import pass_one
+from engine.neon_gate import schema as neon_gate_schema
 from engine.operations import schema as operations_schema
 from engine.purge import schema as purge_schema
 from engine.room import Room
@@ -44,8 +46,15 @@ _WITNESS = {"pid": 4242, "pid_start": 99001, "boot_id": "boot-sup-1"}
 def _open_store(tmp_path: Path, *, with_supervision: bool = True) -> Store:
     store = Store.open(tmp_path / "engine.sqlite3")
     state_schema.ensure(store)
+    alloc_schema.ensure(store)
     purge_schema.ensure(store)
     operations_schema.ensure(store)
+    neon_gate_schema.ensure(store)
+    with store.write("neon_gate") as tx:
+        tx.execute(
+            "INSERT OR IGNORE INTO neon_gate (id, state, set_at, set_by, version) "
+            "VALUES (1, 'open', 1.0, 'cc-primary', 1)"
+        )
     if with_supervision:
         ensure_supervision(store)
     return store

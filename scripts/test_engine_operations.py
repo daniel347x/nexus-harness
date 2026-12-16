@@ -28,6 +28,7 @@ import pytest
 
 from engine import identity
 from engine import store as store_mod
+from engine.alloc import schema as alloc_schema
 from engine.app import schema as app_schema
 from engine.desk import schema as desk_schema
 from engine.login import fillers as login_fillers
@@ -162,6 +163,7 @@ def _sha256(text: str) -> str:
 def _make_full_store() -> Store:
     store = Store.memory()
     state_schema.ensure(store)
+    alloc_schema.ensure(store)
     supervision_schema.ensure(store)
     purge_schema.ensure(store)
     mark_schema.ensure(store)
