@@ -52,7 +52,6 @@ def _no_live_neon_login(tmp_path, monkeypatch):
 # throughout. A serial run (no --parallel) ignores the marker; @pytest.mark.exclusive on a test does the same as an
 # entry. test_run_tests.py checks that every entry still names a file and a test that exist.
 EXCLUSIVE = {
-    "test_claude_frontdoor_door.py": "answers within 1 s while the core's loop is held; a 0.9-5 s restart window",
     "test_claude_observations.py::test_current_and_legacy_full_effect_grammar":
         "random ids: uuid.uuid4() in its parametrize",
     "test_claude_questions_c2_views.py::test_the_tripwire_stops_asking_at_its_timeout":
@@ -66,23 +65,12 @@ EXCLUSIVE = {
         "a slow proof is cut within 2 s",
     "test_claude_stdio_probe.py::test_timeout_requires_matching_replies_and_exit_kills_only_its_pid":
         "a 0.75 s timeout",
-    "test_claude_syncer_group.py::test_an_inline_start_removes_a_left_boundary_and_its_reader_answers_at_once":
-        "an answer within 0.5 s",
-    "test_claude_syncer_group.py::test_reads_coalesce_in_a_window_and_a_control_frame_is_never_held_behind_it":
-        "control frames wake within 0.5 s",
-    "test_engine_check.py::test_accepting_connections_or_headers_is_not_a_real_answer": "a refusal within 1 s",
-    "test_engine_check.py::test_real_requests_answer_in_time_with_auth_and_record_latency": "a real request's latency",
     "test_engine_deadline.py": "deadline windows (2-8 s) against a real daemon stand-in",
     "test_memory_cap_native.py": "real runtimes in a disposable systemd namespace",
     "test_neon_close_race.py": "real-process proof: real Neon seats on a scratch host (opt-in, marked slow)",
     "test_observer_budget_real.py": "real-process proofs; a 0.3-2.5 s cleanup window",
-    "test_oc_allocator_price.py::test_sweep_efficiency_and_hundred_rows_within_five_seconds":
-        "performance budget: 5 s",
     "test_oc_cached_reads.py::test_a_bounded_run_returns_raises_or_times_out_without_waiting_for_the_work":
         "returns within 1 s",
-    "test_oc_fork_packet.py::test_begin_returns_unavailable_at_deadline_plus_two": "a 2.0-2.55 s window",
-    "test_oc_fork_packet.py::test_subprocess_at_deadline_is_killed": "a 0.33-0.9 s window",
-    "test_oc_history_concurrency.py::test_busy_publication_lock_has_a_bounded_prune_wait": "a bounded wait within 2 s",
     "test_oc_payload_proxy.py::test_go_refusal_stops_at_the_time_budget_then_passes_with_should_retry_false":
         "a relayed refusal within 2 s",
     "test_oc_quick_reconnect_real.py": "real-process proof (a throwaway OpenCode server)",
@@ -491,10 +479,3 @@ def _no_live_workflowy_daemon(tmp_path, monkeypatch):
         lambda mod: monkeypatch.setattr(mod, "DEFAULT_OPENCODE_CONFIG", isolated_config),
     ):
         yield
-
-
-@pytest.fixture(autouse=True)
-def _private_base_warm_dir(tmp_path, monkeypatch):
-    """No test reads or writes the live base-warmth folder (oc_base_warm.state_root): wait and fork claims are
-    private per test unless the test names its own root."""
-    monkeypatch.setenv("OC_BASE_WARM_DIR", str(tmp_path / "base-warm"))
