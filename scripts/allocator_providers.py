@@ -246,6 +246,14 @@ def _validate(data, source: Path) -> None:
             fail(where, "must be an object")
         if "codes" in spec and not isinstance(spec["codes"], dict):
             fail(f"{where}.codes", "must be an object")
+        if "bracket_codes" in spec:
+            bcodes = spec["bracket_codes"]
+            if not isinstance(bcodes, list) or not all(isinstance(c, str) and c for c in bcodes):
+                fail(f"{where}.bracket_codes", "must be a list of non-empty strings")
+            declared_codes = {k.lower() for k in (spec.get("codes") or {}) if isinstance(k, str)}
+            for idx, token in enumerate(bcodes):
+                if token.lower() not in declared_codes:
+                    fail(f"{where}.bracket_codes[{idx}]", f"token {token!r} is not declared in {where}.codes")
         if "text" in spec:
             if not isinstance(spec["text"], list):
                 fail(f"{where}.text", "must be a list of text-match rows")
@@ -453,6 +461,35 @@ def pool_start_gate(pool: str, *, path: str | Path | None = None) -> int | None:
                 )
             return limit
     return None
+
+
+# @beacon[
+#   id=allocator-providers@pool_for_model,
+#   slice_labels=opc-allocator,opc-pool-choice,
+#   kind=ast,
+#   comment=Exact lookup mapping an OpenCode model id (stripping optional #variant) to its declared provider subscription_family in config/allocator-providers.json, or None when undeclared; zero substring heuristics and zero native quick-worker fallback.,
+# ]
+def pool_for_model(model_id: str | None, *, path: str | Path | None = None) -> str | None:
+    """Return the declared OpenCode subscription pool (`subscription_family`) for `model_id`, or None."""
+    if not isinstance(model_id, str):
+        return None
+    bare = model_id.split("#", 1)[0].strip()
+    if "/" not in bare:
+        return None
+    call_provider, model_tail = bare.split("/", 1)
+    if not call_provider or not model_tail:
+        return None
+    mapping = {
+        row["call_provider"]: row["subscription_family"]
+        for row in load_provider_data(path)["providers"].values()
+        if isinstance(row, dict) and row.get("call_provider") and row.get("subscription_family")
+    }
+    return mapping.get(call_provider)
+
+
+def is_openrouter_cash_model(model_id: str | None, *, path: str | Path | None = None) -> bool:
+    """Return True strictly when `model_id` maps to the declared OpenRouter cash pool."""
+    return pool_for_model(model_id, path=path) == "openrouter"
 
 
 def meter_families(*, path: str | Path | None = None) -> dict[str, str]:
@@ -826,6 +863,78 @@ def extract_provider_code(
             if provider is None and row["match"] == "usage limit":
                 continue
             return row["marker"]
+    return None
+
+
+# @beacon[
+#   id=allocator-providers@extract_structured_refusal_code,
+#   slice_labels=opc-allocator,opc-provider-billing,
+#   kind=ast,
+#   comment=Strict F3 HTTP 400 structured refusal-code extractor (design/03.10:39): accepts only strict parsed JSON error.code/error.type/code/type declared in refusals.providers[call_provider].codes or an exact leading [token] declared in both bracket_codes and codes for call_provider; zero legacy regex, text-substring, or cross-provider fallback.,
+# ]
+def extract_structured_refusal_code(
+    body: str | None,
+    *,
+    call_provider: str | None,
+    path: str | Path | None = None,
+) -> str | None:
+    """Strict structured HTTP 400 refusal code extractor (Design §3.10.2; zero prose/regex/cross-provider fallback)."""
+    if not isinstance(call_provider, str) or not call_provider.strip():
+        return None
+    if not isinstance(body, str) or not body.strip():
+        return None
+
+    target = call_provider.strip()
+    providers_map = load_provider_data(path)["refusals"]["providers"]
+    spec: dict | None = providers_map.get(target)
+    if spec is None:
+        for candidate_spec in providers_map.values():
+            if target in (candidate_spec.get("aliases") or ()):
+                spec = candidate_spec
+                break
+    if spec is None:
+        return None
+
+    # Check (i): strict parsed JSON dict only (error.code, error.type, top-level code, top-level type).
+    parsed: Any = None
+    try:
+        parsed = json.loads(body)
+    except (ValueError, TypeError, RecursionError):
+        parsed = None
+    if isinstance(parsed, dict):
+        candidates: list[Any] = []
+        err = parsed.get("error")
+        if isinstance(err, dict):
+            candidates.append(err.get("code"))
+            candidates.append(err.get("type"))
+        candidates.append(parsed.get("code"))
+        candidates.append(parsed.get("type"))
+        for val in candidates:
+            if val is None or isinstance(val, bool) or not isinstance(val, (str, int)):
+                continue
+            sval = str(val).strip()
+            if not sval:
+                continue
+            key, entry = _lookup_code_entry(spec, sval)
+            if entry is not None:
+                return str(entry.get("canonical_code") or key)
+        return None
+
+    # Check (ii): exact leading [<token>] declared in BOTH bracket_codes and codes for THIS call_provider only.
+    stripped = body.lstrip()
+    if stripped.startswith("["):
+        end = stripped.find("]")
+        if end > 1:
+            token = stripped[1:end]
+            bracket_low = {
+                b.lower()
+                for b in (spec.get("bracket_codes") or ())
+                if isinstance(b, str) and b
+            }
+            if token.lower() in bracket_low:
+                key, entry = _lookup_code_entry(spec, token)
+                if entry is not None:
+                    return str(entry.get("canonical_code") or key)
     return None
 
 
