@@ -33,7 +33,7 @@ def server(tmp_path, monkeypatch):
     (repo / "reports/2026/11/LOOSE1/index.html").write_text("<title>loose</title>", encoding="utf-8")
     settings = tmp_path / "export.json"
     settings.write_text(json.dumps({"repository": str(repo)}), encoding="utf-8")
-    monkeypatch.setenv("OC_EXPORT_SETTINGS", str(settings))
+    monkeypatch.setattr(S.oc_export, "DEFAULT_SETTINGS_PATH", settings)
     old = tmp_path / "phone-links"
     old.mkdir()
     (old / "safe-archiving-gap-2.html").write_text("<title>old page</title>", encoding="utf-8")

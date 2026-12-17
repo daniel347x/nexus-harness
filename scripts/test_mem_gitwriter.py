@@ -146,9 +146,9 @@ def test_start_seat_dispatches_through_u2_p5_with_declared_row(tmp_path):
     assert receipt == {"execution_id": "ses_desk", "session": "ses_desk",
                        "message_id": "msg_1", "key": "memory:desk:fixture",
                        "deduped": False, "engine": "opencode"}
-    assert policy == [{"backend": "opencode", "row": "MGR_TOOL", "launcher": "memory.desk"}]
+    assert policy == [{"backend": "opencode", "row": "MGR_TOOL.desk", "launcher": "memory.desk"}]
     sent = calls[0]
-    assert sent["engine"] == "opencode" and sent["row"] == "MGR_TOOL" and sent["role"] == "worker"
+    assert sent["engine"] == "opencode" and sent["row"] == "MGR_TOOL.desk" and sent["role"] == "worker"
     assert sent["agent"] is None and sent["cwd"] == str(tmp_path / "run")
     assert sent["target"] == 0.65 and sent["no_wait"] is True and sent["host"] is None
     assert sent["body"]("ses_desk") == "You are the desk (session ses_desk).\n\nRead this batch."
@@ -158,14 +158,29 @@ def test_start_seat_dispatches_through_u2_p5_with_declared_row(tmp_path):
 
 
 def test_start_seat_refuses_gpt_for_desk_and_proxy(tmp_path):
+    """fb8453ade lifted the no-GPT restriction on OpenCode; R7 still enforces declarative policy."""
     from oc_backend import SeatError
 
-    with pytest.raises(SeatError, match="forbids GPT"):
-        seats.start_seat("proxy", tmp_path / "run", "First message.",
-                         model="openai/gpt-5", repo_root=tmp_path,
-                         resolve_backend=lambda target: "opencode",
-                         check_policy=lambda **kwargs: None,
-                         dispatch=lambda **kwargs: {})
+    agents = tmp_path / "agents/memory"
+    agents.mkdir(parents=True)
+    (agents / "proxy.md").write_text("You are the proxy seat.\n", encoding="utf-8")
+    seen = []
+    receipt = seats.start_seat(
+        "proxy", tmp_path / "run", "First message.",
+        model="openai/gpt-5", repo_root=tmp_path,
+        resolve_backend=lambda target: "opencode",
+        check_policy=lambda **kwargs: seen.append(kwargs),
+        dispatch=lambda **kwargs: {"session": "ses_proxy"},
+    )
+    assert receipt["session"] == "ses_proxy" and receipt["engine"] == "opencode"
+    assert seen == [{"backend": "opencode", "row": "MGR_TOOL", "launcher": "memory.proxy"}]
+    with pytest.raises(SeatError):
+        seats.start_seat(
+            "proxy", tmp_path / "run", "First message.",
+            model="google/gemini-4-neon", repo_root=tmp_path,
+            resolve_backend=lambda target: "antigravity",
+            dispatch=lambda **kwargs: {"session": "ses_never"},
+        )
 
 
 def test_start_seat_propagates_dispatch_failure(tmp_path):

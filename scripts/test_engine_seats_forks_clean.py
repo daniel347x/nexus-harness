@@ -403,5 +403,15 @@ def test_render_report_markdown_deterministic_and_refuses_missing_route_kind():
 
 
 def test_held_sibling_files_preserved():
+    # Each formerly held sibling path was subsequently removed by its own D2 checkpoint
+    # (4h delivery.toml, 8a desk/sweep, 8c-o3 boom_migrate, 8c-o4 oc_marks & mark/migrate,
+    # 8c-o5 relay/migrate, 8c-o6 stallwatch), while the kept D2 sibling stores remain intact.
     for rel in HELD_SIBLING_PATHS:
-        assert (REPO / rel).exists(), f"held sibling path was accidentally removed: {rel}"
+        assert not (REPO / rel).exists(), f"retired sibling path still exists: {rel}"
+    for kept in (
+        "scripts/engine/desk/store.py",
+        "scripts/engine/mark/store.py",
+        "scripts/engine/relay/store.py",
+        "scripts/engine/prog/boom.py",
+    ):
+        assert (REPO / kept).exists(), f"kept sibling authority missing: {kept}"

@@ -288,6 +288,8 @@ def test_oc_human_and_view_find_no_prog_root_scan() -> None:
 
 
 def test_view_story_earlier_records_from_cut_ledger(monkeypatch) -> None:
+    import asyncio
+    import json
     import oc_archive_cut
     import oc_view_story
 
@@ -295,23 +297,52 @@ def test_view_story_earlier_records_from_cut_ledger(monkeypatch) -> None:
     assert not hasattr(oc_view_story, "_legacy_root_note_earlier_handles")
     assert not hasattr(oc_view_story, "_legacy_sibling_matches_earlier")
 
+    root_row = {"id": "00000000-0000-4000-8000-000000000001", "ap_id": "[ap:EEE555]"}
+
+    class _FakeWF:
+        async def call(self, family, verb, params):
+            assert (family, verb) == ("node", "scry")
+            assert params["root_handle"] == "[ap:CUT001]"
+            return json.dumps({
+                "root": {
+                    "id": "00000000-0000-4000-8000-000000000900",
+                    "name": "[ap:CUT001] 📦 Earlier record · Wave 1",
+                    "note": "Cut archive.",
+                    "parent_id": None,
+                },
+                "children": [],
+                "node_count": 1,
+                "export_root_children_status": "complete",
+                "archive_warning": "⚠️ ARCHIVED NODE",
+            })
+
     fake_events = [
-        {"op": "cut", "program": "[ap:EEE555]", "earlier_dock": "[ap:CUT001]", "label": "Wave 1"},
-        {"op": "repair", "program": "[ap:EEE555]", "earlier_dock": "[ap:CUT001]", "detail": "repaired dock link"},
-        {"op": "delete", "program": "[ap:EEE555]", "earlier_dock": "[ap:CUT001]", "archive_file": "cut-1.json"},
+        {"event": "cut", "program": "[ap:EEE555]", "root": root_row["id"], "dock": "[ap:CUT001]", "label": "Wave 1"},
+        {"event": "repair", "program": "[ap:EEE555]", "dock": "[ap:CUT001]", "detail": "repaired dock link"},
+        {"event": "delete", "program": "[ap:EEE555]", "dock": "[ap:CUT001]", "archive": "cut-1.json"},
     ]
-    monkeypatch.setattr(oc_archive_cut, "ledger_read", lambda: fake_events)
-    docks, notes = oc_view_story._cut_ledger_earlier_records("[ap:EEE555]")
-    assert len(docks) == 1
-    assert docks[0]["handle"] == "[ap:CUT001]"
-    assert docks[0]["archiveFile"] == "cut-1.json"
+    monkeypatch.setattr(oc_archive_cut, "ledger_read", lambda path=None: fake_events)
+    rows, records, notes, missing = asyncio.run(
+        oc_view_story._cut_ledger_earlier_records(_FakeWF(), root_row)
+    )
+    assert len(rows) == 1
+    assert len(records) == 1
+    assert records[0]["handle"] == "[ap:CUT001]"
+    assert records[0]["archiveFile"] == "cut-1.json"
     assert any("repair" in n for n in notes)
+    assert missing == []
 
     # Torn-tail or malformed ledger surfaces visibly as a note without silently dropping cuts.
-    monkeypatch.setattr(oc_archive_cut, "ledger_read", lambda: (_ for _ in ()).throw(RuntimeError("ledger_malformed: bad json")))
-    docks2, notes2 = oc_view_story._cut_ledger_earlier_records("[ap:EEE555]")
-    assert docks2 == []
+    def _boom(path=None):
+        raise oc_archive_cut.LedgerMalformedError("ledger_malformed", "bad json")
+
+    monkeypatch.setattr(oc_archive_cut, "ledger_read", _boom)
+    rows2, records2, notes2, missing2 = asyncio.run(
+        oc_view_story._cut_ledger_earlier_records(_FakeWF(), root_row)
+    )
+    assert rows2 == [] and records2 == []
     assert any("ledger_malformed" in n for n in notes2)
+    assert any("ledger_malformed" in m["reason"] for m in missing2)
 
 
 def test_answer_window_from_catalog_no_1m(monkeypatch) -> None:

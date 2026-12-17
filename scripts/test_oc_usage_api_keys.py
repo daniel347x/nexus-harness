@@ -302,10 +302,10 @@ def test_no_hardcoded_local_http_deadlines_across_usage_api_and_oc_usage(monkeyp
     key, acct = api.active_api_key("kimi-code-plan-global")
     assert key == KIMI_KEY and acct["identity"] == "cred_fixture"
     assert [(row["route"], row["timeout"]) for row in seen_urlopen] == [
-        ("/api/integration", None),
-        ("/api/credential", None),
+        ("/api/integration", "UNSET"),
+        ("/api/credential", "UNSET"),
     ]
-    assert all(row["timeout"] is None for row in seen_urlopen)
+    assert all(row["timeout"] == "UNSET" for row in seen_urlopen)
 
     # active_api_key has one declared 1-arg get(route) interface and zero _call_credential_get probing.
     assert not hasattr(api, "_call_credential_get")
@@ -322,8 +322,8 @@ def test_no_hardcoded_local_http_deadlines_across_usage_api_and_oc_usage(monkeyp
     reading = api.read_provider("kimi", now=NOW)
     assert reading["ok"] is True
     assert [(row["route"], row["timeout"]) for row in seen_urlopen] == [
-        ("/api/integration", None),
-        ("/api/credential", None),
+        ("/api/integration", "UNSET"),
+        ("/api/credential", "UNSET"),
     ]
-    assert all(row["timeout"] is None for row in seen_urlopen)
+    assert all(row["timeout"] == "UNSET" for row in seen_urlopen)
     assert len(seen_open) == 1 and seen_open[0]["timeout"] is None

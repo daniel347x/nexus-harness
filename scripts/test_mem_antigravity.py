@@ -75,6 +75,13 @@ class Room:
         self.calls.append(("open_sessions", engine, role, live))
         return {"ok": True, "items": [row for row in self.sessions if row["engine"] == engine], "has_more": False, "next_cursor": None}
 
+    def session(self, sid, *, live=True):
+        self.calls.append(("session", sid, live))
+        for row in self.sessions:
+            if row.get("id") == sid:
+                return {"ok": True, "data": row}
+        return {"ok": False, "error": {"code": "not_found", "message": "session not found"}}
+
     def sessions_overlapping(self, since, until, *, role=None, limit=200, cursor=None):
         self.calls.append(("sessions_overlapping", since, until, role, cursor))
         return {"ok": True, "items": [row for row in self.sessions if row.get("role") == role],
@@ -169,7 +176,7 @@ def test_a_missing_engine_session_id_or_a_corrupt_transcript_fails_loudly(tmp_pa
     with pytest.raises(ValueError, match="no engine_session_id"):
         mt.turns(conversation(transcript_path=str(transcript), engine_session_id=None))
     db = store.open_index(tmp_path / "index.sqlite3")
-    room = Room([room_row(transcript_path=str(transcript), engine_session_id=None)])
+    room = Room([room_row(transcript_path=str(transcript), engine_session_id=None)], [dan_message()])
     with pytest.raises(RuntimeError, match="antigravity_engine_session_id_missing"):
         l1.live_turns(db, room=room, now_ms=NOW)
     db.close()

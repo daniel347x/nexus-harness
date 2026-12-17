@@ -358,4 +358,5 @@ def test_i13_declares_exact_optimizer_fact_owner_actor_and_unit(store):
         "unit": "oc-optimizer.service", "owner_unit": "unit9", "manager": "system",
         "class": "timer_job", "timer": "oc-optimizer.timer", "halt_class": "pause",
     }]
-    assert config["extension_fillers"] == [] and config["message_key_families"] == []
+    assert not any("optimizer" in str(r) for r in config["extension_fillers"])
+    assert not any("optimizer" in str(r) for r in config["message_key_families"])

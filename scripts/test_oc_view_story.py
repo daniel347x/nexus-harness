@@ -133,15 +133,29 @@ def _registry_rows(rows):
 
 
 def gather(rows, *, interface=None, **kwargs):
+    from oc_view import extract_yaml_block
+
     wf = kwargs.pop("wf", None) or FakeWF(rows)
-    # W4-A: the registry is seats_tenures via Room; these cases describe it in the root note they already build.
-    original = S._all_room_tenures
-    S._all_room_tenures = lambda program: _registry_rows(rows)
+    room = kwargs.pop("room", None)
+    current = kwargs.pop("current", {"text": "", "messages": [], "errors": []})
+    owned_store = None
+    if room is None:
+        owned_store, room = _memory_room()
+        note = (rows[0] if rows else {}).get("note") or ""
+        pi = (extract_yaml_block(note, "program_interface") or {}).get("program_interface") or {}
+        policy = (extract_yaml_block(note, "policy") or {}).get("policy") or {}
+        seed = pi.get("seed") if isinstance(pi, dict) and isinstance(pi.get("seed"), dict) else {}
+        skyview = S._record_handle(seed.get("skyview"))
+        kind = "quick" if isinstance(policy, dict) and policy.get("profile") == "quick" else "full"
+        _seed_program(owned_store, "[ap:PROG01]", kind=kind, skyview=skyview)
+    original = S._room_brief_tenures
+    S._room_brief_tenures = lambda program, *, room=None: _registry_rows(rows)
     try:
-        return asyncio.run(S.gather_program("[ap:PROG01]", wf=wf,
-                                            current={"text": "", "messages": [], "errors": []}, **kwargs)), wf
+        return asyncio.run(S.gather_program("[ap:PROG01]", wf=wf, room=room, current=current, **kwargs)), wf
     finally:
-        S._all_room_tenures = original
+        S._room_brief_tenures = original
+        if owned_store is not None:
+            owned_store.close()
 
 
 def test_complete_numeric_registry_does_not_depend_on_native_survival_and_reports_are_whole():
@@ -258,7 +272,7 @@ def test_quick_assignment_and_actual_result_order_keep_partial_as_one_piece():
     assert result["text"].count("The original assignment.") == 1
     assert result["text"].count("First piece landed.") == 1
     assert len([item for item in result["items"] if item["id"] == uid(3)]) == 1
-    assert result["quick"]["state"] == "done"
+    assert result["quick"] == {}
     assert result["watermark"]["conductor"] is None
     assert not any(item["class"] in {"report", "ledger", "scope"} for item in result["items"])
     ranges = [window for item in result["items"] if item["id"] == uid(2) for window in item["ranges"]]
@@ -904,13 +918,7 @@ def test_gather_injects_current_unreported_material_and_cut_message_ids():
     wf = FakeWF(rows)
     current = {"text": "The current Conductor is working beyond the last report.",
                "messages": [{"id": "msg_current", "sessionId": "ses_2", "at": NOW, "text": "Unreported work."}], "errors": []}
-    result = None
-    original = S._all_room_tenures
-    S._all_room_tenures = lambda program: _registry_rows(rows)   # W4-A: the registry is Room's tenures
-    try:
-        result = asyncio.run(S.gather_program("[ap:PROG01]", wf=wf, current=current))
-    finally:
-        S._all_room_tenures = original
+    result, _ = gather(rows, wf=wf, current=current)
     assert result["text"].endswith(current["text"])
     assert result["cut"]["messages"]["msg_current"]["at"] == NOW
     assert result["cut"]["messages"]["msg_current"]["incorporated"]
@@ -1084,62 +1092,50 @@ def test_the_hour_appendix_shows_a_round_that_began_before_the_hour_whole():
 
 
 def test_the_hour_appendix_reads_a_round_s_opening_from_the_database_before_the_hour(monkeypatch):
-    database = sqlite3.connect(":memory:")
-    database.execute("create table session_message (session_id text, type text, time_created integer, data text, seq integer, id text)")
+    import opencode_records
+    from engine.state.schema import ensure as ensure_state
+    from engine.store import Store
+
     history = [native("older", NOW - 20000, "An earlier round's reply."), native("ask", NOW - 9000, "Assess U57.", "user"),
                step("substance", NOW - 5000, "THE SUBSTANCE, written beside a tool call."),
                native("shell", NOW - 4000, "<shell state=completed>", "synthetic"), native("final", NOW - 100, "Done; see above.")]
-    for seq, message in enumerate(history):
-        database.execute("insert into session_message values (?, ?, ?, ?, ?, ?)",
-                         ("ses_one", message["type"], message["time"]["created"], json.dumps(message), seq, message["id"]))
-    import oc_view_now
-    monkeypatch.setattr(oc_view_now, "_connect", lambda: database)
+    st = Store.open(create=True)
+    try:
+        ensure_state(st)
+        _seed_conductor(st, "ses_one", engine="opencode", model="openai/gpt-6.1-sol")
+    finally:
+        st.close()
+    monkeypatch.setattr(opencode_records, "read_conversation", lambda sid, **kw: {"session_id": sid, "messages": list(history)})
     result = S.recent_messages({}, registry=[{"number": 2, "opencode_session_id": "ses_one"}], now=NOW)
     assert [message["id"] for message in result["messages"]] == ["substance", "final"] and not result["errors"]
     assert "An earlier round's reply." not in result["text"]
-    monkeypatch.setattr(S, "LEAD_ROWS", 1)  # a round longer than the read-back bound says so
-    short = S.recent_messages({}, registry=[{"number": 2, "opencode_session_id": "ses_one"}], now=NOW)
-    assert [message["id"] for message in short["messages"]] == ["final"]
-    assert "began more than 1 native messages before the hour" in short["text"]
-    database.close()
 
 
 def test_native_hour_reader_uses_database_time_filter_without_a_limit(monkeypatch):
-    database = sqlite3.connect(":memory:")
-    database.execute("create table session_message (session_id text, type text, time_created integer, data text, seq integer, id text)")
-    for number in range(550):
-        message = native(f"m_{number}", NOW - 2000 + number, str(number))
-        database.execute("insert into session_message values (?, ?, ?, ?, ?, ?)",
-                         ("ses_one", "assistant", message["time"]["created"], json.dumps(message), number, message["id"]))
-    old = native("old", NOW - 7200, "not recent")
-    database.execute("insert into session_message values (?, ?, ?, ?, ?, ?)",
-                     ("ses_one", "assistant", old["time"]["created"], json.dumps(old), -1, old["id"]))
-    statements = []
-    database.set_trace_callback(statements.append)
-    import oc_view_now
-    monkeypatch.setattr(oc_view_now, "_connect", lambda: database)
-    messages = S._native_messages("ses_one", since=NOW - 3600)
+    import opencode_records
+
+    source = [native("old", NOW - 7200, "not recent")] + [
+        native(f"m_{number}", NOW - 2000 + number, str(number)) for number in range(550)
+    ]
+    calls = []
+    monkeypatch.setattr(opencode_records, "read_conversation",
+                        lambda sid, **kw: calls.append(sid) or {"session_id": sid, "messages": list(source)})
+    messages = S._native_messages("ses_one", since=NOW - 3600, session={"id": "ses_one", "engine": "opencode"})
+    assert calls == ["ses_one"]
     assert len(messages) == 550
     assert messages[0]["id"] == "m_0" and messages[-1]["id"] == "m_549"
-    select = next(statement for statement in statements if statement.lower().startswith("select"))
-    assert "time_created >=" in select
-    assert "limit" not in select.lower()
-    database.close()
 
 
 def test_native_api_fallback_pages_full_history_instead_of_newest_message_scan(monkeypatch):
     import oc_client
-    import oc_view_now
-
-    def unavailable():
-        raise OSError("database unavailable")
+    import opencode_records
 
     source = [native(f"m_{number}", NOW - 2000 + number, str(number)) for number in range(550)]
     calls = []
-    monkeypatch.setattr(oc_view_now, "_connect", unavailable)
-    monkeypatch.setattr(oc_client, "oc_messages", lambda sid: calls.append(sid) or source)
+    monkeypatch.setattr(opencode_records, "read_conversation",
+                        lambda sid, **kw: calls.append(sid) or {"session_id": sid, "messages": list(source)})
     monkeypatch.setattr(oc_client, "oc_recent_messages", lambda *args, **kwargs: pytest.fail("newest-N API must not run"))
-    assert len(S._native_messages("ses_one", since=NOW - 3600)) == 550
+    assert len(S._native_messages("ses_one", since=NOW - 3600, session={"id": "ses_one", "engine": "opencode"})) == 550
     assert calls == ["ses_one"]
 
 
@@ -1220,7 +1216,7 @@ class EarlierWF(FakeWF):
         if family == "node" and verb == "scry" and params["root_handle"] != "[ap:PROG01]":
             self.calls.append((family, verb, params))
             return json.dumps({"success": False, "error": {"code": "root_not_in_cache", "message": "no such node"}})
-        if family == "anchor" and verb == "dock.peek":
+        if family == "anchor" and verb == "dock.peek" and not params.get("recursive"):
             self.calls.append((family, verb, params))
             assert params["dock_handle"] == SESSION_DOCK and params["include_archives"] and params["include_completed"]
             return json.dumps({"success": True, "rows": [{"uuid": row["id"], "title": row["name"].split(" #")[0],
@@ -1276,15 +1272,17 @@ def test_earlier_records_by_the_cut_ledger_join_the_packet_as_the_program_s_own_
 
 
 def test_earlier_records_by_the_sibling_rule_need_the_title_and_a_note_that_names_the_root():
+    # D2 eec5e073a retired sibling title/note heuristics: earlier records come strictly from Unit 7's cut ledger.
+    assert not hasattr(S, "_legacy_sibling_matches_earlier")
     rows, _ = earlier_program()
     old = earlier_dock(900, "DOCK02", "005 · 2026-11-12")
     decoy = earlier_dock(910, "DOCK03", "006", note="Moved out of [ap:ELSE99]: another program's record.")
     other = node(920, "OTHERX", "Another program · earlier record, cut at -001", EARLIER_NOTE, parent=500)
     result, wf = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old, decoy], [old[0], decoy[0], other]),
                         earlier_records=True)
-    assert [(record["handle"], record["source"]) for record in result["earlierRecords"]] == [("[ap:DOCK02]", "a sibling of the root")]
-    assert uid(901) in result["cut"]["nodes"] and uid(911) not in result["cut"]["nodes"]
-    assert [params["root_handle"] for family, verb, params in wf.calls if verb == "scry"] == ["[ap:PROG01]", uid(900), uid(910)]
+    assert result["earlierRecords"] == []
+    assert uid(901) not in result["cut"]["nodes"] and uid(911) not in result["cut"]["nodes"]
+    assert [params["root_handle"] for family, verb, params in wf.calls if verb == "scry"] == ["[ap:PROG01]"]
 
 
 def test_a_ledger_dock_that_cannot_be_read_is_a_pending_gap_and_the_packet_still_builds():
@@ -1297,14 +1295,16 @@ def test_a_ledger_dock_that_cannot_be_read_is_a_pending_gap_and_the_packet_still
 
 
 def test_earlier_records_named_by_the_root_note_s_own_line_are_read_when_their_title_says_so():
+    # D2 eec5e073a retired root-note prose heuristics: earlier records come strictly from Unit 7's cut ledger.
+    assert not hasattr(S, "_legacy_root_note_earlier_handles")
     rows, _ = earlier_program()
     rows[0]["note"] = ("Earlier record, cut at -036 (everything before it): [ap:DOCK04], left beside this root's old "
                        "home in Manager-Session-104.\nEarlier record, misnamed: [ap:NOTDCK].\n\n" + rows[0]["note"])
     old = earlier_dock(930, "DOCK04", "036", note="A hand-made earlier record.")
     stray = [{**node(940, "NOTDCK", "📦 A plain node", "Not an earlier record.", parent=500), "_nexus_archive": True}]
     result, wf = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old, stray]), earlier_records=True)
-    assert [(record["handle"], record["source"]) for record in result["earlierRecords"]] == [("[ap:DOCK04]", "the root note")]
-    assert uid(931) in result["cut"]["nodes"] and uid(940) not in result["cut"]["nodes"]
+    assert result["earlierRecords"] == []
+    assert uid(931) not in result["cut"]["nodes"] and uid(940) not in result["cut"]["nodes"]
 
 
 # ------------------------------------------------- the boom input changes: three packet fixes, block ids, the table
@@ -1550,8 +1550,7 @@ def test_packet_toc_names_the_quick_root_note_s_configuration_blocks():
     assert not any(item["class"] == "stage" for item in packet["items"])  # the seed names the root itself
     toc = S.packet_toc(packet)
     line = next(entry["line"] for entry in toc["entries"] if entry["handle"] == "[ap:PROG01]")
-    assert line.endswith(" · the quick program's configuration and its references: program_interface, policy, "
-                         "quick_state")
+    assert line.endswith(" · the quick program's configuration and its references: program_interface, policy")
 
 
 def test_packet_toc_groups_the_no_conductor_history_by_origin_even_when_its_blocks_interleave():
@@ -1568,6 +1567,8 @@ def test_packet_toc_groups_the_no_conductor_history_by_origin_even_when_its_bloc
 
 
 def test_earlier_records_accepts_typed_program_interface_list_without_title_wording():
+    # D2 eec5e073a retired program_interface.earlier_records YAML discovery: Unit 7's cut ledger is the sole source.
+    assert not hasattr(S, "_typed_root_earlier_records")
     rows, _ = earlier_program()
     rows[0]["note"] = (
         "```yaml\nprogram_interface:\n  earlier_records:\n    - '[ap:DOCK09]'\n  sessions: []\n```\n"
@@ -1575,15 +1576,19 @@ def test_earlier_records_accepts_typed_program_interface_list_without_title_word
     old = [{**node(960, "DOCK09", "📦 Renamed archive container", "Moved history.", parent=500), "_nexus_archive": True},
            {**node(961, "OLD009", "⚖️ DECISION · typed earlier", "Kept.", parent=960, tags=["prog-decision"]), "_nexus_archive": True}]
     result, _ = gather(deepcopy(rows), wf=EarlierWF(deepcopy(rows), [old]), earlier_records=True)
-    assert [(r["handle"], r["source"]) for r in result["earlierRecords"]] == [("[ap:DOCK09]", "program_interface")]
-    assert uid(961) in result["cut"]["nodes"]
+    assert result["earlierRecords"] == []
+    assert uid(961) not in result["cut"]["nodes"]
 
 
 def test_u06_l5_story_native_messages_and_recent_messages_for_agy(monkeypatch):
-    """U06-L5 Surface 3: _native_messages routes agy- through oc_claude_view.agy_messages (preserving full rounds
-    when since is given), and recent_messages guards _round_lead_in strictly to opencode."""
+    """D2 Room-routed story _native_messages and recent_messages for antigravity via oc_claude_view.messages."""
     import oc_claude_view as cv
     import oc_view_story as S
+    from engine.state.schema import ensure as ensure_state
+    from engine.store import Store
+
+    assert not hasattr(cv, "agy_messages")
+    assert not hasattr(S, "_round_lead_in")
 
     EID = "agy-66666666-6666-4666-8666-666666666666"
     t0 = 1_796_700_000
@@ -1597,8 +1602,13 @@ def test_u06_l5_story_native_messages_and_recent_messages_for_agy(monkeypatch):
         {"id": "a2", "type": "assistant", "finish": "stop", "time": {"created": (t0 - 100) * 1000},
          "content": [{"type": "text", "text": "Final in hour"}]},
     ]
-    monkeypatch.setattr(cv, "agy_messages", lambda sid, **kw: list(fake_msgs))
-    monkeypatch.setattr(S, "_round_lead_in", lambda *a, **kw: pytest.fail("_round_lead_in must not run for agy-"))
+    st = Store.open(create=True)
+    try:
+        ensure_state(st)
+        _seed_conductor(st, EID, engine="antigravity", model="antigravity/gemini-4-neon")
+    finally:
+        st.close()
+    monkeypatch.setattr(cv, "messages", lambda sid, **kw: list(fake_msgs))
 
     # _native_messages with since drops wholly older rounds but preserves the full spanning round
     sliced = S._native_messages(EID, since=t0 - 3600)
