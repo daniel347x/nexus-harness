@@ -4,7 +4,7 @@
 //   id=opc-pane@phoneManager,
 //   slice_labels=opc-pane,opc-v2,opc-v2-toggle,
 //   kind=ast,
-//   comment=Phone /m direct-mount shell on the locked Destination 2 routes: one POST /api/send with an explicit target (role:primary default, role:inbox, role:desk or session:<id>), New Manager through POST /api/launch-manager followed by one keyed opening POST /api/send, Reconnect through POST /api/claude/reconnect, controls through POST /api/claude/control (interrupt, apply_effort, resume_model) and Close through POST /api/session/close, live Room reads from GET /api/v2/managers and GET /api/v2/sessions/<sid> (cache: no-store), dynamic model lists from GET /api/app/metadata through opcAppMetadata with Neon models labelled confirmed at setup, and V2 modules loaded from the same published snapshot. No browser delivery journal, no engine guessed from an id shape, no timer budget and no automatic retry; every failure is surfaced visibly beside live Room state.,
+//   comment=Phone /m direct-mount shell on the locked Destination 2 routes: one POST /api/send with an explicit target (role:primary default, role:inbox, role:desk or session:<id>), New Manager and ↳ New sub-session through one POST /api/launch-manager carrying name and rendered opening as M1 (zero follow-up POST /api/send), Reconnect through POST /api/claude/reconnect, controls through POST /api/claude/control (interrupt, apply_effort, resume_model) and Close through POST /api/session/close, live Room reads from GET /api/v2/managers and GET /api/v2/sessions/<sid> (cache: no-store), dynamic model lists from GET /api/app/metadata through opcAppMetadata with Neon models labelled confirmed at setup, and V2 modules loaded from the same published snapshot. No browser delivery journal, no engine guessed from an id shape, no timer budget and no automatic retry; every failure is surfaced visibly beside live Room state.,
 // ]
 const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
@@ -1983,7 +1983,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=New Manager and ↳ New sub-session send one POST /api/launch-manager with retained operationId and explicit engine/model/effort. ↳ uses only the captured Room primary seat number in given.subSessionOf (or the open form), never a parsed display title or managerSession, and sends its opening as M1 with no duplicate /api/send. ＋ sends its opening once to session:<sid>. Live Room reads follow; no launch journal, watch timer or automatic retry.,
+  //   comment=New Manager and ↳ New sub-session send one POST /api/launch-manager with retained operationId, explicit engine/model/effort (omitting model/effort for OpenCode), non-empty name, and non-empty rendered opening delivered once as M1 with zero follow-up POST /api/send; ↳ carries only the captured Room primary seat number in given.subSessionOf (or the open form), never a parsed display title or managerSession. Live Room reads follow; refusals reopen the form with words kept and no launch journal, watch timer or automatic retry.,
   // ]
   async function phoneLaunchManager(given={}) {
     const isSub=!!given.sub;
@@ -2030,7 +2030,9 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
         operationId,
         engine:runtime,
         ...(runtime === 'opencode' ? {} : {model,effort}),
-        ...(subSessionOf !== null ? {subSessionOf,...(name ? {name} : {}),...(opening ? {opening} : {})} : {}),
+        ...(name ? {name} : {}),
+        ...(opening ? {opening} : {}),
+        ...(subSessionOf !== null ? {subSessionOf} : {}),
       };
       data=await apiJson('/api/launch-manager', body);
     } catch (e) {
@@ -2038,7 +2040,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       sayStatus(label+' not started: '+e.message+' · nothing changed; your draft and current Manager are kept.',true);
       throw new Error(label+' not started: '+e.message);
     }
-    const sid=typeof data.sid === 'string' && data.sid ? data.sid : null;
+    const sid=typeof data.sid === 'string' && data.sid ? data.sid : (typeof data.session_id === 'string' && data.session_id ? data.session_id : (typeof data.session === 'string' && data.session ? data.session : null));
     if (!sid) {
       state.launch=null; renderNewManager();
       sayStatus(label+' reply named no sid; check Manager Sessions before sending.',true);
@@ -2049,13 +2051,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
       $('sub-form').dataset.name=''; $('sub-form').dataset.managerSession=''; $('sub-form').dataset.subSessionOf='';
     }
     state.launch={...state.launch,sid,phase:'waiting'}; renderNewManager();
-    let openingError=null;
-    if (opening && subSessionOf === null) {
-      const openingKey=typeof given.openingSendId === 'string' && given.openingSendId ? given.openingSendId : crypto.randomUUID();
-      try {
-        await apiJson('/api/send', {target:'session:'+sid, messageUuid:openingKey, original:opening, submitted:opening.trim(), reply_segments:null, delivery:'queue'});
-      } catch (e) { openingError=e; }
-    }
     // Select the returned session and read live Room state fresh; no timer or retry.
     state.selected=sid; state.selectedLookup=null; state.viewing=null;
     state.selectionRevision=(state.selectionRevision || 0)+1;
@@ -2066,10 +2061,6 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     await phoneLoadManagers();
     await refreshRoomState(sid);
     state.launch=null; renderNewManager();
-    if (openingError) {
-      sayStatus(label+' started ('+sid+') but its opening message was not acknowledged: '+openingError.message+' · the words stay in the form.',true);
-      throw new Error('Opening message failed: '+openingError.message);
-    }
     sayStatus((name || label)+' started · '+sid+(opening ? ' · first message sent' : ' · no opening message')+'.');
     notice((name || label)+' is selected'+(opening ? ' · its first message was sent.' : '.'),false,'status');
     return {acknowledged:true, sid};
@@ -2085,7 +2076,7 @@ const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
     const template=sub ? ($('sub-text')?.value || '') : null, defaults=runtime === 'opencode' ? null : phoneLaunchDefaults(runtime);
     return {launch:true,title:name,name,sub,runtime,opening:template,defaultOpening:!sub && $('new-opening')?.checked !== false,
       ...(managerSession ? {managerSession} : {}), ...(sub ? {subSessionOf:Number(form?.dataset?.subSessionOf)} : {}),
-      openingSendId:crypto.randomUUID(),manager:capturedManager(),
+      manager:capturedManager(),
       ...(runtime === 'opencode' ? {} : {model:$('new-model').value.trim() || defaults?.model || '',effort:$('new-effort').value || defaults?.effort || ''})};
   }
   function addedSay(which, value, error=false) { notice(value,error,ADDED[which].status); }

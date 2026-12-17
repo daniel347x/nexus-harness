@@ -7,7 +7,9 @@ const vm = require('node:vm');
 const { pane } = require('./pane-fixture.cjs');
 
 const STATIC = path.resolve(__dirname, '../static');
+const APP_SRC = fs.readFileSync(path.join(STATIC, 'app.js'), 'utf8');
 const SESSIONS_SRC = fs.readFileSync(path.join(STATIC, 'sessions.js'), 'utf8');
+const M_JS = fs.readFileSync(path.join(STATIC, 'm.js'), 'utf8');
 const M_HTML = fs.readFileSync(path.join(STATIC, 'm.html'), 'utf8');
 const M_CSS = fs.readFileSync(path.join(STATIC, 'm.css'), 'utf8');
 
@@ -54,10 +56,11 @@ function roomSessionReply(sid, overrides = {}) {
   };
 }
 
-function makeSessionsHost(roomReplies) {
+function makeSessionsHost(roomReplies, { managers = [], mountV2 = false, withApplyClaudeCard = false } = {}) {
   const fetches = [];
   const intents = [];
   const posted = [];
+  const appliedCards = [];
   const els = new Map();
   const makeEl = id => ({
     id, textContent: '', hidden: false, dataset: {}, value: '',
@@ -68,7 +71,9 @@ function makeSessionsHost(roomReplies) {
   const parentEditor = {
     opcTargetIntent(intent) { intents.push(intent); return true; },
     postMessage(msg) { posted.push(msg); },
-    refreshRoomState: async () => ({ ok: true, errors: [] }),
+    ...(withApplyClaudeCard
+      ? { applyClaudeCard(meta, card, room) { appliedCards.push({ meta, card, room }); } }
+      : { refreshRoomState: async () => ({ ok: true, errors: [] }) }),
   };
   const win = {
     origin: 'http://127.0.0.1:9911',
@@ -84,7 +89,11 @@ function makeSessionsHost(roomReplies) {
     defaultView: win,
     documentElement: makeEl('html'),
     body: makeEl('body'),
-    getElementById(id) { if (!els.has(id)) els.set(id, makeEl(id)); return els.get(id); },
+    getElementById(id) {
+      if (!mountV2 && ['v2-programs-host', 'v2-conv-host', 'v2-rounds-host'].includes(id)) return null;
+      if (!els.has(id)) els.set(id, makeEl(id));
+      return els.get(id);
+    },
     querySelector() { return null; },
     addEventListener() {},
     createElement: tag => makeEl(tag),
@@ -104,6 +113,18 @@ function makeSessionsHost(roomReplies) {
         },
       }),
     },
+    ...(mountV2 ? {
+      opcV2Marks: {
+        createMarksClient: () => ({
+          getManagers: () => managers,
+          fetchManagers: async () => managers,
+          subscribe() {},
+        }),
+      },
+      opcV2Programs: { mountV2Programs: () => ({ setActiveSession() {}, setVisible() {}, revealSession() { return false; }, getState: () => ({ programs: [] }) }) },
+      opcV2Conversation: { mountV2Conversation: () => ({ setSession() {}, jumpToTurn() {}, jumpLatest() {}, setStatus() {} }) },
+      opcV2Rounds: { mountV2Rounds: () => ({ setSession() {}, setVisible() {} }) },
+    } : {}),
     setTimeout: () => 1,
     clearTimeout() {},
     setInterval: () => 1,
@@ -121,7 +142,7 @@ function makeSessionsHost(roomReplies) {
   vm.createContext(sandbox);
   vm.runInContext(SESSIONS_SRC, sandbox);
   const api = sandbox.opcClaudeHistory.create(doc);
-  return { api, fetches, intents, posted, els };
+  return { api, fetches, intents, posted, appliedCards, els };
 }
 
 test('sessions.js selectFromV2 binds live Claude and Neon Managers strictly from GET /api/v2/sessions/<sid> with zero /api/claude/target calls', async () => {
@@ -232,4 +253,200 @@ test('m.html and m.css stack .m-send-target-row above .m-actions-row and give #m
   assert.match(M_CSS, /\.m-send-target-row \{[^}]*display: flex;/);
   assert.match(M_CSS, /\.m-actions-row \{[^}]*display: flex;/);
   assert.match(M_CSS, /@media \(max-width: 560px\) \{[\s\S]*?\.m-top-nav \{ flex-wrap: wrap;[\s\S]*?#m-views \{ flex: 1 0 100%; display: grid; grid-template-columns: repeat\(4, minmax\(0, 1fr\)\);/);
+});
+
+test('WO-1: sessions.js selectFromV2, openCurrentManager, and cardStateFromRoom treat real sleeping Room Managers (process:gone, shows:gone) as reconnectable and keep closed/archived/worker rows read-only', async () => {
+  for (const [sid, runtime] of [[CLAUDE_SID, 'claude'], [NEON_SID, 'antigravity']]) {
+    const sleepingReply = roomSessionReply(sid, {
+      runtime,
+      state: 'open',
+      close_requested_at: null,
+      process: 'gone',
+      shows: 'gone',
+      generation: 1,
+    });
+    // 1. selectFromV2 targets the sleeping Manager (never falls into setReadOnlySession).
+    const host1 = makeSessionsHost(new Map([[sid, sleepingReply]]), { withApplyClaudeCard: true });
+    await host1.api.selectFromV2(sid);
+    assert.equal(host1.fetches.every(u => u.startsWith('/api/v2/sessions/')), true, runtime);
+    assert.equal(host1.intents.length, 1, runtime);
+    assert.deepEqual({ ...host1.intents[0].target }, { backend: runtime, targetRef: sid }, runtime);
+    assert.equal(host1.posted.some(m => m.type === 'hello'), true, runtime);
+    assert.equal(host1.api.state.session.lifecycle, 'sleeping', runtime);
+    assert.equal(host1.api.state.session.capabilities.reconnect, true, runtime);
+    assert.equal(host1.api.state.session.capabilities.nativeInput, false, runtime);
+    assert.equal(host1.api.state.session.capabilities.controls, runtime === 'claude', runtime);
+    assert.equal(host1.api.state.targetRoomId, sid, runtime);
+    // cardStateFromRoom (reached via refreshTargetDisplay -> applyClaudeCard) sets gone:false, lifecycle:'sleeping'.
+    for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r));
+    await host1.api.refreshTargetDisplay();
+    assert.equal(host1.appliedCards.length >= 1, true, runtime);
+    assert.equal(host1.appliedCards.at(-1).card.gone, false, runtime);
+    assert.equal(host1.appliedCards.at(-1).card.lifecycle, 'sleeping', runtime);
+
+    // 2. openCurrentManager targets the sleeping primary Manager from v2MarksClient.getManagers().
+    const mgrRow = { id: sid, runtime, state: 'open', is_primary: true, display_name: 'Manager-Session-431' };
+    const host2 = makeSessionsHost(new Map([[sid, sleepingReply]]), { mountV2: true, managers: [mgrRow] });
+    const opened = await host2.api.openCurrentManager(sid);
+    assert.equal(opened, true, runtime);
+    assert.equal(host2.intents.length, 1, runtime);
+    assert.deepEqual({ ...host2.intents[0].target }, { backend: runtime, targetRef: sid }, runtime);
+    assert.equal(host2.posted.some(m => m.type === 'hello'), true, runtime);
+    assert.equal(host2.fetches.every(u => !u.startsWith('/api/claude/target')), true, runtime);
+  }
+
+  // 3. Closed, archived (copy:'historical' and archived:true), and non-Manager worker rows with process:'gone', shows:'gone' stay read-only.
+  const closedSid = 'cc-33333333-e96d-43ce-b793-2c7fdf04066b';
+  const histSid = 'cc-44444444-e96d-43ce-b793-2c7fdf04066b';
+  const archFlagSid = 'agy-55555555-d13f-4b7b-b082-bb275a0b49ad';
+  const workerSid = 'agy-66666666-d13f-4b7b-b082-bb275a0b49ad';
+  const replies = new Map([
+    [closedSid, roomSessionReply(closedSid, { state: 'closed', close_requested_at: 1700000000, process: 'gone', shows: 'gone', generation: 1 })],
+    [histSid, { ...roomSessionReply(histSid, { state: 'open', close_requested_at: null, process: 'gone', shows: 'gone', generation: 1 }), copy: 'historical' }],
+    [archFlagSid, roomSessionReply(archFlagSid, { runtime: 'antigravity', archived: true, state: 'open', close_requested_at: null, process: 'gone', shows: 'gone', generation: 1 })],
+    [workerSid, roomSessionReply(workerSid, { runtime: 'antigravity', role: 'worker', is_manager: false, state: 'open', close_requested_at: null, process: 'gone', shows: 'gone', generation: 1 })],
+  ]);
+  const roHost = makeSessionsHost(replies);
+  for (const sid of [closedSid, histSid, archFlagSid, workerSid]) {
+    await roHost.api.selectFromV2(sid);
+    assert.equal(roHost.api.state.session.capabilities.reconnect, false, sid);
+    assert.equal(roHost.api.state.targetRoomId, null, sid);
+  }
+  assert.equal(roHost.intents.length, 0);
+  assert.equal(roHost.fetches.every(u => !u.startsWith('/api/claude/target')), true);
+});
+
+test('WO-1: app.js handleTargetMessage, refreshRoomState, reload revalidation, and Reconnect handle real sleeping Room Managers (process:gone, shows:gone) without forgotten-records falsehood', async () => {
+  for (const [sid, runtime] of [[CLAUDE_SID, 'claude'], [NEON_SID, 'antigravity']]) {
+    const f = pane();
+    const calls = [];
+    const posted = [];
+    const child = { postMessage: m => posted.push(m) };
+    const origin = 'http://127.0.0.1:9911';
+    f.ctx.location = { origin };
+    f.ctx.origin = origin;
+    f.el('claude-sessions-frame').contentWindow = child;
+    f.api.state.editorId = 'ed-1';
+
+    let currentReply = roomSessionReply(sid, {
+      runtime,
+      state: 'open',
+      close_requested_at: null,
+      process: 'gone',
+      shows: 'gone',
+      generation: 1,
+    });
+    const reconnects = [];
+    f.ctx.fetch = async (url, opts) => {
+      calls.push({ url, body: opts?.body ? JSON.parse(opts.body) : null });
+      if (url.startsWith('/api/claude/target')) throw new Error('retired /api/claude/target must never be called');
+      if (url === '/api/v2/sessions/' + encodeURIComponent(sid)) return jsonResp(currentReply);
+      if (url === '/api/v2/managers') return jsonResp({ ok: true, managers: [] });
+      if (url === '/api/claude/reconnect') {
+        reconnects.push(JSON.parse(opts.body));
+        currentReply = roomSessionReply(sid, { runtime, state: 'open', close_requested_at: null, process: 'alive', shows: 'idle', generation: 2 });
+        return jsonResp({ schemaVersion: 1, result: { session: sid, generation: 2 } });
+      }
+      throw new Error('unexpected fetch: ' + url);
+    };
+
+    // 1. Selecting a sleeping Room Manager via handleTargetMessage.
+    assert.equal(f.ctx.opcTargetIntent({ clientId: 'c1', selectionRevision: 1, target: { backend: runtime, targetRef: sid } }), true, runtime);
+    await f.api.handleTargetMessage({
+      source: child,
+      origin,
+      data: {
+        schemaVersion: 1,
+        type: 'target',
+        clientId: 'c1',
+        editorId: 'ed-1',
+        actionId: 'a1',
+        actionRevision: 1,
+        targetRevision: f.api.state.targetRevision,
+        targetRef: sid,
+        backend: runtime,
+      },
+    });
+
+    assert.equal(posted.at(-1)?.applied, true, runtime);
+    assert.equal(f.api.state.claudeTarget.gone, false, runtime);
+    assert.equal(f.api.state.claudeTarget.lifecycle, 'sleeping', runtime);
+    assert.deepEqual(
+      { ...f.api.state.claudeTarget.capabilities },
+      { nativeInput: false, controls: runtime === 'claude', reconnect: true },
+      runtime,
+    );
+    assert.equal(f.api.reconnectableManager(), true, runtime);
+    assert.equal(f.el('claude-reselect').hidden, false, runtime);
+    assert.equal(f.el('claude-reselect').disabled, false, runtime);
+    for (const txt of [f.api.endedManagerText(f.api.state.claudeTarget), f.api.state.nativeTargetStatus, f.el('target-pill').textContent, f.el('target-pill').title]) {
+      assert.doesNotMatch(txt, /records were forgotten/i, runtime);
+      assert.doesNotMatch(txt, /Send cannot resume it/i, runtime);
+    }
+
+    // 2. refreshRoomState on the sleeping Room Manager keeps reconnectable state truthful.
+    await f.api.refreshRoomState(sid);
+    assert.equal(f.api.state.claudeTarget.gone, false, runtime);
+    assert.equal(f.api.state.claudeTarget.lifecycle, 'sleeping', runtime);
+    assert.equal(f.api.state.claudeTarget.capabilities.reconnect, true, runtime);
+    assert.equal(f.api.reconnectableManager(), true, runtime);
+    assert.equal(f.el('claude-reselect').hidden, false, runtime);
+    assert.doesNotMatch(f.api.state.nativeTargetStatus, /records were forgotten/i, runtime);
+    assert.doesNotMatch(f.el('target-pill').title, /records were forgotten/i, runtime);
+
+    // 3. Clicking Reconnect Manager posts POST /api/claude/reconnect with { targetRef, generation: 1 } and refreshes Room state.
+    const rc = await f.api.reselectCurrentManager();
+    assert.ok(rc, runtime);
+    assert.deepEqual(reconnects, [{ targetRef: sid, generation: 1 }], runtime);
+    assert.equal(f.api.state.claudeTarget.lifecycle, 'live', runtime);
+    assert.equal(f.api.state.claudeTarget.generation, 2, runtime);
+    assert.equal(f.api.isClaudeManager(), true, runtime);
+
+    // 4. Reload revalidation when a previously live saved Room target now reports process:'gone', shows:'gone' at the same generation.
+    const savedLive = f.api.validatedClaudeTarget(
+      roomSessionReply(sid, { runtime, state: 'open', close_requested_at: null, process: 'alive', shows: 'idle', generation: 1 }),
+      sid,
+    );
+    const fReload = pane();
+    fReload.storage.set(fReload.api.K.claudeTarget, JSON.stringify(savedLive));
+    fReload.ctx.fetch = async url => {
+      if (url.startsWith('/api/claude/target')) throw new Error('retired /api/claude/target must never be called');
+      if (url === '/api/v2/sessions/' + encodeURIComponent(sid)) {
+        return jsonResp(roomSessionReply(sid, { runtime, state: 'open', close_requested_at: null, process: 'gone', shows: 'gone', generation: 1 }));
+      }
+      throw new Error('unexpected reload fetch: ' + url);
+    };
+    await fReload.api.initializeTargetState();
+    assert.equal(fReload.api.state.claudeTargetError, null, runtime);
+    assert.equal(fReload.api.state.claudeTarget.gone, false, runtime);
+    assert.equal(fReload.api.state.claudeTarget.lifecycle, 'sleeping', runtime);
+    assert.equal(fReload.api.reconnectableManager(), true, runtime);
+    assert.equal(fReload.el('claude-reselect').hidden, false, runtime);
+    assert.doesNotMatch(fReload.api.state.nativeTargetStatus, /records were forgotten/i, runtime);
+
+    // 5. Reload rejects a previously live saved Room target that is now closed.
+    const fClosedReload = pane();
+    fClosedReload.storage.set(fClosedReload.api.K.claudeTarget, JSON.stringify(savedLive));
+    fClosedReload.ctx.fetch = async url => {
+      if (url === '/api/v2/sessions/' + encodeURIComponent(sid)) {
+        return jsonResp(roomSessionReply(sid, { runtime, state: 'closed', close_requested_at: 1700000000, process: 'gone', shows: 'gone', generation: 1 }));
+      }
+      throw new Error('unexpected closed reload fetch: ' + url);
+    };
+    await fClosedReload.api.initializeTargetState();
+    assert.equal(fClosedReload.api.state.claudeTarget, null, runtime);
+
+    assert.equal(calls.every(c => !c.url.startsWith('/api/claude/target')), true, runtime);
+  }
+});
+
+test('WO-1 & WO-2 negative postconditions: no shows===gone forgotten-records mapping and no duplicate primary opening Send', () => {
+  assert.doesNotMatch(APP_SRC, /meta\.shows\s*===\s*['"]gone['"]/);
+  assert.doesNotMatch(APP_SRC, /!gone\s*&&\s*processGone/);
+  assert.doesNotMatch(APP_SRC, /\bsendSessionOpening\b/);
+  assert.doesNotMatch(SESSIONS_SRC, /row\?\.shows\s*===\s*['"]gone['"]/);
+  assert.doesNotMatch(SESSIONS_SRC, /meta\.shows\s*!==\s*['"]gone['"]\s*&&\s*processGone/);
+  assert.doesNotMatch(SESSIONS_SRC, /gone\s*:\s*meta\.shows\s*===\s*['"]gone['"]/);
+  assert.doesNotMatch(M_JS, /followed by one keyed opening POST \/api\/send/);
+  assert.doesNotMatch(M_JS, /openingSendId/);
 });
