@@ -17,6 +17,21 @@ async function stagePlugins(modelsObj, promptRulesObj) {
   const dir = await mkdtemp(join(tmpdir(), "ap-readable-prose-"))
   await mkdir(join(dir, "config"), { recursive: true })
   await cp(PLUGINS_DIR, join(dir, "plugins"), { recursive: true })
+  await writeFile(
+    join(dir, ".published-source.json"),
+    JSON.stringify({
+      schema: 1,
+      repository: "opencode-companion",
+      remote: "origin",
+      branch: "main",
+      commit: "0".repeat(40),
+      tree: "1".repeat(40),
+      root: dir,
+      checkout: dir,
+      mode: "published",
+    }) + "\n",
+    "utf8",
+  )
   if (modelsObj !== undefined) {
     const raw = typeof modelsObj === "string" ? modelsObj : JSON.stringify(modelsObj, null, 2) + "\n"
     await writeFile(join(dir, "config", "models.json"), raw, "utf8")
