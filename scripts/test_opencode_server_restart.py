@@ -151,7 +151,8 @@ def test_no_active_list_refusal_or_60s_sleep_poll(tmp_path, monkeypatch):
     assert "--check-managers" not in sh_source
     assert "oc_status" not in source
     assert "/api/session/active" not in source
-    assert "time.sleep" not in source
+    # The one wait allowed: probe_candidate_config re-reads /api/agent while OpenCode 2.5.1 is still loading agents.
+    assert source.count("time.sleep") == 1 and "time.sleep(0.25)" in source.split("def probe_candidate_config", 1)[1].split("\ndef ", 1)[0]
 
     # replace_service calls service_pid ONCE after opencode service start and raises immediately if PID did not change.
     monkeypatch.setattr(s, "HOME", tmp_path)
@@ -198,7 +199,8 @@ def test_no_plugin_source_or_mcp_poll_loops(tmp_path, monkeypatch):
     """Plugin RPC, handoff report, running_shell_jobs, and MCP status each read ONCE with zero swallows; explicit --receipt-file works."""
     source = SERVER_PY.read_text(encoding="utf-8")
     sh_source = RESTART_SH.read_text(encoding="utf-8")
-    assert "time.sleep" not in source
+    # The one wait allowed: probe_candidate_config re-reads /api/agent while OpenCode 2.5.1 is still loading agents.
+    assert source.count("time.sleep") == 1 and "time.sleep(0.25)" in source.split("def probe_candidate_config", 1)[1].split("\ndef ", 1)[0]
     assert "except Exception" not in source
     for removed in (
         "billing-identity",
@@ -332,3 +334,40 @@ def test_probe_candidate_config_no_poll_sleep_or_proc_swallow(tmp_path, monkeypa
         ("http://127.0.0.1:14098", "/api/info", "secret-pw"),
         ("http://127.0.0.1:14098", "/api/agent", "secret-pw"),
     ]
+
+    # 5. OpenCode 2.5.1 answers /api/agent with [] until its agents are loaded: the probe reads again until the list
+    #    fills, then checks it, instead of refusing every repo agent as "not loaded".
+    ReadyProc.stdout = io.StringIO("server listening on http://127.0.0.1:14098\nserver password secret-pw\n")
+    answers = [[], [], [{"id": "build"}, {"id": "alpha"}]]
+    agent_reads: list[int] = []
+
+    def filling_http_get(base, path, password, timeout=5):
+        if path == "/api/info":
+            return {"version": "2.5.1", "pid": 999998}
+        if path == "/api/agent":
+            agent_reads.append(1)
+            return answers[min(len(agent_reads) - 1, len(answers) - 1)]
+        raise AssertionError(path)
+
+    monkeypatch.setattr(s, "http_get", filling_http_get)
+    monkeypatch.setattr(s, "repo_agents", lambda: ["alpha"])
+    monkeypatch.setattr(s.time, "sleep", lambda _seconds: None)
+    assert s.probe_candidate_config(port=14098) is None
+    assert len(agent_reads) == 3
+
+
+def test_inotify_instances_skips_unreadable_own_fd_tables(tmp_path, monkeypatch):
+    """An own-UID process whose fd table raises PermissionError (systemd --user, (sd-pam)) is skipped, not fatal."""
+    proc = tmp_path / "proc"
+    (proc / "sys" / "fs" / "inotify").mkdir(parents=True)
+    (proc / "sys" / "fs" / "inotify" / "max_user_instances").write_text("128\n")
+    (proc / "101" / "fd").mkdir(parents=True)
+    real_iterdir = s.Path.iterdir
+
+    def iterdir(self):
+        if self == proc / "101" / "fd":
+            raise PermissionError(13, "Permission denied")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(s.Path, "iterdir", iterdir)
+    assert s.inotify_instances(proc_root=proc) == (0, 128)

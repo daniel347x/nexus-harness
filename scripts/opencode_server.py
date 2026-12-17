@@ -472,7 +472,7 @@ def move_aside_foreign_plugins(problem: str) -> list[Path]:
 #   id=oc-server@probe_candidate_config,
 #   slice_labels=opc-basic,opc-runtime-code,opc-runtime-compat,opc-agents-prompts,
 #   kind=ast,
-#   comment=Validates all prompt profiles and checks candidate config on an isolated throwaway server (HOME=tempdir, blocking stdout readiness read for listening URL and generated password, one /api/info and /api/agent check, one plugin RPC read, fail-closed inotify_instances, zero sleep/poll loops or env overrides).,
+#   comment=Validates all prompt profiles and checks candidate config on an isolated throwaway server (HOME=tempdir, blocking stdout readiness read for listening URL and generated password, one /api/info check, /api/agent re-read only while it answers [] before OpenCode 2.5.1 has loaded its agents, one plugin RPC read, inotify_instances skipping unreadable own-UID fd tables, no env overrides).,
 # ]
 def probe_candidate_config(*, port: int | None = None) -> str | None:
     """Validate prompt profiles, then check candidate loading and disabled snapshot capture on a private server."""
@@ -558,12 +558,23 @@ def probe_candidate_config(*, port: int | None = None) -> str | None:
                 return f'candidate_not_ready: /api/info failed ({exc})'
             if not isinstance(info, dict) or not info.get('version'):
                 return f'candidate_not_ready: /api/info returned no version ({info!r})'
-            try:
-                agents = http_get(base, '/api/agent', password, timeout=120) or []
-            except RuntimeError as e:
-                return str(e).replace(str(cfg), '~/.config/opencode')
-            except (OSError, ValueError) as e:
-                return f'candidate_not_ready: /api/agent failed ({e})'
+            # OpenCode 2.5.1 announces readiness before it has loaded its agents, and loads them in stages:
+            # /api/agent answers [] at first, then the 7 built-ins, then every config agent (measured 12-17:
+            # 0 → 7 → 123 within ~0.65 s). Read again until every repo agent is listed, or 60 s pass, then judge
+            # (C7 fix-forward: the one-shot read refused every restart with all 116 repo agents "not loaded").
+            expected_agents = set(repo_agents())
+            deadline = time.monotonic() + 60
+            while True:
+                try:
+                    agents = http_get(base, '/api/agent', password, timeout=120) or []
+                except RuntimeError as e:
+                    return str(e).replace(str(cfg), '~/.config/opencode')
+                except (OSError, ValueError) as e:
+                    return f'candidate_not_ready: /api/agent failed ({e})'
+                listed = {a.get('id') for a in agents if isinstance(a, dict)}
+                if expected_agents <= listed or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.25)
             loaded = {a.get('id') for a in agents if isinstance(a, dict)}
             problems = [f'agent file(s) not loaded by OpenCode: {", ".join(m)} (check their frontmatter and model line)'
                         for m in [[a for a in repo_agents() if a not in loaded]] if m]
@@ -660,6 +671,10 @@ def inotify_instances(*, proc_root: Path = Path('/proc')) -> tuple[int, int]:
         try:
             fds = list((proc / 'fd').iterdir())
         except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError:
+            # Own-UID processes whose fd table is never readable here (`systemd --user` holds CAP_WAKE_ALARM,
+            # `(sd-pam)` is non-dumpable) are skipped, as before C7; failing closed on them blocked every restart.
             continue
         except OSError as exc:
             raise RuntimeError(f'inotify_headroom_not_known: cannot list {proc / "fd"} ({exc})') from exc
