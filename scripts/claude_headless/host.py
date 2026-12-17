@@ -1570,6 +1570,8 @@ class Host:
             "socket_path": str(self.socket_path),
             "source": self.source,
             "implemented": list(IMPLEMENTED_VERBS),
+            # oc_backend.SEAT_INTERFACE: every Claude seat start (dispatch, quick, fork) requires it.
+            "seat_interface": 1,
             "stopping": self.stopping,
             "drain_holders": self._drain_holders(),
             "warm": {key: list(ids) for key, ids in self.warm.items()},
