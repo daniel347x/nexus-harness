@@ -382,6 +382,11 @@ class Route(unittest.TestCase):
         self.assertEqual(self.reads[before_reads:], [('opencode', 0)])  # One complete walk, no 409 rescan.
         status, data = self.request({'key': missing, 'ref': item_keys.make_ref('opencode', [SID], 0)})
         self.assertEqual((status, data['status']), (409, 'changed'))  # A valid changed hint keeps its contract.
+        # Clock Pass 58 [ap:IQSWY2] Act-now 2: visible non-200 failure kept; 503 vs 400 Tolerated.
+        for ref in ('[object Object]', 'r1.not-an-owned-reference'):
+            status, data = self.request({'key': missing, 'ref': ref})
+            self.assertGreaterEqual(status, 400)
+            self.assertIn('status', data)
         status, data = self.request({'key': key, 'ref': '[object Object]'})
         self.assertEqual(status, 200, data)  # A saved first copy is independent of a caller's hint.
         self.assertEqual(data['item'], 'A message from the user:\nx')
