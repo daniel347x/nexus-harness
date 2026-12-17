@@ -32,6 +32,7 @@ from engine import identity  # noqa: E402
 from engine import room as room_mod  # noqa: E402
 from engine.app import schema as app_schema  # noqa: E402
 from engine.purge import schema as purge_schema  # noqa: E402
+from engine.refusals import schema as refusals_schema  # noqa: E402
 from engine.room import Room  # noqa: E402
 from engine.state import process as state_process, schema as state_schema  # noqa: E402
 from engine.store import Store  # noqa: E402
@@ -203,10 +204,11 @@ def session_row(sid, *, engine="claude", generation=3, process="gone", close_req
 @pytest.fixture
 def engine_store():
     """The App's own default engine store on this test's tmp_path, migrated, with one open row."""
-    owner = Store.open()
+    owner = Store.open(create=True)
     state_schema.ensure(owner)
     app_schema.ensure(owner)
     purge_schema.ensure(owner)
+    refusals_schema.ensure(owner)
     try:
         with owner.write("state") as tx:
             tx.execute("INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, close_on_done) "
@@ -234,9 +236,9 @@ def test_missing_target_refused_400(app):
     assert mail.calls == [], "nothing is inferred from a selected conversation"
 
 
-def test_send_retry_same_key_returns_same_message(app):
+def test_send_retry_same_key_returns_same_message(app, engine_store):
     mail = MailDouble()
-    local = app(room=RoomDouble(), mail=mail)
+    local = app(store=engine_store, room=RoomDouble(), mail=mail)
     body = {"target": "role:primary", "messageUuid": "uuid-retry-1", "submitted": "hello"}
     first_status, first = local.call("POST", "/api/send", body)
     second_status, second = local.call("POST", "/api/send", body)
@@ -247,9 +249,9 @@ def test_send_retry_same_key_returns_same_message(app):
     assert len(mail.rows) == 1
 
 
-def test_uncertain_press_never_retried(app):
+def test_uncertain_press_never_retried(app, engine_store):
     mail = MailDouble(lose_first_reply=True)
-    local = app(room=RoomDouble(), mail=mail)
+    local = app(store=engine_store, room=RoomDouble(), mail=mail)
     body = {"target": "role:primary", "messageUuid": "uuid-uncertain", "submitted": "hello"}
     status, reply = local.call("POST", "/api/send", body)
     assert status == 503 and reply.get("ok") is False
@@ -260,7 +262,7 @@ def test_uncertain_press_never_retried(app):
     assert [call["key"] for call in mail.calls] == ["uuid-uncertain", "uuid-uncertain"]
 
 
-def test_send_to_a_gone_session_resumes_before_it_sends(app):
+def test_send_to_a_gone_session_resumes_before_it_sends(app, engine_store):
     room = RoomDouble({"cc-gone": session_row("cc-gone")})
     mail = MailDouble()
     events = []
@@ -269,7 +271,7 @@ def test_send_to_a_gone_session_resumes_before_it_sends(app):
         events.append(("resume_refused", sid, kw["expect_generation"], kw["door"]))
         raise oc_backend.SeatError("resume refused", oc_backend.EXIT_ERROR, code="door_required")
 
-    local = app(room=room, mail=mail, resume_session=refuse_resume)
+    local = app(store=engine_store, room=room, mail=mail, resume_session=refuse_resume)
     status, reply = local.call("POST", "/api/send", {
         "target": "session:cc-gone", "messageUuid": "uuid-gone", "submitted": "hello"})
     assert (status, reply["status"]) == (403, "door_required")
@@ -279,7 +281,7 @@ def test_send_to_a_gone_session_resumes_before_it_sends(app):
         events.append(("resume_ok", sid, kw["expect_generation"], kw["attested_actor"], kw["door"]))
         return {"session": sid, "generation": kw["expect_generation"] + 1}
 
-    dan = app(room=room, mail=mail, access_verifier=verifier(), resume_session=allow_resume)
+    dan = app(store=engine_store, room=room, mail=mail, access_verifier=verifier(), resume_session=allow_resume)
     status, reply = dan.call("POST", "/api/send", {
         "target": "session:cc-gone", "messageUuid": "uuid-gone-2", "submitted": "hello"}, headers=dan_door())
     assert status == 200 and reply["created"] is True
@@ -303,7 +305,15 @@ def test_close_press_uses_the_attested_core_act_or_its_own_name(app, engine_stor
     class FakeHost:
         def call(self, method: str, **params: Any) -> dict[str, Any]:
             host_calls.append((method, dict(params)))
-            return {"ok": True}
+            return {
+                "status": "already_absent",
+                "code": None,
+                "reason": "close",
+                "pids": [],
+                "scope": "identity_carrying_only",
+                "detail": "already_absent (test fixture)",
+                "unknown_proc_entries": [],
+            }
 
     dan_unattested = app(store=engine_store, access_verifier=verifier(), host=FakeHost())
     status, reply = dan_unattested.call("POST", "/api/session/close", {"targetRef": closed_sid}, headers=dan_door())
@@ -338,10 +348,11 @@ def test_launch_manager_route_wires_f4_launch_manager_session(app, tmp_path, mon
     monkeypatch.setattr(room_mod, "_read_opencode_active", lambda: set())
     monkeypatch.setattr(room_mod, "_read_opencode_recent_messages", lambda _sid: [])
 
-    store = Store.open()
+    store = Store.open(create=True)
     state_schema.ensure(store)
     app_schema.ensure(store)
     purge_schema.ensure(store)
+    refusals_schema.ensure(store)
     try:
         counter = [0]
         oc_counter = [0]
@@ -376,6 +387,16 @@ def test_launch_manager_route_wires_f4_launch_manager_session(app, tmp_path, mon
                             (sid, pid),
                         )
                     return {"session": sid}
+                if method == "close_session" or (method == "antigravity" and params.get("operation") == "close"):
+                    return {
+                        "status": "already_absent",
+                        "code": None,
+                        "reason": "close",
+                        "pids": [],
+                        "scope": "identity_carrying_only",
+                        "detail": "already_absent (test fixture)",
+                        "unknown_proc_entries": [],
+                    }
                 return {"ok": True}
 
         def fake_oc_create(**_kw: Any) -> dict[str, Any]:
@@ -429,7 +450,7 @@ def test_launch_manager_route_wires_f4_launch_manager_session(app, tmp_path, mon
         store.close()
 
 
-def test_reconnect_resumes_only_gone_unclosed_claude(app):
+def test_reconnect_resumes_only_gone_unclosed_claude(app, engine_store):
     rows = {
         "cc-gone": session_row("cc-gone"),
         "cc-alive": session_row("cc-alive", process="alive"),
@@ -445,7 +466,7 @@ def test_reconnect_resumes_only_gone_unclosed_claude(app):
         resumed.append((sid, kw["expect_generation"], kw["live_replacement"], kw["attested_actor"], kw["door"]))
         return {"session": sid, "generation": kw["expect_generation"] + 1}
 
-    dan = app(room=room, access_verifier=verifier(), resume_session=fake_resume)
+    dan = app(store=engine_store, room=room, access_verifier=verifier(), resume_session=fake_resume)
 
     def reconnect(sid, generation):
         return dan.call("POST", "/api/claude/reconnect",
@@ -468,7 +489,7 @@ def test_reconnect_resumes_only_gone_unclosed_claude(app):
         ("agy-gone", 3, False, True, "cloudflare_access:" + EMAIL),
     ]
 
-    loopback = app(room=room, resume_session=fake_resume)
+    loopback = app(store=engine_store, room=room, resume_session=fake_resume)
     status, reply = loopback.call("POST", "/api/claude/reconnect", {"targetRef": "cc-gone", "generation": 3})
     assert (status, reply["status"]) == (403, "dan_door_required")
     assert room.calls == [("session", sid) for sid in
