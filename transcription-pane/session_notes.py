@@ -20,7 +20,7 @@ NOTE_LIMIT = note_saves.NOTE_LIMIT
 #   id=opc-pane@SessionNotes,
 #   slice_labels=opc-pane,opc-history,
 #   kind=ast,
-#   comment=Independent session notes held in the engine store as mark_notes(subject_kind='session') with versioned history in mark_history: first pinned_at stays, noted moves only with the text, an empty note leaves no entry. Every read and the revisioned snapshot open one request-scoped MarkStore.reader() read of the store's own session notes and its revision counter, saves write through one MarkStore.open() mark transaction, and no Library notes file or recovery folder is touched.,
+#   comment=Independent session notes held in the engine store as mark_notes(subject_kind='session') with versioned history in mark_history: first pinned_at stays, noted moves only with the text, an empty note leaves no entry, _native parses both engine-free and engine-prefixed wire keys via engine.mark.addresses, and set_note returns the saved entry by normalized wire key. Every read and the revisioned snapshot open one request-scoped MarkStore.reader() read of the store's own session notes and its revision counter, saves write through one MarkStore.open() mark transaction, and no Library notes file or recovery folder is touched.,
 # ]
 class SessionNotes:
     """{schemaVersion: 1, notes: {session:KEY: {pinned_at, note, noted}}}; no note, no entry."""
@@ -41,9 +41,10 @@ class SessionNotes:
 
     @classmethod
     def _native(cls, key):
-        """The prefixed session id a wire session key names (cc-…, agy-…, ses_…)."""
+        """The canonical prefixed session id a wire session key names (cc-…, agy-…, ses_…)."""
         cls._check_key(key)
-        return key[len('session:'):].partition(':')[2]
+        from engine.mark.addresses import MarkAddressKind, parse_mark_address, to_canonical
+        return parse_mark_address(to_canonical(key), allowed_kinds=(MarkAddressKind.SESSION,)).session_id
 
     @staticmethod
     def _entry(row):
@@ -70,7 +71,10 @@ class SessionNotes:
 
     def set_note(self, key, text):
         """Legacy delegate retaining normalization and the entry-or-None return, through the common C8 saver."""
-        return self.save_note(key, {'note': text})['notes'].get(key)
+        from engine.mark.addresses import to_canonical, to_wire
+        self._check_key(key)
+        wire = to_wire(to_canonical(key))
+        return self.save_note(key, {'note': text})['notes'].get(wire)
 
     def save_note(self, key, payload):
         """Save only this session's note under the C8 rules in one mark transaction; ACK the snapshot."""
