@@ -4,8 +4,9 @@ Run only by ``scripts/claude_rig/run.py`` (never by hand, never on the live root
 of this file. ``--host-scripts`` names the ``scripts/`` folder whose ``claude_headless`` is measured: the run's
 extract of a git ref (default ``HEAD``), so the same rig measures another branch's host (R1's, line B's) unchanged.
 Before the host exists it cuts every path to anything live exactly as ``scripts/conftest.py`` does for the suite: its
-own socket for every ``oc_*`` lookup, private doorbell, History, inbox, allocator, meter-wake and archive state, no
-Workflowy daemon, no OpenCode prompt, no live Conductor resolution, no account selection. The host is otherwise
+own socket for every ``oc_*`` lookup, private ``engine.sqlite3`` (``OC_ENGINE_DIR``), doorbell, History, inbox,
+allocator, meter-wake and archive state, no Workflowy daemon, no OpenCode prompt, no live Conductor resolution, no
+account selection. The host is otherwise
 unchanged: the stand-ins reach it through its ordinary launch path on the channels transport (FIFO stdin, appended
 stdout/stderr files), as production processes do. A tree that has line B's Reader gets its fork parent started
 before ``Host(...)``, exactly as ``scripts/claude_host.py serve`` does (``--reader`` is the scratch start override).
@@ -15,6 +16,7 @@ import argparse
 import asyncio
 import json
 import os
+import pwd
 import sys
 import time
 from pathlib import Path
@@ -23,10 +25,107 @@ HERE = Path(__file__).resolve().parent
 LIVE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 
 
+def _path_is_under(path: Path, root: Path) -> bool:
+    resolved = path.expanduser().resolve()
+    target = root.expanduser().resolve()
+    return resolved == target or target in resolved.parents
+
+
+def _live_default_engine_dir(engine_store_mod=None) -> Path:
+    """Resolve the live default engine store directory independent of any scratch OC_ENGINE_DIR."""
+    if engine_store_mod is not None:
+        prev = os.environ.pop('OC_ENGINE_DIR', None)
+        try:
+            return Path(engine_store_mod.default_path()).expanduser().resolve().parent
+        finally:
+            if prev is not None:
+                os.environ['OC_ENGINE_DIR'] = prev
+    state = os.environ.get('XDG_STATE_HOME') or str(Path.home() / '.local' / 'state')
+    return (Path(state).expanduser() / 'opencode-companion' / 'engine').resolve()
+
+
+def _live_forbidden_roots(engine_store_mod=None) -> tuple[Path, ...]:
+    """Return every resolved live state/engine directory that the scratch rig must never touch."""
+    roots: list[Path] = [
+        LIVE_ROOT.expanduser().resolve(),
+        (Path.home() / '.local' / 'state' / 'opencode-companion').resolve(),
+        (Path(pwd.getpwuid(os.getuid()).pw_dir) / '.local' / 'state' / 'opencode-companion').resolve(),
+    ]
+    xdg_state = os.environ.get('XDG_STATE_HOME')
+    if xdg_state:
+        roots.append((Path(xdg_state).expanduser() / 'opencode-companion').resolve())
+    roots.append(_live_default_engine_dir(engine_store_mod))
+    if engine_store_mod is not None and hasattr(engine_store_mod, '_canonical_live_path'):
+        roots.append(Path(engine_store_mod._canonical_live_path()).expanduser().resolve().parent)
+    return tuple(dict.fromkeys(roots))
+
+
+def _assert_scratch_engine_path(path: Path, *, label: str, engine_store_mod=None) -> Path:
+    """Refuse loudly if ``path`` equals or lies under LIVE_ROOT or any live engine/state directory."""
+    resolved = Path(path).expanduser().resolve()
+    for forbidden in _live_forbidden_roots(engine_store_mod):
+        if _path_is_under(resolved, forbidden):
+            raise RuntimeError(
+                f'refused: {label} ({resolved}) must stay strictly under scratch and never touch live path ({forbidden})'
+            )
+    return resolved
+
+
+def _open_scratch_engine_store(engine_path: Path):
+    """Open an isolated scratch ``engine.sqlite3`` with ``create=True`` and all required Destination 2 schemas."""
+    import engine.store as engine_store_mod
+    from engine.alloc import schema as alloc_schema
+    from engine.app import schema as app_schema
+    from engine.desk import schema as desk_schema
+    from engine.login import schema as login_schema
+    from engine.mark import schema as mark_schema
+    from engine.neon_gate import schema as neon_gate_schema
+    from engine.operations import ensure as operations_ensure
+    from engine.purge import schema as purge_schema
+    from engine.state import schema as state_schema
+    from engine.supervision import schema as supervision_schema
+
+    resolved = _assert_scratch_engine_path(
+        engine_path,
+        label='scratch engine_path',
+        engine_store_mod=engine_store_mod,
+    )
+    store = engine_store_mod.Store.open(resolved, create=True)
+    try:
+        state_schema.ensure(store)
+        alloc_schema.ensure(store)
+        supervision_schema.ensure(store)
+        purge_schema.ensure(store)
+        mark_schema.ensure(store)
+        desk_schema.ensure(store)
+        login_schema.ensure(store)
+        app_schema.ensure(store)
+        operations_ensure(store)
+        neon_gate_schema.ensure(store)
+    except BaseException:
+        store.close()
+        raise
+    return store
+
+
 def isolate(scratch, socket_path, scripts):
     """Everything live cut off before any host or oc_* module runs (mirrors scripts/conftest.py)."""
     _ = socket_path
-    os.environ.update({'OC_DOORBELL_DIR': str(scratch / 'doorbells'),
+    scratch = Path(scratch).expanduser().resolve()
+    scripts = Path(scripts).expanduser().resolve()
+    engine_dir = _assert_scratch_engine_path(scratch / 'engine', label='scratch engine dir')
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    import engine.store as engine_store_mod
+
+    engine_dir = _assert_scratch_engine_path(
+        engine_dir,
+        label='scratch engine dir',
+        engine_store_mod=engine_store_mod,
+    )
+    engine_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.environ.update({'OC_ENGINE_DIR': str(engine_dir),
+                       'OC_DOORBELL_DIR': str(scratch / 'doorbells'),
                        'OC_SEAT_POSTURE': 'off',
                        'OC_ARCHIVE_LEDGER': str(scratch / 'archive' / 'cuts.jsonl')})
     history = scratch / 'history-settings.json'
@@ -37,7 +136,6 @@ def isolate(scratch, socket_path, scripts):
     for name in ('CC_CONTEXT_EXECUTION_ID', 'CC_CONTEXT_BINDING', 'OPENCODE_SESSION_ID', 'CLAUDE_PID',
                  'OC_CLAUDE_BACKEND', 'WORKFLOWY_MCP_URL'):
         os.environ.pop(name, None)
-    sys.path.insert(0, str(scripts))
     import oc_backend
     import oc_client
     import oc_inbox_agent
@@ -535,7 +633,21 @@ def main(argv=None):
     if root == LIVE_ROOT.resolve() or LIVE_ROOT.resolve() in root.parents or socket_path.name == 'host.sock' and \
             socket_path.parent.name.startswith('cc-'):
         raise SystemExit('refused: the rig runs on a scratch root and socket, never the live host')
-    isolate(root.parent, socket_path, Path(args.host_scripts).resolve())
+    engine_path = (root.parent / 'engine' / 'engine.sqlite3').resolve()
+    try:
+        _assert_scratch_engine_path(engine_path, label='scratch engine_path')
+        isolate(root.parent, socket_path, Path(args.host_scripts).resolve())
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from None
+    import engine.store as engine_store_mod
+    try:
+        engine_path = _assert_scratch_engine_path(
+            engine_path,
+            label='scratch engine_path',
+            engine_store_mod=engine_store_mod,
+        )
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from None
     split = Split() if args.split else None
     if split is not None:
         split.install()  # before the store's connection exists
@@ -557,19 +669,26 @@ def main(argv=None):
         return {'argv': [sys.executable, '-I', '-S', str(HERE / 'agent.py'), '--run-dir', str(run_dir)],
                 'env': dict(agent_env), 'safe': {'rig': True}}
 
-    pauses = GcPauses().install()
-    started = time.monotonic()
-    host = Host(root, socket_path, launch_builder=builder)
-    if getattr(host, 'health_parts', None) is not None:  # K0's hook; a tree before K0 reports no rig_gc
-        host.health_parts.append(lambda: {'rig_gc': pauses.view()})
-    if split is not None:
-        host.health_parts.append(lambda: {'rig_split': split.view()})
-        host.serve_parts.insert(0, SplitPart(split))
-    if args.freeze_file:
-        print(json.dumps({'rig_host': 'exact_cut', 'armed': exact_cut(host, args.freeze_file)}), flush=True)
-    print(json.dumps({'rig_host': 'constructed', 'pid': os.getpid(), 'seconds': round(time.monotonic() - started, 3),
-                      'startup': host.startup}), flush=True)
-    asyncio.run(host.serve())
+    engine_store = _open_scratch_engine_store(engine_path)
+    host = None
+    try:
+        pauses = GcPauses().install()
+        started = time.monotonic()
+        host = Host(root, socket_path, engine_store=engine_store, launch_builder=builder)
+        if getattr(host, 'health_parts', None) is not None:  # K0's hook; a tree before K0 reports no rig_gc
+            host.health_parts.append(lambda: {'rig_gc': pauses.view()})
+        if split is not None:
+            host.health_parts.append(lambda: {'rig_split': split.view()})
+            host.serve_parts.insert(0, SplitPart(split))
+        if args.freeze_file:
+            print(json.dumps({'rig_host': 'exact_cut', 'armed': exact_cut(host, args.freeze_file)}), flush=True)
+        print(json.dumps({'rig_host': 'constructed', 'pid': os.getpid(), 'seconds': round(time.monotonic() - started, 3),
+                          'startup': getattr(host, 'startup', None)}), flush=True)
+        asyncio.run(host.serve())
+    finally:
+        if host is not None and hasattr(host, 'close_stores'):
+            host.close_stores()
+        engine_store.close()
 
 
 if __name__ == '__main__':
