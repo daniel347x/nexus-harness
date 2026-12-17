@@ -334,9 +334,9 @@ def _parse_json_stdout(stdout: str) -> Any:
 #   id=usage-db@sample,
 #   slice_labels=opc-basic,opc-stores,opc-usage-store,opc-pool-choice,
 #   kind=ast,
-#   comment=One quota reading (every 5 minutes from the usage timer): runs oc.sh usage --json without an unapproved subprocess timeout and stores each subscription window's normalized reading (Antigravity live fractions included) in the v7 ledger.,
+#   comment=One quota reading (every 5 minutes from the usage timer): runs oc.sh subscriptions snapshot, the one normalized reading of every account (oc.sh usage --json prints per-provider blocks since Unit 6), without an unapproved subprocess timeout, and stores each subscription window's normalized reading (Antigravity live fractions included) in the v7 ledger.,
 # ]
-def sample(db: Any, source: str = "oc.sh usage --json", *, launcher: Any = None) -> dict:
+def sample(db: Any, source: str = "oc.sh subscriptions snapshot", *, launcher: Any = None) -> dict:
     """Take one live quota reading through the launcher and persist it."""
     sampled_at = time.time()
     launcher_path = Path(launcher).expanduser() if launcher is not None else OC_SH
@@ -345,7 +345,7 @@ def sample(db: Any, source: str = "oc.sh usage --json", *, launcher: Any = None)
                 "error": "launcher not found: " + str(launcher_path)}
     try:
         completed = subprocess.run(
-            ["bash", str(launcher_path), "usage", "--json"],
+            ["bash", str(launcher_path), "subscriptions", "snapshot"],
             capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False,
         )
     except OSError as error:

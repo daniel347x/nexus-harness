@@ -78,7 +78,7 @@ def test_sample_keeps_all_pools_separate_and_old_rows_unchanged(tmp_path, monkey
         monkeypatch.setattr(quota.time, "time", lambda: quota_now)
         result = quota.sample(conn, launcher=launcher)
         assert result["ok"] and result["providers"] == {"ollama": 1, "ledger": 9}
-        assert calls == [["bash", str(launcher), "usage", "--json"]]
+        assert calls == [["bash", str(launcher), "subscriptions", "snapshot"]]
         assert payload["subscriptions"]["accounts"][1]["observed_at"] == quota_now - 60  # No payload mutation.
         assert quota.sample(conn, launcher=launcher)["inserted"] == 0
         assert report.quota_fits(conn, quota_now - HOUR, quota_now + 1) == []  # No circular meter fits.
