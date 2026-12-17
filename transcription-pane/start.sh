@@ -34,7 +34,12 @@ fi
 if [ "$action" = start ] || [ "$action" = restart ]; then
   "$PY" "$HERE/../scripts/service_env.py" --check --service manager-app
 fi
-systemctl "$action" oc-manager-app.service
+# A system unit: start/stop/restart need root; the Manager runs them through Dan's passwordless sudo.
+if [ "$action" != status ] && [ "$(id -u)" -ne 0 ]; then
+  sudo -n systemctl "$action" oc-manager-app.service
+else
+  systemctl "$action" oc-manager-app.service
+fi
 if [ "$action" = start ] || [ "$action" = restart ]; then
   companion="$("$PY" -I - "$HERE/.." <<'PY'
 from pathlib import Path
