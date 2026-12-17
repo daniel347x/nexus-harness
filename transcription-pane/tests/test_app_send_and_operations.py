@@ -450,6 +450,123 @@ def test_launch_manager_route_wires_f4_launch_manager_session(app, tmp_path, mon
         store.close()
 
 
+def test_launch_manager_primary_opening_inserts_single_m1_row_verbatim(app, tmp_path, monkeypatch):
+    """WO-2: POST /api/launch-manager with rendered `opening` + `name` inserts exactly 1 M1 row verbatim (no {N})."""
+    setup_attested_app(tmp_path, monkeypatch, attest=True)
+    proc = setup_fake_proc(tmp_path, monkeypatch, boot_id="boot-app")
+    monkeypatch.setattr(room_mod, "_read_opencode_active", lambda: set())
+    monkeypatch.setattr(room_mod, "_read_opencode_recent_messages", lambda _sid: [])
+
+    store = Store.open(create=True)
+    state_schema.ensure(store)
+    app_schema.ensure(store)
+    purge_schema.ensure(store)
+    refusals_schema.ensure(store)
+    try:
+        counter = [0]
+        oc_counter = [0]
+        launched_titles: list[tuple[str, str | None]] = []
+
+        class FakeHost:
+            def call(self, method: str, **params: Any) -> dict[str, Any]:
+                if method == "launch":
+                    counter[0] += 1
+                    sid = f"cc-m1-{counter[0]}"
+                    pid = 7500 + counter[0]
+                    write_proc_stat(proc, pid, 111)
+                    title = (params.get("start_args") or {}).get("title")
+                    launched_titles.append(("claude", title))
+                    with store.write("state") as tx:
+                        tx.execute(
+                            "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, "
+                            "close_on_done, pid, pid_start, boot_id, started_at, label) "
+                            "VALUES (?, 'claude', 'manager', 1, 0, 0, 0, ?, 111, 'boot-app', 1000.0, ?)",
+                            (sid, pid, title),
+                        )
+                    return {"session": sid}
+                if method == "antigravity" and params.get("operation") == "launch":
+                    counter[0] += 1
+                    sid = f"agy-m1-{counter[0]}"
+                    pid = 8500 + counter[0]
+                    write_proc_stat(proc, pid, 222)
+                    title = (params.get("start_args") or {}).get("title")
+                    launched_titles.append(("antigravity", title))
+                    with store.write("state") as tx:
+                        tx.execute(
+                            "INSERT INTO sessions (id, engine, role, generation, holds_seat, covered_seq, "
+                            "close_on_done, pid, pid_start, boot_id, started_at, label) "
+                            "VALUES (?, 'antigravity', 'manager', 1, 0, 0, 0, ?, 222, 'boot-app', 1000.0, ?)",
+                            (sid, pid, title),
+                        )
+                    return {"session": sid}
+                if method == "close_session" or (method == "antigravity" and params.get("operation") == "close"):
+                    return {
+                        "status": "already_absent", "code": None, "reason": "close", "pids": [],
+                        "scope": "identity_carrying_only", "detail": "already_absent (test fixture)",
+                        "unknown_proc_entries": [],
+                    }
+                return {"ok": True}
+
+        def fake_oc_create(**kw: Any) -> dict[str, Any]:
+            oc_counter[0] += 1
+            launched_titles.append(("opencode", kw.get("title")))
+            return {"id": f"ses_m1_0000{oc_counter[0]}"}
+
+        monkeypatch.setattr(oc_client, "oc_create_session", fake_oc_create)
+        monkeypatch.setattr(oc_client, "oc_interrupt", lambda _sid: (200, {}))
+        # Seed a closed prior primary seat 430 so primary launches omit `number` just like Desktop and Phone.
+        with store.write("state") as tx:
+            tx.execute(
+                "INSERT INTO sessions (id, engine, role, seat, seat_number, holds_seat, generation, "
+                "covered_seq, close_on_done, started_at, close_requested_at, close_requested_by) "
+                "VALUES ('cc-prev-430', 'claude', 'manager', 'role:primary', 430, 0, 1, 0, 0, 900.0, 950.0, 'app:oc-manager-app')"
+            )
+        srv = app(store=store, access_verifier=verifier(), host=FakeHost())
+
+        cases = [
+            ("op-m1-claude-1", "claude", {"model": "anthropic/claude-opus-5-5", "effort": "high"},
+             "Manager-Session-431", "Greetings! This is Manager-Session-431.\n\nStart with the audit."),
+            ("op-m1-oc-2", "opencode", {},
+             "Manager-Session-432", "Greetings! This is Manager-Session-432.\n\nOpenCode crisis check."),
+            ("op-m1-agy-3", "antigravity", {"model": "antigravity/gemini-4-neon", "effort": "high"},
+             "Manager-Session-433", "Greetings! This is Manager-Session-433.\n\nNeon primary check."),
+        ]
+        for idx, (op_id, engine, extra, name, opening) in enumerate(cases, start=1):
+            st, reply = srv.call("POST", "/api/launch-manager", {
+                "operationId": op_id,
+                "engine": engine,
+                **extra,
+                "name": name,
+                "opening": opening,
+            }, headers=dan_door())
+            assert st == 200, (engine, st, reply)
+            sid = reply["sid"]
+            rows = [dict(r) for r in store.read("SELECT id, key, body FROM messages ORDER BY id")]
+            assert len(rows) == idx, f"expected exactly 1 M1 row added for {engine}, got {rows}"
+            m1 = rows[-1]
+            assert m1["key"] == f"app:new-manager:{op_id}"
+            assert m1["body"] == opening
+            assert "{N}" not in m1["body"]
+            assert launched_titles[-1] == (engine, name)
+
+            # Same operationId dedupes without inserting a second message row.
+            st_dup, dup = srv.call("POST", "/api/launch-manager", {
+                "operationId": op_id,
+                "engine": engine,
+                **extra,
+                "name": name,
+                "opening": opening,
+            }, headers=dan_door())
+            assert st_dup == 200 and dup["deduped"] is True and dup["sid"] == sid
+            assert len(store.read("SELECT id FROM messages")) == idx
+
+            # Close before launching next primary engine.
+            st_close, _ = srv.call("POST", "/api/session/close", {"targetRef": sid}, headers=dan_door())
+            assert st_close == 200
+    finally:
+        store.close()
+
+
 def test_reconnect_resumes_only_gone_unclosed_claude(app, engine_store):
     rows = {
         "cc-gone": session_row("cc-gone"),

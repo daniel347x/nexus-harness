@@ -242,7 +242,7 @@
     function isOpenCode(row) { return engineOf(row) === 'opencode'; }
     function isAntigravity(row) { return engineOf(row) === 'antigravity'; }
     function hostBackend(row) { return isAntigravity(row) ? 'antigravity' : 'claude'; }
-    function archived(row) { return row?.storeRef === 'history' || row?.backend === 'history' || row?.copy === 'historical'; }
+    function archived(row) { return row?.storeRef === 'history' || row?.backend === 'history' || row?.copy === 'historical' || row?.archived === true; }
     function isManagerMeta(meta) {
       const r = String(meta?.role || '').toLowerCase();
       const k = String(meta?.kind || '').toLowerCase();
@@ -260,14 +260,14 @@
       if (row?.parentUuid && row.role === 'subagent') return 'subagent';
       if (row?.source !== 'host') return 'history';
       const r = String(row.role || '').toLowerCase();
-      if (r === 'manager' || r === 'manager_sub') return 'manager';
+      if (r === 'manager' || r === 'manager_sub' || row.is_manager === true) return 'manager';
       return ['conductor', 'worker', 'helper', 'base'].includes(r) ? r : 'unknown';
     }
     function ended(row) {
       return !isOpenCode(row) && (row?.lifecycle === 'ended' || row?.lifecycle === 'sleeping' || row?.state === 'closed' ||
         ['exited', 'exited_draining', 'launch_failed', 'setup_failed', 'setup failed', 'stopped', 'collected'].includes(row?.state));
     }
-    function goneRow(row) { return !isOpenCode(row) && (row?.gone === true || row?.cardPhase === 'gone' || row?.phase === 'gone' || row?.shows === 'gone'); }
+    function goneRow(row) { return !isOpenCode(row) && (row?.gone === true || row?.cardPhase === 'gone' || row?.phase === 'gone'); }
     function reconnectable(row) {
       return !isOpenCode(row) && !goneRow(row) && row?.source === 'host' && row.trimmed !== true &&
         role(row) === 'manager' && ended(row) && row.capabilities?.reconnect === true;
@@ -339,7 +339,7 @@
           capabilities: {
             nativeInput: canTarget && !closed && !processGone,
             controls: canTarget && eng === 'claude' && !closed,
-            reconnect: canTarget && !closed && meta.shows !== 'gone' && processGone,
+            reconnect: canTarget && !closed && processGone,
           },
           scopes: [{ label: 'main', scopeRef: 'main' }],
           targetRef: canTarget ? sid : null,
@@ -854,11 +854,12 @@
     // on target change and after any press/ACK. No long-poll hold, no cursor/since parameter and no backoff loop; a
     // failed read is shown in the target status line.
     function cardStateFromRoom(meta) {
-      const lifecycle = meta.state === 'closed' ? 'ended' : meta.state === 'open' ? 'live' : null;
+      const closed = meta.state === 'closed' || meta.close_requested_at != null;
+      const lifecycle = closed ? 'ended' : meta.process === 'gone' ? 'sleeping' : meta.state === 'open' ? 'live' : null;
       return {
         generation: Number.isSafeInteger(meta.generation) ? meta.generation : null,
         role: typeof meta.role === 'string' ? meta.role : null,
-        gone: meta.shows === 'gone',
+        gone: false,
         lifecycle,
         state: typeof meta.shows === 'string' ? meta.shows : null,
         liveState: { process: meta.process ?? null, turn: meta.turn ?? null, shows: meta.shows ?? null, context_tokens: meta.context?.occupancy_tokens ?? null, context_window: meta.context?.window_tokens ?? null, context_at: meta.context?.measured_at ?? null },

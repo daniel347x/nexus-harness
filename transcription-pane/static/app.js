@@ -475,12 +475,11 @@ function roomTargetFromSession(data, sid) {
   const role = isMgr ? 'Manager' : rawRole;
   const generation = Number.isSafeInteger(meta.generation) && meta.generation >= 1 ? meta.generation : null;
   const closed = meta.state === 'closed' || meta.close_requested_at != null;
-  const gone = meta.shows === 'gone';
   const processGone = meta.process === 'gone';
   const lifecycle = closed ? 'ended' : processGone ? 'sleeping' : meta.state === 'open' ? 'live' : null;
   const canSend = !archived && isMgr && !closed && !processGone;
   const canControl = !archived && isMgr && !closed && backend === 'claude';
-  const canReconnect = !archived && isMgr && !closed && !gone && processGone;
+  const canReconnect = !archived && isMgr && !closed && processGone;
   return {
     schemaVersion: 1,
     backend,
@@ -504,7 +503,7 @@ function roomTargetFromSession(data, sid) {
     model: typeof meta.model === 'string' && meta.model ? meta.model : null,
     requestedModel: typeof meta.requested_model === 'string' && meta.requested_model ? meta.requested_model : null,
     closeRequestedAt: meta.close_requested_at ?? null,
-    gone,
+    gone: false,
     archived,
     copy: archived ? 'historical' : 'live',
     bindingRef: null,
@@ -592,8 +591,10 @@ function claudeReadError(resp, data, message) {
 function hostSessionMatches(a, b) {
   if (!a || !b || a.source !== b.source || engineOf(a) !== engineOf(b)) return false;
   if (a.source === 'room') {
-    return ['executionId','generation','role','scope'].every(k => a[k] === b[k]) &&
-      ['nativeInput','controls'].every(k => a.capabilities?.[k] === b.capabilities?.[k]);
+    const sameIdentity = ['executionId','generation','role','scope'].every(k => a[k] === b[k]);
+    if (!sameIdentity || a.capabilities?.controls !== b.capabilities?.controls) return false;
+    return a.capabilities?.nativeInput === b.capabilities?.nativeInput ||
+      (a.capabilities?.reconnect === true && a.lifecycle === 'sleeping' && b.capabilities?.nativeInput === true);
   }
   return a.source === 'host' &&
     ['executionId','generation','uuid','role','scope'].every(k=>a[k] === b[k]) &&
@@ -639,6 +640,11 @@ async function reselectCurrentManager() {
   }
 }
 
+function targetStatusText(target) {
+  return isClaudeManager(target) ? 'Ready: sending to '+target.title :
+    (target.lifecycle === 'ended' || target.lifecycle === 'sleeping') ? endedManagerText(target) :
+    target.source === 'host' && target.role === 'Manager' ? 'Connecting to '+target.title+' · checking readiness automatically' : 'read-only history context';
+}
 // @beacon[
 //   id=opc-pane@acceptClaudeTarget,
 //   slice_labels=opc-pane,
@@ -687,9 +693,7 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
       state.roomSession = raw.session;
       state.roomSessionError = null;
     }
-    state.nativeTargetStatus = isClaudeManager(target) ? 'Ready: sending to '+target.title :
-      (target.lifecycle === 'ended' || target.lifecycle === 'sleeping') ? endedManagerText(target) :
-      target.source === 'host' && target.role === 'Manager' ? 'Connecting to '+target.title+' · checking readiness automatically' : 'read-only history context';
+    state.nativeTargetStatus = targetStatusText(target);
     renderTarget(); return target;
   } finally {
     if (state.targetValidationAbort === ctrl) state.targetValidationAbort = null;
@@ -1870,6 +1874,7 @@ function endedManagerText(t) {
   if (t?.capabilities?.reconnect !== true && typeof t?.reconnectBlocked === 'string' && t.reconnectBlocked)
     return 'This Manager has ended and Send cannot reconnect it: '+t.reconnectBlocked+(t?.successor ? ' The live Manager is '+t.successor.title+'.' : '');
   if (t?.lifecycle === 'sleeping') return sleepingManagerText(t);
+  if (t?.source === 'room' && t?.capabilities?.reconnect !== true) return 'This Manager is closed and read-only.';
   return 'This Manager has ended. '+(t?.successor ? 'The live Manager is '+t.successor.title+'.' :
     t?.successorUnknown === true ? SUCCESSOR_UNKNOWN_TEXT : 'No live Manager in this workspace is ready yet; the list refreshes automatically.')+' Send to it reconnects the conversation.';
 }
@@ -2150,7 +2155,7 @@ async function newManagerRuntime() {
 //   id=opc-pane@launchNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=New Manager launch closes the New Manager or ↳ box and sends one POST /api/launch-manager with explicit engine/model/effort and non-empty name (for both primary and ↳ launches); ↳ carries the form's captured Room primary seat_number as given.subSessionOf, never digits parsed from a display name or suggested managerSession. Its opening travels as M1 with no duplicate Send; ＋ sends its opening through one keyed POST /api/send. Refusals keep the opening Sendable and refresh live Room state; no timer, journal or client retry.,
+//   comment=New Manager launch closes the New Manager or ↳ box and sends one POST /api/launch-manager with explicit engine/model/effort, non-empty name, and non-empty rendered opening (for both primary and ↳ launches, delivered once as M1 with zero follow-up POST /api/send); ↳ carries the form's captured Room primary seat_number as given.subSessionOf, never digits parsed from a display name or suggested managerSession. Refusals keep the opening Sendable and refresh live Room state; no timer, journal or client retry.,
 // ]
 async function launchNewManager(given={}) {
   const runtime = nm('manager-new-runtime')?.value || 'claude';
@@ -2177,7 +2182,8 @@ async function launchNewManager(given={}) {
   if (state.claudeLaunch?.opening) openingNotSent(state.claudeLaunch.opening, 'another launch took its place');
   const launch = { operationId, name, model, effort, engine: runtime, phase: 'launching' };
   state.claudeLaunch = launch; renderNewManager();
-  const opening = given.opening ?? await newManagerOpening(name);
+  const rawOpening = given.opening ?? await newManagerOpening(name);
+  const opening = typeof rawOpening === 'string' && rawOpening.trim() ? rawOpening : null;
   if (opening) launch.opening = opening;
   const previous = state.claudeTarget?.title || null;
   newManagerStatus('Launching ' + name + ' …' + (subSessionOf !== null
@@ -2190,18 +2196,15 @@ async function launchNewManager(given={}) {
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
       ...(name ? { name } : {}),
-      ...(subSessionOf !== null ? { subSessionOf, ...(opening ? { opening } : {}) } : {}),
+      ...(opening ? { opening } : {}),
+      ...(subSessionOf !== null ? { subSessionOf } : {}),
     };
     const data = await apiJson('/api/launch-manager', body);
     const sid = data.sid || data.session_id || data.session?.id || data.result?.sid || data.result?.session_id || data.id || null;
     launch.phase = 'waiting';
-    newManagerStatus(name + ' launched' + (sid ? ' · session ' + sid : ' · the reply named no session id; check Manager Sessions') + (opening && subSessionOf === null ? ' · sending its first message' : '') + '. Your draft is kept.');
+    newManagerStatus(name + ' launched' + (sid ? ' · session ' + sid + (opening ? ' · first message sent' : '') : ' · the reply named no session id; check Manager Sessions') + '. Your draft is kept.');
     notifySessions({ type: 'host-launch' });
     await refreshRoomState(sid);
-    if (opening && subSessionOf === null) {
-      if (sid) await sendSessionOpening(sid, opening);
-      else openingNotSent(opening, 'the launch reply named no session id');
-    }
     state.claudeLaunch = null;
     renderTarget();
     return true;
@@ -2631,24 +2634,6 @@ function openingNotSent(text, why, kind='err', label='First message not sent') {
     }
   }
   status(label+': '+why+' · '+where,kind);
-}
-// @beacon[
-//   id=opc-pane@sendSessionOpening,
-//   slice_labels=opc-pane,
-//   kind=ast,
-//   comment=The first message of a launched Manager is one keyed POST /api/send to session:<id>: a fresh client-minted messageUuid, the original and submitted words, no draft touched, no journal and no retry. A refusal hands the opening back as a Sendable draft; every outcome surfaces visibly.,
-// ]
-async function sendSessionOpening(sid, text) {
-  const target = 'session:' + sid;
-  try {
-    const messageUuid = globalThis.crypto?.randomUUID?.();
-    if (!messageUuid) throw new Error('secure message UUID unavailable');
-    const reply = await postSendBody({ target, messageUuid, original: text, submitted: text.trim(), reply_segments: null, delivery: null });
-    status('First message sent to ' + sid + ' · ' + (reply?.message?.id || reply?.message?.key || messageUuid), 'ok');
-    await refreshRoomState(sid);
-  } catch (e) {
-    openingNotSent(text, apiErrorText(e));
-  }
 }
 // One plain same-origin JSON read or write against the App's own routes: no abort budget, no timer,
 // cache no-store, the server's own error word and message preserved on failure.
@@ -3357,6 +3342,7 @@ async function refreshRoomState(sid = null) {
         const refreshed = roomTargetFromSession(data, sid);
         state.claudeTarget = refreshed;
         state.claudeTargetHint = refreshed;
+        state.nativeTargetStatus = targetStatusText(refreshed);
       }
     }
     catch (e) { state.roomSessionError = apiErrorText(e); errors.push('session ' + sid + ': ' + state.roomSessionError); }

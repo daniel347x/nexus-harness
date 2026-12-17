@@ -1,6 +1,6 @@
-// New Manager from the rebuilt desktop pane: POST /api/launch-manager, then one keyed POST /api/send
-// of the opening to session:<sid>. Real app.js in the offline VM; inert transport; no process, socket,
-// port or inference.
+// New Manager from the rebuilt desktop pane: one POST /api/launch-manager carrying name and rendered
+// opening as M1, with zero duplicate follow-up POST /api/send. Real app.js in the offline VM; inert
+// transport; no process, socket, port or inference.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
@@ -64,7 +64,7 @@ function setup({launchError = null, launchReply = {}, managerNames = [], primary
 }
 const posts = (server, url) => server.calls.filter(c => c.url === url);
 
-test('New Manager launches through POST /api/launch-manager and sends its opening with one keyed POST /api/send', async () => {
+test('New Manager launches through one POST /api/launch-manager carrying name and rendered opening as M1 with zero POST /api/send', async () => {
   const {f, server} = setup();
   f.api.state.claudeManager = {targetRef:ref('T'),liveState:{pending_message_uuids:['m'],native_session_state:'running'}};
   await f.api.openNewManager();
@@ -72,56 +72,58 @@ test('New Manager launches through POST /api/launch-manager and sends its openin
   assert.equal(f.el('claude-new-model').value, 'claude-opus-5-5');
   assert.equal(f.el('claude-new-effort').value, 'xhigh');
   assert.match(f.el('claude-new-status').textContent, /Manager-Session-182 is busy .*keeps running/);
+  f.el('claude-new-manager-added').value = 'Start with the audit follow-up.';
   f.box.value = 'my unsent dictation';
-  assert.equal(await f.api.launchNewManager(), true);
+  assert.equal(await f.api.launchNewManagerBox(), true);
   await settle();
   assert.equal(server.launches.length, 1);
   const post = server.launches[0];
-  assert.deepEqual(Object.keys(post).sort(), ['effort','engine','model','name','operationId']);
+  const opening = 'Greetings · this is going to be Manager-Session-183.\n\nStart with the audit follow-up.';
+  assert.deepEqual(Object.keys(post).sort(), ['effort','engine','model','name','opening','operationId']);
   assert.match(post.operationId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-  assert.equal(post.engine, 'claude'); assert.equal(post.model, 'claude-opus-5-5'); assert.equal(post.effort, 'xhigh'); assert.equal(post.name, 'Manager-Session-183');
+  assert.equal(post.engine, 'claude'); assert.equal(post.model, 'claude-opus-5-5'); assert.equal(post.effort, 'xhigh');
+  assert.equal(post.name, 'Manager-Session-183');
+  assert.equal(post.opening, opening);
+  assert.doesNotMatch(post.opening, /\{N\}/);
+  assert.equal(server.sends.length, 0, 'primary + New Manager opening travels once as M1 in POST /api/launch-manager, never via POST /api/send');
   assert.equal(f.api.state.claudeLaunch, null);
   assert.equal(f.api.state.claudeTarget.uuid, OLD, 'the launch never replaces the current Send target');
   assert.equal(f.box.value, 'my unsent dictation');
-  assert.equal(server.sends.length, 1);
-  const opening = 'Greetings · this is going to be Manager-Session-183.';
-  assert.deepEqual(Object.keys(server.sends[0]).sort(), ['messageUuid','original','reply_segments','submitted','target']);
-  assert.equal(server.sends[0].target, 'session:' + SID);
-  assert.match(server.sends[0].messageUuid, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-  assert.equal(server.sends[0].original, opening); assert.equal(server.sends[0].submitted, opening);
-  assert.equal(server.sends[0].reply_segments, null);
-  assert.equal(f.box.value, 'my unsent dictation');
+  assert.equal(f.el('claude-new-manager-added').value, '');
   assert.deepEqual(f.copies, []);
-  assert.match(f.el('status').textContent, new RegExp('First message sent to '+SID));
+  assert.match(f.el('claude-new-status').textContent, new RegExp('Manager-Session-183 launched · session ' + SID + ' · first message sent'));
   assert.deepEqual(server.posted.map(m => m.type), ['host-launch']);
   assert.ok(server.calls.some(c => c.url === '/api/v2/sessions/' + encodeURIComponent(SID)));
   assert.ok(server.calls.some(c => c.url === '/api/v2/managers'));
 });
 
-test('the launch reply session id is accepted from session_id, session.id and result.sid', async () => {
+test('the launch reply session id is accepted from session_id, session.id and result.sid with opening sent once in POST /api/launch-manager', async () => {
   for (const [label, reply, sid] of [['session_id', {session_id:'sid_session_id'}, 'sid_session_id'],
     ['session.id', {session:{id:'sid_session_object'}}, 'sid_session_object'],
     ['result.sid', {result:{sid:'sid_result_object'}}, 'sid_result_object']]) {
     const {f, server} = setup({launchReply:reply});
     assert.equal(await f.api.launchNewManager({name:'Manager-Session-183', opening:'Opening words '+label}), true, label);
-    assert.equal(server.sends.length, 1, label);
-    assert.equal(server.sends[0].target, 'session:' + sid, label);
-    assert.equal(server.sends[0].original, 'Opening words '+label, label);
+    assert.equal(server.launches.length, 1, label);
+    assert.equal(server.launches[0].name, 'Manager-Session-183', label);
+    assert.equal(server.launches[0].opening, 'Opening words '+label, label);
+    assert.equal(server.sends.length, 0, label);
+    assert.ok(server.calls.some(c => c.url === '/api/v2/sessions/' + encodeURIComponent(sid)), label);
   }
 });
 
-test('a launch reply naming no session id sends nothing and hands the opening back', async () => {
+test('a launch reply naming no session id still sends opening once in POST /api/launch-manager and never fires POST /api/send', async () => {
   const {f, server} = setup({launchReply:{ok:true}});
   // Force the reply to carry no sid at all.
   const fetch = f.ctx.fetch;
   f.ctx.fetch = async (url, options) => {
-    if (url === '/api/launch-manager') { server.calls.push({url, body:JSON.parse(options.body)}); return response({schemaVersion:1,backend:'claude',ok:true}); }
+    if (url === '/api/launch-manager') { const body = JSON.parse(options.body); server.launches.push(body); server.calls.push({url, body}); return response({schemaVersion:1,backend:'claude',ok:true}); }
     return fetch(url, options);
   };
   await f.api.launchNewManager({name:'Manager-Session-183', opening:'Rescued opening 雪'});
+  assert.equal(server.launches.length, 1);
+  assert.equal(server.launches[0].opening, 'Rescued opening 雪');
   assert.equal(server.sends.length, 0);
-  assert.match(f.el('status').textContent, /First message not sent: the launch reply named no session id · it is in the text box: press Send/);
-  assert.equal(f.box.value, 'Rescued opening 雪');
+  assert.match(f.el('claude-new-status').textContent, /the reply named no session id; check Manager Sessions/);
   assert.equal(f.api.state.claudeLaunch, null);
 });
 
@@ -146,6 +148,7 @@ test('with its checkbox off New Manager sends no opening; without manager-order.
     await f.api.launchNewManager();
     await settle();
     assert.equal(server.launches.length, 1, variant);
+    assert.equal('opening' in server.launches[0], false, variant);
     assert.equal(server.sends.length, 0, variant);
     assert.equal(server.launches[0].effort, 'xhigh', variant);
     assert.ok(!server.calls.some(c => c.url === '/api/claude/first-messages'), variant);
@@ -338,11 +341,25 @@ test('the launch form closes before the request settles and an OpenCode launch o
   const oc = setup();
   oc.f.el('manager-new-runtime').value = 'opencode';
   assert.equal(await oc.f.api.launchNewManager({name:'Manager-Session-190', opening:'OpenCode opening'}), true);
-  assert.deepEqual(Object.keys(oc.server.launches[0]).sort(), ['engine','name','operationId']);
+  assert.deepEqual(Object.keys(oc.server.launches[0]).sort(), ['engine','name','opening','operationId']);
   assert.equal(oc.server.launches[0].engine, 'opencode');
   assert.equal(oc.server.launches[0].name, 'Manager-Session-190');
-  assert.equal(oc.server.sends[0].target, 'session:' + SID);
-  assert.equal(oc.server.sends[0].original, 'OpenCode opening');
+  assert.equal(oc.server.launches[0].opening, 'OpenCode opening');
+  assert.equal(oc.server.sends.length, 0);
+
+  const agy = setup({defaults: {antigravity: {model: 'gemini-4-neon', effort: 'high', models: ['gemini-4-neon'], efforts: ['low', 'medium', 'high', 'xhigh']}}});
+  agy.f.el('manager-new-runtime').value = 'antigravity';
+  await agy.f.api.openNewManager();
+  agy.f.el('claude-new-name').value = 'Manager-Session-191';
+  agy.f.el('claude-new-manager-added').value = 'Neon primary note';
+  assert.equal(await agy.f.api.launchNewManagerBox(), true);
+  assert.deepEqual(Object.keys(agy.server.launches[0]).sort(), ['effort','engine','model','name','opening','operationId']);
+  assert.equal(agy.server.launches[0].engine, 'antigravity');
+  assert.equal(agy.server.launches[0].model, 'gemini-4-neon');
+  assert.equal(agy.server.launches[0].effort, 'high');
+  assert.equal(agy.server.launches[0].name, 'Manager-Session-191');
+  assert.equal(agy.server.launches[0].opening, 'Greetings · this is going to be Manager-Session-191.\n\nNeon primary note');
+  assert.equal(agy.server.sends.length, 0);
 });
 
 test('renderNewManager follows the backend and the launch/in-flight state', () => {

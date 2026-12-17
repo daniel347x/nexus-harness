@@ -151,7 +151,7 @@ function jsonResp(status, data) {
   return { ok: status >= 200 && status < 300, status, headers: {}, text: async () => raw, json: async () => JSON.parse(raw) };
 }
 
-function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Session-318', closed = false} = {}) {
+function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Session-318', closed = false, launchError = null} = {}) {
   const { doc, byId } = makeDoc();
   const storage = new Storage();
   const requests = [];
@@ -189,6 +189,9 @@ function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Sessio
       requests.push({ url: u, method: opts.method || 'GET', body });
       if (u === '/api/v2/managers') return jsonResp(200, managersPayload);
       if (u === '/api/usage') return jsonResp(200, { schemaVersion: 1, backend: 'usage', now: nowSec });
+      if (u === '/api/claude/launch-defaults') {
+        return jsonResp(200, { schemaVersion: 1, backend: 'claude', name: 'Manager-Session-319', model: 'claude-opus-5-5', effort: 'high' });
+      }
       if (u === '/api/claude/first-messages') {
         return jsonResp(200, {
           schemaVersion: 1, backend: 'claude',
@@ -198,7 +201,8 @@ function createPhoneEnv({primarySeatNumber = 318, primaryTitle = 'Manager-Sessio
       }
       if (u === '/api/launch-manager') {
         launches.push(body);
-        return jsonResp(200, { schemaVersion: 1, session: LAUNCHED_SID, sid: LAUNCHED_SID, session_id: LAUNCHED_SID, parent: CC_1, role: 'manager_sub', engine: body.engine, message_id: 42, deduped: false });
+        if (launchError) return jsonResp(409, { ok: false, error: launchError, message: launchError });
+        return jsonResp(200, { schemaVersion: 1, session: LAUNCHED_SID, sid: LAUNCHED_SID, session_id: LAUNCHED_SID, parent: body.subSessionOf ? CC_1 : null, role: body.subSessionOf ? 'manager_sub' : 'manager', engine: body.engine, message_id: 42, deduped: false });
       }
       if (u === '/api/send') {
         sends.push(body);
@@ -324,4 +328,89 @@ test('phone ↳ visibly reports a missing Room number even with a numbered title
   assert.equal(env.byId.get('m-sub-form').dataset.subSessionOf, '');
   await env.api.launchNewSub();
   assert.equal(env.launches.length, 0);
+});
+
+test('WO-2: phone primary ＋ New Manager sends name and rendered opening once in POST /api/launch-manager across claude, antigravity, and opencode with zero POST /api/send', async () => {
+  const env = createPhoneEnv();
+  await env.api.start();
+
+  // 1. Claude primary launch with default opening + added paragraphs.
+  await env.api.openNewManager();
+  env.byId.get('m-new-runtime').value = 'claude';
+  env.byId.get('m-new-name').value = 'Manager-Session-319';
+  env.byId.get('m-new-model').value = 'claude-opus-5-5';
+  env.byId.get('m-new-effort').value = 'xhigh';
+  env.byId.get('m-new-opening').checked = true;
+  env.byId.get('m-new-added').value = 'Focus on the phone launch fix.';
+  env.byId.get('m-new-added').dispatchEvent({ type: 'input' });
+  const rClaude = await env.api.launchManager();
+  assert.equal(rClaude.acknowledged, true);
+  assert.equal(env.launches.length, 1);
+  assert.deepEqual(Object.keys(env.launches[0]).sort(), ['effort', 'engine', 'model', 'name', 'opening', 'operationId']);
+  assert.equal(env.launches[0].engine, 'claude');
+  assert.equal(env.launches[0].model, 'claude-opus-5-5');
+  assert.equal(env.launches[0].effort, 'xhigh');
+  assert.equal(env.launches[0].name, 'Manager-Session-319');
+  assert.equal(env.launches[0].opening, 'Greetings · Manager-Session-319.\n\nFocus on the phone launch fix.');
+  assert.doesNotMatch(env.launches[0].opening, /\{N\}/);
+  assert.equal('subSessionOf' in env.launches[0], false);
+  assert.equal(env.sends.length, 0, 'phone primary + New Manager must never fire a duplicate POST /api/send');
+
+  // 2. Antigravity primary launch carries explicit engine/model/effort, name, and rendered opening with zero POST /api/send.
+  await env.api.openNewManager();
+  env.byId.get('m-new-runtime').value = 'antigravity';
+  env.byId.get('m-new-name').value = 'Manager-Session-320';
+  env.byId.get('m-new-model').value = 'gemini-4-neon';
+  env.byId.get('m-new-effort').value = 'high';
+  env.byId.get('m-new-opening').checked = true;
+  env.byId.get('m-new-added').value = 'Neon primary check.';
+  env.byId.get('m-new-added').dispatchEvent({ type: 'input' });
+  const rAgy = await env.api.launchManager();
+  assert.equal(rAgy.acknowledged, true);
+  assert.equal(env.launches.length, 2);
+  assert.deepEqual(Object.keys(env.launches[1]).sort(), ['effort', 'engine', 'model', 'name', 'opening', 'operationId']);
+  assert.equal(env.launches[1].engine, 'antigravity');
+  assert.equal(env.launches[1].model, 'gemini-4-neon');
+  assert.equal(env.launches[1].effort, 'high');
+  assert.equal(env.launches[1].name, 'Manager-Session-320');
+  assert.equal(env.launches[1].opening, 'Greetings · Manager-Session-320.\n\nNeon primary check.');
+  assert.equal(env.sends.length, 0);
+
+  // 3. OpenCode primary launch omits model/effort and still carries name + rendered opening with zero POST /api/send.
+  await env.api.openNewManager();
+  env.byId.get('m-new-runtime').value = 'opencode';
+  env.byId.get('m-new-name').value = 'Manager-Session-321';
+  env.byId.get('m-new-opening').checked = true;
+  env.byId.get('m-new-added').value = 'OpenCode primary check.';
+  env.byId.get('m-new-added').dispatchEvent({ type: 'input' });
+  const rOc = await env.api.launchManager();
+  assert.equal(rOc.acknowledged, true);
+  assert.equal(env.launches.length, 3);
+  assert.deepEqual(Object.keys(env.launches[2]).sort(), ['engine', 'name', 'opening', 'operationId']);
+  assert.equal(env.launches[2].engine, 'opencode');
+  assert.equal(env.launches[2].name, 'Manager-Session-321');
+  assert.equal(env.launches[2].opening, 'Greetings · Manager-Session-321.\n\nOpenCode primary check.');
+  assert.equal(env.sends.length, 0);
+});
+
+test('WO-2: phone primary ＋ New Manager refusal reopens the form, preserves words, and calls POST /api/send 0 times', async () => {
+  const env = createPhoneEnv({ launchError: 'primary_already_seated' });
+  await env.api.start();
+  await env.api.openNewManager();
+  env.byId.get('m-new-runtime').value = 'claude';
+  env.byId.get('m-new-name').value = 'Manager-Session-322';
+  env.byId.get('m-new-model').value = 'claude-opus-5-5';
+  env.byId.get('m-new-effort').value = 'high';
+  env.byId.get('m-new-opening').checked = true;
+  env.byId.get('m-new-added').value = 'Keep my paragraphs on refusal.';
+  env.byId.get('m-new-added').dispatchEvent({ type: 'input' });
+  const result = await env.api.launchManager();
+  assert.ok(result.reason, 'refused launch reports its reason');
+  assert.match(result.reason, /primary_already_seated/);
+  assert.equal(env.byId.get('m-new-form').hidden, false);
+  assert.equal(env.byId.get('m-new-added').value, 'Keep my paragraphs on refusal.');
+  assert.equal(env.launches.length, 1);
+  assert.equal(env.launches[0].name, 'Manager-Session-322');
+  assert.equal(env.launches[0].opening, 'Greetings · Manager-Session-322.\n\nKeep my paragraphs on refusal.');
+  assert.equal(env.sends.length, 0);
 });
