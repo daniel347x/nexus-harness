@@ -550,7 +550,8 @@ def load_catalog(
             else:
                 resolved_root = home_path
 
-        tiers_raw = gcfg.get("tiers") or ["15m", "daily"]
+        # An explicit empty list retires a group: no tier captures it, while its old snapshots stay restorable.
+        tiers_raw = gcfg["tiers"] if "tiers" in gcfg else ["15m", "daily"]
         if not isinstance(tiers_raw, list) or not all(isinstance(t, str) and t.strip() for t in tiers_raw):
             raise GuardError(f"{resolved_cfg_path}: group {gname}: tiers must be a list of strings")
         tiers = tuple(t.strip() for t in tiers_raw)

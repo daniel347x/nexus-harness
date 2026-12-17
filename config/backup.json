@@ -809,7 +809,7 @@
       ]
     },
     "V": {
-      "title": "Manager App v2 conversation database (v2.sqlite3)",
+      "title": "Manager App v2 conversation database (v2.sqlite3; retired at C7, kept only so its old snapshots stay readable)",
       "kind": "sqlite",
       "source": ".local/state/opencode-companion/manager-v2/v2.sqlite3",
       "criticality": "standard",
@@ -817,13 +817,10 @@
       "shrink_policy": "strict",
       "level": 1,
       "only_when_changed": true,
-      "required": true,
-      "tiers": [
-        "15m",
-        "daily"
-      ],
+      "required": false,
+      "tiers": [],
       "library": {
-        "daily": true
+        "daily": false
       },
       "restore": {
         "ports": [
