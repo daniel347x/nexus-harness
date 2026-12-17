@@ -6,10 +6,12 @@ dict-backed double, and nothing opens the engine store, the host or a live file.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import uuid
 
 REPO = Path(__file__).resolve().parents[2]
@@ -86,8 +88,14 @@ class NewManagerTests(unittest.TestCase):
         self.assertEqual([call['native_uuid'] for call in runner.calls], [native, native])
 
     def test_the_default_start_requires_attested_app_and_dan_door(self):
-        with self.assertRaises(ReaderError) as caught:
-            launch(None, start=None)
+        from engine.store import Store
+
+        with tempfile.TemporaryDirectory() as folder:
+            store_dir = Path(folder) / 'engine'
+            Store.open(store_dir / 'engine.sqlite3', create=True).close()
+            with unittest.mock.patch.dict(os.environ, {'OC_ENGINE_DIR': str(store_dir)}):
+                with self.assertRaises(ReaderError) as caught:
+                    launch(None, start=None, first_input='opener')
         self.assertEqual(caught.exception.code, 403)
         self.assertIn(caught.exception.status, ('not_attested', 'dan_door_required'))
 
