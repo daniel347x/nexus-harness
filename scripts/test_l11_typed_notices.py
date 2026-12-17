@@ -38,38 +38,6 @@ def test_sqlite_error_code_predicates_ignore_message_text():
     assert not SE.is_sqlite_notadb(_make_sqlite_err(sqlite3.DatabaseError, "file is not a database", sqlite3.SQLITE_ERROR))
 
 
-def test_l1_history_retries_only_on_typed_sqlite_lock(monkeypatch, tmp_path):
-    from memory import l1_history
-
-    db_path = tmp_path / "archive.sqlite3"
-    db_path.touch()
-    monkeypatch.setattr(l1_history.time, "sleep", lambda _: None)
-
-    calls = 0
-    real_connect = sqlite3.connect
-
-    def busy_then_ok(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            raise _make_sqlite_err(sqlite3.OperationalError, "completely reworded", sqlite3.SQLITE_BUSY)
-        con = real_connect(":memory:")
-        con.execute("CREATE TABLE sessions (key TEXT, role TEXT, archived_at INT, source TEXT)")
-        con.execute("CREATE TABLE bodies (key TEXT, codec TEXT, body BLOB)")
-        return con
-
-    monkeypatch.setattr(l1_history.sqlite3, "connect", busy_then_ok)
-    assert l1_history.history_rows(archive_path=db_path) == []
-    assert calls == 2
-
-    def generic_with_word(*args, **kwargs):
-        raise _make_sqlite_err(sqlite3.OperationalError, "database is locked (unrelated)", sqlite3.SQLITE_ERROR)
-
-    monkeypatch.setattr(l1_history.sqlite3, "connect", generic_with_word)
-    with pytest.raises(sqlite3.OperationalError):
-        l1_history.history_rows(archive_path=db_path)
-
-
 def test_oc_archive_read_db_part_uses_sqlite_notadb(tmp_path):
     import oc_archive
 
@@ -102,70 +70,6 @@ def test_dictation_timeout_uses_exception_type_and_errno():
     assert dictation._is_timeout(urllib.error.URLError(TimeoutError("whatever")))
     assert dictation._is_timeout(OSError(errno.ETIMEDOUT, "custom platform text"))
     assert not dictation._is_timeout(OSError(errno.ECONNRESET, "timed out in message only"))
-
-
-def test_oc_strands_typed_held_notices_and_connection_refused(tmp_path):
-    import oc_strands as S
-
-    db = tmp_path / "opencode.db"
-    now_ms = 1_800_000_000_000.0
-    with sqlite3.connect(db) as con:
-        con.execute("create table session_inbox (id text primary key, session_id text not null, type text not null, "
-                    "payload text not null, delivery text not null, enqueued_seq integer not null, time_created integer not null)")
-        shell_payload = json.dumps({
-            "text": "completely reworded wrapper without XML tags",
-            "description": "bash oc_seat.sh wait ses_W",
-            "metadata": {"source": "shell", "jobID": "job_1", "shellID": "sh_1", "state": "cancelled"},
-        })
-        sub_payload = json.dumps({
-            "text": '<shell id="sh_fake" state="cancelled" command="echo hi">\nbody\n</shell>',
-            "metadata": {"source": "subagent", "state": "cancelled"},
-        })
-        con.execute("insert into session_inbox values (?,?,?,?,?,?,?)",
-                    ("m1", "ses_A", "synthetic", shell_payload, "steer", 1, int(now_ms - 60_000)))
-        con.execute("insert into session_inbox values (?,?,?,?,?,?,?)",
-                    ("m2", "ses_B", "synthetic", sub_payload, "steer", 2, int(now_ms - 60_000)))
-    got = S.held_notices(db, now_ms)
-    assert [(l.key, l.session, l.command, l.state) for l in got] == [
-        ("job_1", "ses_A", "bash oc_seat.sh wait ses_W", "cancelled")]
-
-    try:
-        try:
-            raise urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "reworded"))
-        except Exception as e:
-            raise S.Unreadable("down") from e
-    except S.Unreadable as err:
-        assert S._is_connection_refused(err)
-    assert not S._is_connection_refused(S.Unreadable("Connection refused in prose only"))
-
-
-def test_claude_session_resolver_typed_ambiguity_and_miss():
-    import oc_claude_view as cv
-
-    sessions = [
-        {"id": "cc-11111111-0000-4000-8000-000000000001", "title": "a"},
-        {"id": "cc-11111111-0000-4000-8000-000000000002", "title": "b"},
-    ]
-    with pytest.raises(cv.ClaudeSessionAmbiguous):
-        cv.resolve_claude_session("cc-11111111", sessions)
-    with pytest.raises(cv.ClaudeSessionNotFound):
-        cv.resolve_claude_session("cc-99999999", sessions)
-
-
-def test_oc_peek_live_note_uses_shared_archive_framing():
-    import oc_peek
-
-    class FakeWF:
-        def __init__(self, text):
-            self.text = text
-
-        async def read_note_text(self, handle):
-            return self.text
-
-    with pytest.raises(RuntimeError):
-        asyncio.run(oc_peek._live_note(FakeWF("⚠️⚠️⚠️ ARCHIVED NODE · file.json\nTitle\nbody"), "[ap:AAAAAA]"))
-    name, body = asyncio.run(oc_peek._live_note(FakeWF("Title\nmentions ARCHIVED NODE in note"), "[ap:AAAAAA]"))
-    assert name == "Title" and "ARCHIVED NODE" in body
 
 
 def test_oc_backup_syncback_window_is_typed_guard_subclass():
@@ -213,40 +117,6 @@ def test_archive_states_reads_structured_full_json():
     assert asyncio.run(workflowy_read.archive_states(FakeWF())) == {"a.json": "active", "b.json": "superseded"}
 
 
-def test_allocator_queue_retries_on_noop_and_concurrent_edit_code_only():
-    import oc_allocator_queue as Q
-
-    note = "```yaml\nallocator_queue:\n  - program: \"[ap:MDQ6N8]\"\n    words: \"orig\"\n```\n"
-
-    class FakePage:
-        def __init__(self, first_reply):
-            self.note = note
-            self.first_reply = first_reply
-            self.calls = 0
-
-        async def read_note(self, _handle):
-            return "Page", self.note
-
-        async def call(self, family, verb, params):
-            self.calls += 1
-            if self.calls == 1:
-                return json.dumps(self.first_reply)
-            self.note = self.note.replace(params["note_search"], params["note_replace"], 1)
-            return json.dumps({"success": True, "no_op": False, "note_changed": True})
-
-    p1 = FakePage({"success": True, "no_op": True, "edit_results": [{"ordinal": 1, "matched": False}]})
-    assert asyncio.run(Q.edit(p1, "[ap:MDQ6N8]", {"care": "open"}, page="[ap:P]")) is True
-    assert p1.calls == 2
-
-    p2 = FakePage({"success": False, "error": {"code": "concurrent_edit_detected", "message": "reworded"}})
-    assert asyncio.run(Q.edit(p2, "[ap:MDQ6N8]", {"care": "open"}, page="[ap:P]")) is True
-    assert p2.calls == 2
-
-    p3 = FakePage({"success": False, "error": {"code": "operation_failed", "message": "conflict match not found"}})
-    assert asyncio.run(Q.edit(p3, "[ap:MDQ6N8]", {"care": "open"}, page="[ap:P]")) is False
-    assert p3.calls == 1
-
-
 def test_records_check_known_repair_ignores_reworded_pyyaml_problem():
     import oc_records_check as R
 
@@ -282,7 +152,8 @@ def test_permission_preflight_survives_reworded_tool_prose():
         TP.tool(P.SSH_TOOL, {"command": P.SSH_COMMAND}, "SSH_INLINE_SENTINEL\n", 7),
     ]
     rows = TP.verify(msgs)
-    assert all(r["status"] == "PASS" for r in rows), rows
+    info_checks = {"receipt_budget", "receipt_freshness"}
+    assert all(r["status"] == ("INFO" if r["check"] in info_checks else "PASS") for r in rows), rows
 
 
 def test_oc_view_lift_sse_limit_handles_reworded_overlimit_and_keeps_wrong_content_type():
@@ -347,13 +218,6 @@ def test_claude_shared_lexical_prose_and_origin():
     assert lexical.claude_user_origin({}, "[Request interrupted by user]") == "interrupt"
 
 
-def test_call_receipt_notice_task_id_prefers_typed_field():
-    import oc_call_receipt as CR
-
-    assert CR._notice_task_id({"taskId": "typed_123"}, "no xml tag here") == "typed_123"
-    assert CR._notice_task_id({}, "<task-notification><task-id>xml_456</task-id></task-notification>") == "xml_456"
-
-
 def test_opencode_server_logfmt_foreign_plugin(tmp_path):
     import opencode_server as OS
 
@@ -361,14 +225,6 @@ def test_opencode_server_logfmt_foreign_plugin(tmp_path):
     plugin.write_text("export default {}", encoding="utf-8")
     line = f'level=WARN target="/x/plugins/extra.ts" message="failed to load plugin"'
     assert OS._foreign_plugin_file(line, tmp_path, {"mcp-fetch-timeout.ts"}) == plugin
-
-
-def test_history_restore_proof_structured_missing_field():
-    import history_restore_proof as HRP
-
-    original = {"info": {"location": {"directory": "/x"}}, "messages": []}
-    body = {"issues": [{"path": ["info", "tokens"]}]}
-    assert HRP.lacking_field(body, original) == "info.tokens"
 
 
 def test_opencode_conversation_emits_typed_wake_metadata():

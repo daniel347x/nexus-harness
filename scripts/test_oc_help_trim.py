@@ -24,7 +24,7 @@ STEER_FLAGS = (
 VIEW_FLAGS = (
     "--help", "--since", "--json", "-v", "--verbose", "--all", "--no-summary", "--refresh",
     "--tools", "--answer-agent", "--research-agent", "--helper-agent", "--combiner-model",
-    "--check-model", "--exclusions", "--programless", "--operation-id", "--wait", "--wait-on",
+    "--exclusions", "--programless", "--operation-id", "--wait", "--wait-on",
     "--summary-model", "--find", "--find-file", "--find-agent", "--hint", "--hint-file",
     "--standalone", "--asked", "--answer", "--limit", "--keep-under", "--prompt-author",
     "--running", "--verify-programs", "--records", "--title", "--title-file", "--sid",

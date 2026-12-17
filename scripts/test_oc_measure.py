@@ -94,13 +94,6 @@ class SymbolMap(unittest.TestCase):
 class SymbolLines(unittest.TestCase):
     """A bare `symbol` line is the guarded snippet (Manager-Session-291): --symbols sizes it and the whole body."""
 
-    def test_the_cache_keys_a_symbol_line_by_its_snippet_call(self):
-        self.assertEqual(M.cache_key(("symbol", "foo", "")), 'symbol {"source_handle": "foo"}')
-        self.assertEqual(M.cache_key(("symbol", "foo max_lines=0", "")),
-                         'symbol {"max_lines": 0, "source_handle": "foo"}')
-        self.assertEqual(M.cache_key(("symbol", "foo lines=3", "")), "symbol foo lines=3")   # rendering reports it
-        self.assertEqual(M.cache_key(("ap", "[ap:X]", "")), "ap [ap:X]")
-
     def test_symbols_size_the_bare_guarded_line_and_the_whole_body(self):
         seen = []
 

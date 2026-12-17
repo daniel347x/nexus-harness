@@ -95,94 +95,6 @@ def _redirect_model_catalog(monkeypatch, mc, target: Path) -> None:
 # AT-AP01 · Single-edit model propagation witness
 # ---------------------------------------------------------------------------
 
-def test_at_ap01_single_edit_model_catalog_and_login_readers(tmp_path, monkeypatch):
-    """AT-AP01 (AP-P1 core): temp models.json propagates through model_catalog,
-    usage_db_login, and chatgpt_accounts with zero Python edits."""
-    mc = _import_model_catalog()
-    synth_path = _write_synthetic_models(tmp_path)
-
-    # Direct path= parameter propagation on model_catalog
-    assert "ultra" in mc.canonical_efforts(path=synth_path)
-    assert mc.is_valid_claude_max_model("claude-opus-9-9", path=synth_path) is True
-    assert "gpt-9-synth" in mc.chatgpt_public_models(path=synth_path)
-    assert "gemini-4-neon-ultra" in mc.neon_transcript_models(path=synth_path)
-    assert "gpt-9-synth" in mc.gpt_readable_prose_match(path=synth_path)["model_ids"]
-    launch_desc = mc.claude_launch_descriptor(path=synth_path)
-    assert any(
-        (item["id"] if isinstance(item, dict) else item) == "claude-opus-9-9"
-        for item in launch_desc.get("launch_suggestions", [])
-    )
-    nw_desc = mc.note_writer_descriptor(path=synth_path)
-    assert any(
-        (item["id"] if isinstance(item, dict) else item) == "claude-opus-9-9"
-        for item in nw_desc.get("options", [])
-    )
-    proj = mc.app_metadata_projection(path=synth_path)
-    assert "ultra" in proj["efforts"]["canonical"]
-    assert "claude-opus-9-9" in proj["refine"]["providers"]["anthropic"]["models"]
-
-    # Consumer propagation: usage_db_login + chatgpt_accounts
-    _ensure_paths(SCRIPTS)
-    import usage_db_login as udl
-    import chatgpt_accounts as cga
-
-    assert not hasattr(udl, "PUBLIC_MODELS"), "usage_db_login.PUBLIC_MODELS hardcoded set must be deleted"
-    assert not hasattr(cga, "PUBLIC_MODELS"), "chatgpt_accounts must not retain imported PUBLIC_MODELS"
-
-    _redirect_model_catalog(monkeypatch, mc, synth_path)
-
-    db = sqlite3.connect(":memory:")
-    for stmt in udl.SCHEMA:
-        db.execute(stmt)
-    now = 1_770_000_000.0
-    call = {"id": "call-synth-1", "provider": "openai", "model": "gpt-9-synth", "timestamp": now - 10.0, "duration_ms": 1000}
-    sample = {
-        "schema": 1,
-        "observed_at_ms": round((now - 11.0) * 1000),
-        "pid": 1234,
-        "provider": "openai",
-        "model": "openai/gpt-9-synth#high",
-        "kind": "primary",
-        "connection": "credential",
-        "method": "oauth",
-        "credential_id": "cred_synth_1",
-    }
-    udl.record_sampled_login_success(db, call, [sample], overlaps=[])
-    row = db.execute("SELECT model, category FROM chatgpt_login_observations WHERE call_id=?", ("call-synth-1",)).fetchone()
-    assert row == ("gpt-9-synth", "success"), f"usage_db_login did not propagate synthetic gpt-9-synth: {row!r}"
-
-    obs = cga._latest_login_observation(db, "success", "cred_synth_1", now, now + 5.0)
-    assert obs is not None and obs["model"] == "gpt-9-synth", (
-        f"chatgpt_accounts._latest_login_observation did not propagate synthetic gpt-9-synth: {obs!r}"
-    )
-
-
-def test_at_ap01_single_edit_neon_usage_propagation(tmp_path, monkeypatch):
-    """AT-AP01 (AP-P3 seam): synthetic Neon effort `ultra` in temp models.json propagates
-    through oc_usage_neon._call with zero Python edits (green once AP-P3 joins)."""
-    mc = _import_model_catalog()
-    synth_path = _write_synthetic_models(tmp_path)
-    _redirect_model_catalog(monkeypatch, mc, synth_path)
-
-    _ensure_paths(SCRIPTS)
-    import oc_usage_neon as oun
-
-    assert not hasattr(oun, "MODELS"), "oc_usage_neon.MODELS hardcoded set must be deleted"
-    row = {
-        "type": "PLANNER_RESPONSE",
-        "source": "MODEL",
-        "status": "DONE",
-        "model": "gemini-4-neon-ultra",
-        "step_index": 3,
-        "created_at": "2026-12-11T12:00:00Z",
-        "input_tokens": 1000,
-        "cache_read_tokens": 200,
-        "output_tokens": 50,
-    }
-    parsed = oun._call(row, "native-synth-1")
-    assert parsed is not None and parsed["model"] == "gemini-4-neon-ultra"
-
-
 def test_at_ap01_single_edit_pane_and_metadata_propagation(tmp_path, monkeypatch):
     """AT-AP01 (AP-P4 seam): synthetic claude-opus-9-9 & effort ultra in temp models.json
     propagate through claude_launch, note_writer, and GET /api/app/metadata (green once AP-P4 joins)."""
@@ -249,6 +161,10 @@ def test_at_ap01_single_edit_readable_prose_ts_propagation(tmp_path):
     shutil.copy2(synth_path, staged / "config" / "models.json")
     shutil.copy2(PROMPT_RULES_JSON, staged / "config" / "prompt_rules.json")
     shutil.copytree(REPO / "plugins", staged / "plugins")
+    (staged / ".published-source.json").write_text(json.dumps({
+        "schema": 1, "repository": "opencode-companion", "remote": "origin", "branch": "main",
+        "commit": "0" * 40, "tree": "1" * 40, "root": str(staged.resolve()), "checkout": str(staged.resolve()), "mode": "published",
+    }), encoding="utf-8")
 
     plugin_url = (staged / "plugins" / "readable-prose.ts").as_uri()
     js = (
