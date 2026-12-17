@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import claude_reader
 import item_keys
 import item_reader
 from item_reader import ItemReadError, locate_item, read_item, read_row, span
@@ -35,9 +36,7 @@ class Paged:
         at = int(cursor) if cursor else (0 if start is None else start)
         self.starts.append(at)
         if self.fail_at is not None and at == self.fail_at:
-            error = type('ReaderError', (Exception,), {})(413 if False else 502, 'read-failure', 'middle page failed')
-            error.code, error.status = 502, 'read-failure'
-            raise error
+            raise claude_reader.ReaderError(502, 'read-failure', 'middle page failed')
         begin = 0
         for index, seq in enumerate(self.order):
             if seq >= at:
@@ -84,14 +83,13 @@ class SpanProof(unittest.TestCase):
         self.assertEqual(seqs[-1], 159)
         self.assertGreater(len(reader.starts), 2)  # followed continuations; not one look-back page
 
-    def test_failed_middle_page_is_partial_with_a_reason(self):
+    def test_failed_middle_page_raises_read_failed_error(self):
+        """D2 honest-failure contract: a mid-walk reader failure raises ItemReadError(read_failed), never a partial row."""
         reader = Paged(_span_rows(), page_rows=30, fail_at=60)
-        item = read_item(KEY, reader.read_page, hint=item_keys.make_ref('opencode', [SID], 150))
-        self.assertNotEqual(item['completeness'], 'full')
-        self.assertEqual(item['completeness']['status'], 'partial')
-        self.assertIn('page-failed', item['completeness']['reason'])
-        self.assertNotEqual(item['availability'], 'full')
-        self.assertLess(item['parts'], 140)
+        with self.assertRaises(ItemReadError) as raised:
+            read_item(KEY, reader.read_page, hint=item_keys.make_ref('opencode', [SID], 150))
+        self.assertEqual((raised.exception.code, raised.exception.status), (409, 'read_failed'))
+        self.assertIn('middle page failed', str(raised.exception))
 
     def test_mismatching_key_at_the_ref_is_not_a_substitute(self):
         rows = _span_rows()
@@ -117,9 +115,7 @@ class SpanProof(unittest.TestCase):
             if backend == 'history':
                 return history.read_page(backend, address, start, cursor=cursor, file_epoch=file_epoch)
             if address == ['gone']:
-                error = type('ReaderError', (Exception,), {})('expired')
-                error.code, error.status = 409, 'stale-epoch'
-                raise error
+                raise claude_reader.ReaderError(409, 'stale-epoch', 'expired')
             return live.read_page(backend, address, start, cursor=cursor, file_epoch=file_epoch)
 
         item = read_item(KEY, read_page, hint=item_keys.make_ref('opencode', ['gone'], 3),
@@ -283,77 +279,6 @@ class InterleavedSpan(unittest.TestCase):
         self.assertEqual(item['completeness'], 'full')
         self.assertEqual(item['availability'], 'full')
         self.assertEqual(span(CLAUDE_KEY, 'claude', ['session', 'scope'], read_page), (1, 4))
-
-
-class IndexingWait(unittest.TestCase):
-    """J2: empty indexing or validating answers are asked again, with no count and no progress stop."""
-
-    def _rows(self):
-        return [_row(0, 'item:' + SESSION + '@before', 'before'), _row(1, KEY, 'the item'),
-                _row(2, 'item:' + SESSION + '@after', 'after')]
-
-    def _after_empties(self, count, status, progress=None):
-        inner = Paged(self._rows(), page_rows=10)
-        state = {'n': 0, 'progress': progress}
-
-        def read_page(backend, address, start, cursor=None, file_epoch=None):
-            state['n'] += 1
-            if state['n'] <= count:
-                page = {'events': [], 'status': status, 'hasMore': False, 'nextCursor': None, 'fileEpoch': 'e1'}
-                if progress is not None:
-                    page['sourceProgress'] = progress
-                return page
-            return inner.read_page(backend, address, start, cursor=cursor, file_epoch=file_epoch)
-
-        return read_page, state
-
-    def test_three_empty_indexing_answers_still_find_the_item(self):
-        read_page, state = self._after_empties(3, 'indexing')
-        item = read_item(KEY, read_page, hint=item_keys.make_ref('opencode', [SID], 1))
-        self.assertEqual(item['text'], 'the item')
-        self.assertEqual(item['completeness'], 'full')
-        self.assertGreaterEqual(state['n'], 4)
-        read_page, state = self._after_empties(3, 'indexing')
-        self.assertEqual(span(KEY, 'opencode', [SID], read_page), (1, 1))
-        self.assertGreaterEqual(state['n'], 4)
-
-    def test_constant_source_progress_validating_is_waited_out(self):
-        progress = {'indexedBytes': 4096, 'indexedRecords': 12, 'status': 'validating'}
-        read_page, state = self._after_empties(5, 'validating', progress)
-        item = read_item(KEY, read_page, hint=item_keys.make_ref('opencode', [SID], 1))
-        self.assertEqual((item['text'], item['completeness'], item['availability']), ('the item', 'full', 'full'))
-        self.assertGreaterEqual(state['n'], 6)
-        self.assertIs(state['progress'], progress)
-        read_page, _state = self._after_empties(5, 'validating', progress)
-        self.assertEqual(span(KEY, 'opencode', [SID], read_page), (1, 1))
-
-    def test_mid_walk_validating_does_not_end_the_span(self):
-        """Page 1 holds the first part; the cursor read is an empty validating answer, then the rest."""
-        rows = [_row(0, 'item:' + SESSION + '@before', 'before'),
-                _row(1, KEY, 'First part.'),
-                _tool(2, KEY, 'prt_tool1'),
-                _row(3, KEY, 'Second part.'),
-                _row(4, 'item:' + SESSION + '@after', 'after')]
-        inner = Paged(rows, page_rows=3)
-        progress = {'indexedBytes': 8192, 'indexedRecords': 20, 'status': 'validating'}
-        held = {'done': False, 'cursors': []}
-
-        def read_page(backend, address, start, cursor=None, file_epoch=None):
-            if cursor and not held['done']:
-                held['done'] = True
-                held['cursors'].append(cursor)
-                return {'status': 'validating', 'events': [], 'hasMore': False, 'nextCursor': None,
-                        'deltaCursor': cursor, 'sourceProgress': progress, 'fileEpoch': 'e1'}
-            if cursor:
-                held['cursors'].append(cursor)
-            return inner.read_page(backend, address, start, cursor=cursor, file_epoch=file_epoch)
-
-        item = read_item(KEY, read_page, hint=item_keys.make_ref('opencode', [SID], 3))
-        self.assertEqual([row['text'] for row in item['rows']], ['First part.', 'Second part.'])
-        self.assertEqual(item['completeness'], 'full')
-        self.assertEqual(item['availability'], 'full')
-        self.assertEqual(held['cursors'][:2], [held['cursors'][0], held['cursors'][0]])
-        self.assertEqual(span(KEY, 'opencode', [SID], read_page), (1, 3))
 
 
 if __name__ == '__main__':

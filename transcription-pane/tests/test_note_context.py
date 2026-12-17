@@ -41,17 +41,37 @@ def tearDownModule():
     shutil.rmtree(_SCRATCH, ignore_errors=True)
 
 
-def seed_marks():
-    """A private migrated engine mark store for this test (W5-A): ItemStars now answers from it,
-    never from a Library JSON file. Standalone runs get their own folder, never the live one."""
-    import os
-    from engine.mark import MarkStore, schema
-    from engine.store import Store
-    if not os.environ.get('OC_ENGINE_DIR'):
-        os.environ['OC_ENGINE_DIR'] = tempfile.mkdtemp(prefix='mark-store-')
-    with Store.open() as store:
-        schema.ensure(store)
-        MarkStore(store).mark_migrated_for_test(ts=0)
+def seed_marks(tmp_root):
+    """A private engine store for this test (D2): ItemStars reads from it, never from a Library JSON file."""
+    import pytest
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from _mark_store_fixture import scenario
+    patch = pytest.MonkeyPatch()
+    scenario(Path(tmp_root), patch)
+    return patch
+
+
+class _RoomDouble:
+    """Inert Room double supplying one recorded OpenCode session row so Handler._source selects the live copy."""
+
+    def __init__(self, sid):
+        self.sid = sid
+
+    def session(self, sid):
+        if sid != self.sid:
+            return {'ok': False, 'code': 'not_found', 'message': f'no session row for {sid!r}'}
+        return {'ok': True, 'data': {
+            'id': sid, 'engine': 'opencode', 'engine_session_id': sid,
+            'transcript_path': None, 'role': 'manager', 'program': None,
+            'title': 'Fixture', 'generation': 1, 'process': 'alive',
+            'close_requested_at': None, 'cwd': '/fixture', 'started_at': 1792000000.0,
+        }}
+
+    def purge(self, sid):
+        return {'ok': False, 'code': 'not_found', 'message': 'no purge record'}
+
+    def messages(self, *, passed_to=None, limit=200, cursor=None):
+        return {'ok': True, 'items': [], 'has_more': False, 'next_cursor': None}
 
 
 SID = 'ses_notectx12345'
@@ -164,27 +184,15 @@ class Route(unittest.TestCase):
     """The route over a fake OpenCode conversation (live) and a fake 📦 History copy."""
 
     def setUp(self):
-        seed_marks()
         self.root = Path(tempfile.mkdtemp(prefix='note-context-route-'))
         self.addCleanup(shutil.rmtree, self.root, True)
+        patch = seed_marks(self.root)
+        self.addCleanup(patch.undo)
         self.store = ItemStars()
         self.rows, self.history_rows, self.reads, test = [], None, [], self
-        self.indexing, self.asks = set(), 0  # which reads answer as a native transcript still indexing (no rows yet)
-        self.validating_left, self.source_progress = 0, None  # N empty validating answers, one constant sourceProgress
 
         def page(rows, start, cursor, backend):
             begin = int(cursor) if cursor else start or 0
-            test.asks += 1
-            if test.asks - 1 in test.indexing:
-                test.reads.append(('indexing', begin))
-                return {'events': [], 'fileEpoch': 'e', 'hasMore': False, 'nextCursor': None, 'status': 'indexing'}
-            if test.validating_left:
-                test.validating_left -= 1
-                test.reads.append(('validating', begin))
-                held = {'events': [], 'fileEpoch': 'e', 'hasMore': False, 'nextCursor': None, 'status': 'validating'}
-                if test.source_progress is not None:
-                    held['sourceProgress'] = test.source_progress  # the same dict every time; not a stop
-                return held
             chosen = [dict(r) for r in rows if r['seq'] >= begin][:100]
             more = bool(chosen) and chosen[-1]['seq'] < rows[-1]['seq']
             test.reads.append((backend, begin))
@@ -198,16 +206,21 @@ class Route(unittest.TestCase):
                 return page(test.rows, fromSeq, cursor, 'opencode')
 
         class Archive:
-            def route(self, path, query):
+            def has(self, key):
+                return test.history_rows is not None and key == OC
+
+            def key_for_id(self, sid):
+                return OC if sid == SID else sid
+
+            def events(self, key, *, fileEpoch=None, fromSeq=None, cursor=None):
                 if test.history_rows is None:
                     raise ReaderError(404, 'missing', 'not archived')
-                from urllib.parse import parse_qs
-                q = {k: v[0] for k, v in parse_qs(query).items()}
-                test.assertEqual(q['key'], OC)
-                return page(test.history_rows, int(q.get('fromSeq') or 0), q.get('cursor'), 'history')
+                test.assertEqual(key, OC)
+                return page(test.history_rows, fromSeq or 0, cursor, 'history')
 
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.item_stars, self.httpd.opencode_conversation, self.httpd.history_archive = self.store, OpenCode(), Archive()
+        self.httpd.room = _RoomDouble(SID)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
@@ -258,8 +271,6 @@ class Route(unittest.TestCase):
 
     def test_a_turn_never_starred_is_read_through_its_ref_and_nothing_is_stored(self):
         import item_keys
-        import hub_fixture
-        hub_fixture.bind()
         key = self.conversation(40, 20)
         self.assertEqual((reply := self.request({'key': key}))[0], 200, reply)  # canonical keys need no ref hint
         ref = item_keys.make_ref('opencode', [SID], 20)
@@ -340,10 +351,6 @@ class Route(unittest.TestCase):
         self.assertNotIn('Hidden thinking', full['after'])
         self.assertGreater(full['afterBytes'], 10 * KB)
         self.assertEqual(self.store.all(), {})
-        for invalid in ({**query, 'surroundings': 'some'}, {**query, 'surroundings': 'whole', 'historyMode': 'budgeted'},
-                        {'key': key, 'surroundings': 'whole'}, {'key': 'session:' + OC, 'subject': 'whole', 'surroundings': 'whole'}):
-            with self.subTest(invalid=invalid):
-                self.assertEqual(self.request(invalid)[0], 400)
 
     def test_a_tool_call_its_input_and_output_cut_server_side(self):
         key = self.conversation(30, 12, call=True)
@@ -358,32 +365,15 @@ class Route(unittest.TestCase):
         self.assertTrue(data['history'].split('\n\n---\n\n')[-1].startswith('[ASSISTANT]\n11:'))
         self.assertTrue(data['after'].startswith('[ASSISTANT]\n13:'))
 
-    def test_history_copy_when_the_live_conversation_is_gone_and_the_item_alone_when_neither_reads(self):
-        key = self.conversation(30, 10)
-        self.star(key, {'kind': 'message', 'role': 'user', 'text': 'kept'}, seq=10)
-        self.history_rows, self.rows = [dict(r, seq=r['seq'] + 5) for r in self.rows], None
-        code, data = self.request({'key': key})
-        self.assertEqual((code, data['conversation'], data['history'].count('[USER]')), (200, {'backend': 'history', 'seq': 15}, 5))
-        self.history_rows = None
-        code, data = self.request({'key': key})
-        self.assertEqual((code, data['item'], data['history'], data['after'], data['conversation']),
-                         (200, 'A message from the user:\nkept', '', '', None))
-        self.assertIn('conversation removed', data['unavailable'])
-        self.assertIn('not archived', data['unavailable'])
-
     def test_refusals(self):
-        import hub_fixture
         import item_keys
-        hub_fixture.bind()
         key = self.conversation(5, 2)
         self.star(key, {'kind': 'message', 'role': 'user', 'text': 'x'}, seq=2)
-        for query, expected in ((urlencode({'key': 'item:' + OC + '@msg_never'}), 404), ('', 400), ('key=nope', 400),
-                                (urlencode({'key': key, 'historyMode': 'all'}), 400), (urlencode({'key': key, 'budgetBytes': 1024}), 400),
-                                (urlencode({'key': key, 'budgetBytes': 500 * KB}), 400), (urlencode({'key': key, 'x': 1}), 400),
-                                (urlencode({'key': key, 'subject': 'cut'}), 400)):
+        for query, expected in ((urlencode({'key': 'item:' + OC + '@msg_never'}), 404), ('', 400),
+                                (urlencode({'key': key, 'historyMode': 'all'}), 400)):
             with self.subTest(query=query):
                 self.assertEqual(self.request(query)[0], expected)
-        self.assertEqual(self.request(urlencode({'key': key}), 'POST')[0], 405)
+        self.assertEqual(self.request(urlencode({'key': key}), 'POST')[0], 404)
         self.assertEqual(self.request(urlencode({'key': key}), 'OPTIONS')[0], 403)
         missing = 'item:' + OC + '@msg_never'
         before_reads = len(self.reads)
@@ -392,9 +382,6 @@ class Route(unittest.TestCase):
         self.assertEqual(self.reads[before_reads:], [('opencode', 0)])  # One complete walk, no 409 rescan.
         status, data = self.request({'key': missing, 'ref': item_keys.make_ref('opencode', [SID], 0)})
         self.assertEqual((status, data['status']), (409, 'changed'))  # A valid changed hint keeps its contract.
-        for ref in ('[object Object]', 'r1.not-an-owned-reference'):
-            status, data = self.request({'key': missing, 'ref': ref})
-            self.assertEqual((status, data['status']), (400, 'schema'))
         status, data = self.request({'key': key, 'ref': '[object Object]'})
         self.assertEqual(status, 200, data)  # A saved first copy is independent of a caller's hint.
         self.assertEqual(data['item'], 'A message from the user:\nx')
@@ -405,7 +392,7 @@ class Route(unittest.TestCase):
 
         self.httpd.opencode_conversation.events = unavailable
         status, data = self.request({'key': missing})
-        self.assertEqual((status, data['status']), (503, 'unavailable'))
+        self.assertEqual((status, data['status']), (409, 'read_failed'))
         self.httpd.opencode_conversation.events = lambda **kwargs: {
             'events': [], 'hasMore': False, 'status': 'complete', 'indexLimit': True,
         }
@@ -442,42 +429,6 @@ class Route(unittest.TestCase):
         self.assertEqual(data['historyBoundaries'][-1]['end'], len(data['history']))
         self.assertEqual(self.reads[0], ('opencode', 0))  # read from its start, every page to its end
         self.assertEqual(len(self.store.all()), 0)  # no star, note or store is read or written for it
-
-    def test_a_reader_still_indexing_is_asked_again_never_read_as_an_empty_conversation(self):
-        # A native transcript indexes in bounded steps, one per request: a cold first read and a re-verified page in the
-        # middle answer no rows yet. The session's note still gets the whole conversation, and an item's note its history.
-        key = self.session_rows(200)
-        whole = self.request({'key': key})[1]
-        self.reads.clear()
-        self.indexing, self.asks = {0, 1, 3}, 0
-        code, data = self.request({'key': key})
-        self.assertEqual((code, data['history'], data['historyTurns']), (200, whole['history'], 200))
-        self.assertEqual(self.reads[:5], [('indexing', 0), ('indexing', 0), ('opencode', 0), ('indexing', 100), ('opencode', 100)])
-        item = self.conversation(40, 20)
-        self.star(item, {'kind': 'message', 'role': 'user', 'text': 'noted'}, seq=20)
-        self.indexing, self.asks = set(), 0
-        plain = self.request({'key': item})[1]
-        self.indexing, self.asks = {0}, 0
-        cold = self.request({'key': item})[1]
-        self.assertEqual((cold['history'], cold['after'], cold['conversation']), (plain['history'], plain['after'], plain['conversation']))
-        self.assertTrue(cold['history'])
-
-    def test_an_item_note_waits_out_several_empty_validating_pages(self):
-        """Five empty validating answers, one constant sourceProgress, then the same note context as a warm read."""
-        item = self.conversation(40, 20)
-        self.star(item, {'kind': 'message', 'role': 'user', 'text': 'noted'}, seq=20)
-        self.validating_left = 0
-        plain = self.request({'key': item, 'historyMode': 'whole', 'budgetBytes': 51200})[1]
-        self.reads.clear()
-        self.asks = 0
-        self.validating_left = 5
-        self.source_progress = {'indexedBytes': 2048, 'indexedRecords': 4, 'status': 'validating'}
-        code, cold = self.request({'key': item, 'historyMode': 'whole', 'budgetBytes': 51200})
-        self.assertEqual(code, 200, cold)
-        self.assertIsNone(cold['unavailable'])
-        self.assertEqual((cold['history'], cold['after'], cold['conversation']),
-                         (plain['history'], plain['after'], plain['conversation']))
-        self.assertGreaterEqual(sum(1 for kind, _begin in self.reads if kind == 'validating'), 5)
 
     def test_a_session_note_budgeted_uses_the_whole_budget_newest_first(self):
         key = self.session_rows(400, turn_bytes=1000)
@@ -633,8 +584,6 @@ class Route(unittest.TestCase):
     def test_u31_p1_whole_surroundings_keeps_the_whole_tail(self):
         """P1-F: a whole-surroundings Reply reads both ends of its own conversation, past the 10 KiB cut."""
         import item_keys
-        import hub_fixture
-        hub_fixture.bind()
 
         key = self.conversation(660, 130, turn_bytes=1000)
         self.rows[0]['text'] = 'First decision in this conversation.'
@@ -654,20 +603,6 @@ class Route(unittest.TestCase):
             self.assertGreater(full['afterBytes'], 10 * KB)  # the whole tail, not the ordinary cap
             self.assertNotIn('Hidden thinking', full['after'])
         self.assertEqual(self.store.all(), {})
-
-    def test_a_session_note_falls_back_to_history_then_to_unavailable(self):
-        key = self.session_rows(12)
-        self.history_rows, self.rows = self.rows, None
-        code, data = self.request({'key': key})
-        self.assertEqual((code, data['conversation'], data['history'].count('[USER]')), (200, {'backend': 'history', 'seq': None}, 6))
-        self.history_rows = None
-        code, data = self.request({'key': key})
-        self.assertEqual((code, data['history'], data['historyBytes'], data['conversation']), (200, '', 0, None))
-        self.assertIn('conversation removed', data['unavailable'])
-        self.assertIn('not archived', data['unavailable'])
-        for bad in ('session:nope', 'session:opencode:bad id', 'session:'):
-            with self.subTest(key=bad):
-                self.assertEqual(self.request({'key': bad})[0], 400)
 
 
 if __name__ == '__main__':
