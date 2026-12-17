@@ -251,7 +251,7 @@ def _close_if_owned(store: Store, owned: bool) -> None:
 #   id=oc-launch@_close_unseated_session,
 #   slice_labels=opc-seat-lifecycle,opc-claude-seats,
 #   kind=ast,
-#   comment=Close a refused Conductor through the composed X6 transaction, read its generation, wait for passing messages, and delegate engine stop to oc_seat; close and stop failures are reported rather than swallowed.,
+#   comment=Close a refused Conductor through the composed X6 transaction when its sessions row committed (row_committed=True), read its generation, wait for passing messages, and delegate engine stop to oc_seat; skips DB close only when an uncommitted OpenCode birth/seeded/resume tx rolled back (row_committed=False) while still stopping the live engine and surfacing any close or stop failure.,
 # ]
 def _close_unseated_session(
     store: Store,
@@ -261,25 +261,32 @@ def _close_unseated_session(
     caller_id: str,
     env: Mapping[str, Any] | None,
     host: Any = None,
+    row_committed: bool = True,
 ) -> None:
-    """Complete composed I-8 cleanup after refused seating, surfacing close or engine-stop errors."""
+    """Complete composed I-8 cleanup after refused seating, surfacing close or engine-stop errors.
+
+    When ``row_committed=False`` (an OpenCode session whose single birth/seeded/resume transaction rolled
+    back before committing any ``sessions`` row), skip DB close and still stop the live external engine.
+    """
     from engine.state import close_write_modules
 
-    try:
-        room = Room.over(store)
-        with store.write(close_write_modules()) as tx:
-            state_sessions.request_close(tx, session=session_id, by=caller_id, env=env)
-            closed_ans = room.session(session_id, tx=tx, live=False)
-            if not closed_ans["ok"]:
-                raise StateRefused(closed_ans["code"], closed_ans["message"])
-            generation = closed_ans["data"]["generation"]
-        state_sessions.wait_for_no_passing(store, session=session_id)
-    except (StateRefused, StoreError) as exc:
-        code = getattr(exc, "code", "close_failed")
-        raise oc_backend.SeatError(
-            f"❌ {code}: close of unseated session {session_id} failed: {exc}",
-            oc_backend.EXIT_ERROR, code=code,
-        ) from exc
+    generation: int | None = None
+    if row_committed:
+        try:
+            room = Room.over(store)
+            with store.write(close_write_modules()) as tx:
+                state_sessions.request_close(tx, session=session_id, by=caller_id, env=env)
+                closed_ans = room.session(session_id, tx=tx, live=False)
+                if not closed_ans["ok"]:
+                    raise StateRefused(closed_ans["code"], closed_ans["message"])
+                generation = closed_ans["data"]["generation"]
+            state_sessions.wait_for_no_passing(store, session=session_id)
+        except (StateRefused, StoreError) as exc:
+            code = getattr(exc, "code", "close_failed")
+            raise oc_backend.SeatError(
+                f"❌ {code}: close of unseated session {session_id} failed: {exc}",
+                oc_backend.EXIT_ERROR, code=code,
+            ) from exc
     try:
         oc_seat._stop_session_engine(engine, session_id, generation, host=host)
     except Exception as exc:  # noqa: BLE001 — the durable close does not imply the engine stopped
@@ -720,10 +727,26 @@ def birth_program(
                 if queue_act is not None:
                     queue_act(tx)
         except StateRefused as exc:
-            _close_unseated_session(target_store, session_id=sid, engine=engine, caller_id=caller_id, env=env, host=host)
+            _close_unseated_session(
+                target_store,
+                session_id=sid,
+                engine=engine,
+                caller_id=caller_id,
+                env=env,
+                host=host,
+                row_committed=(engine != "opencode"),
+            )
             raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
         except Exception:
-            _close_unseated_session(target_store, session_id=sid, engine=engine, caller_id=caller_id, env=env, host=host)
+            _close_unseated_session(
+                target_store,
+                session_id=sid,
+                engine=engine,
+                caller_id=caller_id,
+                env=env,
+                host=host,
+                row_committed=(engine != "opencode"),
+            )
             raise
 
         delivery_res = (
@@ -936,10 +959,26 @@ def launch_seeded(
                 if queue_act is not None:
                     queue_act(tx)
         except StateRefused as exc:
-            _close_unseated_session(target_store, session_id=sid, engine=engine, caller_id=caller_id, env=env, host=host)
+            _close_unseated_session(
+                target_store,
+                session_id=sid,
+                engine=engine,
+                caller_id=caller_id,
+                env=env,
+                host=host,
+                row_committed=(engine != "opencode"),
+            )
             raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
         except Exception:
-            _close_unseated_session(target_store, session_id=sid, engine=engine, caller_id=caller_id, env=env, host=host)
+            _close_unseated_session(
+                target_store,
+                session_id=sid,
+                engine=engine,
+                caller_id=caller_id,
+                env=env,
+                host=host,
+                row_committed=(engine != "opencode"),
+            )
             raise
 
         delivery_res = (
@@ -1173,10 +1212,26 @@ def resume_program(
                 if queue_act is not None:
                     queue_act(tx)
         except StateRefused as exc:
-            _close_unseated_session(target_store, session_id=sid, engine=engine, caller_id=caller_id, env=env, host=host)
+            _close_unseated_session(
+                target_store,
+                session_id=sid,
+                engine=engine,
+                caller_id=caller_id,
+                env=env,
+                host=host,
+                row_committed=(engine != "opencode"),
+            )
             raise oc_backend.SeatError(f"❌ {exc.code}: {exc.message}", oc_backend.EXIT_ERROR, code=exc.code) from None
         except Exception:
-            _close_unseated_session(target_store, session_id=sid, engine=engine, caller_id=caller_id, env=env, host=host)
+            _close_unseated_session(
+                target_store,
+                session_id=sid,
+                engine=engine,
+                caller_id=caller_id,
+                env=env,
+                host=host,
+                row_committed=(engine != "opencode"),
+            )
             raise
 
         delivery_res = (

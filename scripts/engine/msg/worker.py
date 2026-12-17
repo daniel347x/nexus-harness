@@ -364,18 +364,15 @@ def _read_fork_report_for_ring(
     row: Mapping[str, Any],
     root: Mapping[str, Any],
 ) -> dict[str, str | None] | None:
-    """Read recorded single-store `seats_fork_reports` handles for a `covered:<id>` manager_fork ring."""
+    """Read recorded single-store `seats_fork_reports` handles for a covered-target manager_fork ring."""
     if row["kind"] != "ring" and root["kind"] != "ring":
         return None
-    wake = root.get("wake")
-    if not isinstance(wake, str) or not wake.startswith("covered:"):
-        return None
-    raw_mid = wake[len("covered:") :].strip()
-    if not raw_mid.isascii() or not raw_mid.isdigit() or int(raw_mid) <= 0:
+    mid = state_messages.covered_target_message_id(root.get("wake"))
+    if mid is None:
         return None
     origin = tx.execute(
         'SELECT id, "to", passed_to FROM messages WHERE id = ?',
-        (int(raw_mid),),
+        (mid,),
     ).fetchone()
     if origin is None:
         return None
@@ -558,7 +555,7 @@ def _record_not_known_with_notice(
 #   id=msg@pass_one,
 #   slice_labels=opc-mail,
 #   kind=ast,
-#   comment=U4-P3 per-claim pass process: X-13 halt.lock preflight outside SQLite, loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), BEGIN IMMEDIATE CAS claim rechecking all step-3 predicates (I-9 alive/generation on Claude/Neon, stored-fact on OpenCode, X11, first-input gate, Neon one-prompt, X21 when halted, bound X3 hooks) and reading claim-time uncovered inputs via idx_messages_owes_work for deadline:<S>:<n> rings plus single-store seats_fork_reports receipt_ap/human_page_ap for manager_fork covered: rings, composes delivered text with every held rang_on condition and claim-time evidence, mark-before-write CAS, native delivery forwarding to oc_client.oc_prompt or Claude/Neon I-12 send, and witness-checked outcome commit (passed+seq+carry, refused->waiting/sealed, or not known+notice).,
+#   comment=U4-P3 per-claim pass process: X-13 halt.lock preflight outside SQLite, loads declared provider catalog via allocator_providers.load_provider_data() when catalog is None (failing loud on corrupt/unreadable catalog), BEGIN IMMEDIATE CAS claim rechecking all step-3 predicates (I-9 alive/generation on Claude/Neon, stored-fact on OpenCode, X11, first-input gate, Neon one-prompt, X21 when halted, bound X3 hooks) and reading claim-time uncovered inputs via idx_messages_owes_work for deadline:<S>:<n> rings plus single-store seats_fork_reports receipt_ap/human_page_ap via state_messages.covered_target_message_id for manager_fork covered rings, composes delivered text with every held rang_on condition and claim-time evidence, mark-before-write CAS, native delivery forwarding to oc_client.oc_prompt or Claude/Neon I-12 send, and witness-checked outcome commit (passed+seq+carry, refused->waiting/sealed, or not known+notice).,
 # ]
 def pass_one(
     store: Store,

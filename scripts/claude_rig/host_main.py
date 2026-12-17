@@ -38,11 +38,9 @@ def isolate(scratch, socket_path, scripts):
                  'OC_CLAUDE_BACKEND', 'WORKFLOWY_MCP_URL'):
         os.environ.pop(name, None)
     sys.path.insert(0, str(scripts))
-    import oc_allocator_agent
     import oc_backend
     import oc_client
     import oc_inbox_agent
-    import oc_usage_wake
     import transport_routes
     import workflowy_endpoint
 
@@ -53,10 +51,7 @@ def isolate(scratch, socket_path, scripts):
 
     workflowy_endpoint.DEFAULT_OPENCODE_CONFIG = scratch / 'no-workflowy-opencode.json'
     oc_client.oc_prompt = no_prompt
-    oc_allocator_agent.STATE_DIR = scratch / 'allocator-agent'
     oc_inbox_agent.STATE_DIR = scratch / 'inbox-agent'
-    oc_usage_wake.WAKE_DIR = scratch / 'meter-wake'
-    oc_usage_wake._SPAWN = lambda *args, **kwargs: None
     oc_backend._quota_usage = lambda account, now: {'ok': False}
 
 

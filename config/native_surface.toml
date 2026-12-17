@@ -405,7 +405,6 @@ get_settings = { status = "consumed" }
 interrupt = { status = "consumed" }
 mcp_reconnect = { status = "consumed" }
 mcp_status = { status = "consumed" }
-set_model = { status = "consumed" }
 stop_task = { status = "consumed" }
 
 # The launch flags each runtime's launches pass; `hidden` marks a flag the binary keeps out of its own --help text.
