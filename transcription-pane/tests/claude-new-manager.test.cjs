@@ -77,9 +77,9 @@ test('New Manager launches through POST /api/launch-manager and sends its openin
   await settle();
   assert.equal(server.launches.length, 1);
   const post = server.launches[0];
-  assert.deepEqual(Object.keys(post).sort(), ['effort','engine','model','operationId']);
+  assert.deepEqual(Object.keys(post).sort(), ['effort','engine','model','name','operationId']);
   assert.match(post.operationId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
-  assert.equal(post.engine, 'claude'); assert.equal(post.model, 'claude-opus-5-5'); assert.equal(post.effort, 'xhigh');
+  assert.equal(post.engine, 'claude'); assert.equal(post.model, 'claude-opus-5-5'); assert.equal(post.effort, 'xhigh'); assert.equal(post.name, 'Manager-Session-183');
   assert.equal(f.api.state.claudeLaunch, null);
   assert.equal(f.api.state.claudeTarget.uuid, OLD, 'the launch never replaces the current Send target');
   assert.equal(f.box.value, 'my unsent dictation');
@@ -338,8 +338,9 @@ test('the launch form closes before the request settles and an OpenCode launch o
   const oc = setup();
   oc.f.el('manager-new-runtime').value = 'opencode';
   assert.equal(await oc.f.api.launchNewManager({name:'Manager-Session-190', opening:'OpenCode opening'}), true);
-  assert.deepEqual(Object.keys(oc.server.launches[0]).sort(), ['engine','operationId']);
+  assert.deepEqual(Object.keys(oc.server.launches[0]).sort(), ['engine','name','operationId']);
   assert.equal(oc.server.launches[0].engine, 'opencode');
+  assert.equal(oc.server.launches[0].name, 'Manager-Session-190');
   assert.equal(oc.server.sends[0].target, 'session:' + SID);
   assert.equal(oc.server.sends[0].original, 'OpenCode opening');
 });

@@ -262,20 +262,25 @@
               <div id="m-draft-margin" aria-hidden="true" title="Tap: hide the keyboard · drag: scroll"></div>
             </div>
             <div class="m-compose-footer">
-              <!-- Leg 11: Refine… · ⋯ · Send (and the maximize toggle beside them). Refine…'s menu holds Refine, After --- and the
-                   structure pass, each also "then Send" (m.js setRefineMenu); while a Refine runs on this draft it reads Cancel. -->
-              <label class="m-send-target-label" for="m-send-target">Send to</label>
-              <select id="m-send-target" aria-label="Send target" title="Explicit Send target, never inferred from the selected conversation">
-                <option value="role:primary" selected>role:primary</option>
-                <option value="role:inbox">role:inbox</option>
-                <option value="role:desk">role:desk</option>
-              </select>
-              <div id="m-actions">
-                <button id="m-refine-menu" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-refine-choices" aria-label="Refine…: Refine, After --- or the structure pass, each with or without Send" title="Refine… · After --- · Structure pass, each with or without Send">Refine…</button>
-                <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: Interrupt, Paste, what Refine sends, Re-check settings" title="More: Interrupt · Paste · what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
-                <button id="m-send" type="button">Send</button>
+              <!-- Leg 11: Send target on its own compact row above Refine… · ⋯ · Send + maximize so every control
+                   stays inside 390px and tappable. Refine…'s menu holds Refine, After --- and the structure pass,
+                   each also "then Send" (m.js setRefineMenu); while a Refine runs on this draft it reads Cancel. -->
+              <div class="m-send-target-row">
+                <label class="m-send-target-label" for="m-send-target">Send to</label>
+                <select id="m-send-target" aria-label="Send target" title="Explicit Send target, never inferred from the selected conversation">
+                  <option value="role:primary" selected>role:primary</option>
+                  <option value="role:inbox">role:inbox</option>
+                  <option value="role:desk">role:desk</option>
+                </select>
               </div>
-              <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
+              <div class="m-actions-row">
+                <div id="m-actions">
+                  <button id="m-refine-menu" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-refine-choices" aria-label="Refine…: Refine, After --- or the structure pass, each with or without Send" title="Refine… · After --- · Structure pass, each with or without Send">Refine…</button>
+                  <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: Interrupt, Paste, what Refine sends, Re-check settings" title="More: Interrupt · Paste · what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
+                  <button id="m-send" type="button">Send</button>
+                </div>
+                <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
+              </div>
               <div id="m-more-menu" role="menu" aria-label="More actions" hidden>
                 <button id="m-interrupt" type="button" role="menuitem" disabled>Interrupt<small id="m-interrupt-caption">Stop the Manager's current turn now</small></button>
                 <button id="m-paste" type="button" role="menuitem" title="Paste: the clipboard, selected so Refine cleans just that passage">Paste<small>The clipboard, selected for Refine</small></button>

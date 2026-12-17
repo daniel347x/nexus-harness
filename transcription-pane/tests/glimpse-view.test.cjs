@@ -847,7 +847,7 @@ test('L11 the daemon\'s status lines show as notices beside the document, never 
 test('L12 a long fault scrolls inside a bounded #g-error; L8 the phone tabs fit; L1 a no-files diff hides its control row',()=>{
   const css=fs.readFileSync(path.join(root,'glimpse.css'),'utf8');
   assert.match(css,/#g-error \{[^}]*max-height: 20svh;[^}]*overflow-y: auto;/);
-  assert.match(fs.readFileSync(path.join(root,'m.css'),'utf8'),/@media \(max-width: 440px\) \{[\s\S]*?#m-views \{ display: grid; grid-template-columns: repeat\(3, minmax\(0, 1fr\)\); overflow-x: hidden; \}/);
+  assert.match(fs.readFileSync(path.join(root,'m.css'),'utf8'),/@media \(max-width: 560px\) \{[\s\S]*?#m-views \{ flex: 1 0 100%; display: grid; grid-template-columns: repeat\(4, minmax\(0, 1fr\)\); overflow-x: hidden; \}/);
   assert.match(fs.readFileSync(path.join(root,'diff-view.js'),'utf8'),/controls\.hidden = !value\?\.files\?\.length;/);
   assert.match(pageHtml,/<div id="g-psheet-list" class="g-picker-list" aria-label="Choose one" data-opc-no-handles><\/div>/);
   assert.ok(pageHtml.indexOf('/view-pickers.js')<pageHtml.indexOf('/glimpse.js'),'the pickers load before the page script');

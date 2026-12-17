@@ -21,6 +21,8 @@ test('sessions.js has zero browser RAM TTL authority, cards long-poll hold, or b
     /\bfallbackAgyUuid\b/,
     /\bbudgetMs\b/,
     /\/api\/cards\b/,
+    /\/api\/claude\/target\b/,
+    /\breadHostAuthority\b/,
     /\blisting_revision\b/,
     /'cc-'\s*\+/,
     /"cc-"\s*\+/,

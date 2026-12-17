@@ -375,7 +375,8 @@ function freezeRefineTarget(id = drafts ? drafts.activeId() : null, origin = fal
 function selectedNow(frozen) {
   if (!frozen || state.backend !== frozen.backend) return false;
   if (frozen.target?.backend === 'opencode' || state.ocManagerTarget) return globalThis.opcOpenCodeManager?.same(state.ocManagerTarget, frozen.target) === true;
-  return !!state.claudeTarget && !!frozen.target && state.claudeTarget.executionId === frozen.target.executionId && state.claudeTarget.uuid === frozen.target.uuid;
+  return !!state.claudeTarget && !!frozen.target && state.claudeTarget.executionId === frozen.target.executionId &&
+    (state.claudeTarget.source === 'room' ? frozen.target.source === 'room' : state.claudeTarget.uuid === frozen.target.uuid);
 }
 // An origin-bound Send's witness: the conversation its job began on (the newest identity of that same conversation while it
 // is still the selection, since a reconnect may have advanced its generation) and this draft as it stands now.
@@ -397,6 +398,9 @@ function sameRefineTarget(frozen, draft = false) {
     return globalThis.opcOpenCodeManager?.same(state.ocManagerTarget,frozen.target) === true;
   const current = state.claudeTarget, original = frozen.target;
   if (!original || !current) return original === current;
+  if (original.source === 'room' || current.source === 'room') {
+    return ['targetRef','source','backend','executionId','generation','role','scope'].every(k => current[k] === original[k]);
+  }
   return ['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope','source','executionId','generation'].every(k=>current[k] === original[k]);
 }
 
@@ -407,22 +411,29 @@ async function revalidateRefineTarget(frozen, signal, context = null, draft = tr
     const actual=await openCodeManagerApi().validate(frozen.target.sessionId,signal);
     if (!openCodeManagerApi().same(actual.target,frozen.target)) throw new Error('OpenCode Manager witness changed; original retained');
   } else if (frozen.backend === 'claude' && frozen.target && !frozen.noContext) {
-    const host = frozen.target.source === 'host';
-    // A host pin is the server's to judge: its pinned read refuses only a message Refine read being
-    // rewritten, so a live turn moving on is fine. leafUuid is not compared: the frozen path's last
-    // row may be the reply still in flight, which takes a record UUID as each of its blocks lands.
-    if (context) {
-      try {
-        await contextService().validateSnapshot(context, frozen.target, {signal});
-      } catch (error) {
-        if (error?.message === 'Claude frozen context changed; text kept') throw new Error('Claude source/path/epoch changed; original retained');
-        throw error;
+    if (frozen.target.source === 'room') {
+      const actual = await fetchClaudeTarget(frozen.target.executionId, signal);
+      if (!['source','backend','executionId','generation','role','scope'].every(k => actual[k] === frozen.target[k])) {
+        throw new Error('Claude source/path/epoch changed; original retained');
       }
     } else {
-      const actual = await fetchClaudeTarget(frozen.target.targetRef, signal, null, !host);
-      if (host ? !['source','executionId','generation','uuid','role','scope'].every(k=>actual[k] === frozen.target[k]) :
-          !['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope','source','executionId','generation'].every(k=>actual[k] === frozen.target[k])) {
-        throw new Error('Claude source/path/epoch changed; original retained');
+      const host = frozen.target.source === 'host';
+      // A host pin is the server's to judge: its pinned read refuses only a message Refine read being
+      // rewritten, so a live turn moving on is fine. leafUuid is not compared: the frozen path's last
+      // row may be the reply still in flight, which takes a record UUID as each of its blocks lands.
+      if (context) {
+        try {
+          await contextService().validateSnapshot(context, frozen.target, {signal});
+        } catch (error) {
+          if (error?.message === 'Claude frozen context changed; text kept') throw new Error('Claude source/path/epoch changed; original retained');
+          throw error;
+        }
+      } else {
+        const actual = await fetchClaudeTarget(frozen.target.targetRef, signal, null, !host);
+        if (host ? !['source','executionId','generation','uuid','role','scope'].every(k=>actual[k] === frozen.target[k]) :
+            !['targetRef','storeRef','sessionRef','scopeRef','leafRef','fileEpoch','uuid','leafUuid','scope','source','executionId','generation'].every(k=>actual[k] === frozen.target[k])) {
+          throw new Error('Claude source/path/epoch changed; original retained');
+        }
       }
     }
   }
@@ -445,15 +456,68 @@ function engineOf(t) {
 }
 function hostExecutionMatches(t) {
   const engine = engineOf(t);
-  return isHostBackend(engine) && typeof t.uuid === 'string' && !!t.uuid &&
-    typeof t.executionId === 'string' && t.executionId.endsWith(t.uuid);
+  if (!isHostBackend(engine) || typeof t.executionId !== 'string' || !t.executionId) return false;
+  if (t.source === 'room') return t.targetRef === t.executionId && targetRefValid(t.executionId);
+  return typeof t.uuid === 'string' && !!t.uuid && t.executionId.endsWith(t.uuid);
+}
+function roomTargetFromSession(data, sid) {
+  const fail = reason => { throw new Error('Room Manager target validation failed: ' + reason + '; reselect'); };
+  if (!data || typeof data !== 'object' || data.ok !== true) fail('response missing ok=true');
+  const meta = data.session;
+  if (!meta || typeof meta !== 'object') fail('session object missing');
+  if (meta.id !== sid) fail('session identity mismatch');
+  const backend = engineOf(meta);
+  if (!isHostBackend(backend)) fail('recorded engine is not Claude or Antigravity');
+  const archived = data.copy === 'historical' || meta.copy === 'historical' || meta.archived === true;
+  const rawRole = typeof meta.role === 'string' && meta.role ? meta.role : null;
+  const lowerRole = rawRole ? rawRole.toLowerCase() : '';
+  const isMgr = meta.is_manager === true || lowerRole === 'manager' || lowerRole === 'manager_sub';
+  const role = isMgr ? 'Manager' : rawRole;
+  const generation = Number.isSafeInteger(meta.generation) && meta.generation >= 1 ? meta.generation : null;
+  const closed = meta.state === 'closed' || meta.close_requested_at != null;
+  const gone = meta.shows === 'gone';
+  const processGone = meta.process === 'gone';
+  const lifecycle = closed ? 'ended' : processGone ? 'sleeping' : meta.state === 'open' ? 'live' : null;
+  const canSend = !archived && isMgr && !closed && !processGone;
+  const canControl = !archived && isMgr && !closed && backend === 'claude';
+  const canReconnect = !archived && isMgr && !closed && !gone && processGone;
+  return {
+    schemaVersion: 1,
+    backend,
+    engine: backend,
+    source: 'room',
+    id: sid,
+    targetRef: sid,
+    executionId: sid,
+    uuid: typeof meta.native_id === 'string' && meta.native_id ? meta.native_id : null,
+    scope: 'main',
+    title: String(meta.display_name || meta.title || meta.label || sid),
+    role,
+    rawRole,
+    generation,
+    lifecycle,
+    state: typeof meta.state === 'string' ? meta.state : null,
+    process: meta.process ?? null,
+    shows: meta.shows ?? null,
+    turn: meta.turn ?? null,
+    turnLive: typeof meta.turn_live === 'boolean' ? meta.turn_live : null,
+    model: typeof meta.model === 'string' && meta.model ? meta.model : null,
+    requestedModel: typeof meta.requested_model === 'string' && meta.requested_model ? meta.requested_model : null,
+    closeRequestedAt: meta.close_requested_at ?? null,
+    gone,
+    archived,
+    copy: archived ? 'historical' : 'live',
+    bindingRef: null,
+    capabilities: { nativeInput: canSend, controls: canControl, reconnect: canReconnect },
+  };
 }
 function validatedClaudeTarget(data, ref) {
+  if (data && typeof data === 'object' && data.ok === true && data.session && typeof data.session === 'object') {
+    return roomTargetFromSession(data, ref);
+  }
   const t = data?.targetInfo;
   const refs = ['storeRef', 'sessionRef', 'scopeRef', 'leafRef', 'fileEpoch'];
   const host = t?.source === 'host';
-  // A host target's authority read (GET /api/claude/target) answers from its registry state alone: its
-  // history fields stay null, and Refine's frozen pin is minted and checked by its own history reads.
   const authority = host && data?.status === 'authority', unread = authority ? ['leafRef','fileEpoch'] : [];
   const fail = reason => { throw new Error('Claude target validation failed: '+reason+'; reselect'); };
   if (data?.schemaVersion !== 1 || !isHostBackend(data.backend)) fail('response schema/backend mismatch');
@@ -489,25 +553,27 @@ function validatedClaudeTarget(data, ref) {
 //   id=opc-pane@claudeTargetAuthority,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=One GET of a host target's or row's authority from its registry state (GET /api/claude/target), never a page of history, so a slow history never decides whether Dan can Send; a native history target or an older pane server answers through the history read as before.,
+//   comment=One fresh Room session read (GET /api/v2/sessions/<sid>, cache no-store) for desktop Claude/Neon Manager target authority; zero retired target routes, zero cached copies and zero guessed fields.,
 // ]
-async function claudeTargetAuthority(params, signal = null) {
-  const opts = { cache: 'no-store', ...(signal ? { signal } : {}) };
-  for (const route of ['/api/claude/target?', '/api/claude/events?']) {
-    const resp = await fetch(route + new URLSearchParams(params), opts);
-    const text = await resp.text();
-    if (utf8len(text) > 8 * 1024 * 1024) throw new Error('native target response exceeds limit');
-    const data = JSON.parse(text);
-    if (resp.ok) return data; // callers keep the target fields only, never event/prose/tool bodies
-    // A native history target, or a pane server that predates the authority read: its history read.
-    if (route === '/api/claude/target?' && ['history-target','missing'].includes(data?.status)) continue;
-    const error = new Error(data.message || data.error || ('HTTP ' + resp.status)); error.status = resp.status; throw error;
+async function claudeTargetAuthority(sid, signal = null) {
+  const opts = { cache: 'no-store', credentials: 'same-origin', ...(signal ? { signal } : {}) };
+  const resp = await fetch('/api/v2/sessions/' + encodeURIComponent(sid), opts);
+  const text = await resp.text();
+  if (utf8len(text) > 8 * 1024 * 1024) throw new Error('native target response exceeds limit');
+  let data;
+  try { data = JSON.parse(text); }
+  catch (_) { const err = new Error('HTTP ' + resp.status + ' from /api/v2/sessions/' + sid + ' was not JSON'); err.status = resp.status; throw err; }
+  if (!resp.ok) {
+    const error = new Error((data && (data.message || data.error)) || ('HTTP ' + resp.status));
+    error.status = resp.status;
+    error.code = (data && (data.error || data.status)) || null;
+    throw error;
   }
+  return data;
 }
 async function fetchClaudeTarget(ref, signal, pin = null, history = false) {
-  // Selection and Send authority: the host's registry state alone. Only a Refine pin (or a known native
-  // history target) needs the history read, whose frozen-path checks are exactly as before.
-  if (!pin && !history) return validatedClaudeTarget(await claudeTargetAuthority({targetRef:ref}, signal), ref);
+  // Selection and target authority: one fresh first-class GET /api/v2/sessions/<sid> read from Room.
+  if (!pin && !history) return validatedClaudeTarget(await claudeTargetAuthority(ref, signal), ref);
   const query = new URLSearchParams({targetRef:ref,...(pin ? {leafRef:pin.leafRef,fileEpoch:pin.fileEpoch} : {})});
   const resp = await fetch('/api/claude/events?' + query, {signal, cache:'no-store'});
   const text = await resp.text();
@@ -524,7 +590,12 @@ function claudeReadError(resp, data, message) {
 }
 
 function hostSessionMatches(a, b) {
-  return a?.source === 'host' && b?.source === 'host' && engineOf(a) === engineOf(b) &&
+  if (!a || !b || a.source !== b.source || engineOf(a) !== engineOf(b)) return false;
+  if (a.source === 'room') {
+    return ['executionId','generation','role','scope'].every(k => a[k] === b[k]) &&
+      ['nativeInput','controls'].every(k => a.capabilities?.[k] === b.capabilities?.[k]);
+  }
+  return a.source === 'host' &&
     ['executionId','generation','uuid','role','scope'].every(k=>a[k] === b[k]) &&
     ['nativeInput','controls'].every(k=>a.capabilities?.[k] === b.capabilities?.[k]);
 }
@@ -572,7 +643,7 @@ async function reselectCurrentManager() {
 //   id=opc-pane@acceptClaudeTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Validate explicit target authority (a host target from its registry state alone, never a history page; a native history target through its history read) then ACK only the current target action; selecting Claude replaces an OpenCode Manager without changing drafts or recovery originals. The caller's origin ticket supplies the choice fence and expected revision; the default serves direct test calls only. Superseded validations publish nothing, and publishing clears only the choice the call began under.,
+//   comment=Validate explicit Manager target authority fresh from Room (GET /api/v2/sessions/<sid>, cache no-store) then ACK only the current target action; selecting Claude/Neon replaces an OpenCode Manager without changing drafts or recovery originals. The caller's origin ticket supplies the choice fence and expected revision; the default serves direct test calls only. Superseded validations publish nothing, and publishing clears only the choice the call began under.,
 // ]
 async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalidate = false, fence = choiceTicket(expectedRevision)) {
   const {choice, epoch} = fence, mine = {backend:'claude', targetRef: ref};
@@ -584,11 +655,14 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
   state.targetValidationAbort = ctrl;
   renderTarget();
   try {
-    let target;
-    try { target = await fetchClaudeTarget(ref, ctrl.signal); }
+    let raw, target;
+    try {
+      raw = await claudeTargetAuthority(ref, ctrl.signal);
+      target = validatedClaudeTarget(raw, ref);
+    }
     catch (e) { if (!belongs() || generation !== state.targetValidation) throw supersededError(); throw e; }
     if (!belongs()) throw supersededError();
-    if (revalidate && state.claudeTargetHint?.source === 'host' && !hostSessionMatches(target,state.claudeTargetHint)) {
+    if (revalidate && (state.claudeTargetHint?.source === 'host' || state.claudeTargetHint?.source === 'room') && !hostSessionMatches(target,state.claudeTargetHint)) {
       throw new Error('host session generation/role/capabilities changed; reselect current Manager');
     }
     if (ctrl.signal.aborted || generation !== state.targetValidation || expectedRevision !== state.targetRevision || !currentAction()) {
@@ -598,7 +672,7 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
       // Write both keys before publishing authority. No saved binding or arm.
       const previous = ls.get(K.claudeTarget);
       try { ls.set(K.claudeTarget, JSON.stringify(target));
-        ls.set(K.managerTarget,JSON.stringify({backend:'claude',target,selection:globalThis.crypto?.randomUUID?.() || state.pageEpoch+'-'+Date.now()+'-'+Math.random()})); }
+        ls.set(K.managerTarget,JSON.stringify({backend:engineOf(target) || 'claude',target,selection:globalThis.crypto?.randomUUID?.() || state.pageEpoch+'-'+Date.now()+'-'+Math.random()})); }
       catch (e) {
         try { previous === null ? ls.del(K.claudeTarget) : ls.set(K.claudeTarget, previous); } catch (_) {}
         throw new Error('target not applied: storage unavailable; reload revalidates');
@@ -609,6 +683,10 @@ async function acceptClaudeTarget(ref, expectedRevision, currentAction, revalida
     if (choice && state.pendingTarget === choice) state.pendingTarget = null;
     state.claudeTarget = target; state.claudeTargetHint = target; state.claudeManager = null;
     state.claudeTargetError = null;
+    if (target.source === 'room' && raw?.session && raw.session.id === ref) {
+      state.roomSession = raw.session;
+      state.roomSessionError = null;
+    }
     state.nativeTargetStatus = isClaudeManager(target) ? 'Ready: sending to '+target.title :
       (target.lifecycle === 'ended' || target.lifecycle === 'sleeping') ? endedManagerText(target) :
       target.source === 'host' && target.role === 'Manager' ? 'Connecting to '+target.title+' · checking readiness automatically' : 'read-only history context';
@@ -956,8 +1034,13 @@ async function replyManagerOrigin(row) {
   const origin = freezeRefineTarget(null, true);
   const engine = engineOf(row);
   if (!engine) throw new Error('Reply Manager row names no explicit engine');
-  const target = engine === 'opencode' ? (await openCodeManagerApi().validate(row.id)).target :
-    claudeEnvelope(await fetchClaudeTarget(row.targetRef, null), row);
+  if (engine === 'opencode') {
+    const target = (await openCodeManagerApi().validate(row.id)).target;
+    return Object.freeze({...origin, backend: 'claude', target: Object.freeze({...target})});
+  }
+  const sid = row.targetRef || row.id;
+  const fetched = await fetchClaudeTarget(sid, null);
+  const target = fetched.source === 'room' ? fetched : claudeEnvelope(fetched, row);
   return Object.freeze({...origin, backend: 'claude', target: Object.freeze({...target})});
 }
 // @beacon[
@@ -1231,6 +1314,41 @@ async function buildContext(sid, signal) {
     if (!t || t.scope !== 'main') throw new Error('Claude Refine requires a validated main history target; or explicitly choose no conversation context');
     const engine = engineOf(t);
     if (!isHostBackend(engine)) throw new Error('Claude Refine target names no explicit engine; original retained');
+    if (t.source === 'room') {
+      const params = new URLSearchParams({ session: t.executionId, historyMode: mode });
+      if (mode === 'budgeted') params.set('budgetBytes', String(choice.budgetBytes));
+      const resp = await fetch('/api/claude/context?' + params.toString(), { cache: 'no-store', credentials: 'same-origin', ...(signal ? { signal } : {}) });
+      const text = await resp.text();
+      if (utf8len(text) > 8 * 1024 * 1024) throw new Error('Claude context response exceeds limit; not cropped');
+      let data;
+      try { data = JSON.parse(text); }
+      catch (_) { throw claudeReadError(resp, null, 'Claude context HTTP ' + resp.status); }
+      if (!resp.ok || !data || data.ok === false) {
+        throw claudeReadError(resp, data, (data && (data.error || data.message)) || ('Claude context HTTP ' + resp.status));
+      }
+      if (data.schemaVersion !== 1 || data.historyMode !== mode || typeof data.history !== 'string' ||
+          data.historyBytes !== utf8len(data.history)) {
+        throw new Error('Claude context identity/epoch/schema mismatch; original retained');
+      }
+      if (!sameRefineTarget(frozen)) throw new Error('Claude context target changed; original retained');
+      const historyBoundaries = readHistoryBoundaries(data.historyBoundaries);
+      const turns = Number.isSafeInteger(data.historyTurns) ? data.historyTurns : historyBoundaries.length;
+      const users = Number.isSafeInteger(data.users) ? data.users : 0;
+      const readAt = Date.now();
+      return {
+        text: data.history,
+        bytes: data.historyBytes,
+        turns,
+        users,
+        backend: engine,
+        historyMode: mode,
+        historyBoundaries,
+        sourceWitness: { kind: 'room-session', executionId: t.executionId, generation: t.generation, backend: engine },
+        exclusions: data.unavailable ? [{ uuid: null, reason: data.unavailable }] : [],
+        readAt,
+        at: new Date(readAt),
+      };
+    }
     try {
       const ctx = await contextService().readConversation({backend:engine, target:t, targetRevision:frozen.targetRevision}, choice, {signal});
       const historyBoundaries = readHistoryBoundaries(ctx.historyBoundaries);
@@ -1716,7 +1834,7 @@ async function showRefineView() {
 
 // ---------------------------------------------------------------- Native Manager (separate from OpenCode)
 function isClaudeManager(t = state.claudeTarget) {
-  return !!t && t.source === 'host' && t.role === 'Manager' && hostExecutionMatches(t) &&
+  return !!t && (t.source === 'host' || t.source === 'room') && t.role === 'Manager' && hostExecutionMatches(t) &&
     Number.isSafeInteger(t.generation) && t.generation > 0 && t.capabilities?.nativeInput === true &&
     (engineOf(t) === 'antigravity' || t.capabilities?.controls === true);
 }
@@ -1728,7 +1846,7 @@ function isClaudeManager(t = state.claudeTarget) {
 // ]
 function reconnectableManager(t = state.claudeTarget) {
   if (t?.gone === true || (t === state.claudeTarget && state.claudeManager?.gone === true)) return false;
-  return !!t && t.source === 'host' && t.role === 'Manager' && hostExecutionMatches(t) &&
+  return !!t && (t.source === 'host' || t.source === 'room') && t.role === 'Manager' && hostExecutionMatches(t) &&
     Number.isSafeInteger(t.generation) && t.generation > 0 &&
     (t.lifecycle === 'sleeping' || t.lifecycle === 'ended') && t.capabilities?.reconnect === true;
 }
@@ -2032,7 +2150,7 @@ async function newManagerRuntime() {
 //   id=opc-pane@launchNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=New Manager launch closes the New Manager or ↳ box and sends one POST /api/launch-manager with explicit engine/model/effort; ↳ carries the form's captured Room primary seat_number as given.subSessionOf, never digits parsed from a display name or suggested managerSession. Its opening travels as M1 with no duplicate Send; ＋ sends its opening through one keyed POST /api/send. Refusals keep the opening Sendable and refresh live Room state; no timer, journal or client retry.,
+//   comment=New Manager launch closes the New Manager or ↳ box and sends one POST /api/launch-manager with explicit engine/model/effort and non-empty name (for both primary and ↳ launches); ↳ carries the form's captured Room primary seat_number as given.subSessionOf, never digits parsed from a display name or suggested managerSession. Its opening travels as M1 with no duplicate Send; ＋ sends its opening through one keyed POST /api/send. Refusals keep the opening Sendable and refresh live Room state; no timer, journal or client retry.,
 // ]
 async function launchNewManager(given={}) {
   const runtime = nm('manager-new-runtime')?.value || 'claude';
@@ -2071,7 +2189,8 @@ async function launchNewManager(given={}) {
       engine: runtime,
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
-      ...(subSessionOf !== null ? { subSessionOf, ...(name ? { name } : {}), ...(opening ? { opening } : {}) } : {}),
+      ...(name ? { name } : {}),
+      ...(subSessionOf !== null ? { subSessionOf, ...(opening ? { opening } : {}) } : {}),
     };
     const data = await apiJson('/api/launch-manager', body);
     const sid = data.sid || data.session_id || data.session?.id || data.result?.sid || data.result?.session_id || data.id || null;
@@ -2638,12 +2757,15 @@ function renderClaudeManager() {
   }
   const targetRef = targetRefOf(state.claudeTarget);
   const room = state.roomSession && targetRef && state.roomSession.id === targetRef ? state.roomSession : null;
-  const roomModel = room ? (room.requested_model || room.model || null) : null;
+  const roomModel = room ? (room.requested_model || room.model || null) : (state.claudeTarget?.requestedModel || state.claudeTarget?.model || null);
   const modelText = (applied?.model || roomModel || 'Model unknown') + (isAgy ? ' · confirmed at setup' : '');
+  const roomBacked = manager && state.claudeTarget?.source === 'room' && !observed;
   $('claude-effective').textContent = !manager ? 'View-only target' :
+    roomBacked ? modelText + ' · thinking not known · ' + (isAgy ? 'idle Send only' : 'Room') :
     modelText+' · thinking '+(applied?.effort || 'unknown')+' · '+(verified ? (isAgy ? 'applied · idle Send only' : 'applied') : unverified ? '⚠ settings unverified' : 'pending');
-  if ($('claude-effective').dataset) $('claude-effective').dataset.state = verified ? 'applied' : unverified ? 'unverified' : 'pending';
+  if ($('claude-effective').dataset) $('claude-effective').dataset.state = verified ? 'applied' : unverified ? 'unverified' : roomBacked ? 'recorded' : 'pending';
   $('claude-effective').title = isAgy ? 'Neon (Antigravity) Manager: idle Send is available; live runtime controls (model/thinking/interrupt) are not supported. Model confirmed at setup.' :
+    roomBacked ? 'Recorded Manager state from Room (GET /api/v2/sessions/<sid>); Room does not carry live effective thinking readback.' :
     verified ? 'Native effective model and thinking level verified by applied settings readback.' :
     unverified ? 'Settings unverified: the host could not confirm this Manager’s model and thinking level ('+
       (typeof s.settings_unverified_disclosure === 'string' ? s.settings_unverified_disclosure : 'no usable readback')+'). Send still goes through.' :
@@ -3226,7 +3348,17 @@ async function postSendBody(body) {
 async function refreshRoomState(sid = null) {
   const errors = [];
   if (sid) {
-    try { const data = await apiJson('/api/v2/sessions/' + encodeURIComponent(sid)); state.roomSession = data.session || null; state.roomSessionError = null; }
+    try {
+      const data = await apiJson('/api/v2/sessions/' + encodeURIComponent(sid));
+      state.roomSession = data.session || null;
+      state.roomSessionError = null;
+      if (state.claudeTarget?.source === 'room' && state.claudeTarget.executionId === sid &&
+          !state.pendingTarget && !state.targetValidationAbort && data.ok === true && data.session?.id === sid) {
+        const refreshed = roomTargetFromSession(data, sid);
+        state.claudeTarget = refreshed;
+        state.claudeTargetHint = refreshed;
+      }
+    }
     catch (e) { state.roomSessionError = apiErrorText(e); errors.push('session ' + sid + ': ' + state.roomSessionError); }
   }
   try { const data = await apiJson('/api/v2/managers'); state.roomManagers = Array.isArray(data.managers) ? data.managers : []; state.roomManagersError = null; }

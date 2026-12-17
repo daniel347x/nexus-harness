@@ -95,7 +95,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,opc-v2,opc-v2-programs,
   //   kind=ast,
-  //   comment=Desktop V2 direct-mount shell adapter (Programs, Conversation, unified Rounds+Starred) reading each selected session and host target fresh from Room (GET /api/v2/sessions/<exact id> and GET /api/claude/target?executionId=, cache no-store): same-snapshot V2 module loading, Desktop Send/Refine target handoff that ends solely by its own ACK, transport error or newer selection, visibility-gated periodic UI display refresh of the selected target's Room session, pure local tool unhold, dynamic model catalog population from opcAppMetadata, View/Dictation/Reply/Read-Aloud/Note-Editor/Tool-Inspector callbacks, restored #quota-bar/#standing-agents/#sessions-notice seams, visible read errors, and zero V1 sidebar/inventory/marks/list polling.,
+  //   comment=Desktop V2 direct-mount shell adapter (Programs, Conversation, unified Rounds+Starred) reading each selected session and Manager target fresh from Room (GET /api/v2/sessions/<exact id>, cache no-store): same-snapshot V2 module loading, Desktop Send/Refine target handoff that ends solely by its own ACK, transport error or newer selection, visibility-gated periodic UI display refresh of the selected target's Room session, pure local tool unhold, dynamic model catalog population from opcAppMetadata, View/Dictation/Reply/Read-Aloud/Note-Editor/Tool-Inspector callbacks, restored #quota-bar/#standing-agents/#sessions-notice seams, visible read errors, and zero V1 sidebar/inventory/marks/list polling or retired target-authority calls.,
   // ]
   function createClaudeHistory(doc = document, { reader, clock: timers } = doc.currentScript?.conversationDependencies || {}) {
     const hostClock = timers || globalThis, Date = hostClock.Date || globalThis.Date;
@@ -229,12 +229,6 @@
       if (data.session.id !== sid) throw new Error('session read identity mismatch for ' + sid);
       return data;
     }
-    async function readHostAuthority(sid) {
-      if (typeof sid !== 'string' || !sid) throw new Error('an exact Room session id is required');
-      const data = await json('/api/claude/target?' + new URLSearchParams({ executionId: sid }), { method: 'GET' });
-      if (!data || !ref(data.targetRef) || !ref(data.sessionRef) || !ref(data.scopeRef)) throw new Error('host target authority incomplete for ' + sid);
-      return data;
-    }
 
     // The engine is the explicit recorded field (Room session/manager rows carry engine or runtime; internal rows
     // carry backend/engine). Never guessed from an id prefix.
@@ -250,20 +244,24 @@
     function hostBackend(row) { return isAntigravity(row) ? 'antigravity' : 'claude'; }
     function archived(row) { return row?.storeRef === 'history' || row?.backend === 'history' || row?.copy === 'historical'; }
     function isManagerMeta(meta) {
-      return !!meta && (meta.is_manager === true || String(meta.role || '').toLowerCase() === 'manager' || String(meta.kind || '').toLowerCase() === 'manager');
+      const r = String(meta?.role || '').toLowerCase();
+      const k = String(meta?.kind || '').toLowerCase();
+      return !!meta && (meta.is_manager === true || r === 'manager' || r === 'manager_sub' || k === 'manager');
     }
     function managerSendable(m) { return !!m && m.state !== 'ended' && m.state !== 'closed'; }
     function openCodeManagerClaim(row) {
-      return !!row && !archived(row) && (row.manager === true || row.is_manager === true || String(row.role || '').toLowerCase() === 'manager' || String(row.kind || '').toLowerCase() === 'manager');
+      return !!row && !archived(row) && (row.manager === true || row.is_manager === true || String(row.role || '').toLowerCase() === 'manager' || String(row.role || '').toLowerCase() === 'manager_sub' || String(row.kind || '').toLowerCase() === 'manager');
     }
     function openCodeManagerTarget(row) {
       return isOpenCode(row) && !row.managerIdentityChanged && row.target?.backend === 'opencode' &&
         row.target.sessionId === row.id && row.capabilities?.send === true ? row.target : null;
     }
     function role(row) {
-      return row?.parentUuid && row.role === 'subagent' ? 'subagent' :
-        row?.source !== 'host' ? 'history' :
-        ['manager', 'conductor', 'worker', 'helper', 'base'].includes(String(row.role).toLowerCase()) ? String(row.role).toLowerCase() : 'unknown';
+      if (row?.parentUuid && row.role === 'subagent') return 'subagent';
+      if (row?.source !== 'host') return 'history';
+      const r = String(row.role || '').toLowerCase();
+      if (r === 'manager' || r === 'manager_sub') return 'manager';
+      return ['conductor', 'worker', 'helper', 'base'].includes(r) ? r : 'unknown';
     }
     function ended(row) {
       return !isOpenCode(row) && (row?.lifecycle === 'ended' || row?.lifecycle === 'sleeping' || row?.state === 'closed' ||
@@ -301,70 +299,56 @@
     function v2ManagerNamesOf(m) {
       return [m?.display_name, m?.manager_session, m?.tenure_title, m?.title].filter(Boolean);
     }
-    // Room session meta (GET /api/v2/sessions/<sid>) -> the shell's session object. Engine is the explicit recorded runtime.
-    function sessionFromRoom(meta, { managerClaim = null, readOnly = false } = {}) {
+    // Room session meta (GET /api/v2/sessions/<sid>) -> the shell's session object. Engine is the explicit recorded
+    // runtime and targetRef is the exact Room session id; anything Room does not carry stays null (never guessed).
+    function sessionFromRoom(meta, { managerClaim = null, readOnly = false, copy = null } = {}) {
       if (!meta || typeof meta !== 'object') return null;
       const eng = engineOf(meta), sid = typeof meta.id === 'string' ? meta.id : '';
       if (!sid) return null;
+      const isArchived = copy === 'historical' || meta.copy === 'historical' || meta.archived === true;
       if (eng === 'opencode') {
-        const given = { ...meta, id: sid, engine: 'opencode' };
+        const given = { ...meta, id: sid, engine: 'opencode', ...(isArchived ? { copy: 'historical', archived: true } : {}) };
         if (typeof managerClaim === 'string') given.managerClaim = managerClaim;
-        else if (readOnly) given.managerClaim = null;
+        else if (readOnly || isArchived) given.managerClaim = null;
         const session = openCodeSession(given);
         if (given.managerClaim === null) session.managerClaim = null;
         return session;
       }
       if (eng === 'claude' || eng === 'antigravity') {
-        const lifecycle = meta.state === 'closed' ? 'ended' : meta.state === 'open' ? 'live' : null;
+        const closed = meta.state === 'closed' || meta.close_requested_at != null;
+        const processGone = meta.process === 'gone';
+        const lifecycle = closed ? 'ended' : processGone ? 'sleeping' : meta.state === 'open' ? 'live' : null;
+        const isMgr = isManagerMeta(meta);
+        const canTarget = !readOnly && !isArchived && isMgr;
         return {
           backend: eng, engine: eng, source: 'host', id: sid, executionId: sid,
-          uuid: typeof meta.native_id === 'string' ? meta.native_id : null,
-          native_id: typeof meta.native_id === 'string' ? meta.native_id : null,
+          uuid: typeof meta.native_id === 'string' && meta.native_id ? meta.native_id : null,
+          native_id: typeof meta.native_id === 'string' && meta.native_id ? meta.native_id : null,
           parentUuid: null, agentId: null,
           role: typeof meta.role === 'string' ? meta.role : null,
           kind: typeof meta.kind === 'string' ? meta.kind : null,
-          is_manager: meta.is_manager === true,
+          is_manager: isMgr,
           title: meta.display_name || meta.title || meta.label || sid,
           sessionLabel: typeof meta.title === 'string' ? meta.title : (typeof meta.label === 'string' ? meta.label : null),
           lifecycle,
           state: typeof meta.state === 'string' ? meta.state : null,
           generation: Number.isSafeInteger(meta.generation) ? meta.generation : null,
           process: meta.process ?? null, shows: meta.shows ?? null, turn: meta.turn ?? null, turn_live: meta.turn_live === true,
-          capabilities: { nativeInput: meta.state !== 'closed', controls: eng === 'claude', reconnect: false },
+          archived: isArchived,
+          copy: isArchived ? 'historical' : 'live',
+          capabilities: {
+            nativeInput: canTarget && !closed && !processGone,
+            controls: canTarget && eng === 'claude' && !closed,
+            reconnect: canTarget && !closed && meta.shows !== 'gone' && processGone,
+          },
           scopes: [{ label: 'main', scopeRef: 'main' }],
-          targetRef: null, sessionRef: null,
+          targetRef: canTarget ? sid : null,
+          sessionRef: sid,
           managerClaim: null,
           roomMeta: meta,
         };
       }
       return null;
-    }
-    // Fresh host target authority (opaque targetRef/sessionRef/scopeRef plus Room's recorded lifecycle/capabilities/liveState).
-    function hostRowFromAuthority(data, sid, roomMeta = null) {
-      const info = data.targetInfo && typeof data.targetInfo === 'object' ? data.targetInfo : {};
-      const engine = engineOf({ engine: data.backend, backend: data.backend }) || engineOf(roomMeta);
-      if (engine !== 'claude' && engine !== 'antigravity') return null;
-      const id = typeof data.executionId === 'string' && data.executionId ? data.executionId : sid;
-      if (id !== sid) return null;
-      return {
-        backend: engine, engine, source: 'host', id, executionId: id,
-        targetRef: data.targetRef,
-        sessionRef: data.sessionRef || info.sessionRef || null,
-        generation: Number.isSafeInteger(data.generation) ? data.generation : (Number.isSafeInteger(info.generation) ? info.generation : null),
-        uuid: typeof info.uuid === 'string' ? info.uuid : (typeof roomMeta?.native_id === 'string' ? roomMeta.native_id : null),
-        native_id: typeof roomMeta?.native_id === 'string' ? roomMeta.native_id : null,
-        parentUuid: null, agentId: null,
-        role: typeof info.role === 'string' ? info.role : (typeof data.role === 'string' ? data.role : (typeof roomMeta?.role === 'string' ? roomMeta.role : null)),
-        title: info.title || roomMeta?.display_name || roomMeta?.title || id,
-        lifecycle: typeof info.lifecycle === 'string' ? info.lifecycle : (roomMeta?.state === 'closed' ? 'ended' : roomMeta?.state === 'open' ? 'live' : null),
-        state: info.state ?? roomMeta?.shows ?? null,
-        process: roomMeta?.process ?? null, shows: roomMeta?.shows ?? null, turn: roomMeta?.turn ?? null,
-        liveState: info.liveState ?? null,
-        capabilities: info.capabilities && typeof info.capabilities === 'object' ? info.capabilities : null,
-        archived: info.archived === true,
-        scopes: [{ label: 'main', scopeRef: data.scopeRef }],
-        roomMeta,
-      };
     }
 
     // @beacon[
@@ -400,8 +384,8 @@
 
     // Deliberate handoff to the current Manager (app.js moveToCurrentManager): an OpenCode Manager hands off
     // synchronously from the fresh Room manager list row (its validateOpenCodeManager and app.js's accept read
-    // GET /api/v2/sessions/<sid> fresh); a host Manager returns a Promise<boolean> because its fresh Room session
-    // read and fresh /api/claude/target authority read are awaited (no cached authority).
+    // GET /api/v2/sessions/<sid> fresh); a Claude/Neon Manager returns a Promise<boolean> awaiting one fresh
+    // GET /api/v2/sessions/<sid> Room read (no cached authority and no retired target route).
     function openCurrentManager(id) {
       const mgrs = v2MarksClient?.getManagers?.() || [];
       const top = mgrs.find(m => m.is_primary) || mgrs[0] || null;
@@ -422,10 +406,7 @@
         catch (e) { reportSessionError('Cannot open ' + id + ': ' + (e.message || e)); return false; }
         const meta = room.session;
         if (engineOf(meta) !== eng) { reportSessionError('Cannot open ' + id + ': recorded engine changed'); return false; }
-        let auth;
-        try { auth = await readHostAuthority(id); }
-        catch (e) { reportSessionError('Cannot open ' + id + ': ' + (e.message || e)); return false; }
-        const row = hostRowFromAuthority(auth, id, meta);
+        const row = sessionFromRoom(meta, { copy: room.copy });
         if (!row || !autoTargets(row)) return false;
         showPane('conversation');
         syncV2Selection(id);
@@ -1154,17 +1135,17 @@
         return;
       }
       if (engine === 'claude' || engine === 'antigravity') {
-        if (!forceTarget && !mgrEntry) {
-          setReadOnlySession(sessionFromRoom(meta, { readOnly: true }));
+        if (!forceTarget && !mgrEntry && !isManagerMeta(meta)) {
+          setReadOnlySession(sessionFromRoom(meta, { readOnly: true, copy: room.copy }));
+          return;
+        }
+        const row = sessionFromRoom(meta, { copy: room.copy });
+        if (!row) { reportSessionError('Session ' + sid + ' has no recorded host engine'); return; }
+        if (!autoTargets(row)) {
+          setReadOnlySession(sessionFromRoom(meta, { readOnly: true, copy: room.copy }));
           return;
         }
         const intent = selection.begin('manager');
-        let auth;
-        try { auth = await readHostAuthority(sid); }
-        catch (e) { if (selection.current(intent)) reportSessionError('Cannot read target authority for ' + sid + ': ' + (e.message || e)); return; }
-        if (!selection.current(intent)) return;
-        const row = hostRowFromAuthority(auth, sid, meta);
-        if (!row) { reportSessionError('Session ' + sid + ' has no recorded host engine'); return; }
         await browse(row, null, null, { intent, reload: forceReload || state.session?.sessionRef === row.sessionRef });
         return;
       }
