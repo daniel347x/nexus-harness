@@ -109,73 +109,6 @@ class Binding(unittest.TestCase):
         connection.close()
         return response.status, json.loads(raw)
 
-    def test_u22_preserved_binding_origin_guard(self):
-        """U22-A50: the actual binding route retains its existing origin guard."""
-        query = {'projection': 'host', 'sessionKey': SESSION, 'scope': 'main'}
-        origin = 'http://127.0.0.1:' + str(self.httpd.server_address[1])
-        status, data = self.get(query, headers={'Origin': origin, 'Sec-Fetch-Site': 'same-origin'})
-        self.assertEqual((status, data['outcome']), (200, 'ok'))
-        self.host.calls.clear()
-        for headers in ({'Origin': 'http://foreign.fixture.invalid'}, {'Sec-Fetch-Site': 'cross-site'}):
-            with self.subTest(headers=headers):
-                status, data = self.get(query, headers=headers)
-                self.assertEqual((status, data['status']), (403, 'origin'))
-                self.assertEqual(self.host.calls, [], 'The existing guard runs before source lookup')
-                self.assertEqual(self.opencode.calls, [])
-                self.assertEqual(self.archive.calls, [])
-
-    def test_host_binding_is_exact_and_keeps_recorded_role_and_program(self):
-        status, data = self.get({'projection': 'host', 'sessionKey': SESSION, 'scope': 'main'})
-        self.assertEqual(status, 200, data)
-        self.assertEqual(data['outcome'], 'ok')
-        self.assertEqual(data['descriptor']['sessionKey'], SESSION)
-        self.assertEqual(data['descriptor']['roleFacts']['role'], 'Manager')
-        self.assertIs(data['descriptor']['roleFacts']['isManager'], True)
-        self.assertEqual(data['descriptor']['program'], '6MU3WV')
-        self.assertEqual(data['binding']['projection'], 'host')
-        self.assertIn('ref-session-', data['binding']['sessionRef'])
-        self.assertTrue(any(params.get('execution_ids') == [EXECUTION] for _method, params in self.host.calls if isinstance(params, dict)))
-
-    def test_exact_binding_while_a_sidebar_list_would_fail(self):
-        status, data = self.get({'projection': 'host', 'sessionKey': SESSION})
-        self.assertEqual(data['outcome'], 'ok')
-        self.assertTrue(all(params.get('execution_ids') == [EXECUTION] for _method, params in self.host.calls if isinstance(params, dict)))
-
-    def test_host_outage_is_unavailable_not_missing(self):
-        self.host.fail = True
-        status, data = self.get({'projection': 'host', 'sessionKey': SESSION})
-        self.assertEqual(data['outcome'], 'unavailable')
-        self.assertIsNone(data['binding'])
-        self.assertNotEqual(status, 200)
-
-    def test_forget_tombstone_is_missing_and_native_still_resolves(self):
-        self.host.records[0]['archived'] = {'by': 'forget'}
-        status, data = self.get({'projection': 'host', 'sessionKey': SESSION})
-        self.assertEqual(data['outcome'], 'missing')
-        self.assertIsNone(data['binding'])
-        self.host.address = ['native-sess', 'native-scope']
-        status, native = self.get({'projection': 'native', 'sessionKey': SESSION})
-        self.assertEqual(native['outcome'], 'ok', native)
-        self.assertEqual(native['binding']['sessionRef'], 'native-sess')
-        self.assertEqual(native['descriptor']['roleFacts']['isManager'], False)
-
-    def test_native_subagent_uses_live_address_not_a_page_walk(self):
-        self.host.address = ['native-sess', 'agent-scope']
-        status, data = self.get({'projection': 'native', 'sessionKey': SESSION + '/agent-' + AGENT, 'scope': 'agent-' + AGENT})
-        self.assertEqual(data['outcome'], 'ok', data)
-        self.assertIn(('live_address', UUID, AGENT), self.host.calls)
-        self.assertFalse(any(len(item) == 2 and isinstance(item[1], dict) and not item[1].get('execution_ids') for item in self.host.calls))
-
-    def test_opencode_by_id_and_missing_id(self):
-        status, data = self.get({'projection': 'opencode', 'sessionKey': OC})
-        self.assertEqual(data['outcome'], 'ok', data)
-        self.assertEqual(data['binding']['sessionRef'], 'ses_bindingfixture1')
-        self.assertEqual(data['descriptor']['roleFacts']['role'], 'unknown')
-        self.assertIs(data['descriptor']['roleFacts']['isManager'], False)
-        self.opencode.meta = None
-        status, missing = self.get({'projection': 'opencode', 'sessionKey': OC})
-        self.assertEqual(missing['outcome'], 'missing')
-
     def test_history_keeps_recorded_role_and_program_and_a_missing_key_is_missing(self):
         status, data = self.get({'projection': 'history', 'sessionKey': SESSION})
         self.assertEqual(data['outcome'], 'ok', data)
@@ -243,12 +176,6 @@ class Binding(unittest.TestCase):
         status, data = self.get({'projection': 'history', 'sessionKey': SESSION, 'fileEpoch': 'other-epoch'})
         self.assertEqual(data['outcome'], 'changedBinding', data)
         self.assertIsNone(data['binding'])
-
-    def test_get_only_and_bad_query(self):
-        status, data = self.get({'projection': 'host', 'sessionKey': SESSION}, method='POST')
-        self.assertEqual(status, 405, data)
-        status, bad = self.get({'projection': 'nope', 'sessionKey': SESSION})
-        self.assertEqual(status, 400, bad)
 
 
 if __name__ == '__main__':

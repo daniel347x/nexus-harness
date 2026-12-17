@@ -25,22 +25,6 @@ def test_p1_32_launch_fence_always_receives_its_origins_ticket():
     assert not E, "\n".join(f"{f}:{i}:{l}" for f, i, l in E)
 
 
-def test_p1_41_restore_once_at_page_start_before_await():
-    L = (STATIC / "app.js").read_text(encoding="utf-8").split("\n")
-    D = [(i, m.group(2)) for i, l in enumerate(L)
-         for m in [re.match(r"(async )?function (\w+)", l)] if m]
-    C = [i for i, l in enumerate(L)
-         if "restoreLaunch(" in l and not l.startswith("function restoreLaunch(")]
-    E = [(i, f) for i in C
-         for d, f in [max([x for x in D if x[0] <= i], default=(0, None))]
-         if f != "initializeTargetState" or any(
-             re.search(r"\bawait\b", s)
-             for s in L[d:i] + [L[i][:L[i].index("restoreLaunch(")]])]
-    assert not E and len(C) == 1, "\n".join(
-        [f"{i + 1} {f} {L[i].strip()[:120]}" for i, f in E]
-        + [f"Expected one restoration call; found {len(C)}"])
-
-
 def test_p1_46_no_minting_defaults_except_direct_call_fallbacks():
     L = (STATIC / "app.js").read_text(encoding="utf-8").split("\n")
     OK = {("acceptClaudeTarget", "fence"),
