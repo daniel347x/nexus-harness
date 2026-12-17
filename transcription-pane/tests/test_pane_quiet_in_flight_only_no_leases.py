@@ -26,6 +26,9 @@ for _path in (str(PANE), str(ROOT / "scripts")):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+from engine.app import schema as app_schema  # noqa: E402
+from engine.state import schema as state_schema  # noqa: E402
+from engine.store import Store  # noqa: E402
 import server  # noqa: E402  (the real Handler and PaneActivity)
 
 
@@ -96,9 +99,21 @@ def app():
         instance.close()
 
 
-def test_pane_quiet_reads_the_apps_own_in_flight_requests(app):
+@pytest.fixture
+def engine_store():
+    """Private tmp_path engine store so POST /api/send reaches GatedMail cleanly."""
+    owner = Store.open(create=True)
+    state_schema.ensure(owner)
+    app_schema.ensure(owner)
+    try:
+        yield owner
+    finally:
+        owner.close()
+
+
+def test_pane_quiet_reads_the_apps_own_in_flight_requests(app, engine_store):
     mail = GatedMail()
-    local = app(room=RoomDouble(), mail=mail)
+    local = app(store=engine_store, room=RoomDouble(), mail=mail)
     replied = {}
 
     def press():
@@ -107,8 +122,8 @@ def test_pane_quiet_reads_the_apps_own_in_flight_requests(app):
 
     worker = threading.Thread(target=press, daemon=True)
     worker.start()
-    assert mail.entered.wait(timeout=10)
     try:
+        assert mail.entered.wait(timeout=10)
         status, reply = local.call("GET", "/api/pane-quiet")
         assert status == 200
         assert reply["quiet"] is False
@@ -116,7 +131,7 @@ def test_pane_quiet_reads_the_apps_own_in_flight_requests(app):
         assert set(reply) == {"quiet", "busy", "companion_source", "nexus_source"}, "no lease table rides along"
     finally:
         mail.release.set()
-    worker.join(timeout=10)
+        worker.join(timeout=10)
     assert replied["answer"][0] == 200
     for _ in range(1000):
         if server._activity.snapshot()["quiet"]:

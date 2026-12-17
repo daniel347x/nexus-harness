@@ -396,13 +396,24 @@ class Route(unittest.TestCase):
             release.wait(5)
             return {'text': 'x'}
         self.answer = slow
+        before = server._activity.snapshot()
         worker = threading.Thread(target=self.request, kwargs={'body': wav(), 'door': True}, daemon=True)
         worker.start()
-        self.assertTrue(inside.wait(5))
-        self.assertFalse(server._activity.snapshot()['quiet'], 'start.sh restart waits while a recording is transcribed')
-        release.set()
-        worker.join(5)
-        self.assertTrue(server._activity.snapshot()['quiet'])
+        try:
+            self.assertTrue(inside.wait(5))
+            during = server._activity.snapshot()
+            self.assertFalse(during['quiet'], 'start.sh restart waits while a recording is transcribed')
+            self.assertIn('/api/dictation request in flight (1)', during['busy'])
+        finally:
+            release.set()
+            worker.join(5)
+        deadline = time.monotonic() + 2.0
+        while server._activity.snapshot() != before and time.monotonic() < deadline:
+            time.sleep(0.005)
+        after = server._activity.snapshot()
+        self.assertEqual(after, before)
+        if before['quiet']:
+            self.assertTrue(after['quiet'])
 
 
 if __name__ == '__main__':
