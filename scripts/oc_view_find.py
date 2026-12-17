@@ -1130,11 +1130,11 @@ def finish(run, *, room: Any = None, state_dir: Path | None = None) -> int:
 #   id=oc-view-find@run_find,
 #   slice_labels=opc-boom,
 #   kind=ast,
-#   comment=Run a fresh Room-backed program search (no 1-hour answer cache, no env overrides), pruning finished receipts past KEEP_RUNS by recorded finishedAt and surfacing cancelled/failed/ready states explicitly.,
+#   comment=Run a fresh Room-backed program search (no 1-hour answer cache, no env overrides), recording attested I-3 callerSession (None on terminal no_identity, raising on conflicting identities), pruning finished receipts past KEEP_RUNS by recorded finishedAt and surfacing cancelled/failed/ready states explicitly.,
 # ]
 def run_find(args, *, room: Any = None, state_dir: Path | None = None) -> int:
     """`oc.sh view --find QUESTION` (or `--wait-on find-...`): fresh Room-backed find with zero reuse cache."""
-    from engine.identity import session_identity
+    from engine.identity import IdentityRefused, session_identity
 
     pruned = prune_runs(state_dir=state_dir)
     for err in pruned.get("errors") or ():
@@ -1150,8 +1150,12 @@ def run_find(args, *, room: Any = None, state_dir: Path | None = None) -> int:
 
     agent = getattr(args, "find_agent", None)
     key = find_key(args.find, since=args.since, agent=agent)
-    identity = session_identity()
-    caller_sid = identity.session_id if identity else None
+    try:
+        caller_sid: str | None = session_identity()
+    except IdentityRefused as error:
+        if error.code != "no_identity":
+            raise
+        caller_sid = None
     with _locked("key-" + key, state_dir=state_dir):
         run_id = "find-" + uuid.uuid4().hex[:12]
         run = save_run(
