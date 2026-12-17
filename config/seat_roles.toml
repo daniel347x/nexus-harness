@@ -15,6 +15,7 @@ cutoff_s = 3600
 
 [check_in_s]
 manager = 7200
+Manager = 7200
 manager_sub = 7200
 manager_fork = 3600
 conductor = 3600
