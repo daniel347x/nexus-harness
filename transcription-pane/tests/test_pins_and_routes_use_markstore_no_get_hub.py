@@ -55,10 +55,14 @@ def test_pin_kinds_write_one_transaction_and_read_it_back(store):
     assert marks.ShowcaseKind(Showcase()).read(None, None)['entries'] == {}
 
 
-def test_a_pending_mark_migration_still_fails_closed_by_name(tmp_path, monkeypatch):
-    """The migration gate is MarkStore's own now: a store with no migrated_at refuses the read by name."""
-    from engine.mark.addresses import MarkMigrationPendingError
+def test_a_missing_mark_store_fails_closed_by_name(tmp_path, monkeypatch):
+    """O4 removed the pre-migration gate; a missing engine store still fails closed by name (502 read-failure)."""
+    from engine.mark import MarkStore
 
-    scenario(tmp_path, monkeypatch, migrated=False)
-    with pytest.raises(MarkMigrationPendingError):
+    assert not hasattr(MarkStore, 'require_migrated')
+    missing_dir = tmp_path / 'absent-engine'
+    monkeypatch.setenv('OC_ENGINE_DIR', str(missing_dir))
+    with pytest.raises(marks.MarkError) as caught:
         marks.BookmarksKind(Bookmarks()).read(None, None)
+    assert (caught.value.code, caught.value.status) == (502, 'read-failure')
+    assert str(missing_dir) in str(caught.value)

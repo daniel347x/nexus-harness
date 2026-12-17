@@ -96,7 +96,7 @@ def setup_attested_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Store
     )
     monkeypatch.setattr(identity, "DEFAULT_OWNERSHIP_CONFIG", cfg)
 
-    store = Store.open()
+    store = Store.open(create=True)
     state_schema.ensure(store)
     app_schema.ensure(store)
     return store
@@ -241,16 +241,22 @@ def test_tailscale_and_host_headers_never_admit_or_record(app):
     assert (status, reply["status"]) == (403, "verified_door_required")
     assert mail.calls == []
 
-    local = app(room=room, mail=mail)
-    status, reply, _ = local.call("POST", "/api/send", {
-        "target": "role:primary", "messageUuid": "spoofed-2", "submitted": "hello",
-        "original": "Dan's words", "reply_segments": [{"kind": "dan", "text": "Dan's words"}]},
-        headers=SPOOFED_IDENTITY)
-    assert status == 200
-    sent = mail.calls[-1]
-    assert sent["door"] == "loopback"
-    assert sent["author_kind"] == "author_not_recorded"
-    assert sent["original_text"] is None and sent["reply_segments_json"] is None
+    store = Store.open(create=True)
+    state_schema.ensure(store)
+    app_schema.ensure(store)
+    try:
+        local = app(store=store, room=room, mail=mail)
+        status, reply, _ = local.call("POST", "/api/send", {
+            "target": "role:primary", "messageUuid": "spoofed-2", "submitted": "hello",
+            "original": "Dan's words", "reply_segments": [{"kind": "dan", "text": "Dan's words"}]},
+            headers=SPOOFED_IDENTITY)
+        assert status == 200
+        sent = mail.calls[-1]
+        assert sent["door"] == "loopback"
+        assert sent["author_kind"] == "author_not_recorded"
+        assert sent["original_text"] is None and sent["reply_segments_json"] is None
+    finally:
+        store.close()
 
     door_source = inspect.getsource(server.Handler._request_door)
     assert "Tailscale" not in door_source

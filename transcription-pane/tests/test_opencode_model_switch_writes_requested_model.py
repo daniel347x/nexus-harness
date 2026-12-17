@@ -27,6 +27,7 @@ for _path in (str(PANE), str(ROOT / "scripts")):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+from engine.app import schema as app_schema  # noqa: E402
 from engine.state import schema as state_schema  # noqa: E402
 from engine.store import Store, patience  # noqa: E402
 import server  # noqa: E402  (the real Handler and its route table)
@@ -111,8 +112,9 @@ def store():
     `conftest._private_engine_store` points OC_ENGINE_DIR at this test's tmp_path, so the route's
     own `Store.open()` finds exactly this store and never a live one.
     """
-    owner = Store.open()
+    owner = Store.open(create=True)
     state_schema.ensure(owner)
+    app_schema.ensure(owner)
     try:
         with owner.write("state") as tx:
             tx.execute("INSERT INTO sessions (id, engine, role, holds_seat, covered_seq, close_on_done) "

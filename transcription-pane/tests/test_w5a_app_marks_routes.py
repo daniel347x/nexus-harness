@@ -306,23 +306,19 @@ def test_round_reads_and_item_favorites_end_to_end(tmp_path, monkeypatch):
         no_legacy(tmp_path)
 
 
-def test_pre_migration_http_503_and_prefixed_rename_and_writer_result(tmp_path, monkeypatch):
-    with pane(tmp_path, monkeypatch, migrated=False) as (path, settings, httpd, request, _captures):
+def test_fresh_store_routes_and_prefixed_rename_and_writer_result(tmp_path, monkeypatch):
+    """O4 removed the pre-migration 503 gate: a fresh store answers 200 without migrated_at, and rename + writer stay exact."""
+    with pane(tmp_path, monkeypatch) as (path, settings, httpd, request, _captures):
+        assert not sql_rows(path, "SELECT * FROM mark_meta WHERE key='migrated_at'")
         httpd.room.sessions.update({AGY: {"id": AGY, "engine": "antigravity"}, CC: {"id": CC, "engine": "claude"}})
         routes = ["/api/marks/" + kind for kind in KINDS]
         routes[0] += "?" + urlencode({"session": "claude:" + CC})
         routes += ["/api/pins", "/api/showcase", "/api/bookmarks", "/api/session-notes",
                    "/api/item-stars", "/api/view/roots"]
         for route in routes:
-            code, reply, headers = request(route)
-            assert code == 503 and reply["status"] == "mark_migration_pending", (route, code, reply)
-            assert {k.lower(): v for k, v in headers.items()}["retry-after"] == "5"
+            code, reply, _headers = request(route)
+            assert code == 200, (route, code, reply)
         rename = {"schemaVersion": 1, "targetRef": AGY, "name": "A Neon name"}
-        code, reply, headers = request("/api/claude/rename", "POST", rename)
-        assert code == 503 and reply["status"] == "mark_migration_pending"
-        assert {k.lower(): v for k, v in headers.items()}["retry-after"] == "5"
-        with sqlite3.connect(path) as db:
-            db.execute("INSERT INTO mark_meta VALUES ('migrated_at',?,?)", (str(T0), T0))
         assert request("/api/claude/rename", "POST", rename)[0] == 200
         assert sql_rows(path, "SELECT subject,value FROM mark_marks WHERE kind='name'") == [
             {"subject": "session:" + AGY, "value": "A Neon name"}]
