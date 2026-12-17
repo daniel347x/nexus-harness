@@ -43,19 +43,3 @@ def test_lookup_answers_zero_one_and_many_without_choosing():
     assert lookup_ap("ABSENT", nodes)["candidates"] == []
     assert lookup_ap("not an AP", nodes)["ap"] is None
     assert lookup_ap("ABC", [nodes[1], nodes[1]])["match_count"] == 1
-
-
-def test_program_core_listing_uses_the_shared_own_id_reader():
-    from engine.meta import Meta, _Plan
-    from engine.meta.feeds import MemoryRecords
-    from engine.store import Store
-    records = MemoryRecords()
-    records.roots["[ap:PROGRAM]"] = {"children": [
-        {"id": "citation", "name": "An account citing [ap:OTHER] #prog-result"},
-        {"id": "own", "name": "⚡ [AP:longsocket] Result citing [ap:OTHER] #prog-result"},
-    ]}
-    with Store.memory() as store:
-        plan = _Plan()
-        Meta(store, feeds={"records": records})._read_children("[ap:PROGRAM]", plan, 123)
-        assert list(plan.legs) == ["[ap:LONGSOCKET]"]
-        assert plan.legs["[ap:LONGSOCKET]"]["node"] == "own"

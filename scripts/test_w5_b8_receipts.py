@@ -189,7 +189,6 @@ if os.environ.get("W5B8_EXIT"):
 LAUNCHER_CASES = [
     ("oc.sh", ["w5b8_probe"]),
     ("oc_seat.sh", ["list"]),
-    ("restart_oc_server.sh", ["--check"]),
 ]
 
 

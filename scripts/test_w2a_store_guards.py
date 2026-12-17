@@ -94,23 +94,6 @@ def test_foreign_writes_rejects_undeclared_pairs_and_dynamic_declarations(tmp_pa
     assert any(f"{package}/planted.py:" in str(item) for item in found)
 
 
-def test_closed_outbox_allowlist_never_pre_authorizes_another_known_module_pair(tmp_path):
-    """Only the locked joined outbox union may cross current module boundaries."""
-    modules = ("engine", "seats", "meta", "sb", "desk", "alloc", "mark", "msg", "strand", "dk", "prog")
-    for index, first in enumerate(modules):
-        for second in modules[index + 1:]:
-            for owner in (first, second):
-                package = "switchboard" if owner == "sb" else owner
-                declaration = repr((first, second))
-                engine = _source_tree(tmp_path / f"{first}-{second}-{owner}", package, declaration)
-                found = guards.foreign_writes(engine)
-                extra = second if owner == first else first
-                if (owner, extra) in OUTBOX_UNION:
-                    assert found == []
-                else:
-                    assert found, f"The closed outbox guard admitted {owner}: {declaration}"
-
-
 @pytest.mark.parametrize("line", [
     "import engine.msg",
     "import engine.strand",

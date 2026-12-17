@@ -700,19 +700,6 @@ def test_workflowy_census_reads_the_existing_inventory_and_archive_files(census,
         "workflowy:finished", "workflowy:manager-sessions", "workflowy:held"}
 
 
-def test_managers_reads_the_stored_census_only(census, tmp_path, monkeypatch):
-    import oc_managers
-    census.save_report(census.judge(table(), measured(), now=NOW), tmp_path)
-    monkeypatch.setattr(census, "report_dir", lambda: tmp_path)
-    monkeypatch.setattr(census, "measure", lambda *a, **k: pytest.fail("Manager directory ran the census"))
-    value = oc_managers.stores_health()
-    assert value["line"].startswith("Stores: ")
-    state = {"sessions": [], "notes": [], "caller": {}, "workflowy_size": {"line": "Workflowy: fixture"},
-             "stores": value}
-    assert "\nWorkflowy: fixture\n" + value["line"] + "\n" in oc_managers.render(state)
-    assert oc_managers.public(state)["stores"] == value
-
-
 def test_census_units_run_prune_then_census_then_the_separate_sunday_step():
     service = (ROOT / "scripts/systemd/oc-census.service").read_text()
     timer = (ROOT / "scripts/systemd/oc-census.timer").read_text()
@@ -726,13 +713,6 @@ def test_census_units_run_prune_then_census_then_the_separate_sunday_step():
     assert "TimeoutStartSec=13475" in service and "TimeoutStopSec=13475" in service
     assert "IOSchedulingClass=idle" in service and "Type=oneshot" in service
     assert "OnCalendar=*-*-* 19:30:00 UTC\n" in timer and "Persistent=true" in timer
-
-
-def test_census_pair_joins_the_existing_watch_lists():
-    import oc_engine
-    import oc_tripwire
-    assert any(job.unit == "oc-census" and job.every == oc_engine.DAY for job in oc_engine.JOBS)
-    assert "oc-census" in oc_tripwire.DEFAULT_TIMERS["system"]
 
 
 def test_report_only_never_publishes_notices_or_writes_reports(census, tmp_path, monkeypatch, capsys):

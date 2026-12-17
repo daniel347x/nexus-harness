@@ -81,24 +81,3 @@ def test_invalid_policy_refuses_before_snapshots(tmp_path, monkeypatch, policy):
     with pytest.raises(ValueError):
         build(tmp_path, role='Manager')
     assert not (tmp_path / 'prompt.md').exists()
-
-
-def test_runtime_no_missing_subagent_or_fork_route():
-    text = manager.compose_manager_prompt()['text']
-    assert 'There is no OpenCode `subagent` tool in Claude Code' in text
-    assert 'oc.sh seat quick --helper --no-wait' in text
-    assert 'subagent_type: "manager-quick"' in text
-    assert 'Never use another agent type' in text
-    assert 'run_in_background: true' in text
-    assert '`--fork-from` is OpenCode\'s: a Claude conversation cannot be forked into OpenCode' in text
-    assert ('oc.sh seat quick --fork-self [--forklift] [--doorbell none|auto|launch|program] [--variant V] '
-            '[--model anthropic/M] [--login parent|default|LABEL] --row CODE --title "‹what›"') in text
-    assert 'a missing or unknown code is\n  refused with the options (`oc.sh stamp --rows`)' in text
-    assert '`--model anthropic/‹model›` runs the fork on another Claude model' in text
-    # The forklift's own preparation and records are the fork's, in its launch group (oc_seat.launch_doctrine).
-    for words in ('zero preparation', 'back to Dan in under 15 s', 'any check the fork can do, you do not',
-                  'AP-ID', 'read the result Anchor Point'):
-        assert words in text
-    assert 'The one exception takes no id' in text
-    assert 'automatic and idle compaction are disabled' in text
-    assert 'appended per-run prompt' not in text

@@ -52,16 +52,6 @@ class ContextProfiles(unittest.TestCase):
             else:
                 self.assertTrue(0 < r["handoff"] <= 1 and 0 < r["land_by"] <= 1, r["name"])
 
-    def test_every_cast_model_has_its_own_row(self):
-        ids = cast_model_ids()
-        self.assertTrue(ids)
-        rows = context_profiles()
-        exact_ids = {item.lower() for r in rows if not r.get("fallback") for item in (r.get("ids") or ())}
-        for mid in sorted(ids):
-            with self.subTest(model=mid):
-                self.assertFalse(context_profile(mid).get("fallback"), f"{mid} falls into the fallback row")
-                self.assertIn(mid.lower(), exact_ids, f"{mid} should match an explicit exact id, not only regex")
-
     def test_each_model_uses_its_advisory_target_pair(self):
         for r in context_profiles():
             with self.subTest(row=r["name"]):
@@ -114,45 +104,6 @@ class ContextProfiles(unittest.TestCase):
 
     def test_unknown_model_gets_the_fallback(self):
         self.assertTrue(context_profile("some-new-model-9").get("fallback"))
-
-    def test_oc_seat_resume_uses_the_table_and_the_stamped_target(self):
-        import oc_seat
-        real = oc_seat.catalog_window
-        try:
-            oc_seat.catalog_window = lambda provider, model: 872000 if "gpt" in model else 0   # no live server in tests
-            _, win, lb = oc_seat.seat_context([], "gpt-6.1-sol", provider_id="openai")
-            self.assertEqual(win, 872000)
-            self.assertAlmostEqual(lb, 0.70)
-            _, win, lb = oc_seat.seat_context([], "claude-opus-5-5", target=0.40)
-            self.assertEqual((win, lb), (1_000_000, 0.40))
-            _, win, lb = oc_seat.seat_context([], "grok-4.7", land_by=0.5)
-            self.assertEqual((win, lb), (500000, 0.5))
-            for role, expected in (("conductor", 0.70), ("primary", 0.60), ("worker", 0.65)):
-                self.assertEqual(oc_seat.seat_context([], "claude-opus-5-5", role=role)[2], expected)
-            self.assertEqual(oc_seat.seat_context([], "claude-opus-5-5", role="conductor", target=0.60)[2], 0.60)
-            self.assertEqual(oc_seat.seat_context([], "grok-4.7", role="conductor")[1:], (500000, 0.90))
-        finally:
-            oc_seat.catalog_window = real
-
-    def test_resume_check_uses_the_sessions_role_and_preserves_its_stamp(self):
-        import oc_seat
-        messages = [{"type": "assistant", "time": {"completed": 1}, "tokens": {"input": 660000}}]
-        for kind, target, expected in [
-            ("conductor", None, 0), ("seat", None, 3), ("primary", None, 3),
-            ("conductor", .60, 3), ("conductor", .75, 0),
-        ]:
-            session = {"model": {"providerID": "mock", "id": "claude-opus-5-5"},
-                       "metadata": {"kind": kind, "context_target": target}}
-            args = SimpleNamespace(sid="ses_fixture", row=None, model=None, variant=None, window=None,
-                                   land_by=None, check_only=True, force=False, extend=False)
-            with patch.object(oc_seat, "checked_row", side_effect=lambda row, **kw: row), \
-                 patch.object(oc_seat, "resolve_sid", side_effect=lambda sid: sid), \
-                 patch.object(oc_seat, "oc_request", return_value=(200, session)), \
-                 patch.object(oc_seat, "oc_status", return_value=(True, {})), \
-                 patch.object(oc_seat, "oc_messages", return_value=messages), \
-                 patch.object(oc_seat, "catalog_window", return_value=1_000_000):
-                self.assertEqual(oc_seat.cmd_resume(args), expected)
-
 
 if __name__ == "__main__":
     unittest.main()

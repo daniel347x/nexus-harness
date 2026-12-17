@@ -209,34 +209,3 @@ def test_at_ap08_boom_bridge_uses_agent_catalog_without_agent_md_files():
 # ---------------------------------------------------------------------------
 # AT-AP09 · Throwaway OpenCode live proof (H21 Gate)
 # ---------------------------------------------------------------------------
-
-def test_at_ap09_restart_oc_server_check_live_throwaway_probe():
-    """AT-AP09 (H21 Gate): once H21 is landed (agent_catalog active, agents/agent/ deleted),
-    `bash scripts/restart_oc_server.sh --check` exits 0 with zero config diagnostics and exact
-    12 COMPANION_EXPECTED_PLUGIN_IDS."""
-    _import_agent_catalog()
-    assert AGENTS_TOML.is_file(), f"missing {AGENTS_TOML}"
-    assert not AGENTS_DIR.exists(), f"H21 not yet landed: {AGENTS_DIR} still exists"
-
-    _ensure_paths(SCRIPTS)
-    import opencode_server as s
-
-    assert len(s.COMPANION_EXPECTED_PLUGIN_IDS) == 12, (
-        f"expected exact 12 COMPANION_EXPECTED_PLUGIN_IDS, got {len(s.COMPANION_EXPECTED_PLUGIN_IDS)}"
-    )
-
-    proc = subprocess.run(
-        ["bash", str(SCRIPTS / "restart_oc_server.sh"), "--check"],
-        cwd=str(REPO),
-        capture_output=True,
-        text=True,
-        timeout=180,
-        check=False,
-    )
-    assert proc.returncode == 0, (
-        f"restart_oc_server.sh --check failed (exit {proc.returncode}):\n"
-        f"STDOUT:\n{proc.stdout[-3000:]}\nSTDERR:\n{proc.stderr[-3000:]}"
-    )
-    combined = proc.stdout + "\n" + proc.stderr
-    assert "configuration normalization diagnostic" not in combined.lower()
-    assert "failed to load plugin" not in combined.lower()

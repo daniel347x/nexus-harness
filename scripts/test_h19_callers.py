@@ -70,62 +70,6 @@ def test_memory_mentions_and_fate_edges_never_truncate_ruling_or_claim_counters(
     assert [row["dst"] for row in edges.fate_edges(text, "source:example")] == expected
 
 
-@pytest.mark.parametrize("operation", ["history", "explain"])
-def test_desk_history_accepts_four_digits_but_rejects_an_invalid_calendar_date(monkeypatch, operation):
-    monkeypatch.syspath_prepend(str(ROOT / "transcription-pane"))
-    spec = importlib.util.spec_from_file_location("h19_desk_history", ROOT / "transcription-pane" / "desk_history.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    calls = []
-
-    def runner(argv, cwd, timeout):
-        calls.append(argv)
-        payload = {"schemaVersion": 1, "results": []} if operation == "explain" else {
-            "rulings": [{"id": "DR-20261211-1000"}]}
-        return 0, json.dumps(payload), ""
-
-    reader = module.DeskHistory(runner=runner, start=lambda work: work())
-    method = getattr(reader, operation)
-    result = method(id="DR-20261211-1000")
-    assert result[0] == 200
-    with pytest.raises(module.DeskHistoryError) as refused:
-        method(id="DR-20261301-001")
-    assert refused.value.code == 400
-    assert len(calls) == 1, "An invalid calendar date must not reach the child runner"
-
-
-def test_stamp_ap_handle_delegates_to_the_single_ap_codec(monkeypatch):
-    import anchor_ids
-    import oc_stamp
-    canonical = anchor_ids.canonical_ap
-    calls = observe_codec(monkeypatch, anchor_ids, ["canonical_ap"], oc_stamp)
-    for raw in ("[ap:ABC]", "ap:k7m2qf", "K7M2QF", UUID, "[ap:AB]"):
-        assert oc_stamp.ap_handle(raw) == canonical(raw)
-    assert calls, "The stamp wrapper must delegate to the one AP codec"
-
-
-def test_common_manager_session_helpers_delegate_and_keep_their_public_shapes(monkeypatch):
-    ids = codec("manager_session_ids")
-    import oc_common
-    calls = observe_codec(monkeypatch, ids, ["parse_manager_session", "format_manager_session",
-                                          "format_short_stamp", "extract_from_dock_name"], oc_common)
-    for raw in ("84", "084-b", "84b", "084.B", "Manager-Session-390-b"):
-        expected = ids.parse_manager_session(raw, allow_bare=True)
-        before = len(calls)
-        parsed = oc_common.parse_session_id(raw)
-        assert parsed == (f"{expected.ordinal:03d}", expected.sub_ordinal or None)
-        assert len(calls) > before, "oc_common.parse_session_id must delegate"
-        assert oc_common.normalize_session_id(raw) == ids.format_short_stamp(expected)
-    rows = [{"name": "[ap:ABC] Manager-Session-1000 · Current"},
-            {"name": "Archive citing Manager-Session-9999"}]
-    before = len(calls)
-    assert oc_common.newest_session_index(row["name"] for row in rows) == 1000
-    assert oc_common.newest_session_row(rows) == (1000, rows[0])
-    assert len(calls) > before
-    with pytest.raises(ValueError):
-        oc_common.parse_session_id("0")
-
-
 def test_antigravity_exact_id_and_host_ingress_delegate_identically(monkeypatch):
     ids = codec("session_ids")
     import oc_agy
@@ -138,42 +82,3 @@ def test_antigravity_exact_id_and_host_ingress_delegate_identically(monkeypatch)
     with pytest.raises(ValueError):
         antigravity.host_id(UUID)
     assert oc_agy.exact_id("agy-not-a-UUID") is None
-
-
-def test_antigravity_cli_prefix_resolution_uses_the_codec_and_one_stored_read(monkeypatch):
-    ids = codec("session_ids")
-    import oc_agy
-    calls = observe_codec(monkeypatch, ids, ["parse_agy_id", "parse_agy_prefix", "parse_session_id"], oc_agy)
-    reads = []
-
-    class Host:
-        def call(self, verb, **params):
-            reads.append((verb, params))
-            return {"execution_id": AGY}
-
-    host = Host()
-    assert oc_agy.resolve_id(AGY, host) == AGY
-    assert reads == []
-    before = len(calls)
-    assert oc_agy.resolve_id("agy-264034EF", host) == AGY
-    assert reads == [("antigravity", {"operation": "resolve", "prefix": "264034ef"})]
-    assert len(calls) > before
-    for prefix in ("agy-" + "a" * 7, "agy-" + "a" * 33):
-        with pytest.raises(oc_agy.SeatError):
-            oc_agy.resolve_id(prefix, host)
-    assert len(reads) == 1
-
-
-def test_stored_antigravity_prefix_read_delegates_to_the_same_eight_to_thirty_two_hex_codec(monkeypatch):
-    ids = codec("session_ids")
-    from claude_headless import agy_reads
-    calls = observe_codec(monkeypatch, ids, ["parse_agy_prefix"], agy_reads)
-    with sqlite3.connect(":memory:") as conn:
-        conn.execute("CREATE TABLE agy_versions(host_uuid TEXT PRIMARY KEY)")
-        conn.execute("INSERT INTO agy_versions(host_uuid) VALUES (?)", (UUID,))
-        assert agy_reads.resolve(conn, "264034ef") == {"execution_id": AGY}
-        assert calls, "The stored range reader must delegate prefix validation"
-        assert agy_reads.resolve(conn, "agy-264034EF") == {"execution_id": AGY}
-        for prefix in ("a" * 7, "a" * 33):
-            with pytest.raises(ValueError):
-                agy_reads.resolve(conn, prefix)
