@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import json
+import logging
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import uuid
@@ -441,6 +444,525 @@ def test_unobserved_end_resumes_on_new_boot_id_refuses_same_boot(tmp_path):
         sess = h.antigravity.sessions.get(uid)
         if sess is not None:
             await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+def test_neon_stdout_operational_error_withholds_drain_preserves_offset_and_cleans_up(
+    tmp_path, monkeypatch, caplog
+):
+    """A sqlite3.OperationalError in Neon stdout stops offset/checkpoint advancement and withholds record_drained + X12 release."""
+    from engine.purge.fillers import on_purge_fence
+
+    caplog.set_level(logging.ERROR, logger=antigravity.logger.name)
+    eng = _open_engine(tmp_path)
+    cgroup_root = tmp_path / "cgroup"
+    (cgroup_root / "engine-room.slice").mkdir(parents=True)
+
+    gate_file = tmp_path / "go.flag"
+    frame1 = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"update": {"sessionUpdate": "usage_update", "size": 1048576, "used": 111}},
+    }
+    frame2 = {"jsonrpc": "2.0", "id": "rpc-1", "result": {"stopReason": "end_turn"}}
+    frame1_line = json.dumps(frame1) + "\n"
+    frame2_line = json.dumps(frame2) + "\n"
+    frame1_bytes = frame1_line.encode("utf-8")
+
+    script = tmp_path / "neon_two_frames.py"
+    script.write_text(
+        "import pathlib, sys, time\n"
+        f"gate = pathlib.Path({str(gate_file)!r})\n"
+        "cg_events = pathlib.Path(sys.argv[1])\n"
+        "while not gate.exists():\n"
+        "    time.sleep(0.02)\n"
+        f"sys.stdout.write({frame1_line!r})\n"
+        f"sys.stdout.write({frame2_line!r})\n"
+        "sys.stdout.flush()\n"
+        "if cg_events.exists():\n"
+        "    cg_events.write_text('populated 0\\nfrozen 0\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    def builder(*, execution_id, generation, run_dir, host_socket, binding):
+        sid = execution_id[4:]
+        unit = antigravity.neon_scope_unit_name(sid, generation)
+        ev_file = cgroup_root / "engine-room.slice" / unit / "cgroup.events"
+        return {
+            "argv": [sys.executable, "-u", str(script), str(ev_file)],
+            "env": dict(os.environ),
+            "mcp_servers": [],
+        }
+
+    h = host_mod.Host(
+        root=tmp_path / "host",
+        socket_path=tmp_path / "host.sock",
+        engine_store=eng,
+        agy_launch_builder=builder,
+        agy_scope_spawner=_fake_scope_spawner(cgroup_root),
+        cgroup_root=cgroup_root,
+    )
+
+    async def scenario():
+        tail_task = asyncio.create_task(channels.tail_tick(h))
+        try:
+            uid = str(uuid.uuid4())
+            res = await h.antigravity.launch(
+                native_uuid=uid,
+                cwd=str(tmp_path),
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
+                auto_setup=False,
+            )
+            exec_id = res["execution_id"]
+            sess = h.antigravity.sessions[uid]
+
+            with eng.write(("purge", "state")) as tx:
+                on_purge_fence(
+                    tx,
+                    phase="start",
+                    session=exec_id,
+                    engine="antigravity",
+                    source="neon-private-source",
+                    generation=1,
+                )
+
+            sess.active_prompt_rpc = "rpc-1"
+            pending_fut: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+            sess.pending["ctrl-1"] = pending_fut
+            sess.control_rpcs.add("ctrl-1")
+
+            real_record_output = session_writers.record_output
+            calls = {"n": 0}
+
+            def fail_second_output(tx, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise sqlite3.OperationalError("database is locked")
+                return real_record_output(tx, **kwargs)
+
+            monkeypatch.setattr(session_writers, "record_output", fail_second_output)
+
+            gate_file.write_text("go", encoding="utf-8")
+            await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)
+            await asyncio.gather(*sess.tasks, return_exceptions=True)
+
+            assert calls["n"] == 2
+            # Frame 1 committed cleanly; Frame 2 failed without advancing offset, checkpoint, or active_prompt_rpc.
+            row = eng.read("SELECT read_offset, context_tokens, drained_generation FROM sessions WHERE id = ?", (exec_id,))[0]
+            assert row["read_offset"] == len(frame1_bytes)
+            assert row["context_tokens"] == 111
+            assert sess.process.stdout.checkpoint == len(frame1_bytes)
+            assert sess.active_prompt_rpc == "rpc-1"
+
+            # Drain MUST NOT be recorded and bound X12 purge_uses hold MUST stay active.
+            assert row["drained_generation"] is None
+            hold = eng.read("SELECT state, ended_why FROM purge_uses WHERE started_session = ?", (exec_id,))[0]
+            assert hold["state"] == "active" and hold["ended_why"] is None
+
+            # Both stdout() and exited() logged the reader failure clearly.
+            assert f"Neon stdout reader failed for {exec_id} generation 1 at offset {len(frame1_bytes)}: OperationalError: database is locked" in caplog.text
+            assert f"Neon stdout reader failed for {exec_id} generation 1; drain not recorded: OperationalError: database is locked" in caplog.text
+
+            # In-memory cleanup still completed cleanly.
+            assert pending_fut.done()
+            with pytest.raises(RuntimeError, match="Neon process exited before RPC response"):
+                pending_fut.result()
+            assert sess.pending == {}
+            assert sess.control_rpcs == set()
+            assert sess.drained_event.is_set()
+            assert sess.tasks[0].done()
+            assert uid not in h.antigravity.sessions
+        finally:
+            tail_task.cancel()
+            await asyncio.gather(tail_task, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+def test_neon_reader_failure_cleanup_does_not_clobber_replacement_generation(tmp_path, monkeypatch, caplog):
+    """When a replacement generation already owns self.sid, exited() cleanup on reader failure leaves it intact."""
+    from engine.purge.fillers import on_purge_fence
+
+    caplog.set_level(logging.ERROR, logger=antigravity.logger.name)
+    eng = _open_engine(tmp_path)
+    cgroup_root = tmp_path / "cgroup"
+    (cgroup_root / "engine-room.slice").mkdir(parents=True)
+
+    emit_gate = tmp_path / "emit.flag"
+    exit_gate = tmp_path / "exit.flag"
+    frame_line = json.dumps({"jsonrpc": "2.0", "id": "rpc-fail", "result": {"stopReason": "end_turn"}}) + "\n"
+
+    script = tmp_path / "neon_gated_exit.py"
+    script.write_text(
+        "import pathlib, sys, time\n"
+        f"emit_gate = pathlib.Path({str(emit_gate)!r})\n"
+        f"exit_gate = pathlib.Path({str(exit_gate)!r})\n"
+        "cg_events = pathlib.Path(sys.argv[1])\n"
+        "while not emit_gate.exists():\n"
+        "    time.sleep(0.02)\n"
+        f"sys.stdout.write({frame_line!r})\n"
+        "sys.stdout.flush()\n"
+        "while not exit_gate.exists():\n"
+        "    time.sleep(0.02)\n"
+        "if cg_events.exists():\n"
+        "    cg_events.write_text('populated 0\\nfrozen 0\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    def builder(*, execution_id, generation, run_dir, host_socket, binding):
+        sid = execution_id[4:]
+        unit = antigravity.neon_scope_unit_name(sid, generation)
+        ev_file = cgroup_root / "engine-room.slice" / unit / "cgroup.events"
+        return {
+            "argv": [sys.executable, "-u", str(script), str(ev_file)],
+            "env": dict(os.environ),
+            "mcp_servers": [],
+        }
+
+    h = host_mod.Host(
+        root=tmp_path / "host",
+        socket_path=tmp_path / "host.sock",
+        engine_store=eng,
+        agy_launch_builder=builder,
+        agy_scope_spawner=_fake_scope_spawner(cgroup_root),
+        cgroup_root=cgroup_root,
+    )
+
+    async def scenario():
+        tail_task = asyncio.create_task(channels.tail_tick(h))
+        try:
+            uid = str(uuid.uuid4())
+            res = await h.antigravity.launch(
+                native_uuid=uid,
+                cwd=str(tmp_path),
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
+                auto_setup=False,
+            )
+            exec_id = res["execution_id"]
+            sess = h.antigravity.sessions[uid]
+
+            with eng.write(("purge", "state")) as tx:
+                on_purge_fence(
+                    tx,
+                    phase="start",
+                    session=exec_id,
+                    engine="antigravity",
+                    source="neon-replace-source",
+                    generation=1,
+                )
+
+            def fail_output(tx, **kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+            monkeypatch.setattr(session_writers, "record_output", fail_output)
+
+            emit_gate.write_text("go", encoding="utf-8")
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not sess.tasks[1].done():
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise AssertionError("stdout reader did not fail as expected")
+                await asyncio.sleep(0.02)
+
+            replacement = object()
+            h.antigravity.sessions[uid] = replacement  # type: ignore[assignment]
+            exit_gate.write_text("go", encoding="utf-8")
+
+            await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)
+            await asyncio.gather(*sess.tasks, return_exceptions=True)
+
+            assert h.antigravity.sessions.get(uid) is replacement
+            row = eng.read("SELECT read_offset, drained_generation FROM sessions WHERE id = ?", (exec_id,))[0]
+            assert row["read_offset"] == 0
+            assert sess.process.stdout.checkpoint == 0
+            assert row["drained_generation"] is None
+            hold = eng.read("SELECT state, ended_why FROM purge_uses WHERE started_session = ?", (exec_id,))[0]
+            assert hold["state"] == "active" and hold["ended_why"] is None
+            assert f"Neon stdout reader failed for {exec_id} generation 1; drain not recorded" in caplog.text
+        finally:
+            tail_task.cancel()
+            await asyncio.gather(tail_task, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+def test_neon_stderr_failure_and_missing_readers_withhold_drain(tmp_path, monkeypatch, caplog):
+    """A failing stderr reader or missing reader tasks log clearly, withhold record_drained, and still clean up."""
+    from engine.purge.fillers import on_purge_fence
+
+    caplog.set_level(logging.ERROR, logger=antigravity.logger.name)
+    eng = _open_engine(tmp_path)
+    cgroup_root = tmp_path / "cgroup"
+    (cgroup_root / "engine-room.slice").mkdir(parents=True)
+
+    gate_file = tmp_path / "stderr_go.flag"
+    script = tmp_path / "neon_exit_clean.py"
+    script.write_text(
+        "import pathlib, sys, time\n"
+        f"gate = pathlib.Path({str(gate_file)!r})\n"
+        "cg_events = pathlib.Path(sys.argv[1])\n"
+        "while not gate.exists():\n"
+        "    time.sleep(0.02)\n"
+        "if cg_events.exists():\n"
+        "    cg_events.write_text('populated 0\\nfrozen 0\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    def builder(*, execution_id, generation, run_dir, host_socket, binding):
+        sid = execution_id[4:]
+        unit = antigravity.neon_scope_unit_name(sid, generation)
+        ev_file = cgroup_root / "engine-room.slice" / unit / "cgroup.events"
+        return {
+            "argv": [sys.executable, "-u", str(script), str(ev_file)],
+            "env": dict(os.environ),
+            "mcp_servers": [],
+        }
+
+    h = host_mod.Host(
+        root=tmp_path / "host",
+        socket_path=tmp_path / "host.sock",
+        engine_store=eng,
+        agy_launch_builder=builder,
+        agy_scope_spawner=_fake_scope_spawner(cgroup_root),
+        cgroup_root=cgroup_root,
+    )
+
+    async def scenario():
+        tail_task = asyncio.create_task(channels.tail_tick(h))
+        try:
+            async def failed_stderr(self):
+                raise OSError("Injected Neon stderr failure.")
+
+            monkeypatch.setattr(antigravity.Native, "stderr", failed_stderr)
+            uid1 = str(uuid.uuid4())
+            res1 = await h.antigravity.launch(
+                native_uuid=uid1,
+                cwd=str(tmp_path),
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
+                auto_setup=False,
+            )
+            exec1 = res1["execution_id"]
+            sess1 = h.antigravity.sessions[uid1]
+            with eng.write(("purge", "state")) as tx:
+                on_purge_fence(
+                    tx,
+                    phase="start",
+                    session=exec1,
+                    engine="antigravity",
+                    source="neon-stderr-source",
+                    generation=1,
+                )
+            gate_file.write_text("go", encoding="utf-8")
+            await asyncio.wait_for(sess1.drained_event.wait(), timeout=5.0)
+            await asyncio.gather(*sess1.tasks, return_exceptions=True)
+
+            assert eng.read("SELECT drained_generation FROM sessions WHERE id = ?", (exec1,))[0][0] is None
+            hold1 = eng.read("SELECT state, ended_why FROM purge_uses WHERE started_session = ?", (exec1,))[0]
+            assert hold1["state"] == "active" and hold1["ended_why"] is None
+            assert f"Neon stderr reader failed for {exec1} generation 1; drain not recorded: OSError: Injected Neon stderr failure." in caplog.text
+            assert uid1 not in h.antigravity.sessions
+
+            # Missing reader tasks (len(self.tasks) < 3) also withholds drain and completes cleanup.
+            uid2 = str(uuid.uuid4())
+            exec2 = f"agy-{uid2}"
+            gen_dir = tmp_path / "missing-readers"
+            gen_dir.mkdir(mode=0o700)
+            proc = channels.spawn(
+                [sys.executable, "-c", "pass"],
+                run_dir=gen_dir,
+                cwd=str(tmp_path),
+                env={"PATH": os.environ.get("PATH", "")},
+            )
+            with eng.write(_test_u3_host_fixture.start_write_modules()) as tx:
+                session_writers.start(
+                    tx,
+                    core_row={
+                        "id": exec2,
+                        "engine": "antigravity",
+                        "program": None,
+                        "socket": None,
+                        "parent": None,
+                        "role": "worker",
+                        "model": None,
+                        "requested_model": "antigravity/gemini-4-neon",
+                        "generation": 1,
+                        "pid": None,
+                        "pid_start": None,
+                        "boot_id": proc.proof["boot_id"],
+                        "binding_sha256": "b" * 64,
+                        "spool": None,
+                        "read_offset": None,
+                        "seat": None,
+                        "holds_seat": 0,
+                        "covered_seq": 0,
+                        "program_kind": "freestanding",
+                        "run_dir": str(gen_dir),
+                        "cwd": str(tmp_path),
+                        "effort": "xhigh",
+                        "close_on_done": 0,
+                    },
+                )
+                session_writers.record_process(
+                    tx,
+                    session=exec2,
+                    generation=1,
+                    pid=proc.proof["pid"],
+                    pid_start=proc.proof["pid_start"],
+                    spool=str(gen_dir / "stdout.bin"),
+                )
+            with eng.write(("purge", "state")) as tx:
+                on_purge_fence(
+                    tx,
+                    phase="start",
+                    session=exec2,
+                    engine="antigravity",
+                    source="neon-missing-readers-source",
+                    generation=1,
+                )
+            sess2 = antigravity.Native(
+                h.antigravity,
+                sid=uid2,
+                execution_id=exec2,
+                generation=1,
+                process=proc,
+                spool_path=str(gen_dir / "stdout.bin"),
+                run_dir=str(gen_dir),
+                boot_id=proc.proof["boot_id"],
+            )
+            h.antigravity.sessions[uid2] = sess2
+            pending_fut: asyncio.Future[object] = asyncio.get_running_loop().create_future()
+            sess2.pending["ctrl-missing"] = pending_fut
+            sess2.control_rpcs.add("ctrl-missing")
+            proc.start()
+            await asyncio.wait_for(sess2.exited(), timeout=5.0)
+            proc.close_readers()
+
+            assert eng.read("SELECT drained_generation FROM sessions WHERE id = ?", (exec2,))[0][0] is None
+            hold2 = eng.read("SELECT state, ended_why FROM purge_uses WHERE started_session = ?", (exec2,))[0]
+            assert hold2["state"] == "active" and hold2["ended_why"] is None
+            assert f"Neon output readers missing for {exec2} generation 1; drain not recorded" in caplog.text
+            assert pending_fut.done()
+            assert sess2.pending == {} and sess2.control_rpcs == set()
+            assert sess2.drained_event.is_set()
+            assert uid2 not in h.antigravity.sessions
+        finally:
+            tail_task.cancel()
+            await asyncio.gather(tail_task, return_exceptions=True)
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        h.close_stores()
+        eng.close()
+
+
+def test_neon_clean_eof_commits_record_drained_and_releases_x12(tmp_path):
+    """Normal EOF with clean readers commits all output offsets, record_drained, and releases X12 holds."""
+    from engine.purge.fillers import on_purge_fence
+
+    eng = _open_engine(tmp_path)
+    cgroup_root = tmp_path / "cgroup"
+    (cgroup_root / "engine-room.slice").mkdir(parents=True)
+
+    gate_file = tmp_path / "clean_go.flag"
+    frame1 = {
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"update": {"sessionUpdate": "usage_update", "size": 1048576, "used": 222}},
+    }
+    frame2 = {"jsonrpc": "2.0", "id": "rpc-clean", "result": {"stopReason": "end_turn"}}
+    frame1_line = json.dumps(frame1) + "\n"
+    frame2_line = json.dumps(frame2) + "\n"
+    total_bytes = len((frame1_line + frame2_line).encode("utf-8"))
+
+    script = tmp_path / "neon_clean_eof.py"
+    script.write_text(
+        "import pathlib, sys, time\n"
+        f"gate = pathlib.Path({str(gate_file)!r})\n"
+        "cg_events = pathlib.Path(sys.argv[1])\n"
+        "while not gate.exists():\n"
+        "    time.sleep(0.02)\n"
+        f"sys.stdout.write({frame1_line!r})\n"
+        f"sys.stdout.write({frame2_line!r})\n"
+        "sys.stdout.flush()\n"
+        "if cg_events.exists():\n"
+        "    cg_events.write_text('populated 0\\nfrozen 0\\n', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    def builder(*, execution_id, generation, run_dir, host_socket, binding):
+        sid = execution_id[4:]
+        unit = antigravity.neon_scope_unit_name(sid, generation)
+        ev_file = cgroup_root / "engine-room.slice" / unit / "cgroup.events"
+        return {
+            "argv": [sys.executable, "-u", str(script), str(ev_file)],
+            "env": dict(os.environ),
+            "mcp_servers": [],
+        }
+
+    h = host_mod.Host(
+        root=tmp_path / "host",
+        socket_path=tmp_path / "host.sock",
+        engine_store=eng,
+        agy_launch_builder=builder,
+        agy_scope_spawner=_fake_scope_spawner(cgroup_root),
+        cgroup_root=cgroup_root,
+    )
+
+    async def scenario():
+        tail_task = asyncio.create_task(channels.tail_tick(h))
+        try:
+            uid = str(uuid.uuid4())
+            res = await h.antigravity.launch(
+                native_uuid=uid,
+                cwd=str(tmp_path),
+                model="antigravity/gemini-4-neon",
+                effort="xhigh",
+                auto_setup=False,
+            )
+            exec_id = res["execution_id"]
+            sess = h.antigravity.sessions[uid]
+            with eng.write(("purge", "state")) as tx:
+                on_purge_fence(
+                    tx,
+                    phase="start",
+                    session=exec_id,
+                    engine="antigravity",
+                    source="neon-clean-source",
+                    generation=1,
+                )
+
+            gate_file.write_text("go", encoding="utf-8")
+            await asyncio.wait_for(sess.drained_event.wait(), timeout=5.0)
+            await asyncio.gather(*sess.tasks)
+
+            row = eng.read("SELECT read_offset, context_tokens, drained_generation FROM sessions WHERE id = ?", (exec_id,))[0]
+            assert row["read_offset"] == total_bytes
+            assert sess.process.stdout.checkpoint == total_bytes
+            assert row["context_tokens"] == 222
+            assert row["drained_generation"] == 1
+
+            hold = eng.read("SELECT state, ended_why FROM purge_uses WHERE started_session = ?", (exec_id,))[0]
+            assert hold["state"] == "ended" and hold["ended_why"] == "drained"
+            assert uid not in h.antigravity.sessions
+        finally:
+            tail_task.cancel()
+            await asyncio.gather(tail_task, return_exceptions=True)
 
     try:
         asyncio.run(scenario())
