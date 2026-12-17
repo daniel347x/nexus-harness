@@ -63,13 +63,12 @@ from cloudflare_access import AccessDenied, AccessVerifier
 import desk_history
 import dictation
 from engine.app import pairings
-from engine.mark import MarkStore
+from engine.identity import IdentityRefused
 from engine.mark import MarkMigrationPendingError
-from engine.mark.addresses import MarkAddressError, to_canonical
 from engine.room import Room
 from engine.state import StateRefused, close_write_modules, reopen_write_modules
 from engine.state import sessions, programs
-from engine.store import Store, StaleBuildError
+from engine.store import Store, StoreError, StaleBuildError
 from glimpse_client import GlimpseClient, GlimpseError, unavailable_refresh_activity
 from claude_live import HistoryRequestGone
 from history_archive import HistoryArchive, encode_answer
@@ -85,6 +84,7 @@ import view_writer
 import note_saves
 import note_writer
 from oc_client import auth_header
+from oc_pins import PinsReadError, SessionPins
 import transport_routes
 from opencode_conversation import OpenCodeConversation
 import pane_program_cards
@@ -1003,12 +1003,20 @@ def chatgpt_usage(credential_id):
 import urllib.request
 import urllib.error
 
+_session_pins = SessionPins()
 _showcase = Showcase()
 _bookmarks = bookmarks.Bookmarks()
 _session_notes = SessionNotes()
 _item_stars = ItemStars()
 _view_roots = ViewRoots()
-_marks = marks.Registry()
+_marks = marks.Registry({
+    "stars": marks.StarsKind(_session_pins),
+    "showcase": marks.ShowcaseKind(_showcase),
+    "bookmarks": marks.BookmarksKind(_bookmarks),
+    "session-notes": marks.SessionNotesKind(_session_notes),
+    "view-roots": marks.ViewRootsKind(_view_roots, metadata=lambda: _view_root_metadata(GlimpseClient)),
+    "item-favorites": marks.ItemFavoritesKind(_item_stars),
+})
 _first_messages = claude_launch.FirstMessages()
 _history_archive = HistoryArchive()
 _read_aloud = ReadAloudStore()
@@ -2819,40 +2827,49 @@ class Handler(BaseHTTPRequestHandler):
             except StateRefused as error:
                 raise ReaderError(_state_refused_status(error.code), error.code, error.message) from error
 
+    # @beacon[
+    #   id=opc-pane@Handler._pins_route,
+    #   slice_labels=opc-pane,opc-marks,
+    #   kind=ast,
+    #   comment=GET/POST /api/pins over the shared SessionPins instance: reads active stars per request through Room.marks, and writes via I-3 attested SessionPins.set/mark (attested_actor=True) so program unstar retains, session unstar does not retain, and Keep on an unstarred/retained subject is an HTTP 200 no-op.,
+    # ]
     def _pins_route(self, query):
-        if query:
-            raise ReaderError(400, "schema", "pins takes no query")
-        store = MarkStore.open()
+        """Active ★ replies; SessionPins owns I-3 attestation, program-only retention, and active-only Keep."""
+        store = getattr(self.server, "session_pins", None) or _session_pins
         try:
-            if self.command == "POST":
-                args = self._json_args(query)
-                raw_key = args.get("key")
-                if not isinstance(raw_key, str):
-                    raise ReaderError(400, "schema", "pin key required")
-                try:
-                    key = to_canonical(raw_key)
-                except MarkAddressError as error:
-                    raise ReaderError(400, "schema", str(error)) from error
-                if "mark" in args:
-                    if args["mark"] not in ("keep", None):
-                        raise ReaderError(400, "schema", "mark must be keep or null")
-                    if args["mark"] == "keep":
-                        store.set_mark(key, "keep")
-                    else:
-                        store.clear_mark(key, "keep", retain=False)
-                elif type(args.get("pinned")) is bool:
-                    if args["pinned"]:
-                        store.set_mark(key, "star")
-                    else:
-                        store.clear_mark(key, "star", retain=True)
-                else:
-                    raise ReaderError(400, "schema", "pinned Boolean required")
-            elif self.command != "GET":
+            self._request_door()
+            if self.command == "GET":
+                if query:
+                    raise ReaderError(400, "schema", "pins takes no query")
+                return self._json(200, {"schemaVersion": 1, "pins": store.all()})
+            if self.command != "POST":
                 raise ReaderError(405, "method", "pins takes GET or POST")
-            entries = marks.star_entries(store)
-            return self._json(200, {"schemaVersion": 1, "pins": entries})
-        finally:
-            store.close()
+            if query or self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                raise ReaderError(403, "origin", "same-origin JSON pin request only")
+            args = self._bounded_json(64 * 1024)
+            if (not isinstance(args, dict) or type(args.get("schemaVersion")) is not int or args["schemaVersion"] != 1
+                    or not isinstance(args.get("key"), str)
+                    or not ((set(args) == {"schemaVersion", "key", "pinned"} and type(args["pinned"]) is bool)
+                            or (set(args) == {"schemaVersion", "key", "mark"} and args["mark"] in ("keep", None)))):
+                raise ReaderError(400, "schema", "a pin needs schemaVersion 1, key and pinned true|false or mark keep|null")
+            try:
+                if "mark" in args:
+                    store.mark(args["key"], args["mark"], attested_actor=True)
+                else:
+                    store.set(args["key"], args["pinned"], attested_actor=True)
+            except ValueError as error:
+                raise ReaderError(400, "schema", str(error)) from error
+            except IdentityRefused as error:
+                raise ReaderError(_state_refused_status(error.code), error.code, error.message) from error
+            return self._json(200, {"schemaVersion": 1, "pins": store.all()})
+        except ReaderError as error:
+            return self._json(error.code, {"schemaVersion": 1, "status": error.status, "error": str(error)})
+        except ToolError as error:
+            return self._json(error.code, {"schemaVersion": 1,
+                                           "status": {400: "schema", 413: "body-limit"}.get(error.code, "request"),
+                                           "error": str(error)})
+        except (OSError, UnicodeError, PinsReadError, StoreError) as error:
+            return self._json(502, {"schemaVersion": 1, "status": "read-failure", "error": str(error)})
 
     def _history_copy(self, session):
         """The archived row's recorded role and known program, from HistoryArchive.sessions(keys=). None when absent."""
