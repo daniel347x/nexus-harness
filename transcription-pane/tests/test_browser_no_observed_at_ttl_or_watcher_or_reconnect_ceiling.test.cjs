@@ -25,9 +25,9 @@ test('static frontend files have zero retired CodeNomad/V1 polling, 15s observed
     ['transcription-pane/static/read-aloud-doc.js', [/\bTITLE_MS\b/]],
     ['transcription-pane/static/composer-delivery.js', [/await pause\(2000\)/, /\/api\/claude\/receipt/, /\/api\/opencode\/receipt/]],
     ['transcription-pane/static/dictation.js', [/\bRETRIES\b/, /boundary\.timer/]],
-    ['transcription-pane/static/app.js', [/pollWatcher/, /state\.watcher/, /\/api\/active-session/, /awaitReconnectedManager/, /claudeStateThroughGap/, /blockClaudeTarget/, /recoverClaudeTarget/, /scheduleClaudeReceipts/, /pollClaudeManager/, /pollOpenCodeManager/, /adoptOpenCodeLaunch/, /watchComposer/, /id=opc-pane@main\b/, /state\.firstMessages\s*&&\s*!fill/]],
+    ['transcription-pane/static/app.js', [/pollWatcher/, /state\.watcher/, /\/api\/active-session/, /\/api\/claude\/target\b/, /awaitReconnectedManager/, /claudeStateThroughGap/, /blockClaudeTarget/, /recoverClaudeTarget/, /scheduleClaudeReceipts/, /pollClaudeManager/, /pollOpenCodeManager/, /adoptOpenCodeLaunch/, /watchComposer/, /id=opc-pane@main\b/, /state\.firstMessages\s*&&\s*!fill/]],
     ['transcription-pane/static/m.js', [/stateThroughGap/, /phoneStateThroughGap/, /awaitReady/, /await delay\(2000\)/, /CONTROL_POLL_MS/, /TUNE_READ_MS/, /CONTROL_SETTLED/, /pollControls/, /pollOcControls/, /ensureHostAuthority/, /revalidateOpenCodeManager/, /adoptOpenCodeLaunch/, /v2BootTimer/, /phoneOpenCodeActivity/, /\/api\/opencode\/activity/, /state\.firstMessages\s*&&\s*!fill/]],
-    ['transcription-pane/static/sessions.js', [/composerCardsLoop/, /watchComposer/, /leaveHeld/, /v2BootTimer/]],
+    ['transcription-pane/static/sessions.js', [/composerCardsLoop/, /watchComposer/, /leaveHeld/, /v2BootTimer/, /\/api\/claude\/target\b/, /\breadHostAuthority\b/]],
     ['manager-v2/static/v2-programs-pane.js', [/programsRev/, /cardCache/, /reportsCache/]],
   ];
 

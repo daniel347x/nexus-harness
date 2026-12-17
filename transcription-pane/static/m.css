@@ -43,17 +43,21 @@ button:disabled { opacity: .5; cursor: default; }
 /* Primary views: a switch whose buttons share the row but never shrink below a thumb's width;
    past three or four they slide sideways instead of squeezing. The ☀ glare switch sits at the row's end. */
 #m-top { display: flex; flex-direction: column; gap: 6px; }
-.m-top-nav { display: flex; gap: 6px; min-width: 0; }
+.m-top-nav { display: flex; align-items: center; gap: 6px; min-width: 0; }
 #m-views { flex: 1 1 auto; min-width: 0; display: flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: #1b212c;
   overflow-x: auto; overscroll-behavior-x: contain; scroll-snap-type: x proximity; scrollbar-width: none; }
 #m-views::-webkit-scrollbar { display: none; }
-#m-views button { flex: 1 0 96px; scroll-snap-align: start; padding: 5px 8px; font-size: 15px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); white-space: nowrap; }
+#m-views button { flex: 1 0 72px; scroll-snap-align: start; padding: 5px 8px; font-size: 15px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); white-space: nowrap; }
 #m-views button[aria-pressed="true"] { background: #2d3a4f; color: #fff; font-weight: 600; }
-/* Five phone views use two rows on narrow screens rather than squeezed labels or sideways navigation. Wider screens keep the old row. */
-@media (max-width: 440px) {
-  #m-views { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); overflow-x: hidden; }
-  #m-views button { min-width: 0; padding: 5px 4px; }
-  #m-glare, #m-help { align-self: center; min-height: 44px; }
+#m-pair-device { flex: 0 0 auto; padding: 6px 10px; font-size: 13.5px; line-height: 1.2; white-space: nowrap; border-color: var(--line); border-radius: 10px; background: #1b212c; color: var(--dim); }
+/* Four phone views share one full-width row on narrow screens so labels never collide or wrap;
+   Pair device, glare and Help sit on one compact utility row beneath them. Wider screens keep one row. */
+@media (max-width: 560px) {
+  .m-top-nav { flex-wrap: wrap; justify-content: flex-end; row-gap: 4px; }
+  #m-views { flex: 1 0 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); overflow-x: hidden; }
+  #m-views button { min-width: 0; padding: 6px 4px; font-size: 14.5px; overflow: hidden; text-overflow: ellipsis; }
+  #m-pair-device { margin-right: auto; min-height: 36px; padding: 5px 10px; font-size: 13.5px; }
+  #m-glare, #m-help { align-self: center; min-height: 36px; height: 36px; }
 }
 /* Outdoor glare mode (glare.js, glare.css): one tap, on every view; lit, it is the sun itself. */
 #m-glare { flex: 0 0 46px; padding: 0; display: grid; place-items: center; border-color: var(--line); border-radius: 10px; background: #1b212c; color: var(--dim); }
@@ -511,8 +515,12 @@ body[data-thumb="on"]:not(.m-maximized) #m-draft { padding-right: calc(var(--m-s
 /* Refine-done cue: the box sits low on the screen, so a green ring (your colour) says it changed. */
 #m-draft.m-refined { border-color: var(--you-accent); box-shadow: 0 0 0 3px rgba(63,207,122,.3), 0 0 18px rgba(63,207,122,.25); animation: m-refined 1.4s ease-out; }
 @keyframes m-refined { 0% { box-shadow: 0 0 0 7px rgba(63,207,122,.55), 0 0 30px rgba(63,207,122,.6); } }
-.m-compose-footer { position: relative; display: flex; gap: 6px; }
-#m-actions { flex: 1; min-width: 0; display: flex; gap: 6px; }
+.m-compose-footer { position: relative; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.m-send-target-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.m-send-target-label { flex: 0 0 auto; font-size: 13px; color: var(--dim); white-space: nowrap; }
+#m-send-target { flex: 1 1 auto; min-width: 0; width: auto; height: 36px; padding: 4px 8px; font-size: 16px; border-radius: 8px; }
+.m-actions-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+#m-actions { flex: 1 1 auto; min-width: 0; display: flex; gap: 6px; }
 /* Each button is its label's width plus an equal share of the rest (Leg 11: Refine… · ⋯ · Send). */
 #m-actions button { flex: 1 1 auto; min-width: 0; height: 42px; padding: 0 3px; font-size: 15px; font-weight: 600; border-radius: 9px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #m-refine-menu { border-color: #4a6ea8; background: #23375a; }
